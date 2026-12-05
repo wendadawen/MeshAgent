@@ -1,0 +1,152 @@
+// 界面统一的时间、时长、token、路径与模型名格式（纯函数，格式见 UI_SPEC）。
+
+import type { ModelInfo, ProviderKind, Session } from "./types";
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+export const VENDOR_NAME: Record<ProviderKind, string> = {
+  cursor: "Cursor",
+  agy: "Antigravity",
+  codex: "Codex",
+  claude: "Claude Code",
+  mock: "Mock",
+};
+
+export const VENDOR_PROTOCOL: Record<ProviderKind, string> = {
+  cursor: "ACP",
+  agy: "ACP",
+  codex: "JSON-RPC",
+  claude: "Stream",
+  mock: "Mock",
+};
+
+export const EFFORT_LABEL: Record<string, string> = {
+  none: "关闭",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+  ultra: "极致",
+};
+
+export function clock(ts: number): string {
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+export function fullTime(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${clock(ts)}:${pad2(d.getSeconds())}`;
+}
+
+/** 「刚刚 / 3 分钟前 / 2 小时前 / 昨天 19:28 / 4 天前」 */
+export function relAgo(ts: number, now: number): string {
+  const s = (now - ts) / 1000;
+  if (s < 45) return "刚刚";
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  if (s < 172800) return `昨天 ${clock(ts)}`;
+  return `${Math.floor(s / 86400)} 天前`;
+}
+
+/** 侧栏行尾：「刚刚 / 3 分钟 / 2 小时 / 昨天 / 4 天 / 2 个月」 */
+export function relShort(ts: number, now: number): string {
+  const s = (now - ts) / 1000;
+  if (s < 60) return "刚刚";
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时`;
+  if (s < 172800) return "昨天";
+  if (s < 86400 * 30) return `${Math.floor(s / 86400)} 天`;
+  return `${Math.floor(s / 86400 / 30)} 个月`;
+}
+
+/** 「42 秒 / 2 分 06 秒 / 1 小时 5 分」 */
+export function duration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} 分 ${pad2(s % 60)} 秒`;
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+/** 实时计时「2:37」 */
+export function tick(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}:${pad2(s % 60)}`;
+}
+
+/** 工具耗时「8.4s / 3m 12s」 */
+export function toolDuration(ms: number): string {
+  const s = ms / 1000;
+  return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+}
+
+/** 「今天 20:27 / 昨天 19:28 / 12 月 3 日 09:10」 */
+export function dayLabel(ts: number, now: number): string {
+  const d = new Date(ts);
+  const n = new Date(now);
+  const y = new Date(n.getFullYear(), n.getMonth(), n.getDate() - 1);
+  const same = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const day = same(d, n) ? "今天" : same(d, y) ? "昨天" : `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
+  return `${day} ${clock(ts)}`;
+}
+
+/** token 数「18.4k / 1.25M」 */
+export function tokens(n: number): string {
+  if (n < 1000) return String(n);
+  return n >= 1e6 ? `${(n / 1e6).toFixed(2).replace(/\.?0+$/, "")}M` : `${(n / 1000).toFixed(1)}k`;
+}
+
+/** 上下文上限「256k / 1M」 */
+export function limit(n: number): string {
+  return n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : `${Math.round(n / 1000)}k`;
+}
+
+export function homePath(path: string): string {
+  return path.replace(/^\/Users\/[^/]+/, "~");
+}
+
+/** 长路径只留末尾 n 段：「…/sessions/abc/workspace」 */
+export function tailPath(path: string, n = 2): string {
+  const seg = homePath(path).split("/");
+  return seg.length > n + 1 ? `…/${seg.slice(-n).join("/")}` : homePath(path);
+}
+
+export function baseName(path: string): string {
+  const parts = path.replace(/\/+$/, "").split("/");
+  return parts[parts.length - 1] || path;
+}
+
+/** 会话实际工作目录：无项目会话为 Hub 分配的沙箱目录。 */
+export function sessionDir(session: Session): string {
+  return session.cwd ?? `~/.meshagent/sessions/${session.id}/workspace`;
+}
+
+/** 「v2.4.1」：只取版本号部分。 */
+export function version(raw: string | null): string {
+  if (!raw) return "未知版本";
+  const v = raw.match(/\d+(\.\d+)+/)?.[0] ?? raw;
+  return v.startsWith("v") ? v : `v${v}`;
+}
+
+/** 「Grok 4.7 · 中 · 快速」 */
+export function modelLabel(models: ModelInfo[], id: string, effort: string | null, fast: boolean): string {
+  const parts = [models.find((m) => m.id === id)?.label ?? id];
+  if (effort) parts.push(EFFORT_LABEL[effort] ?? effort);
+  if (fast) parts.push("快速");
+  return parts.join(" · ");
+}
+
+/** Hub 记录的实际参数「grok-4.7 · medium · fast」转为展示名。 */
+export function describeModel(models: ModelInfo[], raw: string): string {
+  const [id = raw, ...rest] = raw.split(" · ");
+  return modelLabel(models, id, rest.find((p) => p !== "fast") ?? null, rest.includes("fast"));
+}
+
+/** 驱动下发的参数「grok-4.7 · medium · fast」 */
+export function modelParams(id: string, effort: string | null, fast: boolean): string {
+  return [id, effort, fast ? "fast" : null].filter(Boolean).join(" · ");
+}

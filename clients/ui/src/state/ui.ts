@@ -1,0 +1,93 @@
+// 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
+
+import { toast, useMesh, type Dialog } from "./store";
+import type { Draft, NarrowView, PanelState, PanelTab } from "./types";
+
+const EMPTY_DRAFT: Draft = { text: "", images: [] };
+
+export function draftOf(sessionId: string): Draft {
+  return useMesh.getState().drafts[sessionId] ?? EMPTY_DRAFT;
+}
+
+export function setDraft(sessionId: string, draft: Draft) {
+  useMesh.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: draft } }));
+}
+
+let tabSeq = 0;
+const nextTabId = (prefix: string) => `${prefix}${(tabSeq += 1)}`;
+
+/** 每个会话的工作区初始状态（默认一个新标签页和一个终端）。 */
+export const DEFAULT_PANEL: PanelState = {
+  open: false,
+  tab: "files",
+  tabs: [
+    { id: "web", type: "web", title: "新标签页" },
+    { id: "term", type: "term", title: "终端" },
+  ],
+};
+
+function updatePanel(sessionId: string, update: (p: PanelState) => PanelState) {
+  useMesh.setState((s) => ({ panels: { ...s.panels, [sessionId]: update(s.panels[sessionId] ?? DEFAULT_PANEL) } }));
+}
+
+export function togglePanel(sessionId: string, narrow: boolean) {
+  if (narrow) {
+    setNarrowView("panel");
+    return;
+  }
+  updatePanel(sessionId, (p) => ({ ...p, open: !p.open }));
+}
+
+export function selectTab(sessionId: string, tab: PanelTab) {
+  updatePanel(sessionId, (p) => ({ ...p, tab }));
+}
+
+export function addTab(sessionId: string, type: "term" | "web") {
+  updatePanel(sessionId, (p) => {
+    const same = p.tabs.filter((t) => t.type === type).length;
+    const title = type === "web" ? "新标签页" : same ? `终端 ${same + 1}` : "终端";
+    const tab = { id: nextTabId(type === "web" ? "w" : "t"), type, title };
+    return { ...p, tabs: [...p.tabs, tab], tab: tab.id };
+  });
+}
+
+export function closeTab(sessionId: string, tabId: string) {
+  updatePanel(sessionId, (p) => {
+    const index = p.tabs.findIndex((t) => t.id === tabId);
+    const tabs = p.tabs.filter((t) => t.id !== tabId);
+    const fallback = tabs[Math.max(0, index - 1)]?.id ?? "bg";
+    return { ...p, tabs, tab: p.tab === tabId ? fallback : p.tab };
+  });
+}
+
+export function setNarrowView(view: NarrowView) {
+  useMesh.setState({ narrowView: view });
+}
+
+export function openSettings() {
+  useMesh.setState({ mode: "settings", narrowView: "chat" });
+}
+
+export function openDialog(dialog: Dialog) {
+  useMesh.setState({ dialog });
+}
+
+export function closeDialog() {
+  useMesh.setState({ dialog: null });
+}
+
+export function openLightbox(src: string | null) {
+  useMesh.setState({ lightbox: src });
+}
+
+/** 填入草稿并让输入框获得焦点（空会话的建议用）。 */
+export function fillComposer(sessionId: string, text: string) {
+  useMesh.setState((s) => ({
+    drafts: { ...s.drafts, [sessionId]: { ...(s.drafts[sessionId] ?? EMPTY_DRAFT), text } },
+    focusTick: s.focusTick + 1,
+  }));
+}
+
+export function copyText(text: string, message = "已复制") {
+  void navigator.clipboard?.writeText(text).then(() => toast(message, "copy"));
+}
