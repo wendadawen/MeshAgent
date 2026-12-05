@@ -205,12 +205,23 @@ pub fn run() {
         daemon,
     };
 
-    let result = tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), Arc::clone(&notifier));
-            let _ = app.get_webview_window("main");
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // macOS 关窗只隐藏，保持连接与通知；点 Dock 图标时再显示。
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == MAIN_WINDOW
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
             mesh_connect,
@@ -221,9 +232,51 @@ pub fn run() {
             mesh_start_local_daemon,
             mesh_stop_local_daemon,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(err) = result {
-        tracing::error!("MeshAgent 桌面端启动失败: {err}");
+    match app {
+        Ok(app) => app.run(|handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = event
+            {
+                reveal_main_window(handle);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (handle, event);
+        }),
+        Err(err) => tracing::error!("MeshAgent 桌面端启动失败: {err}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MAIN_WINDOW: &str = "main";
+
+/// 重新显示主窗口；若窗口已被销毁则按配置重建。
+#[cfg(target_os = "macos")]
+fn reveal_main_window(handle: &AppHandle) {
+    if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    let Some(config) = handle
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == MAIN_WINDOW)
+        .cloned()
+    else {
+        return;
+    };
+    match tauri::WebviewWindowBuilder::from_config(handle, &config).and_then(|b| b.build()) {
+        Ok(window) => {
+            let _ = window.set_focus();
+        }
+        Err(err) => tracing::error!("重建主窗口失败: {err}"),
     }
 }
