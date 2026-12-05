@@ -1,4 +1,4 @@
-// Hub 连接：订阅通信桥、自动拉起并连接本机 Hub、连上后拉取会话与厂商、断线重连后提示补齐条数。
+// Hub 连接：订阅通信桥、本机 Hub 已在运行时直接连接（不自动启动）、连上后拉取会话、厂商与 Hub 设置、断线时复查 Hub 是否在运行。
 
 import type { ClientBridge, HostConnectionState } from "../bridge/interface";
 import type { Command, EventEnvelope, Reply } from "../protocol";
@@ -63,7 +63,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
     if (gen !== generation) return;
     useMesh.setState({ daemon: status });
     if (status.supported) {
-      await connectLocal(b, gen);
+      if (status.running) await connectLocal(b, gen);
     } else if (status.running && status.wsUrl) {
       const hostId = useMesh.getState().hostId;
       await b.connect({ hostId, name: status.nodeName ?? "本机 Hub", lanUrls: [status.wsUrl] });
@@ -107,36 +107,52 @@ function requireBridge(): ClientBridge {
   return bridge;
 }
 
-function onConnection(next: HostConnectionState) {
-  const prev = useMesh.getState().connection.state;
-  useMesh.setState({ connection: next });
-  if (next.state !== "connected") return;
-  useMesh.setState({ hubName: next.server.name });
-  if (prev === "reconnecting") {
-    const missed = Math.max(0, next.latestSeq - useMesh.getState().lastSeq);
-    toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
-  }
-  if (prev !== "connected") void refreshHub();
-}
-
-/** 连上 Hub 后拉取会话列表、厂商信息与 Hub 设置。 */
-async function refreshHub() {
+/** 重新查询本机 Hub 是否在运行（Hub 可能被外部结束或自行退出）。 */
+async function refreshDaemon() {
+  const b = bridge;
+  if (!b?.capabilities.canManageLocalDaemon) return;
   try {
-    const [list, prov, settings] = await Promise.all([
-      invoke({ type: "list_sessions", include_archived: true, query: null }),
-      invoke({ type: "list_providers" }),
-      invoke({ type: "get_hub_settings" }),
-    ]);
-    if (settings.type === "hub_settings") useMesh.setState({ hubName: settings.name, idleMinutes: settings.idle_minutes });
-    if (list.type === "sessions") {
-      const sessions = sortSessions(list.sessions);
-      useMesh.setState((s) => ({
-        sessions,
-        activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null,
-      }));
-    }
-    if (prov.type === "providers") useMesh.setState({ providers: prov.providers });
+    useMesh.setState({ daemon: await b.localDaemonStatus() });
   } catch (err) {
     toast(messageOf(err), "alert");
   }
+}
+
+function onConnection(next: HostConnectionState) {
+  const prev = useMesh.getState().connection.state;
+  useMesh.setState({ connection: next });
+  if (next.state !== "connected") {
+    void refreshDaemon();
+    return;
+  }
+  useMesh.setState({ hubName: next.server.name });
+  const lastSeq = useMesh.getState().lastSeq;
+  if (prev === "reconnecting" && lastSeq > 0) {
+    const missed = Math.max(0, next.latestSeq - lastSeq);
+    toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
+  }
+  useMesh.setState({ lastSeq: Math.max(lastSeq, next.latestSeq) });
+  if (prev !== "connected") void refreshHub();
+}
+
+/** 连上 Hub 后拉取会话、厂商与 Hub 设置；三者互不牵连，某一项失败只提示一次。 */
+async function refreshHub() {
+  const [list, prov, settings] = await Promise.allSettled([
+    invoke({ type: "list_sessions", include_archived: true, query: null }),
+    invoke({ type: "list_providers" }),
+    invoke({ type: "get_hub_settings" }),
+  ]);
+  if (list.status === "fulfilled" && list.value.type === "sessions") {
+    const sessions = sortSessions(list.value.sessions);
+    useMesh.setState((s) => ({
+      sessions,
+      activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null,
+    }));
+  }
+  if (prov.status === "fulfilled" && prov.value.type === "providers") useMesh.setState({ providers: prov.value.providers });
+  if (settings.status === "fulfilled" && settings.value.type === "hub_settings") {
+    useMesh.setState({ hubName: settings.value.name, idleMinutes: settings.value.idle_minutes });
+  }
+  const failed = [list, prov, settings].find((r) => r.status === "rejected");
+  if (failed?.status === "rejected") toast(messageOf(failed.reason), "alert");
 }

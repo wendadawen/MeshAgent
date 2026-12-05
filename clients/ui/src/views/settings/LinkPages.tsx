@@ -64,8 +64,13 @@ export function HubsPage() {
   const connection = useMesh((s) => s.connection);
   const hubName = useMesh((s) => s.hubName);
   const count = useMesh((s) => s.sessions.filter((x) => !x.parent_id && !x.archived).length);
+  const daemon = useMesh((s) => s.daemon);
   const online = connection.state === "connected";
-  const meta = online ? `局域网${connection.latencyMs !== null ? ` · ${connection.latencyMs}ms` : ""}` : "离线";
+  const meta = online
+    ? `局域网${connection.latencyMs !== null ? ` · ${connection.latencyMs}ms` : ""}`
+    : daemon.supported && !daemon.running
+      ? "已停止"
+      : "离线";
   return (
     <>
       <Group
