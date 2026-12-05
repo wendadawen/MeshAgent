@@ -1,4 +1,4 @@
-//! 守护进程探活、可执行文件定位与子进程收尾工具。
+//! 同机 Hub 探活、首次配对码读取与可执行文件定位。
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -7,23 +7,15 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::net::TcpStream;
 
-use crate::HubTargetDto;
-
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
-const TERM_STEP: Duration = Duration::from_millis(100);
+/// 与 Hub 约定的首次配对码文件名（Hub 还没有任何 Link 时写入）。
+const PAIRING_FILE: &str = "pairing.code";
 
+/// Hub 写出的服务发现文件 `server.json`（这里只关心探活所需字段）。
 #[derive(Debug, Deserialize)]
-pub(super) struct ServerFile {
-    pub ws_url: String,
-    pub listen_addr: String,
-    pub node_id: String,
-    pub node_name: String,
-    pub pid: u32,
-}
-
-pub(super) struct Ready {
-    pub meta: ServerFile,
-    pub token: Option<String>,
+struct ServerFile {
+    ws_url: String,
+    listen_addr: String,
 }
 
 pub(super) fn default_data_dir() -> Result<PathBuf, String> {
@@ -36,48 +28,23 @@ pub(super) fn default_data_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".meshagent"))
 }
 
-pub(super) fn reap_finished(child: &mut Option<Child>) {
-    let finished = match child.as_mut() {
-        Some(proc) => !matches!(proc.try_wait(), Ok(None)),
-        None => false,
+/// 服务发现文件存在且监听端口可连通，才算 Hub 正在运行。
+pub(super) async fn is_ready(dir: &Path) -> bool {
+    let Some(meta) = read_server(dir) else {
+        return false;
     };
-    if finished {
-        *child = None;
-    }
+    probe_tcp(&tcp_target(&meta)).await
 }
 
-pub(super) async fn read_ready(dir: &Path) -> Option<Ready> {
-    let meta = read_server(dir)?;
-    if !probe_tcp(&tcp_target(&meta)).await {
-        return None;
-    }
-    Some(Ready {
-        token: read_token(dir),
-        meta,
-    })
+pub(super) fn read_pairing_code(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).ok()?;
+    let code = text.trim();
+    (!code.is_empty()).then(|| code.to_owned())
 }
 
-pub(super) fn read_server(dir: &Path) -> Option<ServerFile> {
+fn read_server(dir: &Path) -> Option<ServerFile> {
     let text = std::fs::read_to_string(dir.join("server.json")).ok()?;
     serde_json::from_str(&text).ok()
-}
-
-pub(super) fn display_name(meta: &ServerFile) -> String {
-    if meta.node_name.trim().is_empty() {
-        meta.node_id.clone()
-    } else {
-        meta.node_name.clone()
-    }
-}
-
-pub(super) fn target_from(meta: &ServerFile, token: String) -> HubTargetDto {
-    HubTargetDto {
-        hub_id: "local".into(),
-        name: display_name(meta),
-        lan_urls: vec![meta.ws_url.clone()],
-        relay_url: None,
-        token: Some(token),
-    }
 }
 
 pub(super) fn locate_server() -> Result<PathBuf, String> {
@@ -116,43 +83,7 @@ pub(super) fn launch(
     if let Some(addr) = bind_addr {
         cmd.args(["--bind", addr]);
     }
-    cmd.spawn().map_err(|err| format!("无法启动本机后台: {err}"))
-}
-
-pub(super) async fn terminate_child(mut child: Child) {
-    signal_term(child.id()).await;
-    for _ in 0..20 {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => tokio::time::sleep(TERM_STEP).await,
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-pub(super) async fn signal_term(pid: u32) {
-    if pid <= 1 {
-        return;
-    }
-    let pid = pid.to_string();
-    let joined =
-        tokio::task::spawn_blocking(move || Command::new("kill").args(["-TERM", &pid]).status())
-            .await;
-    if let Ok(status) = joined {
-        let _ = status;
-    }
-}
-
-fn read_token(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("local.token")).ok()?;
-    let token = text.trim();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token.to_string())
-    }
+    cmd.spawn().map_err(|err| format!("无法启动同机 Hub: {err}"))
 }
 
 fn tcp_target(meta: &ServerFile) -> String {

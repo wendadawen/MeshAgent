@@ -1,77 +1,25 @@
 //! MeshAgent 桌面原生壳（Mac / Windows）：极薄包装层，直接复用 `mesh-connector` 与共享界面。
 
-pub mod daemon;
+pub mod commands;
+pub mod device;
+pub mod hub_store;
+pub mod local_hub;
 pub mod notify;
 
 use std::sync::Arc;
 
-use mesh_connector::{
-    ConnectionState, HubConfig, HubConnector, HubEvent, HubPool, Notifier,
-};
-use mesh_protocol::{Command, EventEnvelope, Reply, ServerInfo};
+use mesh_connector::{HubConnector, HubEvent, HubPool, Notifier};
+use mesh_protocol::EventEnvelope;
 use mesh_transport::LanTransport;
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
 
-use crate::daemon::{LocalDaemonManager, LocalDaemonStatus};
+use crate::commands::{DesktopState, HubConnectionStateDto};
+use crate::hub_store::FileHubStore;
+use crate::local_hub::LocalHub;
 use crate::notify::DesktopNotifier;
 
 const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
-
-/// 前端传入的 Hub 连接目标（与 `clients/ui/src/bridge/interface.ts` 字段严格对齐）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubTargetDto {
-    pub hub_id: String,
-    pub name: String,
-    pub lan_urls: Vec<String>,
-    pub relay_url: Option<String>,
-    pub token: Option<String>,
-}
-
-/// 推给前端的连接状态快照（严格强类型，禁止裸 JSON）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum HubConnectionStateDto {
-    Disconnected,
-    Connecting,
-    #[serde(rename_all = "camelCase")]
-    Connected {
-        server: ServerInfo,
-        latest_seq: u64,
-        latency_ms: Option<u64>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Reconnecting {
-        attempt: u32,
-        last_error: String,
-    },
-}
-
-impl From<ConnectionState> for HubConnectionStateDto {
-    fn from(value: ConnectionState) -> Self {
-        match value {
-            ConnectionState::Disconnected => Self::Disconnected,
-            ConnectionState::Connecting => Self::Connecting,
-            ConnectionState::Connected {
-                server,
-                latest_seq,
-                latency_ms,
-            } => Self::Connected {
-                server,
-                latest_seq,
-                latency_ms,
-            },
-            ConnectionState::Reconnecting {
-                attempt,
-                last_error,
-            } => Self::Reconnecting {
-                attempt,
-                last_error,
-            },
-        }
-    }
-}
 
 /// 推给前端的统一桥接事件。
 #[derive(Debug, Clone, Serialize)]
@@ -89,125 +37,41 @@ enum BridgeEventDto {
     },
 }
 
-struct DesktopState {
-    pool: Arc<HubPool>,
-    daemon: Arc<LocalDaemonManager>,
-}
-
-#[tauri::command]
-async fn mesh_connect(
-    state: State<'_, DesktopState>,
-    target: HubTargetDto,
-) -> Result<(), String> {
-    let config = HubConfig {
-        hub_id: target.hub_id,
-        name: target.name,
-        lan_urls: target.lan_urls,
-        relay_url: target.relay_url,
-        token: target.token,
-    };
-    state
-        .pool
-        .connect(config)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-async fn mesh_disconnect(state: State<'_, DesktopState>, hub_id: String) -> Result<(), String> {
-    state
-        .pool
-        .disconnect(&hub_id)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-async fn mesh_hub_state(
-    state: State<'_, DesktopState>,
-    hub_id: String,
-) -> Result<HubConnectionStateDto, String> {
-    Ok(state
-        .pool
-        .state(&hub_id)
-        .await
-        .map(HubConnectionStateDto::from)
-        .unwrap_or(HubConnectionStateDto::Disconnected))
-}
-
-#[tauri::command]
-async fn mesh_send_command(
-    state: State<'_, DesktopState>,
-    hub_id: String,
-    command: Command,
-) -> Result<Reply, String> {
-    state
-        .pool
-        .send_command(&hub_id, command)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-async fn mesh_local_daemon_status(
-    state: State<'_, DesktopState>,
-) -> Result<LocalDaemonStatus, String> {
-    Ok(state.daemon.status().await)
-}
-
-#[tauri::command]
-async fn mesh_start_local_daemon(
-    state: State<'_, DesktopState>,
-) -> Result<HubTargetDto, String> {
-    state.daemon.start().await
-}
-
-#[tauri::command]
-async fn mesh_stop_local_daemon(state: State<'_, DesktopState>) -> Result<(), String> {
-    let _ = state.pool.disconnect("local").await;
-    state.daemon.stop().await
-}
-
 /// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端并触发桌面通知。
 fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<DesktopNotifier>) {
     let mut rx = pool.subscribe();
     tauri::async_runtime::spawn(async move {
         while let Ok(event) = rx.recv().await {
-            match event {
-                HubEvent::StateChanged { hub_id, state } => {
-                    let payload = BridgeEventDto::StateChanged {
-                        hub_id,
-                        connection: HubConnectionStateDto::from(state),
-                    };
-                    let _ = app.emit(BRIDGE_EVENT_NAME, payload);
-                }
+            let payload = match event {
+                HubEvent::StateChanged { hub_id, state } => BridgeEventDto::StateChanged {
+                    hub_id,
+                    connection: HubConnectionStateDto::from(state),
+                },
                 HubEvent::Envelope { hub_id, envelope } => {
                     if let mesh_protocol::Event::Notice { title, body, level } = &envelope.event {
                         notifier.notify(title, body, *level, envelope.session_id.as_deref());
                     }
-                    let payload = BridgeEventDto::Envelope { hub_id, envelope };
-                    let _ = app.emit(BRIDGE_EVENT_NAME, payload);
+                    BridgeEventDto::Envelope { hub_id, envelope }
                 }
-            }
+            };
+            let _ = app.emit(BRIDGE_EVENT_NAME, payload);
         }
     });
 }
 
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
-    let transport = Arc::new(LanTransport::new());
-    let pool = Arc::new(HubPool::new(transport));
-    let daemon = Arc::new(LocalDaemonManager::new());
+    let pool = Arc::new(HubPool::new(Arc::new(LanTransport::new())));
     let notifier = Arc::new(DesktopNotifier::new());
 
-    let state = DesktopState {
-        pool: Arc::clone(&pool),
-        daemon,
-    };
-
     let app = tauri::Builder::default()
-        .manage(state)
         .setup(move |app| {
+            let hubs_file = app.path().app_data_dir()?.join("hubs.json");
+            app.manage(DesktopState {
+                pool: Arc::clone(&pool),
+                hubs: FileHubStore::new(hubs_file),
+                local_hub: LocalHub::new(),
+            });
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), Arc::clone(&notifier));
             Ok(())
         })
@@ -224,13 +88,15 @@ pub fn run() {
             let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
-            mesh_connect,
-            mesh_disconnect,
-            mesh_hub_state,
-            mesh_send_command,
-            mesh_local_daemon_status,
-            mesh_start_local_daemon,
-            mesh_stop_local_daemon,
+            commands::mesh_list_hubs,
+            commands::mesh_pair_hub,
+            commands::mesh_remove_hub,
+            commands::mesh_connect,
+            commands::mesh_disconnect,
+            commands::mesh_hub_state,
+            commands::mesh_send_command,
+            commands::mesh_local_hub_status,
+            commands::mesh_start_local_hub,
         ])
         .build(tauri::generate_context!());
 
