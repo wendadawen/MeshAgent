@@ -134,13 +134,13 @@ export async function removeHub(hubId: string) {
   useMesh.setState({ hubs: await b.listHubs() });
 }
 
-/** 窗口在前台时只为没在看的会话弹应用内提示；窗口不在前台时改弹系统通知。 */
+/** 能弹系统通知就一律弹（不论窗口是否在前台）；没在看的会话另外弹应用内提示。 */
 function announce(alerts: Alert[]) {
-  const native = bridge?.capabilities.canNativeNotify && !document.hasFocus() ? bridge : null;
+  const native = bridge?.capabilities.canNativeNotify ? bridge : null;
   for (const alert of alerts) {
     const text = alert.kind === "failed" ? `出错：${errorText(alert.error ?? fail("turn_failed"))}` : ALERT_TEXT[alert.kind];
     if (native) void native.notify(alert.title, text).catch(reportError);
-    else if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
+    if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
   }
 }
 

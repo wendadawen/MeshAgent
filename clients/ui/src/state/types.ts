@@ -118,7 +118,7 @@ export interface Draft {
 
 export type ToastIcon = "check" | "copy" | "alert" | "monitor";
 
-/** 值得提醒用户的会话动静；由连接层决定弹应用内提示还是系统通知。 */
+/** 值得提醒用户的会话动静；由连接层弹系统通知与应用内提示。 */
 export interface Alert {
   title: string;
   kind: "done" | "failed" | "approval" | "question";
