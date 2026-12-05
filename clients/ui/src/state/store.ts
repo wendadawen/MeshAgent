@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
 import type { EventEnvelope } from "../protocol";
+import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
 import type {
   LinkInfo,
@@ -127,7 +128,7 @@ export function ingest(batch: EventEnvelope[]) {
       const tl = timelines[sid];
       if (tl) timelines = { ...timelines, [sid]: applyEvent(tl, env) };
       const away = sid !== s.activeId || s.mode !== "chat";
-      const title = sessions.find((x) => x.id === sid)?.title ?? "会话";
+      const title = titleOf(sessions.find((x) => x.id === sid));
       if (ev.type === "queue_updated") {
         queues = { ...queues, [sid]: ev.queue };
       } else if (ev.type === "context_updated") {

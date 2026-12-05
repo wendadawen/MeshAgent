@@ -11,8 +11,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 
-/// 未命名会话的占位标题；首条消息发出时自动替换为消息开头。
-pub(super) const DEFAULT_TITLE: &str = "新会话";
+/// 未命名会话的标题为空（界面显示占位文字），首条消息发出时自动取消息开头。
 const AUTO_TITLE_CHARS: usize = 18;
 
 fn title_from_message(text: &str, images: &[ImageAttachment]) -> Option<String> {
@@ -108,7 +107,7 @@ async fn reserve_turn(
             .clone()
             .ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
         if let Some((text, images)) = &user_payload
-            && state.session.title == DEFAULT_TITLE
+            && state.session.title.is_empty()
             && let Some(title) = title_from_message(text, images)
         {
             state.session.title = title;

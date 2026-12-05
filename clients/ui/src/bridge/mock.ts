@@ -125,7 +125,7 @@ export function createMockBridge(): ClientBridge {
 
   function startTurn(sid: string, text: string, images: ImageAttachment[]) {
     const s = find(sid);
-    if (s && s.title === "新会话") patch(sid, { title: (text || images[0]?.name || "新会话").replace(/\s+/g, " ").slice(0, 18) });
+    if (s && !s.title) patch(sid, { title: (text || images[0]?.name || "").replace(/\s+/g, " ").slice(0, 18) });
     push(sid, { type: "user_message", text, images });
     void turn(sid, text);
   }
@@ -166,7 +166,7 @@ export function createMockBridge(): ClientBridge {
       case "create_session": {
         const info = PROVIDERS.find((p) => p.kind === command.provider);
         const model = command.model ?? info?.default_model ?? "default";
-        const s = makeSession({ id: `s${Date.now()}`, title: "新会话", provider: command.provider, model, effort: command.effort, fast: command.fast, cwd: command.cwd, permission: command.permission ?? "auto", updated_at: Date.now(), created_at: Date.now() });
+        const s = makeSession({ id: `s${Date.now()}`, title: "", provider: command.provider, model, effort: command.effort, fast: command.fast, cwd: command.cwd, permission: command.permission ?? "auto", updated_at: Date.now(), created_at: Date.now() });
         sessions.unshift(s);
         push(s.id, { type: "session_updated", session: { ...s } });
         return { type: "session", ...s };

@@ -678,7 +678,7 @@ mod tests {
             )
             .await
             .map_err(|err| err.to_string())?;
-        assert_eq!(untitled.title, "新会话");
+        assert!(untitled.title.is_empty());
         manager
             .send_message(
                 &untitled.id,

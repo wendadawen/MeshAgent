@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
 import { archive, selectSession } from "../../state/actions";
-import { baseName, VENDOR_NAME } from "../../state/format";
+import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -78,7 +78,7 @@ export function SessionList(props: { query: string }) {
 
   const q = props.query.trim().toLowerCase();
   if (q) {
-    const hits = sessions.filter((s) => `${s.title} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q));
+    const hits = sessions.filter((s) => `${titleOf(s)} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q));
     return (
       <>
         <div className={styles.sec}>搜索结果</div>

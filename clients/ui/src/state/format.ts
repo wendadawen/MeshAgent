@@ -4,6 +4,11 @@ import type { ModelInfo, ProviderKind, Session } from "./types";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
+/** Hub 对未命名会话存空标题，界面统一显示占位文字。 */
+export function titleOf(session: Pick<Session, "title"> | null | undefined): string {
+  return session?.title || "新会话";
+}
+
 export const VENDOR_NAME: Record<ProviderKind, string> = {
   cursor: "Cursor",
   agy: "Antigravity",

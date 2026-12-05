@@ -5,6 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, PhaseTag, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
+import { titleOf } from "../../state/format";
 import { addHub } from "../../state/hubActions";
 import { useSession } from "../../state/selectors";
 import { toast } from "../../state/store";
@@ -41,7 +42,7 @@ export function RosterDialog(props: { sessionId: string }) {
         </>
       }
     >
-      <div className={styles.label}>{session?.title ?? ""}</div>
+      <div className={styles.label}>{titleOf(session)}</div>
       <RosterEditor />
     </Dialog>
   );
