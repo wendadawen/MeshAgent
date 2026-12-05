@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind, SlashCommand};
+use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::process::{find_binary, first_non_empty_line, run_short};
@@ -72,27 +72,6 @@ impl SessionDriver for ClaudeDriver {
         let bin = find_claude_bin()?;
         let (handle, rx) = session::ClaudeSession::open(bin, spec)?;
         Ok((Box::new(handle), rx))
-    }
-
-    fn slash_commands(&self) -> Vec<SlashCommand> {
-        vec![
-            SlashCommand {
-                name: "/compact".into(),
-                description: "压缩当前会话上下文".into(),
-            },
-            SlashCommand {
-                name: "/clear".into(),
-                description: "清空当前对话上下文".into(),
-            },
-            SlashCommand {
-                name: "/model".into(),
-                description: "查看或切换模型".into(),
-            },
-            SlashCommand {
-                name: "/help".into(),
-                description: "显示可用斜杠命令".into(),
-            },
-        ]
     }
 }
 

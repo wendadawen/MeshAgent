@@ -22,9 +22,14 @@ export type {
   QueuedMessage,
   Session,
   SessionStatus,
-  SlashCommand,
   TurnUsage,
 } from "../protocol";
+
+/** 斜杠命令（全部由界面自己执行，不经过 Hub）。 */
+export interface SlashCommand {
+  name: string;
+  description: string;
+}
 
 export interface ToolPart {
   kind: "tool";

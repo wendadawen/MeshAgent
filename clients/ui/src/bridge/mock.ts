@@ -163,16 +163,6 @@ export function createMockBridge(): ClientBridge {
         const events = history.filter((e) => e.session_id === s.id);
         return { type: "session_detail", session: { ...s }, events, queue: [...(queues.get(s.id) ?? [])], pending_approvals: [], pending_questions: [] };
       }
-      case "list_slash_commands":
-        return {
-          type: "slash_commands",
-          commands: [
-            { name: "/compact", description: "压缩上下文" },
-            { name: "/clear", description: "清空会话" },
-            { name: "/model", description: "切换模型" },
-            { name: "/help", description: "命令列表" },
-          ],
-        };
       case "create_session": {
         const info = PROVIDERS.find((p) => p.kind === command.provider);
         const model = command.model ?? info?.default_model ?? "default";

@@ -4,7 +4,7 @@ import type { HubEntry } from "../bridge/interface";
 import { isOnThisMachine } from "./connection";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
-import type { ModelInfo, ProviderInfo, ProviderKind, QueuedMessage, Session, SlashCommand, Timeline } from "./types";
+import type { ModelInfo, ProviderInfo, ProviderKind, QueuedMessage, Session, Timeline } from "./types";
 
 export interface HubStatus {
   current: HubEntry | undefined;
@@ -39,7 +39,6 @@ export function useHubStatus(): HubStatus {
 
 const NO_MODELS: ModelInfo[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
-const NO_SLASH: SlashCommand[] = [];
 
 export function useActiveSession(): Session | null {
   return useMesh((s) => s.sessions.find((x) => x.id === s.activeId) ?? null);
@@ -63,10 +62,6 @@ export function useTimeline(sessionId: string | null): Timeline {
 
 export function useQueue(sessionId: string | null): QueuedMessage[] {
   return useMesh((s) => (sessionId ? (s.queues[sessionId] ?? NO_QUEUE) : NO_QUEUE));
-}
-
-export function useSlash(sessionId: string | null): SlashCommand[] {
-  return useMesh((s) => (sessionId ? (s.slash[sessionId] ?? NO_SLASH) : NO_SLASH));
 }
 
 export function isBusy(session: Session | null): boolean {

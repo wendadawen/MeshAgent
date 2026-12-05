@@ -12,7 +12,6 @@ import type {
   ProviderInfo,
   QueuedMessage,
   Session,
-  SlashCommand,
   Timeline,
   Toast,
   ToastIcon,
@@ -44,7 +43,6 @@ export interface MeshState {
   runStartedAt: Record<string, number>;
   /** 只为打开过的会话维护时间线。 */
   timelines: Record<string, Timeline>;
-  slash: Record<string, SlashCommand[]>;
   drafts: Record<string, Draft>;
   panels: Record<string, PanelState>;
   dialog: Dialog | null;
@@ -79,7 +77,6 @@ export const useMesh = create<MeshState>()(() => ({
   queues: {},
   runStartedAt: {},
   timelines: {},
-  slash: {},
   drafts: {},
   panels: {},
   dialog: null,

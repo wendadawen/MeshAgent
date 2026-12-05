@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind, SlashCommand};
+use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::acp::{AcpAdapter, AcpDriver};
@@ -57,10 +57,6 @@ impl SessionDriver for AgyDriver {
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         self.0.open(spec).await
-    }
-
-    fn slash_commands(&self) -> Vec<SlashCommand> {
-        self.0.slash_commands()
     }
 }
 

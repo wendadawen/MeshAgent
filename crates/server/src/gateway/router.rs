@@ -216,12 +216,6 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
-        Command::ListSlashCommands { session_id } => {
-            match state.sessions.list_slash_commands(&session_id).await {
-                Ok(commands) => ok(Reply::SlashCommands { commands }),
-                Err(error) => fail(error),
-            }
-        }
         Command::EventsSince { since_seq, limit } => {
             let limit = limit.unwrap_or(DEFAULT_CATCHUP_LIMIT);
             match state.store.list_events_since(since_seq, limit).await {

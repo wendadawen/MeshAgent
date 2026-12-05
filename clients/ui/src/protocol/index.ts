@@ -30,5 +30,4 @@ export type { ServerInfo } from "./generated/ServerInfo";
 export type { HubSettings } from "./generated/HubSettings";
 export type { Session } from "./generated/Session";
 export type { SessionStatus } from "./generated/SessionStatus";
-export type { SlashCommand } from "./generated/SlashCommand";
 export type { TurnUsage } from "./generated/TurnUsage";

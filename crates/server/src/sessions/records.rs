@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use mesh_protocol::{Event, PermissionMode, ProviderKind, Session, SessionStatus, SlashCommand};
+use mesh_protocol::{Event, PermissionMode, ProviderKind, Session, SessionStatus};
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
@@ -365,16 +365,5 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
         reset_context(&self.engine, &live).await
-    }
-
-    pub async fn list_slash_commands(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<SlashCommand>, SessionError> {
-        let session = self.load_session(session_id).await?;
-        let driver = self.engine.providers.get(session.provider).ok_or_else(|| {
-            SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
-        })?;
-        Ok(driver.slash_commands())
     }
 }

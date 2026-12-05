@@ -239,14 +239,6 @@ pub struct TurnUsage {
     pub total_tokens: u64,
 }
 
-/// 会话支持的斜杠命令描述。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct SlashCommand {
-    pub name: String,
-    pub description: String,
-}
-
 /// 目录选择与文件列表条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
