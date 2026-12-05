@@ -1,0 +1,276 @@
+//! ACP 常驻连接管理：握手初始化、会话加载/新建、模型同步与入站事件/审批分派。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use mesh_protocol::{ApprovalDecision, ExternalMcpServer, PermissionMode};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::acp::AcpAdapter;
+use crate::acp::map::{
+    AcpModel, cancelled_outcome, map_mcp_servers, map_session_update, parse_available_models,
+    parse_permission_request, permission_outcome,
+};
+use crate::process::utf8_path;
+use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
+use crate::stdio::ndjson::NdjsonChannel;
+use crate::traits::{DriverEvent, ProviderError};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(20);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) struct PendingApproval {
+    pub rpc: Arc<JsonRpcClient>,
+    pub rpc_id: Value,
+    pub allow_option_id: Option<String>,
+    pub deny_option_id: Option<String>,
+}
+
+pub(super) struct LiveConn {
+    pub rpc: Arc<JsonRpcClient>,
+    pub session_id: String,
+    available_models: Vec<AcpModel>,
+    applied_model: Mutex<Option<String>>,
+}
+
+pub(super) struct AcpState<A: AcpAdapter> {
+    pub adapter: Arc<A>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub mcp_servers: Vec<ExternalMcpServer>,
+    pub events: mpsc::UnboundedSender<DriverEvent>,
+    pub external_id: Mutex<Option<String>>,
+    pub desired_model: Mutex<String>,
+    pub permission: Mutex<PermissionMode>,
+    pub conn: Mutex<Option<Arc<LiveConn>>>,
+    pub approvals: Mutex<HashMap<String, PendingApproval>>,
+    pub turn_active: AtomicBool,
+    pub forward_updates: AtomicBool,
+    pub cancelled: AtomicBool,
+    pub stopped: AtomicBool,
+}
+
+impl<A: AcpAdapter> AcpState<A> {
+    /// 确保常驻 ACP 子进程存活且会话已就绪；若意外退出则自动拉起并 `session/load` 恢复。
+    pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveConn>, ProviderError> {
+        let mut guard = self.conn.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
+        if let Some(existing) = guard.as_ref()
+            && !existing.rpc.is_closed()
+        {
+            return Ok(Arc::clone(existing));
+        }
+
+        let (bin, args) = self.adapter.launch_command()?;
+        let cwd_text = utf8_path(&self.cwd)?;
+        let (channel, raw_rx) = NdjsonChannel::spawn(&bin, &args, &self.cwd, &self.env)?;
+        let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
+        let rpc = Arc::new(rpc);
+
+        let state_for_inbound = Arc::clone(self);
+        let rpc_for_inbound = Arc::clone(&rpc);
+        tokio::spawn(async move {
+            pump_inbound(state_for_inbound, rpc_for_inbound, inbound_rx).await;
+        });
+
+        let init = rpc
+            .call(
+                "initialize",
+                json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+                Some(INIT_TIMEOUT),
+            )
+            .await;
+        if let Err(err) = init {
+            rpc.shutdown().await;
+            return Err(err);
+        }
+
+        let mcp_json = map_mcp_servers(&self.mcp_servers);
+        let saved_id = self.external_id.lock().await.clone();
+        let opened = open_or_load_session(&rpc, saved_id, &cwd_text, &mcp_json).await;
+        let (session_id, session_res) = match opened {
+            Ok(pair) => pair,
+            Err(err) => {
+                rpc.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let mut ext_guard = self.external_id.lock().await;
+        let changed = ext_guard.as_deref() != Some(session_id.as_str());
+        *ext_guard = Some(session_id.clone());
+        drop(ext_guard);
+        if changed {
+            let _ = self.events.send(DriverEvent::ExternalId {
+                external_id: session_id.clone(),
+            });
+        }
+
+        let current_model = session_res
+            .get("models")
+            .and_then(|m| m.get("currentModelId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let live = Arc::new(LiveConn {
+            rpc,
+            session_id,
+            available_models: parse_available_models(&session_res),
+            applied_model: Mutex::new(current_model),
+        });
+        self.sync_model(&live).await;
+        *guard = Some(Arc::clone(&live));
+        Ok(live)
+    }
+
+    pub(super) async fn sync_model(&self, live: &LiveConn) {
+        let requested = self.desired_model.lock().await.clone();
+        if requested.trim().is_empty() {
+            return;
+        }
+        let Some(resolved) = self.adapter.resolve_model(&requested, &live.available_models) else {
+            return;
+        };
+        let mut applied = live.applied_model.lock().await;
+        if applied.as_deref() == Some(resolved.as_str()) {
+            return;
+        }
+        match live
+            .rpc
+            .call(
+                "session/set_model",
+                json!({ "sessionId": live.session_id, "modelId": resolved }),
+                Some(CONTROL_TIMEOUT),
+            )
+            .await
+        {
+            Ok(_) => *applied = Some(resolved),
+            Err(err) => warn!("ACP 切换模型 `{requested}` 失败，沿用默认模型: {err}"),
+        }
+    }
+
+    pub(super) async fn cancel_pending_approvals(&self) {
+        let entries: Vec<PendingApproval> = {
+            let mut map = self.approvals.lock().await;
+            map.drain().map(|(_, item)| item).collect()
+        };
+        for item in entries {
+            let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
+        }
+    }
+}
+
+async fn open_or_load_session(
+    rpc: &JsonRpcClient,
+    saved_id: Option<String>,
+    cwd: &str,
+    mcp_json: &Value,
+) -> Result<(String, Value), ProviderError> {
+    if let Some(existing_id) = saved_id {
+        match rpc
+            .call(
+                "session/load",
+                json!({ "sessionId": existing_id, "cwd": cwd, "mcpServers": mcp_json }),
+                Some(SESSION_TIMEOUT),
+            )
+            .await
+        {
+            Ok(res) => return Ok((existing_id, res)),
+            Err(err) => warn!("ACP session/load 失败，回退新建会话: {err}"),
+        }
+    }
+    let res = rpc
+        .call(
+            "session/new",
+            json!({ "cwd": cwd, "mcpServers": mcp_json }),
+            Some(SESSION_TIMEOUT),
+        )
+        .await?;
+    let sid = res
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
+        .to_string();
+    Ok((sid, res))
+}
+
+async fn pump_inbound<A: AcpAdapter>(
+    state: Arc<AcpState<A>>,
+    rpc: Arc<JsonRpcClient>,
+    mut rx: mpsc::UnboundedReceiver<RpcInbound>,
+) {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            RpcInbound::Notification { method, params } if method == "session/update" => {
+                // 仅在活跃轮次中转发，避免 `session/load` 重放历史造成重复落库。
+                if !state.forward_updates.load(Ordering::SeqCst) {
+                    continue;
+                }
+                for event in map_session_update(&params) {
+                    let _ = state.events.send(event);
+                }
+            }
+            RpcInbound::Request { id, method, params }
+                if method == "session/request_permission" =>
+            {
+                handle_permission(&state, &rpc, id, &params).await;
+            }
+            RpcInbound::Request { id, method, .. } => {
+                let _ = rpc
+                    .reply_error(id, -32601, &format!("客户端未实现方法: {method}"))
+                    .await;
+            }
+            RpcInbound::Closed { stderr } => {
+                if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
+                    warn!("ACP 常驻进程退出，stderr: {stderr}");
+                }
+                state.cancel_pending_approvals().await;
+                break;
+            }
+            RpcInbound::Notification { .. } => {}
+        }
+    }
+}
+
+async fn handle_permission<A: AcpAdapter>(
+    state: &AcpState<A>,
+    rpc: &Arc<JsonRpcClient>,
+    rpc_id: Value,
+    params: &Value,
+) {
+    let parsed = parse_permission_request(params);
+    if *state.permission.lock().await == PermissionMode::Auto {
+        let outcome = permission_outcome(
+            ApprovalDecision::Allow,
+            parsed.allow_option_id.as_deref(),
+            parsed.deny_option_id.as_deref(),
+        );
+        let _ = rpc.reply_ok(rpc_id, outcome).await;
+        return;
+    }
+    let approval_id = Uuid::new_v4().to_string();
+    state.approvals.lock().await.insert(
+        approval_id.clone(),
+        PendingApproval {
+            rpc: Arc::clone(rpc),
+            rpc_id,
+            allow_option_id: parsed.allow_option_id,
+            deny_option_id: parsed.deny_option_id,
+        },
+    );
+    let _ = state.events.send(DriverEvent::ApprovalRequested {
+        approval_id,
+        tool_name: parsed.tool_name,
+        summary: parsed.summary,
+        detail: parsed.detail,
+    });
+}
