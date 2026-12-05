@@ -1,0 +1,109 @@
+// 消息流：时间分隔、用户消息、助手回答、注记与错误；没有消息时显示空会话页。
+
+import { memo } from "react";
+import { Icon, VendorMark } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
+import { clock, dayLabel, fullTime, modelLabel, sessionDir, tailPath, VENDOR_NAME } from "../../state/format";
+import { useModels, useTimeline } from "../../state/selectors";
+import type { Entry, ModelInfo, Session } from "../../state/types";
+import { copyText, fillComposer, openLightbox } from "../../state/ui";
+import { useNow } from "../hooks";
+import { TurnView } from "./TurnView";
+import styles from "./Flow.module.css";
+
+const DIVIDER_GAP = 30 * 60_000;
+const SUGGESTIONS = [
+  "梳理一下这个项目的目录结构与模块职责",
+  "跑一遍测试，告诉我哪些用例失败",
+  "找出最近改动里潜在的回归风险",
+  "为核心模块补充单元测试",
+];
+
+export function Flow(props: { session: Session }) {
+  const { session } = props;
+  const timeline = useTimeline(session.id);
+  const models = useModels(session.provider);
+  const now = useNow(60_000);
+  const entries = timeline.entries;
+  if (entries.length === 0) return <EmptyChat session={session} models={models} />;
+  const last = entries.length - 1;
+  return (
+    <>
+      {entries.map((entry, i) => {
+        const prev = entries[i - 1];
+        const divider = !prev || entry.ts - prev.ts >= DIVIDER_GAP;
+        return (
+          <div key={entry.key}>
+            {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
+            <EntryView sessionId={session.id} entry={entry} models={models} isLast={i === last} />
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+const EntryView = memo(function EntryView(props: { sessionId: string; entry: Entry; models: ModelInfo[]; isLast: boolean }) {
+  const { entry } = props;
+  switch (entry.kind) {
+    case "user":
+      return (
+        <div className={styles.user}>
+          {entry.images.length > 0 ? (
+            <div className={styles.atts}>
+              {entry.images.map((img, i) => {
+                const src = `data:${img.mime_type};base64,${img.data_base64}`;
+                return (
+                  <button key={`${img.name}${i}`} type="button" className={styles.att} title={img.name} onClick={() => openLightbox(src)}>
+                    <img className={styles.attThumb} src={src} alt="" />
+                    <span className={styles.attName}>{img.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+          {entry.text ? <div className={styles.bubble}>{entry.text}</div> : null}
+          <div className={styles.umeta}>
+            <span title={fullTime(entry.ts)}>{clock(entry.ts)}</span>
+            {entry.text ? (
+              <IconButton size="sm" title="复制" onClick={() => copyText(entry.text)}>
+                <Icon name="copy" size={12} />
+              </IconButton>
+            ) : null}
+          </div>
+        </div>
+      );
+    case "turn":
+      return <TurnView sessionId={props.sessionId} turn={entry} isLast={props.isLast} />;
+    case "model":
+      return <div className={styles.note}>模型切换为 {modelLabel(props.models, entry.model, entry.effort, entry.fast)}</div>;
+    case "note":
+      return <div className={styles.note}>{entry.text}</div>;
+    case "error":
+      return <div className={styles.error}>{entry.text}</div>;
+  }
+});
+
+function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
+  const { session } = props;
+  const dir = sessionDir(session);
+  return (
+    <div className={styles.empty}>
+      <VendorMark kind={session.provider} size="hero" />
+      <h2>{VENDOR_NAME[session.provider]}</h2>
+      <div className={styles.emptyMeta}>
+        <span title={dir}>{tailPath(dir)}</span>
+        <span>本机登录</span>
+        <span>{modelLabel(props.models, session.model, session.effort, session.fast)}</span>
+        <span>{session.permission === "ask" ? "需审批" : "全自动"}</span>
+      </div>
+      <div className={styles.sugg}>
+        {SUGGESTIONS.map((text) => (
+          <button key={text} type="button" onClick={() => fillComposer(session.id, text)}>
+            {text}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
