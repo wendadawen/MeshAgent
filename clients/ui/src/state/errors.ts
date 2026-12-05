@@ -32,8 +32,8 @@ const TEXT: Record<ErrorCode, string> = {
   unknown: "操作失败",
 };
 
-/** 当前 Hub 的连接类错误只体现在横幅与侧栏状态里，不弹提示。 */
-const SILENT: ReadonlySet<ErrorCode> = new Set(["disconnected", "timeout", "transport"]);
+/** 当前 Hub 的连接类错误（含 Hub 拒绝连接的原因）只体现在横幅与侧栏状态里，不弹提示。 */
+const SILENT: ReadonlySet<ErrorCode> = new Set(["disconnected", "timeout", "transport", "protocol_mismatch", "unauthorized"]);
 
 function isErrorPayload(value: unknown): value is ErrorPayload {
   if (typeof value !== "object" || value === null || !("code" in value) || !("detail" in value)) return false;
