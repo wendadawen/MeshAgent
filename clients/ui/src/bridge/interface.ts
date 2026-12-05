@@ -66,4 +66,6 @@ export interface ClientBridge {
   localHubStatus(): Promise<LocalHubStatus>;
   /** 启动同机 Hub 并等到可连接（仅 canStartLocalHub 为真时可用）。 */
   startLocalHub(): Promise<void>;
+  /** 弹出系统通知（仅 canNativeNotify 为真时可用）。 */
+  notify(title: string, body: string): Promise<void>;
 }

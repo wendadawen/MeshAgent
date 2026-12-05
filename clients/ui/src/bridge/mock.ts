@@ -109,7 +109,7 @@ export function createMockBridge(): ClientBridge {
       turn_id: turnId,
       ok: !run.stopped,
       interrupted: run.stopped,
-      error: run.stopped ? "已打断" : null,
+      error: null,
       duration_ms: Date.now() - started,
       wait_ms: 0,
       model: s ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ") : null,
@@ -257,5 +257,6 @@ export function createMockBridge(): ClientBridge {
     },
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
+    notify: async () => undefined,
   };
 }

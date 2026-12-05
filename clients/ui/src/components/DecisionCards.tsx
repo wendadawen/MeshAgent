@@ -38,7 +38,7 @@ export function ApprovalCard(props: {
           </span>
         )}
       </div>
-      <pre className={styles.cmd}>{props.command}</pre>
+      {props.command ? <pre className={styles.cmd}>{props.command}</pre> : null}
       {props.reason ? <div className={styles.reason}>{props.reason}</div> : null}
       {pending ? (
         <div className={styles.actions}>

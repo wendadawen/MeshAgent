@@ -49,5 +49,6 @@ export function createTauriBridge(): ClientBridge {
     },
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
+    notify: (title, body) => invoke("mesh_notify", { title, body }),
   };
 }

@@ -3,6 +3,7 @@
 import type {
   ApprovalDecision,
   DecisionActor,
+  ErrorPayload,
   ImageAttachment,
   QuestionOption,
   TurnUsage,
@@ -82,7 +83,7 @@ export interface TurnEntry {
   ts: number;
   parts: Part[];
   state: TurnState;
-  error: string | null;
+  error: ErrorPayload | null;
   finishedAt: number | null;
   durationMs: number;
   waitMs: number;
@@ -98,7 +99,7 @@ export type Entry =
   | TurnEntry
   | { kind: "model"; key: string; ts: number; model: string; effort: string | null; fast: boolean }
   | { kind: "note"; key: string; ts: number; text: string }
-  | { kind: "error"; key: string; ts: number; text: string };
+  | { kind: "error"; key: string; ts: number; error: ErrorPayload };
 
 export interface Timeline {
   entries: Entry[];
@@ -116,6 +117,15 @@ export interface Draft {
 }
 
 export type ToastIcon = "check" | "copy" | "alert" | "monitor";
+
+/** 值得提醒用户的会话动静；由连接层决定弹应用内提示还是系统通知。 */
+export interface Alert {
+  title: string;
+  kind: "done" | "failed" | "approval" | "question";
+  error: ErrorPayload | null;
+  /** 用户此刻没在看这个会话。 */
+  away: boolean;
+}
 
 export interface Toast {
   id: number;

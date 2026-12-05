@@ -145,6 +145,12 @@ pub async fn mesh_local_hub_status(
 }
 
 #[tauri::command]
+pub async fn mesh_notify(title: String, body: String) -> CommandResult<()> {
+    crate::notify::notify(&title, &body);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResult<()> {
     state
         .local_hub

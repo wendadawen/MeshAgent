@@ -6,6 +6,7 @@ import type { EventEnvelope } from "../protocol";
 import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
 import type {
+  Alert,
   LinkInfo,
   Draft,
   NarrowView,
@@ -113,9 +114,10 @@ function upsert(list: Session[], session: Session): Session[] {
 /** 正在加载历史的会话：先缓存期间到达的实时事件，历史到齐后再补上。 */
 export const loadingBuffers = new Map<string, EventEnvelope[]>();
 
-export function ingest(batch: EventEnvelope[]) {
-  if (batch.length === 0) return;
-  const notes: { text: string; icon: ToastIcon }[] = [];
+/** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
+export function ingest(batch: EventEnvelope[]): Alert[] {
+  const alerts: Alert[] = [];
+  if (batch.length === 0) return alerts;
   useMesh.setState((s) => {
     let { sessions, unread, queues, runStartedAt, timelines, lastSeq } = s;
     for (const env of batch) {
@@ -140,17 +142,17 @@ export function ingest(batch: EventEnvelope[]) {
       } else if (ev.type === "turn_finished") {
         const { [sid]: _done, ...rest } = runStartedAt;
         runStartedAt = rest;
-        if (away && !ev.interrupted) {
-          unread = { ...unread, [sid]: true };
-          notes.push(ev.ok ? { text: `「${title}」已完成`, icon: "check" } : { text: `「${title}」出错`, icon: "alert" });
+        if (!ev.interrupted) {
+          if (away) unread = { ...unread, [sid]: true };
+          alerts.push({ title, kind: ev.ok ? "done" : "failed", error: ev.error, away });
         }
-      } else if (away && ev.type === "approval_requested") {
-        notes.push({ text: `「${title}」等待审批`, icon: "alert" });
-      } else if (away && ev.type === "question_requested") {
-        notes.push({ text: `「${title}」等待回答`, icon: "alert" });
+      } else if (ev.type === "approval_requested") {
+        alerts.push({ title, kind: "approval", error: null, away });
+      } else if (ev.type === "question_requested") {
+        alerts.push({ title, kind: "question", error: null, away });
       }
     }
     return { sessions, unread, queues, runStartedAt, timelines, lastSeq };
   });
-  for (const n of notes) toast(n.text, n.icon);
+  return alerts;
 }

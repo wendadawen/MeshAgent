@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ApprovalRequest, Event, NoticeLevel, QuestionOption, QuestionRequest, SessionStatus, TurnUsage,
+    ApprovalRequest, ErrorCode, ErrorPayload, Event, QuestionOption, QuestionRequest,
+    SessionStatus, TurnUsage,
 };
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
@@ -166,26 +167,6 @@ async fn relay(engine: &Engine, live: &LiveSession, event: Event) -> Result<(), 
     Ok(())
 }
 
-async fn publish_notice(
-    engine: &Engine,
-    session_id: &str,
-    title: &str,
-    body: String,
-    level: NoticeLevel,
-) -> Result<(), SessionError> {
-    engine::publish(
-        engine,
-        Some(session_id),
-        Event::Notice {
-            title: title.to_owned(),
-            body,
-            level,
-        },
-    )
-    .await?;
-    Ok(())
-}
-
 async fn apply_external_id(
     engine: &Engine,
     live: &LiveSession,
@@ -214,8 +195,8 @@ async fn on_approval(
         let request = ApprovalRequest {
             id: approval_id,
             session_id: state.session.id.clone(),
-            tool_name: tool_name.clone(),
-            summary: summary.clone(),
+            tool_name,
+            summary,
             detail,
             created_at: now_ms(),
         };
@@ -228,14 +209,6 @@ async fn on_approval(
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();
     engine::publish(engine, Some(&session_id), Event::ApprovalRequested { request }).await?;
-    publish_notice(
-        engine,
-        &session_id,
-        "需要审批",
-        format!("工具 {tool_name} 等待确认：{summary}"),
-        NoticeLevel::ActionRequired,
-    )
-    .await?;
     publish_session(engine, &session).await
 }
 
@@ -251,7 +224,7 @@ async fn on_question(
         let request = QuestionRequest {
             id: question_id,
             session_id: state.session.id.clone(),
-            prompt: prompt.clone(),
+            prompt,
             options,
             created_at: now_ms(),
         };
@@ -264,7 +237,6 @@ async fn on_question(
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();
     engine::publish(engine, Some(&session_id), Event::QuestionRequested { request }).await?;
-    publish_notice(engine, &session_id, "等待回答", prompt, NoticeLevel::ActionRequired).await?;
     publish_session(engine, &session).await
 }
 
@@ -297,9 +269,10 @@ async fn on_turn_finished(
     live: &LiveSession,
     ok: bool,
     interrupted: bool,
-    error: Option<String>,
+    error: Option<ErrorPayload>,
     usage: Option<TurnUsage>,
 ) -> Result<(), SessionError> {
+    let error = (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
     let (session, turn_id, duration_ms, wait_ms, next, queue) = {
         let mut state = live.inner.lock().await;
         state.pending.clear();
@@ -334,7 +307,7 @@ async fn on_turn_finished(
             turn_id,
             ok,
             interrupted,
-            error: error.clone(),
+            error,
             duration_ms,
             wait_ms,
             model: Some(model_label),
@@ -342,14 +315,6 @@ async fn on_turn_finished(
         },
     )
     .await?;
-    let (title, body, level) = if ok {
-        ("本轮完成", "助手已完成本轮回复".to_owned(), NoticeLevel::Info)
-    } else if interrupted {
-        ("已打断", "本轮已停止".to_owned(), NoticeLevel::Info)
-    } else {
-        ("本轮失败", error.unwrap_or_else(|| "执行失败".to_owned()), NoticeLevel::Error)
-    };
-    publish_notice(engine, &session_id, title, body, level).await?;
     if let Some((text, images)) = next {
         engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
         begin_turn(engine, live, &text, images).await?;
@@ -362,7 +327,7 @@ async fn on_driver_closed(
     live: &LiveSession,
     generation: u64,
 ) -> Result<(), SessionError> {
-    let session = {
+    let (session, turn_id, duration_ms, wait_ms) = {
         let mut state = live.inner.lock().await;
         if state.driver_gen != generation {
             return Ok(());
@@ -373,20 +338,24 @@ async fn on_driver_closed(
         }
         state.pending.clear();
         state.pending_questions.clear();
-        state.turn_id = None;
-        let _ = state.take_turn_timing();
+        let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
+        let (duration_ms, wait_ms) = state.take_turn_timing();
         state.session.status = SessionStatus::Error;
         state.session.updated_at = now_ms();
-        state.session.clone()
+        (state.session.clone(), turn_id, duration_ms, wait_ms)
     };
     engine::persist(engine, &session).await?;
     publish_session(engine, &session).await?;
-    publish_notice(
-        engine,
-        &session.id,
-        "本轮失败",
-        "驱动事件流已结束".into(),
-        NoticeLevel::Error,
-    )
-    .await
+    let finished = Event::TurnFinished {
+        turn_id,
+        ok: false,
+        interrupted: false,
+        error: Some(ErrorCode::AgentExited.into()),
+        duration_ms,
+        wait_ms,
+        model: Some(format_model_label(&session)),
+        usage: None,
+    };
+    engine::publish(engine, Some(&session.id), finished).await?;
+    Ok(())
 }

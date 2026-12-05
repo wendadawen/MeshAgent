@@ -3,20 +3,11 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::error::ErrorPayload;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, QuestionRequest,
     QueuedMessage, Session, TurnUsage,
 };
-
-/// 通知提醒级别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum NoticeLevel {
-    Info,
-    ActionRequired,
-    Error,
-}
 
 /// 带全局单调递增序号的事件信封（客户端断线重连后凭 `seq` 精确补齐不漏消息）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -108,7 +99,8 @@ pub enum Event {
         ok: bool,
         #[serde(default)]
         interrupted: bool,
-        error: Option<String>,
+        /// 失败原因；成功或被打断时为空。
+        error: Option<ErrorPayload>,
         #[serde(default)]
         #[ts(type = "number")]
         duration_ms: u64,
@@ -119,11 +111,5 @@ pub enum Event {
         model: Option<String>,
         #[serde(default)]
         usage: Option<TurnUsage>,
-    },
-    /// 面向桌面与手机 Link 的统一系统通知事件。
-    Notice {
-        title: String,
-        body: String,
-        level: NoticeLevel,
     },
 }

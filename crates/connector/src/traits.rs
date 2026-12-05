@@ -1,13 +1,11 @@
 //! 原生连接引擎抽象接口（7 大交接点之一）。
 //!
-//! 将“连接与续传逻辑”和各操作系统的“Hub 列表与凭证保存”“系统通知”彻底解耦。
+//! 将“连接与续传逻辑”和各操作系统的“Hub 列表与凭证保存”彻底解耦。
 
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use mesh_protocol::{
-    Command, ErrorCode, ErrorPayload, EventEnvelope, NoticeLevel, Reply, ServerInfo,
-};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply, ServerInfo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -154,9 +152,4 @@ pub fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
         Some(existing) => *existing = hub,
         None => hubs.push(hub),
     }
-}
-
-/// 系统通知发送抽象（由桌面端与移动端原生壳各自实现）。
-pub trait Notifier: Send + Sync {
-    fn notify(&self, title: &str, body: &str, level: NoticeLevel, session_id: Option<&str>);
 }

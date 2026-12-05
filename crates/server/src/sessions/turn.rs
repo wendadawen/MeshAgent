@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use mesh_protocol::{Event, ImageAttachment, NoticeLevel, QueuedMessage, Session, SessionStatus};
+use mesh_protocol::{
+    ErrorCode, ErrorPayload, Event, ImageAttachment, QueuedMessage, Session, SessionStatus,
+};
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use uuid::Uuid;
 
@@ -159,7 +161,7 @@ async fn finish_launch(
     let Err(err) = outcome else {
         return Ok(());
     };
-    let message = err.to_string();
+    let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
     let (failed, duration_ms, wait_ms) = {
         let mut state = live.inner.lock().await;
         state.turn_id = None;
@@ -177,21 +179,11 @@ async fn finish_launch(
             turn_id,
             ok: false,
             interrupted: false,
-            error: Some(message.clone()),
+            error: Some(error),
             duration_ms,
             wait_ms,
             model: Some(model_label),
             usage: None,
-        },
-    )
-    .await;
-    let _ = engine::publish(
-        engine,
-        Some(session_id),
-        Event::Notice {
-            title: "执行启动失败".into(),
-            body: message,
-            level: NoticeLevel::Error,
         },
     )
     .await;

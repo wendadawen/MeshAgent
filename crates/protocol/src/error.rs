@@ -38,8 +38,12 @@ pub enum ErrorCode {
     SessionIdle,
     /// 目录或文件不存在。
     PathNotFound,
-    /// Agent 驱动或 CLI 不可用、执行失败。
+    /// Agent 驱动或 CLI 不可用、启动失败。
     ProviderUnavailable,
+    /// 本轮执行失败（CLI 报告的原因见 detail）。
+    TurnFailed,
+    /// Agent 进程在本轮中意外退出。
+    AgentExited,
     /// 参数不合法（正常界面操作不会触发）。
     InvalidInput,
     /// Hub 数据读写失败。

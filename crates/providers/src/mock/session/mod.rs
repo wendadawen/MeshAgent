@@ -106,7 +106,7 @@ impl DriverSession for MockSession {
                 Outcome::Interrupted => Some(DriverEvent::TurnFinished {
                     ok: false,
                     interrupted: true,
-                    error: Some("已打断".into()),
+                    error: None,
                     usage: None,
                 }),
                 Outcome::Closed => None,
@@ -136,11 +136,7 @@ impl DriverSession for MockSession {
         }
     }
 
-    async fn respond_question(
-        &self,
-        question_id: &str,
-        answer: &str,
-    ) -> Result<(), ProviderError> {
+    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
         let mut slot = self.shared.question.lock().await;
         match slot.take() {
             Some((id, tx)) if id == question_id => tx

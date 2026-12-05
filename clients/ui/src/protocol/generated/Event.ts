@@ -2,8 +2,8 @@
 import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalRequest } from "./ApprovalRequest";
 import type { DecisionActor } from "./DecisionActor";
+import type { ErrorPayload } from "./ErrorPayload";
 import type { ImageAttachment } from "./ImageAttachment";
-import type { NoticeLevel } from "./NoticeLevel";
 import type { QuestionRequest } from "./QuestionRequest";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { Session } from "./Session";
@@ -16,4 +16,8 @@ export type Event = { "type": "session_updated", session: Session, } | { "type":
 /**
  * 上下文上限 token 数；0 表示尚未接入。
  */
-limit: number, } | { "type": "turn_finished", turn_id: string, ok: boolean, interrupted: boolean, error: string | null, duration_ms: number, wait_ms: number, model: string | null, usage: TurnUsage | null, } | { "type": "notice", title: string, body: string, level: NoticeLevel, };
+limit: number, } | { "type": "turn_finished", turn_id: string, ok: boolean, interrupted: boolean, 
+/**
+ * 失败原因；成功或被打断时为空。
+ */
+error: ErrorPayload | null, duration_ms: number, wait_ms: number, model: string | null, usage: TurnUsage | null, };

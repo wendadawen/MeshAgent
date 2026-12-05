@@ -3,6 +3,7 @@
 import { memo } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
+import { errorLine } from "../../state/errors";
 import { clock, dayLabel, fullTime, modelLabel, sessionDir, tailPath, VENDOR_NAME } from "../../state/format";
 import { useModels, useTimeline } from "../../state/selectors";
 import type { Entry, ModelInfo, Session } from "../../state/types";
@@ -80,7 +81,7 @@ const EntryView = memo(function EntryView(props: { sessionId: string; entry: Ent
     case "note":
       return <div className={styles.note}>{entry.text}</div>;
     case "error":
-      return <div className={styles.error}>{entry.text}</div>;
+      return <div className={styles.error}>{errorLine(entry.error)}</div>;
   }
 });
 

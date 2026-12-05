@@ -456,7 +456,7 @@ mod tests {
             let _ = self.tx.send(DriverEvent::TurnFinished {
                 ok: false,
                 interrupted: true,
-                error: Some("已打断".into()),
+                error: None,
                 usage: None,
             });
             Ok(())

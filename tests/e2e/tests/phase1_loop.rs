@@ -320,7 +320,7 @@ async fn next_relevant(
         return Err(format!("等待会话 {session_id} 的事件超时"));
     }
     wait_for_event(rx, remaining, |env| {
-        env.session_id.as_deref() == Some(session_id) || matches!(env.event, Event::Notice { .. })
+        env.session_id.as_deref() == Some(session_id)
     })
     .await
 }
@@ -330,7 +330,6 @@ async fn collect_own_turn(
     session_id: &str,
     text: &str,
     timeout_after: Duration,
-    require_notice: bool,
 ) -> Result<Vec<EventEnvelope>, String> {
     let deadline = Instant::now() + timeout_after;
     let mut window = Vec::new();
@@ -352,10 +351,7 @@ async fn collect_own_turn(
             .iter()
             .skip(user_at)
             .any(|item| is_turn_finished(item, session_id));
-        let noticed = window
-            .iter()
-            .any(|item| matches!(item.event, Event::Notice { .. }));
-        if finished && (!require_notice || noticed) {
+        if finished {
             return Ok(window);
         }
     }
@@ -409,7 +405,6 @@ fn ensure_happy_turn(window: &[EventEnvelope]) -> Result<(), String> {
     let mut tool_started = false;
     let mut tool_finished = false;
     let mut context = false;
-    let mut notice = false;
     let mut ok = false;
     for (index, env) in window.iter().enumerate() {
         match &env.event {
@@ -418,7 +413,6 @@ fn ensure_happy_turn(window: &[EventEnvelope]) -> Result<(), String> {
             Event::ToolStarted { .. } => tool_started = true,
             Event::ToolFinished { .. } => tool_finished = true,
             Event::ContextUpdated { .. } => context = true,
-            Event::Notice { .. } => notice = true,
             Event::TurnFinished { ok: turn_ok, .. } => {
                 finished = Some(index);
                 ok = *turn_ok;
@@ -442,9 +436,6 @@ fn ensure_happy_turn(window: &[EventEnvelope]) -> Result<(), String> {
     }
     if !context {
         missing.push("ContextUpdated");
-    }
-    if !notice {
-        missing.push("Notice");
     }
     if !ok {
         missing.push("TurnFinished(ok)");
@@ -685,7 +676,7 @@ async fn verify_daily(
     if queued {
         return Err("切换模型后的消息不应排队".into());
     }
-    let window = collect_own_turn(events, session_id, "探测模型", EVENT_TIMEOUT, false).await?;
+    let window = collect_own_turn(events, session_id, "探测模型", EVENT_TIMEOUT).await?;
     let text = joined_text(&window);
     if !text.contains("[model=mock-pro]") {
         return Err(format!("缺少模型回显: {text}"));
@@ -871,14 +862,8 @@ async fn verify_lifecycle(running: &Running, cwd: &Path) -> Result<(), String> {
     if queued {
         return Err("空闲会话首条消息不应排队".into());
     }
-    let window = collect_own_turn(
-        &mut events,
-        &session_id,
-        "你好 MeshAgent",
-        EVENT_TIMEOUT,
-        true,
-    )
-    .await?;
+    let window =
+        collect_own_turn(&mut events, &session_id, "你好 MeshAgent", EVENT_TIMEOUT).await?;
     ensure_happy_turn(&window)?;
     verify_queue_interrupt(&pool, &mut events, "e2e-admin", &session_id).await?;
     verify_approval(&pool, &mut events, "e2e-admin", &session_id).await?;
@@ -900,7 +885,7 @@ async fn finish_turn1(
     if queued {
         return Err("第 1 轮不应排队".into());
     }
-    collect_own_turn(events, &session_id, "你好 MeshAgent", EVENT_TIMEOUT, false).await?;
+    collect_own_turn(events, &session_id, "你好 MeshAgent", EVENT_TIMEOUT).await?;
     let session = session_from(
         rpc(
             pool,
@@ -978,7 +963,7 @@ async fn verify_turn2(
     if queued {
         return Err("第 2 轮不应排队".into());
     }
-    let live = collect_own_turn(&mut events, session_id, "第二轮", EVENT_TIMEOUT, false).await?;
+    let live = collect_own_turn(&mut events, session_id, "第二轮", EVENT_TIMEOUT).await?;
     let marker = format!("[ext={external_id}]");
     if !joined_text(&live).contains(&marker) {
         return Err(format!("第 2 轮输出缺少 {marker}: {}", joined_text(&live)));

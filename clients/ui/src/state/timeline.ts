@@ -101,8 +101,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return finishTurn(t, env, ev);
     case "session_cleared":
       return { ...EMPTY_TIMELINE, lastSeq: env.seq, context: 0 };
-    case "notice":
-      return ev.level === "error" ? noticeError(t, env, ev.body || ev.title) : t;
     default:
       return t;
   }
@@ -196,7 +194,7 @@ function closeOpen(t: Timeline): Timeline {
 function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: "turn_finished" }>): Timeline {
   const turn = openTurn(t);
   if (!turn || t.open === null) {
-    return ev.error && !ev.interrupted ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, text: ev.error }) : t;
+    return ev.error ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error }) : t;
   }
   const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   if (turn.compactFrom !== null && state === "done") {
@@ -207,7 +205,7 @@ function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: 
     ...turn,
     parts: settlePending(turn.parts),
     state,
-    error: state === "error" ? (ev.error ?? "执行失败") : null,
+    error: state === "error" ? (ev.error ?? { code: "turn_failed", detail: "" }) : null,
     finishedAt: env.ts,
     durationMs: ev.duration_ms ?? 0,
     waitMs: ev.wait_ms ?? 0,
@@ -215,16 +213,4 @@ function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: 
     usage: ev.usage ?? null,
   };
   return { ...replaceAt(t, t.open, finished), open: null };
-}
-
-/** 驱动异常退出时不会再有 turn_finished，只能靠错误通知收尾。 */
-function noticeError(t: Timeline, env: EventEnvelope, text: string): Timeline {
-  const turn = openTurn(t);
-  if (turn && t.open !== null) {
-    const failed: TurnEntry = { ...turn, parts: settlePending(turn.parts), state: "error", error: text, finishedAt: env.ts };
-    return { ...replaceAt(t, t.open, failed), open: null };
-  }
-  const prev = t.entries[t.entries.length - 1];
-  if (prev?.kind === "turn" && prev.state === "error") return t;
-  return push(t, { kind: "error", key: `n${env.seq}`, ts: env.ts, text });
 }

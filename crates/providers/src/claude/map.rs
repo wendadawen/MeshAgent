@@ -134,7 +134,10 @@ impl ClaudeTurnParser {
                 _ => {}
             }
         }
-        if out.iter().any(|e| matches!(e, DriverEvent::TextDelta { .. })) {
+        if out
+            .iter()
+            .any(|e| matches!(e, DriverEvent::TextDelta { .. }))
+        {
             self.streamed_text = true;
         }
         out
@@ -161,7 +164,7 @@ impl ClaudeTurnParser {
             let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
             let output = extract_tool_result_text(block.get("content"))
                 .map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS))
-                .unwrap_or_else(|| if ok { "完成".into() } else { "失败".into() });
+                .unwrap_or_default();
             out.push(DriverEvent::ToolFinished {
                 call_id,
                 ok,
@@ -188,18 +191,17 @@ impl ClaudeTurnParser {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if !is_err && !self.streamed_text && let Some(body) = text {
+        if !is_err
+            && !self.streamed_text
+            && let Some(body) = text
+        {
             self.streamed_text = true;
             out.push(DriverEvent::TextDelta {
                 text: body.to_string(),
             });
         }
         let finish = if is_err {
-            (
-                false,
-                Some(text.unwrap_or("Claude Code 执行失败").to_string()),
-                usage,
-            )
+            (false, text.map(str::to_string), usage)
         } else {
             (true, None, usage)
         };
@@ -307,7 +309,9 @@ mod tests {
             "subtype": "init",
             "session_id": "sid-1"
         }));
-        assert!(matches!(init.as_slice(), [DriverEvent::ExternalId { external_id }] if external_id == "sid-1"));
+        assert!(
+            matches!(init.as_slice(), [DriverEvent::ExternalId { external_id }] if external_id == "sid-1")
+        );
 
         let (text, _) = parser.push(&json!({
             "type": "stream_event",

@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use mesh_protocol::{
-    AccountProfile, ApprovalDecision, ExternalMcpServer, ImageAttachment, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionOption, TurnUsage,
+    AccountProfile, ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment,
+    PermissionMode, ProviderInfo, ProviderKind, QuestionOption, TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -110,7 +110,8 @@ pub enum DriverEvent {
     TurnFinished {
         ok: bool,
         interrupted: bool,
-        error: Option<String>,
+        /// 失败原因（CLI 原话放进 detail）；被打断时为空，缺省由会话层补成 `TurnFailed`。
+        error: Option<ErrorPayload>,
         usage: Option<TurnUsage>,
     },
 }

@@ -3,10 +3,16 @@
 
 import type { ClientBridge, HubConnectionState, HubEntry } from "../bridge/interface";
 import type { Command, EventEnvelope, Reply } from "../protocol";
-import { fail, reportError } from "./errors";
+import { errorText, fail, reportError } from "./errors";
 import { ingest, sortSessions, toast, useMesh } from "./store";
+import type { Alert } from "./types";
 
 const BATCH_MS = 16;
+const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
+  done: "已完成",
+  approval: "等待审批",
+  question: "等待回答",
+};
 let bridge: ClientBridge | null = null;
 let generation = 0;
 
@@ -51,7 +57,7 @@ export function startConnection(b: ClientBridge): () => void {
     if (!timer) {
       timer = window.setTimeout(() => {
         timer = 0;
-        ingest(pending.splice(0));
+        announce(ingest(pending.splice(0)));
       }, BATCH_MS);
     }
   });
@@ -126,6 +132,16 @@ export async function removeHub(hubId: string) {
   const b = requireBridge();
   await b.removeHub(hubId);
   useMesh.setState({ hubs: await b.listHubs() });
+}
+
+/** 窗口在前台时只为没在看的会话弹应用内提示；窗口不在前台时改弹系统通知。 */
+function announce(alerts: Alert[]) {
+  const native = bridge?.capabilities.canNativeNotify && !document.hasFocus() ? bridge : null;
+  for (const alert of alerts) {
+    const text = alert.kind === "failed" ? `出错：${errorText(alert.error ?? fail("turn_failed"))}` : ALERT_TEXT[alert.kind];
+    if (native) void native.notify(alert.title, text).catch(reportError);
+    else if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
+  }
 }
 
 /** 重新查询同机 Hub 是否在运行（Hub 可能被某个 Link 停止或自行退出）。 */
