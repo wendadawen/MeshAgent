@@ -14,12 +14,15 @@ import type {
 const BRIDGE_EVENT_NAME = "mesh://bridge-event";
 
 export function createTauriBridge(): ClientBridge {
+  let listenerReady: Promise<void> = Promise.resolve();
+
   return {
     capabilities: {
       canManageLocalDaemon: true,
       canNativeNotify: true,
     },
     async connect(target: HostTarget): Promise<void> {
+      await listenerReady;
       await invoke("mesh_connect", { target });
     },
     async disconnect(hostId: string): Promise<void> {
@@ -34,7 +37,7 @@ export function createTauriBridge(): ClientBridge {
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let active = true;
       let unlisten: (() => void) | null = null;
-      void listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
+      const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
         if (active) {
           listener(event.payload);
         }
@@ -45,6 +48,7 @@ export function createTauriBridge(): ClientBridge {
           fn();
         }
       });
+      listenerReady = ready;
       return () => {
         active = false;
         if (unlisten) {

@@ -32,7 +32,7 @@ export function AppShell(props: { store: MeshController }) {
       <header className={styles.top}>
         {narrow && chatOpen ? <Button variant="ghost" onClick={() => setChatOpen(false)}>返回</Button> : null}
         <StatusDot tone={link.tone} />
-        <span className={styles.link}>{link.label}</span>
+        <span className={styles.link} title={link.detail}>{link.label}</span>
         <span className={styles.grow} />
         {store.capabilities.canManageLocalDaemon ? (
           <Button variant="secondary" disabled={store.daemonBusy} onClick={() => void store.toggleDaemon()}>
@@ -76,14 +76,14 @@ export function AppShell(props: { store: MeshController }) {
   );
 }
 
-function describeLink(connection: MeshController["connection"]): { tone: StatusTone; label: string } {
+function describeLink(connection: MeshController["connection"]): { tone: StatusTone; label: string; detail?: string } {
   switch (connection.state) {
     case "connected":
       return { tone: "online", label: connection.server.name };
     case "connecting":
       return { tone: "running", label: "连接中" };
     case "reconnecting":
-      return { tone: "error", label: "重连中" };
+      return { tone: "error", label: `重连中（第 ${connection.attempt} 次）`, detail: connection.lastError };
     default:
       return { tone: "offline", label: "未连接" };
   }
