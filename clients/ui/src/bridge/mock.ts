@@ -1,11 +1,9 @@
 // 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、清空、自动标题）模拟四家 Agent。
 
-import type { Command, LinkInfo, Event, EventEnvelope, HubSettings, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
+import type { Command, Event, EventEnvelope, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
 import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
-
-const HUB = "local";
-const SERVER = { node_id: "mock", name: "MacBook Pro", version: "0.1.0", platform: "macos" };
+import { MOCK_HUB_ID as HUB, createMockHub } from "./mockHub";
 
 interface Run {
   stopped: boolean;
@@ -18,13 +16,11 @@ export function createMockBridge(): ClientBridge {
   const history: EventEnvelope[] = [];
   const queues = new Map<string, QueuedMessage[]>();
   const runs = new Map<string, Run>();
-  let links: LinkInfo[] = [{ id: "d1", name: "MacBook Pro（本机）", level: "admin", paired_at: Date.now() - 86_400_000, last_seen_at: Date.now() }];
   let seq = 0;
-  let daemon = true;
-  let hub: HubSettings = { name: SERVER.name, idle_minutes: 15 };
   let connected = false;
 
   const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
+  const hub = createMockHub(() => emit({ kind: "state_changed", hubId: HUB, connection: state() }));
   const push = (sid: string | null, event: Event) => {
     seq += 1;
     const envelope = { seq, ts: Date.now(), session_id: sid, event };
@@ -38,8 +34,12 @@ export function createMockBridge(): ClientBridge {
     Object.assign(s, partial, { updated_at: Date.now() });
     push(id, { type: "session_updated", session: { ...s } });
   };
-  const state = (): HubConnectionState =>
-    connected ? { state: "connected", server: SERVER, latestSeq: seq, latencyMs: 6 } : { state: "disconnected" };
+  /** 连着的 Hub 被停止后，与真实连接引擎一样进入重连，Hub 再次启动后自动恢复。 */
+  const state = (): HubConnectionState => {
+    if (!connected) return { state: "disconnected" };
+    if (!hub.running()) return { state: "reconnecting", attempt: 1, lastError: "连接被拒绝" };
+    return { state: "connected", server: hub.server(), latestSeq: seq, latencyMs: 6 };
+  };
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
   for (const { sessionId, event } of seedEvents()) push(sessionId, event);
@@ -153,11 +153,6 @@ export function createMockBridge(): ClientBridge {
 
   function answer(command: Command): Reply {
     switch (command.type) {
-      case "get_hub_settings":
-        return { type: "hub_settings", ...hub };
-      case "update_hub_settings":
-        hub = { name: command.name?.trim() || hub.name, idle_minutes: command.idle_minutes ?? hub.idle_minutes };
-        return { type: "hub_settings", ...hub };
       case "list_providers":
         return { type: "providers", providers: PROVIDERS };
       case "list_sessions":
@@ -240,20 +235,19 @@ export function createMockBridge(): ClientBridge {
         const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
         return { type: "dirs", current, parent, entries: DIRS[current] ?? [] };
       }
-      case "list_links":
-        return { type: "links", links: [...links] };
-      case "create_pairing_code":
-        return { type: "pairing_code", code: `MESH-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`, expires_at: Date.now() + 300_000 };
-      case "revoke_link":
-        links = links.filter((d) => d.id !== command.link_id);
-        return { type: "ok" };
       default:
         return { type: "ok" };
     }
   }
 
   return {
-    capabilities: { canManageLocalDaemon: true, canNativeNotify: false },
+    capabilities: { canStartLocalHub: true, canNativeNotify: false },
+    listHubs: async () => hub.listHubs(),
+    pairHub: async (code) => hub.pairHub(code),
+    async removeHub(hubId) {
+      connected = false;
+      hub.removeHub(hubId);
+    },
     async connect() {
       connected = true;
       emit({ kind: "state_changed", hubId: HUB, connection: state() });
@@ -262,29 +256,16 @@ export function createMockBridge(): ClientBridge {
       connected = false;
       emit({ kind: "state_changed", hubId: HUB, connection: state() });
     },
-    async getHubState() {
-      return state();
-    },
+    getHubState: async () => state(),
     async invoke(_hubId, command) {
-      return answer(command);
+      if (state().state !== "connected") throw new Error("Hub 未连接");
+      return hub.answer(command) ?? answer(command);
     },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    async localDaemonStatus() {
-      return daemon
-        ? { supported: true, running: true, wsUrl: "ws://127.0.0.1:39771/ws", nodeName: SERVER.name }
-        : { supported: true, running: false, wsUrl: null, nodeName: null };
-    },
-    async startLocalDaemon() {
-      daemon = true;
-      return { hubId: HUB, name: SERVER.name, lanUrls: ["ws://127.0.0.1:39771/ws"], token: "mock" };
-    },
-    async stopLocalDaemon() {
-      daemon = false;
-      connected = false;
-      emit({ kind: "state_changed", hubId: HUB, connection: state() });
-    },
+    localHubStatus: async () => hub.localHubStatus(),
+    startLocalHub: async () => hub.startLocalHub(),
   };
 }

@@ -1,11 +1,11 @@
-// 子会话编组编辑器与弹窗（第 4 期上线前显示空状态），以及添加 Hub 弹窗（第 2 期）。
+// 子会话编组编辑器与弹窗（第 4 期上线前显示空状态），以及用配对码添加 Hub 的弹窗。
 
 import { useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
-import { notYet } from "../../state/hubActions";
+import { addHub, notYet } from "../../state/hubActions";
 import { useSession } from "../../state/selectors";
 import { toast } from "../../state/store";
 import { closeDialog } from "../../state/ui";
@@ -48,9 +48,16 @@ export function RosterDialog(props: { sessionId: string }) {
 
 export function AddHubDialog() {
   const [code, setCode] = useState("");
-  const connect = () => {
-    if (!code.trim()) toast("请输入配对码", "alert");
-    else notYet(2);
+  const [busy, setBusy] = useState(false);
+  const connect = async () => {
+    if (!code.trim()) {
+      toast("请输入配对码", "alert");
+      return;
+    }
+    setBusy(true);
+    const added = await addHub(code);
+    setBusy(false);
+    if (added) closeDialog();
   };
   return (
     <Dialog
@@ -60,7 +67,7 @@ export function AddHubDialog() {
       footer={
         <>
           <Button onClick={closeDialog}>取消</Button>
-          <Button variant="primary" onClick={connect}>
+          <Button variant="primary" disabled={busy} onClick={() => void connect()}>
             连接
           </Button>
         </>
@@ -72,10 +79,10 @@ export function AddHubDialog() {
         autoFocus
         className={styles.full}
         value={code}
-        placeholder="MESH-XXXX-XXXX"
+        placeholder="ma1-…（在该 Hub 的「Hub → Link」里生成）"
         onChange={(e) => setCode(e.target.value)}
         onKeyDown={(e) => {
-          if (isPlainEnter(e)) connect();
+          if (isPlainEnter(e)) void connect();
         }}
       />
     </Dialog>

@@ -69,7 +69,7 @@ export function Composer(props: { session: Session }) {
     }
     if (!hasInput) return;
     if (!connected) {
-      toast(useMesh.getState().daemon.running ? "连接恢复后再发送" : "Hub 服务已停止", "alert");
+      toast("Hub 未连接，连接恢复后再发送", "alert");
       return;
     }
     const text = draft.text.trim();

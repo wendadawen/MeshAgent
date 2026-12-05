@@ -1,6 +1,7 @@
-// Hub 连接：订阅通信桥、本机 Hub 已在运行时直接连接（不自动启动）、连上后拉取会话、厂商与 Hub 设置、断线时复查 Hub 是否在运行。
+// Hub 连接：连接本 Link 保存的 Hub（还没有 Hub 时用同机 Hub 的首次配对码自动配对）、
+// 连上后拉取会话、厂商、Hub 设置与本 Link 身份，断线时复查同机 Hub 是否在运行。
 
-import type { ClientBridge, HubConnectionState } from "../bridge/interface";
+import type { ClientBridge, HubConnectionState, HubEntry } from "../bridge/interface";
 import type { Command, EventEnvelope, Reply } from "../protocol";
 import { ingest, sortSessions, toast, useMesh } from "./store";
 
@@ -19,14 +20,24 @@ export function hasBridge(): boolean {
 }
 
 export function capabilities() {
-  return bridge?.capabilities ?? { canManageLocalDaemon: false, canNativeNotify: false };
+  return bridge?.capabilities ?? { canStartLocalHub: false, canNativeNotify: false };
 }
 
-/** 发送指令到当前 Hub；未连接时直接报错。 */
+/** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
+export function isOnThisMachine(hub: HubEntry | undefined): boolean {
+  return hub?.lanUrls.some((url) => /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(url)) ?? false;
+}
+
+function requireBridge(): ClientBridge {
+  if (!bridge) throw new Error("通信桥未就绪");
+  return bridge;
+}
+
+/** 发送指令到当前 Hub。 */
 export async function invoke(command: Command): Promise<Reply> {
-  const b = bridge;
-  if (!b) throw new Error("通信桥未就绪");
-  return b.invoke(useMesh.getState().hubId, command);
+  const hubId = useMesh.getState().hubId;
+  if (!hubId) throw new Error("还没有添加 Hub");
+  return requireBridge().invoke(hubId, command);
 }
 
 /** 启动连接，返回停止函数（重复启动时旧的一次自动作废）。 */
@@ -59,70 +70,80 @@ export function startConnection(b: ClientBridge): () => void {
 
 async function bootstrap(b: ClientBridge, gen: number) {
   try {
-    const status = await b.localDaemonStatus();
+    await refreshLocalHub();
+    const saved = await b.listHubs();
     if (gen !== generation) return;
-    useMesh.setState({ daemon: status });
-    if (status.supported) {
-      if (status.running) await connectLocal(b, gen);
-    } else if (status.running && status.wsUrl) {
-      const hubId = useMesh.getState().hubId;
-      await b.connect({ hubId, name: status.nodeName ?? "本机 Hub", lanUrls: [status.wsUrl] });
-      if (gen === generation) onConnection(await b.getHubState(hubId));
-    }
+    const hubs = saved.length > 0 ? saved : await adoptLocalHub();
+    if (gen !== generation) return;
+    useMesh.setState({ hubs });
+    if (hubs[0]) await connectHub(hubs[0].hubId);
   } catch (err) {
     if (gen === generation) toast(messageOf(err), "alert");
   }
 }
 
-/** 拉起（或复用）本机 Hub 服务并连接。 */
-export async function connectLocal(b: ClientBridge = requireBridge(), gen = generation) {
-  useMesh.setState({ daemonBusy: true });
-  try {
-    const target = await b.startLocalDaemon();
-    if (gen !== generation) return;
-    useMesh.setState({ hubId: target.hubId });
-    await b.connect(target);
-    const [status, state] = await Promise.all([b.localDaemonStatus(), b.getHubState(target.hubId)]);
-    if (gen !== generation) return;
-    useMesh.setState({ daemon: status });
-    onConnection(state);
-  } finally {
-    useMesh.setState({ daemonBusy: false });
-  }
+/** 本 Link 还没有任何 Hub、而同机 Hub 正在等待首次配对时，用首次配对码把本 Link 配对上。 */
+async function adoptLocalHub(): Promise<HubEntry[]> {
+  const code = useMesh.getState().localHub.pairingCode;
+  if (!code) return [];
+  await requireBridge().pairHub(code);
+  return requireBridge().listHubs();
 }
 
-export async function stopLocal() {
+/** 选中并连接指定 Hub。 */
+export async function connectHub(hubId: string) {
   const b = requireBridge();
-  useMesh.setState({ daemonBusy: true });
+  const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
+  useMesh.setState({ hubId, hubName: entry?.name ?? "Hub" });
+  await b.connect(hubId);
+  onConnection(await b.getHubState(hubId));
+}
+
+/** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则立即重连当前 Hub（不等重连退避）。 */
+export async function startLocalHub() {
+  useMesh.setState({ localHubBusy: true });
   try {
-    await b.stopLocalDaemon();
-    useMesh.setState({ daemon: await b.localDaemonStatus(), connection: { state: "disconnected" } });
+    await requireBridge().startLocalHub();
+    await refreshLocalHub();
+    const { hubs, hubId } = useMesh.getState();
+    if (hubId) {
+      await connectHub(hubId);
+      return;
+    }
+    const adopted = hubs.length > 0 ? hubs : await adoptLocalHub();
+    useMesh.setState({ hubs: adopted });
+    if (adopted[0]) await connectHub(adopted[0].hubId);
   } finally {
-    useMesh.setState({ daemonBusy: false });
+    useMesh.setState({ localHubBusy: false });
   }
 }
 
-function requireBridge(): ClientBridge {
-  if (!bridge) throw new Error("通信桥未就绪");
-  return bridge;
+/** 用配对码添加 Hub；本 Link 还没有当前 Hub 时直接连上它。 */
+export async function pairHub(code: string): Promise<HubEntry> {
+  const b = requireBridge();
+  const entry = await b.pairHub(code);
+  useMesh.setState({ hubs: await b.listHubs() });
+  if (!useMesh.getState().hubId) await connectHub(entry.hubId);
+  return entry;
 }
 
-/** 重新查询本机 Hub 是否在运行（Hub 可能被外部结束或自行退出）。 */
-async function refreshDaemon() {
+export async function removeHub(hubId: string) {
+  const b = requireBridge();
+  await b.removeHub(hubId);
+  useMesh.setState({ hubs: await b.listHubs() });
+}
+
+/** 重新查询同机 Hub 是否在运行（Hub 可能被某个 Link 停止或自行退出）。 */
+async function refreshLocalHub() {
   const b = bridge;
-  if (!b?.capabilities.canManageLocalDaemon) return;
-  try {
-    useMesh.setState({ daemon: await b.localDaemonStatus() });
-  } catch (err) {
-    toast(messageOf(err), "alert");
-  }
+  if (b?.capabilities.canStartLocalHub) useMesh.setState({ localHub: await b.localHubStatus() });
 }
 
 function onConnection(next: HubConnectionState) {
   const prev = useMesh.getState().connection.state;
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
-    void refreshDaemon();
+    refreshLocalHub().catch((err: unknown) => toast(messageOf(err), "alert"));
     return;
   }
   useMesh.setState({ hubName: next.server.name });
@@ -135,12 +156,13 @@ function onConnection(next: HubConnectionState) {
   if (prev !== "connected") void refreshHub();
 }
 
-/** 连上 Hub 后拉取会话、厂商与 Hub 设置；三者互不牵连，某一项失败只提示一次。 */
+/** 连上 Hub 后拉取会话、厂商、Hub 设置与本 Link 身份；各项互不牵连，某一项失败只提示一次。 */
 async function refreshHub() {
-  const [list, prov, settings] = await Promise.allSettled([
+  const [list, prov, settings, link] = await Promise.allSettled([
     invoke({ type: "list_sessions", include_archived: true, query: null }),
     invoke({ type: "list_providers" }),
     invoke({ type: "get_hub_settings" }),
+    invoke({ type: "current_link" }),
   ]);
   if (list.status === "fulfilled" && list.value.type === "sessions") {
     const sessions = sortSessions(list.value.sessions);
@@ -153,6 +175,10 @@ async function refreshHub() {
   if (settings.status === "fulfilled" && settings.value.type === "hub_settings") {
     useMesh.setState({ hubName: settings.value.name, idleMinutes: settings.value.idle_minutes });
   }
-  const failed = [list, prov, settings].find((r) => r.status === "rejected");
+  if (link.status === "fulfilled" && link.value.type === "link") {
+    const { type: _, ...currentLink } = link.value;
+    useMesh.setState({ currentLink });
+  }
+  const failed = [list, prov, settings, link].find((r) => r.status === "rejected");
   if (failed?.status === "rejected") toast(messageOf(failed.reason), "alert");
 }

@@ -1,7 +1,7 @@
 // Hub 数据与界面状态的唯一仓库，以及把实时事件批量合并进仓库的入口。
 
 import { create } from "zustand";
-import type { HubConnectionState, LocalDaemonStatus } from "../bridge/interface";
+import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
 import type { EventEnvelope } from "../protocol";
 import { applyEvent } from "./timeline";
 import type {
@@ -19,14 +19,20 @@ import type {
 } from "./types";
 
 export interface MeshState {
-  hubId: string;
+  /** 本 Link 保存的 Hub（按添加顺序）。 */
+  hubs: HubEntry[];
+  /** 当前所选 Hub；还没有任何 Hub 时为 null。 */
+  hubId: string | null;
   connection: HubConnectionState;
-  /** 最近一次连上的 Hub 名称（断线后仍保留，用于横幅与侧栏）。 */
+  /** 当前 Hub 的名称（连上后以 Hub 设置为准，断线后仍保留）。 */
   hubName: string;
   /** Hub 空闲休眠分钟数（0 表示不休眠），连上并拉取设置前为 null。 */
   idleMinutes: number | null;
-  daemon: LocalDaemonStatus;
-  daemonBusy: boolean;
+  /** 同机 Hub 状态（只有能在本机启动 Hub 的平台才有意义）。 */
+  localHub: LocalHubStatus;
+  localHubBusy: boolean;
+  /** 本 Link 在当前 Hub 上的身份。 */
+  currentLink: LinkInfo | null;
   providers: ProviderInfo[];
   links: LinkInfo[];
   sessions: Session[];
@@ -55,12 +61,14 @@ export type Dialog =
   | { kind: "addHub" };
 
 export const useMesh = create<MeshState>()(() => ({
-  hubId: "local",
+  hubs: [],
+  hubId: null,
   connection: { state: "disconnected" },
   hubName: "Hub",
   idleMinutes: null,
-  daemon: { supported: false, running: false, wsUrl: null, nodeName: null },
-  daemonBusy: false,
+  localHub: { supported: false, running: false, pairingCode: null },
+  localHubBusy: false,
+  currentLink: null,
   providers: [],
   links: [],
   sessions: [],

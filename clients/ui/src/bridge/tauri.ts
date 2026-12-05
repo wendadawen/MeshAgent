@@ -3,13 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Command, Reply } from "../protocol";
-import type {
-  BridgeEvent,
-  ClientBridge,
-  HubConnectionState,
-  HubTarget,
-  LocalDaemonStatus,
-} from "./interface";
+import type { BridgeEvent, ClientBridge, HubConnectionState, HubEntry, LocalHubStatus } from "./interface";
 
 const BRIDGE_EVENT_NAME = "mesh://bridge-event";
 
@@ -18,22 +12,19 @@ export function createTauriBridge(): ClientBridge {
 
   return {
     capabilities: {
-      canManageLocalDaemon: true,
+      canStartLocalHub: true,
       canNativeNotify: true,
     },
-    async connect(target: HubTarget): Promise<void> {
+    listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
+    pairHub: (code) => invoke<HubEntry>("mesh_pair_hub", { code }),
+    removeHub: (hubId) => invoke("mesh_remove_hub", { hubId }),
+    async connect(hubId: string): Promise<void> {
       await listenerReady;
-      await invoke("mesh_connect", { target });
+      await invoke("mesh_connect", { hubId });
     },
-    async disconnect(hubId: string): Promise<void> {
-      await invoke("mesh_disconnect", { hubId });
-    },
-    async getHubState(hubId: string): Promise<HubConnectionState> {
-      return invoke<HubConnectionState>("mesh_hub_state", { hubId });
-    },
-    async invoke(hubId: string, command: Command): Promise<Reply> {
-      return invoke<Reply>("mesh_send_command", { hubId, command });
-    },
+    disconnect: (hubId) => invoke("mesh_disconnect", { hubId }),
+    getHubState: (hubId) => invoke<HubConnectionState>("mesh_hub_state", { hubId }),
+    invoke: (hubId, command: Command) => invoke<Reply>("mesh_send_command", { hubId, command }),
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let active = true;
       let unlisten: (() => void) | null = null;
@@ -56,14 +47,7 @@ export function createTauriBridge(): ClientBridge {
         }
       };
     },
-    async localDaemonStatus(): Promise<LocalDaemonStatus> {
-      return invoke<LocalDaemonStatus>("mesh_local_daemon_status");
-    },
-    async startLocalDaemon(): Promise<HubTarget> {
-      return invoke<HubTarget>("mesh_start_local_daemon");
-    },
-    async stopLocalDaemon(): Promise<void> {
-      await invoke("mesh_stop_local_daemon");
-    },
+    localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
+    startLocalHub: () => invoke("mesh_start_local_hub"),
   };
 }
