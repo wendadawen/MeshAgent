@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use mesh_connector::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubPool};
 use mesh_protocol::{
-    ApprovalDecision, Command, Event, EventEnvelope, LinkLevel, PAIRING_PREFIX, PermissionMode,
-    ProviderKind, Reply, Session,
+    ApprovalDecision, Command, ErrorCode, Event, EventEnvelope, LinkLevel, PAIRING_PREFIX,
+    PermissionMode, ProviderKind, Reply, Session,
 };
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::{ServerConfig, ServerHandle, start_server};
@@ -207,7 +207,9 @@ async fn wait_connected(
         match timeout(remaining, events.recv()).await {
             Ok(Ok(HubEvent::StateChanged { hub_id: id, state })) if id == hub_id => match state {
                 ConnectionState::Connected { .. } => return Ok(()),
-                ConnectionState::Disconnected => return Err(format!("连接 {hub_id} 已断开")),
+                ConnectionState::Disconnected { .. } => {
+                    return Err(format!("连接 {hub_id} 已断开"));
+                }
                 ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => {}
             },
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
@@ -842,7 +844,7 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
         )
         .await
     {
-        Err(ConnectorError::Remote { .. } | ConnectorError::Auth(_)) => {}
+        Err(ConnectorError::Remote(ref e)) if e.code == ErrorCode::Forbidden => {}
         Ok(reply) => return Err(format!("读写 Link 不应创建配对码: {reply:?}")),
         Err(err) => return Err(format!("读写 Link 被拒绝的方式不正确: {err}")),
     }

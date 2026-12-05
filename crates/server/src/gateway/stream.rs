@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ClientFrame, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
+    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
 };
 use mesh_transport::Channel;
 use tokio::sync::{Semaphore, broadcast};
@@ -23,22 +23,20 @@ const MAX_INFLIGHT_RPCS: usize = 32;
 /// 处理一条传输通道的完整生命周期。
 pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
     let channel: Arc<Box<dyn Channel>> = Arc::new(channel);
-    let Some(hello) = read_hello(channel.as_ref().as_ref()).await else {
-        let _ = channel.close().await;
-        return;
+    let hello = match read_hello(channel.as_ref().as_ref()).await {
+        Ok(hello) => hello,
+        Err(error) => {
+            reject(channel.as_ref().as_ref(), error).await;
+            return;
+        }
     };
     if hello.protocol_version != PROTOCOL_VERSION {
-        let _ = send_frame(
+        let detail = format!("Hub {PROTOCOL_VERSION}，Link {}", hello.protocol_version);
+        reject(
             channel.as_ref().as_ref(),
-            &ServerFrame::AuthError {
-                message: format!(
-                    "协议版本不兼容，服务端为 {PROTOCOL_VERSION}，客户端为 {}",
-                    hello.protocol_version
-                ),
-            },
+            ErrorPayload::new(ErrorCode::ProtocolMismatch, detail),
         )
         .await;
-        let _ = channel.close().await;
         return;
     }
 
@@ -46,14 +44,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         match state.auth.authenticate(token).await {
             Ok(principal) => Some(principal),
             Err(err) => {
-                let _ = send_frame(
-                    channel.as_ref().as_ref(),
-                    &ServerFrame::AuthError {
-                        message: err.to_string(),
-                    },
-                )
-                .await;
-                let _ = channel.close().await;
+                reject(channel.as_ref().as_ref(), err.into()).await;
                 return;
             }
         }
@@ -68,14 +59,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     let latest_seq = match state.store.latest_seq().await {
         Ok(seq) => seq,
         Err(err) => {
-            let _ = send_frame(
-                channel.as_ref().as_ref(),
-                &ServerFrame::AuthError {
-                    message: err.to_string(),
-                },
-            )
-            .await;
-            let _ = channel.close().await;
+            reject(channel.as_ref().as_ref(), err.into()).await;
             return;
         }
     };
@@ -125,55 +109,37 @@ struct HelloParts {
     since_seq: Option<u64>,
 }
 
-async fn read_hello(channel: &dyn Channel) -> Option<HelloParts> {
+async fn read_hello(channel: &dyn Channel) -> Result<HelloParts, ErrorPayload> {
     let bytes = match tokio::time::timeout(HELLO_TIMEOUT, channel.recv()).await {
         Ok(Ok(Some(bytes))) => bytes,
-        Ok(Ok(None)) | Ok(Err(_)) => return None,
-        Err(_) => {
-            let _ = send_frame(
-                channel,
-                &ServerFrame::AuthError {
-                    message: "握手超时".into(),
-                },
-            )
-            .await;
-            return None;
-        }
+        Ok(Ok(None)) | Ok(Err(_)) => return Err(ErrorCode::Disconnected.into()),
+        Err(_) => return Err(ErrorCode::Timeout.into()),
     };
-    let frame = match serde_json::from_slice::<ClientFrame>(&bytes) {
-        Ok(frame) => frame,
-        Err(_) => {
-            let _ = send_frame(
-                channel,
-                &ServerFrame::AuthError {
-                    message: "无法解析握手帧".into(),
-                },
-            )
-            .await;
-            return None;
-        }
-    };
-    match frame {
-        ClientFrame::Hello {
+    match serde_json::from_slice::<ClientFrame>(&bytes) {
+        Ok(ClientFrame::Hello {
             protocol_version,
             token,
             since_seq,
-        } => Some(HelloParts {
+        }) => Ok(HelloParts {
             protocol_version,
             token: token.filter(|value| !value.is_empty()),
             since_seq,
         }),
-        _ => {
-            let _ = send_frame(
-                channel,
-                &ServerFrame::AuthError {
-                    message: "需要先发送 Hello".into(),
-                },
-            )
-            .await;
-            None
-        }
+        Ok(_) => Err(ErrorPayload::new(
+            ErrorCode::ProtocolMismatch,
+            "首帧不是 Hello",
+        )),
+        Err(err) => Err(ErrorPayload::new(
+            ErrorCode::ProtocolMismatch,
+            err.to_string(),
+        )),
     }
+}
+
+/// 告知对端拒绝原因并关闭连接。
+async fn reject(channel: &dyn Channel, error: ErrorPayload) {
+    let _ = send_frame(channel, &ServerFrame::Rejected { error }).await;
+    let _ = channel.close().await;
 }
 
 async fn catch_up(channel: &dyn Channel, state: &AppState, since: u64) -> (u64, bool) {
@@ -236,8 +202,8 @@ async fn run_loop(
                         if let Some(id) = request_id(&bytes) {
                             tracing::warn!("不支持的指令: {err}");
                             let result = RpcResult::Err(ErrorPayload::new(
-                                "unsupported",
-                                "当前 Hub 版本不支持该操作，请更新 Hub",
+                                ErrorCode::Unsupported,
+                                err.to_string(),
                             ));
                             if send_frame(channel.as_ref().as_ref(), &ServerFrame::Response { id, result }).await {
                                 continue;
@@ -277,10 +243,8 @@ async fn run_loop(
             revoked = next_broadcast(revocations) => {
                 match revoked {
                     Some(Ok(id)) if link_id.as_deref() == Some(id.as_str()) => {
-                        let _ = send_frame(
-                            channel.as_ref().as_ref(),
-                            &ServerFrame::AuthError { message: "当前 Link 凭证已被撤销".into() },
-                        ).await;
+                        let error = ErrorCode::Unauthorized.into();
+                        let _ = send_frame(channel.as_ref().as_ref(), &ServerFrame::Rejected { error }).await;
                         break;
                     }
                     Some(Err(broadcast::error::RecvError::Closed)) => {

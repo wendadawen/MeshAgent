@@ -196,6 +196,54 @@
   animation: toast-in 0.25s var(--ease);
 }
 
+.toastSticky {
+  align-items: flex-start;
+  max-width: 480px;
+  pointer-events: auto;
+}
+
+.toastSticky .toastIco {
+  margin-top: 2px;
+}
+
+.toastBody {
+  min-width: 0;
+}
+
+.toastDetail summary {
+  margin-top: 4px;
+  font-size: var(--fs-xs);
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.toastDetail pre {
+  max-height: 160px;
+  margin-top: 6px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  word-break: break-all;
+  opacity: 0.85;
+}
+
+.toastClose {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin: -1px -6px 0 0;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  opacity: 0.7;
+}
+
+.toastClose:hover {
+  opacity: 1;
+}
+
 @keyframes toast-in {
   from {
     opacity: 0;

@@ -8,8 +8,8 @@ use mesh_protocol::{ApprovalRequest, QuestionRequest, QueuedMessage, Session, Se
 use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
 
+use crate::sessions::SessionError;
 use crate::sessions::engine::{Engine, now_ms};
-use crate::sessions::manager::SessionError;
 use crate::sessions::pump;
 
 /// 进程内正在托管的会话。

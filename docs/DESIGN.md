@@ -115,6 +115,7 @@ MeshAgent/
 │   │   └── src/
 │   │       ├── lib.rs                      # [接口 1] 统一导出全部协议类型
 │   │       ├── command.rs                  # Command 与 Reply
+│   │       ├── error.rs                    # ErrorCode 与 ErrorPayload（只有错误码与原始说明，文案归前端）
 │   │       ├── event.rs                    # EventEnvelope { seq, ts, event }
 │   │       ├── model.rs                    # 领域模型（Session/ModelInfo/ProviderInfo/Account/Link/Question/Image）
 │   │       └── pairing.rs                  # 一次性配对码编解码

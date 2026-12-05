@@ -1,6 +1,7 @@
 //! 客户端网络入口层：承接传输连接、鉴权配对、指令分发与实时事件推送。
 
 pub mod auth;
+mod errors;
 pub mod router;
 pub(crate) mod settings;
 pub mod stream;
@@ -183,13 +184,9 @@ pub async fn serve(
     })
 }
 
-async fn write_atomic(
-    path: &Path,
-    value: &serde_json::Value,
-    pid: u32,
-) -> Result<(), ServerError> {
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|err| ServerError::Runtime(err.to_string()))?;
+async fn write_atomic(path: &Path, value: &serde_json::Value, pid: u32) -> Result<(), ServerError> {
+    let bytes =
+        serde_json::to_vec_pretty(value).map_err(|err| ServerError::Runtime(err.to_string()))?;
     let tmp = path.with_extension(format!("json.tmp.{pid}"));
     tokio::fs::write(&tmp, bytes)
         .await

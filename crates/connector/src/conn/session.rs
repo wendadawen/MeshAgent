@@ -175,8 +175,8 @@ impl ConnMachine {
                                 latency_ms: None,
                             });
                         }
-                        ServerFrame::AuthError { message } => {
-                            return Err(SessionEnd::Auth(message));
+                        ServerFrame::Rejected { error } => {
+                            return Err(SessionEnd::Rejected(error));
                         }
                         _ => return Err(SessionEnd::Lost("握手响应无效".into())),
                     }
@@ -285,10 +285,7 @@ impl ConnMachine {
                 if let Some(waiter) = pending.remove(&id) {
                     let mapped = match result {
                         RpcResult::Ok(reply) => Ok(*reply),
-                        RpcResult::Err(err) => Err(ConnectorError::Remote {
-                            code: err.code,
-                            message: err.message,
-                        }),
+                        RpcResult::Err(err) => Err(ConnectorError::Remote(err)),
                     };
                     let _ = waiter.send(mapped);
                 }
@@ -298,7 +295,7 @@ impl ConnMachine {
                 self.on_event(envelope, view);
                 Ok(())
             }
-            ServerFrame::AuthError { message } => Err(SessionEnd::Auth(message)),
+            ServerFrame::Rejected { error } => Err(SessionEnd::Rejected(error)),
             ServerFrame::Welcome { .. } => Ok(()),
         }
     }
@@ -318,13 +315,10 @@ impl ConnMachine {
                 }
             });
         }
-        let _ = self
-            .args
-            .events_tx
-            .send(crate::traits::HubEvent::Envelope {
-                hub_id: self.args.config.hub_id.clone(),
-                envelope,
-            });
+        let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
+            hub_id: self.args.config.hub_id.clone(),
+            envelope,
+        });
     }
 
     fn publish_connected(&self, view: &LiveView) {

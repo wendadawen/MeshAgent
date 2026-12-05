@@ -4,12 +4,14 @@
 //! 并通过 `ts-rs` 自动导出前端 TypeScript 类型定义到 `clients/ui/src/protocol/generated/`。
 
 pub mod command;
+pub mod error;
 pub mod event;
 pub mod model;
 pub mod pairing;
 pub mod wire;
 
-pub use command::{Command, ErrorPayload, Reply, RpcResult};
+pub use command::{Command, Reply, RpcResult};
+pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, NoticeLevel};
 pub use model::{
     AccountProfile, ApprovalDecision, ApprovalRequest, DecisionActor, DirEntryInfo,
@@ -27,8 +29,8 @@ mod ts_export {
 
     use crate::{
         AccountProfile, ApprovalDecision, ApprovalRequest, ClientFrame, Command, DecisionActor,
-        DirEntryInfo, ErrorPayload, Event, EventEnvelope, ExternalMcpServer, HubSettings,
-        ImageAttachment, LinkInfo, LinkLevel, ModelInfo, NoticeLevel, PairingPayload,
+        DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope, ExternalMcpServer,
+        HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, NoticeLevel, PairingPayload,
         PermissionMode, ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage,
         Reply, RpcResult, ServerFrame, ServerInfo, Session, SessionStatus, SlashCommand, TurnUsage,
     };
@@ -63,6 +65,7 @@ mod ts_export {
             AccountProfile::export_all_to(&out_dir),
             ExternalMcpServer::export_all_to(&out_dir),
             PairingPayload::export_all_to(&out_dir),
+            ErrorCode::export_all_to(&out_dir),
             ErrorPayload::export_all_to(&out_dir),
             RpcResult::export_all_to(&out_dir),
             Command::export_all_to(&out_dir),

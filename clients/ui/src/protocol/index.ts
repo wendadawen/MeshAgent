@@ -8,6 +8,7 @@ export type { DecisionActor } from "./generated/DecisionActor";
 export type { LinkInfo } from "./generated/LinkInfo";
 export type { LinkLevel } from "./generated/LinkLevel";
 export type { DirEntryInfo } from "./generated/DirEntryInfo";
+export type { ErrorCode } from "./generated/ErrorCode";
 export type { ErrorPayload } from "./generated/ErrorPayload";
 export type { Event } from "./generated/Event";
 export type { EventEnvelope } from "./generated/EventEnvelope";

@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
-use crate::sessions::manager::SessionError;
+use crate::sessions::SessionError;
 use crate::sessions::turn::{begin_turn, format_model_label, publish_session};
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。

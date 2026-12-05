@@ -3,31 +3,13 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings, ImageAttachment, LinkInfo,
     LinkLevel, PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage,
     ServerInfo, Session, SlashCommand,
 };
-
-/// 统一结构化错误载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct ErrorPayload {
-    /// 稳定错误码（如 `not_found`、`unauthorized`、`provider_unavailable`、`invalid_input`）。
-    pub code: String,
-    /// 面向用户的清晰错误说明。
-    pub message: String,
-}
-
-impl ErrorPayload {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-}
 
 /// RPC 调用结果（前后端统一判别联合体）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

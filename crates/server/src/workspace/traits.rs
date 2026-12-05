@@ -14,6 +14,8 @@ use thiserror::Error;
 /// 工作区操作错误。
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
+    #[error("目录或文件不存在: {0}")]
+    NotFound(String),
     #[error("路径无效或无权访问: {0}")]
     InvalidPath(String),
     #[error("文件系统操作失败: {0}")]

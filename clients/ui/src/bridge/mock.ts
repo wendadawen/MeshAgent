@@ -3,7 +3,7 @@
 import type { Command, Event, EventEnvelope, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
 import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
-import { MOCK_HUB_ID as HUB, createMockHub } from "./mockHub";
+import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
 
 interface Run {
   stopped: boolean;
@@ -36,8 +36,8 @@ export function createMockBridge(): ClientBridge {
   };
   /** 连着的 Hub 被停止后，与真实连接引擎一样进入重连，Hub 再次启动后自动恢复。 */
   const state = (): HubConnectionState => {
-    if (!connected) return { state: "disconnected" };
-    if (!hub.running()) return { state: "reconnecting", attempt: 1, lastError: "连接被拒绝" };
+    if (!connected) return { state: "disconnected", reason: null };
+    if (!hub.running()) return { state: "reconnecting", attempt: 1 };
     return { state: "connected", server: hub.server(), latestSeq: seq, latencyMs: 6 };
   };
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -258,7 +258,7 @@ export function createMockBridge(): ClientBridge {
     },
     getHubState: async () => state(),
     async invoke(_hubId, command) {
-      if (state().state !== "connected") throw new Error("Hub 未连接");
+      if (state().state !== "connected") throw mockError("disconnected");
       return hub.answer(command) ?? answer(command);
     },
     subscribe(listener) {

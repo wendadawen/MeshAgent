@@ -1,9 +1,11 @@
 //! 暴露给前端的原生指令（与 `clients/ui/src/bridge/interface.ts` 字段严格对齐）。
+//!
+//! 所有指令失败时一律返回 `ErrorPayload`（错误码 + 原始说明），文案由前端按错误码编写。
 
 use std::sync::Arc;
 
 use mesh_connector::{ConnectionState, HubConfig, HubConnector, HubPool, HubStore};
-use mesh_protocol::{Command, Reply, ServerInfo};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::Serialize;
 use tauri::State;
 
@@ -16,6 +18,8 @@ pub struct DesktopState {
     pub hubs: FileHubStore,
     pub local_hub: LocalHub,
 }
+
+type CommandResult<T> = Result<T, ErrorPayload>;
 
 /// 前端看到的已保存 Hub（凭证只留在原生层）。
 #[derive(Debug, Clone, Serialize)]
@@ -40,7 +44,9 @@ impl From<&HubConfig> for HubEntryDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HubConnectionStateDto {
-    Disconnected,
+    Disconnected {
+        reason: Option<ErrorPayload>,
+    },
     Connecting,
     #[serde(rename_all = "camelCase")]
     Connected {
@@ -48,14 +54,15 @@ pub enum HubConnectionStateDto {
         latest_seq: u64,
         latency_ms: Option<u64>,
     },
-    #[serde(rename_all = "camelCase")]
-    Reconnecting { attempt: u32, last_error: String },
+    Reconnecting {
+        attempt: u32,
+    },
 }
 
 impl From<ConnectionState> for HubConnectionStateDto {
     fn from(value: ConnectionState) -> Self {
         match value {
-            ConnectionState::Disconnected => Self::Disconnected,
+            ConnectionState::Disconnected { reason } => Self::Disconnected { reason },
             ConnectionState::Connecting => Self::Connecting,
             ConnectionState::Connected {
                 server,
@@ -66,20 +73,14 @@ impl From<ConnectionState> for HubConnectionStateDto {
                 latest_seq,
                 latency_ms,
             },
-            ConnectionState::Reconnecting {
-                attempt,
-                last_error,
-            } => Self::Reconnecting {
-                attempt,
-                last_error,
-            },
+            ConnectionState::Reconnecting { attempt } => Self::Reconnecting { attempt },
         }
     }
 }
 
 #[tauri::command]
-pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> Result<Vec<HubEntryDto>, String> {
-    let hubs = state.hubs.list().map_err(|err| err.to_string())?;
+pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> CommandResult<Vec<HubEntryDto>> {
+    let hubs = state.hubs.list()?;
     Ok(hubs.iter().map(HubEntryDto::from).collect())
 }
 
@@ -88,53 +89,43 @@ pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> Result<Vec<HubEnt
 pub async fn mesh_pair_hub(
     state: State<'_, DesktopState>,
     code: String,
-) -> Result<HubEntryDto, String> {
-    let hub = state
-        .pool
-        .pair(&code, &device_name())
-        .await
-        .map_err(|err| err.to_string())?;
-    state.hubs.save(&hub).map_err(|err| err.to_string())?;
+) -> CommandResult<HubEntryDto> {
+    let hub = state.pool.pair(&code, &device_name()).await?;
+    state.hubs.save(&hub)?;
     Ok(HubEntryDto::from(&hub))
 }
 
 #[tauri::command]
-pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> Result<(), String> {
+pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
     let _ = state.pool.disconnect(&hub_id).await;
-    state.hubs.remove(&hub_id).map_err(|err| err.to_string())
+    Ok(state.hubs.remove(&hub_id)?)
 }
 
 #[tauri::command]
-pub async fn mesh_connect(state: State<'_, DesktopState>, hub_id: String) -> Result<(), String> {
+pub async fn mesh_connect(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
     let hub = state
         .hubs
-        .list()
-        .map_err(|err| err.to_string())?
+        .list()?
         .into_iter()
         .find(|hub| hub.hub_id == hub_id)
-        .ok_or("未找到该 Hub")?;
-    state.pool.connect(hub).await.map_err(|err| err.to_string())
+        .ok_or(ErrorCode::HubNotFound)?;
+    Ok(state.pool.connect(hub).await?)
 }
 
 #[tauri::command]
-pub async fn mesh_disconnect(state: State<'_, DesktopState>, hub_id: String) -> Result<(), String> {
-    state
-        .pool
-        .disconnect(&hub_id)
-        .await
-        .map_err(|err| err.to_string())
+pub async fn mesh_disconnect(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
+    Ok(state.pool.disconnect(&hub_id).await?)
 }
 
 #[tauri::command]
 pub async fn mesh_hub_state(
     state: State<'_, DesktopState>,
     hub_id: String,
-) -> Result<HubConnectionStateDto, String> {
-    Ok(state
-        .pool
-        .state(&hub_id)
-        .await
-        .map_or(HubConnectionStateDto::Disconnected, HubConnectionStateDto::from))
+) -> CommandResult<HubConnectionStateDto> {
+    Ok(state.pool.state(&hub_id).await.map_or(
+        HubConnectionStateDto::Disconnected { reason: None },
+        HubConnectionStateDto::from,
+    ))
 }
 
 #[tauri::command]
@@ -142,22 +133,22 @@ pub async fn mesh_send_command(
     state: State<'_, DesktopState>,
     hub_id: String,
     command: Command,
-) -> Result<Reply, String> {
-    state
-        .pool
-        .send_command(&hub_id, command)
-        .await
-        .map_err(|err| err.to_string())
+) -> CommandResult<Reply> {
+    Ok(state.pool.send_command(&hub_id, command).await?)
 }
 
 #[tauri::command]
 pub async fn mesh_local_hub_status(
     state: State<'_, DesktopState>,
-) -> Result<LocalHubStatus, String> {
+) -> CommandResult<LocalHubStatus> {
     Ok(state.local_hub.status().await)
 }
 
 #[tauri::command]
-pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> Result<(), String> {
-    state.local_hub.start().await
+pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResult<()> {
+    state
+        .local_hub
+        .start()
+        .await
+        .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }

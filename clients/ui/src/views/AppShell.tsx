@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Lightbox, Toasts } from "../components/overlays";
 import { SIZE, usePrefs } from "../state/prefs";
-import { useMesh } from "../state/store";
+import { dismissToast, useMesh } from "../state/store";
 import { openDialog, openLightbox } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
@@ -100,7 +100,7 @@ export function AppShell() {
         </div>
       </aside>
       <Dialogs />
-      <Toasts items={toasts} />
+      <Toasts items={toasts} onClose={dismissToast} />
       {lightbox ? <Lightbox src={lightbox} onClose={() => openLightbox(null)} /> : null}
     </div>
   );

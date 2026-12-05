@@ -67,11 +67,7 @@ export function Composer(props: { session: Session }) {
       void interrupt();
       return;
     }
-    if (!hasInput) return;
-    if (!connected) {
-      toast("Hub 未连接，连接恢复后再发送", "alert");
-      return;
-    }
+    if (!hasInput || !connected) return;
     const text = draft.text.trim();
     if (draft.images.length === 0 && runCommand(text)) return;
     void send(text, draft.images);
@@ -208,7 +204,7 @@ export function Composer(props: { session: Session }) {
           <button
             type="button"
             className={stopMode ? `${styles.send} ${styles.stop}` : styles.send}
-            disabled={!stopMode && !hasInput}
+            disabled={!connected || (!stopMode && !hasInput)}
             title={stopMode ? "打断" : busy ? "加入排队" : "发送"}
             onClick={() => {
               submit();

@@ -3,9 +3,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
+import { errorText } from "../../state/errors";
 import { baseName, homePath } from "../../state/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
-import { messageOf } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import styles from "./Dialogs.module.css";
 
@@ -23,7 +23,7 @@ export function DirPicker(props: { initial: string | null; onChange: (dir: strin
         setListing(next);
         onChange(next.current);
       })
-      .catch((err: unknown) => setError(messageOf(err)));
+      .catch((err: unknown) => setError(errorText(err)));
   };
 
   useEffect(() => {
@@ -33,7 +33,7 @@ export function DirPicker(props: { initial: string | null; onChange: (dir: strin
         setListing(next);
         onChange(next.current);
       })
-      .catch((err: unknown) => setError(messageOf(err)));
+      .catch((err: unknown) => setError(errorText(err)));
   }, [props.initial, onChange]);
 
   const crumbs = useMemo(() => {

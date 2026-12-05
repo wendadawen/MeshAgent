@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mesh_protocol::{Command, ErrorPayload, LinkInfo, LinkLevel, PairingPayload};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, LinkInfo, LinkLevel, PairingPayload};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{Mutex, broadcast};
@@ -29,10 +29,16 @@ pub struct Principal {
 /// 配对与鉴权错误。
 #[derive(Debug, Error)]
 pub enum AuthError {
+    #[error("配对码无效或已使用")]
+    PairingInvalid,
+    #[error("配对码已过期")]
+    PairingExpired,
+    #[error("待使用的配对码已达上限")]
+    PairingLimit,
     #[error("{0}")]
     Invalid(String),
-    #[error("{0}")]
-    Unauthorized(String),
+    #[error("凭证无效或已被撤销")]
+    Unauthorized,
     #[error("最后一个管理员 Link 不能被踢下线")]
     LastAdmin,
     #[error("{0}")]
@@ -133,7 +139,7 @@ impl AuthService {
         let mut pending = self.pending.lock().await;
         pending.retain(|item| item.expires_at > now);
         if pending.len() >= PAIRING_LIMIT {
-            return Err(AuthError::Invalid("待使用的配对码已达上限".into()));
+            return Err(AuthError::PairingLimit);
         }
         let secret = random_token();
         let code = PairingPayload {
@@ -162,10 +168,9 @@ impl AuthService {
         link_name: &str,
     ) -> Result<(LinkInfo, String), AuthError> {
         let link_name = valid_name(link_name)?;
-        let payload =
-            PairingPayload::decode(code).map_err(|err| AuthError::Invalid(err.to_string()))?;
+        let payload = PairingPayload::decode(code).map_err(|_| AuthError::PairingInvalid)?;
         if payload.node_id != self.node_id {
-            return Err(AuthError::Invalid("配对码不属于本节点".into()));
+            return Err(AuthError::PairingInvalid);
         }
         let now = now_secs();
         let level = {
@@ -174,10 +179,10 @@ impl AuthService {
                 .iter()
                 .position(|item| ct_eq(&item.secret, &payload.secret));
             let Some(item) = index.and_then(|i| pending.remove(i)) else {
-                return Err(AuthError::Invalid("配对码无效或已使用".into()));
+                return Err(AuthError::PairingInvalid);
             };
             if item.expires_at <= now {
-                return Err(AuthError::Invalid("配对码已过期".into()));
+                return Err(AuthError::PairingExpired);
             }
             item.level
         };
@@ -206,7 +211,7 @@ impl AuthService {
             .store
             .find_link_by_token_hash(&token_hash(token))
             .await?
-            .ok_or_else(|| AuthError::Unauthorized("凭证无效".into()))?;
+            .ok_or(AuthError::Unauthorized)?;
         self.store.touch_link(&link.info.id, now_ms()).await?;
         Ok(Principal {
             link_id: link.info.id,
@@ -223,7 +228,7 @@ impl AuthService {
             .await?
             .into_iter()
             .find(|link| link.id == link_id)
-            .ok_or_else(|| AuthError::Unauthorized("当前 Link 凭证已被撤销".into()))
+            .ok_or(AuthError::Unauthorized)
     }
 
     pub async fn rename_link(&self, link_id: &str, name: &str) -> Result<LinkInfo, AuthError> {
@@ -261,7 +266,7 @@ impl AuthService {
 /// 按 Link 权限级别限制指令。未持有凭证的连接不走这里。
 pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPayload> {
     if principal.level < min_level(command) {
-        Err(ErrorPayload::new("forbidden", "权限不足"))
+        Err(ErrorCode::Forbidden.into())
     } else {
         Ok(())
     }
@@ -435,8 +440,12 @@ mod tests {
                 auth.redeem_pairing_code(&code, " 手机 ").await
             }
         };
-        let (admin, _) = pair(LinkLevel::Admin).await.map_err(|err| err.to_string())?;
-        let (phone, phone_token) = pair(LinkLevel::Write).await.map_err(|err| err.to_string())?;
+        let (admin, _) = pair(LinkLevel::Admin)
+            .await
+            .map_err(|err| err.to_string())?;
+        let (phone, phone_token) = pair(LinkLevel::Write)
+            .await
+            .map_err(|err| err.to_string())?;
         assert_eq!(phone.name, "手机");
 
         let principal = auth
