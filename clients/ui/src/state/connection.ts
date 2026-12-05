@@ -167,29 +167,29 @@ function onConnection(next: HubConnectionState) {
   if (prev !== "connected") void refreshHub();
 }
 
-/** 连上 Hub 后拉取会话、厂商、Hub 设置与本 Link 身份；各项互不牵连，某一项失败只提示一次。 */
+/**
+ * 连上 Hub 后拉取会话、厂商、Hub 设置与本 Link 身份。各项到了就各自生效，互不等待：
+ * 厂商检测要跑各家 CLI 列模型，可能要几秒。某一项失败只提示一次。
+ */
 async function refreshHub() {
-  const [list, prov, settings, link] = await Promise.allSettled([
-    invoke({ type: "list_sessions", include_archived: true, query: null }),
-    invoke({ type: "list_providers" }),
-    invoke({ type: "get_hub_settings" }),
-    invoke({ type: "current_link" }),
+  const results = await Promise.allSettled([
+    invoke({ type: "list_sessions", include_archived: true, query: null }).then((reply) => {
+      if (reply.type !== "sessions") return;
+      const sessions = sortSessions(reply.sessions);
+      useMesh.setState((s) => ({ sessions, activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null }));
+    }),
+    invoke({ type: "list_providers" }).then((reply) => {
+      if (reply.type === "providers") useMesh.setState({ providers: reply.providers });
+    }),
+    invoke({ type: "get_hub_settings" }).then((reply) => {
+      if (reply.type === "hub_settings") useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
+    }),
+    invoke({ type: "current_link" }).then((reply) => {
+      if (reply.type !== "link") return;
+      const { type: _, ...currentLink } = reply;
+      useMesh.setState({ currentLink });
+    }),
   ]);
-  if (list.status === "fulfilled" && list.value.type === "sessions") {
-    const sessions = sortSessions(list.value.sessions);
-    useMesh.setState((s) => ({
-      sessions,
-      activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null,
-    }));
-  }
-  if (prov.status === "fulfilled" && prov.value.type === "providers") useMesh.setState({ providers: prov.value.providers });
-  if (settings.status === "fulfilled" && settings.value.type === "hub_settings") {
-    useMesh.setState({ hubName: settings.value.name, idleMinutes: settings.value.idle_minutes });
-  }
-  if (link.status === "fulfilled" && link.value.type === "link") {
-    const { type: _, ...currentLink } = link.value;
-    useMesh.setState({ currentLink });
-  }
-  const failed = [list, prov, settings, link].find((r) => r.status === "rejected");
+  const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);
 }
