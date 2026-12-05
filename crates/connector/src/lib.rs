@@ -1,6 +1,6 @@
 //! Link 共享连接引擎（Mac / Windows / Android / iOS 通用）。
 //!
-//! 负责局域网优先连接、强心跳、秒级断线重连、按 `since_seq` 自动补齐遗漏事件与多 Hub 连接池。
+//! 负责用配对码添加 Hub、局域网优先连接、强心跳、秒级断线重连、按 `since_seq` 自动补齐遗漏事件与多 Hub 连接池。
 
 pub mod conn;
 pub mod pool;
@@ -8,6 +8,6 @@ pub mod traits;
 
 pub use pool::HubPool;
 pub use traits::{
-    ConnectionState, ConnectorError, CredentialStore, HubConfig, HubConnector, HubEvent,
-    MemoryCredentialStore, Notifier,
+    ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubStore,
+    MemoryHubStore, Notifier, upsert_hub,
 };

@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use mesh_protocol::ServerInfo;
 use mesh_providers::ProviderRegistry;
-use mesh_transport::{Listener, Transport, TransportError};
-use tokio::sync::oneshot;
+use mesh_transport::{Listener, Transport, TransportError, lan_url};
+use tokio::sync::{Notify, oneshot};
 
 use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
@@ -38,6 +38,8 @@ pub(crate) struct AppState {
     pub discovery: Discovery,
     pub info: ServerInfo,
     pub lan_addrs: Vec<String>,
+    /// 管理员 Link 发出「停止 Hub」时通知进程入口走优雅停机。
+    pub stop_request: Arc<Notify>,
 }
 
 impl AppState {
@@ -109,7 +111,6 @@ pub async fn serve(
         node_name,
     } = config;
     let auth = AuthService::open(Arc::clone(&store), &data_dir).await?;
-    let local_token = auth.local_token().to_owned();
     let settings = SettingsService::load(Arc::clone(&store), node_name)
         .await
         .map_err(|err| ServerError::Storage(err.to_string()))?;
@@ -125,7 +126,9 @@ pub async fn serve(
         .await
         .map_err(|err| ServerError::Transport(err.to_string()))?;
     let listen_addr = listener.local_addr();
-    let ws_url = format!("ws://{listen_addr}/ws");
+    let ws_url = lan_url(&listen_addr);
+    let lan_addrs = vec![listen_addr.clone()];
+    auth.issue_first_code(&current.name, &lan_addrs).await?;
     let pid = std::process::id();
     let discovery_path = data_dir.join("server.json");
     let discovery = Discovery {
@@ -143,6 +146,7 @@ pub async fn serve(
         data_dir,
     ));
     sessions.set_idle_minutes(current.idle_minutes);
+    let stop_request = Arc::new(Notify::new());
     let state = Arc::new(AppState {
         sessions,
         fs,
@@ -152,7 +156,8 @@ pub async fn serve(
         settings,
         discovery,
         info: info.clone(),
-        lan_addrs: vec![listen_addr.clone()],
+        lan_addrs,
+        stop_request: Arc::clone(&stop_request),
     });
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
@@ -169,8 +174,8 @@ pub async fn serve(
     Ok(ServerHandle {
         listen_addr,
         ws_url,
-        local_token,
         info,
+        stop_request,
         shutdown_tx: Some(shutdown_tx),
         done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),

@@ -52,8 +52,11 @@ async fn main() {
                 node_id = %handle.info.node_id,
                 "MeshAgent 后台服务已启动"
             );
-            wait_shutdown_signal().await;
-            tracing::info!("收到退出信号，正在优雅关闭后台服务与活跃会话进程");
+            tokio::select! {
+                _ = wait_shutdown_signal() => tracing::info!("收到退出信号"),
+                _ = handle.stop_requested() => tracing::info!("管理员 Link 请求停止 Hub"),
+            }
+            tracing::info!("正在优雅关闭后台服务与活跃会话进程");
             handle.shutdown_async().await;
         }
         Err(err) => {

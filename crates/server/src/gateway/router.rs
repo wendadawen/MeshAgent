@@ -1,6 +1,6 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
-use mesh_protocol::{Command, ErrorPayload, Reply, RpcResult};
+use mesh_protocol::{Command, ErrorPayload, LinkInfo, Reply, RpcResult};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{self, AuthError, Principal};
@@ -23,6 +23,7 @@ pub(crate) async fn dispatch(
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
         return err("unauthorized", "未配对的 Link 仅允许兑换配对码");
     }
+    let link_id = principal.map_or("", |p| p.link_id.as_str());
     match command {
         Command::Ping => ok(Reply::Pong {
             server_time: chrono::Utc::now().timestamp_millis(),
@@ -57,6 +58,14 @@ pub(crate) async fn dispatch(
             Ok(links) => ok(Reply::Links { links }),
             Err(error) => auth_err(error),
         },
+        Command::CurrentLink => link_reply(state.auth.link(link_id).await),
+        Command::RenameCurrentLink { name } => {
+            link_reply(state.auth.rename_link(link_id, &name).await)
+        }
+        Command::StopHub => {
+            state.stop_request.notify_one();
+            ok(Reply::Ok)
+        }
         Command::RevokeLink { link_id } => match state.auth.revoke_link(&link_id).await {
             Ok(true) => ok(Reply::Ok),
             Ok(false) => err("not_found", format!("Link 不存在: {link_id}")),
@@ -249,12 +258,20 @@ fn session_err(error: SessionError) -> RpcResult {
 }
 
 fn auth_err(error: AuthError) -> RpcResult {
-    let (code, message) = match error {
-        AuthError::Invalid(message) => ("invalid_input", message),
-        AuthError::Unauthorized(message) => ("unauthorized", message),
-        AuthError::Storage(message) => ("storage", message),
+    let code = match &error {
+        AuthError::Invalid(_) => "invalid_input",
+        AuthError::Unauthorized(_) => "unauthorized",
+        AuthError::LastAdmin => "last_admin",
+        AuthError::Storage(_) => "storage",
     };
-    err(code, message)
+    err(code, error.to_string())
+}
+
+fn link_reply(result: Result<LinkInfo, AuthError>) -> RpcResult {
+    match result {
+        Ok(link) => ok(Reply::Link(link)),
+        Err(error) => auth_err(error),
+    }
 }
 
 fn workspace_err(error: WorkspaceError) -> RpcResult {

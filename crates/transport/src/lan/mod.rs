@@ -9,6 +9,11 @@ use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
 
 use listener::LanListener;
 
+/// 监听地址（`host:port`）对应的直连 WebSocket 地址。
+pub fn lan_url(addr: &str) -> String {
+    format!("ws://{addr}/ws")
+}
+
 /// 局域网 WebSocket 传输实现。
 #[derive(Debug, Default, Clone)]
 pub struct LanTransport;

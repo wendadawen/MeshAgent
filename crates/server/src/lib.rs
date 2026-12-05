@@ -20,7 +20,7 @@ use mesh_providers::{
 };
 use mesh_transport::{LanTransport, Transport};
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::gateway::GatewayConfig;
 use crate::storage::SqliteStore;
@@ -42,7 +42,7 @@ pub enum ServerError {
 pub struct ServerConfig {
     /// 监听地址（默认 `127.0.0.1:39771`，测试可传 `127.0.0.1:0` 自动分配端口）。
     pub bind_addr: String,
-    /// 本地数据目录（存放 SQLite 数据库与本机令牌）。
+    /// 本地数据目录（存放 SQLite 数据库、日志、服务发现与首次配对码文件）。
     pub data_dir: PathBuf,
     /// Hub 默认名称（未在 Hub 设置里改过名时使用，默认取电脑名）。
     pub node_name: String,
@@ -50,12 +50,12 @@ pub struct ServerConfig {
     pub enable_mock_provider: bool,
 }
 
-/// 已启动的后台服务句柄（支持获取真实监听地址、本机管理令牌与优雅关闭）。
+/// 已启动的后台服务句柄（支持获取真实监听地址、等待停止请求与优雅关闭）。
 pub struct ServerHandle {
     pub listen_addr: String,
     pub ws_url: String,
-    pub local_token: String,
     pub info: ServerInfo,
+    stop_request: Arc<Notify>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
     discovery_path: Option<PathBuf>,
@@ -63,6 +63,11 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// 等待某个管理员 Link 发出「停止 Hub」请求。
+    pub async fn stop_requested(&self) {
+        self.stop_request.notified().await;
+    }
+
     /// 通知后台服务停止，并安全清理属于本进程的服务发现文件。
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {

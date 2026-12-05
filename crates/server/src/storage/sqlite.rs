@@ -12,10 +12,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use crate::storage::traits::{Store, StoreError, StoredLink};
 
 mod codec;
+mod links;
 
 use codec::{
-    EventRow, LinkRow, MIGRATIONS, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64,
-    as_u64, codec_err, enum_token, like_pattern, opt_i64, query_err,
+    EventRow, MIGRATIONS, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64, as_u64,
+    codec_err, enum_token, like_pattern, opt_i64, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -269,71 +270,30 @@ impl Store for SqliteStore {
     }
 
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {
-        let level = enum_token(&link.info.level)?;
-        sqlx::query(
-            "INSERT INTO links (id, name, level, token_hash, paired_at, last_seen_at) \
-             VALUES (?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET \
-             name = excluded.name, level = excluded.level, token_hash = excluded.token_hash, \
-             paired_at = excluded.paired_at, last_seen_at = excluded.last_seen_at",
-        )
-        .bind(&link.info.id)
-        .bind(&link.info.name)
-        .bind(level)
-        .bind(&link.token_hash)
-        .bind(link.info.paired_at)
-        .bind(link.info.last_seen_at)
-        .execute(&self.pool)
-        .await
-        .map_err(query_err)?;
-        Ok(())
+        links::save(&self.pool, link).await
     }
 
     async fn find_link_by_token_hash(
         &self,
         token_hash: &str,
     ) -> Result<Option<StoredLink>, StoreError> {
-        let row: Option<LinkRow> = sqlx::query_as(
-            "SELECT id, name, level, token_hash, paired_at, last_seen_at \
-             FROM links WHERE token_hash = ?",
-        )
-        .bind(token_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(query_err)?;
-        row.map(LinkRow::into_stored).transpose()
+        links::find_by_token_hash(&self.pool, token_hash).await
     }
 
     async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
-        let rows: Vec<LinkRow> = sqlx::query_as(
-            "SELECT id, name, level, token_hash, paired_at, last_seen_at \
-             FROM links ORDER BY paired_at ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(query_err)?;
-        rows.into_iter()
-            .map(|row| row.into_stored().map(|link| link.info))
-            .collect()
+        links::list(&self.pool).await
     }
 
     async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError> {
-        sqlx::query("UPDATE links SET last_seen_at = ? WHERE id = ?")
-            .bind(seen_at)
-            .bind(link_id)
-            .execute(&self.pool)
-            .await
-            .map_err(query_err)?;
-        Ok(())
+        links::touch(&self.pool, link_id, seen_at).await
+    }
+
+    async fn rename_link(&self, link_id: &str, name: &str) -> Result<bool, StoreError> {
+        links::rename(&self.pool, link_id, name).await
     }
 
     async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM links WHERE id = ?")
-            .bind(link_id)
-            .execute(&self.pool)
-            .await
-            .map_err(query_err)?;
-        Ok(result.rows_affected() > 0)
+        links::delete(&self.pool, link_id).await
     }
 
     async fn list_accounts(&self) -> Result<Vec<AccountProfile>, StoreError> {
@@ -532,7 +492,7 @@ mod tests {
         let store = SqliteStore::open_in_memory().await?;
         let link = StoredLink {
             info: LinkInfo {
-                id: "dev-1".into(),
+                id: "link-1".into(),
                 name: "Pixel".into(),
                 level: LinkLevel::Write,
                 paired_at: 10,
@@ -541,15 +501,18 @@ mod tests {
             token_hash: "hash-1".into(),
         };
         store.save_link(&link).await?;
-        store.touch_link("dev-1", 99).await?;
+        store.touch_link("link-1", 99).await?;
+        assert!(store.rename_link("link-1", "工作手机").await?);
+        assert!(!store.rename_link("missing", "x").await?);
         let found = store.find_link_by_token_hash("hash-1").await?;
         let Some(found) = found else {
             return Err(StoreError::NotFound("hash-1".into()));
         };
         assert_eq!(found.info.last_seen_at, 99);
+        assert_eq!(found.info.name, "工作手机");
         assert_eq!(store.list_links().await?.len(), 1);
-        assert!(store.delete_link("dev-1").await?);
-        assert!(!store.delete_link("dev-1").await?);
+        assert!(store.delete_link("link-1").await?);
+        assert!(!store.delete_link("link-1").await?);
         assert!(store.find_link_by_token_hash("hash-1").await?.is_none());
 
         store.set_meta("node_id", "node-1").await?;

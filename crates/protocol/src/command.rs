@@ -47,6 +47,8 @@ pub enum Command {
     Ping,
     /// 获取当前 Hub 基础信息。
     ServerInfo,
+    /// 停止 Hub 服务（停止后只能在 Hub 所在机器上重新启动）。
+    StopHub,
     /// 获取 Hub 可调设置。
     GetHubSettings,
     /// 修改 Hub 可调设置（未填字段保持不变）。
@@ -62,6 +64,10 @@ pub enum Command {
     RedeemPairingCode { code: String, link_name: String },
     /// 列出已配对 Link。
     ListLinks,
+    /// 获取发起请求的 Link 自己的信息。
+    CurrentLink,
+    /// 修改发起请求的 Link 自己的名称。
+    RenameCurrentLink { name: String },
     /// 撤销指定 Link 凭证（一键踢下线）。
     RevokeLink { link_id: String },
     /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单。
@@ -171,6 +177,7 @@ pub enum Reply {
     Links {
         links: Vec<LinkInfo>,
     },
+    Link(LinkInfo),
     Providers {
         providers: Vec<ProviderInfo>,
     },
