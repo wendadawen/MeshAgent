@@ -21,8 +21,10 @@ import type {
 export interface MeshState {
   hostId: string;
   connection: HostConnectionState;
-  /** 最近一次连上的 Hub 名称，断线横幅里使用。 */
+  /** 最近一次连上的 Hub 名称（断线后仍保留，用于横幅与侧栏）。 */
   hubName: string;
+  /** Hub 空闲休眠分钟数（0 表示不休眠），连上并拉取设置前为 null。 */
+  idleMinutes: number | null;
   daemon: LocalDaemonStatus;
   daemonBusy: boolean;
   providers: ProviderInfo[];
@@ -56,6 +58,7 @@ export const useMesh = create<MeshState>()(() => ({
   hostId: "local",
   connection: { state: "disconnected" },
   hubName: "Hub",
+  idleMinutes: null,
   daemon: { supported: false, running: false, wsUrl: null, nodeName: null },
   daemonBusy: false,
   providers: [],

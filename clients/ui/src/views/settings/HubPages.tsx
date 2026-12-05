@@ -1,10 +1,11 @@
 // 「Hub」设置：Hub 服务、Link 配对与授权、网络与代理。
 
 import { useEffect, useState } from "react";
+import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Select, StatusDot, Switch, TextInput } from "../../components/controls";
 import { relAgo } from "../../state/format";
-import { createPairingCode, notYet, revokeDevice, toggleDaemon } from "../../state/hubActions";
+import { createPairingCode, notYet, revokeDevice, toggleDaemon, updateHubSettings } from "../../state/hubActions";
 import { capabilities } from "../../state/link";
 import { useMesh } from "../../state/store";
 import type { DeviceLevel } from "../../state/types";
@@ -16,10 +17,18 @@ import styles from "./Settings.module.css";
 const LEVELS = [["write", "读写"], ["admin", "管理"]] as const;
 const LEVEL_LABEL: Record<DeviceLevel, string> = { write: "读写", admin: "管理" };
 
+/** 空闲休眠可选档位；当前值不在档位里时也一并列出。 */
+function idleOptions(current: number | null) {
+  const minutes = [...new Set([5, 15, 30, 60, ...(current ? [current] : [])])].sort((a, b) => a - b);
+  return [...minutes, 0].map((m) => ({ value: String(m), label: m === 0 ? "不休眠" : `${m} 分钟` }));
+}
+
 export function HostPage() {
   const connection = useMesh((s) => s.connection);
   const daemon = useMesh((s) => s.daemon);
   const busy = useMesh((s) => s.daemonBusy);
+  const hubName = useMesh((s) => s.hubName);
+  const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = connection.state === "connected";
   const port = daemon.wsUrl?.match(/:(\d+)\//)?.[1] ?? "—";
   return (
@@ -28,9 +37,20 @@ export function HostPage() {
         <div className={styles.hstat}>
           <StatusDot tone={online ? "online" : "offline"} large />
           <div className={styles.rowText}>
-            <b>{online ? "运行中" : "已停止"}</b>
-            <small className={styles.mono}>
-              {online ? `${connection.server.platform} · v${connection.server.version} · seq ${connection.latestSeq.toLocaleString("en-US")}` : "—"}
+            <b>
+              <EditableText
+                value={hubName}
+                onCommit={(name) => void updateHubSettings({ name })}
+                disabled={!online}
+                title={online ? "点击改名" : undefined}
+                className={online ? `${styles.hubName} ${styles.editable}` : styles.hubName}
+                inputClassName={styles.hubNameInput}
+              />
+            </b>
+            <small>
+              {online
+                ? `运行中 · ${connection.server.platform} · v${connection.server.version} · seq ${connection.latestSeq.toLocaleString("en-US")}`
+                : "已停止"}
             </small>
           </div>
           {capabilities().canManageLocalDaemon ? (
@@ -43,14 +63,16 @@ export function HostPage() {
       </Card>
       <Group title="运行" />
       <Card>
-        <Row label="开机自启">
-          <Switch on={false} label="开机自启" onChange={() => notYet(5)} />
-        </Row>
         <Row label="端口">
           <Value>{port}</Value>
         </Row>
-        <Row label="空闲休眠" sub="无活动 15 分钟释放常驻进程，下次发消息自动恢复">
-          <Value>15 分钟</Value>
+        <Row label="空闲休眠" hint="会话闲置超过该时长，就关闭它在后台的 CLI 进程以节省资源；下次发消息时自动重启并接上原对话。">
+          <Select
+            value={String(idleMinutes ?? "")}
+            disabled={!online || idleMinutes === null}
+            groups={[{ options: idleOptions(idleMinutes) }]}
+            onChange={(v) => void updateHubSettings({ idleMinutes: Number(v) })}
+          />
         </Row>
         <Row label="数据目录" sub="~/.meshagent" mono>
           <Button size="xs" onClick={() => notYet(5)}>

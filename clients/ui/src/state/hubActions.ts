@@ -1,4 +1,4 @@
-// Hub 级操作：本机 Hub 启停、Link 配对与授权、目录浏览、汇总待处理。
+// Hub 级操作：本机 Hub 启停、Hub 设置、Link 配对与授权、目录浏览、汇总待处理。
 
 import type { DeviceLevel, DirEntryInfo } from "../protocol";
 import { connectLocal, invoke, messageOf, stopLocal } from "./link";
@@ -9,6 +9,16 @@ export async function toggleDaemon() {
   try {
     if (useMesh.getState().daemon.running) await stopLocal();
     else await connectLocal();
+  } catch (err) {
+    toast(messageOf(err), "alert");
+  }
+}
+
+/** 修改 Hub 名称或空闲休眠时长（只传要改的字段）。 */
+export async function updateHubSettings(patch: { name?: string; idleMinutes?: number }) {
+  try {
+    const reply = await invoke({ type: "update_hub_settings", name: patch.name ?? null, idle_minutes: patch.idleMinutes ?? null });
+    if (reply.type === "hub_settings") useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
   } catch (err) {
     toast(messageOf(err), "alert");
   }

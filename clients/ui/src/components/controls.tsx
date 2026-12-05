@@ -61,6 +61,7 @@ export function Select(props: {
   groups: { label?: string; options: { value: string; label: string }[] }[];
   title?: string;
   wide?: boolean;
+  disabled?: boolean;
 }) {
   const renderOptions = (opts: { value: string; label: string }[]) =>
     opts.map((o) => (
@@ -73,6 +74,7 @@ export function Select(props: {
       className={cx(styles.sel, props.wide && styles.selWide)}
       value={props.value}
       title={props.title}
+      disabled={props.disabled}
       onChange={(e) => props.onChange(e.target.value)}
     >
       {props.groups.map((g, i) =>

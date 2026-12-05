@@ -26,6 +26,7 @@ export type { Reply } from "./generated/Reply";
 export type { RpcResult } from "./generated/RpcResult";
 export type { ServerFrame } from "./generated/ServerFrame";
 export type { ServerInfo } from "./generated/ServerInfo";
+export type { HubSettings } from "./generated/HubSettings";
 export type { Session } from "./generated/Session";
 export type { SessionStatus } from "./generated/SessionStatus";
 export type { SlashCommand } from "./generated/SlashCommand";
