@@ -158,6 +158,18 @@ impl LiveSession {
         }
         false
     }
+
+    /// 服务端停机时强制分离并停止底层驱动子进程，避免残留常驻进程。
+    pub(super) async fn force_stop(&self) {
+        let driver = {
+            let mut state = self.inner.lock().await;
+            state.driver_gen = state.driver_gen.saturating_add(1);
+            state.driver.take()
+        };
+        if let Some(driver) = driver {
+            stop_driver(driver).await;
+        }
+    }
 }
 
 pub(super) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessage> {

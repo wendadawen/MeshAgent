@@ -6,6 +6,7 @@
 //! - 上层：`gateway`（与未来 `team` 互不调用，仅向下组装）。
 
 pub mod gateway;
+pub mod logging;
 pub mod sessions;
 pub mod storage;
 pub mod workspace;
@@ -56,17 +57,32 @@ pub struct ServerHandle {
     pub local_token: String,
     pub info: ServerInfo,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    done_rx: Option<oneshot::Receiver<()>>,
     discovery_path: Option<PathBuf>,
+    pid: u32,
 }
 
 impl ServerHandle {
-    /// 通知后台服务优雅停止，并立即清理服务发现文件。
+    /// 通知后台服务停止，并安全清理属于本进程的服务发现文件。
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(path) = self.discovery_path.take() {
-            let _ = std::fs::remove_file(path);
+            gateway::remove_discovery_if_owned(&path, self.pid);
+        }
+    }
+
+    /// 异步等待监听关闭与全部常驻 Agent 子进程优雅回收（最多 4 秒）。
+    pub async fn shutdown_async(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(done) = self.done_rx.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), done).await;
+        }
+        if let Some(path) = self.discovery_path.take() {
+            gateway::remove_discovery_if_owned(&path, self.pid);
         }
     }
 }

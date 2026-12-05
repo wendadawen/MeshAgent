@@ -1,11 +1,11 @@
-//! 单条连接的握手、心跳、指令与按序号补齐的事件推送。
+//! 单条连接的握手、心跳、并发指令分发、实时踢下线与按序号补齐的事件推送。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{ClientFrame, EventEnvelope, PROTOCOL_VERSION, ServerFrame};
 use mesh_transport::Channel;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
@@ -15,16 +15,19 @@ use crate::gateway::router;
 pub const DEFAULT_CATCHUP_LIMIT: u32 = 2000;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// 单条连接允许同时在途的 RPC 请求上限，防止慢请求阻塞心跳/推流或打爆任务池。
+const MAX_INFLIGHT_RPCS: usize = 32;
 
 /// 处理一条传输通道的完整生命周期。
 pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
-    let Some(hello) = read_hello(channel.as_ref()).await else {
+    let channel: Arc<Box<dyn Channel>> = Arc::new(channel);
+    let Some(hello) = read_hello(channel.as_ref().as_ref()).await else {
         let _ = channel.close().await;
         return;
     };
     if hello.protocol_version != PROTOCOL_VERSION {
         let _ = send_frame(
-            channel.as_ref(),
+            channel.as_ref().as_ref(),
             &ServerFrame::AuthError {
                 message: format!(
                     "协议版本不兼容，服务端为 {PROTOCOL_VERSION}，客户端为 {}",
@@ -42,7 +45,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
             Ok(principal) => Some(principal),
             Err(err) => {
                 let _ = send_frame(
-                    channel.as_ref(),
+                    channel.as_ref().as_ref(),
                     &ServerFrame::AuthError {
                         message: err.to_string(),
                     },
@@ -57,11 +60,15 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     };
 
     let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
+    let mut revocations = principal
+        .as_ref()
+        .filter(|p| !p.is_local_admin)
+        .map(|_| state.auth.subscribe_revocations());
     let latest_seq = match state.store.latest_seq().await {
         Ok(seq) => seq,
         Err(err) => {
             let _ = send_frame(
-                channel.as_ref(),
+                channel.as_ref().as_ref(),
                 &ServerFrame::AuthError {
                     message: err.to_string(),
                 },
@@ -73,7 +80,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     };
     let device_id = principal.as_ref().map(|item| item.device_id.clone());
     if !send_frame(
-        channel.as_ref(),
+        channel.as_ref().as_ref(),
         &ServerFrame::Welcome {
             protocol_version: PROTOCOL_VERSION,
             server: state.info.clone(),
@@ -92,9 +99,22 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         && let Some(since) = hello.since_seq
         && since < latest_seq
     {
-        last_sent = catch_up(channel.as_ref(), &state, since).await;
+        let (cursor, alive) = catch_up(channel.as_ref().as_ref(), &state, since).await;
+        if !alive {
+            let _ = channel.close().await;
+            return;
+        }
+        last_sent = cursor;
     }
-    run_loop(channel.as_ref(), &state, principal, &mut events, last_sent).await;
+    run_loop(
+        &channel,
+        &state,
+        principal,
+        &mut events,
+        &mut revocations,
+        last_sent,
+    )
+    .await;
     let _ = channel.close().await;
 }
 
@@ -155,7 +175,7 @@ async fn read_hello(channel: &dyn Channel) -> Option<HelloParts> {
     }
 }
 
-async fn catch_up(channel: &dyn Channel, state: &AppState, since: u64) -> u64 {
+async fn catch_up(channel: &dyn Channel, state: &AppState, since: u64) -> (u64, bool) {
     let mut cursor = since;
     loop {
         let batch = match state
@@ -166,11 +186,11 @@ async fn catch_up(channel: &dyn Channel, state: &AppState, since: u64) -> u64 {
             Ok(batch) => batch,
             Err(err) => {
                 tracing::warn!("补齐事件失败: {err}");
-                return cursor;
+                return (cursor, true);
             }
         };
         if batch.is_empty() {
-            return cursor;
+            return (cursor, true);
         }
         for envelope in &batch {
             if !send_frame(
@@ -181,23 +201,26 @@ async fn catch_up(channel: &dyn Channel, state: &AppState, since: u64) -> u64 {
             )
             .await
             {
-                return envelope.seq;
+                return (cursor, false);
             }
             cursor = envelope.seq;
         }
         if (batch.len() as u32) < DEFAULT_CATCHUP_LIMIT {
-            return cursor;
+            return (cursor, true);
         }
     }
 }
 
 async fn run_loop(
-    channel: &dyn Channel,
-    state: &AppState,
+    channel: &Arc<Box<dyn Channel>>,
+    state: &Arc<AppState>,
     principal: Option<Principal>,
     events: &mut Option<broadcast::Receiver<EventEnvelope>>,
+    revocations: &mut Option<broadcast::Receiver<String>>,
     mut last_sent: u64,
 ) {
+    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
+    let device_id = principal.as_ref().map(|p| p.device_id.clone());
     loop {
         tokio::select! {
             incoming = channel.recv() => {
@@ -212,20 +235,25 @@ async fn run_loop(
                         break;
                     }
                 };
-                if !handle_client(channel, state, principal.as_ref(), frame).await {
+                if !handle_client(channel, state, principal.as_ref(), &inflight, frame).await {
                     break;
                 }
             }
-            event = next_event(events) => {
+            event = next_broadcast(events) => {
                 match event {
                     Some(Ok(envelope)) if envelope.seq > last_sent => {
-                        if !send_frame(channel, &ServerFrame::Event { envelope: envelope.clone() }).await {
+                        if !send_frame(channel.as_ref().as_ref(), &ServerFrame::Event { envelope: envelope.clone() }).await {
                             break;
                         }
                         last_sent = envelope.seq;
                     }
-                    Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        last_sent = catch_up(channel, state, last_sent).await;
+                    Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                        tracing::debug!(skipped, "客户端事件通道滞后，转为数据库补齐");
+                        let (cursor, alive) = catch_up(channel.as_ref().as_ref(), state, last_sent).await;
+                        if !alive {
+                            break;
+                        }
+                        last_sent = cursor;
                     }
                     Some(Err(broadcast::error::RecvError::Closed)) => {
                         *events = None;
@@ -233,33 +261,64 @@ async fn run_loop(
                     Some(Ok(_)) | None => {}
                 }
             }
+            revoked = next_broadcast(revocations) => {
+                match revoked {
+                    Some(Ok(id)) if device_id.as_deref() == Some(id.as_str()) => {
+                        let _ = send_frame(
+                            channel.as_ref().as_ref(),
+                            &ServerFrame::AuthError { message: "当前设备凭证已被撤销".into() },
+                        ).await;
+                        break;
+                    }
+                    Some(Err(broadcast::error::RecvError::Closed)) => {
+                        *revocations = None;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
 
 async fn handle_client(
-    channel: &dyn Channel,
-    state: &AppState,
+    channel: &Arc<Box<dyn Channel>>,
+    state: &Arc<AppState>,
     principal: Option<&Principal>,
+    inflight: &Arc<Semaphore>,
     frame: ClientFrame,
 ) -> bool {
     match frame {
         ClientFrame::Heartbeat { ts } => {
-            send_frame(channel, &ServerFrame::HeartbeatAck { ts }).await
+            send_frame(channel.as_ref().as_ref(), &ServerFrame::HeartbeatAck { ts }).await
         }
         ClientFrame::Request { id, command } => {
-            let result = router::dispatch(state, principal, command).await;
-            send_frame(channel, &ServerFrame::Response { id, result }).await
+            // 并发执行 RPC，避免耗时指令（如探测全部厂商）阻塞同连接的心跳与实时流式推送。
+            let Ok(permit) = Arc::clone(inflight).acquire_owned().await else {
+                return false;
+            };
+            let channel = Arc::clone(channel);
+            let state = Arc::clone(state);
+            let principal = principal.cloned();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let result = router::dispatch(&state, principal.as_ref(), command).await;
+                let _ = send_frame(
+                    channel.as_ref().as_ref(),
+                    &ServerFrame::Response { id, result },
+                )
+                .await;
+            });
+            true
         }
         ClientFrame::Hello { .. } => true,
     }
 }
 
-async fn next_event(
-    events: &mut Option<broadcast::Receiver<EventEnvelope>>,
-) -> Option<Result<EventEnvelope, broadcast::error::RecvError>> {
-    match events.as_mut() {
-        Some(rx) => Some(rx.recv().await),
+async fn next_broadcast<T: Clone>(
+    rx: &mut Option<broadcast::Receiver<T>>,
+) -> Option<Result<T, broadcast::error::RecvError>> {
+    match rx.as_mut() {
+        Some(receiver) => Some(receiver.recv().await),
         None => std::future::pending().await,
     }
 }
