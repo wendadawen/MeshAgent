@@ -311,7 +311,12 @@ impl LinkMachine {
         self.synced = true;
         if envelope.seq > view.latest_seq {
             view.latest_seq = envelope.seq;
-            self.publish_connected(view);
+            // 仅静默刷新本地连接快照中的游标，避免流式吐字时向前端高频广播 StateChanged。
+            self.state_tx.send_modify(|state| {
+                if let ConnectionState::Connected { latest_seq, .. } = state {
+                    *latest_seq = view.latest_seq;
+                }
+            });
         }
         let _ = self
             .args

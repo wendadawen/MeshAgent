@@ -10,9 +10,10 @@ use mesh_protocol::{
 use uuid::Uuid;
 
 use crate::sessions::engine::{self, now_ms};
-use crate::sessions::live::{LiveSession, is_busy, normalize_restarted, provider_err};
+use crate::sessions::live::{LiveSession, is_busy, normalize_restarted};
 use crate::sessions::manager::{SessionError, SessionManager};
 use crate::sessions::terminal_sync;
+use crate::sessions::turn::begin_compact;
 
 impl SessionManager {
     pub(super) async fn insert_session(
@@ -34,10 +35,13 @@ impl SessionManager {
             self.engine.providers.get(provider).ok_or_else(|| {
                 SessionError::Provider(format!("未注册厂商: {}", provider.as_str()))
             })?;
-        let info = driver.probe().await;
         let model = match model {
-            Some(value) if !value.trim().is_empty() => value,
-            _ => info.default_model.unwrap_or_else(|| "default".to_owned()),
+            Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
+            _ => driver
+                .probe()
+                .await
+                .default_model
+                .unwrap_or_else(|| "default".to_owned()),
         };
         let title = match title {
             Some(value) if !value.trim().is_empty() => value,
@@ -163,16 +167,17 @@ impl SessionManager {
     pub async fn compact_session(&self, session_id: &str) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
+        {
+            let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::InvalidInput("会话已归档".into()));
+            }
+            if is_busy(state.session.status) {
+                return Err(SessionError::InvalidInput("会话正忙，请等本轮完成后再压缩".into()));
+            }
+        }
         live.ensure_driver(&self.engine).await?;
-        let driver = live
-            .inner
-            .lock()
-            .await
-            .driver
-            .clone()
-            .ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
-        driver.compact().await.map_err(provider_err)?;
-        Ok(())
+        begin_compact(&self.engine, &live).await
     }
 
     pub async fn list_slash_commands(

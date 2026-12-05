@@ -57,7 +57,7 @@ async fn main() {
                 node_id = %handle.info.node_id,
                 "MeshAgent 后台服务已启动"
             );
-            let _ = tokio::signal::ctrl_c().await;
+            wait_shutdown_signal().await;
             tracing::info!("收到退出信号，正在优雅关闭后台服务");
             handle.shutdown();
         }
@@ -86,4 +86,20 @@ fn default_node_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "MeshAgent Host".to_owned())
+}
+
+/// 同时监听 `SIGINT`（Ctrl-C）与 Unix `SIGTERM`（桌面端停止按钮），保证优雅退场与清理发现文件。
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

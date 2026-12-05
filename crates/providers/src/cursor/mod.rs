@@ -1,28 +1,37 @@
 //! Cursor CLI 驱动：真实 `agent` / `cursor-agent` 进程，适配 Grok 4.7 流式输出与重启续聊。
 
+mod chats;
 mod cli;
 mod parse;
 mod turn;
 mod wire;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, PermissionMode, ProviderKind, SlashCommand};
-use tokio::sync::mpsc;
+use mesh_protocol::{
+    ApprovalDecision, PermissionMode, ProviderInfo, ProviderKind, SlashCommand,
+    TerminalSessionCandidate,
+};
+use tokio::sync::{RwLock, mpsc};
 
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
 
 /// 上下文压缩时发给当前会话的简短指令。
 const COMPACT_PROMPT: &str = "请压缩当前会话上下文，仅保留目标、关键决策、约束与未完成事项。";
+/// 厂商探测缓存有效期，避免频繁拉起 CLI 子进程拖慢界面。
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Cursor CLI 驱动。
 #[derive(Debug, Default, Clone)]
-pub struct CursorDriver;
+pub struct CursorDriver {
+    probe_cache: Arc<RwLock<Option<(Instant, ProviderInfo)>>>,
+}
 
 impl CursorDriver {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -36,8 +45,24 @@ impl SessionDriver for CursorDriver {
         ProviderKind::Cursor
     }
 
-    async fn probe(&self) -> mesh_protocol::ProviderInfo {
-        cli::probe_cursor().await
+    async fn probe(&self) -> ProviderInfo {
+        {
+            let guard = self.probe_cache.read().await;
+            if let Some((cached_at, info)) = guard.as_ref()
+                && cached_at.elapsed() < PROBE_CACHE_TTL
+            {
+                return info.clone();
+            }
+        }
+        let fresh = cli::probe_cursor().await;
+        if fresh.available {
+            *self.probe_cache.write().await = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    async fn list_terminal_sessions(&self) -> Result<Vec<TerminalSessionCandidate>, ProviderError> {
+        Ok(chats::list_cursor_chats().await)
     }
 
     async fn open(

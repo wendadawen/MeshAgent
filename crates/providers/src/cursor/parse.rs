@@ -53,7 +53,35 @@ pub(crate) fn parse_models_output(raw: &str) -> Vec<ModelInfo> {
         }
         models.push(ModelInfo { id, label });
     }
+    prioritize_models(&mut models);
     models
+}
+
+/// 将高频常用模型排到前面，其余保持 CLI 原顺序，便于桌面与移动端快速选择。
+fn prioritize_models(models: &mut [ModelInfo]) {
+    models.sort_by_key(|model| model_priority(&model.id));
+}
+
+fn model_priority(id: &str) -> usize {
+    const FEATURED: &[&str] = &[
+        "grok-4.7-medium",
+        "grok-4.7-medium-fast",
+        "grok-4.7-high",
+        "grok-4.7-high-fast",
+        "grok-4.7-low",
+        "auto",
+        "composer-2.5",
+        "composer-2.5-fast",
+        "claude-opus-5-thinking-high",
+        "claude-sonnet-5-thinking-high",
+        "gpt-5.6-sol-high",
+        "gpt-6.2-sol-high",
+        "gemini-4-neon-high",
+    ];
+    FEATURED
+        .iter()
+        .position(|candidate| *candidate == id)
+        .unwrap_or(FEATURED.len())
 }
 
 pub(crate) fn pick_default_model(models: &[ModelInfo]) -> Option<String> {
@@ -178,9 +206,10 @@ mod tests {
         let raw = "\u{feff}\u{1b}[1;32mAvailable models\u{1b}[0m\n\u{200b}grok-4.7-high - High\ncomposer-2.5 - Composer\ngrok-\u{200b}4.7-\u{1b}[0mmedium - Grok 4.7 Medium\n";
         let models = parse_models_output(raw);
         assert_eq!(models.len(), 3);
-        assert_eq!(models[0].id, "grok-4.7-high");
-        assert_eq!(models[2].id, "grok-4.7-medium");
-        assert_eq!(models[2].label, "Grok 4.7 Medium");
+        assert_eq!(models[0].id, "grok-4.7-medium");
+        assert_eq!(models[0].label, "Grok 4.7 Medium");
+        assert_eq!(models[1].id, "grok-4.7-high");
+        assert_eq!(models[2].id, "composer-2.5");
         assert_eq!(
             pick_default_model(&models).as_deref(),
             Some("grok-4.7-medium")

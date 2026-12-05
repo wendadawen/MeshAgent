@@ -11,6 +11,7 @@ type TerminalRow = Awaited<ReturnType<MeshController["listTerminal"]>>[number];
 
 export function NewSessionModal(props: { store: MeshController; onClose: () => void; onCreated: () => void }) {
   const { store } = props;
+  const { listDirs, listTerminal, createSession, importTerminal } = store;
   const [tab, setTab] = useState<"new" | "import">("new");
   const [provider, setProvider] = useState<ProviderKind>("cursor");
   const [model, setModel] = useState("grok-4.7-medium");
@@ -21,15 +22,16 @@ export function NewSessionModal(props: { store: MeshController; onClose: () => v
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const info = store.providers.find((item) => item.kind === provider);
+  const defaultModel = info?.default_model ?? null;
   const models = info?.models ?? [];
 
   useEffect(() => {
-    if (info?.default_model) setModel(info.default_model);
-  }, [info]);
+    if (defaultModel) setModel(defaultModel);
+  }, [provider, defaultModel]);
 
   useEffect(() => {
     let stale = false;
-    void store.listDirs(null).then((next) => {
+    void listDirs(null).then((next) => {
       if (!stale) setDirs(next);
     }).catch((err: unknown) => {
       if (!stale) setError(messageOf(err));
@@ -37,12 +39,12 @@ export function NewSessionModal(props: { store: MeshController; onClose: () => v
     return () => {
       stale = true;
     };
-  }, [store]);
+  }, [listDirs]);
 
   useEffect(() => {
     if (tab !== "import") return undefined;
     let stale = false;
-    void store.listTerminal(provider).then((next) => {
+    void listTerminal(provider).then((next) => {
       if (!stale) setRows(next);
     }).catch((err: unknown) => {
       if (!stale) setError(messageOf(err));
@@ -50,17 +52,17 @@ export function NewSessionModal(props: { store: MeshController; onClose: () => v
     return () => {
       stale = true;
     };
-  }, [store, tab, provider]);
+  }, [listTerminal, tab, provider]);
 
   const enter = (path: string | null) => {
     setError(null);
-    void store.listDirs(path).then(setDirs).catch((err: unknown) => setError(messageOf(err)));
+    void listDirs(path).then(setDirs).catch((err: unknown) => setError(messageOf(err)));
   };
 
   const create = () => {
     if (!dirs) return;
     setBusy(true);
-    void store.createSession({
+    void createSession({
       provider,
       model,
       cwd: dirs.current,
@@ -74,7 +76,7 @@ export function NewSessionModal(props: { store: MeshController; onClose: () => v
 
   const importRow = (row: TerminalRow) => {
     setBusy(true);
-    void store.importTerminal(provider, row.external_id, row.cwd, row.title).then(() => {
+    void importTerminal(provider, row.external_id, row.cwd, row.title).then(() => {
       props.onCreated();
       props.onClose();
     }).catch((err: unknown) => setError(messageOf(err))).finally(() => setBusy(false));

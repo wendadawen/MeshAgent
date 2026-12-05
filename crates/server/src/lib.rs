@@ -54,13 +54,17 @@ pub struct ServerHandle {
     pub local_token: String,
     pub info: ServerInfo,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    discovery_path: Option<PathBuf>,
 }
 
 impl ServerHandle {
-    /// 通知后台服务优雅停止。
+    /// 通知后台服务优雅停止，并立即清理服务发现文件。
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(path) = self.discovery_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
