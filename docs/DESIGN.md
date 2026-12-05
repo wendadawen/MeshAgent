@@ -216,6 +216,7 @@ MeshAgent/
   - 落地 `transport/{crypto,wss}` 与 `wss-relay`、开放局域网直连、多 Hub 切换、Link 降级、全局待处理、`clients/mobile`（全功能一致 + 后台轻保活与系统通知）。
 - **第 3 阶段：多账号隔离、中途换号与出口防护**
   - 落地 `AccountProvider`、账号级 `egress` 防国内直连与代理桥、多桶额度查询、会话中途无损换 Agent / 账号（全量原文直传 / `handoff.md`）。
+  - 统一设计上下文上限：现阶段驱动接口 `context_limit` 一律返回 0，界面只显示已用量。
 - **第 4 阶段：任意会话按编组调度子会话**
   - 落地 `workspace/git` worktree、`server/team` 编组调度与总控 MCP、父会话优先审批/提问与高风险上报、无输出自动唤醒、归档联动。
 - **第 5 阶段：工作区辅助、用量排行与全端扩展**
