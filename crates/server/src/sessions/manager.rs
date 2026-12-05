@@ -1,7 +1,8 @@
 //! 统一会话引擎：生命周期、排队插话、审批、打断与事件广播。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, Event, EventEnvelope, PermissionMode, ProviderKind,
@@ -15,6 +16,10 @@ use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{self, LiveSession, is_busy, normalize_restarted, provider_err};
 use crate::sessions::turn::{begin_turn, enqueue};
 use crate::storage::Store;
+
+/// 热进程空闲超时休眠阈值（15 分钟无活动即回收，下次发消息按 `external_id` 自动恢复）。
+const IDLE_DRIVER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 会话层业务错误。
 #[derive(Debug, Error)]
@@ -41,19 +46,21 @@ pub struct SessionDetail {
 /// 统一会话管理器。
 pub struct SessionManager {
     pub(super) engine: Engine,
-    pub(super) lives: Mutex<HashMap<String, Arc<LiveSession>>>,
+    pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
 }
 
 impl SessionManager {
     pub fn new(store: Arc<dyn Store>, providers: Arc<ProviderRegistry>) -> Self {
         let (events, _) = broadcast::channel(512);
+        let lives = Arc::new(Mutex::new(HashMap::new()));
+        spawn_idle_reaper(Arc::downgrade(&lives));
         Self {
             engine: Engine {
                 store,
                 providers,
                 events,
             },
-            lives: Mutex::new(HashMap::new()),
+            lives,
         }
     }
 
@@ -156,6 +163,7 @@ impl SessionManager {
             return Err(SessionError::InvalidInput("消息不能为空".into()));
         }
         let live = self.live_for(session_id).await?;
+        live.touch().await;
         let _action = live.action.lock().await;
         let busy = {
             let state = live.inner.lock().await;
@@ -185,6 +193,7 @@ impl SessionManager {
         queue_id: &str,
     ) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
+        live.touch().await;
         let _action = live.action.lock().await;
         let (found, session_id, queue) = {
             let mut state = live.inner.lock().await;
@@ -212,6 +221,7 @@ impl SessionManager {
 
     pub async fn interrupt_session(&self, session_id: &str) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
+        live.touch().await;
         let _action = live.action.lock().await;
         let driver = {
             let mut state = live.inner.lock().await;
@@ -240,6 +250,7 @@ impl SessionManager {
         decision: ApprovalDecision,
     ) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
+        live.touch().await;
         let _action = live.action.lock().await;
         let driver = {
             let state = live.inner.lock().await;
@@ -323,18 +334,63 @@ impl SessionManager {
         session_id: &str,
         archived: bool,
     ) -> Result<Session, SessionError> {
-        self.mutate(session_id, move |session| {
-            session.archived = archived;
-            if archived {
-                if matches!(session.status, SessionStatus::Idle | SessionStatus::Error) {
-                    session.status = SessionStatus::Archived;
+        let session = self
+            .mutate(session_id, move |session| {
+                session.archived = archived;
+                if archived {
+                    if matches!(session.status, SessionStatus::Idle | SessionStatus::Error) {
+                        session.status = SessionStatus::Archived;
+                    }
+                } else if session.status == SessionStatus::Archived {
+                    session.status = SessionStatus::Idle;
                 }
-            } else if session.status == SessionStatus::Archived {
-                session.status = SessionStatus::Idle;
-            }
-        })
-        .await
+            })
+            .await?;
+        if archived && let Some(live) = self.lives.lock().await.get(session_id).cloned() {
+            live.detach_if_idle(None).await;
+        }
+        Ok(session)
     }
+
+    /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。
+    #[cfg(test)]
+    pub(crate) async fn reap_idle_drivers(&self, min_idle: Duration) -> usize {
+        sweep_idle(&self.lives, min_idle).await
+    }
+}
+
+fn spawn_idle_reaper(lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Some(map) = lives.upgrade() else {
+                break;
+            };
+            let reaped = sweep_idle(&map, IDLE_DRIVER_TIMEOUT).await;
+            if reaped > 0 {
+                tracing::info!("已空闲休眠 {reaped} 个常驻会话进程");
+            }
+        }
+    });
+}
+
+async fn sweep_idle(
+    lives: &Mutex<HashMap<String, Arc<LiveSession>>>,
+    min_idle: Duration,
+) -> usize {
+    let snapshot: Vec<Arc<LiveSession>> = lives.lock().await.values().cloned().collect();
+    let mut reaped = 0;
+    for live in snapshot {
+        if live.detach_if_idle(Some(min_idle)).await {
+            reaped += 1;
+        }
+    }
+    reaped
 }
 
 #[cfg(test)]
@@ -810,6 +866,67 @@ mod tests {
         })
         .await?;
         assert!(manager.compact_session(&session.id).await.is_err());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<(), String> {
+        let Harness { manager, dir, log, .. } = harness().await?;
+        let mut rx = manager.subscribe();
+        let cwd = dir.to_string_lossy().into_owned();
+        let idle_s = manager
+            .create_session(ProviderKind::Mock, None, cwd.clone(), None, None)
+            .await
+            .map_err(|err| err.to_string())?;
+        let busy_s = manager
+            .create_session(ProviderKind::Mock, None, cwd, None, None)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        // 让 idle_s 跑完一轮进入空闲；让 busy_s 停在待审批态。
+        manager
+            .send_message(&idle_s.id, "hello", false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| {
+            matches!(event, Event::TurnFinished { ok: true, .. })
+        })
+        .await?;
+        manager
+            .send_message(&busy_s.id, "block", false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| {
+            matches!(event, Event::ApprovalRequested { .. })
+        })
+        .await?;
+
+        // 空闲扫描只回收空闲会话，不碰待审批/运行中的会话。
+        let reaped = manager.reap_idle_drivers(Duration::ZERO).await;
+        assert_eq!(reaped, 1);
+        assert!(manager.driver_of(&idle_s.id).await.is_none());
+        assert!(manager.driver_of(&busy_s.id).await.is_some());
+
+        // 休眠后再发消息会自动恢复驱动继续对话。
+        manager
+            .send_message(&idle_s.id, "again", false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| {
+            matches!(event, Event::TurnFinished { ok: true, .. })
+        })
+        .await?;
+        assert!(manager.driver_of(&idle_s.id).await.is_some());
+
+        // 归档会话立即回收驱动。
+        manager
+            .archive_session(&idle_s.id, true)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(manager.driver_of(&idle_s.id).await.is_none());
+        assert_eq!(log.lock().await.as_slice(), ["hello", "block", "again"]);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())

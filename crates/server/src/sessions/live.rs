@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mesh_protocol::{ApprovalRequest, QueuedMessage, Session, SessionStatus};
 use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
@@ -29,6 +30,8 @@ pub(super) struct LiveState {
     /// 手动打断后，本轮结束不要自动拉起队列。
     pub hold_queue: bool,
     pub(super) driver_gen: u64,
+    /// 最近一次活跃时间（用于空闲超时休眠热进程）。
+    pub last_activity: Instant,
 }
 
 pub(super) fn is_busy(status: SessionStatus) -> bool {
@@ -58,6 +61,7 @@ impl LiveSession {
                 turn_id: None,
                 hold_queue: false,
                 driver_gen: 0,
+                last_activity: Instant::now(),
             }),
             action: Mutex::new(()),
             open_gate: Mutex::new(()),
@@ -106,6 +110,7 @@ impl LiveSession {
             state.driver_gen = state.driver_gen.saturating_add(1);
             let generation = state.driver_gen;
             state.driver = Some(Arc::clone(&driver));
+            state.last_activity = Instant::now();
             generation
         };
         let engine = engine.clone();
@@ -114,6 +119,44 @@ impl LiveSession {
             pump::run_pump(rx, engine, live, generation).await;
         });
         Ok(())
+    }
+
+    /// 刷新活跃时间戳，推迟空闲休眠。
+    pub(super) async fn touch(&self) {
+        self.inner.lock().await.last_activity = Instant::now();
+    }
+
+    /// 若会话当前空闲（且满足最短空闲时长），分离并关闭常驻驱动释放内存。
+    pub(super) async fn detach_if_idle(&self, min_idle: Option<Duration>) -> bool {
+        let _action = match min_idle {
+            Some(_) => match self.action.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return false,
+            },
+            None => self.action.lock().await,
+        };
+        let driver = {
+            let mut state = self.inner.lock().await;
+            if state.driver.is_none()
+                || is_busy(state.session.status)
+                || !state.queue.is_empty()
+                || !state.pending.is_empty()
+            {
+                return false;
+            }
+            if let Some(limit) = min_idle
+                && state.last_activity.elapsed() < limit
+            {
+                return false;
+            }
+            state.driver_gen = state.driver_gen.saturating_add(1);
+            state.driver.take()
+        };
+        if let Some(driver) = driver {
+            stop_driver(driver).await;
+            return true;
+        }
+        false
     }
 }
 

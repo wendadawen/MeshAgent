@@ -293,6 +293,7 @@ async fn on_turn_finished(
             SessionStatus::Error
         };
         state.session.updated_at = now_ms();
+        state.last_activity = std::time::Instant::now();
         let next = if hold {
             None
         } else {
