@@ -253,12 +253,13 @@ fn min_level(command: &Command) -> DeviceLevel {
         | Command::CancelQueuedMessage { .. }
         | Command::InterruptSession { .. }
         | Command::RespondApproval { .. }
+        | Command::RespondQuestion { .. }
         | Command::SetSessionModel { .. }
         | Command::SetSessionPermission { .. }
         | Command::RenameSession { .. }
         | Command::ArchiveSession { .. }
-        | Command::CompactSession { .. } => DeviceLevel::Write,
-        Command::Ping
+        | Command::CompactSession { .. }
+        | Command::Ping
         | Command::ServerInfo
         | Command::RedeemPairingCode { .. }
         | Command::ListProviders
@@ -266,8 +267,7 @@ fn min_level(command: &Command) -> DeviceLevel {
         | Command::ListSessions { .. }
         | Command::GetSession { .. }
         | Command::ListSlashCommands { .. }
-        | Command::GetResumeCommand { .. }
-        | Command::EventsSince { .. } => DeviceLevel::Read,
+        | Command::EventsSince { .. } => DeviceLevel::Write,
     }
 }
 
@@ -413,6 +413,7 @@ mod tests {
                 &Command::SendMessage {
                     session_id: "s".into(),
                     text: "hi".into(),
+                    images: Vec::new(),
                     steer: false,
                 }
             )
@@ -428,37 +429,23 @@ mod tests {
             .is_err()
         );
 
-        let reader = Principal {
-            device_id: "r".into(),
-            level: DeviceLevel::Read,
-            is_local_admin: false,
-        };
         assert!(
             authorize(
-                &reader,
-                &Command::ListSessions {
-                    include_archived: false,
-                    query: None
+                &principal,
+                &Command::SendMessage {
+                    session_id: "s".into(),
+                    text: "hi".into(),
+                    images: Vec::new(),
+                    steer: false,
                 }
             )
             .is_ok()
         );
         assert!(
             authorize(
-                &reader,
-                &Command::SendMessage {
-                    session_id: "s".into(),
-                    text: "hi".into(),
-                    steer: false,
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            authorize(
                 &local,
                 &Command::CreatePairingCode {
-                    level: DeviceLevel::Read
+                    level: DeviceLevel::Write
                 }
             )
             .is_ok()

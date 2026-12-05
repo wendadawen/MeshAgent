@@ -1,8 +1,7 @@
-//! MeshAgent 唯一纯数据契约包。
+//! MeshAgent 唯一数据契约包（7 大核心接口边界之一）。
 //!
-//! 职责：
-//! - 定义前后端与服务端/客户端共用的领域模型、RPC 指令、带序号事件流、帧格式与配对码；
-//! - 作为零内部依赖的单一真相源，自动导出 TypeScript 类型到 `clients/ui/src/protocol/generated/`。
+//! 零内部依赖，所有 `Command`、`Reply`、`EventEnvelope` 与领域模型均以此处为唯一源，
+//! 并通过 `ts-rs` 自动导出前端 TypeScript 类型定义到 `clients/ui/src/protocol/generated/`。
 
 pub mod command;
 pub mod event;
@@ -13,48 +12,69 @@ pub mod wire;
 pub use command::{Command, ErrorPayload, Reply, RpcResult};
 pub use event::{Event, EventEnvelope, NoticeLevel};
 pub use model::{
-    AccountProfile, ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo,
-    ExternalMcpServer, ModelInfo, PermissionMode, ProviderInfo, ProviderKind, QueuedMessage,
-    ServerInfo, Session, SessionStatus, SlashCommand,
+    AccountProfile, ApprovalDecision, ApprovalRequest, DecisionActor, DeviceInfo, DeviceLevel,
+    DirEntryInfo, ExternalMcpServer, ImageAttachment, ModelInfo, PermissionMode, ProviderInfo,
+    ProviderKind, QuestionOption, QuestionRequest, QueuedMessage, ServerInfo, Session,
+    SessionStatus, SlashCommand, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 
 #[cfg(test)]
 mod ts_export {
-    use super::*;
+    use std::path::PathBuf;
     use ts_rs::TS;
 
-    /// 导出全部协议类型到前端目录（由 `TS_RS_EXPORT_DIR` 指定输出路径）。
+    use crate::{
+        AccountProfile, ApprovalDecision, ApprovalRequest, ClientFrame, Command, DecisionActor,
+        DeviceInfo, DeviceLevel, DirEntryInfo, ErrorPayload, Event, EventEnvelope,
+        ExternalMcpServer, ImageAttachment, ModelInfo, NoticeLevel, PairingPayload, PermissionMode,
+        ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage, Reply,
+        RpcResult, ServerFrame, ServerInfo, Session, SessionStatus, SlashCommand, TurnUsage,
+    };
+
     #[test]
     fn export_typescript_bindings() {
-        let _ = (
-            ProviderKind::export_all(),
-            PermissionMode::export_all(),
-            SessionStatus::export_all(),
-            ModelInfo::export_all(),
-            ProviderInfo::export_all(),
-            Session::export_all(),
-            QueuedMessage::export_all(),
-            ApprovalDecision::export_all(),
-            ApprovalRequest::export_all(),
-            SlashCommand::export_all(),
-            DirEntryInfo::export_all(),
-            DeviceLevel::export_all(),
-            DeviceInfo::export_all(),
-            ServerInfo::export_all(),
-            AccountProfile::export_all(),
-            ExternalMcpServer::export_all(),
-            NoticeLevel::export_all(),
-            Event::export_all(),
-            EventEnvelope::export_all(),
-            ErrorPayload::export_all(),
-            Command::export_all(),
-            Reply::export_all(),
-            RpcResult::export_all(),
-            PairingPayload::export_all(),
-            ClientFrame::export_all(),
-            ServerFrame::export_all(),
-        );
+        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../clients/ui/src/protocol/generated");
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let results = [
+            ProviderKind::export_all_to(&out_dir),
+            PermissionMode::export_all_to(&out_dir),
+            SessionStatus::export_all_to(&out_dir),
+            ModelInfo::export_all_to(&out_dir),
+            ProviderInfo::export_all_to(&out_dir),
+            Session::export_all_to(&out_dir),
+            ImageAttachment::export_all_to(&out_dir),
+            QueuedMessage::export_all_to(&out_dir),
+            DecisionActor::export_all_to(&out_dir),
+            ApprovalDecision::export_all_to(&out_dir),
+            ApprovalRequest::export_all_to(&out_dir),
+            QuestionOption::export_all_to(&out_dir),
+            QuestionRequest::export_all_to(&out_dir),
+            TurnUsage::export_all_to(&out_dir),
+            SlashCommand::export_all_to(&out_dir),
+            DirEntryInfo::export_all_to(&out_dir),
+            DeviceLevel::export_all_to(&out_dir),
+            DeviceInfo::export_all_to(&out_dir),
+            ServerInfo::export_all_to(&out_dir),
+            AccountProfile::export_all_to(&out_dir),
+            ExternalMcpServer::export_all_to(&out_dir),
+            PairingPayload::export_all_to(&out_dir),
+            ErrorPayload::export_all_to(&out_dir),
+            RpcResult::export_all_to(&out_dir),
+            Command::export_all_to(&out_dir),
+            Reply::export_all_to(&out_dir),
+            NoticeLevel::export_all_to(&out_dir),
+            EventEnvelope::export_all_to(&out_dir),
+            Event::export_all_to(&out_dir),
+            ClientFrame::export_all_to(&out_dir),
+            ServerFrame::export_all_to(&out_dir),
+        ];
+
+        for result in results {
+            assert!(result.is_ok(), "导出 TypeScript 类型失败: {result:?}");
+        }
     }
 }

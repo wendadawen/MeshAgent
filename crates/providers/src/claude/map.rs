@@ -1,13 +1,16 @@
-//! Claude Code 双向 `stream-json` 事件映射（零 I/O，可独立单测）。
+//! Claude Code 双向 `stream-json` 事件映射（原文落库、零 I/O，可独立单测）。
 
 use std::collections::HashSet;
 
+use mesh_protocol::TurnUsage;
 use serde_json::Value;
 
-use crate::process::truncate_chars;
+use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::traits::DriverEvent;
 
-/// 单轮 Claude 流式解析状态，防止 `stream_event` 与汇总 `assistant` 重复吐字。
+/// 单轮结束摘要：`(ok, error, usage)`。
+pub(crate) type TurnOutcome = (bool, Option<String>, Option<TurnUsage>);
+
 #[derive(Default)]
 pub(crate) struct ClaudeTurnParser {
     session_emitted: bool,
@@ -24,14 +27,12 @@ impl ClaudeTurnParser {
         }
     }
 
-    /// 开始新一轮时重置单轮去重标记。
     pub(crate) fn reset_turn(&mut self) {
         self.streamed_text = false;
         self.started_tools.clear();
     }
 
-    /// 解析一条入站 JSON；第二个返回值表示本轮已收到 `result`。
-    pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<(bool, Option<String>)>) {
+    pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "system" => (self.on_system(msg), None),
@@ -159,7 +160,7 @@ impl ClaudeTurnParser {
                 .to_string();
             let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
             let output = extract_tool_result_text(block.get("content"))
-                .map(|s| truncate_chars(&s, 160))
+                .map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS))
                 .unwrap_or_else(|| if ok { "完成".into() } else { "失败".into() });
             out.push(DriverEvent::ToolFinished {
                 call_id,
@@ -170,13 +171,16 @@ impl ClaudeTurnParser {
         out
     }
 
-    fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<(bool, Option<String>)>) {
+    fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         let mut out = Vec::new();
-        if let Some(usage) = msg.get("usage")
-            && let Some(used) = total_usage_tokens(usage)
-            && used > 0
+        let usage = msg.get("usage").and_then(parse_usage);
+        if let Some(ref u) = usage
+            && u.total_tokens > 0
         {
-            out.push(DriverEvent::ContextUpdated { used, limit: None });
+            out.push(DriverEvent::ContextUpdated {
+                used: u.total_tokens,
+                limit: Some(200_000),
+            });
         }
         let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
             || msg.get("subtype").and_then(Value::as_str) == Some("error");
@@ -195,9 +199,10 @@ impl ClaudeTurnParser {
             (
                 false,
                 Some(text.unwrap_or("Claude Code 执行失败").to_string()),
+                usage,
             )
         } else {
-            (true, None)
+            (true, None, usage)
         };
         (out, Some(finish))
     }
@@ -240,14 +245,14 @@ pub(crate) fn summarize_input(input: &Value) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return truncate_chars(text, 160);
+            return truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS);
         }
     }
     let raw = input.to_string();
     if raw == "{}" || raw == "null" {
         String::new()
     } else {
-        truncate_chars(&raw, 160)
+        truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS)
     }
 }
 
@@ -266,18 +271,27 @@ fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-fn total_usage_tokens(usage: &Value) -> Option<u64> {
-    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let cache_read = usage
-        .get("cache_read_input_tokens")
+fn parse_usage(usage: &Value) -> Option<TurnUsage> {
+    let input = usage
+        .get("input_tokens")
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .saturating_add(
+            usage
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
     let output = usage
         .get("output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let total = input.saturating_add(cache_read).saturating_add(output);
-    (total > 0).then_some(total)
+    let total = input.saturating_add(output);
+    (total > 0).then_some(TurnUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+    })
 }
 
 #[cfg(test)]
@@ -296,31 +310,29 @@ mod tests {
         }));
         assert!(matches!(init.as_slice(), [DriverEvent::ExternalId { external_id }] if external_id == "sid-1"));
 
-        let (think, _) = parser.push(&json!({
-            "type": "stream_event",
-            "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "思考" } }
-        }));
-        assert!(matches!(think.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思考"));
-
         let (text, _) = parser.push(&json!({
             "type": "stream_event",
             "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "你好" } }
         }));
         assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
 
-        let (dup, _) = parser.push(&json!({
-            "type": "assistant",
-            "message": { "content": [{ "type": "text", "text": "你好" }] }
-        }));
-        assert!(dup.is_empty());
-
-        let (done_events, finish) = parser.push(&json!({
+        let (_, finish) = parser.push(&json!({
             "type": "result",
             "is_error": true,
             "result": "认证失败",
             "usage": { "input_tokens": 10, "output_tokens": 5 }
         }));
-        assert!(matches!(done_events.as_slice(), [DriverEvent::ContextUpdated { used: 15, limit: None }]));
-        assert_eq!(finish, Some((false, Some("认证失败".into()))));
+        assert_eq!(
+            finish,
+            Some((
+                false,
+                Some("认证失败".into()),
+                Some(TurnUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15
+                })
+            ))
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Codex `DriverSession` 实现：后台预热、轮次执行、原生打断与上下文压缩。
+//! Codex `DriverSession` 实现：后台预热、轮次执行、图片与推理强度透传、提问/审批回包与原生打断。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,8 +13,8 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
 use crate::codex::conn::CodexState;
-use crate::codex::map::{approval_policy, approval_reply};
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec};
+use crate::codex::map::{approval_policy, approval_reply, build_turn_input};
+use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec, TurnInput};
 
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -46,10 +46,13 @@ impl CodexSession {
             events,
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),
+            effort: Mutex::new(spec.effort),
             permission: Mutex::new(spec.permission),
             conn: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
+            questions: Mutex::new(HashMap::new()),
             active_turn_id: Mutex::new(None),
+            last_usage: Mutex::new(None),
             turn_active: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -67,7 +70,7 @@ impl CodexSession {
 
 #[async_trait]
 impl DriverSession for CodexSession {
-    async fn send_turn(&self, text: &str) -> Result<(), ProviderError> {
+    async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
         if self.state.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
@@ -80,17 +83,14 @@ impl DriverSession for CodexSession {
             return Err(ProviderError::Process("当前已有轮次在执行".into()));
         }
         self.state.cancelled.store(false, Ordering::SeqCst);
+        *self.state.last_usage.lock().await = None;
 
         let state = Arc::clone(&self.state);
-        let prompt = text.to_string();
         tokio::spawn(async move {
-            if let Err(err) = start_turn(&state, &prompt).await {
-                let msg = if state.cancelled.load(Ordering::SeqCst) {
-                    "已打断".to_string()
-                } else {
-                    err.to_string()
-                };
-                state.finish_turn(false, Some(msg)).await;
+            if let Err(err) = start_turn(&state, &input).await {
+                let cancelled = state.cancelled.load(Ordering::SeqCst);
+                let msg = if cancelled { "已打断".to_string() } else { err.to_string() };
+                state.finish_turn(false, cancelled, Some(msg)).await;
             }
         });
         Ok(())
@@ -113,12 +113,33 @@ impl DriverSession for CodexSession {
             .await
     }
 
+    async fn respond_question(
+        &self,
+        question_id: &str,
+        answer: &str,
+    ) -> Result<(), ProviderError> {
+        let pending = self.state.questions.lock().await.remove(question_id);
+        let Some(pending) = pending else {
+            return Err(ProviderError::InvalidInput(format!(
+                "未找到待回答的提问: {question_id}"
+            )));
+        };
+        let key = pending.question_key.unwrap_or_else(|| "answer".into());
+        pending
+            .rpc
+            .reply_ok(
+                pending.rpc_id,
+                json!({ "answers": { key: { "answers": [answer] } } }),
+            )
+            .await
+    }
+
     async fn interrupt(&self) -> Result<(), ProviderError> {
         if !self.state.turn_active.load(Ordering::SeqCst) {
             return Ok(());
         }
         self.state.cancelled.store(true, Ordering::SeqCst);
-        self.state.cancel_pending_approvals().await;
+        self.state.cancel_pending_requests().await;
         let conn = self.state.conn.lock().await.clone();
         let turn_id = self.state.active_turn_id.lock().await.clone();
         if let (Some(live), Some(turn_id)) = (conn, turn_id)
@@ -136,8 +157,14 @@ impl DriverSession for CodexSession {
         Ok(())
     }
 
-    async fn set_model(&self, model: &str) -> Result<(), ProviderError> {
+    async fn set_model(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+        _fast: bool,
+    ) -> Result<(), ProviderError> {
         *self.state.model.lock().await = model.to_string();
+        *self.state.effort.lock().await = effort.map(str::to_string);
         Ok(())
     }
 
@@ -165,7 +192,7 @@ impl DriverSession for CodexSession {
             let live = match state.ensure_ready().await {
                 Ok(live) => live,
                 Err(err) => {
-                    state.finish_turn(false, Some(err.to_string())).await;
+                    state.finish_turn(false, false, Some(err.to_string())).await;
                     return;
                 }
             };
@@ -178,7 +205,7 @@ impl DriverSession for CodexSession {
                 )
                 .await
             {
-                state.finish_turn(false, Some(err.to_string())).await;
+                state.finish_turn(false, false, Some(err.to_string())).await;
             }
         });
         Ok(())
@@ -187,7 +214,7 @@ impl DriverSession for CodexSession {
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.stopped.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
-        self.state.cancel_pending_approvals().await;
+        self.state.cancel_pending_requests().await;
         if let Some(live) = self.state.conn.lock().await.take() {
             live.rpc.shutdown().await;
         }
@@ -195,20 +222,24 @@ impl DriverSession for CodexSession {
     }
 }
 
-async fn start_turn(state: &Arc<CodexState>, prompt: &str) -> Result<(), ProviderError> {
+async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), ProviderError> {
     let live = state.ensure_ready().await?;
     if state.cancelled.load(Ordering::SeqCst) {
         return Err(ProviderError::Process("已打断".into()));
     }
     let model = state.model.lock().await.clone();
+    let effort = state.effort.lock().await.clone();
     let policy = approval_policy(*state.permission.lock().await);
     let mut params = json!({
         "threadId": live.thread_id,
-        "input": [{ "type": "text", "text": prompt }],
+        "input": build_turn_input(input),
         "approvalPolicy": policy,
     });
     if !model.trim().is_empty() && model != "default" {
         params["model"] = Value::String(model);
+    }
+    if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
+        params["effort"] = Value::String(eff);
     }
     let res = live
         .rpc

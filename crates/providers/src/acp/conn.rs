@@ -40,6 +40,12 @@ pub(super) struct LiveConn {
     applied_model: Mutex<Option<String>>,
 }
 
+pub(super) struct DesiredModel {
+    pub model: String,
+    pub effort: Option<String>,
+    pub fast: bool,
+}
+
 pub(super) struct AcpState<A: AcpAdapter> {
     pub adapter: Arc<A>,
     pub cwd: PathBuf,
@@ -47,7 +53,7 @@ pub(super) struct AcpState<A: AcpAdapter> {
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
-    pub desired_model: Mutex<String>,
+    pub desired_model: Mutex<DesiredModel>,
     pub permission: Mutex<PermissionMode>,
     pub conn: Mutex<Option<Arc<LiveConn>>>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -132,11 +138,19 @@ impl<A: AcpAdapter> AcpState<A> {
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) {
-        let requested = self.desired_model.lock().await.clone();
+        let (requested, effort, fast) = {
+            let guard = self.desired_model.lock().await;
+            (guard.model.clone(), guard.effort.clone(), guard.fast)
+        };
         if requested.trim().is_empty() {
             return;
         }
-        let Some(resolved) = self.adapter.resolve_model(&requested, &live.available_models) else {
+        let Some(resolved) = self.adapter.resolve_model(
+            &requested,
+            effort.as_deref(),
+            fast,
+            &live.available_models,
+        ) else {
             return;
         };
         let mut applied = live.applied_model.lock().await;

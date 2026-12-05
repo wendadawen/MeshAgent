@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use mesh_protocol::{ApprovalDecision, PermissionMode};
+use mesh_protocol::{ApprovalDecision, PermissionMode, QuestionOption, TurnUsage};
 use tokio::sync::oneshot;
 
 use super::{CONTEXT_LIMIT, Outcome, SLOW_TURN_BOUND, Shared, TURN_OVERHEAD, TurnCtrl};
@@ -14,6 +14,9 @@ pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Out
     }
     if text.contains("[slow]") {
         return slow_turn(shared, ctrl, text).await;
+    }
+    if text.contains("[ask_question]") {
+        return question_turn(shared, ctrl).await;
     }
     let permission = *shared.permission.lock().await;
     if text.contains("[need_approval]")
@@ -45,7 +48,46 @@ async fn slow_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome {
     tokio::select! {
         biased;
         _ = until_cancelled(ctrl) => Outcome::Interrupted,
-        _ = tokio::time::sleep(SLOW_TURN_BOUND) => Outcome::Done,
+        _ = tokio::time::sleep(SLOW_TURN_BOUND) => Outcome::Done(None),
+    }
+}
+
+async fn question_turn(shared: &Shared, ctrl: &TurnCtrl) -> Outcome {
+    let (tx, rx) = oneshot::channel();
+    let question_id = format!("q-{}", uuid::Uuid::new_v4());
+    *shared.question.lock().await = Some((question_id.clone(), tx));
+    let requested = DriverEvent::QuestionRequested {
+        question_id,
+        prompt: "请选择继续方式？".into(),
+        options: vec![
+            QuestionOption {
+                id: "a".into(),
+                label: "方案A".into(),
+            },
+            QuestionOption {
+                id: "b".into(),
+                label: "方案B".into(),
+            },
+        ],
+    };
+    if !send(shared, requested) {
+        return Outcome::Closed;
+    }
+    match wait_oneshot(ctrl, rx).await {
+        None => Outcome::Interrupted,
+        Some(answer) => {
+            let marker = marker(shared).await;
+            if send(
+                shared,
+                DriverEvent::TextDelta {
+                    text: format!("{marker}已收到回答：{answer}"),
+                },
+            ) {
+                Outcome::Done(None)
+            } else {
+                Outcome::Closed
+            }
+        }
     }
 }
 
@@ -63,8 +105,7 @@ async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome 
     if !send(shared, requested) {
         return Outcome::Closed;
     }
-    let decision = wait_decision(ctrl, rx).await;
-    match decision {
+    match wait_oneshot(ctrl, rx).await {
         None => Outcome::Interrupted,
         Some(ApprovalDecision::Deny) => {
             let marker = marker(shared).await;
@@ -74,7 +115,7 @@ async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome 
                     text: format!("{marker}已拒绝"),
                 },
             ) {
-                Outcome::Done
+                Outcome::Done(None)
             } else {
                 Outcome::Closed
             }
@@ -102,7 +143,7 @@ async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome 
                     return Outcome::Closed;
                 }
             }
-            Outcome::Done
+            Outcome::Done(None)
         }
     }
 }
@@ -141,6 +182,11 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
         }
     }
     let used = charge(shared, text).await;
+    let usage = TurnUsage {
+        input_tokens: text.chars().count() as u64 + 32,
+        output_tokens: 32,
+        total_tokens: text.chars().count() as u64 + TURN_OVERHEAD,
+    };
     if send(
         shared,
         DriverEvent::ContextUpdated {
@@ -148,7 +194,7 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
             limit: Some(CONTEXT_LIMIT),
         },
     ) {
-        Outcome::Done
+        Outcome::Done(Some(usage))
     } else {
         Outcome::Closed
     }
@@ -206,10 +252,7 @@ fn truncate(text: &str, max: usize) -> String {
     out
 }
 
-async fn wait_decision(
-    ctrl: &TurnCtrl,
-    mut rx: oneshot::Receiver<ApprovalDecision>,
-) -> Option<ApprovalDecision> {
+async fn wait_oneshot<T>(ctrl: &TurnCtrl, mut rx: oneshot::Receiver<T>) -> Option<T> {
     loop {
         if ctrl.cancel.load(Ordering::SeqCst) {
             return None;
@@ -226,7 +269,7 @@ async fn wait_decision(
                     return None;
                 }
             }
-            decision = &mut rx => return decision.ok(),
+            val = &mut rx => return val.ok(),
         }
     }
 }

@@ -7,18 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, PermissionMode};
+use mesh_protocol::{ApprovalDecision, PermissionMode, TurnUsage};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
-use crate::traits::{DriverEvent, DriverSession, ProviderError};
+use crate::traits::{DriverEvent, DriverSession, ProviderError, TurnInput};
 
 const CONTEXT_LIMIT: u64 = 128_000;
 const TURN_OVERHEAD: u64 = 64;
-/// 慢速轮次未被打断时的最长挂起时间，避免上层测试漏打断时任务永久残留。
 const SLOW_TURN_BOUND: Duration = Duration::from_secs(180);
 
 enum Outcome {
-    Done,
+    Done(Option<TurnUsage>),
     Interrupted,
     Closed,
 }
@@ -47,6 +46,7 @@ struct Shared {
     stopped: AtomicBool,
     turn: Mutex<Option<TurnCtrl>>,
     approval: Mutex<Option<(String, oneshot::Sender<ApprovalDecision>)>>,
+    question: Mutex<Option<(String, oneshot::Sender<String>)>>,
 }
 
 pub(super) struct MockSession {
@@ -70,6 +70,7 @@ impl MockSession {
                 stopped: AtomicBool::new(false),
                 turn: Mutex::new(None),
                 approval: Mutex::new(None),
+                question: Mutex::new(None),
             }),
         }
     }
@@ -77,7 +78,7 @@ impl MockSession {
 
 #[async_trait]
 impl DriverSession for MockSession {
-    async fn send_turn(&self, text: &str) -> Result<(), ProviderError> {
+    async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
         if self.shared.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
@@ -90,19 +91,23 @@ impl DriverSession for MockSession {
             *slot = Some(ctrl.clone());
         }
         let shared = Arc::clone(&self.shared);
-        let text = text.to_string();
         tokio::spawn(async move {
-            let outcome = run::perform(&shared, &ctrl, &text).await;
+            let outcome = run::perform(&shared, &ctrl, &input.text).await;
             clear_turn(&shared, &ctrl).await;
             *shared.approval.lock().await = None;
+            *shared.question.lock().await = None;
             let event = match outcome {
-                Outcome::Done => Some(DriverEvent::TurnFinished {
+                Outcome::Done(usage) => Some(DriverEvent::TurnFinished {
                     ok: true,
+                    interrupted: false,
                     error: None,
+                    usage,
                 }),
                 Outcome::Interrupted => Some(DriverEvent::TurnFinished {
                     ok: false,
+                    interrupted: true,
                     error: Some("已打断".into()),
+                    usage: None,
                 }),
                 Outcome::Closed => None,
             };
@@ -131,6 +136,24 @@ impl DriverSession for MockSession {
         }
     }
 
+    async fn respond_question(
+        &self,
+        question_id: &str,
+        answer: &str,
+    ) -> Result<(), ProviderError> {
+        let mut slot = self.shared.question.lock().await;
+        match slot.take() {
+            Some((id, tx)) if id == question_id => tx
+                .send(answer.to_string())
+                .map_err(|_| ProviderError::Process("提问请求已失效".into())),
+            Some(other) => {
+                *slot = Some(other);
+                Err(ProviderError::InvalidInput("提问编号不匹配".into()))
+            }
+            None => Err(ProviderError::InvalidInput("当前没有待回答提问".into())),
+        }
+    }
+
     async fn interrupt(&self) -> Result<(), ProviderError> {
         if let Some(ctrl) = self.shared.turn.lock().await.as_ref().cloned() {
             ctrl.cancel.store(true, Ordering::SeqCst);
@@ -139,7 +162,12 @@ impl DriverSession for MockSession {
         Ok(())
     }
 
-    async fn set_model(&self, model: &str) -> Result<(), ProviderError> {
+    async fn set_model(
+        &self,
+        model: &str,
+        _effort: Option<&str>,
+        _fast: bool,
+    ) -> Result<(), ProviderError> {
         *self.shared.model.lock().await = model.to_string();
         Ok(())
     }
@@ -172,7 +200,9 @@ impl DriverSession for MockSession {
             .events
             .send(DriverEvent::TurnFinished {
                 ok: true,
+                interrupted: false,
                 error: None,
+                usage: None,
             })
             .map_err(|_| ProviderError::Process("事件通道已关闭".into()))
     }

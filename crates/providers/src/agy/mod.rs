@@ -8,12 +8,13 @@ use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind, SlashCommand};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::acp::{AcpAdapter, AcpDriver};
-use crate::process::{find_binary, first_non_empty_line, run_short, shell_quote, strip_noise};
+use crate::process::{find_binary, first_non_empty_line, run_short, strip_noise};
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
 
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["agy"];
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。
 pub struct AgyDriver(AcpDriver<AgyAdapter>);
@@ -61,10 +62,6 @@ impl SessionDriver for AgyDriver {
     fn slash_commands(&self) -> Vec<SlashCommand> {
         self.0.slash_commands()
     }
-
-    fn resume_command(&self, external_id: &str, cwd: &str) -> Option<String> {
-        self.0.resume_command(external_id, cwd)
-    }
 }
 
 #[async_trait]
@@ -93,14 +90,6 @@ impl AcpAdapter for AgyAdapter {
         let bin = find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES)
             .ok_or_else(|| ProviderError::Unavailable("未找到 Antigravity CLI (`agy`)".into()))?;
         Ok((bin, vec!["acp".to_string()]))
-    }
-
-    fn resume_command(&self, external_id: &str, cwd: &str) -> Option<String> {
-        Some(format!(
-            "cd {} && agy --resume {}",
-            shell_quote(cwd),
-            shell_quote(external_id)
-        ))
     }
 }
 
@@ -135,8 +124,9 @@ async fn probe_agy_cli() -> ProviderInfo {
     }
 }
 
+/// 将 `agy models` 的制表符输出聚合为模型族 + 推理强度列表。
 fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
-    let mut models = Vec::new();
+    let mut families: Vec<ModelInfo> = Vec::new();
     for line in strip_noise(raw).lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("Fetching") {
@@ -149,16 +139,69 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
         if id.is_empty() || id.chars().any(char::is_whitespace) {
             continue;
         }
-        let label = label.trim();
-        let label = if label.is_empty() { id } else { label };
-        if !models.iter().any(|item: &ModelInfo| item.id == id) {
-            models.push(ModelInfo {
-                id: id.to_string(),
-                label: label.to_string(),
-            });
+        let (family, effort) = split_effort(id);
+        if let Some(existing) = families.iter_mut().find(|item| item.id == family) {
+            if let Some(eff) = effort
+                && !existing.efforts.iter().any(|e| e == &eff)
+            {
+                existing.efforts.push(eff);
+            }
+            continue;
+        }
+        let label = strip_paren_effort(label.trim(), &family);
+        families.push(ModelInfo {
+            context_limit: infer_context_limit(&family),
+            id: family,
+            label,
+            efforts: effort.into_iter().collect(),
+            default_effort: None,
+            supports_fast: false,
+            supports_image: true,
+        });
+    }
+    for model in &mut families {
+        model
+            .efforts
+            .sort_by_key(|e| EFFORTS.iter().position(|x| x == e).unwrap_or(99));
+        model.default_effort = if model.efforts.iter().any(|e| e == "high") {
+            Some("high".into())
+        } else {
+            model.efforts.first().cloned()
+        };
+    }
+    families
+}
+
+fn split_effort(id: &str) -> (String, Option<String>) {
+    for eff in EFFORTS {
+        let suffix = format!("-{eff}");
+        if let Some(base) = id.strip_suffix(&suffix)
+            && !base.is_empty()
+        {
+            return (base.to_string(), Some((*eff).to_string()));
         }
     }
-    models
+    (id.to_string(), None)
+}
+
+fn strip_paren_effort(label: &str, fallback: &str) -> String {
+    let cleaned = label
+        .split(" (")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    cleaned.to_string()
+}
+
+fn infer_context_limit(family: &str) -> Option<u64> {
+    if family.starts_with("gemini-") {
+        Some(1_048_576)
+    } else if family.starts_with("claude-") {
+        Some(200_000)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -166,21 +209,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_tab_separated_agy_models() {
-        let raw = "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+    fn groups_tab_separated_agy_models_into_families() {
+        let raw = "Fetching available models...\n\
+                   gemini-4-neon-high\tGemini 4 Neon (High)\n\
+                   gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+                   claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
         let models = parse_agy_models(raw);
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gemini-4-neon-high");
-        assert_eq!(models[0].label, "Gemini 4 Neon (High)");
-        assert_eq!(models[1].id, "claude-opus-5-5-high");
-    }
-
-    #[test]
-    fn resume_command_quotes_shell_args() {
-        let driver = AgyDriver::new();
-        assert_eq!(
-            driver.resume_command("conv-1", "/tmp/a'b").as_deref(),
-            Some(r"cd '/tmp/a'\''b' && agy --resume 'conv-1'")
-        );
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert_eq!(models[0].label, "Gemini 4 Neon");
+        assert_eq!(models[0].efforts, vec!["medium", "high"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+        assert_eq!(models[0].context_limit, Some(1_048_576));
+        assert_eq!(models[1].id, "claude-opus-5-5");
     }
 }

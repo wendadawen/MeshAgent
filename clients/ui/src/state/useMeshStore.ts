@@ -1,19 +1,29 @@
-// 只通过 ClientBridge 维护连接、会话与第 1 阶段操作。
+// 只通过 ClientBridge 维护 Hub 连接、会话、未读、本地草稿、主题偏好与操作。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientBridge, HostConnectionState, LocalDaemonStatus } from "../bridge/interface";
-import type { ProviderInfo, QueuedMessage, SlashCommand } from "../protocol";
+import type { DeviceInfo, EventEnvelope, ProviderInfo, QueuedMessage, SlashCommand } from "../protocol";
 import { createMeshActions } from "./actions";
 import { applyEnvelopes, type LiveData } from "./apply";
+import { querySystemDark, readPreset, readThemePref, writePreset, writeThemePref } from "./prefs";
 import { foldTimeline, unionEvents } from "./timeline";
-import { messageOf, type MeshController, type ThemeMode } from "./types";
+import {
+  messageOf,
+  type LastUsedPreset,
+  type MeshController,
+  type SessionDraft,
+  type ThemeMode,
+  type ThemePref,
+} from "./types";
 
-const EMPTY: LiveData = { sessions: [], events: [], queues: {}, notice: null };
+const EMPTY: LiveData = { sessions: [], events: [], queues: {}, unread: [], notice: null };
 const EMPTY_QUEUE: QueuedMessage[] = [];
+const EMPTY_DRAFT: SessionDraft = { text: "", images: [] };
 
 export function useMeshStore(bridge: ClientBridge): MeshController {
   const hostRef = useRef("local");
-  const [theme, setTheme] = useState<ThemeMode>(() => readTheme());
+  const [themePref, setThemePrefState] = useState<ThemePref>(() => readThemePref());
+  const [sysDark, setSysDark] = useState<boolean>(() => querySystemDark());
   const [daemon, setDaemon] = useState<LocalDaemonStatus>({
     supported: false,
     running: false,
@@ -23,91 +33,101 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
   const [daemonBusy, setDaemonBusy] = useState(false);
   const [connection, setConnection] = useState<HostConnectionState>({ state: "disconnected" });
   const [live, setLive] = useState<LiveData>(EMPTY);
-  const [showArchived, setShowArchived] = useState(false);
   const [query, setQuery] = useState("");
   const [activeId, setActiveId] = useState<string | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [slash, setSlash] = useState<SlashCommand[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, SessionDraft>>({});
+  const [lastPreset, setLastPreset] = useState<LastUsedPreset>(() => readPreset());
 
-  const snapRef = useRef({
-    query: "",
-    archived: false,
-    connected: false,
-    activeId: null as string | null,
-    daemonRunning: false,
-  });
-  snapRef.current = {
-    query,
-    archived: showArchived,
-    connected: connection.state === "connected",
-    activeId,
-    daemonRunning: daemon.running,
-  };
+  const theme: ThemeMode = themePref === "system" ? (sysDark ? "dark" : "light") : themePref;
+  const snapRef = useRef({ connected: false, activeId: null as string | null, daemonRunning: false });
+  snapRef.current = { connected: connection.state === "connected", activeId, daemonRunning: daemon.running };
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSysDark(media.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    try {
-      localStorage.setItem("meshagent-theme", theme);
-    } catch {
-      // 隐私模式写不进本地存储时直接忽略。
-    }
   }, [theme]);
+
+  const setThemePref = useCallback((pref: ThemePref) => {
+    setThemePrefState(pref);
+    writeThemePref(pref);
+  }, []);
+
+  const savePreset = useCallback((preset: LastUsedPreset) => {
+    setLastPreset(preset);
+    writePreset(preset);
+  }, []);
 
   useEffect(() => {
     if (!live.notice) return;
-    const timer = window.setTimeout(() => {
-      setLive((prev) => ({ ...prev, notice: null }));
-    }, 3200);
+    const timer = window.setTimeout(() => setLive((prev) => ({ ...prev, notice: null })), 3200);
     return () => window.clearTimeout(timer);
   }, [live.notice]);
 
   useEffect(() => {
     let alive = true;
-    let pending: Parameters<typeof applyEnvelopes>[1] = [];
-    let rafId: number | null = null;
+    const pending: EventEnvelope[] = [];
+    let rafId = 0;
     const flush = () => {
-      rafId = null;
+      rafId = 0;
       if (!alive || pending.length === 0) return;
-      const batch = pending;
-      pending = [];
-      setLive((prev) => applyEnvelopes(prev, batch, snapRef.current));
+      const batch = pending.splice(0, pending.length);
+      setLive((prev) => applyEnvelopes(prev, batch, snapRef.current.activeId));
     };
-    const unsub = bridge.subscribe((event) => {
-      if (!alive) return;
-      if (event.kind === "state_changed") {
-        hostRef.current = event.hostId;
-        setConnection(event.connection);
-        return;
-      }
-      pending.push(event.envelope);
-      if (rafId === null) {
-        rafId = window.requestAnimationFrame(flush);
+    const off = bridge.subscribe((event) => {
+      if (!alive || event.hostId !== hostRef.current) return;
+      if (event.kind === "state_changed") setConnection(event.connection);
+      else if (event.kind === "envelope") {
+        pending.push(event.envelope);
+        if (!rafId) rafId = window.requestAnimationFrame(flush);
       }
     });
     void (async () => {
       try {
-        const status = await bridge.localDaemonStatus();
+        let status = await bridge.localDaemonStatus();
         if (!alive) return;
         setDaemon(status);
-        if (!status.running && !bridge.capabilities.canManageLocalDaemon) return;
-        setDaemonBusy(true);
-        const target = await bridge.startLocalDaemon();
-        if (!alive) return;
-        hostRef.current = target.hostId;
-        await bridge.connect(target);
-        if (!alive) return;
-        setDaemon(await bridge.localDaemonStatus());
-        setConnection(await bridge.getHostState(target.hostId));
+        if (status.supported && !status.running) {
+          setDaemonBusy(true);
+          try {
+            const target = await bridge.startLocalDaemon();
+            if (!alive) return;
+            hostRef.current = target.hostId;
+            await bridge.connect(target);
+            status = await bridge.localDaemonStatus();
+            if (!alive) return;
+            setDaemon(status);
+            setConnection(await bridge.getHostState(target.hostId));
+            return;
+          } finally {
+            if (alive) setDaemonBusy(false);
+          }
+        }
+        if (status.running && status.wsUrl) {
+          const target = status.supported
+            ? await bridge.startLocalDaemon()
+            : { hostId: hostRef.current, name: status.nodeName ?? "本机 Hub", lanUrls: [status.wsUrl] };
+          if (!alive) return;
+          hostRef.current = target.hostId;
+          await bridge.connect(target);
+          if (alive) setConnection(await bridge.getHostState(target.hostId));
+        }
       } catch (err) {
         if (alive) setLive((prev) => ({ ...prev, notice: messageOf(err) }));
-      } finally {
-        if (alive) setDaemonBusy(false);
       }
     })();
     return () => {
       alive = false;
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      unsub();
+      if (rafId) window.cancelAnimationFrame(rafId);
+      off();
     };
   }, [bridge]);
 
@@ -116,25 +136,17 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
     let stale = false;
     void (async () => {
       try {
-        const reply = await bridge.invoke(hostRef.current, {
-          type: "list_sessions",
-          include_archived: true,
-          query: query.trim() || null,
-        });
+        const reply = await bridge.invoke(hostRef.current, { type: "list_sessions", include_archived: true, query: null });
         if (stale || reply.type !== "sessions") return;
-        const visible = reply.sessions
-          .filter((session) => session.archived === showArchived)
-          .sort((left, right) => right.updated_at - left.updated_at);
-        setLive((prev) => ({ ...prev, sessions: visible }));
-        setActiveId((current) => current ?? visible[0]?.id ?? null);
+        const sorted = [...reply.sessions].sort((a, b) => b.updated_at - a.updated_at);
+        setLive((prev) => ({ ...prev, sessions: sorted }));
+        setActiveId((cur) => cur ?? sorted.find((s) => !s.archived)?.id ?? sorted[0]?.id ?? null);
       } catch (err) {
         if (!stale) setLive((prev) => ({ ...prev, notice: messageOf(err) }));
       }
     })();
-    return () => {
-      stale = true;
-    };
-  }, [bridge, connection.state, query, showArchived]);
+    return () => { stale = true; };
+  }, [bridge, connection.state]);
 
   useEffect(() => {
     if (connection.state !== "connected") return;
@@ -147,9 +159,7 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
         if (!stale) setLive((prev) => ({ ...prev, notice: messageOf(err) }));
       }
     })();
-    return () => {
-      stale = true;
-    };
+    return () => { stale = true; };
   }, [bridge, connection.state]);
 
   useEffect(() => {
@@ -158,14 +168,14 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
       return;
     }
     let stale = false;
+    setLive((prev) =>
+      prev.unread.includes(activeId) ? { ...prev, unread: prev.unread.filter((id) => id !== activeId) } : prev,
+    );
     void (async () => {
       try {
         const reply = await bridge.invoke(hostRef.current, { type: "get_session", session_id: activeId });
         if (stale || reply.type !== "session_detail") return;
-        const slashReply = await bridge.invoke(hostRef.current, {
-          type: "list_slash_commands",
-          session_id: activeId,
-        });
+        const slashReply = await bridge.invoke(hostRef.current, { type: "list_slash_commands", session_id: activeId });
         if (stale) return;
         setLive((prev) => ({
           ...prev,
@@ -177,52 +187,53 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
         if (!stale) setLive((prev) => ({ ...prev, notice: messageOf(err) }));
       }
     })();
-    return () => {
-      stale = true;
-    };
+    return () => { stale = true; };
   }, [bridge, connection.state, activeId]);
 
-  const notify = useCallback((text: string | null) => {
-    setLive((prev) => ({ ...prev, notice: text }));
-  }, []);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-  }, []);
-
+  const notify = useCallback((text: string | null) => setLive((prev) => ({ ...prev, notice: text })), []);
   const dismissNotice = useCallback(() => notify(null), [notify]);
+  const selectSession = useCallback((sessionId: string) => {
+    setActiveId(sessionId);
+    setLive((prev) =>
+      prev.unread.includes(sessionId) ? { ...prev, unread: prev.unread.filter((id) => id !== sessionId) } : prev,
+    );
+  }, []);
+  const getDraft = useCallback((sessionId: string) => drafts[sessionId] ?? EMPTY_DRAFT, [drafts]);
+  const setDraft = useCallback((sessionId: string, draft: SessionDraft) => {
+    setDrafts((prev) => ({ ...prev, [sessionId]: draft }));
+  }, []);
 
   const actions = useMemo(
     () =>
       createMeshActions({
         bridge,
         getHostId: () => hostRef.current,
-        setHostId: (hostId) => {
-          hostRef.current = hostId;
-        },
+        setHostId: (id) => { hostRef.current = id; },
         isConnected: () => snapRef.current.connected,
         getActiveId: () => snapRef.current.activeId,
         isDaemonRunning: () => snapRef.current.daemonRunning,
-        setDaemonBusy,
-        setDaemon,
-        setConnection,
-        onSessionSelected: (sessionId) => {
-          setShowArchived(false);
-          setActiveId(sessionId);
-        },
-        notify,
+        setDaemonBusy, setDaemon, setConnection, setDevices, savePreset,
+        onSessionSelected: selectSession, notify,
       }),
-    [bridge, notify],
+    [bridge, notify, savePreset, selectSession],
   );
 
+  const needle = query.trim().toLowerCase();
+  const filtered = useMemo(
+    () =>
+      needle.length === 0
+        ? live.sessions
+        : live.sessions.filter((s) => `${s.title} ${s.cwd ?? ""} ${s.model}`.toLowerCase().includes(needle)),
+    [live.sessions, needle],
+  );
+  const sessions = useMemo(() => filtered.filter((s) => !s.archived), [filtered]);
+  const archivedSessions = useMemo(() => filtered.filter((s) => s.archived), [filtered]);
+  const unreadIds = useMemo(() => new Set(live.unread), [live.unread]);
   const timeline = useMemo(
     () => foldTimeline(live.events.filter((item) => item.session_id === activeId)),
     [live.events, activeId],
   );
-  const active = useMemo(
-    () => live.sessions.find((item) => item.id === activeId) ?? null,
-    [live.sessions, activeId],
-  );
+  const active = useMemo(() => live.sessions.find((item) => item.id === activeId) ?? null, [live.sessions, activeId]);
   const queue = activeId ? (live.queues[activeId] ?? EMPTY_QUEUE) : EMPTY_QUEUE;
   const capabilities = useMemo(
     () => ({ canManageLocalDaemon: bridge.capabilities.canManageLocalDaemon }),
@@ -230,34 +241,9 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
   );
 
   return {
-    theme,
-    toggleTheme,
-    daemon,
-    daemonBusy,
-    connection,
-    capabilities,
-    sessions: live.sessions,
-    showArchived,
-    setShowArchived,
-    query,
-    setQuery,
-    activeId,
-    active,
-    selectSession: setActiveId,
-    timeline,
-    queue,
-    providers,
-    slash,
-    notice: live.notice,
-    dismissNotice,
-    ...actions,
+    theme, themePref, setThemePref, daemon, daemonBusy, connection, capabilities,
+    sessions, archivedSessions, unreadIds, query, setQuery, activeId, active, selectSession,
+    timeline, queue, providers, devices, slash, notice: live.notice, dismissNotice, notify,
+    getDraft, setDraft, lastPreset, ...actions,
   };
-}
-
-function readTheme(): ThemeMode {
-  try {
-    return localStorage.getItem("meshagent-theme") === "dark" ? "dark" : "light";
-  } catch {
-    return "light";
-  }
 }

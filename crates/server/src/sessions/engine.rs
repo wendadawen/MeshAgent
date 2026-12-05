@@ -1,5 +1,6 @@
-//! 会话引擎共享依赖：存储、厂商注册表与事件广播。
+//! 会话引擎共享依赖：存储、厂商注册表、数据目录与事件广播。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use mesh_protocol::{Event, EventEnvelope, Session};
@@ -15,6 +16,25 @@ pub(super) struct Engine {
     pub store: Arc<dyn Store>,
     pub providers: Arc<ProviderRegistry>,
     pub events: broadcast::Sender<EventEnvelope>,
+    pub data_dir: PathBuf,
+}
+
+impl Engine {
+    /// 为无项目会话分配并确保独立沙箱目录 `~/.meshagent/sessions/<id>/workspace/` 存在。
+    pub(super) async fn resolve_working_dir(&self, session: &Session) -> Result<PathBuf, SessionError> {
+        if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+            return Ok(PathBuf::from(cwd));
+        }
+        let sandbox = self
+            .data_dir
+            .join("sessions")
+            .join(&session.id)
+            .join("workspace");
+        tokio::fs::create_dir_all(&sandbox)
+            .await
+            .map_err(|err| SessionError::Storage(format!("创建无项目沙箱目录失败: {err}")))?;
+        Ok(sandbox)
+    }
 }
 
 pub(super) fn now_ms() -> i64 {

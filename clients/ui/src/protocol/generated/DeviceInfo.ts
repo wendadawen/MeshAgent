@@ -2,6 +2,6 @@
 import type { DeviceLevel } from "./DeviceLevel";
 
 /**
- * 已配对设备元数据。
+ * 已配对 Link 元数据。
  */
 export type DeviceInfo = { id: string, name: string, level: DeviceLevel, paired_at: number, last_seen_at: number, };

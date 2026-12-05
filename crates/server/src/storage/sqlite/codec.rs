@@ -1,6 +1,6 @@
-//! SQLite 行映射与枚举编解码。
+//! SQLite 行映射、增量列迁移与枚举编解码。
 
-use mesh_protocol::{DeviceInfo, EventEnvelope, Session};
+use mesh_protocol::{DeviceInfo, DeviceLevel, EventEnvelope, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::FromRow;
@@ -15,7 +15,9 @@ pub(super) const SCHEMA: &[&str] = &[
         model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
         status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
         archived INTEGER NOT NULL, context_used INTEGER, context_limit INTEGER, \
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, account_id TEXT, \
+        worktree_branch TEXT, roster_row_id TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, payload_json TEXT NOT NULL)",
@@ -31,8 +33,32 @@ pub(super) const SCHEMA: &[&str] = &[
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
 ];
 
-pub(super) const SESSION_COLS: &str = "id, title, provider, model, cwd, permission, status, \
-    external_id, parent_id, archived, context_used, context_limit, created_at, updated_at";
+/// 对既有旧库的幂等列补充（已存在该列时安全忽略）。
+pub(super) const MIGRATIONS: &[&str] = &[
+    "ALTER TABLE sessions ADD COLUMN effort TEXT",
+    "ALTER TABLE sessions ADD COLUMN fast INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN account_id TEXT",
+    "ALTER TABLE sessions ADD COLUMN worktree_branch TEXT",
+    "ALTER TABLE sessions ADD COLUMN roster_row_id TEXT",
+];
+
+pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, cwd, permission, \
+    status, account_id, external_id, parent_id, worktree_branch, roster_row_id, archived, \
+    context_used, context_limit, created_at, updated_at";
+
+pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, cwd, \
+    permission, status, account_id, external_id, parent_id, worktree_branch, roster_row_id, \
+    archived, context_used, context_limit, created_at, updated_at) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    ON CONFLICT(id) DO UPDATE SET \
+    title = excluded.title, provider = excluded.provider, model = excluded.model, \
+    effort = excluded.effort, fast = excluded.fast, cwd = excluded.cwd, \
+    permission = excluded.permission, status = excluded.status, \
+    account_id = excluded.account_id, external_id = excluded.external_id, \
+    parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
+    roster_row_id = excluded.roster_row_id, archived = excluded.archived, \
+    context_used = excluded.context_used, context_limit = excluded.context_limit, \
+    created_at = excluded.created_at, updated_at = excluded.updated_at";
 
 #[derive(Debug, FromRow)]
 pub(super) struct SessionRow {
@@ -40,11 +66,16 @@ pub(super) struct SessionRow {
     title: String,
     provider: String,
     model: String,
+    effort: Option<String>,
+    fast: i64,
     cwd: String,
     permission: String,
     status: String,
+    account_id: Option<String>,
     external_id: Option<String>,
     parent_id: Option<String>,
+    worktree_branch: Option<String>,
+    roster_row_id: Option<String>,
     archived: i64,
     context_used: Option<i64>,
     context_limit: Option<i64>,
@@ -118,16 +149,22 @@ pub(super) fn like_pattern(query: &str) -> String {
 
 impl SessionRow {
     pub(super) fn into_session(self) -> Result<Session, StoreError> {
+        let cwd = (!self.cwd.trim().is_empty()).then_some(self.cwd);
         Ok(Session {
             id: self.id,
             title: self.title,
             provider: parse_enum(&self.provider)?,
             model: self.model,
-            cwd: self.cwd,
+            effort: self.effort,
+            fast: self.fast != 0,
+            cwd,
             permission: parse_enum(&self.permission)?,
             status: parse_enum(&self.status)?,
+            account_id: self.account_id,
             external_id: self.external_id,
             parent_id: self.parent_id,
+            worktree_branch: self.worktree_branch,
+            roster_row_id: self.roster_row_id,
             archived: self.archived != 0,
             context_used: opt_u64(self.context_used, "context_used")?,
             context_limit: opt_u64(self.context_limit, "context_limit")?,
@@ -150,11 +187,17 @@ impl EventRow {
 
 impl DeviceRow {
     pub(super) fn into_stored(self) -> Result<StoredDevice, StoreError> {
+        // 兼容历史库中旧 `read` 记录，平滑映射为 `Write`。
+        let level = if self.level == "read" {
+            DeviceLevel::Write
+        } else {
+            parse_enum(&self.level)?
+        };
         Ok(StoredDevice {
             info: DeviceInfo {
                 id: self.id,
                 name: self.name,
-                level: parse_enum(&self.level)?,
+                level,
                 paired_at: self.paired_at,
                 last_seen_at: self.last_seen_at,
             },

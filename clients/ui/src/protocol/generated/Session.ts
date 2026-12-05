@@ -4,17 +4,41 @@ import type { ProviderKind } from "./ProviderKind";
 import type { SessionStatus } from "./SessionStatus";
 
 /**
- * 统一会话实体（单聊与总控/小弟共用同一数据结构）。
+ * 统一会话实体（普通会话与父/子会话共用同一数据结构）。
  */
-export type Session = { id: string, title: string, provider: ProviderKind, model: string, cwd: string, permission: PermissionMode, status: SessionStatus, 
+export type Session = { id: string, title: string, provider: ProviderKind, model: string, 
 /**
- * 对应底层 CLI 自带的持久化会话 ID（用于服务重启后无感续聊）。
+ * 当前推理强度档位（若模型支持）。
+ */
+effort: string | null, 
+/**
+ * 是否开启快速档。
+ */
+fast: boolean, 
+/**
+ * 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
+ */
+cwd: string | null, permission: PermissionMode, status: SessionStatus, 
+/**
+ * 绑定的账号 ID（空表示使用本机默认登录态）。
+ */
+account_id: string | null, 
+/**
+ * 对应底层 CLI 自带的持久化会话 ID（用于休眠唤醒与服务重启无感续聊）。
  */
 external_id: string | null, 
 /**
- * 若为总控派出的小弟，指向父会话 ID；普通会话为空。
+ * 若为子会话，指向父会话 ID；顶层会话为空。
  */
-parent_id: string | null, archived: boolean, 
+parent_id: string | null, 
+/**
+ * 子会话对应的隔离 Git worktree 分支名（如有）。
+ */
+worktree_branch: string | null, 
+/**
+ * 子会话来自父会话编组中的哪一行（预留给第 4 期）。
+ */
+roster_row_id: string | null, archived: boolean, 
 /**
  * 当前上下文已使用 token 数（若厂商上报）。
  */

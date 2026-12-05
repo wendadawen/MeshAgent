@@ -77,12 +77,14 @@ pub(crate) async fn dispatch(
         Command::CreateSession {
             provider,
             model,
+            effort,
+            fast,
             cwd,
             title,
             permission,
         } => match state
             .sessions
-            .create_session(provider, model, cwd, title, permission)
+            .create_session(provider, model, effort, fast, cwd, title, permission)
             .await
         {
             Ok(session) => ok(Reply::Session(Box::new(session))),
@@ -95,6 +97,7 @@ pub(crate) async fn dispatch(
                     events: detail.events,
                     queue: detail.queue,
                     pending_approvals: detail.pending_approvals,
+                    pending_questions: detail.pending_questions,
                 }),
                 Err(error) => session_err(error),
             }
@@ -102,8 +105,13 @@ pub(crate) async fn dispatch(
         Command::SendMessage {
             session_id,
             text,
+            images,
             steer,
-        } => match state.sessions.send_message(&session_id, &text, steer).await {
+        } => match state
+            .sessions
+            .send_message(&session_id, &text, images, steer)
+            .await
+        {
             Ok((queued, queue_id)) => ok(Reply::MessageAccepted { queued, queue_id }),
             Err(error) => session_err(error),
         },
@@ -136,12 +144,31 @@ pub(crate) async fn dispatch(
             Ok(()) => ok(Reply::Ok),
             Err(error) => session_err(error),
         },
-        Command::SetSessionModel { session_id, model } => {
-            match state.sessions.set_model(&session_id, &model).await {
-                Ok(session) => ok(Reply::Session(Box::new(session))),
-                Err(error) => session_err(error),
-            }
-        }
+        Command::RespondQuestion {
+            session_id,
+            question_id,
+            answer,
+        } => match state
+            .sessions
+            .respond_question(&session_id, &question_id, &answer)
+            .await
+        {
+            Ok(()) => ok(Reply::Ok),
+            Err(error) => session_err(error),
+        },
+        Command::SetSessionModel {
+            session_id,
+            model,
+            effort,
+            fast,
+        } => match state
+            .sessions
+            .set_model(&session_id, &model, effort, fast)
+            .await
+        {
+            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Err(error) => session_err(error),
+        },
         Command::SetSessionPermission {
             session_id,
             permission,
@@ -171,12 +198,6 @@ pub(crate) async fn dispatch(
         Command::ListSlashCommands { session_id } => {
             match state.sessions.list_slash_commands(&session_id).await {
                 Ok(commands) => ok(Reply::SlashCommands { commands }),
-                Err(error) => session_err(error),
-            }
-        }
-        Command::GetResumeCommand { session_id } => {
-            match state.sessions.get_resume_command(&session_id).await {
-                Ok(command) => ok(Reply::ResumeCommand { command }),
                 Err(error) => session_err(error),
             }
         }

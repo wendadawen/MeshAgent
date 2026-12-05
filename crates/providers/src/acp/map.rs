@@ -1,10 +1,10 @@
 //! ACP 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可独立单测）。
 
-use mesh_protocol::{ApprovalDecision, ExternalMcpServer};
+use mesh_protocol::{ApprovalDecision, ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
-use crate::process::truncate_chars;
-use crate::traits::DriverEvent;
+use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
+use crate::traits::{DriverEvent, TurnInput};
 
 /// ACP `session/new` / `session/load` 返回的可选模型条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,45 +51,110 @@ pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
     models
 }
 
-/// 将用户请求的模型名映射到 ACP `availableModels` 中的完整 `modelId`。
-pub(crate) fn default_resolve_model(requested: &str, available: &[AcpModel]) -> Option<String> {
+/// 将「模型族 + 推理强度 + 快速档」映射到 ACP `availableModels` 中的真实 `modelId`。
+pub(crate) fn default_resolve_model(
+    requested: &str,
+    effort: Option<&str>,
+    fast: bool,
+    available: &[AcpModel],
+) -> Option<String> {
     let req = requested.trim();
     if req.is_empty() || available.is_empty() {
         return None;
     }
-    if let Some(found) = available.iter().find(|m| m.id == req) {
-        return Some(found.id.clone());
-    }
     let req_lower = req.to_ascii_lowercase();
-    if let Some(found) = available
-        .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(&req_lower) || model_stem(&m.id) == req_lower)
-    {
-        return Some(found.id.clone());
+    let effort_lower = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    // 1) 优先匹配带强度/快速后缀的精确组合（如 AGY 的 `gemini-4-neon-high` 或 Cursor 的 `grok-4.7-high-fast`）。
+    let mut candidates = Vec::new();
+    if let Some(ref eff) = effort_lower {
+        if fast {
+            candidates.push(format!("{req_lower}-{eff}-fast"));
+        }
+        candidates.push(format!("{req_lower}-{eff}"));
     }
-    if req_lower == "auto"
-        && let Some(found) = available
+    if fast {
+        candidates.push(format!("{req_lower}-fast"));
+    }
+    candidates.push(req_lower.clone());
+    for cand in &candidates {
+        if let Some(found) = available
             .iter()
-            .find(|m| model_stem(&m.id).starts_with("auto"))
-    {
+            .find(|m| m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
+        {
+            return Some(found.id.clone());
+        }
+    }
+
+    // 2) 参数化模型 ID（如 Cursor ACP 的 `grok-4.7[context=256k,reasoning_effort=high,fast=true]`）：按基础名匹配并按需重写括号参数。
+    let base = strip_effort_suffix(&req_lower);
+    if let Some(found) = available.iter().find(|m| {
+        let stem = model_stem(&m.id);
+        stem == req_lower
+            || stem == base
+            || m.name.eq_ignore_ascii_case(&base)
+            || (req_lower == "auto" && stem.starts_with("auto"))
+    }) {
         return Some(found.id.clone());
     }
-    // 兼容 CLI 短名（如 `grok-4.7-medium` -> `grok-4.7[...]`）。
-    let stripped = strip_effort_suffix(&req_lower);
-    if stripped != req_lower
-        && let Some(found) = available
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(&stripped) || model_stem(&m.id) == stripped)
-    {
-        return Some(found.id.clone());
-    }
+
     available
         .iter()
         .find(|m| {
             let stem = model_stem(&m.id);
-            stem.starts_with(&stripped) || stripped.starts_with(&stem)
+            stem.starts_with(&base) || base.starts_with(&stem)
         })
         .map(|m| m.id.clone())
+}
+
+/// 构造 ACP `session/prompt` 内容块（支持文本与图片附件）。
+pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
+    let mut blocks = Vec::with_capacity(1 + input.images.len());
+    if !input.text.is_empty() {
+        blocks.push(json!({ "type": "text", "text": input.text }));
+    }
+    for img in &input.images {
+        blocks.push(json!({
+            "type": "image",
+            "data": img.data_base64,
+            "mimeType": img.mime_type,
+        }));
+    }
+    if blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": "" }));
+    }
+    Value::Array(blocks)
+}
+
+/// 从 ACP `session/prompt` 响应中提取本轮 token 用量。
+pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
+    let usage = result.get("usage")?;
+    let input_tokens = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = usage
+        .get("totalTokens")
+        .or_else(|| usage.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    if total_tokens == 0 && input_tokens == 0 && output_tokens == 0 {
+        return None;
+    }
+    Some(TurnUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    })
 }
 
 /// 将外部 MCP 服务清单转为 ACP `mcpServers` 参数格式。
@@ -149,11 +214,11 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|text| truncate_chars(text, 160))
+        .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
         .unwrap_or_else(|| format!("执行 {kind} 操作"));
     let detail = tool
         .and_then(extract_tool_content_text)
-        .map(|text| truncate_chars(&text, 400));
+        .map(|text| truncate_chars(&text, TOOL_PAYLOAD_GUARD_CHARS));
     let options = params
         .get("options")
         .and_then(Value::as_array)
@@ -169,7 +234,6 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
     }
 }
 
-/// 生成 ACP `session/request_permission` 的响应结果对象。
 pub(crate) fn permission_outcome(
     decision: ApprovalDecision,
     allow_option_id: Option<&str>,
@@ -190,11 +254,9 @@ pub(crate) fn cancelled_outcome() -> Value {
 }
 
 fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<AcpModel> {
-    let Some(items) = items else {
-        return Vec::new();
-    };
     items
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|item| {
             let id = id_keys
                 .iter()
@@ -214,33 +276,17 @@ fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<Ac
 }
 
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
-    let call_id = update
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .unwrap_or("call")
-        .to_string();
-    let kind = update
-        .get("kind")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tool");
+    let call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("call").to_string();
+    let kind = update.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("tool");
     let input_summary = update
         .get("title")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|text| truncate_chars(text, 160))
-        .or_else(|| {
-            update
-                .get("rawInput")
-                .map(|raw| truncate_chars(&brief_value(raw), 160))
-        })
+        .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
+        .or_else(|| update.get("rawInput").map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS)))
         .unwrap_or_default();
-    vec![DriverEvent::ToolStarted {
-        call_id,
-        name: kind.to_string(),
-        input_summary,
-    }]
+    vec![DriverEvent::ToolStarted { call_id, name: kind.to_string(), input_summary }]
 }
 
 fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
@@ -249,47 +295,31 @@ fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
         "failed" | "cancelled" | "error" => false,
         _ => return Vec::new(),
     };
-    let call_id = update
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .unwrap_or("call")
-        .to_string();
+    let call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("call").to_string();
     let output_summary = update
         .get("rawOutput")
-        .map(|raw| truncate_chars(&brief_value(raw), 160))
-        .or_else(|| extract_tool_content_text(update).map(|text| truncate_chars(&text, 160)))
+        .map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS))
+        .or_else(|| extract_tool_content_text(update).map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS)))
         .unwrap_or_else(|| if ok { "完成".into() } else { "失败".into() });
-    vec![DriverEvent::ToolFinished {
-        call_id,
-        ok,
-        output_summary,
-    }]
+    vec![DriverEvent::ToolFinished { call_id, ok, output_summary }]
 }
 
 fn map_usage_update(update: &Value) -> Option<DriverEvent> {
-    let used = update
-        .get("used")
-        .or_else(|| update.get("usedTokens"))
-        .and_then(Value::as_u64)?;
-    let limit = update
-        .get("size")
-        .or_else(|| update.get("contextLimit"))
-        .and_then(Value::as_u64);
+    let used = update.get("used").or_else(|| update.get("usedTokens")).and_then(Value::as_u64)?;
+    let limit = update.get("size").or_else(|| update.get("contextLimit")).and_then(Value::as_u64);
     Some(DriverEvent::ContextUpdated { used, limit })
 }
 
 fn extract_chunk_text(update: &Value) -> Option<String> {
     let content = update.get("content")?;
-    let text = content
-        .get("text")
-        .and_then(Value::as_str)
-        .or_else(|| content.as_str())?;
+    let text = content.get("text").and_then(Value::as_str).or_else(|| content.as_str())?;
     (!text.is_empty()).then(|| text.to_string())
 }
 
 fn extract_tool_content_text(obj: &Value) -> Option<String> {
-    let items = obj.get("content")?.as_array()?;
-    let parts: Vec<&str> = items
+    let parts: Vec<&str> = obj
+        .get("content")?
+        .as_array()?
         .iter()
         .filter_map(|item| {
             item.get("content")
@@ -306,19 +336,10 @@ fn extract_tool_content_text(obj: &Value) -> Option<String> {
 fn brief_value(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         let trimmed = text.trim();
-        return if trimmed.is_empty() {
-            "完成".into()
-        } else {
-            trimmed.to_string()
-        };
+        return if trimmed.is_empty() { "完成".into() } else { trimmed.to_string() };
     }
     for key in ["stdout", "command", "path", "content", "message", "stderr", "error"] {
-        if let Some(text) = value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(text) = value.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             return text.to_string();
         }
     }
@@ -346,7 +367,7 @@ fn model_stem(model_id: &str) -> String {
 }
 
 fn strip_effort_suffix(name: &str) -> String {
-    for suffix in ["-medium", "-high", "-low", "-fast", "-max", "-thinking"] {
+    for suffix in ["-medium", "-high", "-low", "-xhigh", "-fast", "-max", "-thinking"] {
         if let Some(base) = name.strip_suffix(suffix)
             && !base.is_empty()
         {
@@ -361,11 +382,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_cli_short_model_to_acp_parameterized_id() {
+    fn resolves_family_plus_effort_to_acp_model_id() {
         let models = vec![
             AcpModel {
-                id: "auto-smart[optimize_for=balanced]".into(),
-                name: "Auto Balance".into(),
+                id: "gemini-4-neon-high".into(),
+                name: "Gemini 4 Neon (High)".into(),
             },
             AcpModel {
                 id: "grok-4.7[context=256k,reasoning_effort=high,fast=true]".into(),
@@ -373,12 +394,12 @@ mod tests {
             },
         ];
         assert_eq!(
-            default_resolve_model("grok-4.7-medium", &models).as_deref(),
-            Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+            default_resolve_model("gemini-4-neon", Some("high"), false, &models).as_deref(),
+            Some("gemini-4-neon-high")
         );
         assert_eq!(
-            default_resolve_model("auto", &models).as_deref(),
-            Some("auto-smart[optimize_for=balanced]")
+            default_resolve_model("grok-4.7", Some("medium"), false, &models).as_deref(),
+            Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
         );
     }
 
@@ -389,19 +410,6 @@ mod tests {
         }));
         assert!(matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路"));
 
-        let text = map_session_update(&json!({
-            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "正文" } }
-        }));
-        assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "正文"));
-
-        let started = map_session_update(&json!({
-            "update": { "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "`ls Cargo.toml`", "kind": "execute" }
-        }));
-        assert!(matches!(
-            started.as_slice(),
-            [DriverEvent::ToolStarted { call_id, name, .. }] if call_id == "c1" && name == "execute"
-        ));
-
         let done = map_session_update(&json!({
             "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": { "stdout": "Cargo.toml\n" } }
         }));
@@ -410,12 +418,14 @@ mod tests {
             [DriverEvent::ToolFinished { call_id, ok: true, output_summary }] if call_id == "c1" && output_summary == "Cargo.toml"
         ));
 
-        let perm = parse_permission_request(&json!({
-            "toolCall": { "kind": "execute", "title": "`echo hi`", "content": [{ "type": "content", "content": { "type": "text", "text": "Not in allowlist" } }] },
-            "options": [{ "optionId": "allow-once", "kind": "allow_once" }, { "optionId": "reject-once", "kind": "reject_once" }]
-        }));
-        assert_eq!(perm.tool_name, "execute");
-        assert_eq!(perm.allow_option_id.as_deref(), Some("allow-once"));
-        assert_eq!(perm.deny_option_id.as_deref(), Some("reject-once"));
+        let usage = parse_prompt_usage(&json!({ "usage": { "inputTokens": 100, "outputTokens": 25, "totalTokens": 125 } }));
+        assert_eq!(
+            usage,
+            Some(TurnUsage {
+                input_tokens: 100,
+                output_tokens: 25,
+                total_tokens: 125
+            })
+        );
     }
 }

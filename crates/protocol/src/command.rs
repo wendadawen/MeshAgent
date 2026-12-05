@@ -1,12 +1,13 @@
-//! 客户端与后台服务之间的强类型指令（Command）与响应（Reply）。
+//! Link 与 Hub 服务之间的强类型指令（Command）与响应（Reply）。
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::event::EventEnvelope;
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo, PermissionMode,
-    ProviderInfo, ProviderKind, QueuedMessage, ServerInfo, Session, SlashCommand,
+    ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo, ImageAttachment,
+    PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage, ServerInfo,
+    Session, SlashCommand,
 };
 
 /// 统一结构化错误载荷。
@@ -37,46 +38,53 @@ pub enum RpcResult {
     Err(ErrorPayload),
 }
 
-/// 客户端向后台发起的所有操作指令。
+/// Link 向 Hub 发起的所有操作指令。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
 pub enum Command {
     /// 心跳连通性探测。
     Ping,
-    /// 获取当前节点基础信息。
+    /// 获取当前 Hub 基础信息。
     ServerInfo,
-    /// 生成一次性设备配对码。
+    /// 生成一次性 Link 配对码。
     CreatePairingCode { level: DeviceLevel },
-    /// 使用一次性配对码换取设备凭证。
+    /// 使用一次性配对码换取 Link 凭证。
     RedeemPairingCode { code: String, device_name: String },
-    /// 列出已配对设备。
+    /// 列出已配对 Link。
     ListDevices,
-    /// 撤销指定设备凭证（一键踢下线）。
+    /// 撤销指定 Link 凭证（一键踢下线）。
     RevokeDevice { device_id: String },
     /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单。
     ListProviders,
-    /// 列出本机目录用于新建会话时选择项目路径。
+    /// 列出 Hub 本机目录用于新建会话时选择项目路径。
     ListDirs { path: Option<String> },
     /// 查询会话列表（支持按关键词搜索与控制是否含归档会话）。
     ListSessions {
         include_archived: bool,
         query: Option<String>,
     },
-    /// 新建会话。
+    /// 新建会话（`cwd` 为空表示无项目，后台自动分配独立沙箱目录）。
     CreateSession {
         provider: ProviderKind,
         model: Option<String>,
-        cwd: String,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        fast: bool,
+        #[serde(default)]
+        cwd: Option<String>,
         title: Option<String>,
         permission: Option<PermissionMode>,
     },
-    /// 获取单个会话完整详情（元数据、历史事件流、排队消息、待审批请求）。
+    /// 获取单个会话完整详情（元数据、历史事件流、排队消息、待审批与待回答提问）。
     GetSession { session_id: String },
     /// 发送消息；`steer = true` 表示若当前正在执行则中断并立刻纠偏，否则排入队列。
     SendMessage {
         session_id: String,
         text: String,
+        #[serde(default)]
+        images: Vec<ImageAttachment>,
         steer: bool,
     },
     /// 取消队列中尚未发送的消息。
@@ -92,8 +100,21 @@ pub enum Command {
         approval_id: String,
         decision: ApprovalDecision,
     },
-    /// 切换会话使用的模型（下一轮生效）。
-    SetSessionModel { session_id: String, model: String },
+    /// 回答 Agent 发起的提问。
+    RespondQuestion {
+        session_id: String,
+        question_id: String,
+        answer: String,
+    },
+    /// 切换会话使用的模型族、推理强度与快速档（运行中下一轮生效）。
+    SetSessionModel {
+        session_id: String,
+        model: String,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        fast: Option<bool>,
+    },
     /// 切换会话权限档位。
     SetSessionPermission {
         session_id: String,
@@ -107,8 +128,6 @@ pub enum Command {
     CompactSession { session_id: String },
     /// 获取会话支持的斜杠命令清单。
     ListSlashCommands { session_id: String },
-    /// 生成在本机终端中续聊当前会话的命令。
-    GetResumeCommand { session_id: String },
     /// 拉取指定序号之后的全部增量事件（断线续传核心指令）。
     EventsSince {
         #[ts(type = "number")]
@@ -157,6 +176,8 @@ pub enum Reply {
         events: Vec<EventEnvelope>,
         queue: Vec<QueuedMessage>,
         pending_approvals: Vec<ApprovalRequest>,
+        #[serde(default)]
+        pending_questions: Vec<QuestionRequest>,
     },
     MessageAccepted {
         queued: bool,
@@ -164,9 +185,6 @@ pub enum Reply {
     },
     SlashCommands {
         commands: Vec<SlashCommand>,
-    },
-    ResumeCommand {
-        command: String,
     },
     Events {
         events: Vec<EventEnvelope>,

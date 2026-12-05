@@ -1,4 +1,4 @@
-//! Codex 常驻连接管理：握手、thread 新建/恢复与服务端通知/反向审批分派。
+//! Codex 常驻连接管理：握手、thread 新建/恢复与服务端通知/反向审批/提问分派。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, PermissionMode};
+use mesh_protocol::{ApprovalDecision, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::codex::map::{
     ApprovalStyle, approval_cancel_reply, approval_policy, approval_reply, map_notification,
-    parse_approval_request, parse_turn_completed,
+    parse_approval_request, parse_turn_completed, parse_turn_usage, parse_user_question,
 };
 use crate::process::utf8_path;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
@@ -30,6 +30,12 @@ pub(super) struct PendingApproval {
     pub style: ApprovalStyle,
 }
 
+pub(super) struct PendingQuestion {
+    pub rpc: Arc<JsonRpcClient>,
+    pub rpc_id: Value,
+    pub question_key: Option<String>,
+}
+
 pub(super) struct LiveCodex {
     pub rpc: Arc<JsonRpcClient>,
     pub thread_id: String,
@@ -42,10 +48,13 @@ pub(super) struct CodexState {
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
+    pub effort: Mutex<Option<String>>,
     pub permission: Mutex<PermissionMode>,
     pub conn: Mutex<Option<Arc<LiveCodex>>>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
+    pub questions: Mutex<HashMap<String, PendingQuestion>>,
     pub active_turn_id: Mutex<Option<String>>,
+    pub last_usage: Mutex<Option<TurnUsage>>,
     pub turn_active: AtomicBool,
     pub cancelled: AtomicBool,
     pub stopped: AtomicBool,
@@ -118,16 +127,22 @@ impl CodexState {
         Ok(live)
     }
 
-    pub(super) async fn finish_turn(&self, ok: bool, error: Option<String>) {
+    pub(super) async fn finish_turn(&self, ok: bool, interrupted: bool, error: Option<String>) {
         if !self.turn_active.swap(false, Ordering::SeqCst) {
             return;
         }
         *self.active_turn_id.lock().await = None;
-        self.cancel_pending_approvals().await;
-        let _ = self.events.send(DriverEvent::TurnFinished { ok, error });
+        let usage = self.last_usage.lock().await.take();
+        self.cancel_pending_requests().await;
+        let _ = self.events.send(DriverEvent::TurnFinished {
+            ok,
+            interrupted,
+            error,
+            usage,
+        });
     }
 
-    pub(super) async fn cancel_pending_approvals(&self) {
+    pub(super) async fn cancel_pending_requests(&self) {
         let items: Vec<PendingApproval> = {
             let mut map = self.approvals.lock().await;
             map.drain().map(|(_, item)| item).collect()
@@ -137,6 +152,13 @@ impl CodexState {
                 .rpc
                 .reply_ok(item.rpc_id, approval_cancel_reply(item.style))
                 .await;
+        }
+        let qs: Vec<PendingQuestion> = {
+            let mut map = self.questions.lock().await;
+            map.drain().map(|(_, item)| item).collect()
+        };
+        for q in qs {
+            let _ = q.rpc.reply_ok(q.rpc_id, json!({ "answers": {} })).await;
         }
     }
 }
@@ -186,15 +208,20 @@ async fn pump_inbound(
                 if !state.turn_active.load(Ordering::SeqCst) {
                     continue;
                 }
+                if method == "thread/tokenUsage/updated"
+                    && let Some(usage) = parse_turn_usage(&params)
+                {
+                    *state.last_usage.lock().await = Some(usage);
+                }
                 if method == "turn/completed" {
-                    let (ok, err) = parse_turn_completed(&params);
-                    let cancelled = state.cancelled.load(Ordering::SeqCst);
+                    let (ok, interrupted, err) = parse_turn_completed(&params);
+                    let cancelled = state.cancelled.load(Ordering::SeqCst) || interrupted;
                     let final_err = if cancelled { Some("已打断".into()) } else { err };
-                    state.finish_turn(ok && !cancelled, final_err).await;
+                    state.finish_turn(ok && !cancelled, cancelled, final_err).await;
                     continue;
                 }
                 if method == "thread/compacted" {
-                    state.finish_turn(true, None).await;
+                    state.finish_turn(true, false, None).await;
                     continue;
                 }
                 for event in map_notification(&method, &params) {
@@ -209,12 +236,9 @@ async fn pump_inbound(
                     warn!("Codex 常驻进程退出，stderr: {stderr}");
                 }
                 if state.turn_active.load(Ordering::SeqCst) {
-                    let msg = if state.cancelled.load(Ordering::SeqCst) {
-                        "已打断".into()
-                    } else {
-                        "Codex 常驻进程意外退出".into()
-                    };
-                    state.finish_turn(false, Some(msg)).await;
+                    let cancelled = state.cancelled.load(Ordering::SeqCst);
+                    let msg = if cancelled { "已打断".into() } else { "Codex 常驻进程意外退出".into() };
+                    state.finish_turn(false, cancelled, Some(msg)).await;
                 }
                 break;
             }
@@ -229,6 +253,25 @@ async fn handle_server_request(
     method: &str,
     params: &Value,
 ) {
+    if method == "item/tool/requestUserInput"
+        && let Some(q) = parse_user_question(params)
+    {
+        let question_id = Uuid::new_v4().to_string();
+        state.questions.lock().await.insert(
+            question_id.clone(),
+            PendingQuestion {
+                rpc: Arc::clone(rpc),
+                rpc_id,
+                question_key: q.question_key,
+            },
+        );
+        let _ = state.events.send(DriverEvent::QuestionRequested {
+            question_id,
+            prompt: q.prompt,
+            options: q.options,
+        });
+        return;
+    }
     let Some(parsed) = parse_approval_request(method, params) else {
         let _ = rpc
             .reply_error(rpc_id, -32601, &format!("客户端未实现方法: {method}"))

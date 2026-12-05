@@ -1,19 +1,19 @@
-//! ACP `DriverSession` 实现：后台预热、轮次执行、交互式审批回包与原生打断。
+//! ACP `DriverSession` 实现：后台预热、轮次执行、图片透传、交互审批回包与原生打断。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, PermissionMode};
+use mesh_protocol::{ApprovalDecision, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
 use crate::acp::AcpAdapter;
-use crate::acp::conn::AcpState;
-use crate::acp::map::permission_outcome;
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec};
+use crate::acp::conn::{AcpState, DesiredModel};
+use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, permission_outcome};
+use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec, TurnInput};
 
 const COMPACT_PROMPT: &str =
     "请用简洁中文总结截至目前的对话目标、已完成的改动、关键约束与下一步计划，便于继续后续工作。";
@@ -47,7 +47,11 @@ impl<A: AcpAdapter> AcpSession<A> {
             mcp_servers: spec.mcp_servers,
             events,
             external_id: Mutex::new(external_id),
-            desired_model: Mutex::new(spec.model),
+            desired_model: Mutex::new(DesiredModel {
+                model: spec.model,
+                effort: spec.effort,
+                fast: spec.fast,
+            }),
             permission: Mutex::new(spec.permission),
             conn: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
@@ -57,7 +61,6 @@ impl<A: AcpAdapter> AcpSession<A> {
             stopped: AtomicBool::new(false),
         });
 
-        // 后台静默预热常驻进程，让用户在输入首句期间就完成握手与会话就绪。
         let warm = Arc::clone(&state);
         tokio::spawn(async move {
             if let Err(err) = warm.ensure_ready().await {
@@ -71,7 +74,7 @@ impl<A: AcpAdapter> AcpSession<A> {
 
 #[async_trait]
 impl<A: AcpAdapter> DriverSession for AcpSession<A> {
-    async fn send_turn(&self, text: &str) -> Result<(), ProviderError> {
+    async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
         if self.state.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
@@ -86,9 +89,8 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
         self.state.cancelled.store(false, Ordering::SeqCst);
 
         let state = Arc::clone(&self.state);
-        let prompt_text = text.to_string();
         tokio::spawn(async move {
-            run_turn(state, prompt_text).await;
+            run_turn(state, input).await;
         });
         Ok(())
     }
@@ -130,8 +132,17 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
         Ok(())
     }
 
-    async fn set_model(&self, model: &str) -> Result<(), ProviderError> {
-        *self.state.desired_model.lock().await = model.to_string();
+    async fn set_model(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+        fast: bool,
+    ) -> Result<(), ProviderError> {
+        *self.state.desired_model.lock().await = DesiredModel {
+            model: model.to_string(),
+            effort: effort.map(str::to_string),
+            fast,
+        };
         if !self.state.turn_active.load(Ordering::SeqCst)
             && let Some(live) = self.state.conn.lock().await.clone()
             && !live.rpc.is_closed()
@@ -147,7 +158,7 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
     }
 
     async fn compact(&self) -> Result<(), ProviderError> {
-        self.send_turn(COMPACT_PROMPT).await
+        self.send_turn(TurnInput::text(COMPACT_PROMPT)).await
     }
 
     async fn stop(&self) -> Result<(), ProviderError> {
@@ -162,31 +173,39 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
     }
 }
 
-async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, prompt_text: String) {
-    let outcome = execute_turn(&state, &prompt_text).await;
+async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
+    let outcome = execute_turn(&state, &input).await;
     state.forward_updates.store(false, Ordering::SeqCst);
     state.cancel_pending_approvals().await;
-    // 先释放轮次锁再发出 TurnFinished，保证队列下一轮或紧接连发零竞态。
     state.turn_active.store(false, Ordering::SeqCst);
 
-    let (ok, error) = match outcome {
-        Ok(stop_reason) if stop_reason == "cancelled" || state.cancelled.load(Ordering::SeqCst) => {
-            (false, Some("已打断".to_string()))
+    let (ok, interrupted, error, usage) = match outcome {
+        Ok((stop_reason, usage))
+            if stop_reason == "cancelled" || state.cancelled.load(Ordering::SeqCst) =>
+        {
+            (false, true, Some("已打断".to_string()), usage)
         }
-        Ok(_) => (true, None),
-        Err(_) if state.cancelled.load(Ordering::SeqCst) => (false, Some("已打断".to_string())),
-        Err(err) => (false, Some(err.to_string())),
+        Ok((_, usage)) => (true, false, None, usage),
+        Err(_) if state.cancelled.load(Ordering::SeqCst) => {
+            (false, true, Some("已打断".to_string()), None)
+        }
+        Err(err) => (false, false, Some(err.to_string()), None),
     };
-    let _ = state.events.send(DriverEvent::TurnFinished { ok, error });
+    let _ = state.events.send(DriverEvent::TurnFinished {
+        ok,
+        interrupted,
+        error,
+        usage,
+    });
 }
 
 async fn execute_turn<A: AcpAdapter>(
     state: &Arc<AcpState<A>>,
-    prompt_text: &str,
-) -> Result<String, ProviderError> {
+    input: &TurnInput,
+) -> Result<(String, Option<TurnUsage>), ProviderError> {
     let live = state.ensure_ready().await?;
     if state.cancelled.load(Ordering::SeqCst) {
-        return Ok("cancelled".into());
+        return Ok(("cancelled".into(), None));
     }
     state.sync_model(&live).await;
     state.forward_updates.store(true, Ordering::SeqCst);
@@ -197,14 +216,16 @@ async fn execute_turn<A: AcpAdapter>(
             "session/prompt",
             json!({
                 "sessionId": live.session_id,
-                "prompt": [{ "type": "text", "text": prompt_text }],
+                "prompt": build_prompt_blocks(input),
             }),
             None,
         )
         .await?;
-    Ok(res
+    let reason = res
         .get("stopReason")
         .and_then(Value::as_str)
         .unwrap_or("end_turn")
-        .to_string())
+        .to_string();
+    let usage = parse_prompt_usage(&res);
+    Ok((reason, usage))
 }

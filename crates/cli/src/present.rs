@@ -89,7 +89,6 @@ pub(crate) fn reply(reply: &Reply, json: bool) -> Result<(), String> {
             }
         }
         Reply::Session(session) => println!("{}", session.id),
-        Reply::ResumeCommand { command } => println!("{command}"),
         other => {
             let text = serde_json::to_string_pretty(other)
                 .map_err(|err| format!("JSON 序列化失败: {err}"))?;
@@ -165,6 +164,10 @@ fn render_human(event: &Event, state: &mut StreamState) -> Result<(), String> {
             end_inline(state);
             println!("[待审批] {} {}", request.tool_name, request.summary);
         }
+        Event::QuestionRequested { request } => {
+            end_inline(state);
+            println!("[待回答] {}", request.prompt);
+        }
         Event::TurnFinished { ok, error, .. } => {
             end_inline(state);
             if *ok {
@@ -211,7 +214,6 @@ fn session_line(session: &Session) -> String {
 
 fn level_label(level: DeviceLevel) -> &'static str {
     match level {
-        DeviceLevel::Read => "只读",
         DeviceLevel::Write => "读写",
         DeviceLevel::Admin => "管理",
     }

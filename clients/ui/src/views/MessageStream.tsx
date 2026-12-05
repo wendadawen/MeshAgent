@@ -1,212 +1,186 @@
-// 消息流：流式阶段自适应平滑吐字、思考过程实时可见并在正文出现后自动收起。
+// 交错式居中消息流：时间分隔、用户消息、审批/提问卡片、助手回答与回到底部悬浮胶囊。
 
-import { memo, useEffect, useRef } from "react";
-import { Button } from "../components/Button";
-import { MarkdownView } from "../components/MarkdownView";
-import type { TimelineEntry } from "../state/types";
-import { useSmoothText } from "../state/useSmoothText";
+import { memo, useEffect, useRef, useState } from "react";
+import { ApprovalCard, QuestionCard } from "../components/ApprovalCard";
+import { Icon, VENDOR_LABELS, VendorBadge } from "../components/Icon";
+import { formatClock, formatStamp, shortPath } from "../state/prefs";
+import type { ApprovalDecision, ImageAttachment, Session, TimelineEntry } from "../state/types";
+import { AssistantBlock } from "./AssistantTurn";
 import styles from "./MessageStream.module.css";
 
-type AssistantEntryData = Extract<TimelineEntry, { kind: "assistant" }>;
+const DIVIDER_GAP_MS = 30 * 60_000;
 
 export function MessageStream(props: {
+  session: Session;
   entries: TimelineEntry[];
-  onDecide: (approvalId: string, decision: "allow" | "deny") => Promise<void> | void;
+  onDecide: (approvalId: string, decision: ApprovalDecision) => void;
+  onAnswer: (questionId: string, answer: string) => void;
+  onRetry: (text: string, images: ImageAttachment[]) => void;
+  onCopyNotice: (msg: string) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const [away, setAway] = useState(false);
 
   useEffect(() => {
     const inner = content.current;
     if (!inner) return;
-    const syncScroll = () => {
+    const sync = () => {
       const node = box.current;
-      if (node && stick.current) {
-        node.scrollTop = node.scrollHeight;
-      }
+      if (node && stick.current) node.scrollTop = node.scrollHeight;
     };
-    const observer = new ResizeObserver(syncScroll);
+    const observer = new ResizeObserver(sync);
     observer.observe(inner);
-    syncScroll();
+    sync();
     return () => observer.disconnect();
-  }, []);
+  }, [props.session.id]);
 
-  useEffect(() => {
-    if (!stick.current) return;
-    const raf = window.requestAnimationFrame(() => {
-      const node = box.current;
-      if (node && stick.current) {
-        node.scrollTop = node.scrollHeight;
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [props.entries]);
+  const jumpBottom = () => {
+    stick.current = true;
+    setAway(false);
+    const node = box.current;
+    if (node) node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+  };
 
   return (
-    <div
-      className={styles.stream}
-      ref={box}
-      onScroll={() => {
-        const node = box.current;
-        if (!node) return;
-        const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-        stick.current = distance < 64;
-      }}
-    >
-      <div className={styles.inner} ref={content}>
-        {props.entries.length === 0 ? <p className={styles.empty}>还没有消息</p> : null}
-        {props.entries.map((entry) => (
-          <Entry key={entry.key} entry={entry} onDecide={props.onDecide} />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-const Entry = memo(
-  function Entry(props: {
-    entry: TimelineEntry;
-    onDecide: (approvalId: string, decision: "allow" | "deny") => Promise<void> | void;
-  }) {
-    const entry = props.entry;
-    if (entry.kind === "user") return <div className={styles.user}>{entry.text}</div>;
-    if (entry.kind === "error") return <div className={styles.error}>{entry.text}</div>;
-    if (entry.kind === "approval") {
-      return (
-        <div className={styles.approval}>
-          <strong>{entry.toolName}</strong>
-          <p>{entry.summary}</p>
-          {entry.detail ? <p className={styles.detail}>{entry.detail}</p> : null}
-          {entry.decision ? (
-            <span>{entry.decision === "allow" ? "已允许" : "已拒绝"}</span>
-          ) : (
-            <div className={styles.actions}>
-              <Button variant="primary" onClick={() => void props.onDecide(entry.approvalId, "allow")}>
-                允许
-              </Button>
-              <Button variant="danger" onClick={() => void props.onDecide(entry.approvalId, "deny")}>
-                拒绝
-              </Button>
+    <div className={styles.wrap}>
+      <div
+        className={styles.scroll}
+        ref={box}
+        onScroll={() => {
+          const node = box.current;
+          if (!node) return;
+          const dist = node.scrollHeight - node.scrollTop - node.clientHeight;
+          const near = dist < 72;
+          stick.current = near;
+          setAway(!near);
+        }}
+      >
+        <div className={styles.flow} ref={content}>
+          {props.entries.length === 0 ? (
+            <div className={styles.empty}>
+              <VendorBadge kind={props.session.provider} size="lg" />
+              <h2>{props.session.title}</h2>
+              <div className={styles.emptyMeta}>
+                <span>{VENDOR_LABELS[props.session.provider]}</span>
+                <span>{props.session.model}</span>
+                {props.session.effort ? <span>{props.session.effort}</span> : null}
+                <span>{props.session.cwd ? shortPath(props.session.cwd) : "无项目"}</span>
+              </div>
             </div>
+          ) : (
+            props.entries.map((entry, idx) => {
+              const prev = idx > 0 ? props.entries[idx - 1] : null;
+              const showTime = !prev || entry.ts - prev.ts >= DIVIDER_GAP_MS;
+              return (
+                <div key={entry.key}>
+                  {showTime ? <div className={styles.timeDiv}>{formatStamp(entry.ts)}</div> : null}
+                  <EntryRow
+                    entry={entry}
+                    onDecide={props.onDecide}
+                    onAnswer={props.onAnswer}
+                    onRetry={props.onRetry}
+                    onCopyNotice={props.onCopyNotice}
+                  />
+                </div>
+              );
+            })
           )}
         </div>
-      );
-    }
-    return <AssistantEntry entry={entry} />;
-  },
-  (prev, next) => prev.onDecide === next.onDecide && sameEntry(prev.entry, next.entry),
-);
-
-function AssistantEntry(props: { entry: AssistantEntryData }) {
-  const { entry } = props;
-  const thinkingLive = entry.live && !entry.body;
-  const smoothBody = useSmoothText(entry.body, entry.live);
-
-  const runningTool = entry.tools.find((tool) => tool.ok === null);
-  const active = entry.live || smoothBody.animating;
-  const phaseLabel = resolvePhase(entry, Boolean(runningTool), smoothBody.animating);
-
-  return (
-    <article className={styles.assistant}>
-      {entry.thinking ? (
-        thinkingLive ? (
-          <LiveThinking text={entry.thinking} />
-        ) : (
-          <details className={styles.fold}>
-            <summary>思考过程</summary>
-            <p className={styles.thinkingFull}>{entry.thinking}</p>
-          </details>
-        )
-      ) : null}
-
-      {entry.tools.map((tool) => (
-        <details key={tool.callId} className={styles.fold}>
-          <summary>
-            {tool.ok === null ? "执行中" : tool.ok ? "工具" : "失败"} · {tool.name}
-          </summary>
-          <p>{tool.inputSummary}</p>
-          {tool.outputSummary ? <p>{tool.outputSummary}</p> : null}
-        </details>
-      ))}
-
-      {smoothBody.text ? (
-        <div className={active ? styles.bodyStreaming : undefined}>
-          <MarkdownView text={smoothBody.text} />
-        </div>
-      ) : null}
-
-      {entry.error ? <p className={styles.errorText}>{entry.error}</p> : null}
-      {phaseLabel ? (
-        <p className={styles.live}>
-          <span className={styles.pulseDot} aria-hidden="true" />
-          <span>{phaseLabel}</span>
-        </p>
-      ) : null}
-    </article>
-  );
-}
-
-function LiveThinking(props: { text: string }) {
-  const smooth = useSmoothText(props.text, true);
-  const box = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const node = box.current;
-    if (node) node.scrollTop = node.scrollHeight;
-  }, [smooth.text]);
-
-  return (
-    <div className={styles.thinkingLive}>
-      <div className={styles.thinkingHeader}>
-        <span className={styles.pulseDot} aria-hidden="true" />
-        <span>思考中</span>
       </div>
-      <div className={styles.thinkingScroll} ref={box}>
-        {smooth.text}
-      </div>
+      {away ? (
+        <button type="button" className={styles.toBot} onClick={jumpBottom}>
+          <Icon name="down" size={14} />
+          <span>回到底部</span>
+        </button>
+      ) : null}
     </div>
   );
 }
 
-function resolvePhase(
-  entry: AssistantEntryData,
-  hasRunningTool: boolean,
-  bodyAnimating: boolean,
-): string | null {
-  if (!entry.live && !bodyAnimating) return null;
-  if (bodyAnimating || entry.body) return "输出中…";
-  if (hasRunningTool) return "正在执行工具…";
-  if (entry.thinking) return null;
-  return "等待回复…";
-}
-
-function sameEntry(a: TimelineEntry, b: TimelineEntry): boolean {
-  if (a === b) return true;
-  if (a.kind !== b.kind || a.key !== b.key) return false;
-  if (a.kind === "user" && b.kind === "user") return a.text === b.text;
-  if (a.kind === "error" && b.kind === "error") return a.text === b.text;
-  if (a.kind === "approval" && b.kind === "approval") {
-    return a.decision === b.decision && a.summary === b.summary && a.detail === b.detail;
+const EntryRow = memo(function EntryRow(props: {
+  entry: TimelineEntry;
+  onDecide: (approvalId: string, decision: ApprovalDecision) => void;
+  onAnswer: (questionId: string, answer: string) => void;
+  onRetry: (text: string, images: ImageAttachment[]) => void;
+  onCopyNotice: (msg: string) => void;
+}) {
+  const { entry } = props;
+  if (entry.kind === "user") {
+    return (
+      <div className={styles.userMsg}>
+        {entry.images.length > 0 ? (
+          <div className={styles.imgRow}>
+            {entry.images.map((img, i) => (
+              <img
+                key={`${img.name}-${i}`}
+                className={styles.userImg}
+                src={`data:${img.mime_type};base64,${img.data_base64}`}
+                alt={img.name}
+              />
+            ))}
+          </div>
+        ) : null}
+        {entry.text ? <div className={styles.bubble}>{entry.text}</div> : null}
+        <div className={styles.userMeta}>
+          <span>{formatClock(entry.ts)}</span>
+          {entry.text ? (
+            <button
+              type="button"
+              className={styles.miniBtn}
+              title="复制消息"
+              onClick={() => {
+                void navigator.clipboard?.writeText(entry.text).then(() => props.onCopyNotice("已复制"));
+              }}
+            >
+              <Icon name="copy" size={12} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
   }
-  if (a.kind === "assistant" && b.kind === "assistant") {
-    if (
-      a.body !== b.body ||
-      a.thinking !== b.thinking ||
-      a.live !== b.live ||
-      a.error !== b.error ||
-      a.tools.length !== b.tools.length
-    ) {
-      return false;
-    }
-    for (let i = 0; i < a.tools.length; i += 1) {
-      const left = a.tools[i];
-      const right = b.tools[i];
-      if (!left || !right || left.callId !== right.callId || left.ok !== right.ok || left.outputSummary !== right.outputSummary) {
-        return false;
-      }
-    }
-    return true;
+  if (entry.kind === "model_changed") {
+    return (
+      <div className={styles.note}>
+        <span>
+          模型切换为 {entry.model}
+          {entry.effort ? ` · ${entry.effort}` : ""}
+          {entry.fast ? " · 快速" : ""}
+        </span>
+      </div>
+    );
   }
-  return false;
-}
+  if (entry.kind === "error") {
+    return <div className={styles.errorBanner}>{entry.text}</div>;
+  }
+  if (entry.kind === "approval") {
+    return (
+      <div className={styles.msg}>
+        <ApprovalCard
+          toolName={entry.toolName}
+          summary={entry.summary}
+          detail={entry.detail}
+          decision={entry.decision}
+          resolvedBy={entry.resolvedBy}
+          onDecide={(d) => props.onDecide(entry.approvalId, d)}
+        />
+      </div>
+    );
+  }
+  if (entry.kind === "question") {
+    return (
+      <div className={styles.msg}>
+        <QuestionCard
+          prompt={entry.prompt}
+          options={entry.options}
+          answer={entry.answer}
+          resolvedBy={entry.resolvedBy}
+          onAnswer={(ans) => props.onAnswer(entry.questionId, ans)}
+        />
+      </div>
+    );
+  }
+  return <AssistantBlock entry={entry} onRetry={props.onRetry} onCopyNotice={props.onCopyNotice} />;
+});

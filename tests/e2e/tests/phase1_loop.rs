@@ -258,6 +258,7 @@ async fn send_text(
         Command::SendMessage {
             session_id: session_id.to_owned(),
             text: text.to_owned(),
+            images: Vec::new(),
             steer,
         },
     )
@@ -272,7 +273,9 @@ async fn create_session(pool: &HostPool, host_id: &str, cwd: &Path) -> Result<St
         Command::CreateSession {
             provider: ProviderKind::Mock,
             model: None,
-            cwd: cwd.display().to_string(),
+            effort: None,
+            fast: false,
+            cwd: Some(cwd.display().to_string()),
             title: Some("e2e-seed".into()),
             permission: None,
         },
@@ -287,7 +290,7 @@ async fn create_session(pool: &HostPool, host_id: &str, cwd: &Path) -> Result<St
 
 fn is_user(env: &EventEnvelope, session_id: &str, text: &str) -> bool {
     env.session_id.as_deref() == Some(session_id)
-        && matches!(&env.event, Event::UserMessage { text: body } if body == text)
+        && matches!(&env.event, Event::UserMessage { text: body, .. } if body == text)
 }
 
 fn is_turn_started(env: &EventEnvelope, session_id: &str) -> bool {
@@ -634,6 +637,7 @@ async fn verify_approval(
             Event::ApprovalResolved {
                 approval_id: id,
                 decision,
+                ..
             } if approval_id.as_ref() == Some(id) && *decision == ApprovalDecision::Allow => {
                 resolved = true;
             }
@@ -663,6 +667,8 @@ async fn verify_daily(
         Command::SetSessionModel {
             session_id: session_id.to_owned(),
             model: "mock-pro".into(),
+            effort: Some("high".into()),
+            fast: Some(false),
         },
     )
     .await?;
@@ -725,19 +731,6 @@ async fn verify_daily(
         Reply::SlashCommands { .. } => return Err("斜杠命令缺少 compact".into()),
         other => return Err(format!("ListSlashCommands 失败: {other:?}")),
     }
-    match rpc(
-        pool,
-        host_id,
-        Command::GetResumeCommand {
-            session_id: session_id.to_owned(),
-        },
-    )
-    .await?
-    {
-        Reply::ResumeCommand { command } if !command.trim().is_empty() => {}
-        Reply::ResumeCommand { .. } => return Err("续聊命令为空".into()),
-        other => return Err(format!("GetResumeCommand 失败: {other:?}")),
-    }
 
     rpc(
         pool,
@@ -785,7 +778,7 @@ async fn verify_pairing(admin: &HostPool, host_id: &str, ws_url: &str) -> Result
         admin,
         host_id,
         Command::CreatePairingCode {
-            level: DeviceLevel::Read,
+            level: DeviceLevel::Write,
         },
     )
     .await?
@@ -811,7 +804,7 @@ async fn verify_pairing(admin: &HostPool, host_id: &str, ws_url: &str) -> Result
         Reply::Paired { device, token } => (device, token),
         other => return Err(format!("兑换配对码失败: {other:?}")),
     };
-    if device.level != DeviceLevel::Read || device.name != "e2e-phone" || token.trim().is_empty() {
+    if device.level != DeviceLevel::Write || device.name != "e2e-phone" || token.trim().is_empty() {
         return Err(format!("配对结果不正确: {device:?}"));
     }
     pair_pool
@@ -819,10 +812,10 @@ async fn verify_pairing(admin: &HostPool, host_id: &str, ws_url: &str) -> Result
         .await
         .map_err(|err| format!("断开配对连接失败: {err}"))?;
 
-    let (reader, _events) = connect(ws_url, Some(&token), "e2e-reader").await?;
+    let (writer, _events) = connect(ws_url, Some(&token), "e2e-writer").await?;
     match rpc(
-        &reader,
-        "e2e-reader",
+        &writer,
+        "e2e-writer",
         Command::ListSessions {
             include_archived: true,
             query: None,
@@ -831,25 +824,25 @@ async fn verify_pairing(admin: &HostPool, host_id: &str, ws_url: &str) -> Result
     .await?
     {
         Reply::Sessions { .. } => {}
-        other => return Err(format!("只读设备无法列出会话: {other:?}")),
+        other => return Err(format!("读写 Link 无法列出会话: {other:?}")),
     }
-    match reader
+    match writer
         .send_command(
-            "e2e-reader",
+            "e2e-writer",
             Command::CreatePairingCode {
-                level: DeviceLevel::Read,
+                level: DeviceLevel::Write,
             },
         )
         .await
     {
         Err(ConnectorError::Remote { .. } | ConnectorError::Auth(_)) => {}
-        Ok(reply) => return Err(format!("只读设备不应创建配对码: {reply:?}")),
-        Err(err) => return Err(format!("只读设备被拒绝的方式不正确: {err}")),
+        Ok(reply) => return Err(format!("读写 Link 不应创建配对码: {reply:?}")),
+        Err(err) => return Err(format!("读写 Link 被拒绝的方式不正确: {err}")),
     }
-    reader
-        .disconnect("e2e-reader")
+    writer
+        .disconnect("e2e-writer")
         .await
-        .map_err(|err| format!("断开只读连接失败: {err}"))?;
+        .map_err(|err| format!("断开读写连接失败: {err}"))?;
 
     let devices = match rpc(admin, host_id, Command::ListDevices).await? {
         Reply::Devices { devices } => devices,

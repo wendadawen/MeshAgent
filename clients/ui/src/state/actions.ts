@@ -1,8 +1,8 @@
 // 稳定的操作集合：只依赖桥实例与只读引用，避免渲染抖动触发子组件副作用重跑。
 
 import type { ClientBridge, HostConnectionState, LocalDaemonStatus } from "../bridge/interface";
-import type { ApprovalDecision, Command } from "../protocol";
-import { messageOf, type MeshController, type NewSessionInput } from "./types";
+import type { ApprovalDecision, Command, DeviceInfo, DeviceLevel, ImageAttachment } from "../protocol";
+import { messageOf, type LastUsedPreset, type MeshController, type NewSessionInput } from "./types";
 
 export interface ActionContext {
   bridge: ClientBridge;
@@ -14,6 +14,8 @@ export interface ActionContext {
   setDaemonBusy: (busy: boolean) => void;
   setDaemon: (status: LocalDaemonStatus) => void;
   setConnection: (connection: HostConnectionState) => void;
+  setDevices: (devices: DeviceInfo[]) => void;
+  savePreset: (preset: LastUsedPreset) => void;
   onSessionSelected: (sessionId: string) => void;
   notify: (message: string | null) => void;
 }
@@ -27,17 +29,20 @@ export type MeshActions = Pick<
   | "cancelQueued"
   | "interrupt"
   | "decide"
+  | "answerQuestion"
   | "setModel"
   | "setPermission"
   | "rename"
   | "archive"
   | "compact"
-  | "copyResume"
+  | "refreshDevices"
+  | "createPairingCode"
+  | "revokeDevice"
 >;
 
 export function createMeshActions(ctx: ActionContext): MeshActions {
   const requireConnected = () => {
-    if (!ctx.isConnected()) throw new Error("未连接");
+    if (!ctx.isConnected()) throw new Error("Hub 未连接");
   };
 
   const requireSession = () => {
@@ -87,11 +92,20 @@ export function createMeshActions(ctx: ActionContext): MeshActions {
         type: "create_session",
         provider: input.provider,
         model: input.model,
+        effort: input.effort,
+        fast: input.fast,
         cwd: input.cwd,
         title: input.title,
         permission: input.permission,
       });
       if (reply.type !== "session") throw new Error("未能新建会话");
+      ctx.savePreset({
+        provider: input.provider,
+        model: input.model,
+        effort: input.effort,
+        fast: input.fast,
+        permission: input.permission,
+      });
       ctx.onSessionSelected(reply.id);
     },
 
@@ -102,12 +116,12 @@ export function createMeshActions(ctx: ActionContext): MeshActions {
       return { current: reply.current, parent: reply.parent, entries: reply.entries };
     },
 
-    send: (text: string, steer: boolean) =>
+    send: (text: string, images: ImageAttachment[], steer: boolean) =>
       guard(async () => {
         const body = text.trim();
         const sessionId = requireSession();
-        if (!body) return;
-        if (body === "/compact") {
+        if (!body && images.length === 0) return;
+        if (body === "/compact" && images.length === 0) {
           await mutate({ type: "compact_session", session_id: sessionId });
           return;
         }
@@ -115,6 +129,7 @@ export function createMeshActions(ctx: ActionContext): MeshActions {
           type: "send_message",
           session_id: sessionId,
           text: body,
+          images,
           steer,
         });
         if (reply.type !== "message_accepted") throw new Error("发送失败");
@@ -136,8 +151,26 @@ export function createMeshActions(ctx: ActionContext): MeshActions {
         }),
       ),
 
-    setModel: (model: string) =>
-      guard(() => mutate({ type: "set_session_model", session_id: requireSession(), model })),
+    answerQuestion: (questionId: string, answer: string) =>
+      guard(() =>
+        mutate({
+          type: "respond_question",
+          session_id: requireSession(),
+          question_id: questionId,
+          answer,
+        }),
+      ),
+
+    setModel: (model: string, effort: string | null, fast: boolean) =>
+      guard(() =>
+        mutate({
+          type: "set_session_model",
+          session_id: requireSession(),
+          model,
+          effort,
+          fast,
+        }),
+      ),
 
     setPermission: (permission: "auto" | "ask") =>
       guard(() => mutate({ type: "set_session_permission", session_id: requireSession(), permission })),
@@ -145,25 +178,39 @@ export function createMeshActions(ctx: ActionContext): MeshActions {
     rename: (title: string) =>
       guard(() => mutate({ type: "rename_session", session_id: requireSession(), title })),
 
-    archive: (archived: boolean) =>
-      guard(() => mutate({ type: "archive_session", session_id: requireSession(), archived })),
+    archive: (archived: boolean, sessionId?: string) =>
+      guard(() =>
+        mutate({
+          type: "archive_session",
+          session_id: sessionId ?? requireSession(),
+          archived,
+        }),
+      ),
 
     compact: () =>
       guard(() => mutate({ type: "compact_session", session_id: requireSession() })),
 
-    copyResume: () =>
+    refreshDevices: () =>
       guard(async () => {
-        const reply = await ctx.bridge.invoke(ctx.getHostId(), {
-          type: "get_resume_command",
-          session_id: requireSession(),
-        });
-        if (reply.type !== "resume_command") throw new Error("没有续聊命令");
-        try {
-          await navigator.clipboard.writeText(reply.command);
-          ctx.notify("已复制续聊命令");
-        } catch {
-          ctx.notify(reply.command);
-        }
+        requireConnected();
+        const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "list_devices" });
+        if (reply.type === "devices") ctx.setDevices(reply.devices);
+      }),
+
+    createPairingCode: async (level: DeviceLevel) => {
+      requireConnected();
+      const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "create_pairing_code", level });
+      if (reply.type !== "pairing_code") throw new Error("生成配对码失败");
+      return { code: reply.code, expiresAt: reply.expires_at };
+    },
+
+    revokeDevice: (deviceId: string) =>
+      guard(async () => {
+        requireConnected();
+        await mutate({ type: "revoke_device", device_id: deviceId });
+        const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "list_devices" });
+        if (reply.type === "devices") ctx.setDevices(reply.devices);
+        ctx.notify("已撤销 Link 授权");
       }),
   };
 }

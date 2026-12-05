@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::model::{ApprovalDecision, ApprovalRequest, QueuedMessage, Session};
+use crate::model::{
+    ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, QuestionRequest,
+    QueuedMessage, Session, TurnUsage,
+};
 
 /// 通知提醒级别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -37,8 +40,20 @@ pub struct EventEnvelope {
 pub enum Event {
     /// 会话元数据或状态发生变化。
     SessionUpdated { session: Box<Session> },
-    /// 用户消息正式进入当前轮次开始执行。
-    UserMessage { text: String },
+    /// 用户消息正式进入当前轮次开始执行（含可选图片附件）。
+    UserMessage {
+        text: String,
+        #[serde(default)]
+        images: Vec<ImageAttachment>,
+    },
+    /// 空闲态修改模型/强度/快速档时在消息流中留下的分割注记。
+    ModelChanged {
+        model: String,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        fast: bool,
+    },
     /// 排队等待发送的消息队列发生变化。
     QueueUpdated { queue: Vec<QueuedMessage> },
     /// 新一轮模型执行开始。
@@ -47,24 +62,35 @@ pub enum Event {
     TextDelta { text: String },
     /// 模型思考过程流式增量。
     ThinkingDelta { text: String },
-    /// Agent 发起工具调用。
+    /// Agent 发起工具调用（参数原文落盘）。
     ToolStarted {
         call_id: String,
         name: String,
         input_summary: String,
     },
-    /// 工具调用完成。
+    /// 工具调用完成（输出原文落盘）。
     ToolFinished {
         call_id: String,
         ok: bool,
         output_summary: String,
     },
-    /// 请求人工审批工具执行。
+    /// 请求确认工具执行。
     ApprovalRequested { request: ApprovalRequest },
     /// 工具审批已处理。
     ApprovalResolved {
         approval_id: String,
         decision: ApprovalDecision,
+        #[serde(default)]
+        resolved_by: DecisionActor,
+    },
+    /// Agent 发起提问请求。
+    QuestionRequested { request: QuestionRequest },
+    /// Agent 提问已回答。
+    QuestionResolved {
+        question_id: String,
+        answer: String,
+        #[serde(default)]
+        resolved_by: DecisionActor,
     },
     /// 上下文窗口占用更新。
     ContextUpdated {
@@ -73,13 +99,25 @@ pub enum Event {
         #[ts(type = "number | null")]
         limit: Option<u64>,
     },
-    /// 当前轮次结束（成功、被打断或报错）。
+    /// 当前轮次结束（含执行耗时、单独计量的等待人处理耗时、实际模型与 token 用量）。
     TurnFinished {
         turn_id: String,
         ok: bool,
+        #[serde(default)]
+        interrupted: bool,
         error: Option<String>,
+        #[serde(default)]
+        #[ts(type = "number")]
+        duration_ms: u64,
+        #[serde(default)]
+        #[ts(type = "number")]
+        wait_ms: u64,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        usage: Option<TurnUsage>,
     },
-    /// 面向电脑/手机端的统一系统通知事件。
+    /// 面向桌面与手机 Link 的统一系统通知事件。
     Notice {
         title: String,
         body: String,

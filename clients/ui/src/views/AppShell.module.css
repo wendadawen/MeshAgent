@@ -1,49 +1,93 @@
-.shell {
-  height: 100%;
-  min-height: 0;
+.app {
+  position: relative;
   display: flex;
-  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
   background: var(--bg-canvas);
 }
 
-.top {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  backdrop-filter: blur(1rem);
-}
-
-.link {
-  color: var(--text-secondary);
-  font-size: var(--text-sm);
-}
-
-.grow {
+.main {
   flex: 1;
-}
-
-.body {
-  flex: 1;
-  min-height: 0;
   min-width: 0;
   display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--bg-canvas);
+}
+
+.connBanner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: var(--text-xs);
+  color: var(--warning);
+  background: var(--warning-bg);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.collapsed > aside {
+  width: 0;
+  border-right-color: transparent;
+}
+
+.narrow > aside {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  z-index: 1;
+  border-right: 0;
+  transition: transform 300ms var(--ease-standard), opacity 300ms var(--ease-standard);
+}
+
+.narrow > .main {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  transition: transform 300ms var(--ease-standard);
+}
+
+.narrowList > .main {
+  transform: translateX(100%);
+}
+
+.narrow:not(.narrowList) > aside {
+  transform: translateX(-24%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.toasts {
+  position: fixed;
+  left: 50%;
+  top: 56px;
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  pointer-events: none;
+  max-width: calc(100vw - 32px);
 }
 
 .toast {
-  position: fixed;
-  z-index: var(--z-toast);
-  left: 50%;
-  bottom: calc(var(--space-6) + env(safe-area-inset-bottom));
-  transform: translateX(-50%);
-  max-width: min(28rem, calc(100% - var(--space-8)));
-  padding: var(--space-2) var(--space-4);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-pill);
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-md);
-  color: var(--text-primary);
-  font-size: var(--text-sm);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--toast-bg);
+  color: var(--toast-fg);
+  font-size: var(--text-ui);
+  box-shadow: var(--shadow-pop);
+  animation: toast-in 220ms var(--ease-standard);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
 }

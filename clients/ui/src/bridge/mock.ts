@@ -1,16 +1,26 @@
-// 内存模拟桥：浏览器里走通流式输出、审批、排队插话、目录与会话管理。
+// 内存模拟桥：供纯浏览器 `npm run dev` 秒级预览全套 4 家 Agent 交互。
 
-import type { Command, DirEntryInfo, Event, EventEnvelope, ProviderInfo, QueuedMessage, Reply, Session } from "../protocol";
+import type {
+  Command,
+  DeviceInfo,
+  Event,
+  EventEnvelope,
+  ImageAttachment,
+  QueuedMessage,
+  Reply,
+  Session,
+} from "../protocol";
 import type { BridgeEvent, ClientBridge, HostConnectionState, HostTarget, LocalDaemonStatus } from "./interface";
+import {
+  MOCK_DIRS,
+  MOCK_HOME,
+  MOCK_PROVIDERS,
+  initialMockSessions,
+  makeMockSession,
+  seedMockEvents,
+} from "./mockSeed";
 
 const HOST = "local";
-const HOME = "/Users/me";
-const ROOT = `${HOME}/code/MeshAgent`;
-const GROK = [
-  { id: "grok-4.7-low", label: "Grok 4.7 Low" },
-  { id: "grok-4.7-medium", label: "Grok 4.7 Medium" },
-  { id: "grok-4.7-high", label: "Grok 4.7 High" },
-];
 
 interface Job {
   mode: "run" | "stop" | "steer";
@@ -18,35 +28,15 @@ interface Job {
   decision: ((value: "allow" | "deny") => void) | null;
 }
 
-const PROVIDERS: ProviderInfo[] = [
-  { kind: "cursor", label: "Cursor", available: true, version: "1.0.0", default_model: "grok-4.7-medium", models: GROK },
-  { kind: "mock", label: "Mock", available: true, version: "0.1.0", default_model: "mock-echo", models: [{ id: "mock-echo", label: "模拟" }] },
-];
-
-const DIRS: Record<string, DirEntryInfo[]> = {
-  [HOME]: [{ name: "code", path: `${HOME}/code`, is_dir: true }, { name: "docs", path: `${HOME}/docs`, is_dir: true }],
-  [`${HOME}/code`]: [{ name: "MeshAgent", path: ROOT, is_dir: true }],
-  [ROOT]: [],
-  [`${HOME}/docs`]: [],
-};
-
-function makeSession(partial: Pick<Session, "id" | "title" | "provider" | "model" | "archived"> & Partial<Session>): Session {
-  const now = Date.now();
-  return {
-    cwd: ROOT, permission: "auto", status: partial.archived ? "archived" : "idle", external_id: partial.id,
-    parent_id: null, context_used: 18400, context_limit: 128000, created_at: now - 86_400_000, updated_at: now - 3_600_000, ...partial,
-  };
-}
-
 export function createMockBridge(): ClientBridge {
   const listeners = new Set<(event: BridgeEvent) => void>();
   let seq = 0;
   let daemonOn = true;
   let connected = false;
-  const sessions = [
-    makeSession({ id: "s-arch", title: "梳理通知接入", provider: "cursor", model: "grok-4.7-medium", archived: false }),
-    makeSession({ id: "s-old", title: "旧的试验对话", provider: "mock", model: "mock-echo", archived: true }),
+  let devices: DeviceInfo[] = [
+    { id: "link-mac", name: "MacBook Pro (本机)", level: "admin", paired_at: Date.now() - 86_400_000, last_seen_at: Date.now() },
   ];
+  const sessions = initialMockSessions();
   const history: EventEnvelope[] = [];
   const queues = new Map<string, QueuedMessage[]>();
   const jobs = new Map<string, Job>();
@@ -72,35 +62,66 @@ export function createMockBridge(): ClientBridge {
     jobs.set(id, created);
     return created;
   };
-  const link = (): HostConnectionState => connected
-    ? { state: "connected", server: { node_id: HOST, name: "本机", version: "0.1.0", platform: "macos" }, latestSeq: seq, latencyMs: 8 }
-    : { state: "disconnected" };
+  const link = (): HostConnectionState =>
+    connected
+      ? { state: "connected", server: { node_id: HOST, name: "MacBook Pro", version: "0.1.0", platform: "macos" }, latestSeq: seq, latencyMs: 6 }
+      : { state: "disconnected" };
   const publish = () => emit({ kind: "state_changed", hostId: HOST, connection: link() });
 
-  seed(push);
+  seedMockEvents(push);
 
   const answer = (command: Command): Reply => {
     switch (command.type) {
       case "ping":
         return { type: "pong", server_time: Date.now() };
       case "list_providers":
-        return { type: "providers", providers: PROVIDERS };
+        return { type: "providers", providers: MOCK_PROVIDERS };
+      case "list_devices":
+        return { type: "devices", devices: [...devices] };
+      case "create_pairing_code":
+        return { type: "pairing_code", code: `MESH-${Math.random().toString(36).slice(2, 8).toUpperCase()}`, expires_at: Date.now() + 600_000 };
+      case "revoke_device":
+        devices = devices.filter((d) => d.id !== command.device_id);
+        return { type: "ok" };
       case "list_dirs": {
-        const current = command.path && command.path.length > 0 ? command.path : HOME;
-        const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
-        return { type: "dirs", current, parent, entries: DIRS[current] ?? [] };
+        const current = command.path && command.path.length > 0 ? command.path : MOCK_HOME;
+        const parent = current === MOCK_HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
+        return { type: "dirs", current, parent, entries: MOCK_DIRS[current] ?? [] };
       }
       case "list_sessions":
-        return { type: "sessions", sessions: filterSessions(sessions, command.include_archived, command.query) };
+        return { type: "sessions", sessions: [...sessions] };
       case "get_session": {
         const current = find(command.session_id);
         if (!current) return { type: "ok" };
-        return { type: "session_detail", session: { ...current }, events: history.filter((item) => item.session_id === command.session_id), queue: [...(queues.get(command.session_id) ?? [])], pending_approvals: [] };
+        return {
+          type: "session_detail",
+          session: { ...current },
+          events: history.filter((item) => item.session_id === command.session_id),
+          queue: [...(queues.get(command.session_id) ?? [])],
+          pending_approvals: [],
+          pending_questions: [],
+        };
       }
-      case "create_session":
-        return { type: "session", ...addSession(command.title?.trim() || "新会话", command.provider, command.model, command.cwd, command.permission ?? "auto", null) };
+      case "create_session": {
+        const info = MOCK_PROVIDERS.find((item) => item.kind === command.provider);
+        const created = makeMockSession({
+          id: `s-${Date.now()}`,
+          title: command.title?.trim() || "新会话",
+          provider: command.provider,
+          model: command.model ?? info?.default_model ?? "grok-4.7",
+          effort: command.effort,
+          fast: command.fast,
+          cwd: command.cwd,
+          permission: command.permission ?? "auto",
+          archived: false,
+          context_used: 0,
+        });
+        sessions.unshift(created);
+        push(created.id, { type: "session_updated", session: { ...created } });
+        return { type: "session", ...created };
+      }
       case "send_message":
-        return send(command.session_id, command.text, command.steer);
+        return send(command.session_id, command.text, command.images ?? [], command.steer);
       case "cancel_queued_message": {
         const list = (queues.get(command.session_id) ?? []).filter((item) => item.id !== command.queue_id);
         queues.set(command.session_id, list);
@@ -113,15 +134,18 @@ export function createMockBridge(): ClientBridge {
         return { type: "ok" };
       }
       case "respond_approval": {
-        push(command.session_id, { type: "approval_resolved", approval_id: command.approval_id, decision: command.decision });
+        push(command.session_id, { type: "approval_resolved", approval_id: command.approval_id, decision: command.decision, resolved_by: "human" });
         const job = jobs.get(command.session_id);
         job?.decision?.(command.decision);
         if (job) job.decision = null;
         return { type: "ok" };
       }
-      case "set_session_model":
-        patch(command.session_id, { model: command.model });
+      case "set_session_model": {
+        const cur = find(command.session_id);
+        patch(command.session_id, { model: command.model, effort: command.effort, fast: command.fast ?? cur?.fast ?? false });
+        push(command.session_id, { type: "model_changed", model: command.model, effort: command.effort, fast: command.fast ?? false });
         return { type: "ok" };
+      }
       case "set_session_permission":
         patch(command.session_id, { permission: command.permission });
         return { type: "ok" };
@@ -140,43 +164,37 @@ export function createMockBridge(): ClientBridge {
         return { type: "ok" };
       }
       case "list_slash_commands":
-        return { type: "slash_commands", commands: [{ name: "compact", description: "压缩上下文" }, { name: "model", description: "切换模型" }] };
-      case "get_resume_command":
-        return { type: "resume_command", command: `agent --resume ${find(command.session_id)?.external_id ?? command.session_id}` };
+        return {
+          type: "slash_commands",
+          commands: [
+            { name: "/compact", description: "压缩当前会话上下文" },
+            { name: "/clear", description: "清空当前对话上下文" },
+            { name: "/model", description: "查看或切换模型" },
+            { name: "/help", description: "显示可用斜杠命令" },
+          ],
+        };
       default:
         return { type: "ok" };
     }
   };
 
-  function addSession(title: string, provider: Session["provider"], model: string | null, cwd: string, permission: Session["permission"], externalId: string | null) {
-    const info = PROVIDERS.find((item) => item.kind === provider);
-    const created = makeSession({
-      id: `s-${Date.now()}`, title, provider, model: model ?? info?.default_model ?? "grok-4.7-medium", archived: false,
-      cwd, permission, external_id: externalId, context_used: externalId ? 4096 : 0,
-    });
-    sessions.unshift(created);
-    push(created.id, { type: "session_updated", session: { ...created } });
-    return created;
-  }
-
-  function send(sessionId: string, text: string, steer: boolean): Reply {
+  function send(sessionId: string, text: string, images: ImageAttachment[], steer: boolean): Reply {
     const current = find(sessionId);
     if (!current) return { type: "ok" };
     const busy = current.status === "running" || current.status === "waiting_approval";
     if (busy && !steer) {
-      const item = { id: `q-${Date.now()}`, text, queued_at: Date.now() };
+      const item: QueuedMessage = { id: `q-${Date.now()}`, text, images, queued_at: Date.now() };
       const list = [...(queues.get(sessionId) ?? []), item];
       queues.set(sessionId, list);
       push(sessionId, { type: "queue_updated", queue: list });
       return { type: "message_accepted", queued: true, queue_id: item.id };
     }
-    push(sessionId, { type: "user_message", text });
+    push(sessionId, { type: "user_message", text, images });
     if (busy && steer) {
       const job = jobOf(sessionId);
       job.mode = "steer";
       job.steerText = text;
       job.decision?.("deny");
-      job.decision = null;
       return { type: "message_accepted", queued: false, queue_id: null };
     }
     if (!loops.has(sessionId)) {
@@ -189,66 +207,51 @@ export function createMockBridge(): ClientBridge {
   async function run(sessionId: string, first: string) {
     let next: string | null = first;
     while (next) {
-      const outcome = await oneTurn(sessionId, next);
+      const started = Date.now();
       const job = jobOf(sessionId);
-      if (outcome === "stop") break;
-      if (outcome === "steer") { next = job.steerText; job.mode = "run"; continue; }
+      const turnId = `t-${started}`;
+      job.mode = "run";
+      patch(sessionId, { status: "running" });
+      push(sessionId, { type: "turn_started", turn_id: turnId });
+      await stream(sessionId, "thinking_delta", "分析上下文与当前文件边界，准备执行最小改动并验证测试。");
+      if (jobOf(sessionId).mode === "run") {
+        const callId = `${turnId}-tool`;
+        push(sessionId, { type: "tool_started", call_id: callId, name: "shell", input_summary: "cargo test --workspace" });
+        await new Promise<void>((r) => setTimeout(r, 320));
+        push(sessionId, { type: "tool_finished", call_id: callId, ok: true, output_summary: "test result: ok. 87 passed; 0 failed" });
+        await stream(sessionId, "text_delta", "## 已完成检查\n\n核心测试全部通过。\n\n```rust\npub fn ready() -> bool {\n    true\n}\n```");
+      }
+      const mode = jobOf(sessionId).mode;
+      const cur = find(sessionId);
+      push(sessionId, {
+        type: "turn_finished",
+        turn_id: turnId,
+        ok: mode !== "stop",
+        interrupted: mode === "stop",
+        error: mode === "stop" ? "已打断" : null,
+        duration_ms: Date.now() - started,
+        wait_ms: 0,
+        model: cur ? `${cur.model}${cur.effort ? ` · ${cur.effort}` : ""}` : null,
+        usage: { input_tokens: 1420, output_tokens: 186, total_tokens: 1606 },
+      });
+      if (mode === "stop") break;
+      if (mode === "steer") { next = job.steerText; job.mode = "run"; continue; }
       const list = [...(queues.get(sessionId) ?? [])];
       const item = list.shift();
       queues.set(sessionId, list);
       push(sessionId, { type: "queue_updated", queue: list });
       if (!item) break;
-      push(sessionId, { type: "user_message", text: item.text });
+      push(sessionId, { type: "user_message", text: item.text, images: item.images });
       next = item.text;
     }
     if (find(sessionId)?.status !== "archived") patch(sessionId, { status: "idle" });
   }
 
-  async function oneTurn(sessionId: string, text: string): Promise<"ok" | "stop" | "steer"> {
-    const job = jobOf(sessionId);
-    const turnId = `t-${Date.now()}`;
-    const ask = text.includes("审批");
-    job.mode = "run";
-    patch(sessionId, { status: "running" });
-    push(sessionId, { type: "turn_started", turn_id: turnId });
-    await stream(sessionId, "thinking_delta", ask ? "这条操作会改环境，先等你点头。" : "先看约束，再给一段能直接用的写法。");
-    if (jobOf(sessionId).mode === "run") await speak(sessionId, turnId, text, ask, job);
-    const mode = jobOf(sessionId).mode;
-    push(sessionId, { type: "turn_finished", turn_id: turnId, ok: mode !== "stop", error: mode === "stop" ? "已打断" : null });
-    const current = find(sessionId);
-    if (current) patch(sessionId, { context_used: Math.min((current.context_used ?? 0) + text.length * 4, current.context_limit ?? 128000) });
-    if (mode === "stop") return "stop";
-    if (mode === "steer") return "steer";
-    return "ok";
-  }
-
-  async function speak(sessionId: string, turnId: string, text: string, ask: boolean, job: Job) {
-    const callId = `${turnId}-tool`;
-    push(sessionId, { type: "tool_started", call_id: callId, name: ask ? "shell" : "read_file", input_summary: ask ? text : "src/lib.ts" });
-    if (!ask) {
-      push(sessionId, { type: "tool_finished", call_id: callId, ok: true, output_summary: "已读取" });
-      await stream(sessionId, "text_delta", "可以这样落：\n\n```ts\nexport const ready = true;\n```\n\n- 保持单向依赖\n- **界面**只通过桥通信");
-      return;
-    }
-    push(sessionId, { type: "approval_requested", request: { id: callId, session_id: sessionId, tool_name: "shell", summary: text, detail: null, created_at: Date.now() } });
-    patch(sessionId, { status: "waiting_approval" });
-    const decision = await new Promise<"allow" | "deny">((resolve) => { job.decision = resolve; });
-    job.decision = null;
-    if (job.mode !== "run") {
-      push(sessionId, { type: "approval_resolved", approval_id: callId, decision: "deny" });
-      return;
-    }
-    const allow = decision === "allow";
-    push(sessionId, { type: "tool_finished", call_id: callId, ok: allow, output_summary: allow ? "已执行" : "已拒绝" });
-    patch(sessionId, { status: "running" });
-    await stream(sessionId, "text_delta", allow ? "已按批准继续。\n\n```sh\necho ok\n```" : "已拒绝，未继续执行。");
-  }
-
   async function stream(sessionId: string, kind: "thinking_delta" | "text_delta", text: string) {
-    for (let index = 0; index < text.length; index += 2) {
+    for (let i = 0; i < text.length; i += 3) {
       if (jobOf(sessionId).mode !== "run") return;
-      push(sessionId, { type: kind, text: text.slice(index, index + 2) });
-      await new Promise<void>((resolve) => setTimeout(resolve, 90));
+      push(sessionId, { type: kind, text: text.slice(i, i + 3) });
+      await new Promise<void>((r) => setTimeout(r, 35));
     }
   }
 
@@ -261,32 +264,13 @@ export function createMockBridge(): ClientBridge {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async localDaemonStatus(): Promise<LocalDaemonStatus> {
       return daemonOn
-        ? { supported: true, running: true, wsUrl: "ws://127.0.0.1:39771/ws", nodeName: "本机" }
+        ? { supported: true, running: true, wsUrl: "ws://127.0.0.1:39771/ws", nodeName: "MacBook Pro" }
         : { supported: true, running: false, wsUrl: null, nodeName: null };
     },
     async startLocalDaemon() {
       daemonOn = true;
-      return { hostId: HOST, name: "本机", lanUrls: ["ws://127.0.0.1:39771/ws"], token: "mock-token" };
+      return { hostId: HOST, name: "MacBook Pro", lanUrls: ["ws://127.0.0.1:39771/ws"], token: "mock-token" };
     },
     async stopLocalDaemon() { daemonOn = false; connected = false; publish(); },
   };
-}
-
-function filterSessions(sessions: Session[], includeArchived: boolean, query: string | null): Session[] {
-  const needle = (query ?? "").trim().toLowerCase();
-  return sessions.filter((item) => (includeArchived || !item.archived) && (needle.length === 0 || `${item.title} ${item.model} ${item.cwd}`.toLowerCase().includes(needle)));
-}
-
-function seed(push: (sessionId: string | null, event: Event) => void) {
-  const id = "s-arch";
-  const events: Event[] = [
-    { type: "user_message", text: "通知该怎么接到系统？" },
-    { type: "turn_started", turn_id: "t-seed" },
-    { type: "thinking_delta", text: "走系统通知，文案保持一句，别卡住界面。" },
-    { type: "tool_started", call_id: "c-seed", name: "read_file", input_summary: "notify.rs" },
-    { type: "tool_finished", call_id: "c-seed", ok: true, output_summary: "已读" },
-    { type: "text_delta", text: "用系统通知即可。\n\n```ts\nnotify(title, body)\n```\n\n- 转义引号\n- **不要**阻塞主线程" },
-    { type: "turn_finished", turn_id: "t-seed", ok: true, error: null },
-  ];
-  for (const event of events) push(id, event);
 }

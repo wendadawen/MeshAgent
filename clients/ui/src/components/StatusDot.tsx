@@ -1,17 +1,22 @@
-// 连接与会话状态指示点。
+// 纯展示状态点：空闲、运行中呼吸、待审批/提问脉冲、未读蓝点、异常红与在线绿。
 
 import styles from "./StatusDot.module.css";
 
-export type StatusTone = "online" | "running" | "approval" | "error" | "offline";
+export type StatusTone =
+  | "online"
+  | "idle"
+  | "running"
+  | "approval"
+  | "unread"
+  | "error"
+  | "queued"
+  | "offline";
 
-const LABEL: Record<StatusTone, string> = {
-  online: "在线",
-  running: "运行中",
-  approval: "待审批",
-  error: "报错",
-  offline: "断开",
-};
-
-export function StatusDot(props: { tone: StatusTone }) {
-  return <span className={`${styles.dot} ${styles[props.tone]}`} role="img" aria-label={LABEL[props.tone]} title={LABEL[props.tone]} />;
+export function StatusDot(props: { tone: StatusTone; label?: string }) {
+  return (
+    <span className={styles.wrap} title={props.label}>
+      <span className={`${styles.dot} ${styles[props.tone]}`} aria-hidden="true" />
+      {props.label ? <span className={styles.label}>{props.label}</span> : null}
+    </span>
+  );
 }

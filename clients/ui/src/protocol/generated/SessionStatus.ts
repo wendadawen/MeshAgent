@@ -3,4 +3,4 @@
 /**
  * 会话当前运行状态。
  */
-export type SessionStatus = "idle" | "running" | "waiting_approval" | "error" | "archived";
+export type SessionStatus = "idle" | "queued" | "running" | "waiting_approval" | "error" | "archived";

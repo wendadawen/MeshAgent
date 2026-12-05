@@ -1,16 +1,99 @@
 .chat {
   flex: 1;
+  min-height: 0;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.emptyWrap {
+  flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-canvas);
+  position: relative;
 }
 
-.empty {
-  flex: 1;
+.emptyTop {
+  height: var(--top-h);
   display: flex;
   align-items: center;
-  justify-content: center;
+  padding: 0 12px;
+}
+
+.expandBtn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
   color: var(--text-muted);
+}
+
+.expandBtn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.emptyCard {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 24px;
+  max-width: 480px;
+}
+
+.emptyTitle {
+  font-size: var(--text-2xl);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.emptySub {
+  margin: 6px 0 20px;
+  font-size: var(--text-md);
+  color: var(--text-muted);
+}
+
+.providerRow {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 24px;
+}
+
+.pPill,
+.pPillOff {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.pPillOff {
+  opacity: 0.5;
+}
+
+.pOk,
+.pOff {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.pOk {
+  background: var(--success);
+}
+
+.pOff {
+  background: var(--text-faint);
 }

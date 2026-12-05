@@ -12,7 +12,7 @@ use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind, SlashCommand};
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::process::{find_binary, first_non_empty_line, run_short, shell_quote};
+use crate::process::{find_binary, first_non_empty_line, run_short};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
@@ -96,14 +96,6 @@ impl SessionDriver for CodexDriver {
             },
         ]
     }
-
-    fn resume_command(&self, external_id: &str, cwd: &str) -> Option<String> {
-        Some(format!(
-            "cd {} && codex resume {}",
-            shell_quote(cwd),
-            shell_quote(external_id)
-        ))
-    }
 }
 
 fn find_codex_bin() -> Result<PathBuf, ProviderError> {
@@ -167,18 +159,4 @@ async fn probe_codex_models(bin: &Path) -> Vec<ModelInfo> {
     };
     rpc.shutdown().await;
     models
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resume_command_quotes_shell_args() {
-        let driver = CodexDriver::new();
-        assert_eq!(
-            driver.resume_command("thr-1", "/tmp/a'b").as_deref(),
-            Some(r"cd '/tmp/a'\''b' && codex resume 'thr-1'")
-        );
-    }
 }

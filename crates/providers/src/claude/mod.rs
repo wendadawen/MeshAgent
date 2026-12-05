@@ -1,5 +1,6 @@
-//! Claude Code CLI 驱动适配：基于常驻双向 `stream-json` 通道。
+//! Claude Code CLI 驱动适配：基于常驻双向 `stream-json` 与 SDK 控制协议。
 
+mod conn;
 mod control;
 mod map;
 mod session;
@@ -11,7 +12,7 @@ use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind, SlashCommand};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::process::{find_binary, first_non_empty_line, run_short, shell_quote};
+use crate::process::{find_binary, first_non_empty_line, run_short};
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
 
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -93,14 +94,6 @@ impl SessionDriver for ClaudeDriver {
             },
         ]
     }
-
-    fn resume_command(&self, external_id: &str, cwd: &str) -> Option<String> {
-        Some(format!(
-            "cd {} && claude --resume {}",
-            shell_quote(cwd),
-            shell_quote(external_id)
-        ))
-    }
 }
 
 fn find_claude_bin() -> Result<PathBuf, ProviderError> {
@@ -124,18 +117,40 @@ async fn probe_claude_cli() -> ProviderInfo {
             .or_else(|| first_non_empty_line(&out.stderr, 120)),
         _ => None,
     };
+    let efforts = vec![
+        "low".into(),
+        "medium".into(),
+        "high".into(),
+        "xhigh".into(),
+        "max".into(),
+    ];
     let models = vec![
         ModelInfo {
             id: "sonnet".into(),
-            label: "Claude Sonnet（默认）".into(),
+            label: "Claude Sonnet".into(),
+            context_limit: Some(200_000),
+            efforts: efforts.clone(),
+            default_effort: Some("high".into()),
+            supports_fast: false,
+            supports_image: true,
         },
         ModelInfo {
             id: "opus".into(),
             label: "Claude Opus".into(),
+            context_limit: Some(200_000),
+            efforts,
+            default_effort: Some("high".into()),
+            supports_fast: false,
+            supports_image: true,
         },
         ModelInfo {
             id: "haiku".into(),
             label: "Claude Haiku".into(),
+            context_limit: Some(200_000),
+            efforts: Vec::new(),
+            default_effort: None,
+            supports_fast: false,
+            supports_image: true,
         },
     ];
     ProviderInfo {
@@ -145,19 +160,5 @@ async fn probe_claude_cli() -> ProviderInfo {
         version,
         default_model: Some("sonnet".into()),
         models,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resume_command_quotes_shell_args() {
-        let driver = ClaudeDriver::new();
-        assert_eq!(
-            driver.resume_command("sess-1", "/tmp/a'b").as_deref(),
-            Some(r"cd '/tmp/a'\''b' && claude --resume 'sess-1'")
-        );
     }
 }

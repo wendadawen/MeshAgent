@@ -1,11 +1,10 @@
-//! 活跃会话内存态：驱动句柄、排队消息与待审批列表。
+//! 活跃会话内存态：驱动句柄、排队消息、待审批/提问列表与回合计时。
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{ApprovalRequest, QueuedMessage, Session, SessionStatus};
+use mesh_protocol::{ApprovalRequest, QuestionRequest, QueuedMessage, Session, SessionStatus};
 use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
 
@@ -26,7 +25,11 @@ pub(super) struct LiveState {
     pub driver: Option<Arc<dyn DriverSession>>,
     pub queue: VecDeque<QueuedMessage>,
     pub pending: Vec<ApprovalRequest>,
+    pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
+    pub turn_started_at: Option<Instant>,
+    pub wait_started_at: Option<Instant>,
+    pub wait_accumulated_ms: u64,
     /// 手动打断后，本轮结束不要自动拉起队列。
     pub hold_queue: bool,
     pub(super) driver_gen: u64,
@@ -34,10 +37,45 @@ pub(super) struct LiveState {
     pub last_activity: Instant,
 }
 
+impl LiveState {
+    pub(super) fn mark_wait_start(&mut self) {
+        if self.wait_started_at.is_none() {
+            self.wait_started_at = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn flush_wait_if_clear(&mut self) {
+        if self.pending.is_empty()
+            && self.pending_questions.is_empty()
+            && let Some(started) = self.wait_started_at.take()
+        {
+            self.wait_accumulated_ms = self
+                .wait_accumulated_ms
+                .saturating_add(started.elapsed().as_millis() as u64);
+        }
+    }
+
+    /// 结算本轮的 `(执行用时ms, 等待人工耗时ms)`，等待耗时不计入执行用时。
+    pub(super) fn take_turn_timing(&mut self) -> (u64, u64) {
+        if let Some(started) = self.wait_started_at.take() {
+            self.wait_accumulated_ms = self
+                .wait_accumulated_ms
+                .saturating_add(started.elapsed().as_millis() as u64);
+        }
+        let wait_ms = std::mem::take(&mut self.wait_accumulated_ms);
+        let total_ms = self
+            .turn_started_at
+            .take()
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        (total_ms.saturating_sub(wait_ms), wait_ms)
+    }
+}
+
 pub(super) fn is_busy(status: SessionStatus) -> bool {
     matches!(
         status,
-        SessionStatus::Running | SessionStatus::WaitingApproval
+        SessionStatus::Running | SessionStatus::WaitingApproval | SessionStatus::Queued
     )
 }
 
@@ -58,7 +96,11 @@ impl LiveSession {
                 driver: None,
                 queue: VecDeque::new(),
                 pending: Vec::new(),
+                pending_questions: Vec::new(),
                 turn_id: None,
+                turn_started_at: None,
+                wait_started_at: None,
+                wait_accumulated_ms: 0,
                 hold_queue: false,
                 driver_gen: 0,
                 last_activity: Instant::now(),
@@ -81,6 +123,7 @@ impl LiveSession {
         let provider = engine.providers.get(session.provider).ok_or_else(|| {
             SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
         })?;
+        let cwd = engine.resolve_working_dir(&session).await?;
         let mcp_servers = engine
             .store
             .list_external_mcps()
@@ -88,8 +131,10 @@ impl LiveSession {
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         let spec = SessionLaunchSpec {
             session_id: session.id.clone(),
-            cwd: PathBuf::from(&session.cwd),
+            cwd,
             model: session.model.clone(),
+            effort: session.effort.clone(),
+            fast: session.fast,
             permission: session.permission,
             external_id: session.external_id.clone(),
             env: Vec::new(),
@@ -121,12 +166,10 @@ impl LiveSession {
         Ok(())
     }
 
-    /// 刷新活跃时间戳，推迟空闲休眠。
     pub(super) async fn touch(&self) {
         self.inner.lock().await.last_activity = Instant::now();
     }
 
-    /// 若会话当前空闲（且满足最短空闲时长），分离并关闭常驻驱动释放内存。
     pub(super) async fn detach_if_idle(&self, min_idle: Option<Duration>) -> bool {
         let _action = match min_idle {
             Some(_) => match self.action.try_lock() {
@@ -141,6 +184,7 @@ impl LiveSession {
                 || is_busy(state.session.status)
                 || !state.queue.is_empty()
                 || !state.pending.is_empty()
+                || !state.pending_questions.is_empty()
             {
                 return false;
             }
@@ -159,7 +203,6 @@ impl LiveSession {
         false
     }
 
-    /// 服务端停机时强制分离并停止底层驱动子进程，避免残留常驻进程。
     pub(super) async fn force_stop(&self) {
         let driver = {
             let mut state = self.inner.lock().await;

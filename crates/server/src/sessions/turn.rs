@@ -1,24 +1,31 @@
 //! 轮次与上下文压缩启动、启动失败回滚与排队插话管理。
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use mesh_protocol::{Event, NoticeLevel, QueuedMessage, Session, SessionStatus};
-use mesh_providers::{DriverSession, ProviderError};
+use mesh_protocol::{Event, ImageAttachment, NoticeLevel, QueuedMessage, Session, SessionStatus};
+use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use uuid::Uuid;
 
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 use crate::sessions::manager::SessionError;
 
-/// 启动新一轮对话；若底层驱动拉起失败则立即回滚状态为 `Error`，防止会话卡死。
+/// 启动新一轮对话（支持文本 + 图片）；若底层驱动拉起失败则立即回滚状态为 `Error`。
 pub(super) async fn begin_turn(
     engine: &Engine,
     live: &LiveSession,
     text: &str,
+    images: Vec<ImageAttachment>,
 ) -> Result<(), SessionError> {
-    let (driver, turn_id, session_id) = reserve_turn(engine, live, Some(text)).await?;
-    let outcome = driver.send_turn(text).await;
-    finish_launch(engine, live, &session_id, turn_id, outcome).await
+    let input = TurnInput {
+        text: text.to_owned(),
+        images: images.clone(),
+    };
+    let (driver, turn_id, session_id, model_label) =
+        reserve_turn(engine, live, Some((text, images))).await?;
+    let outcome = driver.send_turn(input).await;
+    finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
 }
 
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
@@ -26,16 +33,16 @@ pub(super) async fn begin_compact(
     engine: &Engine,
     live: &LiveSession,
 ) -> Result<(), SessionError> {
-    let (driver, turn_id, session_id) = reserve_turn(engine, live, None).await?;
+    let (driver, turn_id, session_id, model_label) = reserve_turn(engine, live, None).await?;
     let outcome = driver.compact().await;
-    finish_launch(engine, live, &session_id, turn_id, outcome).await
+    finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
 }
 
 async fn reserve_turn(
     engine: &Engine,
     live: &LiveSession,
-    user_text: Option<&str>,
-) -> Result<(Arc<dyn DriverSession>, String, String), SessionError> {
+    user_payload: Option<(&str, Vec<ImageAttachment>)>,
+) -> Result<(Arc<dyn DriverSession>, String, String, String), SessionError> {
     let (driver, turn_id, session) = {
         let mut state = live.inner.lock().await;
         if state.session.archived {
@@ -50,20 +57,25 @@ async fn reserve_turn(
             .ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
         let turn_id = Uuid::new_v4().to_string();
         state.turn_id = Some(turn_id.clone());
+        state.turn_started_at = Some(Instant::now());
+        state.wait_started_at = None;
+        state.wait_accumulated_ms = 0;
         state.session.status = SessionStatus::Running;
         state.session.updated_at = now_ms();
         (driver, turn_id, state.session.clone())
     };
 
     let session_id = session.id.clone();
+    let model_label = format_model_label(&session);
     engine::persist(engine, &session).await?;
     publish_session(engine, &session).await?;
-    if let Some(text) = user_text {
+    if let Some((text, images)) = user_payload {
         engine::publish(
             engine,
             Some(&session_id),
             Event::UserMessage {
                 text: text.to_owned(),
+                images,
             },
         )
         .await?;
@@ -76,7 +88,7 @@ async fn reserve_turn(
         },
     )
     .await?;
-    Ok((driver, turn_id, session_id))
+    Ok((driver, turn_id, session_id, model_label))
 }
 
 async fn finish_launch(
@@ -84,18 +96,20 @@ async fn finish_launch(
     live: &LiveSession,
     session_id: &str,
     turn_id: String,
+    model_label: String,
     outcome: Result<(), ProviderError>,
 ) -> Result<(), SessionError> {
     let Err(err) = outcome else {
         return Ok(());
     };
     let message = err.to_string();
-    let failed = {
+    let (failed, duration_ms, wait_ms) = {
         let mut state = live.inner.lock().await;
         state.turn_id = None;
+        let (dur, wait) = state.take_turn_timing();
         state.session.status = SessionStatus::Error;
         state.session.updated_at = now_ms();
-        state.session.clone()
+        (state.session.clone(), dur, wait)
     };
     let _ = engine::persist(engine, &failed).await;
     let _ = publish_session(engine, &failed).await;
@@ -105,7 +119,12 @@ async fn finish_launch(
         Event::TurnFinished {
             turn_id,
             ok: false,
+            interrupted: false,
             error: Some(message.clone()),
+            duration_ms,
+            wait_ms,
+            model: Some(model_label),
+            usage: None,
         },
     )
     .await;
@@ -127,6 +146,7 @@ pub(super) async fn enqueue(
     engine: &Engine,
     live: &LiveSession,
     text: String,
+    images: Vec<ImageAttachment>,
     front: bool,
 ) -> Result<String, SessionError> {
     let id = Uuid::new_v4().to_string();
@@ -135,6 +155,7 @@ pub(super) async fn enqueue(
         let message = QueuedMessage {
             id: id.clone(),
             text,
+            images,
             queued_at: now_ms(),
         };
         if front {
@@ -147,6 +168,19 @@ pub(super) async fn enqueue(
     };
     engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
     Ok(id)
+}
+
+/// 拼装可读的模型参数标签（如 `grok-4.7 · medium · fast`），记录于回合页脚。
+pub(super) fn format_model_label(session: &Session) -> String {
+    let mut label = session.model.clone();
+    if let Some(eff) = session.effort.as_deref().filter(|s| !s.is_empty()) {
+        label.push_str(" · ");
+        label.push_str(eff);
+    }
+    if session.fast {
+        label.push_str(" · fast");
+    }
+    label
 }
 
 /// 发布最新的会话状态快照事件。

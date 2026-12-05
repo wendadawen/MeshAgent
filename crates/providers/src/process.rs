@@ -11,6 +11,8 @@ use tokio::process::{Child, Command};
 use crate::traits::ProviderError;
 
 const CAPTURE_LIMIT: usize = 256 * 1024;
+/// 工具输入/输出原文入库护栏（64K 字符）：完整保留 CLI 原文输出，仅兜底极端异常。
+pub(crate) const TOOL_PAYLOAD_GUARD_CHARS: usize = 64 * 1024;
 
 /// 需要从宿主机继承环境中剔除的敏感或冲突变量。
 const STRIPPED_ENV_KEYS: &[&str] = &[
@@ -166,11 +168,6 @@ pub(crate) fn utf8_path(path: &Path) -> Result<String, ProviderError> {
         .ok_or_else(|| ProviderError::InvalidInput("工作目录包含非法 UTF-8 字符".into()))
 }
 
-/// 对终端续聊命令参数做 POSIX 单引号安全转义。
-pub(crate) fn shell_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', r"'\''"))
-}
-
 /// 去除 ANSI 转义、BOM 与零宽字符。
 pub(crate) fn strip_noise(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -281,12 +278,6 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shell_quote_escapes_single_quote() {
-        assert_eq!(shell_quote("plain"), "'plain'");
-        assert_eq!(shell_quote("a'b"), r"'a'\''b'");
-    }
 
     #[test]
     fn strip_noise_removes_ansi_and_zero_width() {
