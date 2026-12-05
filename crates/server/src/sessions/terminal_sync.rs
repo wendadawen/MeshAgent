@@ -1,4 +1,4 @@
-//! 本机终端会话互通辅助（导入终端历史会话、生成终端续聊命令，由服务端核心子代理落地）。
+//! 本机终端会话互通：扫描可导入历史，并生成终端续聊命令。
 
 use mesh_protocol::{ProviderKind, TerminalSessionCandidate};
 use mesh_providers::ProviderRegistry;
@@ -17,4 +17,19 @@ pub async fn scan_terminal_sessions(
         .list_terminal_sessions()
         .await
         .map_err(|err| SessionError::Provider(err.to_string()))
+}
+
+/// 生成在本机终端中续聊指定会话的命令。
+pub fn resume_command(
+    providers: &ProviderRegistry,
+    kind: ProviderKind,
+    external_id: &str,
+    cwd: &str,
+) -> Result<String, SessionError> {
+    let driver = providers
+        .get(kind)
+        .ok_or_else(|| SessionError::Provider(format!("未注册厂商: {}", kind.as_str())))?;
+    driver
+        .resume_command(external_id, cwd)
+        .ok_or_else(|| SessionError::Provider("当前厂商未提供终端续聊命令".into()))
 }

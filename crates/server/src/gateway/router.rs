@@ -1,11 +1,253 @@
-//! RPC 指令路由分发模块（占位骨架，由服务端核心子代理落地）。
+//! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
-use mesh_protocol::{Command, ErrorPayload, RpcResult};
+use mesh_protocol::{Command, ErrorPayload, Reply, RpcResult};
 
-/// 占位分发入口。
-pub fn unimplemented_reply(command: &Command) -> RpcResult {
-    RpcResult::Err(ErrorPayload::new(
-        "unimplemented",
-        format!("指令尚未实现: {command:?}"),
-    ))
+use crate::gateway::AppState;
+use crate::gateway::auth::{self, AuthError, Principal};
+use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
+use crate::sessions::SessionError;
+use crate::storage::StoreError;
+use crate::workspace::WorkspaceError;
+
+/// 按身份分发一条指令。未配对连接只能兑换配对码。
+pub(crate) async fn dispatch(
+    state: &AppState,
+    principal: Option<&Principal>,
+    command: Command,
+) -> RpcResult {
+    if let Some(principal) = principal {
+        if let Err(payload) = auth::authorize(principal, &command) {
+            return RpcResult::Err(payload);
+        }
+    } else if !matches!(command, Command::RedeemPairingCode { .. }) {
+        return err("unauthorized", "未配对设备仅允许兑换配对码");
+    }
+    match command {
+        Command::Ping => ok(Reply::Pong {
+            server_time: chrono::Utc::now().timestamp_millis(),
+        }),
+        Command::ServerInfo => ok(Reply::ServerInfo(state.info.clone())),
+        Command::CreatePairingCode { level } => {
+            match state
+                .auth
+                .create_pairing_code(level, &state.lan_addrs)
+                .await
+            {
+                Ok((code, expires_at)) => ok(Reply::PairingCode { code, expires_at }),
+                Err(error) => auth_err(error),
+            }
+        }
+        Command::RedeemPairingCode { code, device_name } => {
+            match state.auth.redeem_pairing_code(&code, &device_name).await {
+                Ok((device, token)) => ok(Reply::Paired { device, token }),
+                Err(error) => auth_err(error),
+            }
+        }
+        Command::ListDevices => match state.auth.list_devices().await {
+            Ok(devices) => ok(Reply::Devices { devices }),
+            Err(error) => auth_err(error),
+        },
+        Command::RevokeDevice { device_id } => match state.auth.revoke_device(&device_id).await {
+            Ok(true) => ok(Reply::Ok),
+            Ok(false) => err("not_found", format!("设备不存在: {device_id}")),
+            Err(error) => auth_err(error),
+        },
+        Command::ListProviders => ok(Reply::Providers {
+            providers: state.providers.probe_all().await,
+        }),
+        Command::ListDirs { path } => match state.fs.list_dirs(path.as_deref()).await {
+            Ok(listing) => ok(Reply::Dirs {
+                current: listing.current,
+                parent: listing.parent,
+                entries: listing.entries,
+            }),
+            Err(error) => workspace_err(error),
+        },
+        Command::ListSessions {
+            include_archived,
+            query,
+        } => match state
+            .sessions
+            .list_sessions(include_archived, query.as_deref())
+            .await
+        {
+            Ok(sessions) => ok(Reply::Sessions { sessions }),
+            Err(error) => session_err(error),
+        },
+        Command::CreateSession {
+            provider,
+            model,
+            cwd,
+            title,
+            permission,
+        } => match state
+            .sessions
+            .create_session(provider, model, cwd, title, permission)
+            .await
+        {
+            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Err(error) => session_err(error),
+        },
+        Command::GetSession { session_id } => {
+            match state.sessions.get_session_detail(&session_id).await {
+                Ok(detail) => ok(Reply::SessionDetail {
+                    session: Box::new(detail.session),
+                    events: detail.events,
+                    queue: detail.queue,
+                    pending_approvals: detail.pending_approvals,
+                }),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::SendMessage {
+            session_id,
+            text,
+            steer,
+        } => match state.sessions.send_message(&session_id, &text, steer).await {
+            Ok((queued, queue_id)) => ok(Reply::MessageAccepted { queued, queue_id }),
+            Err(error) => session_err(error),
+        },
+        Command::CancelQueuedMessage {
+            session_id,
+            queue_id,
+        } => match state
+            .sessions
+            .cancel_queued_message(&session_id, &queue_id)
+            .await
+        {
+            Ok(()) => ok(Reply::Ok),
+            Err(error) => session_err(error),
+        },
+        Command::InterruptSession { session_id } => {
+            match state.sessions.interrupt_session(&session_id).await {
+                Ok(()) => ok(Reply::Ok),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::RespondApproval {
+            session_id,
+            approval_id,
+            decision,
+        } => match state
+            .sessions
+            .respond_approval(&session_id, &approval_id, decision)
+            .await
+        {
+            Ok(()) => ok(Reply::Ok),
+            Err(error) => session_err(error),
+        },
+        Command::SetSessionModel { session_id, model } => {
+            match state.sessions.set_model(&session_id, &model).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::SetSessionPermission {
+            session_id,
+            permission,
+        } => match state.sessions.set_permission(&session_id, permission).await {
+            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Err(error) => session_err(error),
+        },
+        Command::RenameSession { session_id, title } => {
+            match state.sessions.rename_session(&session_id, &title).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::ArchiveSession {
+            session_id,
+            archived,
+        } => match state.sessions.archive_session(&session_id, archived).await {
+            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Err(error) => session_err(error),
+        },
+        Command::CompactSession { session_id } => {
+            match state.sessions.compact_session(&session_id).await {
+                Ok(()) => ok(Reply::Ok),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::ListSlashCommands { session_id } => {
+            match state.sessions.list_slash_commands(&session_id).await {
+                Ok(commands) => ok(Reply::SlashCommands { commands }),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::ListTerminalSessions { provider } => {
+            match state.sessions.list_terminal_sessions(provider).await {
+                Ok(candidates) => ok(Reply::TerminalSessions { candidates }),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::ImportTerminalSession {
+            provider,
+            external_id,
+            cwd,
+            title,
+        } => match state
+            .sessions
+            .import_terminal_session(provider, external_id, cwd, title)
+            .await
+        {
+            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Err(error) => session_err(error),
+        },
+        Command::GetResumeCommand { session_id } => {
+            match state.sessions.get_resume_command(&session_id).await {
+                Ok(command) => ok(Reply::ResumeCommand { command }),
+                Err(error) => session_err(error),
+            }
+        }
+        Command::EventsSince { since_seq, limit } => {
+            let limit = limit.unwrap_or(DEFAULT_CATCHUP_LIMIT);
+            match state.store.list_events_since(since_seq, limit).await {
+                Ok(events) => match state.store.latest_seq().await {
+                    Ok(latest_seq) => ok(Reply::Events { events, latest_seq }),
+                    Err(error) => store_err(error),
+                },
+                Err(error) => store_err(error),
+            }
+        }
+    }
+}
+
+fn ok(reply: Reply) -> RpcResult {
+    RpcResult::Ok(Box::new(reply))
+}
+
+fn err(code: &str, message: impl Into<String>) -> RpcResult {
+    RpcResult::Err(ErrorPayload::new(code, message))
+}
+
+fn session_err(error: SessionError) -> RpcResult {
+    let (code, message) = match error {
+        SessionError::NotFound(message) => ("not_found", message),
+        SessionError::Provider(message) => ("provider_unavailable", message),
+        SessionError::Storage(message) => ("storage", message),
+        SessionError::InvalidInput(message) => ("invalid_input", message),
+    };
+    err(code, message)
+}
+
+fn auth_err(error: AuthError) -> RpcResult {
+    let (code, message) = match error {
+        AuthError::Invalid(message) => ("invalid_input", message),
+        AuthError::Unauthorized(message) => ("unauthorized", message),
+        AuthError::Storage(message) => ("storage", message),
+    };
+    err(code, message)
+}
+
+fn workspace_err(error: WorkspaceError) -> RpcResult {
+    let (code, message) = match error {
+        WorkspaceError::InvalidPath(message) => ("invalid_input", message),
+        WorkspaceError::Io(message) | WorkspaceError::Git(message) => ("workspace", message),
+        WorkspaceError::Unsupported(message) => ("unsupported", message),
+    };
+    err(code, message)
+}
+
+fn store_err(error: StoreError) -> RpcResult {
+    err("storage", error.to_string())
 }
