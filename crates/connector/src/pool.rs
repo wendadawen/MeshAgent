@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{Command, Reply};
-use mesh_transport::Transport;
+use mesh_protocol::{Command, PairingPayload, Reply};
+use mesh_transport::{Transport, lan_url};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -43,7 +43,41 @@ impl HubPool {
         }
     }
 
-    async fn stop_host(&self, hub_id: &str) -> bool {
+    /// 用配对码换取凭证：以未配对身份临时连上 Hub 兑换后立即断开，返回带凭证、可直接连接的配置。
+    pub async fn pair(&self, code: &str, link_name: &str) -> Result<HubConfig, ConnectorError> {
+        let payload = PairingPayload::decode(code)
+            .map_err(|err| ConnectorError::InvalidPairingCode(err.to_string()))?;
+        let mut hub = HubConfig {
+            hub_id: payload.node_id,
+            name: payload.name,
+            lan_urls: payload.lan_addrs.iter().map(|addr| lan_url(addr)).collect(),
+            relay_url: payload.relay_url,
+            token: None,
+        };
+        let probe_id = format!("pairing:{}", hub.hub_id);
+        self.connect(HubConfig {
+            hub_id: probe_id.clone(),
+            ..hub.clone()
+        })
+        .await?;
+        let redeem = Command::RedeemPairingCode {
+            code: code.to_owned(),
+            link_name: link_name.to_owned(),
+        };
+        let reply = self.send_command(&probe_id, redeem).await;
+        self.stop_hub(&probe_id).await;
+        match reply? {
+            Reply::Paired { token, .. } => {
+                hub.token = Some(token);
+                Ok(hub)
+            }
+            other => Err(ConnectorError::Transport(format!(
+                "配对返回了意外结果: {other:?}"
+            ))),
+        }
+    }
+
+    async fn stop_hub(&self, hub_id: &str) -> bool {
         let slot = {
             let mut hubs = lock(&self.hubs);
             hubs.remove(hub_id)
@@ -109,7 +143,7 @@ fn ready_result(state: &ConnectionState, hub_id: &str) -> Option<Result<(), Conn
 #[async_trait]
 impl HubConnector for HubPool {
     async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError> {
-        self.stop_host(&config.hub_id).await;
+        self.stop_hub(&config.hub_id).await;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Connecting);
         let (rpc_tx, rpc_rx) = mpsc::channel(64);
@@ -133,7 +167,7 @@ impl HubConnector for HubPool {
     }
 
     async fn disconnect(&self, hub_id: &str) -> Result<(), ConnectorError> {
-        if self.stop_host(hub_id).await {
+        if self.stop_hub(hub_id).await {
             Ok(())
         } else {
             Err(ConnectorError::HubNotFound(hub_id.to_owned()))

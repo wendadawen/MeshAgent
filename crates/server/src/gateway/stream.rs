@@ -64,7 +64,6 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
     let mut revocations = principal
         .as_ref()
-        .filter(|p| !p.is_local_admin)
         .map(|_| state.auth.subscribe_revocations());
     let latest_seq = match state.store.latest_seq().await {
         Ok(seq) => seq,

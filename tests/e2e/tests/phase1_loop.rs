@@ -10,6 +10,7 @@ use mesh_protocol::{
     ApprovalDecision, Command, Event, EventEnvelope, LinkLevel, PAIRING_PREFIX, PermissionMode,
     ProviderKind, Reply, Session,
 };
+use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::{ServerConfig, ServerHandle, start_server};
 use mesh_transport::{LanTransport, Transport};
 use tokio::sync::broadcast;
@@ -69,20 +70,27 @@ struct Running {
 }
 
 impl Running {
+    /// 全新数据目录启动，并像普通 Link 一样用首次配对码换取管理员凭证。
     async fn boot(data_dir: &Path) -> Result<Self, String> {
-        Self::from_handle(
-            start_server(server_config(data_dir))
-                .await
-                .map_err(|err| format!("启动服务失败: {err}"))?,
-        )
+        let handle = start_server(server_config(data_dir))
+            .await
+            .map_err(|err| format!("启动服务失败: {err}"))?;
+        let code = std::fs::read_to_string(data_dir.join(FIRST_PAIRING_FILE))
+            .map_err(|err| format!("读取首次配对码失败: {err}"))?;
+        let hub = HubPool::new(Arc::new(LanTransport::new()))
+            .pair(&code, "e2e-mac")
+            .await
+            .map_err(|err| format!("首次配对失败: {err}"))?;
+        let token = hub.token.ok_or("首次配对未返回凭证")?;
+        Ok(Self::new(handle, token))
     }
 
-    /// 同一数据目录重启。若数据库句柄尚未释放，让出调度后重试，直到超时。
-    async fn restart(data_dir: &Path) -> Result<Self, String> {
+    /// 同一数据目录重启并沿用已配对的凭证。若数据库句柄尚未释放，让出调度后重试，直到超时。
+    async fn restart(data_dir: &Path, token: String) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match start_server(server_config(data_dir)).await {
-                Ok(handle) => return Self::from_handle(handle),
+                Ok(handle) => return Ok(Self::new(handle, token)),
                 Err(err) if Instant::now() >= deadline => {
                     return Err(format!("重启服务失败: {err}"));
                 }
@@ -91,19 +99,22 @@ impl Running {
         }
     }
 
-    fn from_handle(handle: ServerHandle) -> Result<Self, String> {
-        if handle.ws_url.is_empty() || handle.local_token.is_empty() {
-            return Err("服务未返回地址或本机令牌".into());
-        }
-        Ok(Self {
+    fn new(handle: ServerHandle, token: String) -> Self {
+        Self {
             ws_url: handle.ws_url.clone(),
-            token: handle.local_token.clone(),
+            token,
             server: ServerGuard::new(handle),
-        })
+        }
     }
 
     fn shutdown(&mut self) {
         self.server.shutdown();
+    }
+
+    async fn stop_requested(&self) {
+        if let Some(handle) = &self.server.handle {
+            handle.stop_requested().await;
+        }
     }
 
     fn ws_url(&self) -> &str {
@@ -1041,6 +1052,21 @@ async fn full_phase1_session_lifecycle() -> Result<(), String> {
 }
 
 #[tokio::test]
+async fn admin_link_can_stop_hub() -> Result<(), String> {
+    let temp = TempDir::create()?;
+    let mut running = Running::boot(temp.path()).await?;
+    let (pool, _events) = connect(running.ws_url(), Some(running.token()), "e2e-stop").await?;
+    let reply = rpc(&pool, "e2e-stop", Command::StopHub).await?;
+    let stopped = timeout(EVENT_TIMEOUT, running.stop_requested()).await;
+    running.shutdown();
+    match (reply, stopped) {
+        (Reply::Ok, Ok(())) => Ok(()),
+        (Reply::Ok, Err(_)) => Err("Hub 未收到停止请求".into()),
+        (other, _) => Err(format!("停止 Hub 返回了意外结果: {other:?}")),
+    }
+}
+
+#[tokio::test]
 async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
     let temp = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
@@ -1061,7 +1087,8 @@ async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
     let (session_id, external_id, seq_after_turn1) = turn1;
     running.shutdown();
     tokio::task::yield_now().await;
-    running = Running::restart(temp.path()).await?;
+    let token = running.token().to_owned();
+    running = Running::restart(temp.path(), token).await?;
     let result = verify_turn2(&running, &session_id, &external_id, seq_after_turn1).await;
     running.shutdown();
     result

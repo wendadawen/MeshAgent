@@ -71,6 +71,7 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<StoredLink>, StoreError>;
     async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError>;
     async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError>;
+    async fn rename_link(&self, link_id: &str, name: &str) -> Result<bool, StoreError>;
     async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError>;
 
     /// 账号配置与外部 MCP 配置（第 1 期建表留口，后续阶段直接使用）。

@@ -1,8 +1,7 @@
 //! 原生连接引擎抽象接口（7 大交接点之一）。
 //!
-//! 将“连接与续传逻辑”和各操作系统的“凭据安全存储”“系统通知”彻底解耦。
+//! 将“连接与续传逻辑”和各操作系统的“Hub 列表与凭证保存”“系统通知”彻底解耦。
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -26,8 +25,10 @@ pub enum ConnectorError {
     Remote { code: String, message: String },
     #[error("传输异常: {0}")]
     Transport(String),
-    #[error("凭据存储失败: {0}")]
-    Credential(String),
+    #[error("配对码无效: {0}")]
+    InvalidPairingCode(String),
+    #[error("Hub 列表保存失败: {0}")]
+    Store(String),
 }
 
 /// 单台 Hub 的连接配置。
@@ -90,44 +91,50 @@ pub trait HubConnector: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
 }
 
-/// 平台凭据安全存储抽象（桌面钥匙串 / Android Keystore / 内存测试实现）。
-pub trait CredentialStore: Send + Sync {
-    fn save_token(&self, hub_id: &str, token: &str) -> Result<(), ConnectorError>;
-    fn load_token(&self, hub_id: &str) -> Result<Option<String>, ConnectorError>;
-    fn remove_token(&self, hub_id: &str) -> Result<(), ConnectorError>;
+/// Link 本地保存的 Hub 列表与凭证（桌面端私有文件 / 移动端安全存储 / 内存测试实现）。
+pub trait HubStore: Send + Sync {
+    /// 按添加顺序列出已保存的 Hub。
+    fn list(&self) -> Result<Vec<HubConfig>, ConnectorError>;
+    /// 新增或更新（同一 `hub_id` 原位替换）。
+    fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError>;
+    fn remove(&self, hub_id: &str) -> Result<(), ConnectorError>;
 }
 
-/// 内存凭据实现（供单元测试使用）。
+/// 内存实现（供单元测试使用）。
 #[derive(Debug, Default)]
-pub struct MemoryCredentialStore {
-    tokens: Mutex<HashMap<String, String>>,
+pub struct MemoryHubStore {
+    hubs: Mutex<Vec<HubConfig>>,
 }
 
-impl CredentialStore for MemoryCredentialStore {
-    fn save_token(&self, hub_id: &str, token: &str) -> Result<(), ConnectorError> {
-        let mut guard = self
-            .tokens
+impl MemoryHubStore {
+    fn hubs(&self) -> Result<std::sync::MutexGuard<'_, Vec<HubConfig>>, ConnectorError> {
+        self.hubs
             .lock()
-            .map_err(|_| ConnectorError::Credential("凭据锁异常".into()))?;
-        guard.insert(hub_id.to_owned(), token.to_owned());
+            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))
+    }
+}
+
+impl HubStore for MemoryHubStore {
+    fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
+        Ok(self.hubs()?.clone())
+    }
+
+    fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
+        upsert_hub(&mut *self.hubs()?, hub.clone());
         Ok(())
     }
 
-    fn load_token(&self, hub_id: &str) -> Result<Option<String>, ConnectorError> {
-        let guard = self
-            .tokens
-            .lock()
-            .map_err(|_| ConnectorError::Credential("凭据锁异常".into()))?;
-        Ok(guard.get(hub_id).cloned())
-    }
-
-    fn remove_token(&self, hub_id: &str) -> Result<(), ConnectorError> {
-        let mut guard = self
-            .tokens
-            .lock()
-            .map_err(|_| ConnectorError::Credential("凭据锁异常".into()))?;
-        guard.remove(hub_id);
+    fn remove(&self, hub_id: &str) -> Result<(), ConnectorError> {
+        self.hubs()?.retain(|hub| hub.hub_id != hub_id);
         Ok(())
+    }
+}
+
+/// 同一 Hub 原位替换，新 Hub 追加到末尾（各平台实现共用）。
+pub fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
+    match hubs.iter_mut().find(|item| item.hub_id == hub.hub_id) {
+        Some(existing) => *existing = hub,
+        None => hubs.push(hub),
     }
 }
 
