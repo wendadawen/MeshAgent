@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mesh_protocol::{ProviderInfo, ProviderKind, SlashCommand};
+use mesh_protocol::{ProviderInfo, ProviderKind};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::acp::{AcpAdapter, AcpDriver};
@@ -58,10 +58,6 @@ impl SessionDriver for CursorDriver {
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         self.0.open(spec).await
-    }
-
-    fn slash_commands(&self) -> Vec<SlashCommand> {
-        self.0.slash_commands()
     }
 }
 
@@ -124,18 +120,5 @@ async fn probe_cursor_cli() -> ProviderInfo {
         default_model: models::pick_default_model(&found_models)
             .or_else(|| Some("grok-4.7".into())),
         models: found_models,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::traits::SessionDriver;
-
-    use super::*;
-
-    #[test]
-    fn slash_commands_include_compact() {
-        let driver = CursorDriver::new();
-        assert!(driver.slash_commands().iter().any(|c| c.name == "/compact"));
     }
 }

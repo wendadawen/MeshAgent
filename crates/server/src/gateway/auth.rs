@@ -301,7 +301,6 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::ListDirs { .. }
         | Command::ListSessions { .. }
         | Command::GetSession { .. }
-        | Command::ListSlashCommands { .. }
         | Command::EventsSince { .. } => LinkLevel::Write,
     }
 }

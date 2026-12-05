@@ -726,21 +726,6 @@ async fn verify_daily(
         },
     )
     .await?;
-    match rpc(
-        pool,
-        hub_id,
-        Command::ListSlashCommands {
-            session_id: session_id.to_owned(),
-        },
-    )
-    .await?
-    {
-        Reply::SlashCommands { commands }
-            if commands.iter().any(|cmd| cmd.name.contains("compact")) => {}
-        Reply::SlashCommands { .. } => return Err("斜杠命令缺少 compact".into()),
-        other => return Err(format!("ListSlashCommands 失败: {other:?}")),
-    }
-
     rpc(
         pool,
         hub_id,

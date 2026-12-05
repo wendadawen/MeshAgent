@@ -6,7 +6,7 @@ import { fail, reportError, unexpected } from "./errors";
 import { usePrefs } from "./prefs";
 import { loadingBuffers, sortSessions, useMesh } from "./store";
 import { EMPTY_TIMELINE, appendLocal, foldEvents } from "./timeline";
-import type { Entry, QueuedMessage } from "./types";
+import type { Entry, QueuedMessage, SlashCommand } from "./types";
 
 async function run(task: () => Promise<unknown>) {
   try {
@@ -42,22 +42,18 @@ export function selectSession(sessionId: string) {
   void ensureLoaded(sessionId);
 }
 
-/** 首次打开会话时拉取历史与斜杠命令；加载期间到达的实时事件先缓存再补上。 */
+/** 首次打开会话时拉取历史；加载期间到达的实时事件先缓存再补上。 */
 export async function ensureLoaded(sessionId: string) {
   if (useMesh.getState().timelines[sessionId] || loadingBuffers.has(sessionId)) return;
   loadingBuffers.set(sessionId, []);
   try {
-    const [detail, slash] = await Promise.all([
-      invoke({ type: "get_session", session_id: sessionId }),
-      invoke({ type: "list_slash_commands", session_id: sessionId }),
-    ]);
+    const detail = await invoke({ type: "get_session", session_id: sessionId });
     if (detail.type !== "session_detail") return;
     const buffered = loadingBuffers.get(sessionId) ?? [];
     const timeline = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
     useMesh.setState((s) => ({
       timelines: { ...s.timelines, [sessionId]: timeline },
       queues: { ...s.queues, [sessionId]: detail.queue },
-      slash: slash.type === "slash_commands" ? { ...s.slash, [sessionId]: slash.commands } : s.slash,
     }));
   } catch (err) {
     reportError(err);
@@ -170,13 +166,14 @@ export function clear() {
   });
 }
 
-const HELP_TEXT = [
-  "### 可用命令",
-  "- `/compact` 压缩上下文，保留关键摘要",
-  "- `/clear` 清空当前会话的上下文",
-  "- `/model` 切换当前会话使用的模型",
-  "- `/help` 显示本帮助",
-].join("\n");
+export const SLASH_COMMANDS: readonly SlashCommand[] = [
+  { name: "/compact", description: "压缩上下文，保留关键摘要" },
+  { name: "/clear", description: "清空当前会话的上下文" },
+  { name: "/model", description: "切换当前会话使用的模型" },
+  { name: "/help", description: "显示可用命令" },
+];
+
+const HELP_TEXT = ["### 可用命令", ...SLASH_COMMANDS.map((c) => `- \`${c.name}\` ${c.description}`)].join("\n");
 
 /** /help 只在本 Link 显示，不发给 Agent。 */
 export function showHelp() {

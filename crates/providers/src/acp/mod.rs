@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mesh_protocol::{ProviderInfo, ProviderKind, SlashCommand};
+use mesh_protocol::{ProviderInfo, ProviderKind};
 use tokio::sync::mpsc;
 
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
@@ -36,27 +36,6 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
         available: &[AcpModel],
     ) -> Option<String> {
         map::default_resolve_model(requested, effort, fast, available)
-    }
-    /// 该厂商支持的通用斜杠命令列表。
-    fn slash_commands(&self) -> Vec<SlashCommand> {
-        vec![
-            SlashCommand {
-                name: "/compact".into(),
-                description: "压缩当前会话上下文".into(),
-            },
-            SlashCommand {
-                name: "/clear".into(),
-                description: "清空当前对话上下文".into(),
-            },
-            SlashCommand {
-                name: "/model".into(),
-                description: "查看或切换模型".into(),
-            },
-            SlashCommand {
-                name: "/help".into(),
-                description: "显示可用斜杠命令".into(),
-            },
-        ]
     }
 }
 
@@ -90,9 +69,5 @@ impl<A: AcpAdapter> SessionDriver for AcpDriver<A> {
         let _ = self.adapter.launch_command()?;
         let (handle, rx) = session::AcpSession::open(Arc::clone(&self.adapter), spec)?;
         Ok((Box::new(handle), rx))
-    }
-
-    fn slash_commands(&self) -> Vec<SlashCommand> {
-        self.adapter.slash_commands()
     }
 }

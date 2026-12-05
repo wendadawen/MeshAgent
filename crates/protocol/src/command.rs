@@ -8,7 +8,7 @@ use crate::event::EventEnvelope;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings, ImageAttachment, LinkInfo,
     LinkLevel, PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage,
-    ServerInfo, Session, SlashCommand,
+    ServerInfo, Session,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -125,8 +125,6 @@ pub enum Command {
     CompactSession { session_id: String },
     /// 清空当前会话上下文并重置底层续聊状态（`/clear`，历史记录仍在 SQLite 保留）。
     ClearSession { session_id: String },
-    /// 获取会话支持的斜杠命令清单。
-    ListSlashCommands { session_id: String },
     /// 拉取指定序号之后的全部增量事件（断线续传核心指令）。
     EventsSince {
         #[ts(type = "number")]
@@ -183,9 +181,6 @@ pub enum Reply {
     MessageAccepted {
         queued: bool,
         queue_id: Option<String>,
-    },
-    SlashCommands {
-        commands: Vec<SlashCommand>,
     },
     Events {
         events: Vec<EventEnvelope>,

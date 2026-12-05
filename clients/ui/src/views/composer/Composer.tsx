@@ -4,10 +4,10 @@ import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type Dra
 import { Icon, VendorGlyph } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
-import { cancelQueued, clear, compact, interrupt, send, sendQueuedNow, setPermission, showHelp } from "../../state/actions";
+import { cancelQueued, clear, compact, interrupt, send, sendQueuedNow, setPermission, showHelp, SLASH_COMMANDS } from "../../state/actions";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
-import { isBusy, useModels, useQueue, useSlash } from "../../state/selectors";
+import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment, Session } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
@@ -25,7 +25,6 @@ export function Composer(props: { session: Session }) {
   const focusTick = useMesh((s) => s.focusTick);
   const connected = useMesh((s) => s.connection.state === "connected");
   const queue = useQueue(sid);
-  const slash = useSlash(sid);
   const models = useModels(session.provider);
   const sendKey = usePrefs((s) => s.sendKey);
   const setPrefs = usePrefs((s) => s.set);
@@ -44,7 +43,7 @@ export function Composer(props: { session: Session }) {
   const model = models.find((m) => m.id === session.model);
   const imagesOk = model?.supports_image ?? true;
   const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
-  const hints = /^\/\S*$/.test(draft.text) ? slash.filter((c) => c.name.startsWith(draft.text)) : [];
+  const hints = /^\/\S*$/.test(draft.text) ? SLASH_COMMANDS.filter((c) => c.name.startsWith(draft.text)) : [];
 
   useEffect(() => {
     if (!narrow) input.current?.focus({ preventScroll: true });

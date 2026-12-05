@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use mesh_protocol::{
     AccountProfile, ApprovalDecision, ExternalMcpServer, ImageAttachment, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionOption, SlashCommand, TurnUsage,
+    ProviderInfo, ProviderKind, QuestionOption, TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -166,27 +166,6 @@ pub trait SessionDriver: Send + Sync {
     /// 指定模型族的上下文上限 token 数；0 表示尚未接入（各厂商统一设计待定）。
     fn context_limit(&self, _model: &str) -> u64 {
         0
-    }
-    /// 返回该厂商支持的通用斜杠命令列表。
-    fn slash_commands(&self) -> Vec<SlashCommand> {
-        vec![
-            SlashCommand {
-                name: "/compact".into(),
-                description: "压缩当前会话上下文".into(),
-            },
-            SlashCommand {
-                name: "/clear".into(),
-                description: "清空当前对话上下文".into(),
-            },
-            SlashCommand {
-                name: "/model".into(),
-                description: "查看或切换模型".into(),
-            },
-            SlashCommand {
-                name: "/help".into(),
-                description: "显示可用斜杠命令".into(),
-            },
-        ]
     }
 }
 
