@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{ClientFrame, EventEnvelope, PROTOCOL_VERSION, ServerFrame};
+use mesh_protocol::{
+    ClientFrame, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
+};
 use mesh_transport::Channel;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -231,7 +233,19 @@ async fn run_loop(
                 let frame = match serde_json::from_slice::<ClientFrame>(&bytes) {
                     Ok(frame) => frame,
                     Err(err) => {
-                        tracing::warn!("忽略无法解析的帧: {err}");
+                        // 较新的 Link 可能发来本 Hub 不认识的指令：回复错误而不是断线，避免重连死循环。
+                        if let Some(id) = request_id(&bytes) {
+                            tracing::warn!("不支持的指令: {err}");
+                            let result = RpcResult::Err(ErrorPayload::new(
+                                "unsupported",
+                                "当前 Hub 版本不支持该操作，请更新 Hub",
+                            ));
+                            if send_frame(channel.as_ref().as_ref(), &ServerFrame::Response { id, result }).await {
+                                continue;
+                            }
+                        } else {
+                            tracing::warn!("无法解析的帧，断开连接: {err}");
+                        }
                         break;
                     }
                 };
@@ -314,6 +328,14 @@ async fn handle_client(
     }
 }
 
+/// 从无法完整解析的请求帧里取出 `id`，以便仍能对它回复错误。
+fn request_id(bytes: &[u8]) -> Option<u64> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    (value.get("frame")?.as_str()? == "request")
+        .then(|| value.get("id")?.as_u64())
+        .flatten()
+}
+
 async fn next_broadcast<T: Clone>(
     rx: &mut Option<broadcast::Receiver<T>>,
 ) -> Option<Result<T, broadcast::error::RecvError>> {
@@ -330,5 +352,18 @@ async fn send_frame(channel: &dyn Channel, frame: &ServerFrame) -> bool {
             tracing::warn!("编码服务端帧失败: {err}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_id;
+
+    #[test]
+    fn extracts_id_only_from_request_frames() {
+        let unknown = br#"{"frame":"request","id":7,"command":{"type":"future_command"}}"#;
+        assert_eq!(request_id(unknown), Some(7));
+        assert_eq!(request_id(br#"{"frame":"heartbeat","ts":1}"#), None);
+        assert_eq!(request_id(b"not json"), None);
     }
 }
