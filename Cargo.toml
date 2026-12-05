@@ -6,7 +6,6 @@ members = [
     "crates/providers",
     "crates/server",
     "crates/connector",
-    "crates/cli",
     "tests/e2e",
 ]
 exclude = [

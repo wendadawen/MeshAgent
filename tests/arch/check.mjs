@@ -53,7 +53,6 @@ function checkCrateDag() {
     "crates/providers/Cargo.toml": ["mesh-protocol"],
     "crates/connector/Cargo.toml": ["mesh-protocol", "mesh-transport"],
     "crates/server/Cargo.toml": ["mesh-protocol", "mesh-transport", "mesh-providers"],
-    "crates/cli/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-transport"],
     "clients/desktop/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-transport"],
   };
 
