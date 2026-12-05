@@ -122,11 +122,21 @@ function toolFrom(event: { call_id: string; name: string; input_summary: string 
 }
 
 export function dedupeSort(events: EventEnvelope[]): EventEnvelope[] {
+  if (isStrictlyAscending(events)) return events;
   const map = new Map<number, EventEnvelope>();
   for (const event of events) {
     if (!map.has(event.seq)) map.set(event.seq, event);
   }
   return [...map.values()].sort((left, right) => left.seq - right.seq);
+}
+
+function isStrictlyAscending(events: EventEnvelope[]): boolean {
+  for (let i = 1; i < events.length; i += 1) {
+    const prev = events[i - 1];
+    const curr = events[i];
+    if (!prev || !curr || curr.seq <= prev.seq) return false;
+  }
+  return true;
 }
 
 export function unionEvents(current: EventEnvelope[], incoming: EventEnvelope[]): EventEnvelope[] {

@@ -16,7 +16,7 @@ use crate::traits::{DriverEvent, ProviderError};
 use super::cli::{self, build_turn_args, configure_cmd, read_limited, utf8_path};
 use super::wire::WireParser;
 
-const RESULT_DRAIN: Duration = Duration::from_millis(150);
+const RESULT_DRAIN: Duration = Duration::from_millis(50);
 
 type StdoutLines = tokio::io::Lines<BufReader<ChildStdout>>;
 
@@ -43,7 +43,7 @@ struct Fed {
 pub(crate) struct CursorState {
     bin: PathBuf,
     cwd: PathBuf,
-    external_id: String,
+    external_id: Mutex<Option<String>>,
     model: Mutex<String>,
     permission: Mutex<PermissionMode>,
     env: Vec<(String, String)>,
@@ -57,7 +57,7 @@ impl CursorState {
     pub(crate) fn new(
         bin: PathBuf,
         cwd: PathBuf,
-        external_id: String,
+        external_id: Option<String>,
         model: String,
         permission: PermissionMode,
         env: Vec<(String, String)>,
@@ -66,7 +66,7 @@ impl CursorState {
         Arc::new(Self {
             bin,
             cwd,
-            external_id,
+            external_id: Mutex::new(external_id),
             model: Mutex::new(model),
             permission: Mutex::new(permission),
             env,
@@ -122,9 +122,11 @@ impl CursorState {
                 return Err(err);
             }
         };
+        let external_id = self.external_id.lock().await.clone();
+        let has_session = external_id.is_some();
         let model = self.model.lock().await.clone();
         let permission = *self.permission.lock().await;
-        let args = build_turn_args(&self.external_id, &model, &cwd, permission, text);
+        let args = build_turn_args(external_id.as_deref(), &model, &cwd, permission, text);
         let mut command = Command::new(&self.bin);
         command
             .args(&args)
@@ -162,17 +164,25 @@ impl CursorState {
         }
         let state = Arc::clone(self);
         tokio::spawn(async move {
-            pump(state, stdout, stderr, ctrl).await;
+            pump(state, stdout, stderr, ctrl, has_session).await;
         });
         Ok(())
     }
 }
 
-async fn pump(state: Arc<CursorState>, stdout: ChildStdout, stderr: ChildStderr, ctrl: TurnCtrl) {
+async fn pump(
+    state: Arc<CursorState>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    ctrl: TurnCtrl,
+    has_session: bool,
+) {
     let mut stderr_task = tokio::spawn(read_limited(stderr, 8 * 1024));
     let mut reader = BufReader::new(stdout).lines();
-    let mut parser = WireParser::new(true);
-    let mut finished = false;
+    let mut parser = WireParser::new(has_session);
+    // 暂存本轮结束事件，待子进程回收且轮次锁释放后再发出，避免队列下一轮抢跑撞锁。
+    let mut pending_finish: Option<DriverEvent> = None;
+    let mut channel_alive = true;
     loop {
         tokio::select! {
             biased;
@@ -180,13 +190,13 @@ async fn pump(state: Arc<CursorState>, stdout: ChildStdout, stderr: ChildStderr,
             next = reader.next_line() => {
                 match next {
                     Ok(Some(line)) => {
-                        let fed = push_line(&mut parser, &state.events, &mut finished, &line);
+                        let fed = push_line(&state, &mut parser, &mut pending_finish, &line).await;
                         if !fed.alive {
-                            finished = true;
+                            channel_alive = false;
                             break;
                         }
                         if fed.result {
-                            drain_stdout(&mut reader, &mut parser, &state.events, &mut finished).await;
+                            drain_stdout(&state, &mut reader, &mut parser, &mut pending_finish).await;
                             break;
                         }
                     }
@@ -197,25 +207,29 @@ async fn pump(state: Arc<CursorState>, stdout: ChildStdout, stderr: ChildStderr,
     }
     reap(&state.child).await;
     let stderr_text = take_stderr(&mut stderr_task).await;
-    if !finished {
+    clear_turn(&state, &ctrl).await;
+    if !channel_alive {
+        return;
+    }
+    let finish = pending_finish.unwrap_or_else(|| {
         let error = if ctrl.cancel.load(Ordering::SeqCst) {
             "已打断".to_string()
         } else {
             failure_message(&stderr_text)
         };
-        let _ = state.events.send(DriverEvent::TurnFinished {
+        DriverEvent::TurnFinished {
             ok: false,
             error: Some(error),
-        });
-    }
-    clear_turn(&state, &ctrl).await;
+        }
+    });
+    let _ = state.events.send(finish);
 }
 
 async fn drain_stdout(
+    state: &CursorState,
     reader: &mut StdoutLines,
     parser: &mut WireParser,
-    events: &mpsc::UnboundedSender<DriverEvent>,
-    finished: &mut bool,
+    pending_finish: &mut Option<DriverEvent>,
 ) {
     let deadline = tokio::time::Instant::now() + RESULT_DRAIN;
     loop {
@@ -225,9 +239,8 @@ async fn drain_stdout(
         }
         match tokio::time::timeout(rest, reader.next_line()).await {
             Ok(Ok(Some(line))) => {
-                let fed = push_line(parser, events, finished, &line);
+                let fed = push_line(state, parser, pending_finish, &line).await;
                 if !fed.alive {
-                    *finished = true;
                     break;
                 }
             }
@@ -236,18 +249,22 @@ async fn drain_stdout(
     }
 }
 
-fn push_line(
+async fn push_line(
+    state: &CursorState,
     parser: &mut WireParser,
-    events: &mpsc::UnboundedSender<DriverEvent>,
-    finished: &mut bool,
+    pending_finish: &mut Option<DriverEvent>,
     line: &str,
 ) -> Fed {
     let (batch, result) = parser.push_line(line);
     for event in batch {
-        if matches!(event, DriverEvent::TurnFinished { .. }) {
-            *finished = true;
+        if let DriverEvent::ExternalId { external_id } = &event {
+            *state.external_id.lock().await = Some(external_id.clone());
         }
-        if events.send(event).is_err() {
+        if matches!(event, DriverEvent::TurnFinished { .. }) {
+            *pending_finish = Some(event);
+            continue;
+        }
+        if state.events.send(event).is_err() {
             return Fed {
                 alive: false,
                 result,

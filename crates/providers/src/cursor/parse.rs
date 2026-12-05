@@ -16,7 +16,7 @@ pub(crate) fn shell_quote(text: &str) -> String {
 }
 
 pub(crate) fn build_turn_args(
-    chat_id: &str,
+    chat_id: Option<&str>,
     model: &str,
     cwd: &str,
     permission: PermissionMode,
@@ -26,10 +26,12 @@ pub(crate) fn build_turn_args(
         "-p".to_string(),
         "--output-format=stream-json".to_string(),
         "--stream-partial-output".to_string(),
-        format!("--resume={chat_id}"),
-        format!("--model={model}"),
-        format!("--workspace={cwd}"),
     ];
+    if let Some(chat_id) = chat_id.filter(|id| !id.is_empty()) {
+        args.push(format!("--resume={chat_id}"));
+    }
+    args.push(format!("--model={model}"));
+    args.push(format!("--workspace={cwd}"));
     match permission {
         PermissionMode::Auto => args.push("--force".to_string()),
         PermissionMode::Ask => {
@@ -94,15 +96,6 @@ pub(crate) fn pick_default_model(models: &[ModelInfo]) -> Option<String> {
     models.first().map(|model| model.id.clone())
 }
 
-pub(crate) fn parse_chat_id(raw: &str) -> Option<String> {
-    let cleaned = strip_noise(raw);
-    let last = cleaned.lines().map(str::trim).rfind(|line| !line.is_empty())?;
-    if let Some(id) = find_uuid(last) {
-        return Some(id);
-    }
-    Some(last.to_string())
-}
-
 /// 去掉 ANSI 转义、BOM 与零宽字符，避免模型名被不可见字符污染。
 pub(crate) fn strip_noise(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -140,30 +133,6 @@ fn split_model_line(line: &str) -> Option<(String, String)> {
         label.to_string()
     };
     Some((id.to_string(), label))
-}
-
-fn find_uuid(line: &str) -> Option<String> {
-    for token in
-        line.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ':' | '`'))
-    {
-        let token = token.trim_matches(|ch: char| matches!(ch, '.' | ')' | '(' | '[' | ']'));
-        if is_uuid(token) {
-            return Some(token.to_string());
-        }
-    }
-    None
-}
-
-fn is_uuid(token: &str) -> bool {
-    let parts: Vec<&str> = token.split('-').collect();
-    if parts.len() != 5 {
-        return false;
-    }
-    let widths = [8, 4, 4, 4, 12];
-    parts
-        .iter()
-        .zip(widths)
-        .all(|(part, width)| part.len() == width && part.chars().all(|ch| ch.is_ascii_hexdigit()))
 }
 
 fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
@@ -232,47 +201,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_chat_id_prefers_uuid_on_last_line() {
-        let raw = "creating\nChat: 123e4567-e89b-12d3-a456-426614174000\n";
-        assert_eq!(
-            parse_chat_id(raw).as_deref(),
-            Some("123e4567-e89b-12d3-a456-426614174000")
-        );
-        assert_eq!(
-            parse_chat_id("\u{1b}[32mchat-42\u{1b}[0m\n").as_deref(),
-            Some("chat-42")
-        );
-    }
-
-    #[test]
-    fn turn_args_map_permission() {
-        let auto = build_turn_args(
-            "chat-1",
+    fn turn_args_map_permission_and_optional_resume() {
+        let first = build_turn_args(
+            None,
             "grok-4.7-medium",
             "/tmp/ws",
             PermissionMode::Auto,
             "你好",
         );
-        assert_eq!(auto[0], "-p");
-        assert!(auto.iter().any(|arg| arg == "--output-format=stream-json"));
-        assert!(auto.iter().any(|arg| arg == "--stream-partial-output"));
-        assert!(auto.iter().any(|arg| arg == "--resume=chat-1"));
-        assert!(auto.iter().any(|arg| arg == "--model=grok-4.7-medium"));
-        assert!(auto.iter().any(|arg| arg == "--workspace=/tmp/ws"));
-        assert!(auto.iter().any(|arg| arg == "--force"));
-        assert!(!auto.iter().any(|arg| arg == "--trust"));
-        assert_eq!(auto[auto.len() - 2], "--");
-        assert_eq!(auto[auto.len() - 1], "你好");
+        assert_eq!(first[0], "-p");
+        assert!(first.iter().any(|arg| arg == "--output-format=stream-json"));
+        assert!(first.iter().any(|arg| arg == "--stream-partial-output"));
+        assert!(!first.iter().any(|arg| arg.starts_with("--resume=")));
+        assert!(first.iter().any(|arg| arg == "--model=grok-4.7-medium"));
+        assert!(first.iter().any(|arg| arg == "--workspace=/tmp/ws"));
+        assert!(first.iter().any(|arg| arg == "--force"));
+        assert!(!first.iter().any(|arg| arg == "--trust"));
+        assert_eq!(first[first.len() - 2], "--");
+        assert_eq!(first[first.len() - 1], "你好");
 
-        let ask = build_turn_args(
-            "chat-1",
+        let resumed = build_turn_args(
+            Some("chat-1"),
             "grok-4.7-medium",
             "/tmp/ws",
             PermissionMode::Ask,
             "跑一下",
         );
-        assert!(ask.iter().any(|arg| arg == "--trust"));
-        assert!(ask.iter().any(|arg| arg == "--sandbox=enabled"));
-        assert!(!ask.iter().any(|arg| arg == "--force"));
+        assert!(resumed.iter().any(|arg| arg == "--resume=chat-1"));
+        assert!(resumed.iter().any(|arg| arg == "--trust"));
+        assert!(resumed.iter().any(|arg| arg == "--sandbox=enabled"));
+        assert!(!resumed.iter().any(|arg| arg == "--force"));
     }
 }
