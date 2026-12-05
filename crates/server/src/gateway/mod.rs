@@ -95,6 +95,7 @@ pub async fn serve(
         lan_addrs: vec![listen_addr.clone()],
     });
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let handle_discovery = discovery_path.clone();
     tokio::spawn(async move {
         let _discovery = DiscoveryFile(discovery_path);
         accept_loop(listener, shutdown_rx, state).await;
@@ -105,6 +106,7 @@ pub async fn serve(
         local_token,
         info,
         shutdown_tx: Some(shutdown_tx),
+        discovery_path: Some(handle_discovery),
     })
 }
 

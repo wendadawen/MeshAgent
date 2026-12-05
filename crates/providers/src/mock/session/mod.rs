@@ -150,6 +150,12 @@ impl DriverSession for MockSession {
     }
 
     async fn compact(&self) -> Result<(), ProviderError> {
+        if self.shared.stopped.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
+        if self.shared.turn.lock().await.is_some() {
+            return Err(ProviderError::Process("当前已有轮次在执行".into()));
+        }
         let used = {
             let mut used = self.shared.used.lock().await;
             *used /= 2;
@@ -160,6 +166,13 @@ impl DriverSession for MockSession {
             .send(DriverEvent::ContextUpdated {
                 used,
                 limit: Some(CONTEXT_LIMIT),
+            })
+            .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
+        self.shared
+            .events
+            .send(DriverEvent::TurnFinished {
+                ok: true,
+                error: None,
             })
             .map_err(|_| ProviderError::Process("事件通道已关闭".into()))
     }

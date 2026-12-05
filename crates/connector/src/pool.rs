@@ -468,18 +468,34 @@ mod tests {
 
         let seqs = timeout(Duration::from_secs(2), async {
             let mut seqs = Vec::new();
+            let mut state_changes_during_events = 0usize;
             loop {
-                if let HostEvent::Envelope { envelope, .. } = next_event(&mut events).await {
-                    seqs.push(envelope.seq);
-                    if envelope.seq == 3 {
-                        return seqs;
+                match next_event(&mut events).await {
+                    HostEvent::Envelope { envelope, .. } => {
+                        seqs.push(envelope.seq);
+                        if envelope.seq == 3 {
+                            return (seqs, state_changes_during_events);
+                        }
                     }
+                    HostEvent::StateChanged {
+                        state: ConnectionState::Connected { latency_ms: None, .. },
+                        ..
+                    } => {
+                        // 仅首次握手后允许一次 latency_ms=None 的 Connected，事件本身不应重复触发。
+                        state_changes_during_events += 1;
+                    }
+                    HostEvent::StateChanged { .. } => {}
                 }
             }
         })
         .await
         .expect("等待首连事件");
-        assert_eq!(seqs, vec![3], "首次连接应丢弃不大于 Welcome 游标的事件");
+        assert_eq!(seqs.0, vec![3], "首次连接应丢弃不大于 Welcome 游标的事件");
+        assert!(seqs.1 <= 1, "普通流式事件不应重复广播 StateChanged");
+        assert!(matches!(
+            pool.state("h1").await,
+            Some(ConnectionState::Connected { latest_seq: 3, .. })
+        ));
 
         timeout(Duration::from_secs(2), async {
             loop {

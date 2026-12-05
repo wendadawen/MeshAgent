@@ -294,6 +294,16 @@ mod tests {
                 "压缩应上报用量"
             ),
         }
+        let Some(done) = must_recv(&mut rx).await else {
+            return;
+        };
+        assert!(matches!(
+            done,
+            DriverEvent::TurnFinished {
+                ok: true,
+                error: None
+            }
+        ));
     }
 
     #[tokio::test]

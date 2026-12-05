@@ -430,6 +430,14 @@ mod tests {
         }
 
         async fn compact(&self) -> Result<(), ProviderError> {
+            let _ = self.tx.send(DriverEvent::ContextUpdated {
+                used: 32,
+                limit: Some(1024),
+            });
+            let _ = self.tx.send(DriverEvent::TurnFinished {
+                ok: true,
+                error: None,
+            });
             Ok(())
         }
 
@@ -759,6 +767,50 @@ mod tests {
         assert!(done.pending_approvals.is_empty());
         let decisions = approvals.lock().await.clone();
         assert_eq!(decisions, vec![("ap-1".into(), ApprovalDecision::Allow)]);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_runs_lifecycle_and_rejects_busy() -> Result<(), String> {
+        let Harness { manager, dir, .. } = harness().await?;
+        let mut rx = manager.subscribe();
+        let session = manager
+            .create_session(
+                ProviderKind::Mock,
+                None,
+                dir.to_string_lossy().into_owned(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        manager
+            .compact_session(&session.id)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| {
+            matches!(event, Event::TurnFinished { ok: true, .. })
+        })
+        .await?;
+        let detail = manager
+            .get_session_detail(&session.id)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(detail.session.status, SessionStatus::Idle);
+        assert_eq!(detail.session.context_used, Some(32));
+
+        // 忙时发起压缩必须被拒绝，不能与正在运行的轮次冲突。
+        manager
+            .send_message(&session.id, "block", false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| {
+            matches!(event, Event::ApprovalRequested { .. })
+        })
+        .await?;
+        assert!(manager.compact_session(&session.id).await.is_err());
+
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())
     }
