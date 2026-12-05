@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalRequest, Event, NoticeLevel, SessionStatus};
+use mesh_protocol::{
+    ApprovalRequest, Event, NoticeLevel, QuestionOption, QuestionRequest, SessionStatus, TurnUsage,
+};
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -11,7 +13,7 @@ use tokio::time::Instant;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
 use crate::sessions::manager::SessionError;
-use crate::sessions::turn::{begin_turn, publish_session};
+use crate::sessions::turn::{begin_turn, format_model_label, publish_session};
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
 const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(20);
@@ -74,42 +76,41 @@ pub(super) async fn run_pump(
             }
             next = rx.recv() => {
                 let Some(event) = next else {
+                    flush_batch(&engine, &live, &mut batch).await;
                     break;
                 };
-                match event {
-                    DriverEvent::TextDelta { text } => {
-                        if batch.kind == Some(DeltaKind::Thinking) {
-                            flush_batch(&engine, &live, &mut batch).await;
-                        }
-                        batch.push(DeltaKind::Text, &text);
-                        if batch.buf.len() >= DELTA_FLUSH_BYTES {
-                            flush_batch(&engine, &live, &mut batch).await;
-                        }
-                    }
-                    DriverEvent::ThinkingDelta { text } => {
-                        if batch.kind == Some(DeltaKind::Text) {
-                            flush_batch(&engine, &live, &mut batch).await;
-                        }
-                        batch.push(DeltaKind::Thinking, &text);
-                        if batch.buf.len() >= DELTA_FLUSH_BYTES {
-                            flush_batch(&engine, &live, &mut batch).await;
-                        }
-                    }
-                    other => {
+                if let Some((kind, text)) = as_delta(&event) {
+                    if batch.kind.is_some_and(|cur| cur != kind) {
                         flush_batch(&engine, &live, &mut batch).await;
-                        let _action = live.action.lock().await;
-                        if let Err(err) = handle_event(&engine, &live, other).await {
-                            tracing::warn!("驱动事件处理失败: {err}");
-                        }
                     }
+                    batch.push(kind, text);
+                    if batch.buf.len() >= DELTA_FLUSH_BYTES {
+                        flush_batch(&engine, &live, &mut batch).await;
+                    }
+                    continue;
+                }
+                flush_batch(&engine, &live, &mut batch).await;
+                let _action = live.action.lock().await;
+                if live.inner.lock().await.driver_gen != generation {
+                    return;
+                }
+                if let Err(err) = handle_event(&engine, &live, event).await {
+                    tracing::warn!("处理驱动事件失败: {err}");
                 }
             }
         }
     }
-    flush_batch(&engine, &live, &mut batch).await;
     let _action = live.action.lock().await;
     if let Err(err) = on_driver_closed(&engine, &live, generation).await {
-        tracing::warn!("驱动关闭后的状态回写失败: {err}");
+        tracing::warn!("处理驱动关闭失败: {err}");
+    }
+}
+
+fn as_delta(event: &DriverEvent) -> Option<(DeltaKind, &str)> {
+    match event {
+        DriverEvent::TextDelta { text } => Some((DeltaKind::Text, text.as_str())),
+        DriverEvent::ThinkingDelta { text } => Some((DeltaKind::Thinking, text.as_str())),
+        _ => None,
     }
 }
 
@@ -127,7 +128,7 @@ async fn flush_batch(engine: &Engine, live: &LiveSession, batch: &mut DeltaBatch
     if let Some(event) = batch.take_event()
         && let Err(err) = relay(engine, live, event).await
     {
-        tracing::warn!("流式增量落盘失败: {err}");
+        tracing::warn!("刷新流式增量失败: {err}");
     }
 }
 
@@ -137,59 +138,51 @@ async fn handle_event(
     event: DriverEvent,
 ) -> Result<(), SessionError> {
     match event {
-        DriverEvent::ExternalId { external_id } => {
-            apply_external_id(engine, live, external_id).await
-        }
+        DriverEvent::ExternalId { external_id } => apply_external_id(engine, live, external_id).await,
         DriverEvent::TextDelta { text } => relay(engine, live, Event::TextDelta { text }).await,
-        DriverEvent::ThinkingDelta { text } => {
-            relay(engine, live, Event::ThinkingDelta { text }).await
+        DriverEvent::ThinkingDelta { text } => relay(engine, live, Event::ThinkingDelta { text }).await,
+        DriverEvent::ToolStarted { call_id, name, input_summary } => {
+            relay(engine, live, Event::ToolStarted { call_id, name, input_summary }).await
         }
-        DriverEvent::ToolStarted {
-            call_id,
-            name,
-            input_summary,
-        } => {
-            relay(
-                engine,
-                live,
-                Event::ToolStarted {
-                    call_id,
-                    name,
-                    input_summary,
-                },
-            )
-            .await
+        DriverEvent::ToolFinished { call_id, ok, output_summary } => {
+            relay(engine, live, Event::ToolFinished { call_id, ok, output_summary }).await
         }
-        DriverEvent::ToolFinished {
-            call_id,
-            ok,
-            output_summary,
-        } => {
-            relay(
-                engine,
-                live,
-                Event::ToolFinished {
-                    call_id,
-                    ok,
-                    output_summary,
-                },
-            )
-            .await
+        DriverEvent::ApprovalRequested { approval_id, tool_name, summary, detail } => {
+            on_approval(engine, live, approval_id, tool_name, summary, detail).await
         }
-        DriverEvent::ApprovalRequested {
-            approval_id,
-            tool_name,
-            summary,
-            detail,
-        } => on_approval(engine, live, approval_id, tool_name, summary, detail).await,
+        DriverEvent::QuestionRequested { question_id, prompt, options } => {
+            on_question(engine, live, question_id, prompt, options).await
+        }
         DriverEvent::ContextUpdated { used, limit } => on_context(engine, live, used, limit).await,
-        DriverEvent::TurnFinished { ok, error } => on_turn_finished(engine, live, ok, error).await,
+        DriverEvent::TurnFinished { ok, interrupted, error, usage } => {
+            on_turn_finished(engine, live, ok, interrupted, error, usage).await
+        }
     }
 }
 
 async fn relay(engine: &Engine, live: &LiveSession, event: Event) -> Result<(), SessionError> {
     let session_id = live.inner.lock().await.session.id.clone();
     engine::publish(engine, Some(&session_id), event).await?;
+    Ok(())
+}
+
+async fn publish_notice(
+    engine: &Engine,
+    session_id: &str,
+    title: &str,
+    body: String,
+    level: NoticeLevel,
+) -> Result<(), SessionError> {
+    engine::publish(
+        engine,
+        Some(session_id),
+        Event::Notice {
+            title: title.to_owned(),
+            body,
+            level,
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -227,28 +220,51 @@ async fn on_approval(
             created_at: now_ms(),
         };
         state.pending.push(request.clone());
+        state.mark_wait_start();
         state.session.status = SessionStatus::WaitingApproval;
         state.session.updated_at = now_ms();
         (state.session.clone(), request)
     };
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();
-    engine::publish(
+    engine::publish(engine, Some(&session_id), Event::ApprovalRequested { request }).await?;
+    publish_notice(
         engine,
-        Some(&session_id),
-        Event::ApprovalRequested { request },
+        &session_id,
+        "需要审批",
+        format!("工具 {tool_name} 等待确认：{summary}"),
+        NoticeLevel::ActionRequired,
     )
     .await?;
-    engine::publish(
-        engine,
-        Some(&session_id),
-        Event::Notice {
-            title: "需要审批".into(),
-            body: format!("工具 {tool_name} 等待确认：{summary}"),
-            level: NoticeLevel::ActionRequired,
-        },
-    )
-    .await?;
+    publish_session(engine, &session).await
+}
+
+async fn on_question(
+    engine: &Engine,
+    live: &LiveSession,
+    question_id: String,
+    prompt: String,
+    options: Vec<QuestionOption>,
+) -> Result<(), SessionError> {
+    let (session, request) = {
+        let mut state = live.inner.lock().await;
+        let request = QuestionRequest {
+            id: question_id,
+            session_id: state.session.id.clone(),
+            prompt: prompt.clone(),
+            options,
+            created_at: now_ms(),
+        };
+        state.pending_questions.push(request.clone());
+        state.mark_wait_start();
+        state.session.status = SessionStatus::WaitingApproval;
+        state.session.updated_at = now_ms();
+        (state.session.clone(), request)
+    };
+    engine::persist(engine, &session).await?;
+    let session_id = session.id.clone();
+    engine::publish(engine, Some(&session_id), Event::QuestionRequested { request }).await?;
+    publish_notice(engine, &session_id, "等待回答", prompt, NoticeLevel::ActionRequired).await?;
     publish_session(engine, &session).await
 }
 
@@ -261,7 +277,9 @@ async fn on_context(
     let session = {
         let mut state = live.inner.lock().await;
         state.session.context_used = Some(used);
-        state.session.context_limit = limit;
+        if limit.is_some() {
+            state.session.context_limit = limit;
+        }
         state.session.updated_at = now_ms();
         state.session.clone()
     };
@@ -269,7 +287,10 @@ async fn on_context(
     engine::publish(
         engine,
         Some(&session.id),
-        Event::ContextUpdated { used, limit },
+        Event::ContextUpdated {
+            used,
+            limit: session.context_limit,
+        },
     )
     .await?;
     publish_session(engine, &session).await
@@ -279,15 +300,19 @@ async fn on_turn_finished(
     engine: &Engine,
     live: &LiveSession,
     ok: bool,
+    interrupted: bool,
     error: Option<String>,
+    usage: Option<TurnUsage>,
 ) -> Result<(), SessionError> {
-    let (session, turn_id, next, queue) = {
+    let (session, turn_id, duration_ms, wait_ms, next, queue) = {
         let mut state = live.inner.lock().await;
         state.pending.clear();
+        state.pending_questions.clear();
         let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
+        let (duration_ms, wait_ms) = state.take_turn_timing();
         let hold = state.hold_queue;
         state.hold_queue = false;
-        state.session.status = if ok {
+        state.session.status = if ok || interrupted {
             SessionStatus::Idle
         } else {
             SessionStatus::Error
@@ -297,13 +322,14 @@ async fn on_turn_finished(
         let next = if hold {
             None
         } else {
-            state.queue.pop_front().map(|item| item.text)
+            state.queue.pop_front().map(|item| (item.text, item.images))
         };
         let queue = queue_snapshot(&state.queue);
-        (state.session.clone(), turn_id, next, queue)
+        (state.session.clone(), turn_id, duration_ms, wait_ms, next, queue)
     };
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();
+    let model_label = format_model_label(&session);
     publish_session(engine, &session).await?;
     engine::publish(
         engine,
@@ -311,36 +337,26 @@ async fn on_turn_finished(
         Event::TurnFinished {
             turn_id,
             ok,
+            interrupted,
             error: error.clone(),
+            duration_ms,
+            wait_ms,
+            model: Some(model_label),
+            usage,
         },
     )
     .await?;
     let (title, body, level) = if ok {
-        (
-            "本轮完成",
-            "助手已完成本轮回复".to_owned(),
-            NoticeLevel::Info,
-        )
+        ("本轮完成", "助手已完成本轮回复".to_owned(), NoticeLevel::Info)
+    } else if interrupted {
+        ("已打断", "本轮已停止".to_owned(), NoticeLevel::Info)
     } else {
-        (
-            "本轮失败",
-            error.unwrap_or_else(|| "执行失败".to_owned()),
-            NoticeLevel::Error,
-        )
+        ("本轮失败", error.unwrap_or_else(|| "执行失败".to_owned()), NoticeLevel::Error)
     };
-    engine::publish(
-        engine,
-        Some(&session_id),
-        Event::Notice {
-            title: title.to_owned(),
-            body,
-            level,
-        },
-    )
-    .await?;
-    if let Some(text) = next {
+    publish_notice(engine, &session_id, title, body, level).await?;
+    if let Some((text, images)) = next {
         engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
-        begin_turn(engine, live, &text).await?;
+        begin_turn(engine, live, &text, images).await?;
     }
     Ok(())
 }
@@ -360,22 +376,21 @@ async fn on_driver_closed(
             return Ok(());
         }
         state.pending.clear();
+        state.pending_questions.clear();
         state.turn_id = None;
+        let _ = state.take_turn_timing();
         state.session.status = SessionStatus::Error;
         state.session.updated_at = now_ms();
         state.session.clone()
     };
     engine::persist(engine, &session).await?;
     publish_session(engine, &session).await?;
-    engine::publish(
+    publish_notice(
         engine,
-        Some(&session.id),
-        Event::Notice {
-            title: "本轮失败".into(),
-            body: "驱动事件流已结束".into(),
-            level: NoticeLevel::Error,
-        },
+        &session.id,
+        "本轮失败",
+        "驱动事件流已结束".into(),
+        NoticeLevel::Error,
     )
-    .await?;
-    Ok(())
+    .await
 }

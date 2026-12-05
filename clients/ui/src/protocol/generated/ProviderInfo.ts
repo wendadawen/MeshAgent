@@ -7,6 +7,6 @@ import type { ProviderKind } from "./ProviderKind";
  */
 export type ProviderInfo = { kind: ProviderKind, label: string, 
 /**
- * 本机是否检测到可用 CLI。
+ * Hub 上是否检测到可用 CLI。
  */
 available: boolean, version: string | null, models: Array<ModelInfo>, default_model: string | null, };

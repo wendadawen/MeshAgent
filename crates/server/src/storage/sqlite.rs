@@ -14,8 +14,8 @@ use crate::storage::traits::{Store, StoreError, StoredDevice};
 mod codec;
 
 use codec::{
-    DeviceRow, EventRow, SCHEMA, SESSION_COLS, SessionRow, as_i64, as_u64, codec_err, enum_token,
-    like_pattern, opt_i64, query_err,
+    DeviceRow, EventRow, MIGRATIONS, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64,
+    as_u64, codec_err, enum_token, like_pattern, opt_i64, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -60,6 +60,13 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        for stmt in MIGRATIONS {
+            if let Err(err) = sqlx::query(stmt).execute(&pool).await
+                && !err.to_string().contains("duplicate column")
+            {
+                return Err(StoreError::Init(err.to_string()));
+            }
+        }
         Ok(Self { pool })
     }
 }
@@ -93,27 +100,23 @@ impl Store for SqliteStore {
         let permission = enum_token(&session.permission)?;
         let status = enum_token(&session.status)?;
         let archived: i64 = if session.archived { 1 } else { 0 };
-        sqlx::query(
-            "INSERT INTO sessions (id, title, provider, model, cwd, permission, status, \
-             external_id, parent_id, archived, context_used, context_limit, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET \
-             title = excluded.title, provider = excluded.provider, model = excluded.model, \
-             cwd = excluded.cwd, permission = excluded.permission, status = excluded.status, \
-             external_id = excluded.external_id, parent_id = excluded.parent_id, \
-             archived = excluded.archived, context_used = excluded.context_used, \
-             context_limit = excluded.context_limit, created_at = excluded.created_at, \
-             updated_at = excluded.updated_at",
-        )
-        .bind(&session.id)
+        let fast: i64 = if session.fast { 1 } else { 0 };
+        let cwd = session.cwd.as_deref().unwrap_or("");
+        sqlx::query(UPSERT_SESSION_SQL)
+            .bind(&session.id)
         .bind(&session.title)
         .bind(provider)
         .bind(&session.model)
-        .bind(&session.cwd)
+        .bind(&session.effort)
+        .bind(fast)
+        .bind(cwd)
         .bind(permission)
         .bind(status)
+        .bind(&session.account_id)
         .bind(&session.external_id)
         .bind(&session.parent_id)
+        .bind(&session.worktree_branch)
+        .bind(&session.roster_row_id)
         .bind(archived)
         .bind(opt_i64(session.context_used, "context_used")?)
         .bind(opt_i64(session.context_limit, "context_limit")?)
@@ -405,15 +408,20 @@ mod tests {
             title: title.to_owned(),
             provider: ProviderKind::Cursor,
             model: "grok-4.7".to_owned(),
-            cwd: cwd.to_owned(),
+            effort: Some("medium".to_owned()),
+            fast: false,
+            cwd: Some(cwd.to_owned()),
             permission: PermissionMode::Ask,
             status: if archived {
                 SessionStatus::Archived
             } else {
                 SessionStatus::Idle
             },
+            account_id: None,
             external_id: None,
             parent_id: None,
+            worktree_branch: None,
+            roster_row_id: None,
             archived,
             context_used: Some(12),
             context_limit: Some(128),
@@ -472,7 +480,13 @@ mod tests {
         let store = SqliteStore::open_in_memory().await?;
         assert_eq!(store.latest_seq().await?, 0);
         let first = store
-            .append_event(Some("s1"), Event::UserMessage { text: "a".into() })
+            .append_event(
+                Some("s1"),
+                Event::UserMessage {
+                    text: "a".into(),
+                    images: Vec::new(),
+                },
+            )
             .await?;
         let second = store
             .append_event(
@@ -485,7 +499,13 @@ mod tests {
             )
             .await?;
         let third = store
-            .append_event(Some("s1"), Event::UserMessage { text: "c".into() })
+            .append_event(
+                Some("s1"),
+                Event::UserMessage {
+                    text: "c".into(),
+                    images: Vec::new(),
+                },
+            )
             .await?;
         assert!(first.seq < second.seq && second.seq < third.seq);
         assert!(first.ts <= second.ts && second.ts <= third.ts);
@@ -543,6 +563,7 @@ mod tests {
             home_dir: None,
             api_base_url: None,
             proxy_url: None,
+            block_cn_direct: true,
         };
         store.save_account(&account).await?;
         assert_eq!(store.list_accounts().await?, vec![account]);

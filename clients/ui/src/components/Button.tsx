@@ -1,28 +1,23 @@
-// 小巧圆润的按钮，只负责呈现按下与禁用。
+// 纯展示按钮：仅接收 props，禁止持有业务状态。
 
-import type { ReactNode } from "react";
+import type { ButtonHTMLAttributes } from "react";
 import styles from "./Button.module.css";
 
-type Variant = "primary" | "secondary" | "ghost" | "danger";
+export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
+export type ButtonSize = "md" | "sm" | "xs";
 
-export function Button(props: {
-  variant?: Variant;
-  type?: "button" | "submit";
-  disabled?: boolean;
-  title?: string;
-  onClick?: () => void;
-  children: ReactNode;
-}) {
-  const variant = props.variant ?? "secondary";
-  return (
-    <button
-      type={props.type ?? "button"}
-      className={`${styles.btn} ${styles[variant]}`}
-      disabled={props.disabled}
-      title={props.title}
-      onClick={props.onClick}
-    >
-      {props.children}
-    </button>
-  );
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+}
+
+export function Button({
+  variant = "secondary",
+  size = "md",
+  className,
+  type = "button",
+  ...rest
+}: ButtonProps) {
+  const classes = [styles.button, styles[variant], styles[size], className ?? ""].filter(Boolean).join(" ");
+  return <button type={type} className={classes} {...rest} />;
 }

@@ -4,6 +4,7 @@ import type { DeviceInfo } from "./DeviceInfo";
 import type { DirEntryInfo } from "./DirEntryInfo";
 import type { EventEnvelope } from "./EventEnvelope";
 import type { ProviderInfo } from "./ProviderInfo";
+import type { QuestionRequest } from "./QuestionRequest";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { ServerInfo } from "./ServerInfo";
 import type { Session } from "./Session";
@@ -12,4 +13,4 @@ import type { SlashCommand } from "./SlashCommand";
 /**
  * 对应指令的强类型返回载荷。
  */
-export type Reply = { "type": "ok" } | { "type": "pong", server_time: number, } | { "type": "server_info" } & ServerInfo | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", device: DeviceInfo, token: string, } | { "type": "devices", devices: Array<DeviceInfo>, } | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "dirs", current: string, parent: string | null, entries: Array<DirEntryInfo>, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "session" } & Session | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, queue: Array<QueuedMessage>, pending_approvals: Array<ApprovalRequest>, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "slash_commands", commands: Array<SlashCommand>, } | { "type": "resume_command", command: string, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, };
+export type Reply = { "type": "ok" } | { "type": "pong", server_time: number, } | { "type": "server_info" } & ServerInfo | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", device: DeviceInfo, token: string, } | { "type": "devices", devices: Array<DeviceInfo>, } | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "dirs", current: string, parent: string | null, entries: Array<DirEntryInfo>, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "session" } & Session | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, queue: Array<QueuedMessage>, pending_approvals: Array<ApprovalRequest>, pending_questions: Array<QuestionRequest>, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "slash_commands", commands: Array<SlashCommand>, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, };

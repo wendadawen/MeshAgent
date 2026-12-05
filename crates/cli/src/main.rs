@@ -120,13 +120,6 @@ async fn dispatch(
             title,
             ask,
         } => {
-            let cwd = match cwd {
-                Some(dir) => dir,
-                None => std::env::current_dir()
-                    .map_err(|err| format!("无法获取当前目录: {err}"))?
-                    .display()
-                    .to_string(),
-            };
             let permission = if ask { Some(PermissionMode::Ask) } else { None };
             let reply = rpc(
                 pool,
@@ -134,6 +127,8 @@ async fn dispatch(
                 Command::CreateSession {
                     provider,
                     model,
+                    effort: None,
+                    fast: false,
                     cwd,
                     title,
                     permission,
@@ -154,6 +149,7 @@ async fn dispatch(
                 Command::SendMessage {
                     session_id: session_id.clone(),
                     text: message.clone(),
+                    images: Vec::new(),
                     steer,
                 },
             )
@@ -171,11 +167,6 @@ async fn dispatch(
                 }
             }
             stream_until_own_turn(events, &session_id, &message, json).await
-        }
-        CliCommand::ResumeCmd { session_id } => {
-            let reply = rpc(pool, host_id, Command::GetResumeCommand { session_id }).await?;
-            present::reply(&reply, json)?;
-            Ok(true)
         }
     }
 }
@@ -265,7 +256,8 @@ async fn stream_until_own_turn(
         if !own_session && !matches!(envelope.event, Event::Notice { .. }) {
             continue;
         }
-        if own_session && matches!(&envelope.event, Event::UserMessage { text } if text == message)
+        if own_session
+            && matches!(&envelope.event, Event::UserMessage { text, .. } if text == message)
         {
             armed = true;
         }

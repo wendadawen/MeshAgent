@@ -2,7 +2,7 @@
 import type { ProviderKind } from "./ProviderKind";
 
 /**
- * 厂商账号与运行环境配置（第 1 期预留抽象模型，第 3 期完善多账号与代理）。
+ * 厂商账号与运行环境配置（第 3 期完善多账号与出口防护）。
  */
 export type AccountProfile = { id: string, provider: ProviderKind, label: string, 
 /**
@@ -16,4 +16,8 @@ api_base_url: string | null,
 /**
  * 账号级独立代理地址。
  */
-proxy_url: string | null, };
+proxy_url: string | null, 
+/**
+ * 按账号开启防国内直连保护。
+ */
+block_cn_direct: boolean, };

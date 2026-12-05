@@ -42,9 +42,6 @@ pub(crate) enum CliCommand {
         message: String,
         steer: bool,
     },
-    ResumeCmd {
-        session_id: String,
-    },
 }
 
 impl CliArgs {
@@ -116,18 +113,17 @@ mesh — 本机 MeshAgent 命令行客户端
   --json               以 JSON 输出
 
 命令:
-  status               查看节点信息与各 Agent 厂商可用状态、模型清单
-  pair [--level read|write|admin]
-                       生成一次性配对码（默认 write）
-  devices              列出已配对设备
-  revoke <设备ID>      撤销已配对设备
+  status               查看 Hub 信息与各 Agent 厂商可用状态、模型清单
+  pair [--level write|admin]
+                       生成一次性 Link 配对码（默认 write）
+  devices              列出已配对 Link
+  revoke <LinkID>      撤销已配对 Link
   sessions [--all] [--query <关键词>]
                        列出当前会话，--all 包含已归档
   new [--provider cursor|codex|claude|agy|mock] [--model <模型>] [--cwd <目录>] [--title <标题>] [--ask]
                        新建会话并打印会话 ID
   send <会话ID> <消息...> [--steer]
                        发送消息并流式打印，直到本轮结束
-  resume-cmd <会话ID>  打印本机终端续聊命令
   help                 显示本帮助"
     );
 }
@@ -157,10 +153,6 @@ fn parse_command(args: &[String]) -> Result<CliCommand, String> {
         "sessions" => parse_sessions(&args[1..]),
         "new" => parse_new(&args[1..]),
         "send" => parse_send(&args[1..]),
-        "resume-cmd" => {
-            let session_id = single_value(&args[1..], "resume-cmd <会话ID>")?;
-            Ok(CliCommand::ResumeCmd { session_id })
-        }
         other => Err(format!("未知命令: {other}，运行 mesh help 查看用法")),
     }
 }
@@ -275,10 +267,9 @@ fn parse_send(args: &[String]) -> Result<CliCommand, String> {
 
 fn parse_level(value: &str) -> Result<DeviceLevel, String> {
     match value {
-        "read" => Ok(DeviceLevel::Read),
         "write" => Ok(DeviceLevel::Write),
         "admin" => Ok(DeviceLevel::Admin),
-        _ => Err("level 仅支持 read、write 或 admin".into()),
+        _ => Err("level 仅支持 write 或 admin".into()),
     }
 }
 
@@ -358,9 +349,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(&["pair", "--level", "read"])?.command,
+            parse(&["pair", "--level", "write"])?.command,
             CliCommand::Pair {
-                level: DeviceLevel::Read
+                level: DeviceLevel::Write
             }
         );
         assert_eq!(
@@ -369,6 +360,7 @@ mod tests {
                 level: DeviceLevel::Admin
             }
         );
+        assert!(parse(&["pair", "--level", "read"]).is_err());
         assert!(parse(&["pair", "--level", "root"]).is_err());
         assert_eq!(parse(&["devices"])?.command, CliCommand::Devices);
         assert_eq!(
@@ -445,12 +437,6 @@ mod tests {
             }
         );
         assert!(parse(&["send", "sid"]).is_err());
-        assert_eq!(
-            parse(&["resume-cmd", "sid"])?.command,
-            CliCommand::ResumeCmd {
-                session_id: "sid".into()
-            }
-        );
         let with_dir = parse(&["--data-dir", "/tmp/mesh", "status"])?;
         assert_eq!(with_dir.data_dir, Some(PathBuf::from("/tmp/mesh")));
         Ok(())

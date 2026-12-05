@@ -1,7 +1,7 @@
-// 把事件流按序号去重后折叠成时间线条目。
+// 将递增序号事件流折叠为严格按发生顺序交错的时间线条目。
 
-import type { EventEnvelope } from "../protocol";
-import type { TimelineEntry, ToolStep } from "./types";
+import type { EventEnvelope, ImageAttachment } from "../protocol";
+import type { AssistantSegment, TimelineEntry } from "./types";
 
 type Assistant = Extract<TimelineEntry, { kind: "assistant" }>;
 
@@ -9,13 +9,7 @@ export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
   const ordered = dedupeSort(events);
   const items: TimelineEntry[] = [];
   let current: Assistant | null = null;
-
-  const seal = (error: string | null) => {
-    if (!current) return;
-    current.live = false;
-    if (error) current.error = error;
-    current = null;
-  };
+  let lastUser: { text: string; images: ImageAttachment[] } | null = null;
 
   const ensure = (env: EventEnvelope, turnId: string): Assistant => {
     if (current) return current;
@@ -25,15 +19,35 @@ export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
       seq: env.seq,
       ts: env.ts,
       turnId,
-      thinking: "",
-      body: "",
-      tools: [],
+      segments: [],
       error: null,
+      interrupted: false,
       live: true,
+      durationMs: 0,
+      waitMs: 0,
+      model: null,
+      usage: null,
+      finishedAt: null,
+      retryText: lastUser?.text ?? null,
+      retryImages: lastUser?.images ?? [],
     };
     current = created;
     items.push(created);
     return created;
+  };
+
+  const finishCurrent = (apply: (item: Assistant) => void): boolean => {
+    if (!current) return false;
+    apply(current);
+    current = null;
+    return true;
+  };
+
+  const seal = (error: string | null) => {
+    finishCurrent((item) => {
+      item.live = false;
+      if (error) item.error = error;
+    });
   };
 
   for (const env of ordered) {
@@ -41,27 +55,59 @@ export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
     switch (event.type) {
       case "user_message":
         seal(null);
-        items.push({ kind: "user", key: `u-${env.seq}`, seq: env.seq, ts: env.ts, text: event.text });
+        lastUser = { text: event.text, images: event.images ?? [] };
+        items.push({
+          kind: "user",
+          key: `u-${env.seq}`,
+          seq: env.seq,
+          ts: env.ts,
+          text: event.text,
+          images: event.images ?? [],
+        });
+        break;
+      case "model_changed":
+        seal(null);
+        items.push({
+          kind: "model_changed",
+          key: `mc-${env.seq}`,
+          seq: env.seq,
+          ts: env.ts,
+          model: event.model,
+          effort: event.effort,
+          fast: event.fast,
+        });
         break;
       case "turn_started":
         seal(null);
         ensure(env, event.turn_id);
         break;
       case "thinking_delta":
-        ensure(env, `live-${env.seq}`).thinking += event.text;
+        appendDelta(ensure(env, `live-${env.seq}`), "thinking", event.text, env.seq);
         break;
       case "text_delta":
-        ensure(env, `live-${env.seq}`).body += event.text;
+        appendDelta(ensure(env, `live-${env.seq}`), "text", event.text, env.seq);
         break;
       case "tool_started": {
         const block = ensure(env, `live-${env.seq}`);
-        block.tools = [...block.tools, toolFrom(event)];
+        block.segments = [
+          ...block.segments,
+          {
+            kind: "tool",
+            callId: event.call_id,
+            name: event.name,
+            inputSummary: event.input_summary,
+            outputSummary: null,
+            ok: null,
+          },
+        ];
         break;
       }
       case "tool_finished": {
         const block = ensure(env, `live-${env.seq}`);
-        block.tools = block.tools.map((tool) =>
-          tool.callId === event.call_id ? { ...tool, ok: event.ok, outputSummary: event.output_summary } : tool,
+        block.segments = block.segments.map((seg) =>
+          seg.kind === "tool" && seg.callId === event.call_id
+            ? { ...seg, ok: event.ok, outputSummary: event.output_summary }
+            : seg,
         );
         break;
       }
@@ -76,19 +122,54 @@ export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
           summary: event.request.summary,
           detail: event.request.detail,
           decision: null,
+          resolvedBy: "human",
         });
         break;
       case "approval_resolved":
         for (const item of items) {
-          if (item.kind === "approval" && item.approvalId === event.approval_id) item.decision = event.decision;
+          if (item.kind === "approval" && item.approvalId === event.approval_id) {
+            item.decision = event.decision;
+            item.resolvedBy = event.resolved_by ?? "human";
+          }
         }
         break;
-      case "turn_finished":
-        if (!current && event.error) {
+      case "question_requested":
+        items.push({
+          kind: "question",
+          key: `q-${event.request.id}`,
+          seq: env.seq,
+          ts: env.ts,
+          questionId: event.request.id,
+          prompt: event.request.prompt,
+          options: event.request.options,
+          answer: null,
+          resolvedBy: "human",
+        });
+        break;
+      case "question_resolved":
+        for (const item of items) {
+          if (item.kind === "question" && item.questionId === event.question_id) {
+            item.answer = event.answer;
+            item.resolvedBy = event.resolved_by ?? "human";
+          }
+        }
+        break;
+      case "turn_finished": {
+        const closed = finishCurrent((item) => {
+          item.live = false;
+          item.interrupted = Boolean(event.interrupted);
+          item.error = event.error;
+          item.durationMs = event.duration_ms ?? 0;
+          item.waitMs = event.wait_ms ?? 0;
+          item.model = event.model ?? null;
+          item.usage = event.usage ?? null;
+          item.finishedAt = env.ts;
+        });
+        if (!closed && event.error) {
           items.push({ kind: "error", key: `e-${env.seq}`, seq: env.seq, ts: env.ts, text: event.error });
         }
-        seal(event.error);
         break;
+      }
       case "notice":
         if (event.level === "error") {
           items.push({
@@ -100,10 +181,6 @@ export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
           });
         }
         break;
-      case "session_updated":
-      case "queue_updated":
-      case "context_updated":
-        break;
       default:
         break;
     }
@@ -111,14 +188,14 @@ export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
   return items;
 }
 
-function toolFrom(event: { call_id: string; name: string; input_summary: string }): ToolStep {
-  return {
-    callId: event.call_id,
-    name: event.name,
-    inputSummary: event.input_summary,
-    outputSummary: null,
-    ok: null,
-  };
+function appendDelta(block: Assistant, kind: "thinking" | "text", text: string, seq: number) {
+  const last = block.segments[block.segments.length - 1];
+  if (last && last.kind === kind) {
+    const updated: AssistantSegment = { ...last, text: last.text + text };
+    block.segments = [...block.segments.slice(0, -1), updated];
+    return;
+  }
+  block.segments = [...block.segments, { kind, id: `${kind}-${seq}`, text }];
 }
 
 export function dedupeSort(events: EventEnvelope[]): EventEnvelope[] {

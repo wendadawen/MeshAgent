@@ -98,7 +98,11 @@ pub async fn serve(
     write_atomic(&discovery_path, &discovery, pid).await?;
 
     let state = Arc::new(AppState {
-        sessions: Arc::new(SessionManager::new(Arc::clone(&store), providers.clone())),
+        sessions: Arc::new(SessionManager::new(
+            Arc::clone(&store),
+            providers.clone(),
+            data_dir,
+        )),
         fs,
         providers,
         auth: Arc::new(auth),

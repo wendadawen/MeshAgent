@@ -1,33 +1,36 @@
-// 统一弹层：点击遮罩或按 Esc 关闭。
+// 统一弹窗基座：支持 Esc、点击遮罩关闭与精致进场动画。
 
 import { useEffect, type ReactNode } from "react";
+import { Icon } from "./Icon";
 import styles from "./Overlay.module.css";
 
-export function Overlay(props: { title: string; onClose: () => void; children: ReactNode }) {
+export interface OverlayProps {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+  footer?: ReactNode;
+}
+
+export function Overlay({ title, onClose, children, footer }: OverlayProps) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") props.onClose();
+      if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [props]);
+  }, [onClose]);
 
   return (
-    <div className={styles.mask} onClick={props.onClose} role="presentation">
-      <div
-        className={styles.panel}
-        role="dialog"
-        aria-modal="true"
-        aria-label={props.title}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header className={styles.head}>
-          <h2 className={styles.title}>{props.title}</h2>
-          <button type="button" className={styles.close} onClick={props.onClose}>
-            关闭
+    <div className={styles.backdrop} role="dialog" aria-modal="true" aria-label={title} onClick={onClose}>
+      <div className={styles.panel} onClick={(event) => event.stopPropagation()}>
+        <header className={styles.header}>
+          <h2 className={styles.title}>{title}</h2>
+          <button type="button" className={styles.close} aria-label="关闭" onClick={onClose}>
+            <Icon name="x" size={16} />
           </button>
         </header>
-        {props.children}
+        <div className={styles.body}>{children}</div>
+        {footer ? <footer className={styles.footer}>{footer}</footer> : null}
       </div>
     </div>
   );

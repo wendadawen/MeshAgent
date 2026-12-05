@@ -3,20 +3,24 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+fn default_true() -> bool {
+    true
+}
+
 /// 支持的 Agent 厂商标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum ProviderKind {
-    /// Cursor CLI（第 1 阶段主验证驱动）。
+    /// Cursor CLI（`agent acp`）。
     Cursor,
     /// 确定性模拟驱动（用于真实进程自动化测试）。
     Mock,
-    /// Codex CLI（第 3 阶段）。
+    /// Codex CLI（`codex app-server --stdio`）。
     Codex,
-    /// Claude Code CLI（第 3 阶段）。
+    /// Claude Code CLI（双向 `stream-json` + SDK 控制协议）。
     Claude,
-    /// Antigravity CLI（第 3 阶段）。
+    /// Antigravity CLI（`agy acp`）。
     Agy,
 }
 
@@ -38,7 +42,7 @@ impl ProviderKind {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum PermissionMode {
-    /// 默认全自动放行（信任项目或隔离 worktree 场景）。
+    /// 默认全自动放行。
     #[default]
     Auto,
     /// 按需人工审批（CLI 拦下高危操作时同步推送给用户确认）。
@@ -53,9 +57,11 @@ pub enum SessionStatus {
     /// 空闲，可立即接收新消息。
     #[default]
     Idle,
+    /// 排队等待可用槽位（子会话编组满员时使用）。
+    Queued,
     /// 正在执行当前轮次。
     Running,
-    /// 等待人工审批或确认。
+    /// 等待人工审批或回答提问。
     WaitingApproval,
     /// 最近一轮执行异常结束。
     Error,
@@ -63,14 +69,30 @@ pub enum SessionStatus {
     Archived,
 }
 
-/// 单个可选模型信息。
+/// 单个可选模型族信息（由驱动屏蔽底层参数拼接差异）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ModelInfo {
-    /// 传递给 CLI 的真实模型 ID（如 `grok-4.7-medium`）。
+    /// 模型族基础 ID（如 `grok-4.7`、`gpt-5.6-sol`、`gemini-4-neon`、`sonnet`）。
     pub id: String,
     /// 面向界面展示的友好名称。
     pub label: String,
+    /// 模型上下文上限（token 数，若已知）。
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub context_limit: Option<u64>,
+    /// 支持的推理强度列表（空表示无独立强度档）。
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    /// 默认推理强度。
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    /// 是否支持快速档。
+    #[serde(default)]
+    pub supports_fast: bool,
+    /// 是否支持图片输入。
+    #[serde(default = "default_true")]
+    pub supports_image: bool,
 }
 
 /// 厂商驱动运行态探测信息。
@@ -79,14 +101,14 @@ pub struct ModelInfo {
 pub struct ProviderInfo {
     pub kind: ProviderKind,
     pub label: String,
-    /// 本机是否检测到可用 CLI。
+    /// Hub 上是否检测到可用 CLI。
     pub available: bool,
     pub version: Option<String>,
     pub models: Vec<ModelInfo>,
     pub default_model: Option<String>,
 }
 
-/// 统一会话实体（单聊与总控/小弟共用同一数据结构）。
+/// 统一会话实体（普通会话与父/子会话共用同一数据结构）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Session {
@@ -94,13 +116,30 @@ pub struct Session {
     pub title: String,
     pub provider: ProviderKind,
     pub model: String,
-    pub cwd: String,
+    /// 当前推理强度档位（若模型支持）。
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// 是否开启快速档。
+    #[serde(default)]
+    pub fast: bool,
+    /// 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub permission: PermissionMode,
     pub status: SessionStatus,
-    /// 对应底层 CLI 自带的持久化会话 ID（用于服务重启后无感续聊）。
+    /// 绑定的账号 ID（空表示使用本机默认登录态）。
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// 对应底层 CLI 自带的持久化会话 ID（用于休眠唤醒与服务重启无感续聊）。
     pub external_id: Option<String>,
-    /// 若为总控派出的小弟，指向父会话 ID；普通会话为空。
+    /// 若为子会话，指向父会话 ID；顶层会话为空。
     pub parent_id: Option<String>,
+    /// 子会话对应的隔离 Git worktree 分支名（如有）。
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    /// 子会话来自父会话编组中的哪一行（预留给第 4 期）。
+    #[serde(default)]
+    pub roster_row_id: Option<String>,
     pub archived: bool,
     /// 当前上下文已使用 token 数（若厂商上报）。
     #[ts(type = "number | null")]
@@ -114,14 +153,36 @@ pub struct Session {
     pub updated_at: i64,
 }
 
+/// 图片附件（仅支持图片输入）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImageAttachment {
+    pub name: String,
+    pub mime_type: String,
+    /// Base64 编码的图片字节。
+    pub data_base64: String,
+}
+
 /// 忙时排队等待发送的用户消息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
+    #[serde(default)]
+    pub images: Vec<ImageAttachment>,
     #[ts(type = "number")]
     pub queued_at: i64,
+}
+
+/// 审批或提问的决策者来源。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum DecisionActor {
+    #[default]
+    Human,
+    ParentSession,
 }
 
 /// 工具审批决策。
@@ -133,7 +194,7 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-/// 待人工确认的工具审批请求。
+/// 待确认的工具审批请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ApprovalRequest {
@@ -144,6 +205,41 @@ pub struct ApprovalRequest {
     pub detail: Option<String>,
     #[ts(type = "number")]
     pub created_at: i64,
+}
+
+/// Agent 提问的快捷选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// Agent 发起的待回答提问请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct QuestionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub options: Vec<QuestionOption>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+}
+
+/// 单轮推理 token 用量统计（用于回答页脚与后续花费排行）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TurnUsage {
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub total_tokens: u64,
 }
 
 /// 会话支持的斜杠命令描述。
@@ -163,21 +259,19 @@ pub struct DirEntryInfo {
     pub is_dir: bool,
 }
 
-/// 已配对设备权限级别。
+/// 已配对 Link 权限级别（仅保留读写与管理两级）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum DeviceLevel {
-    /// 只读查看。
-    Read,
-    /// 正常对话与控制。
+    /// 读写：正常会话与工作区控制，不可修改 Hub 系统设置。
     #[default]
     Write,
-    /// 管理设备、配对码与系统设置。
+    /// 管理：可管理 Link 授权、Hub 服务与全部 Hub 设置。
     Admin,
 }
 
-/// 已配对设备元数据。
+/// 已配对 Link 元数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct DeviceInfo {
@@ -190,7 +284,7 @@ pub struct DeviceInfo {
     pub last_seen_at: i64,
 }
 
-/// 后台节点基础信息。
+/// Hub 节点基础信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {
@@ -200,7 +294,7 @@ pub struct ServerInfo {
     pub platform: String,
 }
 
-/// 厂商账号与运行环境配置（第 1 期预留抽象模型，第 3 期完善多账号与代理）。
+/// 厂商账号与运行环境配置（第 3 期完善多账号与出口防护）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AccountProfile {
@@ -213,6 +307,9 @@ pub struct AccountProfile {
     pub api_base_url: Option<String>,
     /// 账号级独立代理地址。
     pub proxy_url: Option<String>,
+    /// 按账号开启防国内直连保护。
+    #[serde(default)]
+    pub block_cn_direct: bool,
 }
 
 /// 用户挂载的外部 MCP 服务配置（所有会话通用，如浏览器控制等外围工具）。

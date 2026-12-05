@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mesh_protocol::{ProviderInfo, ProviderKind};
-use tokio::sync::Mutex;
+use mesh_protocol::{ProviderInfo, ProviderKind, SlashCommand};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::acp::{AcpAdapter, AcpDriver};
-use crate::process::{find_binary, first_non_empty_line, run_short, shell_quote};
+use crate::process::{find_binary, first_non_empty_line, run_short};
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
 
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -25,7 +25,6 @@ struct CachedProbe {
     info: ProviderInfo,
 }
 
-/// Cursor 专属薄适配器（仅包含 CLI 定位、探测缓存与终端续聊命令）。
 struct CursorAdapter {
     probe_cache: Mutex<Option<CachedProbe>>,
 }
@@ -57,17 +56,12 @@ impl SessionDriver for CursorDriver {
     async fn open(
         &self,
         spec: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, tokio::sync::mpsc::UnboundedReceiver<DriverEvent>), ProviderError>
-    {
+    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         self.0.open(spec).await
     }
 
-    fn slash_commands(&self) -> Vec<mesh_protocol::SlashCommand> {
+    fn slash_commands(&self) -> Vec<SlashCommand> {
         self.0.slash_commands()
-    }
-
-    fn resume_command(&self, external_id: &str, cwd: &str) -> Option<String> {
-        self.0.resume_command(external_id, cwd)
     }
 }
 
@@ -98,14 +92,6 @@ impl AcpAdapter for CursorAdapter {
             .ok_or_else(|| ProviderError::Unavailable("未找到 Cursor CLI (`agent`)".into()))?;
         Ok((bin, vec!["acp".to_string()]))
     }
-
-    fn resume_command(&self, external_id: &str, cwd: &str) -> Option<String> {
-        Some(format!(
-            "cd {} && agent --resume {}",
-            shell_quote(cwd),
-            shell_quote(external_id)
-        ))
-    }
 }
 
 async fn probe_cursor_cli() -> ProviderInfo {
@@ -134,7 +120,7 @@ async fn probe_cursor_cli() -> ProviderInfo {
         available: true,
         version,
         default_model: models::pick_default_model(&found_models)
-            .or_else(|| Some("grok-4.7-medium".into())),
+            .or_else(|| Some("grok-4.7".into())),
         models: found_models,
     }
 }
@@ -144,13 +130,6 @@ mod tests {
     use crate::traits::SessionDriver;
 
     use super::*;
-
-    #[test]
-    fn resume_command_quotes_shell_args() {
-        let driver = CursorDriver::new();
-        let cmd = driver.resume_command("chat-1", "/tmp/a'b");
-        assert_eq!(cmd.as_deref(), Some(r"cd '/tmp/a'\''b' && agent --resume 'chat-1'"));
-    }
 
     #[test]
     fn slash_commands_include_compact() {

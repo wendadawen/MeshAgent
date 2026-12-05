@@ -28,4 +28,5 @@ pub use registry::ProviderRegistry;
 pub use traits::{
     AccountProvider, CliInstaller, CliProbe, DriverEvent, DriverSession, EgressPolicy,
     EgressResolver, ProviderError, QuotaSnapshot, ResolvedProxy, SessionDriver, SessionLaunchSpec,
+    TurnInput,
 };

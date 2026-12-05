@@ -1,36 +1,145 @@
 .root {
   min-width: 0;
-  max-width: 100%;
+  word-break: break-word;
   overflow-wrap: anywhere;
 }
 
+.root > * + * {
+  margin-top: 0.75em;
+}
+
 .p {
-  margin: 0 0 var(--space-2);
+  margin: 0;
   white-space: pre-wrap;
 }
 
-.list {
-  margin: 0 0 var(--space-2);
-  padding-left: var(--space-4);
+.h1 {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
 }
 
-.code {
+.h2 {
+  margin: 1.25em 0 0;
+  font-size: var(--text-lg);
+  font-weight: 620;
+  line-height: 1.4;
+}
+
+.h3 {
+  margin: 1.05em 0 0;
+  font-size: var(--text-body);
+  font-weight: 620;
+}
+
+.root > .h1:first-child,
+.root > .h2:first-child,
+.root > .h3:first-child {
+  margin-top: 0;
+}
+
+.list {
+  margin: 0;
+  padding-left: 1.35em;
+}
+
+.list li {
+  padding-left: 0.2em;
+}
+
+.list li + li {
+  margin-top: 0.3em;
+}
+
+.list li::marker {
+  color: var(--text-faint);
+}
+
+.bold {
+  font-weight: 620;
+}
+
+.quote {
+  margin: 0;
+  padding: 2px 0 2px 14px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+
+.inlineCode {
+  padding: 1.5px 5px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
   font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  padding: 0 var(--space-1);
-  border-radius: var(--radius-sm);
+  font-size: 0.88em;
+  word-break: break-all;
+}
+
+.cb {
+  border-radius: var(--radius-lg);
   background: var(--bg-code);
+  box-shadow: 0 0 0 1px var(--border-subtle);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.cbHead {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 6px 0 12px;
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.cbCopy {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  color: var(--text-muted);
+}
+
+.cbCopy:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.copied {
+  color: var(--success);
 }
 
 .pre {
-  max-width: 100%;
-  margin: 0 0 var(--space-2);
-  padding: var(--space-3);
-  overflow-x: auto;
-  border-radius: var(--radius-sm);
-  background: var(--bg-code);
+  margin: 0;
+  padding: 2px 14px 13px;
   font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  line-height: 1.5;
+  font-size: var(--text-code);
+  line-height: 1.6;
+  overflow-x: auto;
   white-space: pre;
+  color: var(--text-primary);
+}
+
+.streaming > :last-child::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 1.05em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 1.5px;
+  background: var(--accent);
+}
+
+.streaming > .cb:last-child::after {
+  display: none;
 }

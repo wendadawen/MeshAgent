@@ -1,15 +1,25 @@
 # MeshAgent 设计文档
 
-> 本文档记录 MeshAgent 的核心目标、设计原则、功能边界、工程目录、核心抽象接口与分阶段路线。随着后续实测和体验反馈，文档允许演进，但必须守住底线原则。
+> 本文档记录 MeshAgent 的核心目标、统一命名、设计原则、功能边界、工程目录、核心抽象接口与分阶段路线。随实测与前端原型定稿持续演进，始终守住第一性原理与极简克制底线。
 
 ---
 
-## 1. 核心目标
+## 1. 统一命名与核心目标
+
+### 1.1 统一命名（全链路文档、界面、CLI 与通知一致）
+
+| 名称 | 含义 |
+| --- | --- |
+| **Hub** | 运行 MeshAgent 服务、真正执行 Agent 的机器（Mac / Windows / Linux），可有多台 |
+| **Link** | 用于控制 Hub 的客户端（桌面端、手机 App、平板或命令行），需配对授权 |
+| **Hub 服务** | 运行在 Hub 上的常驻后台进程（`crates/server`） |
+
+### 1.2 核心目标
 
 MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 
-1. **多端稳控本机 Agent**：用手机（优先 Android App）与电脑（优先 Mac 桌面端）稳定、低延迟地远程控制电脑上的编程 Agent（Cursor / Codex / Claude Code / Antigravity），根治断连、假死与漏消息。
-2. **总控私下带队协作**：人只与一个总控 Agent 对话，总控在授权范围内私下调度其他 Agent 干活、隔离改代码并汇总结果；人随时可点开任意小弟围观或接管，彻底去掉死板流程和过多限制。
+1. **多端稳控 Hub 上的 Agent**：用任意 Link（Mac 桌面端、Android App 等，功能完全一致）稳定、低延迟地控制多台 Hub 上的编程 Agent（Cursor / Antigravity / Codex / Claude Code），从根上治断连、假死与漏消息。
+2. **任意会话按编组调度子会话**：不设死板的“团队模式”；任何会话只要配置了子会话编组，即可在授权范围内私下派发单层子会话并行干活、在独立 Git worktree 中隔离改代码并汇总结果，人随时可点开任意子会话围观、插话或接管。
 
 ---
 
@@ -17,20 +27,19 @@ MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 
 1. **第一性原理与极简克制**
    - 每一个模块、目录、抽象层都必须有不可替代的理由，能砍就砍。
-   - 不为了“看起来完整”提前写空壳代码或伪抽象；目录归属提前定死，具体实现按阶段用到时再落盘。
+   - 不提前写空壳代码或伪抽象；目录归属定死，具体实现按阶段落地。
 2. **含义统一、职责单一**
    - 命名直白无歧义，每个目录和文件只负责一件事。
-   - 拒绝把不同层次的能力塞进杂物桶（如重型业务与轻工具混放、传输加密与纯数据结构混放）。
 3. **充分解耦、接口高度抽象**
-   - 跨层、跨模块交接**只通过极窄的强类型抽象接口**，严禁跨层直调内部实现。
-   - 依赖严格单向无环，利用 Rust Workspace 在编译期硬锁包边界，不靠人自觉。
-   - 厂商怪癖锁死在对应 Provider 目录内；操作系统差异锁死在原生壳内；重型外围能力（如浏览器控制）走外部 MCP，**绝不侵入主程序**。
+   - 跨层、跨模块交接**只通过 7 个核心强类型抽象接口**，严禁跨层直调内部实现。
+   - 依赖严格单向无环，利用 Rust Workspace 在编译期硬锁包边界。
+   - 厂商怪癖锁死在 `crates/providers` 内部；OS 差异锁死在原生壳内；重型外围能力（如浏览器控制）走外部 MCP，**绝不侵入主程序**。
 4. **治本不打补丁、稳定优先**
-   - 弃用多层脆弱拼凑（如 QUIC 套 HTTP/1.1 再挂 SSE、易卡死的中间进程托管层）。
-   - 用“单条加密通道 + 递增序号落盘 + 断线按序号补齐”从根上治断连和假死。
-   - 核心链路坚持真实进程、真实存储验证，并配套自动化架构守卫防止腐化。
+   - 用“单条加密通道 + 递增序号 `seq` 落盘 + 断线按 `since_seq` 补齐”治断连和漏消息；
+   - 工具输入/输出按原文完整落盘（仅设 64KB 防异常护栏），前端按需折叠展开，保证排障与跨 Agent 交接无信息损失；
+   - 配套自动化架构守卫与真实进程 E2E 防止架构腐化。
 5. **小步快跑、每期可体验**
-   - 分阶段交付，每完成一阶段即可真机上手验证，再进入下一阶段。
+   - 分阶段交付，每阶段真机验证过关再进入下一阶段。
 
 ---
 
@@ -38,42 +47,53 @@ MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 
 整个系统只有 **3 个运行体**：
 
-- **电脑后台（`server`）**：常驻无界面进程（Mac / Windows / Linux 通用）。直接托管 CLI 子进程，按递增序号持久化事件流，对外承接客户端指令，对内为总控提供极简 MCP。
-- **用户端（`clients`）**：纯客户端，Mac 桌面端与 Android App 共享 100% React 界面与同一套 Rust 连接引擎；未来无缝扩展 Windows / iOS / 网页端（Linux 仅作后台服务端，不做客户端）。
-- **国内中转（`wss-relay`）**：部署在自建国内服务器的极简单文件程序，仅在外出 4G/5G 时盲转端到端加密数据包，不存任何业务数据、不可见明文。
+- **Hub 服务（`crates/server`）**：运行在 Hub 上的常驻无界面进程（Mac / Windows / Linux 通用）。直接管理各家 Agent 常驻热进程（支持 15 分钟空闲休眠与归档立即回收），按递增序号持久化事件流，对外承接 Link 指令，对内按需向父会话提供总控 MCP。
+- **Link 客户端（`clients/`）**：纯客户端。桌面端与手机 App 共享 100% React 界面与同一套 Rust 连接引擎，**桌面端与手机端功能保持一致**；未来无缝扩展 Windows / iOS / 网页端。
+- **国内中转（`wss-relay`）**：部署在自建国内服务器的极简单文件程序，仅在外出 4G/5G 时盲转端到端加密帧，不存业务数据、不可见明文。
 
 ---
 
-## 4. 功能范围与关键决策
+## 4. 功能范围与已确认决策
 
-### 4.1 核心对话与 Agent 托管
-- **目标 Agent**：Cursor（1 期用 Grok 4.7 跑通闭环）、Codex、Claude Code、Antigravity（`agy`）。
-- **托管策略**：后台直接管理 CLI 子进程，重启后通过各 CLI 自带会话 ID 续聊（不做复杂中间托管层）。
-- **权限模式**：两档——**默认全自动** / **按需审批**（由各 CLI 自身判断高危操作并触发，同步弹至电脑与手机确认）。
-- **日常体验**：实时流式输出、打断、消息排队与中途插话、切换模型、上下文用量与压缩、斜杠命令、会话搜索/改名/归档、选项目目录、生成本机终端续聊命令；后续补齐发图片/附件、Token 用量与费用统计。
+### 4.1 核心对话、模型与会话身份
+- **4 家主力 Agent（全部热常驻）**：Cursor（`agent acp`）、Antigravity（`agy acp`）、Codex（`codex app-server --stdio`）、Claude Code（双向 `stream-json` + SDK 控制协议）。
+- **无感续聊**：Hub 服务重启、空闲休眠或子进程异常退出后，通过落盘的 `external_id` 自动恢复续聊（不提供“复制终端续聊命令”功能）。
+- **模型选择（解耦参数）**：人只选「账号 → 模型族 → 推理强度（→ 快速档）」，由各厂商驱动负责映射为真实 CLI 参数；可用模型随账号套餐变化，上下文上限按模型计算。会话中途修改模型/强度/快速档在运行中于下一轮生效，空闲时在消息流留一条切换注记。
+- **可选项目目录**：新建会话可不选目录（`cwd = None`，侧栏归入「无项目」，后台自动在 `~/.meshagent/sessions/<id>/workspace/` 分配沙箱目录）。不提供物理删除会话，统一使用归档。
+- **权限模式与提问**：
+  - 两档权限：**全自动（`auto`）** / **需审批（`ask`）**；
+  - 支持 **提问卡片**（Agent 向人发起结构化选项或自由输入提问），与审批一并汇入全局「待处理」。
+- **日常体验**：交错式流式时间线（思考 / 正文 / 工具卡片严格按发生顺序渲染）、60/120fps 平滑吐字、回合页脚（完成于 / 实际用时 / 单独列出的等待人处理耗时 / tokens / 所用模型 / 一键复制 / 报错一键重试）、排队与插话、原生不杀进程打断、仅图片附件（粘贴/拖拽/按钮，仅 Codex 不支持图片的模型置灰）、4 个通用斜杠命令（`/compact` `/clear` `/model` `/help`）、新建会话自动沿用上次选择。
+- **会话中途切换 Agent / 账号（第 3 期）**：仅空闲/出错态可切；通过全量原文直传（超长附 `~/.meshagent/sessions/<id>/handoff.md`）无损延续上下文，用量按轮次归属实际执行账号。
 
-### 4.2 总控私下带队
-- **统一会话模型**：不拆“单聊域 / 团队域”，人控与总控调度共用一套会话底层。
-- **授权可控**：创建总控时由人勾选允许调用的小弟 Agent 与模型白名单。
-- **不打扰原则**：小弟业务疑问先回总控；执行默认全自动 + 可选独立 Git worktree 防改冲突（由总控 MCP 触发），敏感场景可显式开审批。
-- **防卡死与可控**：小弟完成、报错或超时无输出时自动唤醒总控；界面折起小弟轻状态，人随时可点开围观、插话或打断。
-- **外部 MCP**：作为所有会话通用配置透传（单聊和总控均可挂载），浏览器控制等重外围走外部 MCP，不进主仓库。
+### 4.2 任意会话调度子会话（第 4 期）
+- **无“团队模式”**：任何会话均可拉起单层子会话（子会话不能再拉起子会话），界面与普通会话一致，侧栏以父子缩进展示。
+- **子会话编组（会话属性）**：新建时可配、之后在「上下文胶囊 → 会话信息 → 编辑」修改。编组为一张表，每行含「账号、模型、推理强度、快速档、人数（1–8）」；人数即该行并发上限，超槽任务自动排队；另配会话级「无输出唤醒父会话时长」。编组为空表示不拉起子会话。
+- **隔离 worktree**：仅当父会话有 Git 目录且总控 MCP 显式触发时，在 `~/.meshagent/sessions/<child_id>/worktree/` 创建隔离副本（分支 `mesh/<parent>-<child>`），合并或丢弃由父会话决策，界面不展示 diff；父会话无目录时子会话共用其目录。
+- **审批与提问路由**：
+  - `auto`：子会话全自动，不发审批也不经过父会话；
+  - `ask`：子会话的审批与提问先交父会话决策；父会话判断为高风险（或 90 秒无响应）时上报给人进入全局「待处理」，子会话明确展示决策来源（父会话 / 人）。
+- **归档联动**：归档父会话时取消排队任务、优雅停掉运行中子会话并一并归档（未合并 worktree 保留分支仅清目录）。
+- **外部 MCP**：作为所有会话通用配置透传；浏览器控制等重型外围只通过外部 MCP 接入。
 
-### 4.3 连接、安全与系统通知
-- **连接策略**：同 Wi-Fi 优先局域网直连，切 4G/5G 自动切自建国内服务器 WSS 加密中继（Noise 端到端加密）；传输层抽象隔离，预留 `p2p` 扩展口。
-- **防断连与续传**：强心跳 + 服务端递增序号 `seq` 持久化 + 客户端重连携带 `since_seq` 补齐。
-- **系统通知**：电脑端发桌面原生通知；无 FCM 的国产 Android 采用 App 后台轻保活连接 + 本地系统通知（不强求彻底离线推送，不接厂商 SDK）；未来按需扩展 iOS / 网页。
-- **设备与待处理（自主设计）**：一次性配对码粘贴接入（**不做 App 内置相机扫码**）、已配对设备清单/分级权限/一键踢下线、全局待处理审批/反问直达；支持多台电脑切换。
+### 4.3 Hub / Link 连接、权限与多端体验
+- **Link 两级权限**：仅保留 **读写（`write`）** 与 **管理（`admin`）**（去掉只读）。Hub 级设置（Hub 服务、Link 授权、网络与代理、Agents 与账号、用量、外部 MCP）仅 `admin` 级 Link 可见可改。
+- **单 Hub 视图**：Link 一次只呈现当前所选 Hub 的会话、待处理与设置，切换 Hub 整体切换，不混合展示；Link 设置内可切换、新增与移除 Hub。
+- **稳连与补齐**：同 Wi-Fi 优先局域网直连，外出自动切国内自建 WSS 端到端加密中继（Noise 协议）；断线顶部显示重连进度条，重连后按 `since_seq` 自动补齐并提示补齐条数。
+- **Link 本地状态**：未读蓝点、各会话输入草稿/待发图片、左右栏与输入框拖动尺寸均存在 Link 本地，不占 Hub 存储。
+- **多端能力一致**：手机 App 与桌面端功能完全对等，含右侧工作区（终端、网页、文件、提交图、后台进程）与 Hub 设置。
 
-### 4.4 账号、代理与 CLI 管理（1 期留接口，后续落地）
-- 多账号目录隔离、清理宿主机残留环境变量、API 中转账号、独立代理桥（秘钥不泄露给子进程）、防国内直连保护。
-- 套餐额度查询、CLI 状态探测与主动安装/升级/卸载（1 期预留抽象接口，按需实现）。
+### 4.4 账号、出口防护与用量（第 3 / 5 期）
+- **账号管理**：设置页集中管理账号登录态、隔离配置目录、代理与多条套餐额度（`Vec<QuotaBucket>`，无官方接口时明确标注本地统计，不编造百分比）；用量页含会话花费排行。
+- **出口防护**：「防国内直连」按账号单独配置（启动前验代理出口非 CN + 运行期本机回环代理桥 fail-closed，代理断开直接报错绝不回落直连）；**密钥隔离与清理宿主机敏感环境变量为始终开启的默认行为，不设开关**。
 
-### 4.5 工作区辅助（与对话彻底解耦）
-- 远程终端（PTY）、Git 记录（改动对比/分支/提交）、项目目录选择与文件浏览/搜索/预览。
-
-### 4.6 多端与更新
-- 1 期 Mac 桌面端、2 期 Android App；后续扩展 Windows / iPhone / 网页端；桌面与移动端支持应用内自动更新。
+### 4.5 会话级右侧工作区（与对话内核解耦，第 5 期）
+- 按 `session_id` 隔离（同一项目的多会话互不共享工具状态）：
+  - **文件**：项目目录树浏览、搜索与源码预览（支持拖动分隔）；
+  - **提交图**：Git 分支、提交历史与改动文件查看；
+  - **终端**：远程 PTY 交互终端；
+  - **后台进程**：查看与停止该会话拉起的后台长任务；
+  - **网页标签**：展示该会话通过外部浏览器 MCP 操作的实时浏览器画面（CDP `screencast` 按需推流，人与 Agent 可同屏直接操作，无“接管锁”；未挂浏览器 MCP 时退化为 Hub 本机开发端口预览），桌面端与手机 App 均可用。
 
 ---
 
@@ -83,87 +103,78 @@ MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 MeshAgent/
 ├── Cargo.toml                              # [1期] Rust Workspace（编译期硬锁包依赖）
 ├── crates/
-│   ├── protocol/                           # [1期] 零内部依赖；唯一纯数据契约，自动导出前端 TS 类型
+│   ├── protocol/                           # [1期] 零内部依赖；唯一纯数据契约，自动导出 TS 类型
 │   │   └── src/
-│   │       ├── lib.rs                      # [接口] 统一导出全部协议类型
-│   │       ├── command.rs                  # 客户端指令与返回（Session/Team/Auth/Workspace/Provider）
-│   │       ├── event.rs                    # 服务端推送的带序号事件（EventEnvelope { seq, event }）
-│   │       ├── model.rs                    # 领域模型（Session/Provider/Account/Device/Usage/Attachment）
-│   │       └── pairing.rs                  # 一次性配对码结构与编解码
+│   │       ├── lib.rs                      # [接口 1] 统一导出全部协议类型
+│   │       ├── command.rs                  # Command 与 Reply
+│   │       ├── event.rs                    # EventEnvelope { seq, ts, event }
+│   │       ├── model.rs                    # 领域模型（Session/ModelInfo/ProviderInfo/Account/Device/Question/Image）
+│   │       └── pairing.rs                  # 一次性配对码编解码
 │   │
-│   ├── transport/                          # [1期] 仅依赖 protocol；server 与原生客户端共用的加密传输层
+│   ├── transport/                          # [1期] 仅依赖 protocol；Hub 与 Link 共用传输层
 │   │   ├── src/
-│   │   │   ├── traits.rs                   # [接口] Transport / Listener / Channel / FrameCipher
-│   │   │   ├── crypto.rs                   # [2期] Noise 端到端加密握手与加解密
+│   │   │   ├── traits.rs                   # [接口 2] Transport / Listener / Channel / FrameCipher
 │   │   │   ├── lan/                        # [1期] 本机 & 同 Wi-Fi 局域网直连
-│   │   │   ├── wss/                        # [2期] 远程 WSS 接入实现
-│   │   │   └── p2p/                        # [预留] 未来扩展 P2P 打洞只实现 traits.rs，业务零改动
-│   │   └── wss-relay/                      # [2期] WSS 专用盲转单文件包（部署在自建国内服务器）
-│   │       └── src/main.rs
+│   │   │   ├── crypto.rs                   # [2期] Noise 端到端加密
+│   │   │   ├── wss/                        # [2期] 远程 WSS 加密中继客户端
+│   │   │   └── p2p/                        # [预留] 未来 P2P 打洞扩展
+│   │   └── wss-relay/                      # [2期] 自建国内盲转中继单文件服务
 │   │
-│   ├── providers/                          # [1期] 仅依赖 protocol；隔离各家 Agent 怪癖
+│   ├── providers/                          # [1期] 仅依赖 protocol；四层清晰抽象
 │   │   └── src/
-│   │       ├── traits.rs                   # [接口] SessionDriver / AccountProvider / CliInstaller / EgressResolver
-│   │       ├── registry.rs                 # 按厂商 ID 注册与获取 Provider
-│   │       ├── egress/                     # [1期留口·3期实现] 独立代理桥 + 防国内直连保护
-│   │       ├── cursor/                     # [1期] Cursor CLI（首期 Grok 4.7 验证）
-│   │       ├── mock/                       # [1期] 确定性模拟进程驱动（真实进程测试用）
-│   │       ├── codex/                      # [3期] Codex CLI
-│   │       ├── claude/                     # [3期] Claude Code CLI
-│   │       └── agy/                        # [3期] Antigravity CLI
+│   │       ├── traits.rs                   # [接口 3] SessionDriver / AccountProvider / CliInstaller / EgressResolver
+│   │       ├── registry.rs                 # 并发厂商探测与注册表
+│   │       ├── process.rs                  # OS 子进程探测、敏感环境清理与回收
+│   │       ├── stdio/                      # 双向 NDJSON 与 JSON-RPC 2.0 通道
+│   │       ├── acp/                        # 标准 ACP 常驻引擎（Cursor / Antigravity 共用）
+│   │       ├── cursor/                     # [1期] Cursor CLI（agent acp）
+│   │       ├── agy/                        # [1期] Antigravity CLI（agy acp）
+│   │       ├── codex/                      # [1期] Codex CLI（codex app-server --stdio）
+│   │       ├── claude/                     # [1期] Claude Code（双向 stream-json + SDK 控制协议）
+│   │       ├── mock/                       # [1期] 确定性模拟驱动
+│   │       └── egress/                     # [3期] 账号级出口检测与本机 fail-closed 代理桥
 │   │
-│   ├── server/                             # [1期] 电脑端后台主服务（Mac/Win/Linux 通用）
+│   ├── server/                             # [1期] Hub 服务（Mac / Windows / Linux 通用）
 │   │   └── src/
-│   │       ├── main.rs                     # 唯一装配根（向抽象接口注入具体实现）
+│   │       ├── main.rs                     # 入口：参数解析、轮转日志与优雅停机
+│   │       ├── lib.rs                      # 唯一装配根
+│   │       ├── logging.rs                  # 4MB 轮转文件日志 + stderr 镜像
 │   │       ├── storage/                    # [底座] 数据持久化
-│   │       │   ├── traits.rs               # [接口] Store + BlobStore
-│   │       │   ├── sqlite.rs               # [1期] SQLite 实现与迁移
-│   │       │   └── blobs.rs                # [5期] 附件文件存储
+│   │       │   ├── traits.rs               # [接口 4] Store + BlobStore
+│   │       │   └── sqlite.rs               # [1期] SQLite WAL 实现
 │   │       ├── workspace/                  # [底座] 本机项目操作（与对话零耦合）
-│   │       │   ├── traits.rs               # [接口] FileSystem / GitOps / TerminalHost
-│   │       │   ├── files.rs                # [1期选目录·5期浏览/搜索/预览]
-│   │       │   ├── git.rs                  # [4期 worktree·5期 Git 记录]
-│   │       │   └── terminal.rs             # [5期] 远程终端 PTY
-│   │       ├── sessions/                   # [核心] 单会话引擎（仅依赖 storage + providers 接口）
-│   │       │   ├── manager.rs              # [1期] 生命周期、排队插话、审批、打断、切模型、压缩、搜索归档
-│   │       │   ├── terminal_sync.rs        # [1期] 导出本机终端续聊命令
-│   │       │   ├── mcp_mount.rs            # [1期留口·4期] 任意会话透传外部 MCP 配置
-│   │       │   └── usage.rs                # [5期] 用量与费用汇总
-│   │       ├── team/                       # [上层·4期] 总控带小弟（单向调 sessions + workspace::GitOps）
-│   │       │   ├── supervisor.rs           # 父子关系、小弟白名单、完成/报错/卡死超时自动唤醒总控
-│   │       │   ├── mcp_server.rs           # 内置总控 MCP 协议入口
-│   │       │   └── tools.rs                # 极简总控工具（拉起/派活/查进展/打断/worktree/问人）
-│   │       └── gateway/                    # [上层·1期] 客户端网络入口
-│   │           ├── auth.rs                 # 自主配对码、已配对设备清单、权限与踢下线
-│   │           ├── router.rs               # 鉴权后分发 Command
-│   │           └── stream.rs               # 基于 seq 的实时事件推送与断线补齐
+│   │       │   ├── traits.rs               # [接口 5] FileSystem / GitOps / TerminalHost
+│   │       │   ├── files.rs                # [1期选目录 · 5期浏览预览]
+│   │       │   ├── git.rs                  # [4期 worktree · 5期提交图]
+│   │       │   └── terminal.rs             # [5期] 远程 PTY 与后台进程
+│   │       ├── sessions/                   # [核心] 统一会话引擎（含 15 分钟休眠与归档回收）
+│   │       ├── team/                       # [上层·4期] 子会话编组调度、总控 MCP 与审批路由
+│   │       └── gateway/                    # [上层·1期] 并发 RPC、配对鉴权、实时踢下线与 seq 推流
 │   │
-│   ├── connector/                          # [1期] 仅依赖 protocol + transport；原生客户端共享连接引擎
+│   ├── connector/                          # [1期] 仅依赖 protocol + transport；Link 共享连接引擎
 │   │   └── src/
-│   │       ├── traits.rs                   # [接口] HostConnector / CredentialStore / Notifier
-│   │       ├── link.rs                     # 局域网优先切中继、强心跳、秒级重连、since_seq 续传
-│   │       └── pool.rs                     # 多机连接池与状态管理
+│   │       ├── traits.rs                   # [接口 6] HostConnector / CredentialStore / Notifier
+│   │       ├── link.rs                     # 局域网优先切中继、强心跳、秒级重连、since_seq 补齐
+│   │       └── pool.rs                     # 多 Hub 连接池
 │   │
-│   └── cli/                                # [1期] 仅依赖 protocol + connector；命令行工具
-│       └── src/main.rs                     # 启停本机 server、生成配对码、终端调试对话
+│   └── cli/                                # [1期] 命令行 Link（仅依赖 protocol + connector）
 │
 ├── clients/
-│   ├── ui/                                 # [1期] 100% 共享 React 界面（直接 build 即网页版）
+│   ├── ui/                                 # [1期] 100% 共享 React 界面（桌面与手机共用）
 │   │   └── src/
 │   │       ├── protocol/generated/         # [自动生成] crates/protocol 导出的 TS 类型
-│   │       ├── bridge/
-│   │       │   ├── interface.ts            # [接口] ClientBridge（界面层唯一通信契约）
-│   │       │   ├── tauri.ts                # [1期] 桌面/手机共用适配（Tauri IPC → connector）
-│   │       │   └── web.ts                  # [5期] 网页版适配（浏览器 WebSocket）
-│   │       ├── state/                      # 状态层（仅依赖 bridge/interface.ts：hosts/sessions/inbox）
-│   │       └── views/                      # 界面层（chat/team/inbox/hosts/workspace/settings）
-│   │
-│   ├── desktop/                            # [1期] Mac / Windows 原生壳（启停本机 server + 桌面通知 + 更新）
-│   └── mobile/                             # [2期] Android / iOS 原生壳（后台轻保活 + 手机通知 + 更新，无扫码）
+│   │       ├── bridge/interface.ts         # [接口 7] ClientBridge
+│   │       ├── styles/                     # reset.css + 唯一 tokens.css
+│   │       ├── state/                      # 状态层（含本地未读/草稿/布局偏好）
+│   │       ├── components/                 # 纯展示组件（Icon / Button / Overlay / Markdown / ToolCard）
+│   │       └── views/                      # 页面组装（侧栏 / 对话 / 输入舱 / 设置 / 弹窗）
+│   ├── desktop/                            # [1期] Mac / Windows 原生壳（启停本机 Hub 服务 + 通知）
+│   └── mobile/                             # [2期] Android / iOS 原生壳（后台保活 + 通知，与桌面全功能一致）
 │
-├── tests/                                  # [1期] 架构边界守卫（arch/）+ 真实进程/真实存储端到端测试（e2e/）
+├── tests/                                  # [1期] 架构边界守卫（arch/）+ 真实进程 E2E（e2e/）
 └── docs/
-    └── DESIGN.md                           # 本设计文档
+    ├── DESIGN.md                           # 本设计文档
+    └── prototype/                          # 前端交互原型与对齐交接记录
 ```
 
 ---
@@ -172,74 +183,33 @@ MeshAgent/
 
 | 序号 | 接口文件 | 核心职责 | 解耦目的 |
 | --- | --- | --- | --- |
-| 1 | `crates/protocol/src/lib.rs` | `Command → Reply` 与带序号 `EventEnvelope { seq, ts, event }` | 前后端唯一契约源，自动生成 TS 类型 |
+| 1 | `crates/protocol/src/lib.rs` | `Command → Reply` 与带序号 `EventEnvelope` | 前后端唯一契约源，自动生成 TS 类型 |
 | 2 | `crates/transport/src/traits.rs` | `Transport` / `Listener` / `Channel` / `FrameCipher` | `lan` / `wss` / 未来 `p2p` 完全可插拔 |
-| 3 | `crates/providers/src/traits.rs` | `SessionDriver` / `AccountProvider` / `CliInstaller` / `EgressResolver` | 增删厂商只改对应目录，不触碰主干 |
+| 3 | `crates/providers/src/traits.rs` | `SessionDriver` / `AccountProvider` / `CliInstaller` / `EgressResolver` | 厂商协议怪癖锁死在内部 |
 | 4 | `crates/server/src/storage/traits.rs` | `Store` / `BlobStore` | 业务层不直接写 SQL 或磁盘路径 |
 | 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` / `TerminalHost` | 本机项目操作与对话内核彻底隔离 |
-| 6 | `crates/connector/src/traits.rs` | `HostConnector` / `CredentialStore` / `Notifier` | 统一连接引擎与平台安全存储/通知解耦 |
-| 7 | `clients/ui/src/bridge/interface.ts` | `ClientBridge`（连接、发指令、订事件、平台能力） | 前端界面零原生 API 依赖，5 端 100% 共用 |
-
-### 依赖铁律（严格单向无环）
-- **包级依赖**：
-  - `protocol`（零内部依赖）
-  - `transport` ← `protocol`
-  - `providers` ← `protocol`
-  - `connector` ← `protocol` + `transport`
-  - `server` ← `protocol` + `transport` + `providers`
-  - `cli` / `clients/desktop` / `clients/mobile` ← `protocol` + `connector`
-- **`server` 内部**：底座（`storage` / `workspace` 互不依赖）→ 核心（`sessions`）→ 上层（`team` 与 `gateway` 互不调用，仅向下调用）。
-- **`clients/ui` 内部**：`protocol/generated` → `bridge/interface.ts` → `state` → `views`（单向不可逆）。
+| 6 | `crates/connector/src/traits.rs` | `HostConnector` / `CredentialStore` / `Notifier` | 连接引擎与平台安全存储/通知解耦 |
+| 7 | `clients/ui/src/bridge/interface.ts` | `ClientBridge` | 界面层零原生 API 依赖，全端 100% 共用 |
 
 ---
 
-## 7. 前端设计规范（从第 1 天防返工）
+## 7. 前端设计规范（以 `docs/prototype/meshagent.html` 为准）
 
-1. **唯一设计变量 + 100% 局部样式**
-   - 风格克制、清晰、高可读（对标 Apple / Cursor），原生支持亮色与暗色主题。
-   - 所有颜色、字号、间距、圆角、弹层层级集中定义在 `clients/ui/src/styles/tokens.css`。
-   - 除 `reset.css` 与 `tokens.css` 外，其余 100% 使用局部 CSS Modules（`.module.css`）；禁止写死颜色、任意像素与内联样式。
-2. **窄屏优先、宽屏自然展开（一套响应式骨架覆盖全端）**
-   - `< 960px`（手机/窄窗）：单屏聚焦（列表 ↔ 对话切换），输入区严格适配安全区与虚拟键盘，代码块局部横向滚动不撑破版面。
-   - `≥ 960px`（桌面宽屏）：左栏主机与会话列表（可折叠）+ 中间主对话流 + 右侧按需抽屉（小弟状态 / 后续工作区工具，默认收起）。
-   - 所有菜单、弹窗与确认框走统一 `Overlay` 基座，避免遮罩错乱与穿透。
-3. **前端严格 4 层单向解耦**
-   - `protocol/generated` → `bridge/interface.ts` → `state` → `components`（纯展示，仅收 props）/ `views`（页面组装）。
-   - `clients/ui` 内置极薄内存模拟 `bridge`，支持纯浏览器 `npm run dev` 秒级热开发，不被 Rust 编译拖慢。
+1. **精工极简中性风 + 跟随系统主题**：唯一设计变量源 `styles/tokens.css`（支持亮/暗模式，默认跟随系统并可手动覆盖），100% 局部 CSS Modules，禁止硬编码色值与内联 `style={{}}`。
+2. **静谧双栏 + 单顶栏 + 悬浮输入舱**：无双顶栏堆砌；左栏支持项目分组（含「无项目」）、子会话缩进、未读蓝点与运行计时；主区居中最大宽 `780px`，48px 极简顶栏（上下文胶囊 + 溢出菜单），底部一体化悬浮输入舱集成图片附件、模型/推理强度/快速档弹层与权限切换；支持拖动调宽调高并本地记忆。
+3. **响应式全端一体**：`< 960px` 列表 / 对话 / 右侧抽屉平滑滑切，`≥ 960px` 多栏自然展开；所有按钮带统一 1.5px 线性内联 SVG 图标。
 
 ---
 
-## 8. 规范化开发与测试流程
+## 8. 分阶段实施路线
 
-详见仓库根目录 `AGENTS.md`，核心落地为 3 条机制：
-
-1. **先冻契约、再分包并行**：公共协议与 7 个接口文件先合入 `main` 冻结，随后多个子代理在独立 worktree 中按包并行实现，合入前统一审阅架构一致性。
-2. **本机与 CI 同源 3 档验证**：
-   - **开发自检（秒级）**：架构守卫 `tests/arch/check.mjs` + 改动包的单测。
-   - **合入 / CI 门禁（< 30 秒）**：架构守卫 + Clippy 零警告 + 全量单测 + 精简真实进程 E2E（`tests/e2e`，真实 `server` + 真实 SQLite + `mock` 驱动）+ 前端类型检查与构建。多端重打包仅在打版本标签（`v*`）或手动触发时运行。
-   - **真机 CLI 冒烟（按需手动跑，不进 CI）**：本机连真实认证 CLI（如 Cursor + Grok 4.7）验收完整对话。
-3. **防测试腐败红线**：单测禁起外部重进程、严禁固定 `sleep` 等状态、严控 E2E 数量与单文件体量、禁止通过删测试或放宽阈值过关。
-
----
-
-## 9. 分阶段实施路线（每阶段可真实体验）
-
-- **第 1 阶段：极简底座 + Mac 桌面端 + Cursor（Grok 4.7）完整闭环**
-  - 搭建 Workspace、7 个核心抽象接口、`tests/arch` 边界守卫与真实进程测试框架。
-  - 落地 `protocol`、`transport(lan)`、`providers(cursor + mock)`、`server(storage/sqlite + workspace/files + sessions + gateway)`、`connector`、`cli`、`clients/ui`、`clients/desktop`。
-  - **验收体验**：Mac 桌面端一键启停本机后台，选项目目录新建 Cursor（Grok 4.7）会话，顺畅体验流式输出、排队插话、打断、两档权限/审批、切模型、压缩、搜索归档、重启续聊。
-
-- **第 2 阶段：Android App 稳连 Mac + 系统通知**
-  - 落地 `transport(crypto + wss + wss-relay)`、自主配对与设备权限管理、待处理汇总、`clients/mobile`（Android 后台轻保活 + 本地系统通知，无扫码）。
-  - **验收体验**：国内服务器部署 `wss-relay`，Android 粘贴配对码接入，在家局域网直连、切 4G/5G 秒切中继、息屏切后台回来毫秒补齐消息并收系统通知。
-
-- **第 3 阶段：补齐主力 Agent + 账号与防风控**
-  - 落地 `providers(codex + claude + agy + egress)`，实现多账号目录隔离、API 中转、独立代理桥、防国内直连与 CLI 可用性探测。
-  - **验收体验**：Mac 与 Android 自由切换使用 4 个 Agent，账号与代理隔离生效。
-
-- **第 4 阶段：总控私下带队**
-  - 落地 `server/workspace/git(worktree)`、`server/team`（白名单校验、极简总控 MCP、卡死超时唤醒）、外部 MCP 透传与折叠式小弟状态界面。
-  - **验收体验**：勾选可用小弟后只跟总控对话，看总控私下调多 Agent 隔离干活并汇总，随时点开接管或打断。
-
-- **第 5 阶段：多机管理、工作区辅助与全端扩展**
-  - 多台电脑池切换、远程终端 PTY、Git 记录、文件浏览搜索预览、图片附件、用量统计、应用内自动更新、CLI 装卸与额度查看、按需扩展 Windows / iPhone / 网页端及未来 P2P。
+- **第 1 阶段：极简底座 + 4 家常驻 Agent + 桌面端完整闭环**
+  - 完成 7 大冻结接口、SQLite WAL、局域网直连与 `since_seq` 补齐、4 家主力 Agent 常驻驱动、热进程休眠与后台健壮性、以及按原型重做的 `clients/ui`（含无项目会话、模型族/推理强度/快速档、原文工具记录、回合页脚、图片发送与提问卡片）。
+- **第 2 阶段：远程加密中继 + Android App**
+  - 落地 `transport/{crypto,wss}` 与 `wss-relay`、Link 两级授权、全局待处理、`clients/mobile`（全功能一致 + 后台轻保活与系统通知）。
+- **第 3 阶段：多账号隔离、中途换号与出口防护**
+  - 落地 `AccountProvider`、账号级 `egress` 防国内直连与代理桥、多桶额度查询、会话中途无损换 Agent / 账号（全量原文直传 / `handoff.md`）。
+- **第 4 阶段：任意会话按编组调度子会话**
+  - 落地 `workspace/git` worktree、`server/team` 编组调度与总控 MCP、父会话优先审批/提问与高风险上报、无输出自动唤醒、归档联动。
+- **第 5 阶段：工作区辅助、用量排行与全端扩展**
+  - 落地远程终端 PTY、后台进程管理、Git 提交图、文件树与源码预览、外部浏览器 MCP 实时网页标签（CDP `screencast` 转发桥）、会话花费排行、自动更新与更多平台。
