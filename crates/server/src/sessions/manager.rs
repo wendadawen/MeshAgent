@@ -11,9 +11,9 @@ use mesh_protocol::{
     PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus,
 };
 use mesh_providers::ProviderRegistry;
-use thiserror::Error;
 use tokio::sync::{Mutex, broadcast};
 
+use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{self, LiveSession, is_busy, normalize_restarted, provider_err};
 use crate::sessions::records::CreateParams;
@@ -23,19 +23,6 @@ use crate::storage::Store;
 /// 默认空闲休眠分钟数（回收后下次发消息按 `external_id` 自动恢复）。
 pub const DEFAULT_IDLE_MINUTES: u32 = 15;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-
-/// 会话层业务错误。
-#[derive(Debug, Error)]
-pub enum SessionError {
-    #[error("会话不存在: {0}")]
-    NotFound(String),
-    #[error("厂商驱动不可用: {0}")]
-    Provider(String),
-    #[error("存储读写失败: {0}")]
-    Storage(String),
-    #[error("参数无效: {0}")]
-    InvalidInput(String),
-}
 
 /// 会话详情：元数据、历史事件、内存队列与待处理审批/提问。
 #[derive(Debug, Clone)]
@@ -216,7 +203,7 @@ impl SessionManager {
         let busy = {
             let state = live.inner.lock().await;
             if state.session.archived {
-                return Err(SessionError::InvalidInput("会话已归档".into()));
+                return Err(SessionError::Archived);
             }
             is_busy(state.session.status)
         };
@@ -274,7 +261,7 @@ impl SessionManager {
         let driver = {
             let mut state = live.inner.lock().await;
             if !is_busy(state.session.status) {
-                return Err(SessionError::InvalidInput("当前没有正在执行的轮次".into()));
+                return Err(SessionError::Idle);
             }
             state.hold_queue = true;
             state.driver.clone()
@@ -373,10 +360,7 @@ fn spawn_idle_reaper(
     });
 }
 
-async fn sweep_idle(
-    lives: &Mutex<HashMap<String, Arc<LiveSession>>>,
-    min_idle: Duration,
-) -> usize {
+async fn sweep_idle(lives: &Mutex<HashMap<String, Arc<LiveSession>>>, min_idle: Duration) -> usize {
     let snapshot: Vec<Arc<LiveSession>> = lives.lock().await.values().cloned().collect();
     let mut reaped = 0;
     for live in snapshot {
@@ -637,7 +621,15 @@ mod tests {
         let mut rx = manager.subscribe();
         // 不传 cwd 时属于无项目会话，后台自动分配沙箱目录。
         let no_proj = manager
-            .create_session(ProviderKind::Mock, None, None, false, None, Some("无项目".into()), None)
+            .create_session(
+                ProviderKind::Mock,
+                None,
+                None,
+                false,
+                None,
+                Some("无项目".into()),
+                None,
+            )
             .await
             .map_err(|err| err.to_string())?;
         assert!(no_proj.cwd.is_none());
@@ -651,7 +643,12 @@ mod tests {
             matches!(event, Event::TurnFinished { ok: true, .. })
         })
         .await?;
-        assert!(dir.join("sessions").join(&no_proj.id).join("workspace").is_dir());
+        assert!(
+            dir.join("sessions")
+                .join(&no_proj.id)
+                .join("workspace")
+                .is_dir()
+        );
 
         let detail = manager
             .get_session_detail(&no_proj.id)
@@ -670,20 +667,44 @@ mod tests {
         let cwd = Some(dir.to_string_lossy().into_owned());
         let mut rx = manager.subscribe();
         let untitled = manager
-            .create_session(ProviderKind::Mock, None, None, false, cwd.clone(), None, None)
+            .create_session(
+                ProviderKind::Mock,
+                None,
+                None,
+                false,
+                cwd.clone(),
+                None,
+                None,
+            )
             .await
             .map_err(|err| err.to_string())?;
         assert_eq!(untitled.title, "新会话");
         manager
-            .send_message(&untitled.id, "  帮我检查\n一下全量测试的失败用例并逐个修复  ", Vec::new(), false)
+            .send_message(
+                &untitled.id,
+                "  帮我检查\n一下全量测试的失败用例并逐个修复  ",
+                Vec::new(),
+                false,
+            )
             .await
             .map_err(|err| err.to_string())?;
         wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
-        let renamed = manager.load_session(&untitled.id).await.map_err(|err| err.to_string())?;
+        let renamed = manager
+            .load_session(&untitled.id)
+            .await
+            .map_err(|err| err.to_string())?;
         assert_eq!(renamed.title, "帮我检查 一下全量测试的失败用例并逐");
 
         let named = manager
-            .create_session(ProviderKind::Mock, None, None, false, cwd, Some("自定义".into()), None)
+            .create_session(
+                ProviderKind::Mock,
+                None,
+                None,
+                false,
+                cwd,
+                Some("自定义".into()),
+                None,
+            )
             .await
             .map_err(|err| err.to_string())?;
         manager
@@ -691,7 +712,10 @@ mod tests {
             .await
             .map_err(|err| err.to_string())?;
         wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
-        let kept = manager.load_session(&named.id).await.map_err(|err| err.to_string())?;
+        let kept = manager
+            .load_session(&named.id)
+            .await
+            .map_err(|err| err.to_string())?;
         assert_eq!(kept.title, "自定义");
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())
@@ -817,7 +841,14 @@ mod tests {
             .await
             .map_err(|err| err.to_string())?;
         wait_event(&mut rx, |event| {
-            matches!(event, Event::TurnFinished { ok: false, interrupted: true, .. })
+            matches!(
+                event,
+                Event::TurnFinished {
+                    ok: false,
+                    interrupted: true,
+                    ..
+                }
+            )
         })
         .await?;
         let detail = manager
@@ -916,11 +947,21 @@ mod tests {
 
     #[tokio::test]
     async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<(), String> {
-        let Harness { manager, dir, log, .. } = harness().await?;
+        let Harness {
+            manager, dir, log, ..
+        } = harness().await?;
         let mut rx = manager.subscribe();
         let cwd = Some(dir.to_string_lossy().into_owned());
         let idle_s = manager
-            .create_session(ProviderKind::Mock, None, None, false, cwd.clone(), None, None)
+            .create_session(
+                ProviderKind::Mock,
+                None,
+                None,
+                false,
+                cwd.clone(),
+                None,
+                None,
+            )
             .await
             .map_err(|err| err.to_string())?;
         let busy_s = manager
@@ -1016,14 +1057,18 @@ mod tests {
             .get_session_detail(&session.id)
             .await
             .map_err(|err| err.to_string())?;
-        assert!(after
-            .events
-            .iter()
-            .any(|env| matches!(env.event, Event::UserMessage { .. })));
-        assert!(after
-            .events
-            .iter()
-            .any(|env| matches!(env.event, Event::SessionCleared)));
+        assert!(
+            after
+                .events
+                .iter()
+                .any(|env| matches!(env.event, Event::UserMessage { .. }))
+        );
+        assert!(
+            after
+                .events
+                .iter()
+                .any(|env| matches!(env.event, Event::SessionCleared))
+        );
 
         manager
             .send_message(&session.id, "block", Vec::new(), false)

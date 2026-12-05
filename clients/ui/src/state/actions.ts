@@ -1,9 +1,10 @@
 // 会话相关的用户操作：每个操作只做一件事，失败统一弹出错误提示。
 
 import type { ApprovalDecision, Command, ImageAttachment, PermissionMode, ProviderKind } from "../protocol";
-import { invoke, messageOf } from "./connection";
+import { invoke } from "./connection";
+import { fail, reportError, unexpected } from "./errors";
 import { usePrefs } from "./prefs";
-import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
+import { loadingBuffers, sortSessions, useMesh } from "./store";
 import { EMPTY_TIMELINE, appendLocal, foldEvents } from "./timeline";
 import type { Entry, QueuedMessage } from "./types";
 
@@ -11,20 +12,20 @@ async function run(task: () => Promise<unknown>) {
   try {
     await task();
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
 async function mutate(command: Command) {
   const reply = await invoke(command);
   if (reply.type !== "ok" && reply.type !== "session" && reply.type !== "message_accepted") {
-    throw new Error("操作失败");
+    throw unexpected(reply);
   }
 }
 
 function requireActive(): string {
   const id = useMesh.getState().activeId;
-  if (!id) throw new Error("未选择会话");
+  if (!id) throw fail("not_found", "未选择会话");
   return id;
 }
 
@@ -59,7 +60,7 @@ export async function ensureLoaded(sessionId: string) {
       slash: slash.type === "slash_commands" ? { ...s.slash, [sessionId]: slash.commands } : s.slash,
     }));
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   } finally {
     loadingBuffers.delete(sessionId);
   }
@@ -86,7 +87,7 @@ export async function createSession(input: NewSession): Promise<boolean> {
       title: null,
       permission: input.permission,
     });
-    if (reply.type !== "session") throw new Error("未能新建会话");
+    if (reply.type !== "session") throw unexpected(reply);
     const { type: _t, ...session } = reply;
     useMesh.setState((s) => ({ sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]) }));
     const prev = usePrefs.getState().last;
@@ -94,7 +95,7 @@ export async function createSession(input: NewSession): Promise<boolean> {
     selectSession(session.id);
     return true;
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
     return false;
   }
 }
@@ -156,7 +157,7 @@ export function archive(sessionId: string, archived: boolean) {
 export function compact() {
   return run(async () => {
     const sessionId = requireActive();
-    if (isBusy(sessionId)) throw new Error("生成中，稍后再试");
+    if (isBusy(sessionId)) throw fail("session_busy");
     await mutate({ type: "compact_session", session_id: sessionId });
   });
 }
@@ -164,7 +165,7 @@ export function compact() {
 export function clear() {
   return run(async () => {
     const sessionId = requireActive();
-    if (isBusy(sessionId)) throw new Error("生成中，稍后再试");
+    if (isBusy(sessionId)) throw fail("session_busy");
     await mutate({ type: "clear_session", session_id: sessionId });
   });
 }

@@ -4,7 +4,7 @@ mod session;
 
 use std::time::Duration;
 
-use mesh_protocol::{Command, Reply};
+use mesh_protocol::{Command, ErrorPayload, Reply};
 use mesh_transport::Transport;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -57,7 +57,9 @@ pub(crate) struct ConnArgs {
 
 enum SessionEnd {
     Cancelled,
-    Auth(String),
+    /// Hub 拒绝本连接（凭证失效、协议版本不一致等），不再重连。
+    Rejected(ErrorPayload),
+    /// 连接意外中断，退避后重连（原因只记日志）。
     Lost(String),
 }
 
@@ -98,6 +100,7 @@ pub(crate) fn spawn_conn(
 
 impl ConnMachine {
     async fn run(&mut self) {
+        let mut reason = None;
         loop {
             if *self.cancel_rx.borrow() {
                 break;
@@ -107,15 +110,16 @@ impl ConnMachine {
             }
             match self.run_session().await {
                 SessionEnd::Cancelled => break,
-                SessionEnd::Auth(message) => {
-                    tracing::debug!(host = %self.args.config.hub_id, %message, "鉴权失败，停止重连");
+                SessionEnd::Rejected(error) => {
+                    tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
+                    reason = Some(error);
                     break;
                 }
                 SessionEnd::Lost(message) => {
+                    tracing::debug!(hub = %self.args.config.hub_id, %message, "连接中断，准备重连");
                     self.attempt = self.attempt.saturating_add(1);
                     self.publish(ConnectionState::Reconnecting {
                         attempt: self.attempt,
-                        last_error: message,
                     });
                     if self.wait_backoff().await.is_err() {
                         break;
@@ -124,7 +128,7 @@ impl ConnMachine {
                 }
             }
         }
-        self.publish(ConnectionState::Disconnected);
+        self.publish(ConnectionState::Disconnected { reason });
         self.fail_queued();
     }
 

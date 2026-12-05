@@ -7,9 +7,9 @@ use mesh_protocol::{Event, ImageAttachment, NoticeLevel, QueuedMessage, Session,
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use uuid::Uuid;
 
+use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
-use crate::sessions::manager::SessionError;
 
 /// 未命名会话的占位标题；首条消息发出时自动替换为消息开头。
 pub(super) const DEFAULT_TITLE: &str = "新会话";
@@ -44,10 +44,7 @@ pub(super) async fn begin_turn(
 }
 
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
-pub(super) async fn begin_compact(
-    engine: &Engine,
-    live: &LiveSession,
-) -> Result<(), SessionError> {
+pub(super) async fn begin_compact(engine: &Engine, live: &LiveSession) -> Result<(), SessionError> {
     let (driver, turn_id, session_id, model_label) = reserve_turn(engine, live, None).await?;
     let outcome = driver.compact().await;
     finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
@@ -61,12 +58,10 @@ pub(super) async fn reset_context(
     {
         let state = live.inner.lock().await;
         if state.session.archived {
-            return Err(SessionError::InvalidInput("会话已归档".into()));
+            return Err(SessionError::Archived);
         }
         if is_busy(state.session.status) {
-            return Err(SessionError::InvalidInput(
-                "会话正忙，请等本轮完成后再清空".into(),
-            ));
+            return Err(SessionError::Busy);
         }
     }
     live.force_stop().await;
@@ -103,10 +98,10 @@ async fn reserve_turn(
     let (driver, turn_id, session) = {
         let mut state = live.inner.lock().await;
         if state.session.archived {
-            return Err(SessionError::InvalidInput("会话已归档".into()));
+            return Err(SessionError::Archived);
         }
         if is_busy(state.session.status) {
-            return Err(SessionError::InvalidInput("会话正忙".into()));
+            return Err(SessionError::Busy);
         }
         let driver = state
             .driver

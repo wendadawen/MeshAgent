@@ -1,7 +1,8 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
 import type { DirEntryInfo, LinkLevel } from "../protocol";
-import { invoke, messageOf, pairHub, removeHub, startLocalHub } from "./connection";
+import { invoke, pairHub, removeHub, startLocalHub } from "./connection";
+import { alertError, reportError, unexpected } from "./errors";
 import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
 
@@ -10,7 +11,7 @@ export async function startHub() {
   try {
     await startLocalHub();
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
@@ -19,18 +20,18 @@ export async function stopHub() {
   try {
     await invoke({ type: "stop_hub" });
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
-/** 用配对码添加 Hub，成功返回 true。 */
+/** 用配对码添加 Hub，成功返回 true。连不上新 Hub 时横幅不会体现，所以连接类错误也要提示。 */
 export async function addHub(code: string): Promise<boolean> {
   try {
     const hub = await pairHub(code.trim());
     toast(`已添加 ${hub.name}`, "check");
     return true;
   } catch (err) {
-    toast(messageOf(err), "alert");
+    alertError(err);
     return false;
   }
 }
@@ -40,7 +41,7 @@ export async function forgetHub(hubId: string) {
     await removeHub(hubId);
     toast("已移除", "check");
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
@@ -53,7 +54,7 @@ export async function renameCurrentLink(name: string) {
       useMesh.setState({ currentLink });
     }
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
@@ -63,7 +64,7 @@ export async function updateHubSettings(patch: { name?: string; idleMinutes?: nu
     const reply = await invoke({ type: "update_hub_settings", name: patch.name ?? null, idle_minutes: patch.idleMinutes ?? null });
     if (reply.type === "hub_settings") useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
@@ -75,7 +76,7 @@ export async function refreshProviders() {
       toast("检测完成", "check");
     }
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
@@ -84,17 +85,17 @@ export async function refreshLinks() {
     const reply = await invoke({ type: "list_links" });
     if (reply.type === "links") useMesh.setState({ links: reply.links });
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
 export async function createPairingCode(level: LinkLevel): Promise<{ code: string; expiresAt: number } | null> {
   try {
     const reply = await invoke({ type: "create_pairing_code", level });
-    if (reply.type !== "pairing_code") throw new Error("生成配对码失败");
+    if (reply.type !== "pairing_code") throw unexpected(reply);
     return { code: reply.code, expiresAt: reply.expires_at * 1000 };
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
     return null;
   }
 }
@@ -105,7 +106,7 @@ export async function revokeLink(linkId: string) {
     toast("已踢下线", "check");
     await refreshLinks();
   } catch (err) {
-    toast(messageOf(err), "alert");
+    reportError(err);
   }
 }
 
@@ -117,7 +118,7 @@ export interface DirListing {
 
 export async function listDirs(path: string | null): Promise<DirListing> {
   const reply = await invoke({ type: "list_dirs", path });
-  if (reply.type !== "dirs") throw new Error("无法读取目录");
+  if (reply.type !== "dirs") throw unexpected(reply);
   return { current: reply.current, parent: reply.parent, entries: reply.entries.filter((e) => e.is_dir) };
 }
 

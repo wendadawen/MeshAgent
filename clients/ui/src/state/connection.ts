@@ -3,17 +3,12 @@
 
 import type { ClientBridge, HubConnectionState, HubEntry } from "../bridge/interface";
 import type { Command, EventEnvelope, Reply } from "../protocol";
+import { fail, reportError } from "./errors";
 import { ingest, sortSessions, toast, useMesh } from "./store";
 
 const BATCH_MS = 16;
 let bridge: ClientBridge | null = null;
 let generation = 0;
-
-export function messageOf(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (typeof err === "string" && err) return err;
-  return "操作失败";
-}
 
 export function hasBridge(): boolean {
   return bridge !== null;
@@ -36,7 +31,7 @@ function requireBridge(): ClientBridge {
 /** 发送指令到当前 Hub。 */
 export async function invoke(command: Command): Promise<Reply> {
   const hubId = useMesh.getState().hubId;
-  if (!hubId) throw new Error("还没有添加 Hub");
+  if (!hubId) throw fail("disconnected");
   return requireBridge().invoke(hubId, command);
 }
 
@@ -78,7 +73,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
     useMesh.setState({ hubs });
     if (hubs[0]) await connectHub(hubs[0].hubId);
   } catch (err) {
-    if (gen === generation) toast(messageOf(err), "alert");
+    if (gen === generation) reportError(err);
   }
 }
 
@@ -143,7 +138,7 @@ function onConnection(next: HubConnectionState) {
   const prev = useMesh.getState().connection.state;
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
-    refreshLocalHub().catch((err: unknown) => toast(messageOf(err), "alert"));
+    refreshLocalHub().catch(reportError);
     return;
   }
   useMesh.setState({ hubName: next.server.name });
@@ -180,5 +175,5 @@ async function refreshHub() {
     useMesh.setState({ currentLink });
   }
   const failed = [list, prov, settings, link].find((r) => r.status === "rejected");
-  if (failed?.status === "rejected") toast(messageOf(failed.reason), "alert");
+  if (failed?.status === "rejected") reportError(failed.reason);
 }

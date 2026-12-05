@@ -42,9 +42,9 @@ impl FileSystem for LocalFileSystem {
             Some(value) if !value.trim().is_empty() => PathBuf::from(value),
             _ => home_dir()?,
         };
-        let current = tokio::fs::canonicalize(&raw).await.map_err(|_| {
-            WorkspaceError::InvalidPath(format!("目录不存在: {}", display_path(&raw)))
-        })?;
+        let current = tokio::fs::canonicalize(&raw)
+            .await
+            .map_err(|_| WorkspaceError::NotFound(display_path(&raw)))?;
         let meta = tokio::fs::metadata(&current)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -93,9 +93,9 @@ impl FileSystem for LocalFileSystem {
     }
 
     async fn read_file(&self, path: &Path, max_bytes: usize) -> Result<String, WorkspaceError> {
-        let meta = tokio::fs::metadata(path).await.map_err(|_| {
-            WorkspaceError::InvalidPath(format!("文件不存在: {}", display_path(path)))
-        })?;
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| WorkspaceError::NotFound(display_path(path)))?;
         if !meta.is_file() {
             return Err(WorkspaceError::InvalidPath(format!(
                 "路径不是文件: {}",

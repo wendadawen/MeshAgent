@@ -116,6 +116,8 @@ export interface Toast {
   id: number;
   text: string;
   icon: ToastIcon;
+  /** 原始说明（错误提示可展开查看），没有时为空。 */
+  detail: string;
 }
 
 export type PanelTab = "files" | "git" | "bg" | string;

@@ -3,7 +3,7 @@
 // `state/` 与 `views/` 只允许依赖本接口，严禁直接导入 Tauri API 或原生 WebSocket；
 // 桌面端、移动端与未来网页端通过替换本接口的实现做到 100% 界面代码共用。
 
-import type { Command, EventEnvelope, Reply, ServerInfo } from "../protocol";
+import type { Command, ErrorPayload, EventEnvelope, Reply, ServerInfo } from "../protocol";
 
 /** 本 Link 保存的 Hub（凭证只留在原生层，界面拿不到）。 */
 export interface HubEntry {
@@ -12,9 +12,9 @@ export interface HubEntry {
   lanUrls: string[];
 }
 
-/** Hub 连接状态快照。 */
+/** Hub 连接状态快照（`reason` 为 Hub 拒绝连接的原因，如凭证已被撤销；主动断开时为 null）。 */
 export type HubConnectionState =
-  | { state: "disconnected" }
+  | { state: "disconnected"; reason: ErrorPayload | null }
   | { state: "connecting" }
   | {
       state: "connected";
@@ -22,7 +22,7 @@ export type HubConnectionState =
       latestSeq: number;
       latencyMs: number | null;
     }
-  | { state: "reconnecting"; attempt: number; lastError: string };
+  | { state: "reconnecting"; attempt: number };
 
 /** 桥接层推送给状态层的统一事件。 */
 export type BridgeEvent =
@@ -43,7 +43,7 @@ export interface BridgeCapabilities {
   canNativeNotify: boolean;
 }
 
-/** 前端唯一允许调用的通信契约。 */
+/** 前端唯一允许调用的通信契约。所有方法失败时一律以 `ErrorPayload` 拒绝。 */
 export interface ClientBridge {
   readonly capabilities: BridgeCapabilities;
   /** 本 Link 保存的 Hub（按添加顺序）。 */

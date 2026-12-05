@@ -43,5 +43,5 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ts-rs = { version = "10", features = ["serde-compat"] }
+ts-rs = { version = "10", features = ["serde-compat", "no-serde-warnings"] }
 uuid = { version = "1", features = ["v4", "serde"] }

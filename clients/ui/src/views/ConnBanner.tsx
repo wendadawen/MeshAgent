@@ -1,7 +1,8 @@
-// 连接横幅：同机 Hub 停止时提供启动入口，断线时显示重连进度。
+// 连接横幅：同机 Hub 停止时提供启动入口，Hub 拒绝连接时说明原因，断线时显示重连进度。
 
 import { Icon } from "../components/Icon";
 import { Button } from "../components/controls";
+import { errorText } from "../state/errors";
 import { startHub } from "../state/hubActions";
 import { useHubStatus } from "../state/selectors";
 import { useMesh } from "../state/store";
@@ -21,6 +22,14 @@ export function ConnBanner() {
         <Button size="xs" variant="primary" onClick={() => void startHub()}>
           启动
         </Button>
+      </div>
+    );
+  }
+  if (connection.state === "disconnected" && connection.reason) {
+    return (
+      <div className={styles.conn}>
+        <Icon name="alert" size={13} />
+        无法连接 {hubName}：{errorText(connection.reason)}
       </div>
     );
   }

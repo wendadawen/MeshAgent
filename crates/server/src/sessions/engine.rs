@@ -7,7 +7,7 @@ use mesh_protocol::{Event, EventEnvelope, Session};
 use mesh_providers::ProviderRegistry;
 use tokio::sync::broadcast;
 
-use crate::sessions::manager::SessionError;
+use crate::sessions::SessionError;
 use crate::storage::{Store, StoreError};
 
 /// 会话引擎在各子模块之间传递的只读依赖。
@@ -21,7 +21,10 @@ pub(super) struct Engine {
 
 impl Engine {
     /// 为无项目会话分配并确保独立沙箱目录 `~/.meshagent/sessions/<id>/workspace/` 存在。
-    pub(super) async fn resolve_working_dir(&self, session: &Session) -> Result<PathBuf, SessionError> {
+    pub(super) async fn resolve_working_dir(
+        &self,
+        session: &Session,
+    ) -> Result<PathBuf, SessionError> {
         if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
             return Ok(PathBuf::from(cwd));
         }

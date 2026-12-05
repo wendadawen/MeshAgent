@@ -1,8 +1,13 @@
 // 浏览器模拟桥的 Hub 侧：本 Link 保存的 Hub、同机 Hub 启停、首次配对、Link 管理与 Hub 设置。
 // 初始状态模拟全新安装：本 Link 还没有 Hub，同机 Hub 正在等待首次配对。
 
-import type { Command, HubSettings, LinkInfo, LinkLevel, Reply, ServerInfo } from "../protocol";
+import type { Command, ErrorCode, ErrorPayload, HubSettings, LinkInfo, LinkLevel, Reply, ServerInfo } from "../protocol";
 import type { HubEntry, LocalHubStatus } from "./interface";
+
+/** 模拟桥与真实通信桥一样，失败时以错误载荷拒绝。 */
+export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
+  return { code, detail };
+}
 
 export const MOCK_HUB_ID = "mock-hub";
 const FIRST_CODE = "ma1-mock-first";
@@ -35,9 +40,9 @@ export function createMockHub(onRunningChange: () => void): MockHub {
   };
 
   function pairHub(code: string): HubEntry {
-    if (!running) throw new Error("Hub 未运行");
+    if (!running) throw mockError("transport", "无法连接 ws://127.0.0.1:39771/ws");
     const first = code === FIRST_CODE;
-    if ((first && firstCodeUsed) || !code.startsWith("ma1-")) throw new Error("配对码无效");
+    if ((first && firstCodeUsed) || !code.startsWith("ma1-")) throw mockError("pairing_code_invalid");
     firstCodeUsed ||= first;
     const level: LinkLevel = first ? "admin" : "write";
     const now = Date.now();
@@ -62,7 +67,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
         return { type: "links", links: [...links] };
       case "current_link": {
         const link = self();
-        if (!link) throw new Error("当前 Link 凭证已被撤销");
+        if (!link) throw mockError("unauthorized");
         return { type: "link", ...link };
       }
       case "rename_current_link":
@@ -72,7 +77,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
         return { type: "pairing_code", code: `ma1-${Math.random().toString(36).slice(2, 10)}`, expires_at: Math.floor(Date.now() / 1000) + 600 };
       case "revoke_link": {
         const admins = links.filter((link) => link.level === "admin");
-        if (admins.length === 1 && admins[0]?.id === command.link_id) throw new Error("最后一个管理员 Link 不能被踢下线");
+        if (admins.length === 1 && admins[0]?.id === command.link_id) throw mockError("last_admin");
         links = links.filter((link) => link.id !== command.link_id);
         return { type: "ok" };
       }

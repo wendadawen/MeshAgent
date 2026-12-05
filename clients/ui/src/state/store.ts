@@ -63,7 +63,7 @@ export type Dialog =
 export const useMesh = create<MeshState>()(() => ({
   hubs: [],
   hubId: null,
-  connection: { state: "disconnected" },
+  connection: { state: "disconnected", reason: null },
   hubName: "Hub",
   idleMinutes: null,
   localHub: { supported: false, running: false, pairingCode: null },
@@ -93,10 +93,15 @@ const TOAST_MS = 2000;
 const TOAST_MAX = 3;
 let toastSeq = 0;
 
-export function toast(text: string, icon: ToastIcon = "check") {
+/** 弹出提示；带原始说明的提示可展开查看，且不自动消失，需手动关闭。 */
+export function toast(text: string, icon: ToastIcon = "check", detail = "") {
   const id = (toastSeq += 1);
-  useMesh.setState((s) => ({ toasts: [...s.toasts, { id, text, icon }].slice(-TOAST_MAX) }));
-  window.setTimeout(() => useMesh.setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), TOAST_MS);
+  useMesh.setState((s) => ({ toasts: [...s.toasts, { id, text, icon, detail }].slice(-TOAST_MAX) }));
+  if (!detail) window.setTimeout(() => dismissToast(id), TOAST_MS);
+}
+
+export function dismissToast(id: number) {
+  useMesh.setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
 }
 
 export function sortSessions(list: Session[]): Session[] {

@@ -5,7 +5,9 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use mesh_protocol::{Command, EventEnvelope, NoticeLevel, Reply, ServerInfo};
+use mesh_protocol::{
+    Command, ErrorCode, ErrorPayload, EventEnvelope, NoticeLevel, Reply, ServerInfo,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -13,22 +15,36 @@ use tokio::sync::broadcast;
 /// 连接引擎统一错误。
 #[derive(Debug, Error)]
 pub enum ConnectorError {
-    #[error("未找到该 Hub")]
+    #[error("未找到该 Hub: {0}")]
     HubNotFound(String),
-    #[error("Hub 未连接")]
+    #[error("Hub 未连接: {0}")]
     Disconnected(String),
-    #[error("鉴权失败: {0}")]
-    Auth(String),
     #[error("请求超时: {0}")]
     Timeout(String),
-    #[error("服务端返回错误 [{code}]: {message}")]
-    Remote { code: String, message: String },
+    #[error("Hub 返回错误: {0}")]
+    Remote(ErrorPayload),
     #[error("传输异常: {0}")]
     Transport(String),
     #[error("配对码无效: {0}")]
     InvalidPairingCode(String),
-    #[error("Hub 列表保存失败: {0}")]
+    #[error("Hub 列表读写失败: {0}")]
     Store(String),
+}
+
+impl From<ConnectorError> for ErrorPayload {
+    fn from(error: ConnectorError) -> Self {
+        match error {
+            ConnectorError::HubNotFound(_) => ErrorCode::HubNotFound.into(),
+            ConnectorError::Disconnected(_) => ErrorCode::Disconnected.into(),
+            ConnectorError::Timeout(_) => ErrorCode::Timeout.into(),
+            ConnectorError::Remote(payload) => payload,
+            ConnectorError::Transport(detail) => Self::new(ErrorCode::Transport, detail),
+            ConnectorError::InvalidPairingCode(detail) => {
+                Self::new(ErrorCode::PairingCodeInvalid, detail)
+            }
+            ConnectorError::Store(detail) => Self::new(ErrorCode::HubStore, detail),
+        }
+    }
 }
 
 /// 单台 Hub 的连接配置。
@@ -48,7 +64,10 @@ pub struct HubConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ConnectionState {
-    Disconnected,
+    /// 未连接；`reason` 为 Hub 拒绝连接的原因（如凭证已被撤销），主动断开时为空。
+    Disconnected {
+        reason: Option<ErrorPayload>,
+    },
     Connecting,
     Connected {
         server: ServerInfo,
@@ -57,7 +76,6 @@ pub enum ConnectionState {
     },
     Reconnecting {
         attempt: u32,
-        last_error: String,
     },
 }
 

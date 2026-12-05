@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::command::{Command, RpcResult};
+use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::ServerInfo;
 
 /// 当前通信协议版本号。
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// 客户端发往服务端的帧。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -50,8 +51,8 @@ pub enum ServerFrame {
         latest_seq: u64,
         link_id: Option<String>,
     },
-    /// 鉴权或协议版本不兼容错误。
-    AuthError { message: String },
+    /// Hub 拒绝或终止本连接（凭证失效、协议版本不一致等），随后关闭连接。
+    Rejected { error: ErrorPayload },
     /// 对指定 `Request.id` 的响应。
     Response {
         #[ts(type = "number")]

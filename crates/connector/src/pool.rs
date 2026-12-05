@@ -66,14 +66,18 @@ impl HubPool {
         };
         let reply = self.send_command(&probe_id, redeem).await;
         self.stop_hub(&probe_id).await;
-        match reply? {
-            Reply::Paired { token, .. } => {
+        match reply {
+            Ok(Reply::Paired { token, .. }) => {
                 hub.token = Some(token);
                 Ok(hub)
             }
-            other => Err(ConnectorError::Transport(format!(
+            Ok(other) => Err(ConnectorError::Transport(format!(
                 "配对返回了意外结果: {other:?}"
             ))),
+            Err(ConnectorError::Disconnected(_) | ConnectorError::Timeout(_)) => Err(
+                ConnectorError::Transport(format!("无法连接 {}", hub.lan_urls.join("、"))),
+            ),
+            Err(err) => Err(err),
         }
     }
 
@@ -119,7 +123,7 @@ async fn wait_ready(
     let wait = state_rx.wait_for(|state| {
         matches!(
             state,
-            ConnectionState::Connected { .. } | ConnectionState::Disconnected
+            ConnectionState::Connected { .. } | ConnectionState::Disconnected { .. }
         )
     });
     let reached = tokio::time::timeout(limit, wait).await;
@@ -133,7 +137,10 @@ async fn wait_ready(
 fn ready_result(state: &ConnectionState, hub_id: &str) -> Option<Result<(), ConnectorError>> {
     match state {
         ConnectionState::Connected { .. } => Some(Ok(())),
-        ConnectionState::Disconnected => {
+        ConnectionState::Disconnected {
+            reason: Some(reason),
+        } => Some(Err(ConnectorError::Remote(reason.clone()))),
+        ConnectionState::Disconnected { reason: None } => {
             Some(Err(ConnectorError::Disconnected(hub_id.to_owned())))
         }
         _ => None,
@@ -212,8 +219,8 @@ mod tests {
     use std::time::Duration;
 
     use mesh_protocol::{
-        ClientFrame, Command, ErrorPayload, Event, EventEnvelope, PROTOCOL_VERSION, Reply,
-        RpcResult, ServerFrame, ServerInfo,
+        ClientFrame, Command, ErrorCode, Event, EventEnvelope, PROTOCOL_VERSION, Reply, RpcResult,
+        ServerFrame, ServerInfo,
     };
     use mesh_transport::{Channel, LanTransport, Transport};
     use tokio::sync::{mpsc, oneshot, watch};
@@ -406,7 +413,7 @@ mod tests {
                                     channel.as_ref(),
                                     &ServerFrame::Response {
                                         id,
-                                        result: RpcResult::Err(ErrorPayload::new("denied", "拒绝")),
+                                        result: RpcResult::Err(ErrorCode::Forbidden.into()),
                                     },
                                 )
                                 .await;
@@ -490,7 +497,7 @@ mod tests {
             .send_command("h1", Command::ServerInfo)
             .await
             .expect_err("远端错误");
-        assert!(matches!(denied, ConnectorError::Remote { ref code, .. } if code == "denied"));
+        assert!(matches!(denied, ConnectorError::Remote(ref e) if e.code == ErrorCode::Forbidden));
 
         let hello = timeout(Duration::from_secs(2), hello_rx.recv())
             .await
@@ -512,7 +519,10 @@ mod tests {
                         }
                     }
                     HubEvent::StateChanged {
-                        state: ConnectionState::Connected { latency_ms: None, .. },
+                        state:
+                            ConnectionState::Connected {
+                                latency_ms: None, ..
+                            },
                         ..
                     } => {
                         // 仅首次握手后允许一次 latency_ms=None 的 Connected，事件本身不应重复触发。
@@ -608,8 +618,8 @@ mod tests {
                     let _ = read_frame(channel.as_ref()).await;
                     write_frame(
                         channel.as_ref(),
-                        &ServerFrame::AuthError {
-                            message: "bad token".into(),
+                        &ServerFrame::Rejected {
+                            error: ErrorCode::Unauthorized.into(),
                         },
                     )
                     .await;
@@ -632,7 +642,7 @@ mod tests {
         timeout(Duration::from_secs(2), async {
             loop {
                 if let HubEvent::StateChanged {
-                    state: ConnectionState::Disconnected,
+                    state: ConnectionState::Disconnected { .. },
                     ..
                 } = next_event(&mut events).await
                 {
@@ -644,7 +654,7 @@ mod tests {
         .expect("应进入断开");
         assert!(matches!(
             pool.state("h2").await,
-            Some(ConnectionState::Disconnected)
+            Some(ConnectionState::Disconnected { reason: Some(ref e) }) if e.code == ErrorCode::Unauthorized
         ));
         timeout(Duration::from_secs(1), count_rx.recv())
             .await

@@ -5,9 +5,10 @@ use std::sync::Arc;
 use mesh_protocol::{Event, PermissionMode, ProviderKind, Session, SessionStatus, SlashCommand};
 use uuid::Uuid;
 
+use crate::sessions::SessionError;
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, normalize_restarted};
-use crate::sessions::manager::{SessionError, SessionManager};
+use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{DEFAULT_TITLE, begin_compact, reset_context};
 
 pub(super) struct CreateParams {
@@ -21,7 +22,10 @@ pub(super) struct CreateParams {
 }
 
 impl SessionManager {
-    pub(super) async fn insert_session(&self, params: CreateParams) -> Result<Session, SessionError> {
+    pub(super) async fn insert_session(
+        &self,
+        params: CreateParams,
+    ) -> Result<Session, SessionError> {
         let cwd = params
             .cwd
             .as_deref()
@@ -33,7 +37,7 @@ impl SessionManager {
                 .await
                 .is_ok_and(|meta| meta.is_dir())
         {
-            return Err(SessionError::InvalidInput(format!("工作目录不存在: {dir}")));
+            return Err(SessionError::PathNotFound(dir.clone()));
         }
         let driver = self.engine.providers.get(params.provider).ok_or_else(|| {
             SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
@@ -347,10 +351,10 @@ impl SessionManager {
         {
             let state = live.inner.lock().await;
             if state.session.archived {
-                return Err(SessionError::InvalidInput("会话已归档".into()));
+                return Err(SessionError::Archived);
             }
             if is_busy(state.session.status) {
-                return Err(SessionError::InvalidInput("会话正忙，请等本轮完成后再压缩".into()));
+                return Err(SessionError::Busy);
             }
         }
         live.ensure_driver(&self.engine).await?;

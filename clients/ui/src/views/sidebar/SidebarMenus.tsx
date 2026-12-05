@@ -5,11 +5,11 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { Button, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
+import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
-import { messageOf } from "../../state/connection";
 import { loadPending, notYet } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
-import { toast, useMesh } from "../../state/store";
+import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
@@ -98,7 +98,7 @@ function InboxPopover(props: { version: string; onOpen: (sessionId: string) => v
       .then((list) => {
         if (!stale) setItems(list);
       })
-      .catch((err: unknown) => toast(messageOf(err), "alert"));
+      .catch(reportError);
     return () => {
       stale = true;
     };
