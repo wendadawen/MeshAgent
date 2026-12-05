@@ -169,6 +169,11 @@
   cursor: pointer;
 }
 
+.sel:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .selWide {
   flex: 1;
   min-width: 0;

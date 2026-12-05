@@ -1,10 +1,9 @@
-// 设置页：左侧导航（本 Link / Hub · 名称 / 关于）+ 右侧内容；窄屏为导航与内容两级页面。
+// 设置页：左侧导航（Link / Hub / 关于）+ 右侧内容；窄屏为导航与内容两级页面。
 
 import { useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { refreshDevices } from "../../state/hubActions";
-import { useMesh } from "../../state/store";
 import { setNarrowView } from "../../state/ui";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HostPage, LinksPage, NetworkPage } from "./HubPages";
@@ -32,7 +31,6 @@ const TITLES = Object.fromEntries([...LINK_PAGES, ...HUB_PAGES, ["about", "关�
 export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const [page, setPage] = useState<Page | null>(props.narrow ? null : "general");
   const [agent, setAgent] = useState<string | null>(null);
-  const hubName = useMesh((s) => s.hubName);
   const current: Page = page ?? "general";
   const showContent = !props.narrow || page !== null;
 
@@ -96,9 +94,9 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
       </header>
       <div className={props.narrow && page ? `${styles.body} ${styles.sub}` : styles.body}>
         <nav className={styles.nav}>
-          <div className={styles.navHead}>本 Link</div>
+          <div className={styles.navHead}>Link</div>
           {LINK_PAGES.map(navButton)}
-          <div className={styles.navHead}>Hub · {hubName}</div>
+          <div className={styles.navHead}>Hub</div>
           {HUB_PAGES.map(navButton)}
           <div className={styles.navSep} />
           {navButton(["about", "关于", "info"])}

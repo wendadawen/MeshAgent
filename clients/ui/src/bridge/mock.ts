@@ -1,6 +1,6 @@
 // 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、清空、自动标题）模拟四家 Agent。
 
-import type { Command, DeviceInfo, Event, EventEnvelope, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
+import type { Command, DeviceInfo, Event, EventEnvelope, HubSettings, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
 import type { BridgeEvent, ClientBridge, HostConnectionState } from "./interface";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
 
@@ -21,6 +21,7 @@ export function createMockBridge(): ClientBridge {
   let devices: DeviceInfo[] = [{ id: "d1", name: "MacBook Pro（本机）", level: "admin", paired_at: Date.now() - 86_400_000, last_seen_at: Date.now() }];
   let seq = 0;
   let daemon = true;
+  let hub: HubSettings = { name: SERVER.name, idle_minutes: 15 };
   let connected = false;
 
   const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
@@ -152,6 +153,11 @@ export function createMockBridge(): ClientBridge {
 
   function answer(command: Command): Reply {
     switch (command.type) {
+      case "get_hub_settings":
+        return { type: "hub_settings", ...hub };
+      case "update_hub_settings":
+        hub = { name: command.name?.trim() || hub.name, idle_minutes: command.idle_minutes ?? hub.idle_minutes };
+        return { type: "hub_settings", ...hub };
       case "list_providers":
         return { type: "providers", providers: PROVIDERS };
       case "list_sessions":

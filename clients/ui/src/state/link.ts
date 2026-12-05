@@ -119,13 +119,15 @@ function onConnection(next: HostConnectionState) {
   if (prev !== "connected") void refreshHub();
 }
 
-/** 连上 Hub 后拉取会话列表与厂商信息。 */
+/** 连上 Hub 后拉取会话列表、厂商信息与 Hub 设置。 */
 async function refreshHub() {
   try {
-    const [list, prov] = await Promise.all([
+    const [list, prov, settings] = await Promise.all([
       invoke({ type: "list_sessions", include_archived: true, query: null }),
       invoke({ type: "list_providers" }),
+      invoke({ type: "get_hub_settings" }),
     ]);
+    if (settings.type === "hub_settings") useMesh.setState({ hubName: settings.name, idleMinutes: settings.idle_minutes });
     if (list.type === "sessions") {
       const sessions = sortSessions(list.sessions);
       useMesh.setState((s) => ({

@@ -1,10 +1,10 @@
 // 对话顶栏：返回 / 展开侧栏、可改名标题、路径、上下文胶囊（会话信息弹层）与工作区开关。
 
 import { useCallback, useRef, useState } from "react";
+import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
-import { isPlainEnter } from "../../components/keys";
 import { rename } from "../../state/actions";
 import { limit, sessionDir, tailPath, tokens } from "../../state/format";
 import { useMesh } from "../../state/store";
@@ -26,8 +26,6 @@ export function contextPercent(session: Session): number | null {
 
 export function TopBar(props: { session: Session; narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const { session } = props;
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
   const [infoOpen, setInfoOpen] = useState(false);
   const infoRef = useRef<HTMLDivElement>(null);
   const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
@@ -35,12 +33,6 @@ export function TopBar(props: { session: Session; narrow: boolean; collapsed: bo
   useDismiss(infoRef, infoOpen, closeInfo);
   const dir = sessionDir(session);
   const pct = contextPercent(session);
-
-  const commit = () => {
-    setEditing(false);
-    const next = draft.trim();
-    if (next && next !== session.title) void rename(session.id, next);
-  };
 
   return (
     <header className={styles.top}>
@@ -55,30 +47,12 @@ export function TopBar(props: { session: Session; narrow: boolean; collapsed: bo
       ) : null}
 
       <div className={styles.titleWrap}>
-        {editing ? (
-          <input
-            className={styles.titleInput}
-            value={draft}
-            autoFocus
-            onFocus={(e) => e.target.select()}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={commit}
-            onKeyDown={(e) => {
-              if (isPlainEnter(e)) commit();
-              if (e.key === "Escape") setEditing(false);
-            }}
-          />
-        ) : (
-          <span
-            className={styles.title}
-            onClick={() => {
-              setDraft(session.title);
-              setEditing(true);
-            }}
-          >
-            {session.title}
-          </span>
-        )}
+        <EditableText
+          value={session.title}
+          onCommit={(next) => void rename(session.id, next)}
+          className={styles.title}
+          inputClassName={styles.titleInput}
+        />
         <button type="button" className={styles.path} title={dir} onClick={() => copyText(dir, "已复制路径")}>
           {tailPath(dir, 3)}
         </button>

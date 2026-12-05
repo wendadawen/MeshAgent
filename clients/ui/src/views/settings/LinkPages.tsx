@@ -82,7 +82,7 @@ export function HubsPage() {
           icon={<Icon name="monitor" size={18} className={styles.rowIco} />}
           label={
             <>
-              {online ? connection.server.name : hubName}
+              {hubName}
               <Tag accent>当前</Tag>
             </>
           }

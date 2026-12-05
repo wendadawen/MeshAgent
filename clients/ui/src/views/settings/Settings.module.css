@@ -168,6 +168,46 @@
   font-weight: 500;
 }
 
+.hint {
+  position: relative;
+  display: inline-flex;
+  border-radius: var(--radius-full);
+  color: var(--color-text-4);
+  cursor: help;
+}
+
+.hint:hover,
+.hint:focus-visible {
+  color: var(--color-text-2);
+}
+
+.tip {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 8px);
+  z-index: var(--z-popover);
+  width: max-content;
+  max-width: 240px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--color-text-2);
+  white-space: normal;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity 0.12s;
+}
+
+.hint:hover .tip,
+.hint:focus .tip {
+  opacity: 1;
+}
+
 .rowText small {
   display: block;
   margin-top: 1px;
@@ -217,6 +257,37 @@
   align-items: center;
   gap: 12px;
   padding: 16px 14px;
+}
+
+.hubName {
+  min-width: 0;
+  margin-left: -6px;
+  padding: 1px 6px;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-body);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editable {
+  cursor: text;
+}
+
+.editable:hover {
+  background: var(--color-hover);
+}
+
+.hubNameInput {
+  width: min(280px, 100%);
+  margin-left: -6px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
+  font-size: var(--fs-body);
+  font-weight: 600;
 }
 
 .pair {
