@@ -19,15 +19,16 @@ export function IconButton(
   return <button type={type} className={cx(styles.ib, styles[`ib-${size}`], active && styles.ibOn, className)} {...rest} />;
 }
 
-export function Switch(props: { on: boolean; onChange: (on: boolean) => void; label?: string }) {
+export function Switch(props: { on: boolean; onChange?: (on: boolean) => void; label?: string; disabled?: boolean }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={props.on}
       aria-label={props.label}
+      disabled={props.disabled}
       className={cx(styles.sw, props.on && styles.swOn)}
-      onClick={() => props.onChange(!props.on)}
+      onClick={() => props.onChange?.(!props.on)}
     />
   );
 }
@@ -57,7 +58,7 @@ export function Segmented<T extends string>(props: {
 
 export function Select(props: {
   value: string;
-  onChange: (value: string) => void;
+  onChange?: (value: string) => void;
   groups: { label?: string; options: { value: string; label: string }[] }[];
   title?: string;
   wide?: boolean;
@@ -75,7 +76,7 @@ export function Select(props: {
       value={props.value}
       title={props.title}
       disabled={props.disabled}
-      onChange={(e) => props.onChange(e.target.value)}
+      onChange={(e) => props.onChange?.(e.target.value)}
     >
       {props.groups.map((g, i) =>
         g.label ? (
@@ -97,6 +98,11 @@ export function TextInput(props: InputHTMLAttributes<HTMLInputElement> & { grow?
 
 export function Tag(props: { children: ReactNode; accent?: boolean }) {
   return <span className={cx(styles.tag, props.accent && styles.tagAccent)}>{props.children}</span>;
+}
+
+/** 尚未上线的功能：控件置灰，旁边用它标注所属期数。 */
+export function PhaseTag(props: { phase: number }) {
+  return <Tag>第 {props.phase} 期</Tag>;
 }
 
 export type DotTone = "idle" | "running" | "waiting" | "unread" | "error" | "queued" | "online" | "relay" | "warn" | "offline";

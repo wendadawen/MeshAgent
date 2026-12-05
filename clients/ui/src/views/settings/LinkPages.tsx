@@ -2,8 +2,8 @@
 
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Segmented, Switch, Tag } from "../../components/controls";
-import { forgetHub, notYet, renameCurrentLink } from "../../state/hubActions";
+import { Button, IconButton, PhaseTag, Segmented, Switch, Tag } from "../../components/controls";
+import { forgetHub, renameCurrentLink } from "../../state/hubActions";
 import { usePrefs, type SendKey, type ThemePref } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -72,7 +72,8 @@ export function NotifyPage() {
     <Card>
       {rows.map(([label, on]) => (
         <Row key={label} label={label}>
-          <Switch on={on} label={label} onChange={() => notYet(2)} />
+          <PhaseTag phase={2} />
+          <Switch on={on} label={label} disabled />
         </Row>
       ))}
     </Card>
@@ -112,7 +113,8 @@ export function HubsPage() {
             />
           ) : (
             <Row key={hub.hubId} icon={<Icon name="monitor" size={18} className={styles.rowIco} />} label={hub.name} sub="未连接">
-              <Button size="xs" onClick={() => notYet(2)}>
+              <PhaseTag phase={2} />
+              <Button size="xs" disabled>
                 切换
               </Button>
               <IconButton title="移除" onClick={() => void forgetHub(hub.hubId)}>

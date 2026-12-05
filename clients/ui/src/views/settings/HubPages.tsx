@@ -3,10 +3,10 @@
 import { useEffect, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Segmented, Select, StatusDot, Switch, Tag, TextInput } from "../../components/controls";
+import { Button, IconButton, PhaseTag, Segmented, Select, StatusDot, Switch, Tag, TextInput } from "../../components/controls";
 import { capabilities } from "../../state/connection";
 import { relAgo } from "../../state/format";
-import { createPairingCode, notYet, revokeLink, startHub, stopHub, updateHubSettings } from "../../state/hubActions";
+import { createPairingCode, revokeLink, startHub, stopHub, updateHubSettings } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { LinkLevel } from "../../state/types";
@@ -82,12 +82,14 @@ export function HubServicePage() {
           />
         </Row>
         <Row label="数据目录" sub="~/.meshagent" mono>
-          <Button size="xs" onClick={() => notYet(5)}>
+          <PhaseTag phase={5} />
+          <Button size="xs" disabled>
             打开
           </Button>
         </Row>
         <Row label="日志" sub="~/.meshagent/server.log" mono>
-          <Button size="xs" onClick={() => notYet(5)}>
+          <PhaseTag phase={5} />
+          <Button size="xs" disabled>
             打开
           </Button>
         </Row>
@@ -157,11 +159,8 @@ export function LinksPage() {
             }
             sub={`${LEVEL_LABEL[d.level]} · 最近在线 ${relAgo(d.last_seen_at, now)}`}
           >
-            <Select
-              value={d.level}
-              groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]}
-              onChange={() => notYet(2)}
-            />
+            <PhaseTag phase={2} />
+            <Select value={d.level} groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]} disabled />
             <Button size="xs" onClick={() => void revokeLink(d.id)}>
               踢下线
             </Button>
@@ -173,16 +172,17 @@ export function LinksPage() {
 }
 
 export function NetworkPage() {
-  const [proxyType, setProxyType] = useState("SOCKS5");
   return (
     <>
       <Group title="连接" />
       <Card>
         <Row label="局域网优先">
-          <Switch on label="局域网优先" onChange={() => notYet(2)} />
+          <PhaseTag phase={2} />
+          <Switch on label="局域网优先" disabled />
         </Row>
         <Row label="移动网络走中继">
-          <Switch on={false} label="移动网络走中继" onChange={() => notYet(2)} />
+          <PhaseTag phase={2} />
+          <Switch on={false} label="移动网络走中继" disabled />
         </Row>
         <Row label="中继地址">
           <Value tone="off">未配置</Value>
@@ -192,10 +192,11 @@ export function NetworkPage() {
       <Card>
         <EmptyRow>暂无代理</EmptyRow>
         <div className={styles.row}>
-          <TextInput placeholder="名称" className={styles.nameInput} />
-          <Select value={proxyType} groups={[{ options: [{ value: "SOCKS5", label: "SOCKS5" }, { value: "HTTP", label: "HTTP" }] }]} onChange={setProxyType} />
-          <TextInput grow placeholder="host:port" />
-          <Button size="sm" onClick={() => notYet(3)}>
+          <TextInput placeholder="名称" className={styles.nameInput} disabled />
+          <Select value="SOCKS5" groups={[{ options: [{ value: "SOCKS5", label: "SOCKS5" }, { value: "HTTP", label: "HTTP" }] }]} disabled />
+          <TextInput grow placeholder="host:port" disabled />
+          <PhaseTag phase={3} />
+          <Button size="sm" disabled>
             添加
           </Button>
         </div>

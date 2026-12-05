@@ -2,10 +2,10 @@
 
 import { useState } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, TextInput } from "../../components/controls";
+import { Button, PhaseTag, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
-import { addHub, notYet } from "../../state/hubActions";
+import { addHub } from "../../state/hubActions";
 import { useSession } from "../../state/selectors";
 import { toast } from "../../state/store";
 import { closeDialog } from "../../state/ui";
@@ -16,7 +16,8 @@ export function RosterEditor() {
     <div className={styles.roster}>
       <div className={styles.rosterEmpty}>未配置，这个会话不会拉起子会话</div>
       <div className={styles.rosterFoot}>
-        <Button size="xs" onClick={() => notYet(4)}>
+        <PhaseTag phase={4} />
+        <Button size="xs" disabled>
           <Icon name="plus" size={13} />
           添加
         </Button>
@@ -34,7 +35,7 @@ export function RosterDialog(props: { sessionId: string }) {
       footer={
         <>
           <Button onClick={closeDialog}>取消</Button>
-          <Button variant="primary" onClick={() => notYet(4)}>
+          <Button variant="primary" disabled>
             保存
           </Button>
         </>

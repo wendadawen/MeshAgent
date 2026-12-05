@@ -2,12 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, StatusDot, type DotTone } from "../../components/controls";
+import { Button, PhaseTag, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
-import { loadPending, notYet } from "../../state/hubActions";
+import { loadPending } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
@@ -41,16 +41,7 @@ export function HubMenu() {
             hub.hubId === current?.hubId ? (
               <MenuItem key={hub.hubId} icon="monitor" label={hubName} meta={meta} checked onClick={close} />
             ) : (
-              <MenuItem
-                key={hub.hubId}
-                icon="monitor"
-                label={hub.name}
-                meta="未连接"
-                onClick={() => {
-                  close();
-                  notYet(2);
-                }}
-              />
+              <MenuItem key={hub.hubId} icon="monitor" label={hub.name} meta={<PhaseTag phase={2} />} disabled />
             ),
           )}
           {hubs.length > 0 ? <MenuSep /> : null}
