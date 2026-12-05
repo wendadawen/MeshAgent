@@ -1,0 +1,246 @@
+//! 按用户文本标记推进一轮模拟事件。
+
+use std::sync::atomic::Ordering;
+
+use mesh_protocol::{ApprovalDecision, PermissionMode};
+use tokio::sync::oneshot;
+
+use super::{CONTEXT_LIMIT, Outcome, SLOW_TURN_BOUND, Shared, TURN_OVERHEAD, TurnCtrl};
+use crate::traits::DriverEvent;
+
+pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome {
+    if ctrl.cancel.load(Ordering::SeqCst) {
+        return Outcome::Interrupted;
+    }
+    if text.contains("[slow]") {
+        return slow_turn(shared, ctrl, text).await;
+    }
+    let permission = *shared.permission.lock().await;
+    if text.contains("[need_approval]")
+        || (permission == PermissionMode::Ask && text.contains("[tool]"))
+    {
+        return approval_turn(shared, ctrl, text).await;
+    }
+    normal_turn(shared, text).await
+}
+
+async fn slow_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome {
+    let marker = marker(shared).await;
+    if !send(
+        shared,
+        DriverEvent::ThinkingDelta {
+            text: "正在思考".into(),
+        },
+    ) {
+        return Outcome::Closed;
+    }
+    if !send(
+        shared,
+        DriverEvent::TextDelta {
+            text: format!("{marker}{text}"),
+        },
+    ) {
+        return Outcome::Closed;
+    }
+    tokio::select! {
+        biased;
+        _ = until_cancelled(ctrl) => Outcome::Interrupted,
+        _ = tokio::time::sleep(SLOW_TURN_BOUND) => Outcome::Done,
+    }
+}
+
+async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome {
+    let (tx, rx) = oneshot::channel();
+    let approval_id = format!("appr-{}", uuid::Uuid::new_v4());
+    let summary = summarize(text);
+    *shared.approval.lock().await = Some((approval_id.clone(), tx));
+    let requested = DriverEvent::ApprovalRequested {
+        approval_id,
+        tool_name: "shell".into(),
+        summary: summary.clone(),
+        detail: Some(text.to_string()),
+    };
+    if !send(shared, requested) {
+        return Outcome::Closed;
+    }
+    let decision = wait_decision(ctrl, rx).await;
+    match decision {
+        None => Outcome::Interrupted,
+        Some(ApprovalDecision::Deny) => {
+            let marker = marker(shared).await;
+            if send(
+                shared,
+                DriverEvent::TextDelta {
+                    text: format!("{marker}已拒绝"),
+                },
+            ) {
+                Outcome::Done
+            } else {
+                Outcome::Closed
+            }
+        }
+        Some(ApprovalDecision::Allow) => {
+            let marker = marker(shared).await;
+            let call_id = "mock-shell".to_string();
+            let steps = [
+                DriverEvent::ToolStarted {
+                    call_id: call_id.clone(),
+                    name: "shell".into(),
+                    input_summary: summary,
+                },
+                DriverEvent::ToolFinished {
+                    call_id,
+                    ok: true,
+                    output_summary: "已允许".into(),
+                },
+                DriverEvent::TextDelta {
+                    text: format!("{marker}已允许"),
+                },
+            ];
+            for event in steps {
+                if !send(shared, event) {
+                    return Outcome::Closed;
+                }
+            }
+            Outcome::Done
+        }
+    }
+}
+
+async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
+    let marker = marker(shared).await;
+    if !send(
+        shared,
+        DriverEvent::ThinkingDelta {
+            text: "正在思考".into(),
+        },
+    ) {
+        return Outcome::Closed;
+    }
+    for part in text_parts(&marker, text) {
+        if !send(shared, DriverEvent::TextDelta { text: part }) {
+            return Outcome::Closed;
+        }
+    }
+    let summary = truncate(text, 80);
+    let tools = [
+        DriverEvent::ToolStarted {
+            call_id: "mock-echo".into(),
+            name: "echo".into(),
+            input_summary: summary,
+        },
+        DriverEvent::ToolFinished {
+            call_id: "mock-echo".into(),
+            ok: true,
+            output_summary: "完成".into(),
+        },
+    ];
+    for event in tools {
+        if !send(shared, event) {
+            return Outcome::Closed;
+        }
+    }
+    let used = charge(shared, text).await;
+    if send(
+        shared,
+        DriverEvent::ContextUpdated {
+            used,
+            limit: Some(CONTEXT_LIMIT),
+        },
+    ) {
+        Outcome::Done
+    } else {
+        Outcome::Closed
+    }
+}
+
+async fn marker(shared: &Shared) -> String {
+    let model = shared.model.lock().await.clone();
+    format!("[model={model}] [ext={}] ", shared.external_id)
+}
+
+async fn charge(shared: &Shared, text: &str) -> u64 {
+    let mut used = shared.used.lock().await;
+    let add = (text.chars().count() as u64).saturating_add(TURN_OVERHEAD);
+    *used = used.saturating_add(add).min(CONTEXT_LIMIT);
+    *used
+}
+
+fn send(shared: &Shared, event: DriverEvent) -> bool {
+    shared.events.send(event).is_ok()
+}
+
+fn text_parts(marker: &str, text: &str) -> Vec<String> {
+    let mut parts = vec![marker.to_string()];
+    if text.is_empty() {
+        return parts;
+    }
+    let count = text.chars().count();
+    let mid = count / 2;
+    let mut first = String::new();
+    let mut second = String::new();
+    for (index, ch) in text.chars().enumerate() {
+        if mid == 0 || index < mid {
+            first.push(ch);
+        } else {
+            second.push(ch);
+        }
+    }
+    parts.push(first);
+    if !second.is_empty() {
+        parts.push(second);
+    }
+    parts
+}
+
+fn summarize(text: &str) -> String {
+    format!("请求执行 shell：{}", truncate(text, 80))
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+async fn wait_decision(
+    ctrl: &TurnCtrl,
+    mut rx: oneshot::Receiver<ApprovalDecision>,
+) -> Option<ApprovalDecision> {
+    loop {
+        if ctrl.cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        let notified = ctrl.notify.notified();
+        tokio::pin!(notified);
+        if ctrl.cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => {
+                if ctrl.cancel.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+            decision = &mut rx => return decision.ok(),
+        }
+    }
+}
+
+async fn until_cancelled(ctrl: &TurnCtrl) {
+    loop {
+        if ctrl.cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = ctrl.notify.notified();
+        tokio::pin!(notified);
+        if ctrl.cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
