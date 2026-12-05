@@ -66,21 +66,25 @@ impl SessionDriver for CursorDriver {
                 "未找到 Cursor CLI（agent 或 cursor-agent），可设置 MESH_CURSOR_BIN".into(),
             )
         })?;
-        let external_id = match spec.external_id.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => id.to_string(),
-            None => cli::create_chat(&bin, &spec.cwd, &spec.env).await?,
-        };
+        let external_id = spec
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let model = if spec.model.is_empty() {
             "grok-4.7-medium".to_string()
         } else {
             spec.model
         };
         let (events, rx) = mpsc::unbounded_channel();
-        events
-            .send(DriverEvent::ExternalId {
-                external_id: external_id.clone(),
-            })
-            .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
+        if let Some(id) = &external_id {
+            events
+                .send(DriverEvent::ExternalId {
+                    external_id: id.clone(),
+                })
+                .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
+        }
         let state = turn::CursorState::new(
             bin,
             spec.cwd,

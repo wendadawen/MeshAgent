@@ -1,17 +1,36 @@
-// 消息流：思考与工具默认折叠，历史条目记忆化避免流式吐字时全量重渲。
+// 消息流：流式阶段自适应平滑吐字、思考过程实时可见并在正文出现后自动收起。
 
 import { memo, useEffect, useRef } from "react";
 import { Button } from "../components/Button";
 import { MarkdownView } from "../components/MarkdownView";
 import type { TimelineEntry } from "../state/types";
+import { useSmoothText } from "../state/useSmoothText";
 import styles from "./MessageStream.module.css";
+
+type AssistantEntryData = Extract<TimelineEntry, { kind: "assistant" }>;
 
 export function MessageStream(props: {
   entries: TimelineEntry[];
   onDecide: (approvalId: string, decision: "allow" | "deny") => Promise<void> | void;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+
+  useEffect(() => {
+    const inner = content.current;
+    if (!inner) return;
+    const syncScroll = () => {
+      const node = box.current;
+      if (node && stick.current) {
+        node.scrollTop = node.scrollHeight;
+      }
+    };
+    const observer = new ResizeObserver(syncScroll);
+    observer.observe(inner);
+    syncScroll();
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!stick.current) return;
@@ -35,10 +54,12 @@ export function MessageStream(props: {
         stick.current = distance < 64;
       }}
     >
-      {props.entries.length === 0 ? <p className={styles.empty}>还没有消息</p> : null}
-      {props.entries.map((entry) => (
-        <Entry key={entry.key} entry={entry} onDecide={props.onDecide} />
-      ))}
+      <div className={styles.inner} ref={content}>
+        {props.entries.length === 0 ? <p className={styles.empty}>还没有消息</p> : null}
+        {props.entries.map((entry) => (
+          <Entry key={entry.key} entry={entry} onDecide={props.onDecide} />
+        ))}
+      </div>
     </div>
   );
 }
@@ -72,31 +93,93 @@ const Entry = memo(
         </div>
       );
     }
-    return (
-      <article className={styles.assistant}>
-        {entry.thinking ? (
-          <details className={styles.fold}>
-            <summary>思考</summary>
-            <p>{entry.thinking}</p>
-          </details>
-        ) : null}
-        {entry.body ? <MarkdownView text={entry.body} /> : null}
-        {entry.tools.map((tool) => (
-          <details key={tool.callId} className={styles.fold}>
-            <summary>
-              {tool.ok === false ? "失败" : "工具"} · {tool.name}
-            </summary>
-            <p>{tool.inputSummary}</p>
-            {tool.outputSummary ? <p>{tool.outputSummary}</p> : null}
-          </details>
-        ))}
-        {entry.error ? <p className={styles.errorText}>{entry.error}</p> : null}
-        {entry.live ? <p className={styles.live}>生成中</p> : null}
-      </article>
-    );
+    return <AssistantEntry entry={entry} />;
   },
   (prev, next) => prev.onDecide === next.onDecide && sameEntry(prev.entry, next.entry),
 );
+
+function AssistantEntry(props: { entry: AssistantEntryData }) {
+  const { entry } = props;
+  const thinkingLive = entry.live && !entry.body;
+  const smoothBody = useSmoothText(entry.body, entry.live);
+
+  const runningTool = entry.tools.find((tool) => tool.ok === null);
+  const active = entry.live || smoothBody.animating;
+  const phaseLabel = resolvePhase(entry, Boolean(runningTool), smoothBody.animating);
+
+  return (
+    <article className={styles.assistant}>
+      {entry.thinking ? (
+        thinkingLive ? (
+          <LiveThinking text={entry.thinking} />
+        ) : (
+          <details className={styles.fold}>
+            <summary>思考过程</summary>
+            <p className={styles.thinkingFull}>{entry.thinking}</p>
+          </details>
+        )
+      ) : null}
+
+      {entry.tools.map((tool) => (
+        <details key={tool.callId} className={styles.fold}>
+          <summary>
+            {tool.ok === null ? "执行中" : tool.ok ? "工具" : "失败"} · {tool.name}
+          </summary>
+          <p>{tool.inputSummary}</p>
+          {tool.outputSummary ? <p>{tool.outputSummary}</p> : null}
+        </details>
+      ))}
+
+      {smoothBody.text ? (
+        <div className={active ? styles.bodyStreaming : undefined}>
+          <MarkdownView text={smoothBody.text} />
+        </div>
+      ) : null}
+
+      {entry.error ? <p className={styles.errorText}>{entry.error}</p> : null}
+      {phaseLabel ? (
+        <p className={styles.live}>
+          <span className={styles.pulseDot} aria-hidden="true" />
+          <span>{phaseLabel}</span>
+        </p>
+      ) : null}
+    </article>
+  );
+}
+
+function LiveThinking(props: { text: string }) {
+  const smooth = useSmoothText(props.text, true);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const node = box.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [smooth.text]);
+
+  return (
+    <div className={styles.thinkingLive}>
+      <div className={styles.thinkingHeader}>
+        <span className={styles.pulseDot} aria-hidden="true" />
+        <span>思考中</span>
+      </div>
+      <div className={styles.thinkingScroll} ref={box}>
+        {smooth.text}
+      </div>
+    </div>
+  );
+}
+
+function resolvePhase(
+  entry: AssistantEntryData,
+  hasRunningTool: boolean,
+  bodyAnimating: boolean,
+): string | null {
+  if (!entry.live && !bodyAnimating) return null;
+  if (bodyAnimating || entry.body) return "输出中…";
+  if (hasRunningTool) return "正在执行工具…";
+  if (entry.thinking) return null;
+  return "正在连接模型…";
+}
 
 function sameEntry(a: TimelineEntry, b: TimelineEntry): boolean {
   if (a === b) return true;

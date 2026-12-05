@@ -9,7 +9,7 @@ use std::process::Stdio;
 use tokio::io::AsyncRead;
 use tokio::process::{Child, Command};
 
-use super::parse::{parse_chat_id, parse_models_output, pick_default_model};
+use super::parse::{parse_models_output, pick_default_model};
 
 pub(crate) use super::parse::strip_noise;
 use crate::traits::ProviderError;
@@ -86,31 +86,6 @@ pub(crate) async fn probe_cursor() -> ProviderInfo {
         default_model: pick_default_model(&models).or_else(|| Some("grok-4.7-medium".into())),
         models,
     }
-}
-
-pub(crate) async fn create_chat(
-    bin: &Path,
-    cwd: &Path,
-    env: &[(String, String)],
-) -> Result<String, ProviderError> {
-    let cwd_text = utf8_path(cwd)?;
-    let output = run_command(
-        bin,
-        &["create-chat", "--workspace", &cwd_text],
-        Some(cwd),
-        env,
-        COMMAND_TIMEOUT,
-    )
-    .await?;
-    if !output.success {
-        return Err(ProviderError::Process(format!(
-            "create-chat 失败: {}",
-            prefer_text(&output.stderr, &output.stdout)
-        )));
-    }
-    parse_chat_id(&output.stdout)
-        .or_else(|| parse_chat_id(&output.stderr))
-        .ok_or_else(|| ProviderError::Process("create-chat 未返回 chatId".into()))
 }
 
 pub(crate) async fn run_command(
@@ -229,19 +204,6 @@ fn augmented_path(extra: &[(String, String)]) -> Option<OsString> {
         parts.insert(0, local_bin);
     }
     std::env::join_paths(parts).ok()
-}
-
-fn prefer_text(primary: &str, fallback: &str) -> String {
-    let primary = primary.trim();
-    if !primary.is_empty() {
-        return truncate_chars(primary, 500);
-    }
-    let fallback = fallback.trim();
-    if fallback.is_empty() {
-        "无输出".into()
-    } else {
-        truncate_chars(fallback, 500)
-    }
 }
 
 fn first_line(raw: &str) -> Option<String> {

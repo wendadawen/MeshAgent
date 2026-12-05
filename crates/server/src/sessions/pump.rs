@@ -13,8 +13,8 @@ use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
 use crate::sessions::manager::SessionError;
 use crate::sessions::turn::{begin_turn, publish_session};
 
-/// 流式文字/思考增量合并窗口（~25 FPS），大幅降低 SQLite 写放大与前端 IPC 抖动。
-const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(40);
+/// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
+const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(20);
 /// 单批增量达到上限立即落盘，避免大块输出积压。
 const DELTA_FLUSH_BYTES: usize = 2048;
 
