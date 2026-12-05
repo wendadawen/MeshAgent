@@ -1,0 +1,85 @@
+// 左侧栏：Hub、新建会话、搜索、待处理、会话列表、已归档抽屉与设置入口。
+
+import { useMemo, useState } from "react";
+import { Icon } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
+import { archive, selectSession } from "../../state/actions";
+import { usePrefs } from "../../state/prefs";
+import { useMesh } from "../../state/store";
+import { openDialog, openSettings } from "../../state/ui";
+import { SessionList } from "./SessionList";
+import { SessionRow } from "./SessionRow";
+import { HubMenu, InboxMenu } from "./SidebarMenus";
+import styles from "./Sidebar.module.css";
+
+export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
+  const [query, setQuery] = useState("");
+  const [archOpen, setArchOpen] = useState(false);
+  const sessions = useMesh((s) => s.sessions);
+  const archived = useMemo(() => sessions.filter((x) => x.archived && !x.parent_id), [sessions]);
+  const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
+  const settingsOpen = useMesh((s) => s.mode === "settings");
+  const togglePin = usePrefs((s) => s.togglePin);
+
+  return (
+    <div className={styles.side}>
+      <div className={styles.top}>
+        <HubMenu />
+        <span className={styles.spacer} />
+        {props.narrow ? null : (
+          <IconButton title="收起侧栏" onClick={props.onCollapse}>
+            <Icon name="sidebar" size={15} />
+          </IconButton>
+        )}
+      </div>
+
+      <div className={styles.actions}>
+        <button type="button" className={styles.newBtn} onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}>
+          <Icon name="compose" size={15} />
+          新建会话
+        </button>
+        <label className={styles.search}>
+          <Icon name="search" size={14} />
+          <input value={query} placeholder="搜索会话" autoComplete="off" onChange={(e) => setQuery(e.target.value)} />
+        </label>
+        <InboxMenu />
+      </div>
+
+      <div className={styles.list}>
+        <SessionList query={query} />
+      </div>
+
+      {archived.length > 0 && !query.trim() ? (
+        <div className={styles.arch}>
+          <button type="button" className={styles.archHead} onClick={() => setArchOpen((v) => !v)}>
+            <Icon name={archOpen ? "chevD" : "chevR"} size={13} />
+            已归档
+            <span className={styles.archCount}>{archived.length}</span>
+          </button>
+          {archOpen
+            ? archived.map((s) => (
+                <SessionRow
+                  key={s.id}
+                  session={s}
+                  active={s.id === activeId}
+                  unread={false}
+                  pinned={false}
+                  runStartedAt={null}
+                  onSelect={() => selectSession(s.id)}
+                  onPin={() => togglePin(s.id)}
+                  onArchive={() => void archive(s.id, false)}
+                />
+              ))
+            : null}
+        </div>
+      ) : null}
+
+      <div className={styles.foot}>
+        <button type="button" className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn} onClick={openSettings}>
+          <Icon name="gear" size={16} />
+          设置
+        </button>
+      </div>
+    </div>
+  );
+}

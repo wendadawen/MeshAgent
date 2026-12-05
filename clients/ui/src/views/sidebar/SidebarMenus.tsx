@@ -1,0 +1,148 @@
+// 侧栏顶部的两个弹层入口：Hub 切换与全局「待处理」。
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Icon, VendorMark } from "../../components/Icon";
+import { Button, StatusDot, type DotTone } from "../../components/controls";
+import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
+import { answer, decide, selectSession } from "../../state/actions";
+import { relAgo } from "../../state/format";
+import { loadPending } from "../../state/hubActions";
+import { messageOf } from "../../state/link";
+import { toast, useMesh } from "../../state/store";
+import type { PendingItem } from "../../state/types";
+import { openDialog } from "../../state/ui";
+import { useDismiss, useNow } from "../hooks";
+import styles from "./Sidebar.module.css";
+
+export function HubMenu() {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const connection = useMesh((s) => s.connection);
+  const hubName = useMesh((s) => s.hubName);
+  const daemonRunning = useMesh((s) => s.daemon.running);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(ref, open, close);
+
+  const tone: DotTone = connection.state === "connected" ? "online" : connection.state === "disconnected" ? "offline" : "warn";
+  const name = connection.state === "connected" ? connection.server.name : connection.state === "disconnected" && !daemonRunning ? "Hub 服务已停止" : hubName;
+  const meta =
+    connection.state === "connected"
+      ? connection.latencyMs !== null
+        ? `局域网 · ${connection.latencyMs}ms`
+        : "局域网"
+      : connection.state === "reconnecting"
+        ? `重连第 ${connection.attempt} 次`
+        : "离线";
+
+  return (
+    <div className={styles.anchor} ref={ref}>
+      <button type="button" className={open ? `${styles.host} ${styles.hostOn}` : styles.host} onClick={() => setOpen((v) => !v)}>
+        <StatusDot tone={tone} />
+        <span className={styles.hostName}>{name}</span>
+        <Icon name="updown" size={13} className={styles.hostIco} />
+      </button>
+      {open ? (
+        <Popover placement="below-start">
+          <MenuTitle>Hub</MenuTitle>
+          <MenuItem icon="monitor" label={name} meta={meta} checked onClick={close} />
+          <MenuSep />
+          <MenuItem
+            icon="plus"
+            label="添加 Hub"
+            onClick={() => {
+              close();
+              openDialog({ kind: "addHub" });
+            }}
+          />
+        </Popover>
+      ) : null}
+    </div>
+  );
+}
+
+export function InboxMenu() {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const sessions = useMesh((s) => s.sessions);
+  const waiting = sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(ref, open, close);
+  if (waiting.length === 0) return null;
+  return (
+    <div className={styles.anchor} ref={ref}>
+      <button type="button" className={open ? `${styles.inbox} ${styles.inboxOn}` : styles.inbox} onClick={() => setOpen((v) => !v)}>
+        <Icon name="inbox" size={15} className={styles.inboxIco} />
+        待处理
+        <span className={styles.badge}>{waiting.length}</span>
+      </button>
+      {open ? <InboxPopover version={waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")} onOpen={(id) => { close(); selectSession(id); }} /> : null}
+    </div>
+  );
+}
+
+function InboxPopover(props: { version: string; onOpen: (sessionId: string) => void }) {
+  const [items, setItems] = useState<PendingItem[] | null>(null);
+  const sessions = useMesh((s) => s.sessions);
+  const now = useNow(20_000);
+  useEffect(() => {
+    let stale = false;
+    loadPending()
+      .then((list) => {
+        if (!stale) setItems(list);
+      })
+      .catch((err: unknown) => toast(messageOf(err), "alert"));
+    return () => {
+      stale = true;
+    };
+  }, [props.version]);
+
+  const list = items ?? [];
+  return (
+    <Popover placement="below-start" className={styles.ibx}>
+      <MenuTitle>待处理 · {list.length}</MenuTitle>
+      {items !== null && list.length === 0 ? <div className={styles.ibxEmpty}>没有待处理</div> : null}
+      {list.map((item) => {
+        const s = sessions.find((x) => x.id === item.sessionId);
+        const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;
+        return (
+          <div key={item.id} className={styles.ibxItem}>
+            <div className={styles.ibxHead}>
+              <StatusDot tone="waiting" />
+              {s ? <VendorMark kind={s.provider} /> : null}
+              <span className={styles.ibxTitle}>{s?.title ?? "会话"}</span>
+              <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
+            </div>
+            {parent ? <div className={styles.ibxSub}>子会话 · {parent.title}</div> : null}
+            {item.kind === "approval" ? (
+              <>
+                <div className={styles.ibxCmd}>{item.command}</div>
+                {item.reason ? <div className={styles.ibxSub}>{item.reason}</div> : null}
+                <div className={styles.ibxActs}>
+                  <Button variant="primary" size="xs" onClick={() => void decide(item.sessionId, item.id, "allow")}>允许</Button>
+                  <Button size="xs" onClick={() => void decide(item.sessionId, item.id, "deny")}>拒绝</Button>
+                  <span className={styles.spacer} />
+                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>查看</Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className={styles.ibxQ}>{item.prompt}</div>
+                <div className={styles.ibxOpts}>
+                  {item.options.map((o) => (
+                    <Button key={o.id} size="xs" className={styles.ibxOpt} onClick={() => void answer(item.sessionId, item.id, o.label)}>
+                      {o.label}
+                    </Button>
+                  ))}
+                </div>
+                <div className={styles.ibxActs}>
+                  <span className={styles.spacer} />
+                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>查看</Button>
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </Popover>
+  );
+}
