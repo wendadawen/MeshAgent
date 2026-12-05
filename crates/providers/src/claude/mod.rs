@@ -1,5 +1,6 @@
 //! Claude Code CLI 驱动适配：基于常驻双向 `stream-json` 通道。
 
+mod control;
 mod map;
 mod session;
 
