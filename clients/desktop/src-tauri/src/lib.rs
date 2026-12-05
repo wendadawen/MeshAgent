@@ -4,7 +4,6 @@ pub mod commands;
 pub mod device;
 pub mod hub_store;
 pub mod local_hub;
-pub mod notify;
 
 use std::sync::Arc;
 
@@ -60,6 +59,7 @@ pub fn run() {
     let pool = Arc::new(HubPool::new(Arc::new(LanTransport::new())));
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             let hubs_file = app.path().app_data_dir()?.join("hubs.json");
             app.manage(DesktopState {
