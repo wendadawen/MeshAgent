@@ -196,8 +196,16 @@ fn block_text(item: &Value) -> Option<String> {
 
 fn nested_tool(value: &Value) -> Option<(String, &Value)> {
     let obj = value.get("tool_call")?.as_object()?;
-    let (key, inner) = obj.iter().next()?;
-    Some((key.clone(), inner))
+    // 跳过 hookAdditionalContexts / toolCallId / startedAtMs 等元数据字段，定位真正的 *ToolCall 对象。
+    if let Some((key, inner)) = obj
+        .iter()
+        .find(|(key, inner)| inner.is_object() && key.ends_with("ToolCall"))
+    {
+        return Some((key.clone(), inner));
+    }
+    obj.iter()
+        .find(|(_, inner)| inner.is_object())
+        .map(|(key, inner)| (key.clone(), inner))
 }
 
 fn started_summary(value: &Value, call: Option<&Value>) -> String {
@@ -494,5 +502,32 @@ mod tests {
         assert!(
             matches!(events.first(), Some(DriverEvent::ToolFinished { ok: false, output_summary, .. }) if output_summary.contains("boom"))
         );
+    }
+
+    #[test]
+    fn skips_tool_call_metadata_fields() {
+        let events = feed(
+            true,
+            &[
+                r#"{"type":"tool_call","subtype":"started","call_id":"c3","tool_call":{"hookAdditionalContexts":[],"startedAtMs":"1","toolCallId":"c3","shellToolCall":{"args":{"command":"ls -1"},"description":"List files"}}}"#,
+                r#"{"type":"tool_call","subtype":"completed","call_id":"c3","tool_call":{"completedAtMs":"2","hookAdditionalContexts":[],"startedAtMs":"1","toolCallId":"c3","shellToolCall":{"result":{"success":{"stdout":"Cargo.toml"}}}}}"#,
+            ],
+        );
+        assert!(matches!(
+            events.first(),
+            Some(DriverEvent::ToolStarted {
+                name,
+                input_summary,
+                ..
+            }) if name == "shell" && input_summary == "List files"
+        ));
+        assert!(matches!(
+            events.get(1),
+            Some(DriverEvent::ToolFinished {
+                ok: true,
+                output_summary,
+                ..
+            }) if output_summary == "Cargo.toml"
+        ));
     }
 }
