@@ -1,17 +1,15 @@
-// 共享前端入口：选定通信桥后交给状态层与界面骨架。
+// 前端入口：选定通信桥并建立 Hub 连接，同步本地偏好，渲染应用骨架。
 
-import { useMemo } from "react";
-import { createActiveBridge } from "./bridge";
-import { useMeshStore } from "./state/useMeshStore";
+import { useEffect } from "react";
+import { createBridge } from "./bridge";
+import { startLink } from "./state/link";
+import { useApplyPrefs } from "./state/prefs";
 import { AppShell } from "./views/AppShell";
-import styles from "./App.module.css";
+
+const bridge = createBridge();
 
 export function App() {
-  const bridge = useMemo(() => createActiveBridge(), []);
-  const store = useMeshStore(bridge);
-  return (
-    <div className={styles.root}>
-      <AppShell store={store} />
-    </div>
-  );
+  useApplyPrefs();
+  useEffect(() => startLink(bridge), []);
+  return <AppShell />;
 }
