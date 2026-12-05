@@ -1,149 +1,209 @@
-// 内存模拟桥：供纯浏览器 `npm run dev` 秒级预览全套 4 家 Agent 交互。
+// 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、清空、自动标题）模拟四家 Agent。
 
-import type {
-  Command,
-  DeviceInfo,
-  Event,
-  EventEnvelope,
-  ImageAttachment,
-  QueuedMessage,
-  Reply,
-  Session,
-} from "../protocol";
-import type { BridgeEvent, ClientBridge, HostConnectionState, HostTarget, LocalDaemonStatus } from "./interface";
-import {
-  MOCK_DIRS,
-  MOCK_HOME,
-  MOCK_PROVIDERS,
-  initialMockSessions,
-  makeMockSession,
-  seedMockEvents,
-} from "./mockSeed";
+import type { Command, DeviceInfo, Event, EventEnvelope, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
+import type { BridgeEvent, ClientBridge, HostConnectionState } from "./interface";
+import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
 
 const HOST = "local";
+const SERVER = { node_id: "mock", name: "MacBook Pro", version: "0.1.0", platform: "macos" };
 
-interface Job {
-  mode: "run" | "stop" | "steer";
-  steerText: string;
-  decision: ((value: "allow" | "deny") => void) | null;
+interface Run {
+  stopped: boolean;
+  resolve: ((answer: string | null) => void) | null;
 }
 
 export function createMockBridge(): ClientBridge {
   const listeners = new Set<(event: BridgeEvent) => void>();
-  let seq = 0;
-  let daemonOn = true;
-  let connected = false;
-  let devices: DeviceInfo[] = [
-    { id: "link-mac", name: "MacBook Pro (本机)", level: "admin", paired_at: Date.now() - 86_400_000, last_seen_at: Date.now() },
-  ];
-  const sessions = initialMockSessions();
+  const sessions = initialSessions();
   const history: EventEnvelope[] = [];
   const queues = new Map<string, QueuedMessage[]>();
-  const jobs = new Map<string, Job>();
-  const loops = new Set<string>();
-  const emit = (event: BridgeEvent) => listeners.forEach((listener) => listener(event));
-  const push = (sessionId: string | null, event: Event) => {
+  const runs = new Map<string, Run>();
+  let devices: DeviceInfo[] = [{ id: "d1", name: "MacBook Pro（本机）", level: "admin", paired_at: Date.now() - 86_400_000, last_seen_at: Date.now() }];
+  let seq = 0;
+  let daemon = true;
+  let connected = false;
+
+  const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
+  const push = (sid: string | null, event: Event) => {
     seq += 1;
-    const envelope: EventEnvelope = { seq, ts: Date.now(), session_id: sessionId, event };
+    const envelope = { seq, ts: Date.now(), session_id: sid, event };
     history.push(envelope);
     emit({ kind: "envelope", hostId: HOST, envelope });
   };
-  const find = (id: string) => sessions.find((item) => item.id === id);
+  const find = (id: string) => sessions.find((s) => s.id === id);
   const patch = (id: string, partial: Partial<Session>) => {
-    const current = find(id);
-    if (!current) return;
-    Object.assign(current, partial, { updated_at: Date.now() });
-    push(id, { type: "session_updated", session: { ...current } });
+    const s = find(id);
+    if (!s) return;
+    Object.assign(s, partial, { updated_at: Date.now() });
+    push(id, { type: "session_updated", session: { ...s } });
   };
-  const jobOf = (id: string): Job => {
-    const found = jobs.get(id);
-    if (found) return found;
-    const created: Job = { mode: "run", steerText: "", decision: null };
-    jobs.set(id, created);
-    return created;
-  };
-  const link = (): HostConnectionState =>
-    connected
-      ? { state: "connected", server: { node_id: HOST, name: "MacBook Pro", version: "0.1.0", platform: "macos" }, latestSeq: seq, latencyMs: 6 }
-      : { state: "disconnected" };
-  const publish = () => emit({ kind: "state_changed", hostId: HOST, connection: link() });
+  const state = (): HostConnectionState =>
+    connected ? { state: "connected", server: SERVER, latestSeq: seq, latencyMs: 6 } : { state: "disconnected" };
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-  seedMockEvents(push);
+  for (const { sessionId, event } of seedEvents()) push(sessionId, event);
 
-  const answer = (command: Command): Reply => {
+  async function stream(sid: string, run: Run, type: "text_delta" | "thinking_delta", text: string) {
+    for (let i = 0; i < text.length && !run.stopped; i += 4) {
+      push(sid, { type, text: text.slice(i, i + 4) });
+      await sleep(30);
+    }
+  }
+
+  async function wait(sid: string, run: Run, event: Event): Promise<string | null> {
+    patch(sid, { status: "waiting_approval" });
+    const result = await new Promise<string | null>((resolve) => {
+      run.resolve = resolve;
+      push(sid, event);
+    });
+    run.resolve = null;
+    if (!run.stopped) patch(sid, { status: "running" });
+    return result;
+  }
+
+  async function turn(sid: string, text: string) {
+    const run: Run = { stopped: false, resolve: null };
+    runs.set(sid, run);
+    const started = Date.now();
+    const turnId = `t${started}`;
+    patch(sid, { status: "running" });
+    push(sid, { type: "turn_started", turn_id: turnId });
+    await stream(sid, run, "thinking_delta", `用户说「${text.slice(0, 20)}」。先看一下当前目录，再给出结论。`);
+    let ok = true;
+    if (!run.stopped && find(sid)?.permission === "ask") {
+      const id = `ap${started}`;
+      const decision = await wait(sid, run, {
+        type: "approval_requested",
+        request: { id, session_id: sid, tool_name: "shell", summary: "ls -la", detail: "当前为需审批模式", created_at: Date.now() },
+      });
+      ok = decision === "allow";
+    }
+    if (!run.stopped && ok) {
+      push(sid, { type: "tool_started", call_id: `${turnId}-ls`, name: "shell", input_summary: "ls -la" });
+      await sleep(400);
+      push(sid, { type: "tool_finished", call_id: `${turnId}-ls`, ok: true, output_summary: "Cargo.toml\ncrates\nclients\ndocs" });
+    }
+    if (!run.stopped && text.includes("问我")) {
+      const id = `q${started}`;
+      const reply = await wait(sid, run, {
+        type: "question_requested",
+        request: { id, session_id: sid, prompt: "要继续修改文件吗？", options: [{ id: "a", label: "继续修改" }, { id: "b", label: "先不改" }], created_at: Date.now() },
+      });
+      await stream(sid, run, "text_delta", `收到：${reply ?? ""}。\n\n`);
+    }
+    const body = ok
+      ? "## 结论\n\n目录结构清晰，入口在 `crates/server`：\n\n```12:15:crates/server/src/lib.rs\npub fn start() {}\n```\n\n- 共 4 个包\n- **没有**循环依赖"
+      : "好的，已跳过该命令，**没有执行任何操作**。";
+    await stream(sid, run, "text_delta", body);
+    finish(sid, run, turnId, started);
+  }
+
+  function finish(sid: string, run: Run, turnId: string, started: number) {
+    runs.delete(sid);
+    const s = find(sid);
+    const used = (s?.context_used ?? 0) + 2600;
+    push(sid, { type: "context_updated", used, limit: s?.context_limit ?? 0 });
+    push(sid, {
+      type: "turn_finished",
+      turn_id: turnId,
+      ok: !run.stopped,
+      interrupted: run.stopped,
+      error: run.stopped ? "已打断" : null,
+      duration_ms: Date.now() - started,
+      wait_ms: 0,
+      model: s ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ") : null,
+      usage: { input_tokens: 3200, output_tokens: 420, total_tokens: 3620 },
+    });
+    patch(sid, { status: "idle", context_used: used });
+    const next = queues.get(sid)?.shift();
+    if (next) {
+      push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
+      startTurn(sid, next.text, next.images);
+    }
+  }
+
+  function startTurn(sid: string, text: string, images: ImageAttachment[]) {
+    const s = find(sid);
+    if (s && s.title === "新会话") patch(sid, { title: (text || images[0]?.name || "新会话").replace(/\s+/g, " ").slice(0, 18) });
+    push(sid, { type: "user_message", text, images });
+    void turn(sid, text);
+  }
+
+  function send(sid: string, text: string, images: ImageAttachment[], steer: boolean): Reply {
+    const run = runs.get(sid);
+    if (!run) {
+      startTurn(sid, text, images);
+      return { type: "message_accepted", queued: false, queue_id: null };
+    }
+    const item = { id: `q${Date.now()}`, text, images, queued_at: Date.now() };
+    const list = queues.get(sid) ?? [];
+    queues.set(sid, steer ? [item, ...list] : [...list, item]);
+    push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
+    if (steer) stop(sid);
+    return { type: "message_accepted", queued: true, queue_id: item.id };
+  }
+
+  function stop(sid: string) {
+    const run = runs.get(sid);
+    if (!run) return;
+    run.stopped = true;
+    run.resolve?.(null);
+  }
+
+  function answer(command: Command): Reply {
     switch (command.type) {
-      case "ping":
-        return { type: "pong", server_time: Date.now() };
       case "list_providers":
-        return { type: "providers", providers: MOCK_PROVIDERS };
-      case "list_devices":
-        return { type: "devices", devices: [...devices] };
-      case "create_pairing_code":
-        return { type: "pairing_code", code: `MESH-${Math.random().toString(36).slice(2, 8).toUpperCase()}`, expires_at: Date.now() + 600_000 };
-      case "revoke_device":
-        devices = devices.filter((d) => d.id !== command.device_id);
-        return { type: "ok" };
-      case "list_dirs": {
-        const current = command.path && command.path.length > 0 ? command.path : MOCK_HOME;
-        const parent = current === MOCK_HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
-        return { type: "dirs", current, parent, entries: MOCK_DIRS[current] ?? [] };
-      }
+        return { type: "providers", providers: PROVIDERS };
       case "list_sessions":
-        return { type: "sessions", sessions: [...sessions] };
+        return { type: "sessions", sessions: sessions.map((s) => ({ ...s })) };
       case "get_session": {
-        const current = find(command.session_id);
-        if (!current) return { type: "ok" };
-        return {
-          type: "session_detail",
-          session: { ...current },
-          events: history.filter((item) => item.session_id === command.session_id),
-          queue: [...(queues.get(command.session_id) ?? [])],
-          pending_approvals: [],
-          pending_questions: [],
-        };
+        const s = find(command.session_id);
+        if (!s) return { type: "ok" };
+        const events = history.filter((e) => e.session_id === s.id);
+        return { type: "session_detail", session: { ...s }, events, queue: [...(queues.get(s.id) ?? [])], pending_approvals: [], pending_questions: [] };
       }
+      case "list_slash_commands":
+        return {
+          type: "slash_commands",
+          commands: [
+            { name: "/compact", description: "压缩上下文" },
+            { name: "/clear", description: "清空会话" },
+            { name: "/model", description: "切换模型" },
+            { name: "/help", description: "命令列表" },
+          ],
+        };
       case "create_session": {
-        const info = MOCK_PROVIDERS.find((item) => item.kind === command.provider);
-        const created = makeMockSession({
-          id: `s-${Date.now()}`,
-          title: command.title?.trim() || "新会话",
-          provider: command.provider,
-          model: command.model ?? info?.default_model ?? "grok-4.7",
-          effort: command.effort,
-          fast: command.fast,
-          cwd: command.cwd,
-          permission: command.permission ?? "auto",
-          archived: false,
-          context_used: 0,
-        });
-        sessions.unshift(created);
-        push(created.id, { type: "session_updated", session: { ...created } });
-        return { type: "session", ...created };
+        const info = PROVIDERS.find((p) => p.kind === command.provider);
+        const model = command.model ?? info?.default_model ?? "default";
+        const s = makeSession({ id: `s${Date.now()}`, title: "新会话", provider: command.provider, model, effort: command.effort, fast: command.fast, cwd: command.cwd, permission: command.permission ?? "auto", updated_at: Date.now(), created_at: Date.now() });
+        sessions.unshift(s);
+        push(s.id, { type: "session_updated", session: { ...s } });
+        return { type: "session", ...s };
       }
       case "send_message":
-        return send(command.session_id, command.text, command.images ?? [], command.steer);
+        return send(command.session_id, command.text, command.images, command.steer);
       case "cancel_queued_message": {
-        const list = (queues.get(command.session_id) ?? []).filter((item) => item.id !== command.queue_id);
+        const list = (queues.get(command.session_id) ?? []).filter((q) => q.id !== command.queue_id);
         queues.set(command.session_id, list);
         push(command.session_id, { type: "queue_updated", queue: [...list] });
         return { type: "ok" };
       }
-      case "interrupt_session": {
-        const job = jobs.get(command.session_id);
-        if (job) { job.mode = "stop"; job.decision?.("deny"); job.decision = null; }
+      case "interrupt_session":
+        stop(command.session_id);
         return { type: "ok" };
-      }
-      case "respond_approval": {
-        push(command.session_id, { type: "approval_resolved", approval_id: command.approval_id, decision: command.decision, resolved_by: "human" });
-        const job = jobs.get(command.session_id);
-        job?.decision?.(command.decision);
-        if (job) job.decision = null;
+      case "respond_approval":
+      case "respond_question": {
+        const isAppr = command.type === "respond_approval";
+        push(command.session_id, isAppr
+          ? { type: "approval_resolved", approval_id: command.approval_id, decision: command.decision, resolved_by: "human" }
+          : { type: "question_resolved", question_id: command.question_id, answer: command.answer, resolved_by: "human" });
+        runs.get(command.session_id)?.resolve?.(isAppr ? command.decision : command.answer);
         return { type: "ok" };
       }
       case "set_session_model": {
-        const cur = find(command.session_id);
-        patch(command.session_id, { model: command.model, effort: command.effort, fast: command.fast ?? cur?.fast ?? false });
-        push(command.session_id, { type: "model_changed", model: command.model, effort: command.effort, fast: command.fast ?? false });
+        const fast = command.fast ?? false;
+        patch(command.session_id, { model: command.model, effort: command.effort, fast });
+        if (!runs.has(command.session_id)) push(command.session_id, { type: "model_changed", model: command.model, effort: command.effort, fast });
         return { type: "ok" };
       }
       case "set_session_permission":
@@ -153,131 +213,72 @@ export function createMockBridge(): ClientBridge {
         patch(command.session_id, { title: command.title });
         return { type: "ok" };
       case "archive_session":
+        if (command.archived) stop(command.session_id);
         patch(command.session_id, { archived: command.archived, status: command.archived ? "archived" : "idle" });
         return { type: "ok" };
       case "compact_session": {
-        const current = find(command.session_id);
-        const used = Math.round((current?.context_used ?? 0) * 0.45);
-        patch(command.session_id, { context_used: used });
-        push(command.session_id, { type: "context_updated", used, limit: current?.context_limit ?? null });
-        push(command.session_id, { type: "notice", title: "已压缩", body: "上下文已缩短", level: "info" });
+        const sid = command.session_id;
+        const used = Math.round((find(sid)?.context_used ?? 0) * 0.2);
+        push(sid, { type: "turn_started", turn_id: `k${Date.now()}` });
+        push(sid, { type: "context_updated", used, limit: find(sid)?.context_limit ?? 0 });
+        push(sid, { type: "turn_finished", turn_id: "k", ok: true, interrupted: false, error: null, duration_ms: 900, wait_ms: 0, model: null, usage: null });
+        patch(sid, { context_used: used });
         return { type: "ok" };
       }
-      case "clear_session": {
-        const current = find(command.session_id);
-        patch(command.session_id, { context_used: 0, external_id: null, status: "idle" });
-        push(command.session_id, { type: "context_updated", used: 0, limit: current?.context_limit ?? null });
+      case "clear_session":
+        patch(command.session_id, { context_used: 0 });
         push(command.session_id, { type: "session_cleared" });
         return { type: "ok" };
+      case "list_dirs": {
+        const current = command.path || HOME;
+        const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
+        return { type: "dirs", current, parent, entries: DIRS[current] ?? [] };
       }
-      case "list_slash_commands":
-        return {
-          type: "slash_commands",
-          commands: [
-            { name: "/compact", description: "压缩当前会话上下文" },
-            { name: "/clear", description: "清空当前对话上下文" },
-            { name: "/model", description: "查看或切换模型" },
-            { name: "/help", description: "显示可用斜杠命令" },
-          ],
-        };
+      case "list_devices":
+        return { type: "devices", devices: [...devices] };
+      case "create_pairing_code":
+        return { type: "pairing_code", code: `MESH-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`, expires_at: Date.now() + 300_000 };
+      case "revoke_device":
+        devices = devices.filter((d) => d.id !== command.device_id);
+        return { type: "ok" };
       default:
         return { type: "ok" };
-    }
-  };
-
-  function send(sessionId: string, text: string, images: ImageAttachment[], steer: boolean): Reply {
-    const current = find(sessionId);
-    if (!current) return { type: "ok" };
-    const busy = current.status === "running" || current.status === "waiting_approval";
-    if (busy && !steer) {
-      const item: QueuedMessage = { id: `q-${Date.now()}`, text, images, queued_at: Date.now() };
-      const list = [...(queues.get(sessionId) ?? []), item];
-      queues.set(sessionId, list);
-      push(sessionId, { type: "queue_updated", queue: list });
-      return { type: "message_accepted", queued: true, queue_id: item.id };
-    }
-    push(sessionId, { type: "user_message", text, images });
-    if (busy && steer) {
-      const job = jobOf(sessionId);
-      job.mode = "steer";
-      job.steerText = text;
-      job.decision?.("deny");
-      return { type: "message_accepted", queued: false, queue_id: null };
-    }
-    if (!loops.has(sessionId)) {
-      loops.add(sessionId);
-      void run(sessionId, text).finally(() => loops.delete(sessionId));
-    }
-    return { type: "message_accepted", queued: false, queue_id: null };
-  }
-
-  async function run(sessionId: string, first: string) {
-    let next: string | null = first;
-    while (next) {
-      const started = Date.now();
-      const job = jobOf(sessionId);
-      const turnId = `t-${started}`;
-      job.mode = "run";
-      patch(sessionId, { status: "running" });
-      push(sessionId, { type: "turn_started", turn_id: turnId });
-      await stream(sessionId, "thinking_delta", "分析上下文与当前文件边界，准备执行最小改动并验证测试。");
-      if (jobOf(sessionId).mode === "run") {
-        const callId = `${turnId}-tool`;
-        push(sessionId, { type: "tool_started", call_id: callId, name: "shell", input_summary: "cargo test --workspace" });
-        await new Promise<void>((r) => setTimeout(r, 320));
-        push(sessionId, { type: "tool_finished", call_id: callId, ok: true, output_summary: "test result: ok. 87 passed; 0 failed" });
-        await stream(sessionId, "text_delta", "## 已完成检查\n\n核心测试全部通过。\n\n```rust\npub fn ready() -> bool {\n    true\n}\n```");
-      }
-      const mode = jobOf(sessionId).mode;
-      const cur = find(sessionId);
-      push(sessionId, {
-        type: "turn_finished",
-        turn_id: turnId,
-        ok: mode !== "stop",
-        interrupted: mode === "stop",
-        error: mode === "stop" ? "已打断" : null,
-        duration_ms: Date.now() - started,
-        wait_ms: 0,
-        model: cur ? `${cur.model}${cur.effort ? ` · ${cur.effort}` : ""}` : null,
-        usage: { input_tokens: 1420, output_tokens: 186, total_tokens: 1606 },
-      });
-      if (mode === "stop") break;
-      if (mode === "steer") { next = job.steerText; job.mode = "run"; continue; }
-      const list = [...(queues.get(sessionId) ?? [])];
-      const item = list.shift();
-      queues.set(sessionId, list);
-      push(sessionId, { type: "queue_updated", queue: list });
-      if (!item) break;
-      push(sessionId, { type: "user_message", text: item.text, images: item.images });
-      next = item.text;
-    }
-    if (find(sessionId)?.status !== "archived") patch(sessionId, { status: "idle" });
-  }
-
-  async function stream(sessionId: string, kind: "thinking_delta" | "text_delta", text: string) {
-    for (let i = 0; i < text.length; i += 3) {
-      if (jobOf(sessionId).mode !== "run") return;
-      push(sessionId, { type: kind, text: text.slice(i, i + 3) });
-      await new Promise<void>((r) => setTimeout(r, 35));
     }
   }
 
   return {
     capabilities: { canManageLocalDaemon: true, canNativeNotify: false },
-    async connect(_target: HostTarget) { connected = true; publish(); },
-    async disconnect() { connected = false; publish(); },
-    async getHostState() { return link(); },
-    async invoke(_hostId, command) { return answer(command); },
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    async localDaemonStatus(): Promise<LocalDaemonStatus> {
-      return daemonOn
-        ? { supported: true, running: true, wsUrl: "ws://127.0.0.1:39771/ws", nodeName: "MacBook Pro" }
+    async connect() {
+      connected = true;
+      emit({ kind: "state_changed", hostId: HOST, connection: state() });
+    },
+    async disconnect() {
+      connected = false;
+      emit({ kind: "state_changed", hostId: HOST, connection: state() });
+    },
+    async getHostState() {
+      return state();
+    },
+    async invoke(_hostId, command) {
+      return answer(command);
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async localDaemonStatus() {
+      return daemon
+        ? { supported: true, running: true, wsUrl: "ws://127.0.0.1:39771/ws", nodeName: SERVER.name }
         : { supported: true, running: false, wsUrl: null, nodeName: null };
     },
     async startLocalDaemon() {
-      daemonOn = true;
-      return { hostId: HOST, name: "MacBook Pro", lanUrls: ["ws://127.0.0.1:39771/ws"], token: "mock-token" };
+      daemon = true;
+      return { hostId: HOST, name: SERVER.name, lanUrls: ["ws://127.0.0.1:39771/ws"], token: "mock" };
     },
-    async stopLocalDaemon() { daemonOn = false; connected = false; publish(); },
+    async stopLocalDaemon() {
+      daemon = false;
+      connected = false;
+      emit({ kind: "state_changed", hostId: HOST, connection: state() });
+    },
   };
 }
