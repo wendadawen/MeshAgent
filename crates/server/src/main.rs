@@ -76,11 +76,34 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".meshagent")
 }
 
-/// 获取默认主机显示名。
+/// 默认 Hub 名称：本机电脑名（macOS 即「关于本机」里的名称），取不到时用「MeshAgent Hub」。
 fn default_node_name() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "MeshAgent Host".to_owned())
+    computer_name()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "MeshAgent Hub".to_owned())
+}
+
+/// GUI 拉起的进程没有 `HOSTNAME` 环境变量，macOS 需向系统查询电脑名。
+#[cfg(target_os = "macos")]
+fn computer_name() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn computer_name() -> Option<String> {
+    std::fs::read_to_string("/etc/hostname").ok()
 }
 
 /// 同时监听 `SIGINT`（Ctrl-C）与 Unix `SIGTERM`（桌面端停止按钮），保证优雅退场与清理发现文件。

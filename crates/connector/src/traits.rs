@@ -14,9 +14,9 @@ use tokio::sync::broadcast;
 /// 连接引擎统一错误。
 #[derive(Debug, Error)]
 pub enum ConnectorError {
-    #[error("主机未找到: {0}")]
+    #[error("未找到该 Hub")]
     HostNotFound(String),
-    #[error("主机未连接: {0}")]
+    #[error("Hub 未连接")]
     Disconnected(String),
     #[error("鉴权失败: {0}")]
     Auth(String),
