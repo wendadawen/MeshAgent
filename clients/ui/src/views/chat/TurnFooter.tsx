@@ -3,6 +3,7 @@
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
+import { errorLine } from "../../state/errors";
 import { describeModel, duration, fullTime, relAgo, tick, tokens } from "../../state/format";
 import { useModels, useSession } from "../../state/selectors";
 import type { TurnEntry } from "../../state/types";
@@ -68,7 +69,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
       <div className={styles.foot}>
         <span className={styles.err}>
           <Icon name="alert" size={13} />
-          出错 · {turn.error}
+          出错 · {errorLine(turn.error)}
         </span>
         <span title={fullTime(fin)}>{relAgo(fin, now)}</span>
         {props.isLast && retry ? (

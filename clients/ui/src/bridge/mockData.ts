@@ -155,7 +155,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
     { type: "tool_started", call_id: "e1-sh", name: "Bash", input_summary: "cargo run -p mesh-server -- migrate --to 7" },
     { type: "tool_finished", call_id: "e1-sh", ok: false, output_summary: "error: migration 0007_threads.sql failed\n  duplicate column name: thread_id" },
     { type: "text_delta", text: "迁移失败：`thread_id` 列已存在，需要先把迁移改为幂等写法。" },
-    { type: "turn_finished", turn_id: "e1", ok: false, interrupted: false, error: "进程退出码 101", duration_ms: 4_100, wait_ms: 0, model: "sonnet · high", usage: null },
+    { type: "turn_finished", turn_id: "e1", ok: false, interrupted: false, error: { code: "turn_failed", detail: "进程退出码 101" }, duration_ms: 4_100, wait_ms: 0, model: "sonnet · high", usage: null },
   ]);
   add("s-loose", [
     { type: "user_message", text: "什么时候必须显式写生命周期标注？", images: [] },

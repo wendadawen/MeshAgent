@@ -8,7 +8,7 @@ pub mod notify;
 
 use std::sync::Arc;
 
-use mesh_connector::{HubConnector, HubEvent, HubPool, Notifier};
+use mesh_connector::{HubConnector, HubEvent, HubPool};
 use mesh_protocol::EventEnvelope;
 use mesh_transport::LanTransport;
 use serde::Serialize;
@@ -17,7 +17,6 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::commands::{DesktopState, HubConnectionStateDto};
 use crate::hub_store::FileHubStore;
 use crate::local_hub::LocalHub;
-use crate::notify::DesktopNotifier;
 
 const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
 
@@ -37,8 +36,8 @@ enum BridgeEventDto {
     },
 }
 
-/// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端并触发桌面通知。
-fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<DesktopNotifier>) {
+/// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端。
+fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>) {
     let mut rx = pool.subscribe();
     tauri::async_runtime::spawn(async move {
         while let Ok(event) = rx.recv().await {
@@ -48,9 +47,6 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<Deskt
                     connection: HubConnectionStateDto::from(state),
                 },
                 HubEvent::Envelope { hub_id, envelope } => {
-                    if let mesh_protocol::Event::Notice { title, body, level } = &envelope.event {
-                        notifier.notify(title, body, *level, envelope.session_id.as_deref());
-                    }
                     BridgeEventDto::Envelope { hub_id, envelope }
                 }
             };
@@ -62,7 +58,6 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<Deskt
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
     let pool = Arc::new(HubPool::new(Arc::new(LanTransport::new())));
-    let notifier = Arc::new(DesktopNotifier::new());
 
     let app = tauri::Builder::default()
         .setup(move |app| {
@@ -72,7 +67,7 @@ pub fn run() {
                 hubs: FileHubStore::new(hubs_file),
                 local_hub: LocalHub::new(),
             });
-            spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), Arc::clone(&notifier));
+            spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -97,6 +92,7 @@ pub fn run() {
             commands::mesh_send_command,
             commands::mesh_local_hub_status,
             commands::mesh_start_local_hub,
+            commands::mesh_notify,
         ])
         .build(tauri::generate_context!());
 

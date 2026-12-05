@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mesh_protocol::{ApprovalDecision, ExternalMcpServer, PermissionMode, TurnUsage};
+use mesh_protocol::{
+    ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
@@ -52,7 +54,9 @@ pub(super) struct ClaudeState {
 }
 
 impl ClaudeState {
-    pub(super) async fn ensure_channel(self: &Arc<Self>) -> Result<Arc<NdjsonChannel>, ProviderError> {
+    pub(super) async fn ensure_channel(
+        self: &Arc<Self>,
+    ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let mut guard = self.channel.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
@@ -99,7 +103,7 @@ impl ClaudeState {
         &self,
         ok: bool,
         interrupted: bool,
-        error: Option<String>,
+        error: Option<ErrorPayload>,
         usage: Option<TurnUsage>,
     ) {
         if !self.turn_active.swap(false, Ordering::SeqCst) {
@@ -205,9 +209,11 @@ async fn pump_claude(
         }
         if let Some((ok, err, usage)) = finish {
             let cancelled = state.cancelled.load(Ordering::SeqCst);
-            let final_err = if cancelled { Some("已打断".into()) } else { err };
+            let error = err
+                .filter(|_| !cancelled)
+                .map(|detail| ErrorPayload::new(ErrorCode::TurnFailed, detail));
             state
-                .finish_turn(ok && !cancelled, cancelled, final_err, usage)
+                .finish_turn(ok && !cancelled, cancelled, error, usage)
                 .await;
         }
     }
@@ -218,14 +224,8 @@ async fn pump_claude(
     }
     if state.turn_active.load(Ordering::SeqCst) {
         let cancelled = state.cancelled.load(Ordering::SeqCst);
-        let msg = if cancelled {
-            "已打断".to_string()
-        } else if !stderr.is_empty() {
-            stderr
-        } else {
-            "Claude 常驻进程意外退出".to_string()
-        };
-        state.finish_turn(false, cancelled, Some(msg), None).await;
+        let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
+        state.finish_turn(false, cancelled, error, None).await;
     }
 }
 

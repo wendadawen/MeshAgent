@@ -18,6 +18,8 @@ const TEXT: Record<ErrorCode, string> = {
   session_idle: "当前没有正在生成的回答",
   path_not_found: "目录或文件不存在",
   provider_unavailable: "Agent 暂时不可用",
+  turn_failed: "本轮执行失败",
+  agent_exited: "Agent 进程意外退出",
   invalid_input: "输入内容无效",
   storage: "Hub 数据读写失败",
   workspace: "Hub 文件操作失败",
@@ -56,6 +58,12 @@ export function toError(err: unknown): ErrorPayload {
 
 export function errorText(err: unknown): string {
   return TEXT[toError(err).code];
+}
+
+/** 文案后附原始说明（对话流里的错误直接展示，不需要展开）。 */
+export function errorLine(err: unknown): string {
+  const error = toError(err);
+  return error.detail ? `${TEXT[error.code]}：${error.detail}` : TEXT[error.code];
 }
 
 /** 弹出错误提示，有原始说明时可展开查看。 */

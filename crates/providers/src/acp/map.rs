@@ -215,7 +215,7 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
-        .unwrap_or_else(|| format!("执行 {kind} 操作"));
+        .unwrap_or_default();
     let detail = tool
         .and_then(extract_tool_content_text)
         .map(|text| truncate_chars(&text, TOOL_PAYLOAD_GUARD_CHARS));
@@ -304,7 +304,7 @@ fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
         .get("rawOutput")
         .map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS))
         .or_else(|| extract_tool_content_text(update).map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS)))
-        .unwrap_or_else(|| if ok { "完成".into() } else { "失败".into() });
+        .unwrap_or_default();
     vec![DriverEvent::ToolFinished { call_id, ok, output_summary }]
 }
 
@@ -339,7 +339,7 @@ fn extract_tool_content_text(obj: &Value) -> Option<String> {
 fn brief_value(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         let trimmed = text.trim();
-        return if trimmed.is_empty() { "完成".into() } else { trimmed.to_string() };
+        return trimmed.to_string();
     }
     for key in ["stdout", "command", "path", "content", "message", "stderr", "error"] {
         if let Some(text) = value.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -347,7 +347,7 @@ fn brief_value(value: &Value) -> String {
         }
     }
     let raw = value.to_string();
-    if raw == "null" || raw == "{}" { "完成".into() } else { raw }
+    if raw == "null" || raw == "{}" { String::new() } else { raw }
 }
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {

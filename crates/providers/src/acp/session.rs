@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, PermissionMode, TurnUsage};
+use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
@@ -183,13 +183,16 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
         Ok((stop_reason, usage))
             if stop_reason == "cancelled" || state.cancelled.load(Ordering::SeqCst) =>
         {
-            (false, true, Some("已打断".to_string()), usage)
+            (false, true, None, usage)
         }
         Ok((_, usage)) => (true, false, None, usage),
-        Err(_) if state.cancelled.load(Ordering::SeqCst) => {
-            (false, true, Some("已打断".to_string()), None)
-        }
-        Err(err) => (false, false, Some(err.to_string()), None),
+        Err(_) if state.cancelled.load(Ordering::SeqCst) => (false, true, None, None),
+        Err(err) => (
+            false,
+            false,
+            Some(ErrorPayload::new(ErrorCode::TurnFailed, err.to_string())),
+            None,
+        ),
     };
     let _ = state.events.send(DriverEvent::TurnFinished {
         ok,

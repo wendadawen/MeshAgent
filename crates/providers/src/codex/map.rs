@@ -164,14 +164,14 @@ pub(crate) fn parse_turn_completed(params: &Value) -> (bool, bool, Option<String
         .unwrap_or("completed");
     match status {
         "completed" => (true, false, None),
-        "interrupted" | "cancelled" => (false, true, Some("已打断".into())),
+        "interrupted" | "cancelled" => (false, true, None),
         _ => {
             let err = turn
                 .get("error")
                 .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
                 .filter(|msg| !msg.is_empty())
-                .unwrap_or("Codex 轮次执行失败");
-            (false, false, Some(err.to_string()))
+                .map(str::to_string);
+            (false, false, err)
         }
     }
 }
@@ -353,7 +353,7 @@ fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS))
-        .unwrap_or_else(|| if ok { "完成".into() } else { "失败".into() });
+        .unwrap_or_default();
     vec![DriverEvent::ToolFinished {
         call_id,
         ok,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, PermissionMode, TurnUsage};
+use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode, TurnUsage};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
@@ -128,7 +128,12 @@ impl CodexState {
         Ok(live)
     }
 
-    pub(super) async fn finish_turn(&self, ok: bool, interrupted: bool, error: Option<String>) {
+    pub(super) async fn finish_turn(
+        &self,
+        ok: bool,
+        interrupted: bool,
+        error: Option<ErrorPayload>,
+    ) {
         if !self.turn_active.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -181,7 +186,10 @@ async fn open_or_resume_thread(
         if !model.trim().is_empty() && model != "default" {
             params["model"] = Value::String(model.to_string());
         }
-        match rpc.call("thread/resume", params, Some(THREAD_TIMEOUT)).await {
+        match rpc
+            .call("thread/resume", params, Some(THREAD_TIMEOUT))
+            .await
+        {
             Ok(_) => return Ok(existing_id),
             Err(err) => warn!("Codex thread/resume 失败，回退新建会话: {err}"),
         }
@@ -190,7 +198,9 @@ async fn open_or_resume_thread(
     if !model.trim().is_empty() && model != "default" {
         params["model"] = Value::String(model.to_string());
     }
-    let res = rpc.call("thread/start", params, Some(THREAD_TIMEOUT)).await?;
+    let res = rpc
+        .call("thread/start", params, Some(THREAD_TIMEOUT))
+        .await?;
     res.get("thread")
         .and_then(|t| t.get("id"))
         .and_then(Value::as_str)
@@ -218,8 +228,10 @@ async fn pump_inbound(
                 if method == "turn/completed" {
                     let (ok, interrupted, err) = parse_turn_completed(&params);
                     let cancelled = state.cancelled.load(Ordering::SeqCst) || interrupted;
-                    let final_err = if cancelled { Some("已打断".into()) } else { err };
-                    state.finish_turn(ok && !cancelled, cancelled, final_err).await;
+                    let error = err
+                        .filter(|_| !cancelled)
+                        .map(|detail| ErrorPayload::new(ErrorCode::TurnFailed, detail));
+                    state.finish_turn(ok && !cancelled, cancelled, error).await;
                     continue;
                 }
                 if method == "thread/compacted" {
@@ -239,8 +251,9 @@ async fn pump_inbound(
                 }
                 if state.turn_active.load(Ordering::SeqCst) {
                     let cancelled = state.cancelled.load(Ordering::SeqCst);
-                    let msg = if cancelled { "已打断".into() } else { "Codex 常驻进程意外退出".into() };
-                    state.finish_turn(false, cancelled, Some(msg)).await;
+                    let error =
+                        (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
+                    state.finish_turn(false, cancelled, error).await;
                 }
                 break;
             }
@@ -282,7 +295,10 @@ async fn handle_server_request(
     };
     if *state.permission.lock().await == PermissionMode::Auto {
         let _ = rpc
-            .reply_ok(rpc_id, approval_reply(parsed.style, ApprovalDecision::Allow))
+            .reply_ok(
+                rpc_id,
+                approval_reply(parsed.style, ApprovalDecision::Allow),
+            )
             .await;
         return;
     }

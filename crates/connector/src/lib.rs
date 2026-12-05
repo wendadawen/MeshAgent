@@ -8,6 +8,6 @@ pub mod traits;
 
 pub use pool::HubPool;
 pub use traits::{
-    ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubStore,
-    MemoryHubStore, Notifier, upsert_hub,
+    ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubStore, MemoryHubStore,
+    upsert_hub,
 };

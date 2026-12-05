@@ -447,16 +447,7 @@ mod tests {
                 },
             )
             .await?;
-        let second = store
-            .append_event(
-                None,
-                Event::Notice {
-                    title: "t".into(),
-                    body: "b".into(),
-                    level: mesh_protocol::NoticeLevel::Info,
-                },
-            )
-            .await?;
+        let second = store.append_event(None, Event::SessionCleared).await?;
         let third = store
             .append_event(
                 Some("s1"),

@@ -1,46 +1,23 @@
-//! 桌面原生系统通知（macOS 走系统通知中心，其它平台只记日志）。
+//! 桌面原生系统通知（macOS 走系统通知中心，其它平台只记日志）。通知文字由界面编写。
 
-use mesh_connector::Notifier;
-use mesh_protocol::NoticeLevel;
-
-/// 桌面端系统通知发送器。
-#[derive(Debug, Default)]
-pub struct DesktopNotifier;
-
-impl DesktopNotifier {
-    pub fn new() -> Self {
-        Self
+/// 弹出一条系统通知。
+pub fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            escape_applescript(body),
+            escape_applescript(title),
+        );
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .status();
+        });
     }
-}
-
-impl Notifier for DesktopNotifier {
-    fn notify(&self, title: &str, body: &str, level: NoticeLevel, session_id: Option<&str>) {
-        #[cfg(target_os = "macos")]
-        {
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                escape_applescript(body),
-                escape_applescript(title),
-            );
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("osascript")
-                    .arg("-e")
-                    .arg(script)
-                    .status();
-            });
-            let _ = (level, session_id);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            tracing::info!(
-                title = %title,
-                body = %body,
-                ?level,
-                session_id = ?session_id,
-                "当前系统不发送原生通知，仅记录"
-            );
-        }
-    }
+    #[cfg(not(target_os = "macos"))]
+    tracing::info!(title = %title, body = %body, "当前系统不发送原生通知，仅记录");
 }
 
 fn escape_applescript(raw: &str) -> String {

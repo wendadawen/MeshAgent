@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
@@ -89,8 +89,9 @@ impl DriverSession for CodexSession {
         tokio::spawn(async move {
             if let Err(err) = start_turn(&state, &input).await {
                 let cancelled = state.cancelled.load(Ordering::SeqCst);
-                let msg = if cancelled { "已打断".to_string() } else { err.to_string() };
-                state.finish_turn(false, cancelled, Some(msg)).await;
+                let error =
+                    (!cancelled).then(|| ErrorPayload::new(ErrorCode::TurnFailed, err.to_string()));
+                state.finish_turn(false, cancelled, error).await;
             }
         });
         Ok(())
@@ -113,11 +114,7 @@ impl DriverSession for CodexSession {
             .await
     }
 
-    async fn respond_question(
-        &self,
-        question_id: &str,
-        answer: &str,
-    ) -> Result<(), ProviderError> {
+    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
         let pending = self.state.questions.lock().await.remove(question_id);
         let Some(pending) = pending else {
             return Err(ProviderError::InvalidInput(format!(
@@ -192,7 +189,8 @@ impl DriverSession for CodexSession {
             let live = match state.ensure_ready().await {
                 Ok(live) => live,
                 Err(err) => {
-                    state.finish_turn(false, false, Some(err.to_string())).await;
+                    let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
+                    state.finish_turn(false, false, Some(error)).await;
                     return;
                 }
             };
@@ -205,7 +203,8 @@ impl DriverSession for CodexSession {
                 )
                 .await
             {
-                state.finish_turn(false, false, Some(err.to_string())).await;
+                let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
+                state.finish_turn(false, false, Some(error)).await;
             }
         });
         Ok(())

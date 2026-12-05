@@ -162,7 +162,7 @@ MeshAgent/
 │   │
 │   ├── connector/                          # [1期] 仅依赖 protocol + transport；Link 共享连接引擎
 │   │   └── src/
-│   │       ├── traits.rs                   # [接口 6] HubConnector / CredentialStore / Notifier
+│   │       ├── traits.rs                   # [接口 6] HubConnector / HubStore
 │   │       ├── conn.rs                     # 单条 Hub 连接：局域网优先切中继、强心跳、秒级重连、since_seq 补齐
 │   │       └── pool.rs                     # 多 Hub 连接池与配对
 │
@@ -195,7 +195,7 @@ MeshAgent/
 | 3 | `crates/providers/src/traits.rs` | `SessionDriver` / `AccountProvider` / `CliInstaller` / `EgressResolver` | 厂商协议怪癖锁死在内部 |
 | 4 | `crates/server/src/storage/traits.rs` | `Store` / `BlobStore` | 业务层不直接写 SQL 或磁盘路径 |
 | 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` / `TerminalHost` | 本机项目操作与对话内核彻底隔离 |
-| 6 | `crates/connector/src/traits.rs` | `HubConnector` / `CredentialStore` / `Notifier` | 连接引擎与平台安全存储/通知解耦 |
+| 6 | `crates/connector/src/traits.rs` | `HubConnector` / `HubStore` | 连接引擎与平台安全存储解耦 |
 | 7 | `clients/ui/src/bridge/interface.ts` | `ClientBridge` | 界面层零原生 API 依赖，全端 100% 共用 |
 
 ---

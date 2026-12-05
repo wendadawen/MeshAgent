@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode};
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
@@ -85,17 +85,15 @@ impl DriverSession for ClaudeSession {
             let channel = match state.ensure_channel().await {
                 Ok(ch) => ch,
                 Err(err) => {
-                    state
-                        .finish_turn(false, false, Some(err.to_string()), None)
-                        .await;
+                    let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
+                    state.finish_turn(false, false, Some(error), None).await;
                     return;
                 }
             };
             let frame = build_user_frame(&input);
             if let Err(err) = channel.send(&frame).await {
-                state
-                    .finish_turn(false, false, Some(err.to_string()), None)
-                    .await;
+                let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
+                state.finish_turn(false, false, Some(error), None).await;
             }
         });
         Ok(())
@@ -112,16 +110,11 @@ impl DriverSession for ClaudeSession {
                 "未找到待处理的审批请求: {approval_id}"
             )));
         };
-        let reply =
-            build_permission_response(&pending.request_id, decision, &pending.input, false);
+        let reply = build_permission_response(&pending.request_id, decision, &pending.input, false);
         pending.channel.send(&reply).await
     }
 
-    async fn respond_question(
-        &self,
-        question_id: &str,
-        answer: &str,
-    ) -> Result<(), ProviderError> {
+    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
         let pending = self.state.questions.lock().await.remove(question_id);
         let Some(pending) = pending else {
             return Err(ProviderError::InvalidInput(format!(
