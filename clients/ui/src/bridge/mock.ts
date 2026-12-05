@@ -163,6 +163,13 @@ export function createMockBridge(): ClientBridge {
         push(command.session_id, { type: "notice", title: "已压缩", body: "上下文已缩短", level: "info" });
         return { type: "ok" };
       }
+      case "clear_session": {
+        const current = find(command.session_id);
+        patch(command.session_id, { context_used: 0, external_id: null, status: "idle" });
+        push(command.session_id, { type: "context_updated", used: 0, limit: current?.context_limit ?? null });
+        push(command.session_id, { type: "session_cleared" });
+        return { type: "ok" };
+      }
       case "list_slash_commands":
         return {
           type: "slash_commands",

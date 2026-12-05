@@ -259,6 +259,7 @@ fn min_level(command: &Command) -> DeviceLevel {
         | Command::RenameSession { .. }
         | Command::ArchiveSession { .. }
         | Command::CompactSession { .. }
+        | Command::ClearSession { .. }
         | Command::Ping
         | Command::ServerInfo
         | Command::RedeemPairingCode { .. }

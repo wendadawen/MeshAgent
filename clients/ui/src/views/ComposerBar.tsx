@@ -3,8 +3,10 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { Icon, VENDOR_LABELS, VendorBadge } from "../components/Icon";
 import { ModelPopover, formatModelBadge } from "../components/ModelPopover";
+import { useImeGuard } from "../components/useImeGuard";
 import { lsGet, lsSet, readFileBase64, type SendKeyPref } from "../state/prefs";
 import type { ImageAttachment, ProviderInfo, QueuedMessage, Session, SessionDraft, SlashCommand } from "../state/types";
+import { AttachmentStrip, QueueBar, SlashMenu } from "./ComposerExtras";
 import styles from "./ComposerBar.module.css";
 
 export function ComposerBar(props: {
@@ -20,6 +22,9 @@ export function ComposerBar(props: {
   onCancel: (queueId: string) => void;
   onSteerQueued: (item: QueuedMessage) => void;
   onInterrupt: () => void;
+  onCompact: () => void;
+  onClear: () => void;
+  onHelp: () => void;
   onModelChange: (model: string, effort: string | null, fast: boolean) => void;
   onPermissionChange: (permission: "auto" | "ask") => void;
 }) {
@@ -32,6 +37,7 @@ export function ComposerBar(props: {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const { imeProps, isImeKeyDown } = useImeGuard();
 
   const models = props.providerInfo?.models ?? [];
   const activeModel = models.find((m) => m.id === session.model) ?? null;
@@ -83,25 +89,45 @@ export function ComposerBar(props: {
 
   const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
 
+  const runSlash = (raw: string): boolean => {
+    const cmd = raw.startsWith("/") ? raw : `/${raw}`;
+    if (cmd === "/compact") { props.onCompact(); return true; }
+    if (cmd === "/clear") { props.onClear(); return true; }
+    if (cmd === "/model") { setModelOpen(true); return true; }
+    if (cmd === "/help") { props.onHelp(); return true; }
+    return false;
+  };
+
+  const pickSlash = (name: string) => {
+    const label = name.startsWith("/") ? name : `/${name}`;
+    props.onDraftChange({ ...draft, text: "" });
+    if (!runSlash(label)) setText(`${label} `);
+  };
+
   const submit = () => {
     if (props.busy && !hasInput) { props.onInterrupt(); return; }
     if (!hasInput) return;
     const text = draft.text.trim();
     const images = draft.images;
+    if (images.length === 0 && /^\/\S+$/.test(text) && runSlash(text)) {
+      props.onDraftChange({ text: "", images: [] });
+      return;
+    }
     props.onDraftChange({ text: "", images: [] });
     props.onSend(text, images, false);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeKeyDown(event)) return;
     if (hints.length > 0) {
       if (event.key === "ArrowDown") { event.preventDefault(); setSlashIndex((i) => (i + 1) % hints.length); return; }
       if (event.key === "ArrowUp") { event.preventDefault(); setSlashIndex((i) => (i - 1 + hints.length) % hints.length); return; }
-      if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.nativeEvent.isComposing) {
+      if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
         const picked = hints[slashIndex];
-        if (picked) { event.preventDefault(); setText(`${picked.name.startsWith("/") ? picked.name : `/${picked.name}`} `); return; }
+        if (picked) { event.preventDefault(); pickSlash(picked.name); return; }
       }
     }
-    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    if (event.key !== "Enter") return;
     const mod = event.metaKey || event.ctrlKey;
     if ((props.sendKey === "mod" ? mod : !event.shiftKey && !mod) && hasInput) { event.preventDefault(); submit(); }
   };
@@ -131,29 +157,7 @@ export function ComposerBar(props: {
   return (
     <div className={styles.dock}>
       <div className={styles.dockIn}>
-        {props.queue.length > 0 ? (
-          <div className={styles.queue}>
-            {props.queue.map((item) => (
-              <div key={item.id} className={styles.qChip}>
-                <Icon name="queue" size={14} className={styles.mutedIco} />
-                <span className={styles.qText} title={item.text}>
-                  {item.text}
-                </span>
-                <button
-                  type="button"
-                  className={styles.qAct}
-                  title="立即发送（插话）"
-                  onClick={() => props.onSteerQueued(item)}
-                >
-                  <Icon name="steer" size={14} />
-                </button>
-                <button type="button" className={styles.qAct} title="移除" onClick={() => props.onCancel(item.id)}>
-                  <Icon name="x" size={13} />
-                </button>
-              </div>
-            ))}
-          </div>
-        ) : null}
+        <QueueBar queue={props.queue} onSteer={props.onSteerQueued} onCancel={props.onCancel} />
 
         <div
           className={composerClass}
@@ -168,46 +172,11 @@ export function ComposerBar(props: {
             onDoubleClick={() => { setMinH(0); lsSet("meshagent.inMin", "0"); }}
           />
 
-          {hints.length > 0 ? (
-            <div className={styles.slash}>
-              {hints.map((item, idx) => {
-                const label = item.name.startsWith("/") ? item.name : `/${item.name}`;
-                return (
-                  <button
-                    key={item.name}
-                    type="button"
-                    className={idx === slashIndex ? `${styles.sl} ${styles.slOn}` : styles.sl}
-                    onMouseEnter={() => setSlashIndex(idx)}
-                    onClick={() => setText(`${label} `)}
-                  >
-                    <span className={styles.mono}>{label}</span>
-                    <span className={styles.slDesc}>{item.description}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-
-          {draft.images.length > 0 ? (
-            <div className={styles.atts}>
-              {draft.images.map((img, i) => (
-                <div key={`${img.name}-${i}`} className={styles.att}>
-                  <img className={styles.attImg} src={`data:${img.mime_type};base64,${img.data_base64}`} alt={img.name} />
-                  <span className={styles.attName}>{img.name}</span>
-                  <button
-                    type="button"
-                    className={styles.attDel}
-                    aria-label="移除"
-                    onClick={() =>
-                      props.onDraftChange({ ...draft, images: draft.images.filter((_, idx) => idx !== i) })
-                    }
-                  >
-                    <Icon name="x" size={10} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : null}
+          <SlashMenu hints={hints} activeIndex={slashIndex} onHover={setSlashIndex} onPick={pickSlash} />
+          <AttachmentStrip
+            images={draft.images}
+            onRemove={(i) => props.onDraftChange({ ...draft, images: draft.images.filter((_, idx) => idx !== i) })}
+          />
 
           <textarea
             ref={textRef}
@@ -219,6 +188,7 @@ export function ComposerBar(props: {
             onBlur={() => setFocused(false)}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={onKeyDown}
+            {...imeProps}
             onPaste={onPaste}
           />
 

@@ -86,6 +86,9 @@ export function ChatView(props: {
           void store.send(item.text, item.images, true);
         }}
         onInterrupt={() => void store.interrupt()}
+        onCompact={() => void store.compact()}
+        onClear={() => void store.clear()}
+        onHelp={() => store.showHelp()}
         onModelChange={(model, effort, fast) => void store.setModel(model, effort, fast)}
         onPermissionChange={(perm) => void store.setPermission(perm)}
       />

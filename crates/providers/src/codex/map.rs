@@ -359,15 +359,16 @@ fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
 
 fn map_token_usage(params: &Value) -> Option<DriverEvent> {
     let usage = params.get("tokenUsage")?;
-    let total = usage.get("total").unwrap_or(usage);
-    let used = total
+    // `total` 是整条线程累计消耗，`last` 才是最近一次模型调用的真实当前上下文窗口占用。
+    let current = usage.get("last").or_else(|| usage.get("total")).unwrap_or(usage);
+    let used = current
         .get("totalTokens")
         .and_then(Value::as_u64)
-        .or_else(|| total.get("inputTokens").and_then(Value::as_u64))?;
+        .or_else(|| current.get("inputTokens").and_then(Value::as_u64))?;
     let limit = usage
         .get("modelContextWindow")
         .and_then(Value::as_u64)
-        .or_else(|| total.get("modelContextWindow").and_then(Value::as_u64));
+        .or_else(|| current.get("modelContextWindow").and_then(Value::as_u64));
     Some(DriverEvent::ContextUpdated { used, limit })
 }
 
@@ -409,5 +410,16 @@ mod tests {
             parse_turn_completed(&json!({ "turn": { "status": "completed" } })),
             (true, false, None)
         );
+        let ctx = map_token_usage(&json!({
+            "tokenUsage": {
+                "total": { "totalTokens": 44464 },
+                "last": { "totalTokens": 22254 },
+                "modelContextWindow": 258400
+            }
+        }));
+        assert!(matches!(
+            ctx,
+            Some(DriverEvent::ContextUpdated { used: 22254, limit: Some(258400) })
+        ));
     }
 }

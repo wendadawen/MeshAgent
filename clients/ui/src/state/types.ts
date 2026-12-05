@@ -169,6 +169,8 @@ export interface MeshController {
   rename: (title: string) => Promise<void>;
   archive: (archived: boolean, sessionId?: string) => Promise<void>;
   compact: () => Promise<void>;
+  clear: () => Promise<void>;
+  showHelp: () => void;
   refreshDevices: () => Promise<void>;
   createPairingCode: (level: DeviceLevel) => Promise<{ code: string; expiresAt: number }>;
   revokeDevice: (deviceId: string) => Promise<void>;

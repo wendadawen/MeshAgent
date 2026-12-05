@@ -195,6 +195,12 @@ pub(crate) async fn dispatch(
                 Err(error) => session_err(error),
             }
         }
+        Command::ClearSession { session_id } => {
+            match state.sessions.clear_session(&session_id).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => session_err(error),
+            }
+        }
         Command::ListSlashCommands { session_id } => {
             match state.sessions.list_slash_commands(&session_id).await {
                 Ok(commands) => ok(Reply::SlashCommands { commands }),

@@ -92,6 +92,8 @@ pub enum Event {
         #[serde(default)]
         resolved_by: DecisionActor,
     },
+    /// 会话上下文已清空（`/clear`），客户端以此为新视图起点，SQLite 原文历史仍完整保留。
+    SessionCleared,
     /// 上下文窗口占用更新。
     ContextUpdated {
         #[ts(type = "number")]

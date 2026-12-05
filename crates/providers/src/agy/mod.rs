@@ -148,7 +148,7 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
             }
             continue;
         }
-        let label = strip_paren_effort(label.trim(), &family);
+        let label = strip_paren_effort(label.trim(), effort.as_deref(), &family);
         families.push(ModelInfo {
             context_limit: infer_context_limit(&family),
             id: family,
@@ -184,14 +184,20 @@ fn split_effort(id: &str) -> (String, Option<String>) {
     (id.to_string(), None)
 }
 
-fn strip_paren_effort(label: &str, fallback: &str) -> String {
-    let cleaned = label
-        .split(" (")
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback);
-    cleaned.to_string()
+fn strip_paren_effort(label: &str, effort: Option<&str>, fallback: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    if let Some(eff) = effort
+        && let Some((head, tail)) = trimmed.rsplit_once(" (")
+        && let Some(inner) = tail.strip_suffix(')')
+        && inner.eq_ignore_ascii_case(eff)
+        && !head.trim().is_empty()
+    {
+        return head.trim().to_string();
+    }
+    trimmed.to_string()
 }
 
 fn infer_context_limit(family: &str) -> Option<u64> {
@@ -213,14 +219,18 @@ mod tests {
         let raw = "Fetching available models...\n\
                    gemini-4-neon-high\tGemini 4 Neon (High)\n\
                    gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+                   gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+                   gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
                    claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
         let models = parse_agy_models(raw);
-        assert_eq!(models.len(), 2);
+        assert_eq!(models.len(), 4);
         assert_eq!(models[0].id, "gemini-4-neon");
         assert_eq!(models[0].label, "Gemini 4 Neon");
         assert_eq!(models[0].efforts, vec!["medium", "high"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("high"));
         assert_eq!(models[0].context_limit, Some(1_048_576));
-        assert_eq!(models[1].id, "claude-opus-5-5");
+        assert_eq!(models[1].label, "Orchestrator (Neon)");
+        assert_eq!(models[2].label, "Orchestrator (Carbon)");
+        assert_eq!(models[3].id, "claude-opus-5-5");
     }
 }

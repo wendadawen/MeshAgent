@@ -17,6 +17,7 @@ export interface ActionContext {
   setDevices: (devices: DeviceInfo[]) => void;
   savePreset: (preset: LastUsedPreset) => void;
   onSessionSelected: (sessionId: string) => void;
+  onCleared: (sessionId: string) => void;
   notify: (message: string | null) => void;
 }
 
@@ -35,6 +36,7 @@ export type MeshActions = Pick<
   | "rename"
   | "archive"
   | "compact"
+  | "clear"
   | "refreshDevices"
   | "createPairingCode"
   | "revokeDevice"
@@ -189,6 +191,14 @@ export function createMeshActions(ctx: ActionContext): MeshActions {
 
     compact: () =>
       guard(() => mutate({ type: "compact_session", session_id: requireSession() })),
+
+    clear: () =>
+      guard(async () => {
+        const sessionId = requireSession();
+        await mutate({ type: "clear_session", session_id: sessionId });
+        ctx.onCleared(sessionId);
+        ctx.notify("已清空当前会话上下文");
+      }),
 
     refreshDevices: () =>
       guard(async () => {

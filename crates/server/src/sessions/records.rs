@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, normalize_restarted};
 use crate::sessions::manager::{SessionError, SessionManager};
-use crate::sessions::turn::begin_compact;
+use crate::sessions::turn::{begin_compact, reset_context};
 
 pub(super) struct CreateParams {
     pub provider: ProviderKind,
@@ -370,6 +370,12 @@ impl SessionManager {
         }
         live.ensure_driver(&self.engine).await?;
         begin_compact(&self.engine, &live).await
+    }
+
+    pub async fn clear_session(&self, session_id: &str) -> Result<Session, SessionError> {
+        let live = self.live_for(session_id).await?;
+        let _action = live.action.lock().await;
+        reset_context(&self.engine, &live).await
     }
 
     pub async fn list_slash_commands(
