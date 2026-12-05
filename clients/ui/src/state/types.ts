@@ -125,6 +125,10 @@ export interface MeshController {
   theme: ThemeMode;
   themePref: ThemePref;
   setThemePref: (pref: ThemePref) => void;
+  fontScale: number;
+  setFontScale: (scale: number) => void;
+  sendKey: "enter" | "mod";
+  setSendKey: (key: "enter" | "mod") => void;
   daemon: LocalDaemonStatus;
   daemonBusy: boolean;
   toggleDaemon: () => Promise<void>;
@@ -133,6 +137,8 @@ export interface MeshController {
   sessions: Session[];
   archivedSessions: Session[];
   unreadIds: Set<string>;
+  pinnedIds: Set<string>;
+  togglePin: (sessionId: string) => void;
   query: string;
   setQuery: (query: string) => void;
   activeId: string | null;

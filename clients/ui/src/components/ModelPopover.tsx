@@ -1,10 +1,11 @@
-// 纯展示模型/推理强度/快速档弹出选择器（供 ComposerBar 复用）。
+// 模型/推理强度/快速档弹出选择器（严格对齐 docs/prototype/meshagent.html 的 .mpop）。
 
 import type { ModelInfo, ProviderKind } from "../protocol";
 import { Icon, VENDOR_LABELS } from "./Icon";
 import styles from "./ModelPopover.module.css";
 
 export const EFFORT_LABELS: Record<string, string> = {
+  minimal: "极低",
   low: "低",
   medium: "中",
   high: "高",
@@ -12,12 +13,26 @@ export const EFFORT_LABELS: Record<string, string> = {
   max: "最大",
 };
 
+export function formatLimit(limit: number | null): string {
+  if (!limit) return "";
+  if (limit >= 1_000_000) return `${Math.round(limit / 100_000) / 10}M`;
+  return `${Math.round(limit / 1000)}k`;
+}
+
+export function formatModelBadge(label: string, effort: string | null, fast: boolean): string {
+  const parts = [label];
+  if (effort) parts.push(EFFORT_LABELS[effort] ?? effort);
+  if (fast) parts.push("快速");
+  return parts.join(" · ");
+}
+
 export function ModelPopover(props: {
   provider: ProviderKind;
   models: ModelInfo[];
   currentModel: string;
   currentEffort: string | null;
   currentFast: boolean;
+  busy: boolean;
   onChange: (model: string, effort: string | null, fast: boolean) => void;
 }) {
   const list: ModelInfo[] =
@@ -35,53 +50,71 @@ export function ModelPopover(props: {
           },
         ];
   const active = list.find((m) => m.id === props.currentModel) ?? null;
+  const paramText = [props.currentModel, props.currentEffort, props.currentFast ? "fast" : null]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <div className={styles.pop}>
-      <div className={styles.head}>{VENDOR_LABELS[props.provider]} · 模型与推理</div>
+      <div className={styles.head}>{VENDOR_LABELS[props.provider]}</div>
       <div className={styles.list}>
         {list.map((m) => (
           <button
             key={m.id}
             type="button"
-            className={m.id === props.currentModel ? `${styles.row} ${styles.rowOn}` : styles.row}
+            className={styles.row}
             onClick={() => props.onChange(m.id, m.default_effort, m.supports_fast && props.currentFast)}
           >
             <span className={styles.name}>{m.label}</span>
-            {m.id === props.currentModel ? <Icon name="check" size={13} className={styles.accent} /> : null}
+            <span className={styles.meta}>
+              {m.supports_image === false ? "不收图片 · " : ""}
+              {formatLimit(m.context_limit)}
+            </span>
+            <span className={styles.ck}>
+              {m.id === props.currentModel ? <Icon name="check" size={14} /> : null}
+            </span>
           </button>
         ))}
       </div>
-      {active && active.efforts.length > 0 ? (
-        <div className={styles.section}>
-          <span className={styles.label}>推理强度</span>
-          <div className={styles.seg}>
-            {active.efforts.map((eff) => (
-              <button
-                key={eff}
-                type="button"
-                className={props.currentEffort === eff ? styles.segOn : styles.segBtn}
-                onClick={() => props.onChange(props.currentModel, eff, props.currentFast)}
-              >
-                {EFFORT_LABELS[eff] ?? eff}
-              </button>
-            ))}
+
+      {active && active.efforts.length > 1 ? (
+        <>
+          <div className={styles.sep} />
+          <div className={styles.mrowp}>
+            <span>推理强度</span>
+            <div className={styles.seg}>
+              {active.efforts.map((eff) => (
+                <button
+                  key={eff}
+                  type="button"
+                  className={props.currentEffort === eff ? styles.segOn : styles.segBtn}
+                  onClick={() => props.onChange(props.currentModel, eff, props.currentFast)}
+                >
+                  {EFFORT_LABELS[eff] ?? eff}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        </>
       ) : null}
+
       {active?.supports_fast ? (
-        <div className={styles.section}>
-          <span className={styles.label}>快速档</span>
+        <div className={styles.mrowp}>
+          <span>快速档</span>
           <button
             type="button"
-            className={props.currentFast ? `${styles.fast} ${styles.fastOn}` : styles.fast}
+            role="switch"
+            aria-checked={props.currentFast}
+            className={props.currentFast ? `${styles.sw} ${styles.swOn}` : styles.sw}
             onClick={() => props.onChange(props.currentModel, props.currentEffort, !props.currentFast)}
-          >
-            <Icon name="bolt" size={12} />
-            <span>{props.currentFast ? "已开启" : "关闭"}</span>
-          </button>
+          />
         </div>
       ) : null}
+
+      <div className={styles.foot}>
+        <span className={styles.mono}>{paramText}</span>
+        {props.busy ? <span>下一轮生效</span> : null}
+      </div>
     </div>
   );
 }

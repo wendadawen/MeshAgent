@@ -5,7 +5,20 @@ import type { ClientBridge, HostConnectionState, LocalDaemonStatus } from "../br
 import type { DeviceInfo, EventEnvelope, ProviderInfo, QueuedMessage, SlashCommand } from "../protocol";
 import { createMeshActions } from "./actions";
 import { applyEnvelopes, type LiveData } from "./apply";
-import { querySystemDark, readPreset, readThemePref, writePreset, writeThemePref } from "./prefs";
+import {
+  querySystemDark,
+  readFontScale,
+  readPinnedIds,
+  readPreset,
+  readSendKey,
+  readThemePref,
+  writeFontScale,
+  writePinnedIds,
+  writePreset,
+  writeSendKey,
+  writeThemePref,
+  type SendKeyPref,
+} from "./prefs";
 import { foldTimeline, unionEvents } from "./timeline";
 import {
   messageOf,
@@ -23,6 +36,9 @@ const EMPTY_DRAFT: SessionDraft = { text: "", images: [] };
 export function useMeshStore(bridge: ClientBridge): MeshController {
   const hostRef = useRef("local");
   const [themePref, setThemePrefState] = useState<ThemePref>(() => readThemePref());
+  const [fontScale, setFontScaleState] = useState<number>(() => readFontScale());
+  const [sendKey, setSendKeyState] = useState<SendKeyPref>(() => readSendKey());
+  const [pinnedList, setPinnedList] = useState<string[]>(() => readPinnedIds());
   const [sysDark, setSysDark] = useState<boolean>(() => querySystemDark());
   const [daemon, setDaemon] = useState<LocalDaemonStatus>({
     supported: false,
@@ -56,9 +72,31 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
+  useEffect(() => {
+    document.documentElement.style.setProperty("--fz", String(fontScale));
+  }, [fontScale]);
+
   const setThemePref = useCallback((pref: ThemePref) => {
     setThemePrefState(pref);
     writeThemePref(pref);
+  }, []);
+
+  const setFontScale = useCallback((scale: number) => {
+    setFontScaleState(scale);
+    writeFontScale(scale);
+  }, []);
+
+  const setSendKey = useCallback((key: SendKeyPref) => {
+    setSendKeyState(key);
+    writeSendKey(key);
+  }, []);
+
+  const togglePin = useCallback((sessionId: string) => {
+    setPinnedList((prev) => {
+      const next = prev.includes(sessionId) ? prev.filter((id) => id !== sessionId) : [sessionId, ...prev];
+      writePinnedIds(next);
+      return next;
+    });
   }, []);
 
   const savePreset = useCallback((preset: LastUsedPreset) => {
@@ -229,6 +267,7 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
   const sessions = useMemo(() => filtered.filter((s) => !s.archived), [filtered]);
   const archivedSessions = useMemo(() => filtered.filter((s) => s.archived), [filtered]);
   const unreadIds = useMemo(() => new Set(live.unread), [live.unread]);
+  const pinnedIds = useMemo(() => new Set(pinnedList), [pinnedList]);
   const timeline = useMemo(
     () => foldTimeline(live.events.filter((item) => item.session_id === activeId)),
     [live.events, activeId],
@@ -241,8 +280,9 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
   );
 
   return {
-    theme, themePref, setThemePref, daemon, daemonBusy, connection, capabilities,
-    sessions, archivedSessions, unreadIds, query, setQuery, activeId, active, selectSession,
+    theme, themePref, setThemePref, fontScale, setFontScale, sendKey, setSendKey,
+    daemon, daemonBusy, connection, capabilities,
+    sessions, archivedSessions, unreadIds, pinnedIds, togglePin, query, setQuery, activeId, active, selectSession,
     timeline, queue, providers, devices, slash, notice: live.notice, dismissNotice, notify,
     getDraft, setDraft, lastPreset, ...actions,
   };

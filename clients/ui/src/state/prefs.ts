@@ -1,6 +1,8 @@
-// Link 本地偏好存储与轻量格式化工具（主题偏好、上次新建预设与相对时间）。
+// Link 本地偏好存储与轻量格式化工具（主题、字号、发送快捷键、置顶、拖动尺寸与时间格式）。
 
 import type { LastUsedPreset, ThemePref } from "./types";
+
+export type SendKeyPref = "enter" | "mod";
 
 const DEFAULT_PRESET: LastUsedPreset = {
   provider: "cursor",
@@ -10,30 +12,70 @@ const DEFAULT_PRESET: LastUsedPreset = {
   permission: "auto",
 };
 
+export function lsGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function lsSet(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // 隐私模式或存储受限时忽略。
+  }
+}
+
 export function querySystemDark(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
 export function readThemePref(): ThemePref {
-  try {
-    const val = localStorage.getItem("meshagent.theme");
-    return val === "light" || val === "dark" || val === "system" ? val : "system";
-  } catch {
-    return "system";
-  }
+  const val = lsGet("meshagent.theme");
+  return val === "light" || val === "dark" || val === "system" ? val : "system";
 }
 
 export function writeThemePref(pref: ThemePref) {
+  lsSet("meshagent.theme", pref);
+}
+
+export function readFontScale(): number {
+  const raw = parseFloat(lsGet("meshagent.fz") ?? "");
+  return Number.isFinite(raw) && raw >= 0.85 && raw <= 1.3 ? raw : 1;
+}
+
+export function writeFontScale(scale: number) {
+  lsSet("meshagent.fz", String(scale));
+}
+
+export function readSendKey(): SendKeyPref {
+  return lsGet("meshagent.sendKey") === "mod" ? "mod" : "enter";
+}
+
+export function writeSendKey(key: SendKeyPref) {
+  lsSet("meshagent.sendKey", key);
+}
+
+export function readPinnedIds(): string[] {
   try {
-    localStorage.setItem("meshagent.theme", pref);
+    const raw = lsGet("meshagent.pinned");
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
   } catch {
-    // 隐私模式写不进本地存储时忽略。
+    return [];
   }
+}
+
+export function writePinnedIds(ids: string[]) {
+  lsSet("meshagent.pinned", JSON.stringify(ids));
 }
 
 export function readPreset(): LastUsedPreset {
   try {
-    const raw = localStorage.getItem("meshagent.last_preset");
+    const raw = lsGet("meshagent.last_preset");
     if (!raw) return DEFAULT_PRESET;
     const parsed = JSON.parse(raw) as Partial<LastUsedPreset>;
     if (parsed.provider && parsed.model) {
@@ -52,11 +94,7 @@ export function readPreset(): LastUsedPreset {
 }
 
 export function writePreset(preset: LastUsedPreset) {
-  try {
-    localStorage.setItem("meshagent.last_preset", JSON.stringify(preset));
-  } catch {
-    // 忽略存储受限。
-  }
+  lsSet("meshagent.last_preset", JSON.stringify(preset));
 }
 
 export function formatShortTime(ts: number): string {
@@ -79,7 +117,9 @@ export function formatDuration(ms: number): string {
 }
 
 export function shortTokens(n: number): string {
-  return n >= 1000 ? `${Math.round(n / 100) / 10}k` : String(n);
+  if (n >= 1_000_000) return `${Math.round(n / 100_000) / 10}M`;
+  if (n >= 1000) return `${Math.round(n / 100) / 10}k`;
+  return String(n);
 }
 
 export function formatClock(ts: number): string {
@@ -98,6 +138,13 @@ export function formatStamp(ts: number): string {
 
 export function shortPath(path: string): string {
   return path.replace(/^\/Users\/[^/]+/, "~");
+}
+
+export function tailPath(path: string, segments = 3): string {
+  const shortened = shortPath(path);
+  const parts = shortened.split("/").filter(Boolean);
+  if (parts.length <= segments) return shortened;
+  return `…/${parts.slice(-segments).join("/")}`;
 }
 
 export function folderName(path: string): string {

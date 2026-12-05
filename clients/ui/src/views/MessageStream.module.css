@@ -248,7 +248,46 @@ button.thinkHead:hover {
 
 .thinkLive {
   max-height: 7.4em;
-  overflow-y: auto;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, var(--text-primary) 2.2em);
+  mask-image: linear-gradient(to bottom, transparent 0, var(--text-primary) 2.2em);
+}
+
+.imgBtn {
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-lightbox);
+  background: var(--lightbox-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px;
+  cursor: zoom-out;
+}
+
+.lightbox img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 10px;
+  box-shadow: var(--shadow-pop);
+}
+
+.lbClose {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--text-on-accent);
 }
 
 .errLine {
