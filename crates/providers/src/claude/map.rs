@@ -1,0 +1,346 @@
+//! Claude Code 双向 `stream-json` 事件映射（零 I/O，可独立单测）。
+
+use std::collections::HashSet;
+
+use mesh_protocol::ExternalMcpServer;
+use serde_json::{Value, json};
+
+use crate::process::truncate_chars;
+use crate::traits::DriverEvent;
+
+/// 单轮 Claude 流式解析状态，防止 `stream_event` 与汇总 `assistant` 重复吐字。
+#[derive(Default)]
+pub(crate) struct ClaudeTurnParser {
+    session_emitted: bool,
+    streamed_text: bool,
+    started_tools: HashSet<String>,
+}
+
+impl ClaudeTurnParser {
+    pub(crate) fn new(has_external_id: bool) -> Self {
+        Self {
+            session_emitted: has_external_id,
+            streamed_text: false,
+            started_tools: HashSet::new(),
+        }
+    }
+
+    /// 开始新一轮时重置单轮去重标记。
+    pub(crate) fn reset_turn(&mut self) {
+        self.streamed_text = false;
+        self.started_tools.clear();
+    }
+
+    /// 解析一条入站 JSON；第二个返回值表示本轮已收到 `result`。
+    pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<(bool, Option<String>)>) {
+        let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "system" => (self.on_system(msg), None),
+            "stream_event" => (self.on_stream_event(msg), None),
+            "assistant" => (self.on_assistant(msg), None),
+            "user" => (self.on_user(msg), None),
+            "result" => self.on_result(msg),
+            _ => (Vec::new(), None),
+        }
+    }
+
+    fn on_system(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        if msg.get("subtype").and_then(Value::as_str) != Some("init") || self.session_emitted {
+            return Vec::new();
+        }
+        let Some(sid) = msg
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Vec::new();
+        };
+        self.session_emitted = true;
+        vec![DriverEvent::ExternalId {
+            external_id: sid.to_string(),
+        }]
+    }
+
+    fn on_stream_event(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        let Some(event) = msg.get("event") else {
+            return Vec::new();
+        };
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "content_block_delta" => {
+                let Some(delta) = event.get("delta") else {
+                    return Vec::new();
+                };
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => delta
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|text| {
+                            self.streamed_text = true;
+                            vec![DriverEvent::TextDelta {
+                                text: text.to_string(),
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    "thinking_delta" => delta
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|text| {
+                            vec![DriverEvent::ThinkingDelta {
+                                text: text.to_string(),
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            }
+            "content_block_start" => {
+                let Some(block) = event.get("content_block") else {
+                    return Vec::new();
+                };
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    return Vec::new();
+                }
+                self.emit_tool_started(block)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_assistant(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        let Some(content) = msg
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for block in content {
+            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                "text" if !self.streamed_text => {
+                    if let Some(text) = block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(DriverEvent::TextDelta {
+                            text: text.to_string(),
+                        });
+                    }
+                }
+                "tool_use" => out.extend(self.emit_tool_started(block)),
+                _ => {}
+            }
+        }
+        if out.iter().any(|e| matches!(e, DriverEvent::TextDelta { .. })) {
+            self.streamed_text = true;
+        }
+        out
+    }
+
+    fn on_user(&self, msg: &Value) -> Vec<DriverEvent> {
+        let Some(content) = msg
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let call_id = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
+            let output = extract_tool_result_text(block.get("content"))
+                .map(|s| truncate_chars(&s, 160))
+                .unwrap_or_else(|| if ok { "完成".into() } else { "失败".into() });
+            out.push(DriverEvent::ToolFinished {
+                call_id,
+                ok,
+                output_summary: output,
+            });
+        }
+        out
+    }
+
+    fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<(bool, Option<String>)>) {
+        let mut out = Vec::new();
+        if let Some(usage) = msg.get("usage")
+            && let Some(used) = total_usage_tokens(usage)
+            && used > 0
+        {
+            out.push(DriverEvent::ContextUpdated { used, limit: None });
+        }
+        let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
+            || msg.get("subtype").and_then(Value::as_str) == Some("error");
+        let text = msg
+            .get("result")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !is_err && !self.streamed_text && let Some(body) = text {
+            self.streamed_text = true;
+            out.push(DriverEvent::TextDelta {
+                text: body.to_string(),
+            });
+        }
+        let finish = if is_err {
+            (
+                false,
+                Some(text.unwrap_or("Claude Code 执行失败").to_string()),
+            )
+        } else {
+            (true, None)
+        };
+        (out, Some(finish))
+    }
+
+    fn emit_tool_started(&mut self, block: &Value) -> Vec<DriverEvent> {
+        let call_id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_string();
+        if !self.started_tools.insert(call_id.clone()) {
+            return Vec::new();
+        }
+        let name = block
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_string();
+        let input_summary = block
+            .get("input")
+            .map(summarize_input)
+            .unwrap_or_default();
+        vec![DriverEvent::ToolStarted {
+            call_id,
+            name,
+            input_summary,
+        }]
+    }
+}
+
+/// 将外部 MCP 配置编码为 Claude `--mcp-config` 接受的 JSON 字符串。
+pub(crate) fn encode_mcp_config(servers: &[ExternalMcpServer]) -> Option<String> {
+    if servers.is_empty() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    for server in servers {
+        let env: serde_json::Map<String, Value> = server
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        map.insert(
+            server.name.clone(),
+            json!({
+                "command": server.command,
+                "args": server.args,
+                "env": env,
+            }),
+        );
+    }
+    serde_json::to_string(&json!({ "mcpServers": map })).ok()
+}
+
+fn summarize_input(input: &Value) -> String {
+    for key in ["command", "file_path", "path", "pattern", "query", "description"] {
+        if let Some(text) = input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return truncate_chars(text, 160);
+        }
+    }
+    let raw = input.to_string();
+    if raw == "{}" || raw == "null" {
+        String::new()
+    } else {
+        truncate_chars(&raw, 160)
+    }
+}
+
+fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
+    match content? {
+        Value::String(text) => (!text.trim().is_empty()).then(|| text.trim().to_string()),
+        Value::Array(items) => {
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str).map(str::trim))
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn total_usage_tokens(usage: &Value) -> Option<u64> {
+    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = input.saturating_add(cache_read).saturating_add(output);
+    (total > 0).then_some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_streaming_deltas_tools_and_error_results() {
+        let mut parser = ClaudeTurnParser::new(false);
+        let (init, _) = parser.push(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "sid-1"
+        }));
+        assert!(matches!(init.as_slice(), [DriverEvent::ExternalId { external_id }] if external_id == "sid-1"));
+
+        let (think, _) = parser.push(&json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "思考" } }
+        }));
+        assert!(matches!(think.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思考"));
+
+        let (text, _) = parser.push(&json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "你好" } }
+        }));
+        assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
+
+        // 已流式吐字后，汇总 assistant 文本不再重复发出。
+        let (dup, _) = parser.push(&json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": "你好" }] }
+        }));
+        assert!(dup.is_empty());
+
+        let (done_events, finish) = parser.push(&json!({
+            "type": "result",
+            "is_error": true,
+            "result": "认证失败",
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }));
+        assert!(matches!(done_events.as_slice(), [DriverEvent::ContextUpdated { used: 15, limit: None }]));
+        assert_eq!(finish, Some((false, Some("认证失败".into()))));
+    }
+}

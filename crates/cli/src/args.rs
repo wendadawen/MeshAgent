@@ -123,7 +123,7 @@ mesh — 本机 MeshAgent 命令行客户端
   revoke <设备ID>      撤销已配对设备
   sessions [--all] [--query <关键词>]
                        列出当前会话，--all 包含已归档
-  new [--provider cursor|mock] [--model <模型>] [--cwd <目录>] [--title <标题>] [--ask]
+  new [--provider cursor|codex|claude|agy|mock] [--model <模型>] [--cwd <目录>] [--title <标题>] [--ask]
                        新建会话并打印会话 ID
   send <会话ID> <消息...> [--steer]
                        发送消息并流式打印，直到本轮结束
@@ -283,10 +283,13 @@ fn parse_level(value: &str) -> Result<DeviceLevel, String> {
 }
 
 fn parse_provider(value: &str) -> Result<ProviderKind, String> {
-    match value {
+    match value.to_ascii_lowercase().as_str() {
         "cursor" => Ok(ProviderKind::Cursor),
+        "codex" => Ok(ProviderKind::Codex),
+        "claude" => Ok(ProviderKind::Claude),
+        "agy" | "antigravity" => Ok(ProviderKind::Agy),
         "mock" => Ok(ProviderKind::Mock),
-        _ => Err("provider 仅支持 cursor 或 mock".into()),
+        _ => Err("provider 仅支持 cursor、codex、claude、agy 或 mock".into()),
     }
 }
 
@@ -422,7 +425,17 @@ mod tests {
                 ask: true,
             }
         );
-        assert!(parse(&["new", "--provider", "codex"]).is_err());
+        assert!(matches!(
+            parse(&["new", "--provider", "codex"]),
+            Ok(CliArgs {
+                command: CliCommand::New {
+                    provider: ProviderKind::Codex,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(parse(&["new", "--provider", "unknown"]).is_err());
         assert_eq!(
             parse(&["send", "--steer", "sid", "你好", "世界"])?.command,
             CliCommand::Send {

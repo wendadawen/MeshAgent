@@ -33,14 +33,21 @@ impl ProviderRegistry {
         self.drivers.get(&kind).cloned()
     }
 
-    /// 依次探测全部已注册厂商的可用性与模型列表。
+    /// 并发探测全部已注册厂商的可用性与模型列表，结果按注册顺序返回。
     pub async fn probe_all(&self) -> Vec<ProviderInfo> {
-        let mut list = Vec::with_capacity(self.order.len());
-        for kind in &self.order {
-            if let Some(driver) = self.drivers.get(kind) {
-                list.push(driver.probe().await);
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, kind) in self.order.iter().enumerate() {
+            if let Some(driver) = self.drivers.get(kind).cloned() {
+                tasks.spawn(async move { (idx, driver.probe().await) });
             }
         }
-        list
+        let mut collected = Vec::with_capacity(self.order.len());
+        while let Some(res) = tasks.join_next().await {
+            if let Ok(item) = res {
+                collected.push(item);
+            }
+        }
+        collected.sort_by_key(|(idx, _)| *idx);
+        collected.into_iter().map(|(_, info)| info).collect()
     }
 }
