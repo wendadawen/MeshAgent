@@ -13,8 +13,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::codex::map::{
-    ApprovalStyle, approval_cancel_reply, approval_policy, approval_reply, map_notification,
-    parse_approval_request, parse_turn_completed, parse_turn_usage, parse_user_question,
+    ApprovalStyle, SANDBOX_MODE, approval_cancel_reply, approval_policy, approval_reply,
+    map_notification, parse_approval_request, parse_turn_completed, parse_turn_usage,
+    parse_user_question,
 };
 use crate::process::utf8_path;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
@@ -175,6 +176,7 @@ async fn open_or_resume_thread(
             "threadId": existing_id,
             "cwd": cwd,
             "approvalPolicy": policy,
+            "sandbox": SANDBOX_MODE,
         });
         if !model.trim().is_empty() && model != "default" {
             params["model"] = Value::String(model.to_string());
@@ -184,7 +186,7 @@ async fn open_or_resume_thread(
             Err(err) => warn!("Codex thread/resume 失败，回退新建会话: {err}"),
         }
     }
-    let mut params = json!({ "cwd": cwd, "approvalPolicy": policy });
+    let mut params = json!({ "cwd": cwd, "approvalPolicy": policy, "sandbox": SANDBOX_MODE });
     if !model.trim().is_empty() && model != "default" {
         params["model"] = Value::String(model.to_string());
     }

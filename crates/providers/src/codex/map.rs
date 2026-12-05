@@ -27,10 +27,19 @@ pub(crate) struct ParsedCodexQuestion {
     pub question_key: Option<String>,
 }
 
+/// 与其余三家一致：不进 Codex 的 OS 沙箱，以本机用户权限运行，仅靠权限档位把关。
+pub(crate) const SANDBOX_MODE: &str = "danger-full-access";
+
+pub(crate) fn sandbox_policy() -> Value {
+    json!({ "type": "dangerFullAccess" })
+}
+
+/// 无沙箱时 `on-request` 下模型几乎不会主动申请审批，需审批档必须用 `untrusted`
+/// （只读安全命令直接放行，其余命令与改文件一律先审批）。
 pub(crate) fn approval_policy(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Auto => "never",
-        PermissionMode::Ask => "on-request",
+        PermissionMode::Ask => "untrusted",
     }
 }
 
