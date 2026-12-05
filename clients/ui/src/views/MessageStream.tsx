@@ -178,7 +178,7 @@ function resolvePhase(
   if (bodyAnimating || entry.body) return "输出中…";
   if (hasRunningTool) return "正在执行工具…";
   if (entry.thinking) return null;
-  return "正在连接模型…";
+  return "等待回复…";
 }
 
 function sameEntry(a: TimelineEntry, b: TimelineEntry): boolean {

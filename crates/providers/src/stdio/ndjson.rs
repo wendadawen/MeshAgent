@@ -1,0 +1,220 @@
+//! 按行分帧的双向 JSON（NDJSON）通道。
+//!
+//! 既可直接供 Claude Code 双向 `stream-json` 复用，也作为 `jsonrpc` 层的底层帧通道。
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Child;
+use tokio::sync::{Mutex, mpsc};
+use tracing::debug;
+
+use crate::process::{kill_and_wait, spawn_piped};
+use crate::traits::ProviderError;
+
+const STDERR_CAP: usize = 8 * 1024;
+
+type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// 常驻双向 NDJSON 通道句柄。
+pub(crate) struct NdjsonChannel {
+    writer: Mutex<Option<BoxWriter>>,
+    child: Mutex<Option<Child>>,
+    stderr: Arc<Mutex<String>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl NdjsonChannel {
+    /// 拉起常驻子进程并建立双向 NDJSON 通道。
+    pub(crate) fn spawn(
+        bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        extra_env: &[(String, String)],
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), ProviderError> {
+        let mut child = spawn_piped(bin, args, cwd, extra_env)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+            let _ = child.start_kill();
+            return Err(ProviderError::Process("无法连接子进程的标准输入/输出管道".into()));
+        };
+        Ok(Self::from_parts(
+            Box::new(stdin),
+            stdout,
+            Some(stderr),
+            Some(child),
+        ))
+    }
+
+    /// 基于任意异步读写流构造通道（供单测使用内存双工流，无需拉起外部子进程）。
+    #[cfg(test)]
+    pub(crate) fn from_streams<W, R>(
+        writer: W,
+        reader: R,
+    ) -> (Self, mpsc::UnboundedReceiver<Value>)
+    where
+        W: AsyncWrite + Send + Unpin + 'static,
+        R: AsyncRead + Send + Unpin + 'static,
+    {
+        Self::from_parts(Box::new(writer), reader, None::<tokio::io::Empty>, None)
+    }
+
+    fn from_parts<R, E>(
+        writer: BoxWriter,
+        reader: R,
+        stderr_pipe: Option<E>,
+        child: Option<Child>,
+    ) -> (Self, mpsc::UnboundedReceiver<Value>)
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        E: AsyncRead + Send + Unpin + 'static,
+    {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let stderr = Arc::new(Mutex::new(String::new()));
+
+        if let Some(err_pipe) = stderr_pipe {
+            let stderr_buf = Arc::clone(&stderr);
+            tokio::spawn(async move {
+                collect_stderr(err_pipe, stderr_buf).await;
+            });
+        }
+
+        let closed_reader = Arc::clone(&closed);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(value) => {
+                        if tx.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        debug!("忽略非 JSON 输出行: {err}");
+                    }
+                }
+            }
+            closed_reader.store(true, Ordering::SeqCst);
+        });
+
+        let channel = Self {
+            writer: Mutex::new(Some(writer)),
+            child: Mutex::new(child),
+            stderr,
+            closed,
+        };
+        (channel, rx)
+    }
+
+    /// 发送一条 JSON 消息（单行序列化 + `\n` + flush）。
+    pub(crate) async fn send(&self, value: &Value) -> Result<(), ProviderError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("底层子进程通道已关闭".into()));
+        }
+        let mut line = serde_json::to_string(value)
+            .map_err(|err| ProviderError::Process(format!("序列化 JSON 消息失败: {err}")))?;
+        line.push('\n');
+        let mut guard = self.writer.lock().await;
+        let Some(writer) = guard.as_mut() else {
+            return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
+        };
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|err| ProviderError::Process(format!("写入子进程失败: {err}")))?;
+        writer
+            .flush()
+            .await
+            .map_err(|err| ProviderError::Process(format!("刷新子进程管道失败: {err}")))
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn stderr_snapshot(&self) -> String {
+        self.stderr.lock().await.trim().to_string()
+    }
+
+    /// 关闭输入管道并回收常驻子进程。
+    pub(crate) async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        *self.writer.lock().await = None;
+        if let Some(mut child) = self.child.lock().await.take() {
+            kill_and_wait(&mut child).await;
+        }
+    }
+}
+
+async fn collect_stderr<R: AsyncRead + Unpin>(mut reader: R, target: Arc<Mutex<String>>) {
+    let mut chunk = [0u8; 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let text = String::from_utf8_lossy(&chunk[..read]);
+                let mut guard = target.lock().await;
+                guard.push_str(&text);
+                if guard.len() > STDERR_CAP {
+                    let mut drop_bytes = guard.len() - STDERR_CAP;
+                    while drop_bytes < guard.len() && !guard.is_char_boundary(drop_bytes) {
+                        drop_bytes += 1;
+                    }
+                    guard.drain(..drop_bytes);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn roundtrips_ndjson_and_ignores_non_json_lines() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_r, client_w) = tokio::io::split(client_io);
+        let (server_r, mut server_w) = tokio::io::split(server_io);
+
+        let (channel, mut rx) = NdjsonChannel::from_streams(client_w, client_r);
+        channel
+            .send(&json!({"hello": "world"}))
+            .await
+            .expect("send should succeed");
+
+        let mut server_lines = BufReader::new(server_r).lines();
+        let line = server_lines
+            .next_line()
+            .await
+            .expect("read line")
+            .expect("some line");
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).expect("valid json"),
+            json!({"hello": "world"})
+        );
+
+        server_w
+            .write_all(b"plain noise\n{\"ok\":true}\n")
+            .await
+            .expect("write back");
+        server_w.flush().await.expect("flush");
+        assert_eq!(rx.recv().await, Some(json!({"ok": true})));
+
+        channel.shutdown().await;
+        assert!(channel.is_closed());
+    }
+}

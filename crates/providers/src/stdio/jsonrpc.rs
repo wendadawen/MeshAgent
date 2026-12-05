@@ -1,0 +1,308 @@
+//! 双向 JSON-RPC 2.0 客户端（架在 `NdjsonChannel` 之上）。
+//!
+//! 同时支持：客户端请求/响应、服务端单向通知、以及服务端反向请求（如权限审批）回包，
+//! 供 ACP（Cursor / Gemini）与 Codex `app-server` 共同复用。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::stdio::ndjson::NdjsonChannel;
+use crate::traits::ProviderError;
+
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, ProviderError>>>>>;
+
+/// 从远端收到的非响应入站消息。
+#[derive(Debug)]
+pub(crate) enum RpcInbound {
+    /// 远端单向通知（无 `id`）。
+    Notification { method: String, params: Value },
+    /// 远端反向请求（有 `id` 与 `method`，例如 `session/request_permission`）。
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    /// 底层管道断开。
+    Closed { stderr: String },
+}
+
+/// 双向 JSON-RPC 2.0 客户端句柄。
+pub(crate) struct JsonRpcClient {
+    channel: Arc<NdjsonChannel>,
+    next_id: AtomicU64,
+    pending: PendingMap,
+    closed: Arc<AtomicBool>,
+}
+
+impl JsonRpcClient {
+    /// 包装一个已建立的 `NdjsonChannel`，启动后台分派循环。
+    pub(crate) fn new(
+        channel: NdjsonChannel,
+        mut incoming: mpsc::UnboundedReceiver<Value>,
+    ) -> (Self, mpsc::UnboundedReceiver<RpcInbound>) {
+        let channel = Arc::new(channel);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+
+        let pending_loop = Arc::clone(&pending);
+        let closed_loop = Arc::clone(&closed);
+        let channel_loop = Arc::clone(&channel);
+
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                dispatch_frame(msg, &pending_loop, &inbound_tx).await;
+            }
+            closed_loop.store(true, Ordering::SeqCst);
+            let stderr = channel_loop.stderr_snapshot().await;
+            let reason = if stderr.is_empty() {
+                "底层常驻进程意外退出".to_string()
+            } else {
+                format!("底层常驻进程退出: {stderr}")
+            };
+            let mut map = pending_loop.lock().await;
+            for (_, waiter) in map.drain() {
+                let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
+            }
+            let _ = inbound_tx.send(RpcInbound::Closed { stderr });
+        });
+
+        let client = Self {
+            channel,
+            next_id: AtomicU64::new(1),
+            pending,
+            closed,
+        };
+        (client, inbound_rx)
+    }
+
+    /// 发送 JSON-RPC 请求并等待匹配响应（可选超时）。
+    pub(crate) async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, ProviderError> {
+        if self.is_closed() {
+            return Err(ProviderError::Process("JSON-RPC 通道已关闭".into()));
+        }
+        let id_num = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let key = id_num.to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(key.clone(), tx);
+
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id_num,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.channel.send(&frame).await {
+            self.pending.lock().await.remove(&key);
+            return Err(err);
+        }
+
+        match timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(ProviderError::Process("JSON-RPC 等待响应时通道断开".into())),
+                Err(_) => {
+                    self.pending.lock().await.remove(&key);
+                    Err(ProviderError::Process(format!(
+                        "JSON-RPC 调用 `{method}` 超时"
+                    )))
+                }
+            },
+            None => match rx.await {
+                Ok(result) => result,
+                Err(_) => Err(ProviderError::Process("JSON-RPC 等待响应时通道断开".into())),
+            },
+        }
+    }
+
+    /// 发送单向 JSON-RPC 通知（无 `id`）。
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), ProviderError> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.channel.send(&frame).await
+    }
+
+    /// 回复服务端发起的反向请求（成功结果）。
+    pub(crate) async fn reply_ok(&self, id: Value, result: Value) -> Result<(), ProviderError> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        });
+        self.channel.send(&frame).await
+    }
+
+    /// 回复服务端发起的反向请求（错误结果）。
+    pub(crate) async fn reply_error(
+        &self,
+        id: Value,
+        code: i64,
+        message: &str,
+    ) -> Result<(), ProviderError> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        });
+        self.channel.send(&frame).await
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.channel.is_closed()
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.channel.shutdown().await;
+    }
+}
+
+async fn dispatch_frame(
+    msg: Value,
+    pending: &PendingMap,
+    inbound_tx: &mpsc::UnboundedSender<RpcInbound>,
+) {
+    let has_method = msg.get("method").and_then(Value::as_str).is_some();
+    let id = msg.get("id").filter(|val| !val.is_null()).cloned();
+
+    if has_method {
+        let method = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let event = match id {
+            Some(req_id) => RpcInbound::Request {
+                id: req_id,
+                method,
+                params,
+            },
+            None => RpcInbound::Notification { method, params },
+        };
+        let _ = inbound_tx.send(event);
+        return;
+    }
+
+    let Some(resp_id) = id else {
+        return;
+    };
+    let key = id_key(&resp_id);
+    let waiter = pending.lock().await.remove(&key);
+    let Some(waiter) = waiter else {
+        return;
+    };
+    if let Some(err) = msg.get("error") {
+        let _ = waiter.send(Err(ProviderError::Process(format_rpc_error(err))));
+    } else {
+        let result = msg.get("result").cloned().unwrap_or(Value::Null);
+        let _ = waiter.send(Ok(result));
+    }
+}
+
+fn id_key(id: &Value) -> String {
+    match id {
+        Value::String(text) => text.clone(),
+        Value::Number(num) => num.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_rpc_error(err: &Value) -> String {
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("JSON-RPC 请求失败");
+    let detail = err
+        .get("data")
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str);
+    match detail {
+        Some(detail) if !detail.is_empty() && detail != message => format!("{message}: {detail}"),
+        _ => message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn handles_call_notification_and_reverse_request() {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (client_r, client_w) = tokio::io::split(client_io);
+        let (server_r, mut server_w) = tokio::io::split(server_io);
+
+        let (ch, rx) = NdjsonChannel::from_streams(client_w, client_r);
+        let (rpc, mut inbound) = JsonRpcClient::new(ch, rx);
+        let rpc = Arc::new(rpc);
+
+        let rpc_call = Arc::clone(&rpc);
+        let call_task = tokio::spawn(async move {
+            rpc_call
+                .call("ping", json!({"n": 1}), Some(Duration::from_secs(2)))
+                .await
+        });
+
+        let mut server_lines = BufReader::new(server_r).lines();
+        let req_line = server_lines
+            .next_line()
+            .await
+            .expect("read req")
+            .expect("req exists");
+        let req: Value = serde_json::from_str(&req_line).expect("json req");
+        assert_eq!(req["method"], "ping");
+
+        // 服务端先推送一条通知与一条反向审批请求，再返回原调用结果。
+        let frames = [
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"ok": 1}}),
+            json!({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {"x": 2}}),
+            json!({"jsonrpc": "2.0", "id": req["id"], "result": {"pong": true}}),
+        ];
+        for frame in frames {
+            let text = format!("{}\n", serde_json::to_string(&frame).expect("ser"));
+            server_w.write_all(text.as_bytes()).await.expect("write");
+        }
+        server_w.flush().await.expect("flush");
+
+        assert!(matches!(
+            inbound.recv().await,
+            Some(RpcInbound::Notification { method, .. }) if method == "session/update"
+        ));
+        let rev_id = match inbound.recv().await {
+            Some(RpcInbound::Request { id, method, .. }) if method == "session/request_permission" => id,
+            other => panic!("unexpected inbound: {other:?}"),
+        };
+        rpc.reply_ok(rev_id, json!({"outcome": "selected"}))
+            .await
+            .expect("reply ok");
+
+        let reply_line = server_lines
+            .next_line()
+            .await
+            .expect("read reply")
+            .expect("reply exists");
+        let reply: Value = serde_json::from_str(&reply_line).expect("json reply");
+        assert_eq!(reply["id"], 99);
+        assert_eq!(reply["result"]["outcome"], "selected");
+
+        let res = call_task.await.expect("join").expect("rpc result");
+        assert_eq!(res["pong"], true);
+        rpc.shutdown().await;
+    }
+}
