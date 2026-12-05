@@ -1,0 +1,103 @@
+/* 设计系统唯一变量源（亮色与暗色主题、字号、间距、圆角、阴影与弹层层级） */
+
+:root {
+  color-scheme: light;
+
+  /* 背景与表面层次（克制轻玻璃感） */
+  --bg-canvas: #f5f5f7;
+  --bg-surface: #ffffff;
+  --bg-elevated: rgba(255, 255, 255, 0.86);
+  --bg-subtle: #ededf0;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-active: rgba(0, 113, 227, 0.1);
+  --bg-code: #f0f1f4;
+
+  /* 文本层次 */
+  --text-primary: #141518;
+  --text-secondary: #5c606a;
+  --text-muted: #8a8f9b;
+  --text-on-accent: #ffffff;
+
+  /* 边框与分割线 */
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.16);
+
+  /* 语义强调色 */
+  --accent: #0071e3;
+  --accent-hover: #0062c4;
+  --success: #1a9e55;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --danger-bg: rgba(220, 38, 38, 0.1);
+  --warning-bg: rgba(217, 119, 6, 0.12);
+  --success-bg: rgba(26, 158, 85, 0.12);
+
+  /* 字体与 5 级字号 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+
+  /* 间距标尺 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* 圆角与阴影 */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-pill: 9999px;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 10px 30px rgba(15, 23, 42, 0.12);
+
+  /* 统一弹层层级 */
+  --z-base: 1;
+  --z-sidebar: 20;
+  --z-overlay: 40;
+  --z-modal: 60;
+  --z-toast: 80;
+
+  /* 过渡动效 */
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --duration-fast: 140ms;
+  --duration-normal: 220ms;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #111215;
+  --bg-surface: #181a1f;
+  --bg-elevated: rgba(24, 26, 31, 0.88);
+  --bg-subtle: #22252c;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(56, 152, 255, 0.18);
+  --bg-code: #1f2229;
+
+  --text-primary: #eceef2;
+  --text-secondary: #a1a7b5;
+  --text-muted: #707786;
+  --text-on-accent: #ffffff;
+
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+
+  --accent: #3898ff;
+  --accent-hover: #5aaaff;
+  --success: #34c77b;
+  --warning: #f59e0b;
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.14);
+  --warning-bg: rgba(245, 158, 11, 0.16);
+  --success-bg: rgba(52, 199, 123, 0.14);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.48);
+}

@@ -1,0 +1,96 @@
+//! MeshAgent 电脑端后台主服务（Mac / Windows / Linux 通用）。
+//!
+//! 内部严格三层单向无环：
+//! - 底座：`storage`、`workspace`（互不依赖）；
+//! - 核心：`sessions`（仅依赖 `storage` 与 `providers` 抽象接口）；
+//! - 上层：`gateway`（与未来 `team` 互不调用，仅向下组装）。
+
+pub mod gateway;
+pub mod sessions;
+pub mod storage;
+pub mod workspace;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mesh_protocol::ServerInfo;
+use mesh_providers::{CursorDriver, MockDriver, ProviderRegistry};
+use mesh_transport::{LanTransport, Transport};
+use thiserror::Error;
+use tokio::sync::oneshot;
+
+use crate::gateway::GatewayConfig;
+use crate::storage::SqliteStore;
+use crate::workspace::LocalFileSystem;
+
+/// 服务端启动与运行错误。
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("存储初始化失败: {0}")]
+    Storage(String),
+    #[error("传输层监听失败: {0}")]
+    Transport(String),
+    #[error("服务运行异常: {0}")]
+    Runtime(String),
+}
+
+/// 启动后台服务的配置参数。
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// 监听地址（默认 `127.0.0.1:39771`，测试可传 `127.0.0.1:0` 自动分配端口）。
+    pub bind_addr: String,
+    /// 本地数据目录（存放 SQLite 数据库与本机令牌）。
+    pub data_dir: PathBuf,
+    /// 可读节点名称（默认取主机名）。
+    pub node_name: String,
+    /// 是否注册确定性 `mock` 驱动（用于端到端自动化测试）。
+    pub enable_mock_provider: bool,
+}
+
+/// 已启动的后台服务句柄（支持获取真实监听地址、本机管理令牌与优雅关闭）。
+pub struct ServerHandle {
+    pub listen_addr: String,
+    pub ws_url: String,
+    pub local_token: String,
+    pub info: ServerInfo,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl ServerHandle {
+    /// 通知后台服务优雅停止。
+    pub fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// 唯一装配入口：组装存储、工作区、厂商驱动、会话引擎与网关并开始监听。
+pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerError> {
+    let store = Arc::new(
+        SqliteStore::open(&config.data_dir)
+            .await
+            .map_err(|err| ServerError::Storage(err.to_string()))?,
+    );
+    let fs = Arc::new(LocalFileSystem::new());
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(CursorDriver::new()));
+    if config.enable_mock_provider {
+        providers.register(Arc::new(MockDriver::new()));
+    }
+    let providers = Arc::new(providers);
+    let transport: Arc<dyn Transport> = Arc::new(LanTransport::new());
+
+    gateway::serve(
+        GatewayConfig {
+            bind_addr: config.bind_addr,
+            data_dir: config.data_dir,
+            node_name: config.node_name,
+        },
+        transport,
+        store,
+        fs,
+        providers,
+    )
+    .await
+}

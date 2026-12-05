@@ -1,0 +1,19 @@
+[package]
+name = "mesh-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+mesh-protocol = { path = "../protocol" }
+mesh-transport = { path = "../transport" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

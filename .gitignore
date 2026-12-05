@@ -1,0 +1,29 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+**/.vite/
+
+# Local runtime & database files
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# 自动生成的中间产物
+crates/protocol/bindings/
+clients/desktop/src-tauri/gen/

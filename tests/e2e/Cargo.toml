@@ -1,0 +1,17 @@
+[package]
+name = "mesh-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+mesh-connector = { path = "../../crates/connector" }
+mesh-protocol = { path = "../../crates/protocol" }
+mesh-server = { path = "../../crates/server" }
+mesh-transport = { path = "../../crates/transport" }
+tokio.workspace = true
+uuid.workspace = true
