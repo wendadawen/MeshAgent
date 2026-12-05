@@ -650,6 +650,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
+        let Harness { manager, dir, .. } = harness().await?;
+        let cwd = Some(dir.to_string_lossy().into_owned());
+        let mut rx = manager.subscribe();
+        let untitled = manager
+            .create_session(ProviderKind::Mock, None, None, false, cwd.clone(), None, None)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(untitled.title, "新会话");
+        manager
+            .send_message(&untitled.id, "  帮我检查\n一下全量测试的失败用例并逐个修复  ", Vec::new(), false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
+        let renamed = manager.load_session(&untitled.id).await.map_err(|err| err.to_string())?;
+        assert_eq!(renamed.title, "帮我检查 一下全量测试的失败用例并逐");
+
+        let named = manager
+            .create_session(ProviderKind::Mock, None, None, false, cwd, Some("自定义".into()), None)
+            .await
+            .map_err(|err| err.to_string())?;
+        manager
+            .send_message(&named.id, "hello", Vec::new(), false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
+        let kept = manager.load_session(&named.id).await.map_err(|err| err.to_string())?;
+        assert_eq!(kept.title, "自定义");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queues_steers_and_cancels() -> Result<(), String> {
         let Harness {
             manager,

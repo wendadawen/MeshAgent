@@ -11,6 +11,21 @@ use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 use crate::sessions::manager::SessionError;
 
+/// 未命名会话的占位标题；首条消息发出时自动替换为消息开头。
+pub(super) const DEFAULT_TITLE: &str = "新会话";
+const AUTO_TITLE_CHARS: usize = 18;
+
+fn title_from_message(text: &str, images: &[ImageAttachment]) -> Option<String> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = if collapsed.is_empty() {
+        images.first().map(|img| img.name.trim().to_owned())?
+    } else {
+        collapsed
+    };
+    let title: String = source.chars().take(AUTO_TITLE_CHARS).collect();
+    (!title.is_empty()).then_some(title)
+}
+
 /// 启动新一轮对话（支持文本 + 图片）；若底层驱动拉起失败则立即回滚状态为 `Error`。
 pub(super) async fn begin_turn(
     engine: &Engine,
@@ -97,6 +112,12 @@ async fn reserve_turn(
             .driver
             .clone()
             .ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
+        if let Some((text, images)) = &user_payload
+            && state.session.title == DEFAULT_TITLE
+            && let Some(title) = title_from_message(text, images)
+        {
+            state.session.title = title;
+        }
         let turn_id = Uuid::new_v4().to_string();
         state.turn_id = Some(turn_id.clone());
         state.turn_started_at = Some(Instant::now());
