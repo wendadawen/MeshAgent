@@ -1,0 +1,108 @@
+// 浮层类积木：弹层与菜单项、弹窗、提示条、大图预览。
+
+import { useEffect, type ReactNode } from "react";
+import { Icon, type IconName } from "./Icon";
+import styles from "./overlays.module.css";
+
+const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
+
+/** 弹层需放在 position: relative 的锚点容器内。 */
+export function Popover(props: {
+  placement: "below-start" | "below-end" | "above-start";
+  className?: string;
+  children: ReactNode;
+}) {
+  return <div className={cx(styles.pop, styles[props.placement], props.className)}>{props.children}</div>;
+}
+
+export function MenuTitle(props: { children: ReactNode }) {
+  return <div className={styles.mh}>{props.children}</div>;
+}
+
+export function MenuSep() {
+  return <div className={styles.sep} />;
+}
+
+export function MenuItem(props: {
+  icon?: IconName;
+  label: ReactNode;
+  meta?: ReactNode;
+  checked?: boolean;
+  disabled?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <button type="button" className={styles.mi} disabled={props.disabled} onClick={props.onClick}>
+      {props.icon ? <Icon name={props.icon} size={15} className={styles.miIco} /> : null}
+      <span className={styles.miLabel}>{props.label}</span>
+      {props.meta !== undefined ? <span className={styles.miMeta}>{props.meta}</span> : null}
+      {props.checked !== undefined ? (
+        <span className={styles.miCheck}>{props.checked ? <Icon name="check" size={14} /> : null}</span>
+      ) : null}
+    </button>
+  );
+}
+
+export function Dialog(props: {
+  title: string;
+  onClose: () => void;
+  footer?: ReactNode;
+  narrow?: boolean;
+  children: ReactNode;
+}) {
+  const { onClose } = props;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className={styles.ovl} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className={cx(styles.dlg, props.narrow && styles.dlgNarrow)} role="dialog" aria-modal="true" aria-label={props.title}>
+        <div className={styles.dlgHead}>
+          <div className={styles.dlgTitle}>{props.title}</div>
+          <button type="button" className={styles.dlgClose} aria-label="关闭" onClick={onClose}>
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+        <div className={styles.dlgBody}>{props.children}</div>
+        {props.footer ? <div className={styles.dlgFoot}>{props.footer}</div> : null}
+      </div>
+    </div>
+  );
+}
+
+export function Toasts(props: { items: { id: number; text: string; icon: IconName }[] }) {
+  if (props.items.length === 0) return null;
+  return (
+    <div className={styles.toasts}>
+      {props.items.map((t) => (
+        <div key={t.id} className={styles.toast}>
+          <Icon name={t.icon} size={14} />
+          <span>{t.text}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function Lightbox(props: { src: string; onClose: () => void }) {
+  const { onClose } = props;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className={styles.lightbox} onClick={onClose}>
+      <img src={props.src} alt="" />
+      <button type="button" className={styles.lbClose} aria-label="关闭">
+        <Icon name="x" size={18} />
+      </button>
+    </div>
+  );
+}
