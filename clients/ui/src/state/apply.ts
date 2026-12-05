@@ -42,7 +42,7 @@ function placeSession(list: Session[], session: Session, view: { query: string; 
   const needle = view.query.trim().toLowerCase();
   const matched =
     session.archived === view.archived &&
-    (needle.length === 0 || `${session.title} ${session.model}`.toLowerCase().includes(needle));
+    (needle.length === 0 || `${session.title} ${session.cwd} ${session.model}`.toLowerCase().includes(needle));
   const rest = list.filter((item) => item.id !== session.id);
   const next = matched ? [session, ...rest] : rest;
   return next.sort((left, right) => right.updated_at - left.updated_at);

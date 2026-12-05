@@ -38,13 +38,20 @@ pub(crate) fn status(
             println!("  默认模型: {default_model}");
         }
         if !provider.models.is_empty() {
-            let models = provider
-                .models
-                .iter()
-                .map(|model| format!("{} ({})", model.id, model.label))
-                .collect::<Vec<_>>()
-                .join("，");
-            println!("  模型: {models}");
+            if provider.models.len() <= 8 {
+                let models = provider
+                    .models
+                    .iter()
+                    .map(|model| format!("{} ({})", model.id, model.label))
+                    .collect::<Vec<_>>()
+                    .join("，");
+                println!("  模型: {models}");
+            } else {
+                println!(
+                    "  模型: 共 {} 个（完整列表请加 --json）",
+                    provider.models.len()
+                );
+            }
         }
     }
     Ok(())
@@ -92,14 +99,25 @@ pub(crate) fn reply(reply: &Reply, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 终端流式输出状态，避免逐 token 重复打印 `[思考]` 前缀。
+#[derive(Default)]
+pub(crate) struct StreamState {
+    in_thinking: bool,
+    wrote_text: bool,
+}
+
 /// 打印一条实时事件。返回是否已到达本会话的 `TurnFinished`。
-pub(crate) fn event(envelope: &EventEnvelope, json: bool) -> Result<Option<bool>, String> {
+pub(crate) fn event(
+    envelope: &EventEnvelope,
+    json: bool,
+    state: &mut StreamState,
+) -> Result<Option<bool>, String> {
     if json {
         let line =
             serde_json::to_string(envelope).map_err(|err| format!("JSON 序列化失败: {err}"))?;
         println!("{line}");
     } else {
-        render_human(&envelope.event)?;
+        render_human(&envelope.event, state)?;
     }
     match &envelope.event {
         Event::TurnFinished { ok, .. } => Ok(Some(*ok)),
@@ -107,41 +125,73 @@ pub(crate) fn event(envelope: &EventEnvelope, json: bool) -> Result<Option<bool>
     }
 }
 
-fn render_human(event: &Event) -> Result<(), String> {
+fn render_human(event: &Event, state: &mut StreamState) -> Result<(), String> {
     match event {
-        Event::ThinkingDelta { text } => println!("[思考] {text}"),
-        Event::TextDelta { text } => write_stdout(text)?,
+        Event::ThinkingDelta { text } => {
+            if !state.in_thinking {
+                if state.wrote_text {
+                    println!();
+                    state.wrote_text = false;
+                }
+                write_stdout("[思考] ")?;
+                state.in_thinking = true;
+            }
+            write_stdout(text)?;
+        }
+        Event::TextDelta { text } => {
+            if state.in_thinking {
+                println!();
+                state.in_thinking = false;
+            }
+            write_stdout(text)?;
+            state.wrote_text = true;
+        }
         Event::ToolStarted {
             name,
             input_summary,
             ..
         } => {
-            println!("\n[工具开始] {name} {input_summary}");
+            end_inline(state);
+            println!("[工具开始] {name} {input_summary}");
         }
         Event::ToolFinished {
             ok, output_summary, ..
         } => {
-            let state = if *ok { "成功" } else { "失败" };
-            println!("\n[工具结束] {state} {output_summary}");
+            end_inline(state);
+            let label = if *ok { "成功" } else { "失败" };
+            println!("[工具结束] {label} {output_summary}");
         }
         Event::ApprovalRequested { request } => {
-            println!("\n[待审批] {} {}", request.tool_name, request.summary);
+            end_inline(state);
+            println!("[待审批] {} {}", request.tool_name, request.summary);
         }
         Event::TurnFinished { ok, error, .. } => {
+            end_inline(state);
             if *ok {
-                println!("\n[完成]");
+                println!("[完成]");
             } else {
                 let reason = error
                     .as_deref()
                     .filter(|text| !text.is_empty())
                     .unwrap_or("已中断或失败");
-                println!("\n[失败] {reason}");
+                println!("[失败] {reason}");
             }
         }
-        Event::Notice { title, body, .. } => println!("\n[通知] {title}: {body}"),
+        Event::Notice { title, body, .. } => {
+            end_inline(state);
+            println!("[通知] {title}: {body}");
+        }
         _ => {}
     }
     Ok(())
+}
+
+fn end_inline(state: &mut StreamState) {
+    if state.in_thinking || state.wrote_text {
+        println!();
+        state.in_thinking = false;
+        state.wrote_text = false;
+    }
 }
 
 fn session_line(session: &Session) -> String {

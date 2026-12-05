@@ -3,6 +3,7 @@
 mod engine;
 mod live;
 pub mod manager;
+mod pump;
 mod records;
 pub mod terminal_sync;
 mod turn;

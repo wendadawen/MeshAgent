@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::sessions::engine::{Engine, now_ms};
 use crate::sessions::manager::SessionError;
-use crate::sessions::turn;
+use crate::sessions::pump;
 
 /// 进程内正在托管的会话。
 pub(super) struct LiveSession {
@@ -111,7 +111,7 @@ impl LiveSession {
         let engine = engine.clone();
         let live = Arc::clone(self);
         tokio::spawn(async move {
-            turn::run_pump(rx, engine, live, generation).await;
+            pump::run_pump(rx, engine, live, generation).await;
         });
         Ok(())
     }

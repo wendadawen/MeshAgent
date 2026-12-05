@@ -45,12 +45,15 @@ export function ComposerBar(props: {
       ) : null}
       {hints.length > 0 ? (
         <div className={styles.hints}>
-          {hints.map((item) => (
-            <button key={item.name} type="button" className={styles.hint} onClick={() => setDraft(`/${item.name} `)}>
-              <span>/{item.name}</span>
-              <span className={styles.hintDesc}>{item.description}</span>
-            </button>
-          ))}
+          {hints.map((item) => {
+            const label = item.name.startsWith("/") ? item.name : `/${item.name}`;
+            return (
+              <button key={item.name} type="button" className={styles.hint} onClick={() => setDraft(`${label} `)}>
+                <span>{label}</span>
+                <span className={styles.hintDesc}>{item.description}</span>
+              </button>
+            );
+          })}
         </div>
       ) : null}
       <textarea
