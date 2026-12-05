@@ -258,6 +258,7 @@ async fn stream_until_own_turn(
     json: bool,
 ) -> Result<bool, String> {
     let mut armed = false;
+    let mut stream = present::StreamState::default();
     loop {
         let envelope = next_envelope(events).await?;
         let own_session = envelope.session_id.as_deref() == Some(session_id);
@@ -268,7 +269,7 @@ async fn stream_until_own_turn(
         {
             armed = true;
         }
-        if let Some(ok) = present::event(&envelope, json)?
+        if let Some(ok) = present::event(&envelope, json, &mut stream)?
             && armed
             && own_session
         {

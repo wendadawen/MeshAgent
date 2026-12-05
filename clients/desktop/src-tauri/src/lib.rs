@@ -159,20 +159,7 @@ async fn mesh_local_daemon_status(
 async fn mesh_start_local_daemon(
     state: State<'_, DesktopState>,
 ) -> Result<HostTargetDto, String> {
-    let target = state.daemon.start().await?;
-    let config = HostConfig {
-        host_id: target.host_id.clone(),
-        name: target.name.clone(),
-        lan_urls: target.lan_urls.clone(),
-        relay_url: target.relay_url.clone(),
-        token: target.token.clone(),
-    };
-    state
-        .pool
-        .connect(config)
-        .await
-        .map_err(|err| err.to_string())?;
-    Ok(target)
+    state.daemon.start().await
 }
 
 #[tauri::command]
