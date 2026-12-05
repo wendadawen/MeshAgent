@@ -1,0 +1,36 @@
+.root {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.p {
+  margin: 0 0 var(--space-2);
+  white-space: pre-wrap;
+}
+
+.list {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-4);
+}
+
+.code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+}
+
+.pre {
+  max-width: 100%;
+  margin: 0 0 var(--space-2);
+  padding: var(--space-3);
+  overflow-x: auto;
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: pre;
+}

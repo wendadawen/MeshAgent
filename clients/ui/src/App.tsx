@@ -1,5 +1,17 @@
-// MeshAgent 共享前端根组件（占位入口，由前端与桌面壳子代理完整落地）。
+// 共享前端入口：选定通信桥后交给状态层与界面骨架。
+
+import { useMemo } from "react";
+import { createActiveBridge } from "./bridge";
+import { useMeshStore } from "./state/useMeshStore";
+import { AppShell } from "./views/AppShell";
+import styles from "./App.module.css";
 
 export function App() {
-  return <main>MeshAgent</main>;
+  const bridge = useMemo(() => createActiveBridge(), []);
+  const store = useMeshStore(bridge);
+  return (
+    <div className={styles.root}>
+      <AppShell store={store} />
+    </div>
+  );
 }
