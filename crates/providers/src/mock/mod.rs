@@ -34,7 +34,6 @@ impl SessionDriver for MockDriver {
                 ModelInfo {
                     id: "mock-fast".into(),
                     label: "Mock Fast".into(),
-                    context_limit: Some(128_000),
                     efforts: vec!["low".into(), "medium".into(), "high".into()],
                     default_effort: Some("medium".into()),
                     supports_fast: true,
@@ -43,7 +42,6 @@ impl SessionDriver for MockDriver {
                 ModelInfo {
                     id: "mock-pro".into(),
                     label: "Mock Pro".into(),
-                    context_limit: Some(256_000),
                     efforts: vec!["medium".into(), "high".into()],
                     default_effort: Some("high".into()),
                     supports_fast: false,
@@ -252,10 +250,7 @@ mod tests {
         assert_sent(session.send_turn(TurnInput::text("payload")).await);
         let events = collect_turn(&mut rx).await;
         let used = events.iter().find_map(|event| match event {
-            DriverEvent::ContextUpdated {
-                used,
-                limit: Some(128_000),
-            } => Some(*used),
+            DriverEvent::ContextUpdated { used } => Some(*used),
             _ => None,
         });
         let Some(used) = used else {

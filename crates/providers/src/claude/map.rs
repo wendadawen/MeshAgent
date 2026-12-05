@@ -179,7 +179,6 @@ impl ClaudeTurnParser {
         {
             out.push(DriverEvent::ContextUpdated {
                 used: u.total_tokens,
-                limit: Some(200_000),
             });
         }
         let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)

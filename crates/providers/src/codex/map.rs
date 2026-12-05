@@ -101,10 +101,6 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| efforts.first().cloned());
-        let context_limit = item
-            .get("contextWindow")
-            .or_else(|| item.get("modelContextWindow"))
-            .and_then(Value::as_u64);
         let supports_image = item
             .get("inputModalities")
             .and_then(Value::as_array)
@@ -117,7 +113,6 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
             models.push(ModelInfo {
                 id: id.to_string(),
                 label: label.to_string(),
-                context_limit,
                 efforts,
                 default_effort,
                 supports_fast: false,
@@ -374,11 +369,7 @@ fn map_token_usage(params: &Value) -> Option<DriverEvent> {
         .get("totalTokens")
         .and_then(Value::as_u64)
         .or_else(|| current.get("inputTokens").and_then(Value::as_u64))?;
-    let limit = usage
-        .get("modelContextWindow")
-        .and_then(Value::as_u64)
-        .or_else(|| current.get("modelContextWindow").and_then(Value::as_u64));
-    Some(DriverEvent::ContextUpdated { used, limit })
+    Some(DriverEvent::ContextUpdated { used })
 }
 
 fn non_empty_str(obj: &Value, key: &str) -> Option<String> {
@@ -407,7 +398,6 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].efforts, vec!["low", "medium", "high"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
-        assert_eq!(models[0].context_limit, Some(272_000));
         assert!(!models[0].supports_image);
     }
 
@@ -428,7 +418,7 @@ mod tests {
         }));
         assert!(matches!(
             ctx,
-            Some(DriverEvent::ContextUpdated { used: 22254, limit: Some(258400) })
+            Some(DriverEvent::ContextUpdated { used: 22254 })
         ));
     }
 }

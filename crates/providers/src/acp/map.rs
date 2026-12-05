@@ -310,8 +310,7 @@ fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
 
 fn map_usage_update(update: &Value) -> Option<DriverEvent> {
     let used = update.get("used").or_else(|| update.get("usedTokens")).and_then(Value::as_u64)?;
-    let limit = update.get("size").or_else(|| update.get("contextLimit")).and_then(Value::as_u64);
-    Some(DriverEvent::ContextUpdated { used, limit })
+    Some(DriverEvent::ContextUpdated { used })
 }
 
 fn extract_chunk_text(update: &Value) -> Option<String> {
