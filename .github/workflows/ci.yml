@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: 架构守卫、Rust 门禁与前端构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 运行架构边界守卫
+        run: node tests/arch/check.mjs
+
+      - name: 校验协议 TS 绑定是否与 Rust 同步
+        run: |
+          TS_RS_EXPORT_DIR="$PWD/clients/ui/src/protocol/generated" cargo test -p mesh-protocol
+          git diff --exit-code clients/ui/src/protocol/generated
+
+      - name: Rust Clippy（零警告门禁）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust 全量单测与精简 E2E
+        run: cargo test --workspace
+
+      - name: 前端类型检查与生产构建
+        run: |
+          npm --prefix clients/ui ci
+          npm --prefix clients/ui run check
+          npm --prefix clients/ui run build

@@ -1,0 +1,91 @@
+//! 存储层核心抽象接口（7 大交接点之一）。
+//!
+//! 上层会话与网关模块只依赖本接口读写状态，绝不直接编写 SQL 或触碰数据库文件细节。
+
+use async_trait::async_trait;
+use mesh_protocol::{
+    AccountProfile, DeviceInfo, Event, EventEnvelope, ExternalMcpServer, Session,
+};
+use thiserror::Error;
+
+/// 存储层统一错误。
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("数据库连接或迁移失败: {0}")]
+    Init(String),
+    #[error("数据读写失败: {0}")]
+    Query(String),
+    #[error("数据编解码失败: {0}")]
+    Codec(String),
+    #[error("目标记录不存在: {0}")]
+    NotFound(String),
+}
+
+/// 持久化的已配对设备记录（含令牌哈希，不存明文）。
+#[derive(Debug, Clone)]
+pub struct StoredDevice {
+    pub info: DeviceInfo,
+    pub token_hash: String,
+}
+
+/// 核心持久化存储接口。
+#[async_trait]
+pub trait Store: Send + Sync {
+    /// 读取或写入节点级键值元数据（如 `node_id`）。
+    async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError>;
+    async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError>;
+
+    /// 会话增删改查（支持按关键词搜索与归档筛选）。
+    async fn save_session(&self, session: &Session) -> Result<(), StoreError>;
+    async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError>;
+    async fn list_sessions(
+        &self,
+        include_archived: bool,
+        query: Option<&str>,
+    ) -> Result<Vec<Session>, StoreError>;
+
+    /// 追加一条带严格自增序号 `seq` 的事件并落盘返回完整信封。
+    async fn append_event(
+        &self,
+        session_id: Option<&str>,
+        event: Event,
+    ) -> Result<EventEnvelope, StoreError>;
+    /// 按全局序号增量拉取 `(since_seq, ...]` 事件（断线续传核心查询）。
+    async fn list_events_since(
+        &self,
+        since_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 查询单个会话的历史事件流。
+    async fn list_session_events(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 获取当前最新事件序号（空库返回 0）。
+    async fn latest_seq(&self) -> Result<u64, StoreError>;
+
+    /// 已配对设备与令牌管理。
+    async fn save_device(&self, device: &StoredDevice) -> Result<(), StoreError>;
+    async fn find_device_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<StoredDevice>, StoreError>;
+    async fn list_devices(&self) -> Result<Vec<DeviceInfo>, StoreError>;
+    async fn touch_device(&self, device_id: &str, seen_at: i64) -> Result<(), StoreError>;
+    async fn delete_device(&self, device_id: &str) -> Result<bool, StoreError>;
+
+    /// 账号配置与外部 MCP 配置（第 1 期建表留口，后续阶段直接使用）。
+    async fn list_accounts(&self) -> Result<Vec<AccountProfile>, StoreError>;
+    async fn save_account(&self, account: &AccountProfile) -> Result<(), StoreError>;
+    async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError>;
+    async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError>;
+}
+
+/// 二进制附件存储接口（第 5 期用于发图片与文件附件，与关系库解耦）。
+#[async_trait]
+pub trait BlobStore: Send + Sync {
+    async fn put(&self, bytes: &[u8], content_type: &str) -> Result<String, StoreError>;
+    async fn get(&self, id: &str) -> Result<Option<(Vec<u8>, String)>, StoreError>;
+    async fn delete(&self, id: &str) -> Result<bool, StoreError>;
+}
