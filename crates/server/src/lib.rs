@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mesh_protocol::ServerInfo;
-use mesh_providers::{CursorDriver, MockDriver, ProviderRegistry};
+use mesh_providers::{
+    AgyDriver, ClaudeDriver, CodexDriver, CursorDriver, MockDriver, ProviderRegistry,
+};
 use mesh_transport::{LanTransport, Transport};
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -79,6 +81,9 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let fs = Arc::new(LocalFileSystem::new());
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(CursorDriver::new()));
+    providers.register(Arc::new(CodexDriver::new()));
+    providers.register(Arc::new(ClaudeDriver::new()));
+    providers.register(Arc::new(AgyDriver::new()));
     if config.enable_mock_provider {
         providers.register(Arc::new(MockDriver::new()));
     }

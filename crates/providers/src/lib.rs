@@ -3,12 +3,15 @@
 //! 内部四层清晰分离（单向无环）：
 //! - `process`：OS 子进程探测、敏感环境清理与回收；
 //! - `stdio`：双向 NDJSON 与 JSON-RPC 2.0 通道；
-//! - `acp`：标准 ACP 常驻会话引擎（Cursor / Gemini 共用）；
-//! - `cursor` / `mock`：极薄厂商适配实现。
+//! - `acp`：标准 ACP 常驻会话引擎（Cursor / Antigravity 共用）；
+//! - `cursor` / `agy` / `codex` / `claude` / `mock`：各厂商薄适配实现。
 //!
 //! 上层仅依赖 `traits.rs` 中的冻结抽象接口。
 
 pub(crate) mod acp;
+pub mod agy;
+pub mod claude;
+pub mod codex;
 pub mod cursor;
 pub mod mock;
 pub(crate) mod process;
@@ -16,6 +19,9 @@ pub mod registry;
 pub(crate) mod stdio;
 pub mod traits;
 
+pub use agy::AgyDriver;
+pub use claude::ClaudeDriver;
+pub use codex::CodexDriver;
 pub use cursor::CursorDriver;
 pub use mock::MockDriver;
 pub use registry::ProviderRegistry;

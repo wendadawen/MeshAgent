@@ -1,0 +1,259 @@
+//! Codex 常驻连接管理：握手、thread 新建/恢复与服务端通知/反向审批分派。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use mesh_protocol::{ApprovalDecision, PermissionMode};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::codex::map::{
+    ApprovalStyle, approval_cancel_reply, approval_policy, approval_reply, map_notification,
+    parse_approval_request, parse_turn_completed,
+};
+use crate::process::utf8_path;
+use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
+use crate::stdio::ndjson::NdjsonChannel;
+use crate::traits::{DriverEvent, ProviderError};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(20);
+const THREAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) struct PendingApproval {
+    pub rpc: Arc<JsonRpcClient>,
+    pub rpc_id: Value,
+    pub style: ApprovalStyle,
+}
+
+pub(super) struct LiveCodex {
+    pub rpc: Arc<JsonRpcClient>,
+    pub thread_id: String,
+}
+
+pub(super) struct CodexState {
+    pub bin: PathBuf,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub events: mpsc::UnboundedSender<DriverEvent>,
+    pub external_id: Mutex<Option<String>>,
+    pub model: Mutex<String>,
+    pub permission: Mutex<PermissionMode>,
+    pub conn: Mutex<Option<Arc<LiveCodex>>>,
+    pub approvals: Mutex<HashMap<String, PendingApproval>>,
+    pub active_turn_id: Mutex<Option<String>>,
+    pub turn_active: AtomicBool,
+    pub cancelled: AtomicBool,
+    pub stopped: AtomicBool,
+}
+
+impl CodexState {
+    pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveCodex>, ProviderError> {
+        let mut guard = self.conn.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
+        if let Some(existing) = guard.as_ref()
+            && !existing.rpc.is_closed()
+        {
+            return Ok(Arc::clone(existing));
+        }
+
+        let args = vec!["app-server".to_string(), "--stdio".to_string()];
+        let cwd_text = utf8_path(&self.cwd)?;
+        let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
+        let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
+        let rpc = Arc::new(rpc);
+
+        let state_loop = Arc::clone(self);
+        let rpc_loop = Arc::clone(&rpc);
+        tokio::spawn(async move {
+            pump_inbound(state_loop, rpc_loop, inbound_rx).await;
+        });
+
+        let init_res = rpc
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": { "name": "meshagent", "version": "0.1.0" },
+                    "capabilities": {}
+                }),
+                Some(INIT_TIMEOUT),
+            )
+            .await;
+        if let Err(err) = init_res {
+            rpc.shutdown().await;
+            return Err(err);
+        }
+        let _ = rpc.notify("initialized", json!({})).await;
+
+        let model = self.model.lock().await.clone();
+        let policy = approval_policy(*self.permission.lock().await);
+        let saved_id = self.external_id.lock().await.clone();
+        let thread_id = match open_or_resume_thread(&rpc, saved_id, &cwd_text, &model, policy).await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                rpc.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let mut ext = self.external_id.lock().await;
+        let changed = ext.as_deref() != Some(thread_id.as_str());
+        *ext = Some(thread_id.clone());
+        drop(ext);
+        if changed {
+            let _ = self.events.send(DriverEvent::ExternalId {
+                external_id: thread_id.clone(),
+            });
+        }
+
+        let live = Arc::new(LiveCodex { rpc, thread_id });
+        *guard = Some(Arc::clone(&live));
+        Ok(live)
+    }
+
+    pub(super) async fn finish_turn(&self, ok: bool, error: Option<String>) {
+        if !self.turn_active.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        *self.active_turn_id.lock().await = None;
+        self.cancel_pending_approvals().await;
+        let _ = self.events.send(DriverEvent::TurnFinished { ok, error });
+    }
+
+    pub(super) async fn cancel_pending_approvals(&self) {
+        let items: Vec<PendingApproval> = {
+            let mut map = self.approvals.lock().await;
+            map.drain().map(|(_, item)| item).collect()
+        };
+        for item in items {
+            let _ = item
+                .rpc
+                .reply_ok(item.rpc_id, approval_cancel_reply(item.style))
+                .await;
+        }
+    }
+}
+
+async fn open_or_resume_thread(
+    rpc: &JsonRpcClient,
+    saved_id: Option<String>,
+    cwd: &str,
+    model: &str,
+    policy: &str,
+) -> Result<String, ProviderError> {
+    if let Some(existing_id) = saved_id {
+        let mut params = json!({
+            "threadId": existing_id,
+            "cwd": cwd,
+            "approvalPolicy": policy,
+        });
+        if !model.trim().is_empty() && model != "default" {
+            params["model"] = Value::String(model.to_string());
+        }
+        match rpc.call("thread/resume", params, Some(THREAD_TIMEOUT)).await {
+            Ok(_) => return Ok(existing_id),
+            Err(err) => warn!("Codex thread/resume 失败，回退新建会话: {err}"),
+        }
+    }
+    let mut params = json!({ "cwd": cwd, "approvalPolicy": policy });
+    if !model.trim().is_empty() && model != "default" {
+        params["model"] = Value::String(model.to_string());
+    }
+    let res = rpc.call("thread/start", params, Some(THREAD_TIMEOUT)).await?;
+    res.get("thread")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| ProviderError::Process("Codex thread/start 未返回 thread.id".into()))
+}
+
+async fn pump_inbound(
+    state: Arc<CodexState>,
+    rpc: Arc<JsonRpcClient>,
+    mut rx: mpsc::UnboundedReceiver<RpcInbound>,
+) {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            RpcInbound::Notification { method, params } => {
+                if !state.turn_active.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if method == "turn/completed" {
+                    let (ok, err) = parse_turn_completed(&params);
+                    let cancelled = state.cancelled.load(Ordering::SeqCst);
+                    let final_err = if cancelled { Some("已打断".into()) } else { err };
+                    state.finish_turn(ok && !cancelled, final_err).await;
+                    continue;
+                }
+                if method == "thread/compacted" {
+                    state.finish_turn(true, None).await;
+                    continue;
+                }
+                for event in map_notification(&method, &params) {
+                    let _ = state.events.send(event);
+                }
+            }
+            RpcInbound::Request { id, method, params } => {
+                handle_server_request(&state, &rpc, id, &method, &params).await;
+            }
+            RpcInbound::Closed { stderr } => {
+                if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
+                    warn!("Codex 常驻进程退出，stderr: {stderr}");
+                }
+                if state.turn_active.load(Ordering::SeqCst) {
+                    let msg = if state.cancelled.load(Ordering::SeqCst) {
+                        "已打断".into()
+                    } else {
+                        "Codex 常驻进程意外退出".into()
+                    };
+                    state.finish_turn(false, Some(msg)).await;
+                }
+                break;
+            }
+        }
+    }
+}
+
+async fn handle_server_request(
+    state: &CodexState,
+    rpc: &Arc<JsonRpcClient>,
+    rpc_id: Value,
+    method: &str,
+    params: &Value,
+) {
+    let Some(parsed) = parse_approval_request(method, params) else {
+        let _ = rpc
+            .reply_error(rpc_id, -32601, &format!("客户端未实现方法: {method}"))
+            .await;
+        return;
+    };
+    if *state.permission.lock().await == PermissionMode::Auto {
+        let _ = rpc
+            .reply_ok(rpc_id, approval_reply(parsed.style, ApprovalDecision::Allow))
+            .await;
+        return;
+    }
+    let approval_id = Uuid::new_v4().to_string();
+    state.approvals.lock().await.insert(
+        approval_id.clone(),
+        PendingApproval {
+            rpc: Arc::clone(rpc),
+            rpc_id,
+            style: parsed.style,
+        },
+    );
+    let _ = state.events.send(DriverEvent::ApprovalRequested {
+        approval_id,
+        tool_name: parsed.tool_name,
+        summary: parsed.summary,
+        detail: parsed.detail,
+    });
+}
