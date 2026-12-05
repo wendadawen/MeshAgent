@@ -1,6 +1,5 @@
 //! 会话落盘、内存装载与字段更新。
 
-use std::path::Path;
 use std::sync::Arc;
 
 use mesh_protocol::{Event, PermissionMode, ProviderKind, Session, SessionStatus, SlashCommand};
@@ -9,7 +8,7 @@ use uuid::Uuid;
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, normalize_restarted};
 use crate::sessions::manager::{SessionError, SessionManager};
-use crate::sessions::turn::{begin_compact, reset_context};
+use crate::sessions::turn::{DEFAULT_TITLE, begin_compact, reset_context};
 
 pub(super) struct CreateParams {
     pub provider: ProviderKind,
@@ -51,13 +50,8 @@ impl SessionManager {
             .or_else(|| matched.and_then(|m| m.default_effort.clone()));
         let context_limit = matched.and_then(|m| m.context_limit);
         let title = match params.title {
-            Some(value) if !value.trim().is_empty() => value,
-            _ => cwd
-                .as_deref()
-                .and_then(|dir| Path::new(dir).file_name().and_then(|name| name.to_str()))
-                .filter(|name| !name.is_empty())
-                .unwrap_or("新会话")
-                .to_owned(),
+            Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
+            _ => DEFAULT_TITLE.to_owned(),
         };
         let now = now_ms();
         let session = Session {
