@@ -1,0 +1,14 @@
+.conn {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-warn-soft);
+  font-size: var(--fs-xs);
+  color: var(--color-warn);
+  text-align: center;
+}

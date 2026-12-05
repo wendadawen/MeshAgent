@@ -1,50 +1,39 @@
-// 静谧双栏响应式骨架（1:1 对齐 docs/prototype/meshagent.html，支持拖动调宽与全局快捷键）。
+// 应用骨架：宽屏「侧栏 + 主区 + 右侧工作区」三栏，窄屏三页滑动切换；全局快捷键与拖动调宽。
 
-import { useEffect, useRef, useState } from "react";
-import { Icon } from "../components/Icon";
-import { lsGet, lsSet } from "../state/prefs";
-import type { MeshController } from "../state/types";
-import { ChatView } from "./ChatView";
-import { NewSessionModal } from "./NewSessionModal";
-import { SettingsView } from "./SettingsView";
-import { SidebarView } from "./SidebarView";
+import { useEffect, useState } from "react";
+import { Lightbox, Toasts } from "../components/overlays";
+import { SIZE, usePrefs } from "../state/prefs";
+import { useMesh } from "../state/store";
+import { openDialog, openLightbox } from "../state/ui";
+import { ChatView } from "./chat/ChatView";
+import { ConnBanner } from "./ConnBanner";
+import { Dialogs } from "./dialogs/Dialogs";
+import { clamp, useDragSize, useNarrow } from "./hooks";
+import { SettingsView } from "./settings/SettingsView";
+import { Sidebar } from "./sidebar/Sidebar";
+import { Workspace } from "./workspace/Workspace";
 import styles from "./AppShell.module.css";
 
-type ViewMode = "chat" | "settings";
-
-export function AppShell(props: { store: MeshController }) {
-  const { store } = props;
-  const appRef = useRef<HTMLDivElement>(null);
-  const [narrow, setNarrow] = useState(false);
+export function AppShell() {
+  const narrow = useNarrow();
   const [collapsed, setCollapsed] = useState(false);
-  const [dragging, setDragging] = useState(false);
-  const [mobileView, setMobileView] = useState<"list" | "main">("list");
-  const [mode, setMode] = useState<ViewMode>("chat");
-  const [creating, setCreating] = useState(false);
-  const [seedCwd, setSeedCwd] = useState<string | null>(null);
-  const sideWRef = useRef<number>(Number(lsGet("meshagent.sideW")) || 268);
+  const mode = useMesh((s) => s.mode);
+  const view = useMesh((s) => s.narrowView);
+  const panelOpen = useMesh((s) => (s.activeId ? (s.panels[s.activeId]?.open ?? false) : false));
+  const toasts = useMesh((s) => s.toasts);
+  const lightbox = useMesh((s) => s.lightbox);
+  const setPrefs = usePrefs((s) => s.set);
+  const sideCollapsed = !narrow && collapsed;
 
   useEffect(() => {
-    appRef.current?.style.setProperty("--side-w", `${sideWRef.current}px`);
-  }, []);
-
-  useEffect(() => {
-    const media = window.matchMedia("(max-width: 959px)");
-    const apply = () => setNarrow(media.matches);
-    apply();
-    media.addEventListener("change", apply);
-    return () => media.removeEventListener("change", apply);
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (mod && event.key.toLowerCase() === "n") {
-        event.preventDefault();
-        setSeedCwd(null);
-        setCreating(true);
-      } else if (mod && event.key.toLowerCase() === "b" && !narrow) {
-        event.preventDefault();
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === "n") {
+        e.preventDefault();
+        openDialog({ kind: "new", dir: null, noDir: false });
+      } else if (key === "b" && !narrow) {
+        e.preventDefault();
         setCollapsed((v) => !v);
       }
     };
@@ -52,117 +41,67 @@ export function AppShell(props: { store: MeshController }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [narrow]);
 
-  const startSideDrag = (startX: number) => {
-    if (narrow || collapsed) return;
-    const baseW = sideWRef.current;
-    setDragging(true);
-    const onMove = (ev: MouseEvent) => {
-      const next = Math.max(220, Math.min(440, baseW + ev.clientX - startX));
-      sideWRef.current = next;
-      appRef.current?.style.setProperty("--side-w", `${next}px`);
-    };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      setDragging(false);
-      lsSet("meshagent.sideW", String(sideWRef.current));
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  };
+  const dragSide = useDragSize({
+    axis: "x",
+    sign: 1,
+    get: () => usePrefs.getState().sideWidth,
+    apply: (w) => setPrefs({ sideWidth: clamp(w, SIZE.side.min, SIZE.side.max) }),
+  });
+  const dragPanel = useDragSize({
+    axis: "x",
+    sign: -1,
+    get: () => usePrefs.getState().panelWidth,
+    apply: (w) => {
+      const max = Math.max(SIZE.panel.min, window.innerWidth - usePrefs.getState().sideWidth - 420);
+      setPrefs({ panelWidth: clamp(w, SIZE.panel.min, max) });
+    },
+  });
 
-  const resetSideWidth = () => {
-    sideWRef.current = 268;
-    appRef.current?.style.setProperty("--side-w", "268px");
-    lsSet("meshagent.sideW", "268");
-  };
-
-  const openCreate = (presetCwd?: string | null) => {
-    setSeedCwd(presetCwd ?? null);
-    setCreating(true);
-  };
-
-  const openSettings = () => {
-    setMode("settings");
-    setMobileView("main");
-    void store.refreshDevices();
-  };
-
-  const appClasses = [
-    styles.app,
-    narrow ? styles.narrow : "",
-    !narrow && collapsed ? styles.collapsed : "",
-    dragging ? styles.dragging : "",
-    narrow && mobileView === "list" ? styles.narrowList : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const panelShown = narrow ? view === "panel" : mode === "chat" && panelOpen;
+  const sideShown = narrow ? view === "list" : !sideCollapsed;
+  const mainShown = !narrow || view === "chat";
 
   return (
-    <div className={appClasses} ref={appRef}>
-      <SidebarView
-        store={store}
-        settingsOpen={mode === "settings"}
-        onCollapse={() => setCollapsed(true)}
-        onStartDrag={startSideDrag}
-        onResetWidth={resetSideWidth}
-        onCreate={openCreate}
-        onSelectSession={(sessionId) => {
-          store.selectSession(sessionId);
-          setMode("chat");
-          setMobileView("main");
-        }}
-        onOpenSettings={openSettings}
-      />
-
-      <main className={styles.main}>
-        {store.connection.state === "reconnecting" ? (
-          <div className={styles.connBanner}>
-            <Icon name="spin" size={13} spin />
-            <span>正在重连 Hub（第 {store.connection.attempt} 次）</span>
-          </div>
-        ) : null}
-
+    <div
+      className={styles.app}
+      data-narrow={narrow || undefined}
+      data-view={narrow ? view : undefined}
+      data-collapsed={sideCollapsed || undefined}
+      data-panel={(!narrow && panelShown) || undefined}
+    >
+      <aside className={styles.side} inert={!sideShown}>
+        <div className={styles.sideIn}>
+          <Sidebar narrow={narrow} onCollapse={() => setCollapsed(true)} />
+        </div>
+        <div
+          className={styles.sideDrag}
+          title="拖动调整宽度，双击还原"
+          onMouseDown={dragSide}
+          onDoubleClick={() => setPrefs({ sideWidth: SIZE.side.def })}
+        />
+      </aside>
+      <main className={styles.main} inert={!mainShown}>
+        <ConnBanner />
         {mode === "settings" ? (
-          <SettingsView
-            store={store}
-            narrow={narrow}
-            sidebarCollapsed={!narrow && collapsed}
-            onExpandSidebar={() => setCollapsed(false)}
-            onBack={() => setMobileView("list")}
-          />
+          <SettingsView narrow={narrow} collapsed={sideCollapsed} onExpand={() => setCollapsed(false)} />
         ) : (
-          <ChatView
-            store={store}
-            narrow={narrow}
-            sidebarCollapsed={!narrow && collapsed}
-            onBackToList={() => setMobileView("list")}
-            onExpandSidebar={() => setCollapsed(false)}
-            onCreate={() => openCreate(null)}
-          />
+          <ChatView narrow={narrow} collapsed={sideCollapsed} onExpand={() => setCollapsed(false)} />
         )}
       </main>
-
-      {creating ? (
-        <NewSessionModal
-          store={store}
-          initialCwd={seedCwd}
-          onClose={() => setCreating(false)}
-          onCreated={() => {
-            setMode("chat");
-            setMobileView("main");
-          }}
+      <aside className={styles.panel} inert={!panelShown}>
+        <div
+          className={styles.panelDrag}
+          title="拖动调整宽度，双击还原"
+          onMouseDown={dragPanel}
+          onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
         />
-      ) : null}
-
-      {store.notice ? (
-        <div className={styles.toasts}>
-          <button type="button" className={styles.toast} onClick={store.dismissNotice}>
-            <Icon name="check" size={14} />
-            <span>{store.notice}</span>
-          </button>
+        <div className={styles.panelIn}>
+          <Workspace narrow={narrow} />
         </div>
-      ) : null}
+      </aside>
+      <Dialogs />
+      <Toasts items={toasts} />
+      {lightbox ? <Lightbox src={lightbox} onClose={() => openLightbox(null)} /> : null}
     </div>
   );
 }

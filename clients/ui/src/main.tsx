@@ -4,9 +4,9 @@ import "./styles/reset.css";
 import "./styles/tokens.css";
 import { App } from "./App";
 
-const rootEl = document.getElementById("root");
-if (rootEl) {
-  createRoot(rootEl).render(
+const root = document.getElementById("root");
+if (root) {
+  createRoot(root).render(
     <StrictMode>
       <App />
     </StrictMode>,
