@@ -5,17 +5,17 @@ import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Select, StatusDot, Switch, TextInput } from "../../components/controls";
 import { relAgo } from "../../state/format";
-import { createPairingCode, notYet, revokeDevice, toggleDaemon, updateHubSettings } from "../../state/hubActions";
+import { createPairingCode, notYet, revokeLink, toggleDaemon, updateHubSettings } from "../../state/hubActions";
 import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
-import type { DeviceLevel } from "../../state/types";
+import type { LinkLevel } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
 const LEVELS = [["write", "读写"], ["admin", "管理"]] as const;
-const LEVEL_LABEL: Record<DeviceLevel, string> = { write: "读写", admin: "管理" };
+const LEVEL_LABEL: Record<LinkLevel, string> = { write: "读写", admin: "管理" };
 
 /** 空闲休眠可选档位；当前值不在档位里时也一并列出。 */
 function idleOptions(current: number | null) {
@@ -90,9 +90,9 @@ export function HubServicePage() {
 }
 
 export function LinksPage() {
-  const devices = useMesh((s) => s.devices);
-  const [level, setLevel] = useState<DeviceLevel>("write");
-  const [pair, setPair] = useState<{ code: string; expiresAt: number; level: DeviceLevel } | null>(null);
+  const links = useMesh((s) => s.links);
+  const [level, setLevel] = useState<LinkLevel>("write");
+  const [pair, setPair] = useState<{ code: string; expiresAt: number; level: LinkLevel } | null>(null);
   const now = useNow(1000);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
 
@@ -127,7 +127,7 @@ export function LinksPage() {
           </div>
         ) : (
           <Row label="权限">
-            <Segmented<DeviceLevel> value={level} options={LEVELS} onChange={setLevel} />
+            <Segmented<LinkLevel> value={level} options={LEVELS} onChange={setLevel} />
             <Button variant="primary" size="sm" onClick={() => void issue()}>
               生成配对码
             </Button>
@@ -136,8 +136,8 @@ export function LinksPage() {
       </Card>
       <Group title="已配对" />
       <Card>
-        {devices.length === 0 ? <EmptyRow>无</EmptyRow> : null}
-        {devices.map((d) => (
+        {links.length === 0 ? <EmptyRow>无</EmptyRow> : null}
+        {links.map((d) => (
           <Row
             key={d.id}
             icon={<Icon name={/mac|pc|windows/i.test(d.name) ? "monitor" : "phone"} size={18} className={styles.rowIco} />}
@@ -149,7 +149,7 @@ export function LinksPage() {
               groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]}
               onChange={() => notYet(2)}
             />
-            <Button size="xs" onClick={() => void revokeDevice(d.id)}>
+            <Button size="xs" onClick={() => void revokeLink(d.id)}>
               踢下线
             </Button>
           </Row>

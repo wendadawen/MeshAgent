@@ -80,14 +80,14 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
             return;
         }
     };
-    let device_id = principal.as_ref().map(|item| item.device_id.clone());
+    let link_id = principal.as_ref().map(|item| item.link_id.clone());
     if !send_frame(
         channel.as_ref().as_ref(),
         &ServerFrame::Welcome {
             protocol_version: PROTOCOL_VERSION,
             server: state.server_info().await,
             latest_seq,
-            device_id,
+            link_id,
         },
     )
     .await
@@ -222,7 +222,7 @@ async fn run_loop(
     mut last_sent: u64,
 ) {
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
-    let device_id = principal.as_ref().map(|p| p.device_id.clone());
+    let link_id = principal.as_ref().map(|p| p.link_id.clone());
     loop {
         tokio::select! {
             incoming = channel.recv() => {
@@ -277,10 +277,10 @@ async fn run_loop(
             }
             revoked = next_broadcast(revocations) => {
                 match revoked {
-                    Some(Ok(id)) if device_id.as_deref() == Some(id.as_str()) => {
+                    Some(Ok(id)) if link_id.as_deref() == Some(id.as_str()) => {
                         let _ = send_frame(
                             channel.as_ref().as_ref(),
-                            &ServerFrame::AuthError { message: "当前设备凭证已被撤销".into() },
+                            &ServerFrame::AuthError { message: "当前 Link 凭证已被撤销".into() },
                         ).await;
                         break;
                     }

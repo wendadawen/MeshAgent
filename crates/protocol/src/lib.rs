@@ -12,10 +12,10 @@ pub mod wire;
 pub use command::{Command, ErrorPayload, Reply, RpcResult};
 pub use event::{Event, EventEnvelope, NoticeLevel};
 pub use model::{
-    AccountProfile, ApprovalDecision, ApprovalRequest, DecisionActor, DeviceInfo, DeviceLevel,
-    DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, ModelInfo, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage, ServerInfo,
-    Session, SessionStatus, SlashCommand, TurnUsage,
+    AccountProfile, ApprovalDecision, ApprovalRequest, DecisionActor, DirEntryInfo,
+    ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
+    PermissionMode, ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage,
+    ServerInfo, Session, SessionStatus, SlashCommand, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -27,10 +27,10 @@ mod ts_export {
 
     use crate::{
         AccountProfile, ApprovalDecision, ApprovalRequest, ClientFrame, Command, DecisionActor,
-        DeviceInfo, DeviceLevel, DirEntryInfo, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, HubSettings, ImageAttachment, ModelInfo, NoticeLevel, PairingPayload, PermissionMode,
-        ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage, Reply,
-        RpcResult, ServerFrame, ServerInfo, Session, SessionStatus, SlashCommand, TurnUsage,
+        DirEntryInfo, ErrorPayload, Event, EventEnvelope, ExternalMcpServer, HubSettings,
+        ImageAttachment, LinkInfo, LinkLevel, ModelInfo, NoticeLevel, PairingPayload,
+        PermissionMode, ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage,
+        Reply, RpcResult, ServerFrame, ServerInfo, Session, SessionStatus, SlashCommand, TurnUsage,
     };
 
     #[test]
@@ -56,8 +56,8 @@ mod ts_export {
             TurnUsage::export_all_to(&out_dir),
             SlashCommand::export_all_to(&out_dir),
             DirEntryInfo::export_all_to(&out_dir),
-            DeviceLevel::export_all_to(&out_dir),
-            DeviceInfo::export_all_to(&out_dir),
+            LinkLevel::export_all_to(&out_dir),
+            LinkInfo::export_all_to(&out_dir),
             ServerInfo::export_all_to(&out_dir),
             HubSettings::export_all_to(&out_dir),
             AccountProfile::export_all_to(&out_dir),

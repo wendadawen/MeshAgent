@@ -6,4 +6,4 @@ import type { ServerInfo } from "./ServerInfo";
 /**
  * 服务端发往客户端的帧。
  */
-export type ServerFrame = { "frame": "welcome", protocol_version: number, server: ServerInfo, latest_seq: number, device_id: string | null, } | { "frame": "auth_error", message: string, } | { "frame": "response", id: number, result: RpcResult, } | { "frame": "event", envelope: EventEnvelope, } | { "frame": "heartbeat_ack", ts: number, };
+export type ServerFrame = { "frame": "welcome", protocol_version: number, server: ServerInfo, latest_seq: number, link_id: string | null, } | { "frame": "auth_error", message: string, } | { "frame": "response", id: number, result: RpcResult, } | { "frame": "event", envelope: EventEnvelope, } | { "frame": "heartbeat_ack", ts: number, };

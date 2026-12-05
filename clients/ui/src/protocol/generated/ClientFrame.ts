@@ -6,7 +6,7 @@ import type { Command } from "./Command";
  */
 export type ClientFrame = { "frame": "hello", protocol_version: number, 
 /**
- * 已配对设备令牌；配对前仅允许发送 `RedeemPairingCode`。
+ * 已配对 Link 的凭证；配对前仅允许发送 `RedeemPairingCode`。
  */
 token: string | null, 
 /**

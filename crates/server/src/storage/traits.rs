@@ -3,9 +3,7 @@
 //! 上层会话与网关模块只依赖本接口读写状态，绝不直接编写 SQL 或触碰数据库文件细节。
 
 use async_trait::async_trait;
-use mesh_protocol::{
-    AccountProfile, DeviceInfo, Event, EventEnvelope, ExternalMcpServer, Session,
-};
+use mesh_protocol::{AccountProfile, Event, EventEnvelope, ExternalMcpServer, LinkInfo, Session};
 use thiserror::Error;
 
 /// 存储层统一错误。
@@ -21,10 +19,10 @@ pub enum StoreError {
     NotFound(String),
 }
 
-/// 持久化的已配对设备记录（含令牌哈希，不存明文）。
+/// 持久化的已配对 Link 记录（含凭证哈希，不存明文）。
 #[derive(Debug, Clone)]
-pub struct StoredDevice {
-    pub info: DeviceInfo,
+pub struct StoredLink {
+    pub info: LinkInfo,
     pub token_hash: String,
 }
 
@@ -65,15 +63,15 @@ pub trait Store: Send + Sync {
     /// 获取当前最新事件序号（空库返回 0）。
     async fn latest_seq(&self) -> Result<u64, StoreError>;
 
-    /// 已配对设备与令牌管理。
-    async fn save_device(&self, device: &StoredDevice) -> Result<(), StoreError>;
-    async fn find_device_by_token_hash(
+    /// 已配对 Link 与凭证管理。
+    async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;
+    async fn find_link_by_token_hash(
         &self,
         token_hash: &str,
-    ) -> Result<Option<StoredDevice>, StoreError>;
-    async fn list_devices(&self) -> Result<Vec<DeviceInfo>, StoreError>;
-    async fn touch_device(&self, device_id: &str, seen_at: i64) -> Result<(), StoreError>;
-    async fn delete_device(&self, device_id: &str) -> Result<bool, StoreError>;
+    ) -> Result<Option<StoredLink>, StoreError>;
+    async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError>;
+    async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError>;
+    async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError>;
 
     /// 账号配置与外部 MCP 配置（第 1 期建表留口，后续阶段直接使用）。
     async fn list_accounts(&self) -> Result<Vec<AccountProfile>, StoreError>;

@@ -1,10 +1,10 @@
-//! 本机管理员令牌、一次性配对码与设备分级鉴权。
+//! 本机管理员令牌、一次性配对码与 Link 分级鉴权。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mesh_protocol::{Command, DeviceInfo, DeviceLevel, ErrorPayload, PairingPayload};
+use mesh_protocol::{Command, ErrorPayload, LinkInfo, LinkLevel, PairingPayload};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{Mutex, broadcast};
@@ -19,8 +19,8 @@ const PAIRING_LIMIT: usize = 16;
 /// 当前连接的已认证身份。
 #[derive(Debug, Clone)]
 pub struct Principal {
-    pub device_id: String,
-    pub level: DeviceLevel,
+    pub link_id: String,
+    pub level: LinkLevel,
     pub is_local_admin: bool,
 }
 
@@ -37,7 +37,7 @@ pub enum AuthError {
 
 struct PendingCode {
     secret: String,
-    level: DeviceLevel,
+    level: LinkLevel,
     expires_at: i64,
 }
 
@@ -86,7 +86,7 @@ impl AuthService {
     /// 生成 10 分钟有效、最多 16 个待用的一次性配对码。
     pub async fn create_pairing_code(
         &self,
-        level: DeviceLevel,
+        level: LinkLevel,
         hub_name: &str,
         lan_addrs: &[String],
     ) -> Result<(String, i64), AuthError> {
@@ -118,15 +118,15 @@ impl AuthService {
         Ok((code, expires_at))
     }
 
-    /// 核销配对码并签发设备令牌。明文令牌只返回这一次，库中仅存哈希。
+    /// 核销配对码并签发 Link 凭证。明文凭证只返回这一次，库中仅存哈希。
     pub async fn redeem_pairing_code(
         &self,
         code: &str,
-        device_name: &str,
-    ) -> Result<(DeviceInfo, String), AuthError> {
-        let device_name = device_name.trim();
-        if device_name.is_empty() {
-            return Err(AuthError::Invalid("设备名称不能为空".into()));
+        link_name: &str,
+    ) -> Result<(LinkInfo, String), AuthError> {
+        let link_name = link_name.trim();
+        if link_name.is_empty() {
+            return Err(AuthError::Invalid("Link 名称不能为空".into()));
         }
         let payload = mesh_protocol::PairingPayload::decode(code)
             .map_err(|err| AuthError::Invalid(err.to_string()))?;
@@ -155,15 +155,15 @@ impl AuthService {
         };
         let token = random_token();
         let seen = now_ms();
-        let info = DeviceInfo {
+        let info = LinkInfo {
             id: Uuid::new_v4().to_string(),
-            name: device_name.to_owned(),
+            name: link_name.to_owned(),
             level,
             paired_at: seen,
             last_seen_at: seen,
         };
         self.store
-            .save_device(&crate::storage::StoredDevice {
+            .save_link(&crate::storage::StoredLink {
                 info: info.clone(),
                 token_hash: token_hash(&token),
             })
@@ -172,60 +172,60 @@ impl AuthService {
         Ok((info, token))
     }
 
-    /// 先比对本机管理员令牌，再按哈希查找已配对设备。
+    /// 先比对本机管理员令牌，再按哈希查找已配对 Link。
     pub async fn authenticate(&self, token: &str) -> Result<Principal, AuthError> {
         if ct_eq(token, &self.local_token) {
             return Ok(Principal {
-                device_id: "local-admin".into(),
-                level: DeviceLevel::Admin,
+                link_id: "local-admin".into(),
+                level: LinkLevel::Admin,
                 is_local_admin: true,
             });
         }
         let hash = token_hash(token);
-        let device = self
+        let link = self
             .store
-            .find_device_by_token_hash(&hash)
+            .find_link_by_token_hash(&hash)
             .await
             .map_err(|err| AuthError::Storage(err.to_string()))?
             .ok_or_else(|| AuthError::Unauthorized("令牌无效".into()))?;
         let seen = now_ms();
         self.store
-            .touch_device(&device.info.id, seen)
+            .touch_link(&link.info.id, seen)
             .await
             .map_err(|err| AuthError::Storage(err.to_string()))?;
         Ok(Principal {
-            device_id: device.info.id,
-            level: device.info.level,
+            link_id: link.info.id,
+            level: link.info.level,
             is_local_admin: false,
         })
     }
 
-    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>, AuthError> {
+    pub async fn list_links(&self) -> Result<Vec<LinkInfo>, AuthError> {
         self.store
-            .list_devices()
+            .list_links()
             .await
             .map_err(|err| AuthError::Storage(err.to_string()))
     }
 
-    pub async fn revoke_device(&self, device_id: &str) -> Result<bool, AuthError> {
+    pub async fn revoke_link(&self, link_id: &str) -> Result<bool, AuthError> {
         let removed = self
             .store
-            .delete_device(device_id)
+            .delete_link(link_id)
             .await
             .map_err(|err| AuthError::Storage(err.to_string()))?;
         if removed {
-            let _ = self.revoked_tx.send(device_id.to_owned());
+            let _ = self.revoked_tx.send(link_id.to_owned());
         }
         Ok(removed)
     }
 
-    /// 订阅设备撤销通知，使在线的被踢设备立刻断开。
+    /// 订阅 Link 撤销通知，使在线的被踢 Link 立刻断开。
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
         self.revoked_tx.subscribe()
     }
 }
 
-/// 按设备级别限制指令。未持有令牌的连接不走这里。
+/// 按 Link 权限级别限制指令。未持有凭证的连接不走这里。
 pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPayload> {
     if principal.level < min_level(command) {
         Err(ErrorPayload::new("forbidden", "权限不足"))
@@ -234,12 +234,12 @@ pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPa
     }
 }
 
-fn min_level(command: &Command) -> DeviceLevel {
+fn min_level(command: &Command) -> LinkLevel {
     match command {
         Command::CreatePairingCode { .. }
-        | Command::ListDevices
-        | Command::RevokeDevice { .. }
-        | Command::UpdateHubSettings { .. } => DeviceLevel::Admin,
+        | Command::ListLinks
+        | Command::RevokeLink { .. }
+        | Command::UpdateHubSettings { .. } => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SendMessage { .. }
         | Command::CancelQueuedMessage { .. }
@@ -261,7 +261,7 @@ fn min_level(command: &Command) -> DeviceLevel {
         | Command::ListSessions { .. }
         | Command::GetSession { .. }
         | Command::ListSlashCommands { .. }
-        | Command::EventsSince { .. } => DeviceLevel::Write,
+        | Command::EventsSince { .. } => LinkLevel::Write,
     }
 }
 
@@ -370,26 +370,26 @@ mod tests {
             .await
             .map_err(|err| err.to_string())?;
         assert!(local.is_local_admin);
-        assert_eq!(local.level, DeviceLevel::Admin);
+        assert_eq!(local.level, LinkLevel::Admin);
 
         let (code, _) = auth
-            .create_pairing_code(DeviceLevel::Write, "测试节点", &["127.0.0.1:1".into()])
+            .create_pairing_code(LinkLevel::Write, "测试节点", &["127.0.0.1:1".into()])
             .await
             .map_err(|err| err.to_string())?;
-        let (device, token) = auth
+        let (link, token) = auth
             .redeem_pairing_code(&code, "手机")
             .await
             .map_err(|err| err.to_string())?;
         assert!(auth.redeem_pairing_code(&code, "手机").await.is_err());
         assert!(
             store
-                .find_device_by_token_hash(&token)
+                .find_link_by_token_hash(&token)
                 .await
                 .map_err(|err| err.to_string())?
                 .is_none()
         );
         let hashed = store
-            .find_device_by_token_hash(&token_hash(&token))
+            .find_link_by_token_hash(&token_hash(&token))
             .await
             .map_err(|err| err.to_string())?;
         assert!(hashed.is_some());
@@ -398,8 +398,8 @@ mod tests {
             .authenticate(&token)
             .await
             .map_err(|err| err.to_string())?;
-        assert_eq!(principal.device_id, device.id);
-        assert_eq!(principal.level, DeviceLevel::Write);
+        assert_eq!(principal.link_id, link.id);
+        assert_eq!(principal.level, LinkLevel::Write);
         assert!(!principal.is_local_admin);
         assert!(
             authorize(
@@ -416,8 +416,8 @@ mod tests {
         assert!(
             authorize(
                 &principal,
-                &Command::RevokeDevice {
-                    device_id: device.id.clone()
+                &Command::RevokeLink {
+                    link_id: link.id.clone()
                 }
             )
             .is_err()
@@ -439,14 +439,14 @@ mod tests {
             authorize(
                 &local,
                 &Command::CreatePairingCode {
-                    level: DeviceLevel::Write
+                    level: LinkLevel::Write
                 }
             )
             .is_ok()
         );
 
         assert!(
-            auth.revoke_device(&device.id)
+            auth.revoke_link(&link.id)
                 .await
                 .map_err(|err| err.to_string())?
         );

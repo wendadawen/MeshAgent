@@ -5,7 +5,7 @@ import type { HubConnectionState, LocalDaemonStatus } from "../bridge/interface"
 import type { EventEnvelope } from "../protocol";
 import { applyEvent } from "./timeline";
 import type {
-  DeviceInfo,
+  LinkInfo,
   Draft,
   NarrowView,
   PanelState,
@@ -28,7 +28,7 @@ export interface MeshState {
   daemon: LocalDaemonStatus;
   daemonBusy: boolean;
   providers: ProviderInfo[];
-  devices: DeviceInfo[];
+  links: LinkInfo[];
   sessions: Session[];
   activeId: string | null;
   mode: "chat" | "settings";
@@ -62,7 +62,7 @@ export const useMesh = create<MeshState>()(() => ({
   daemon: { supported: false, running: false, wsUrl: null, nodeName: null },
   daemonBusy: false,
   providers: [],
-  devices: [],
+  links: [],
   sessions: [],
   activeId: null,
   mode: "chat",

@@ -1,6 +1,6 @@
 // 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、清空、自动标题）模拟四家 Agent。
 
-import type { Command, DeviceInfo, Event, EventEnvelope, HubSettings, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
+import type { Command, LinkInfo, Event, EventEnvelope, HubSettings, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
 import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
 
@@ -18,7 +18,7 @@ export function createMockBridge(): ClientBridge {
   const history: EventEnvelope[] = [];
   const queues = new Map<string, QueuedMessage[]>();
   const runs = new Map<string, Run>();
-  let devices: DeviceInfo[] = [{ id: "d1", name: "MacBook Pro（本机）", level: "admin", paired_at: Date.now() - 86_400_000, last_seen_at: Date.now() }];
+  let links: LinkInfo[] = [{ id: "d1", name: "MacBook Pro（本机）", level: "admin", paired_at: Date.now() - 86_400_000, last_seen_at: Date.now() }];
   let seq = 0;
   let daemon = true;
   let hub: HubSettings = { name: SERVER.name, idle_minutes: 15 };
@@ -240,12 +240,12 @@ export function createMockBridge(): ClientBridge {
         const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
         return { type: "dirs", current, parent, entries: DIRS[current] ?? [] };
       }
-      case "list_devices":
-        return { type: "devices", devices: [...devices] };
+      case "list_links":
+        return { type: "links", links: [...links] };
       case "create_pairing_code":
         return { type: "pairing_code", code: `MESH-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`, expires_at: Date.now() + 300_000 };
-      case "revoke_device":
-        devices = devices.filter((d) => d.id !== command.device_id);
+      case "revoke_link":
+        links = links.filter((d) => d.id !== command.link_id);
         return { type: "ok" };
       default:
         return { type: "ok" };

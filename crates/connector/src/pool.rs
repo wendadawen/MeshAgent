@@ -284,7 +284,7 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 server: server_info(),
                 latest_seq: latest,
-                device_id: None,
+                link_id: None,
             },
         )
         .await;

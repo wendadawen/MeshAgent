@@ -21,7 +21,7 @@ pub(crate) async fn dispatch(
             return RpcResult::Err(payload);
         }
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
-        return err("unauthorized", "未配对设备仅允许兑换配对码");
+        return err("unauthorized", "未配对的 Link 仅允许兑换配对码");
     }
     match command {
         Command::Ping => ok(Reply::Pong {
@@ -47,19 +47,19 @@ pub(crate) async fn dispatch(
                 Err(error) => auth_err(error),
             }
         }
-        Command::RedeemPairingCode { code, device_name } => {
-            match state.auth.redeem_pairing_code(&code, &device_name).await {
-                Ok((device, token)) => ok(Reply::Paired { device, token }),
+        Command::RedeemPairingCode { code, link_name } => {
+            match state.auth.redeem_pairing_code(&code, &link_name).await {
+                Ok((link, token)) => ok(Reply::Paired { link, token }),
                 Err(error) => auth_err(error),
             }
         }
-        Command::ListDevices => match state.auth.list_devices().await {
-            Ok(devices) => ok(Reply::Devices { devices }),
+        Command::ListLinks => match state.auth.list_links().await {
+            Ok(links) => ok(Reply::Links { links }),
             Err(error) => auth_err(error),
         },
-        Command::RevokeDevice { device_id } => match state.auth.revoke_device(&device_id).await {
+        Command::RevokeLink { link_id } => match state.auth.revoke_link(&link_id).await {
             Ok(true) => ok(Reply::Ok),
-            Ok(false) => err("not_found", format!("设备不存在: {device_id}")),
+            Ok(false) => err("not_found", format!("Link 不存在: {link_id}")),
             Err(error) => auth_err(error),
         },
         Command::ListProviders => ok(Reply::Providers {

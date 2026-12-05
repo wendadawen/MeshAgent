@@ -4,4 +4,4 @@ pub mod sqlite;
 pub mod traits;
 
 pub use sqlite::SqliteStore;
-pub use traits::{BlobStore, StoredDevice, Store, StoreError};
+pub use traits::{BlobStore, Store, StoreError, StoredLink};

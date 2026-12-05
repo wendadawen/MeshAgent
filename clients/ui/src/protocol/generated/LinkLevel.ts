@@ -3,4 +3,4 @@
 /**
  * 已配对 Link 权限级别（仅保留读写与管理两级）。
  */
-export type DeviceLevel = "write" | "admin";
+export type LinkLevel = "write" | "admin";

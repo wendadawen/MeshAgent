@@ -1,11 +1,11 @@
 //! SQLite 行映射、增量列迁移与枚举编解码。
 
-use mesh_protocol::{DeviceInfo, DeviceLevel, EventEnvelope, Session};
+use mesh_protocol::{EventEnvelope, LinkInfo, LinkLevel, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::FromRow;
 
-use crate::storage::traits::{StoreError, StoredDevice};
+use crate::storage::traits::{StoreError, StoredLink};
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (\
@@ -22,7 +22,7 @@ pub(super) const SCHEMA: &[&str] = &[
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, payload_json TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)",
-    "CREATE TABLE IF NOT EXISTS devices (\
+    "CREATE TABLE IF NOT EXISTS links (\
         id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
         last_seen_at INTEGER NOT NULL)",
@@ -91,7 +91,7 @@ pub(super) struct EventRow {
 }
 
 #[derive(Debug, FromRow)]
-pub(super) struct DeviceRow {
+pub(super) struct LinkRow {
     id: String,
     name: String,
     level: String,
@@ -184,16 +184,16 @@ impl EventRow {
     }
 }
 
-impl DeviceRow {
-    pub(super) fn into_stored(self) -> Result<StoredDevice, StoreError> {
+impl LinkRow {
+    pub(super) fn into_stored(self) -> Result<StoredLink, StoreError> {
         // 兼容历史库中旧 `read` 记录，平滑映射为 `Write`。
         let level = if self.level == "read" {
-            DeviceLevel::Write
+            LinkLevel::Write
         } else {
             parse_enum(&self.level)?
         };
-        Ok(StoredDevice {
-            info: DeviceInfo {
+        Ok(StoredLink {
+            info: LinkInfo {
                 id: self.id,
                 name: self.name,
                 level,
