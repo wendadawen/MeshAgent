@@ -1,61 +1,101 @@
-// 左侧栏：Hub 连接状态、新建会话、搜索、按项目分组（含「无项目」）、折叠归档与设置入口。
+// 左侧栏（1:1 对齐 docs/prototype/meshagent.html：Hub 下拉、置顶/项目/无项目分组、归档抽屉与拖动条）。
 
-import { useMemo, useState } from "react";
-import { Icon, VendorBadge } from "../components/Icon";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "../components/Icon";
 import { StatusDot, type StatusTone } from "../components/StatusDot";
-import { folderName, formatShortTime } from "../state/prefs";
-import type { MeshController, Session } from "../state/types";
+import type { MeshController } from "../state/types";
+import { ProjectBlock, SessionRow, groupByProject } from "./SidebarRows";
 import styles from "./SidebarView.module.css";
-
-interface ProjectGroup {
-  key: string;
-  label: string;
-  cwd: string | null;
-  sessions: Session[];
-}
 
 export function SidebarView(props: {
   store: MeshController;
   settingsOpen: boolean;
   onCollapse: () => void;
+  onStartDrag: (startX: number) => void;
+  onResetWidth: () => void;
   onCreate: (presetCwd?: string | null) => void;
   onSelectSession: (sessionId: string) => void;
   onOpenSettings: () => void;
 }) {
   const { store } = props;
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [hubPop, setHubPop] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const topRef = useRef<HTMLDivElement>(null);
 
-  const groups = useMemo(() => groupByProject(store.sessions), [store.sessions]);
+  useEffect(() => {
+    if (!hubPop) return;
+    const onDown = (event: MouseEvent) => {
+      if (topRef.current && !topRef.current.contains(event.target as Node)) setHubPop(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [hubPop]);
+
+  const pinned = useMemo(() => store.sessions.filter((s) => store.pinnedIds.has(s.id)), [store.sessions, store.pinnedIds]);
+  const unpinned = useMemo(() => store.sessions.filter((s) => !store.pinnedIds.has(s.id)), [store.sessions, store.pinnedIds]);
+  const groups = useMemo(() => groupByProject(unpinned), [unpinned]);
+  const projectGroups = groups.filter((g) => g.cwd !== null);
+  const looseGroup = groups.find((g) => g.cwd === null) ?? null;
   const pendingCount = useMemo(
     () => store.sessions.filter((s) => s.status === "waiting_approval").length,
     [store.sessions],
   );
   const hub = describeHub(store.connection, store.daemon.running);
+  const searching = store.query.trim().length > 0;
 
   return (
     <aside className={styles.side}>
       <div className={styles.inner}>
-        <div className={styles.top}>
-          <button type="button" className={styles.hubBtn} title={hub.detail} onClick={props.onOpenSettings}>
+        <div className={styles.top} ref={topRef}>
+          <button
+            type="button"
+            className={hubPop ? `${styles.hubBtn} ${styles.hubOn}` : styles.hubBtn}
+            title={hub.detail}
+            onClick={() => setHubPop((v) => !v)}
+          >
             <StatusDot tone={hub.tone} />
             <span className={styles.hubName}>{hub.label}</span>
+            <Icon name="updown" size={13} className={styles.hubChev} />
           </button>
           <span className={styles.spacer} />
-          {store.capabilities.canManageLocalDaemon ? (
-            <button
-              type="button"
-              className={store.daemon.running ? `${styles.ib} ${styles.powerOn}` : styles.ib}
-              title={store.daemonBusy ? "处理中…" : store.daemon.running ? "停止本机 Hub 服务" : "启动本机 Hub 服务"}
-              disabled={store.daemonBusy}
-              onClick={() => void store.toggleDaemon()}
-            >
-              <Icon name={store.daemonBusy ? "spin" : "power"} size={15} spin={store.daemonBusy} />
-            </button>
-          ) : null}
-          <button type="button" className={styles.ib} title="收起侧栏" onClick={props.onCollapse}>
+          <button type="button" className={styles.ib} title="收起侧栏 (⌘B)" onClick={props.onCollapse}>
             <Icon name="sidebar" size={15} />
           </button>
+
+          {hubPop ? (
+            <div className={styles.hubPop}>
+              <div className={styles.popHead}>Hub</div>
+              <div className={styles.popRow}>
+                <Icon name="monitor" size={15} className={styles.groupIco} />
+                <span className={styles.popTitle}>{hub.label}</span>
+                <span className={styles.popMeta}>{hub.meta}</span>
+                <Icon name="check" size={14} className={styles.accentIco} />
+              </div>
+              {store.capabilities.canManageLocalDaemon ? (
+                <>
+                  <div className={styles.popSep} />
+                  <button
+                    type="button"
+                    className={styles.popBtn}
+                    disabled={store.daemonBusy}
+                    onClick={() => { setHubPop(false); void store.toggleDaemon(); }}
+                  >
+                    <Icon name="power" size={14} />
+                    <span>{store.daemon.running ? "停止本机 Hub 服务" : "启动本机 Hub 服务"}</span>
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                className={styles.popBtn}
+                onClick={() => { setHubPop(false); props.onOpenSettings(); }}
+              >
+                <Icon name="gear" size={14} />
+                <span>Hub 设置与 Link 授权</span>
+              </button>
+            </div>
+          ) : null}
         </div>
 
         <div className={styles.actions}>
@@ -65,18 +105,9 @@ export function SidebarView(props: {
           </button>
           <label className={styles.search}>
             <Icon name="search" size={14} />
-            <input
-              value={store.query}
-              placeholder="搜索会话"
-              onChange={(event) => store.setQuery(event.target.value)}
-            />
+            <input value={store.query} placeholder="搜索会话" onChange={(event) => store.setQuery(event.target.value)} />
             {store.query ? (
-              <button
-                type="button"
-                className={styles.clearSearch}
-                aria-label="清空搜索"
-                onClick={() => store.setQuery("")}
-              >
+              <button type="button" className={styles.clearSearch} aria-label="清空" onClick={() => store.setQuery("")}>
                 <Icon name="x" size={12} />
               </button>
             ) : null}
@@ -98,54 +129,80 @@ export function SidebarView(props: {
         </div>
 
         <div className={styles.list}>
-          {groups.length === 0 ? (
-            <p className={styles.empty}>{store.query ? "没有匹配的会话" : "还没有会话"}</p>
+          {searching ? (
+            <>
+              <div className={styles.sec}>搜索结果</div>
+              {store.sessions.length === 0 ? (
+                <p className={styles.empty}>没有匹配的会话</p>
+              ) : (
+                store.sessions.map((s) => (
+                  <SessionRow
+                    key={s.id}
+                    session={s}
+                    active={!props.settingsOpen && s.id === store.activeId}
+                    unread={store.unreadIds.has(s.id)}
+                    pinned={store.pinnedIds.has(s.id)}
+                    onSelect={() => props.onSelectSession(s.id)}
+                    onPin={() => store.togglePin(s.id)}
+                    onArchive={() => void store.archive(true, s.id)}
+                  />
+                ))
+              )}
+            </>
           ) : (
-            groups.map((group) => {
-              const closed = Boolean(collapsedGroups[group.key]);
-              return (
-                <div key={group.key} className={styles.group}>
-                  <div
-                    className={styles.groupRow}
-                    onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))}
-                  >
-                    <Icon name={group.cwd ? "folder" : "inbox"} size={14} className={styles.groupIco} />
-                    <span className={styles.groupName} title={group.cwd ?? "无项目"}>
-                      {group.label}
-                    </span>
-                    <button
-                      type="button"
-                      className={styles.groupAdd}
-                      title={group.cwd ? `在 ${group.label} 新建会话` : "新建无项目会话"}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        props.onCreate(group.cwd);
-                      }}
-                    >
-                      <Icon name="plus" size={13} />
-                    </button>
-                  </div>
-                  {closed ? null : (
-                    <div className={styles.groupItems}>
-                      {group.sessions.map((session) => (
-                        <SessionRow
-                          key={session.id}
-                          session={session}
-                          active={!props.settingsOpen && session.id === store.activeId}
-                          unread={store.unreadIds.has(session.id)}
-                          onSelect={() => props.onSelectSession(session.id)}
-                          onArchive={() => void store.archive(true, session.id)}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })
+            <>
+              {pinned.length > 0 ? (
+                <>
+                  <div className={styles.sec}>置顶</div>
+                  {pinned.map((s) => (
+                    <SessionRow
+                      key={s.id}
+                      session={s}
+                      active={!props.settingsOpen && s.id === store.activeId}
+                      unread={store.unreadIds.has(s.id)}
+                      pinned
+                      onSelect={() => props.onSelectSession(s.id)}
+                      onPin={() => store.togglePin(s.id)}
+                      onArchive={() => void store.archive(true, s.id)}
+                    />
+                  ))}
+                </>
+              ) : null}
+
+              {projectGroups.length > 0 ? <div className={styles.sec}>项目</div> : null}
+              {projectGroups.map((group) => (
+                <ProjectBlock
+                  key={group.key}
+                  group={group}
+                  closed={Boolean(collapsedGroups[group.key])}
+                  store={store}
+                  settingsOpen={props.settingsOpen}
+                  onToggle={() => setCollapsedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))}
+                  onCreate={() => props.onCreate(group.cwd)}
+                  onSelect={props.onSelectSession}
+                />
+              ))}
+
+              {looseGroup ? (
+                <ProjectBlock
+                  group={looseGroup}
+                  closed={Boolean(collapsedGroups[looseGroup.key])}
+                  store={store}
+                  settingsOpen={props.settingsOpen}
+                  onToggle={() => setCollapsedGroups((prev) => ({ ...prev, [looseGroup.key]: !prev[looseGroup.key] }))}
+                  onCreate={() => props.onCreate(null)}
+                  onSelect={props.onSelectSession}
+                />
+              ) : null}
+
+              {pinned.length === 0 && projectGroups.length === 0 && !looseGroup ? (
+                <p className={styles.empty}>暂无会话</p>
+              ) : null}
+            </>
           )}
         </div>
 
-        {store.archivedSessions.length > 0 ? (
+        {store.archivedSessions.length > 0 && !searching ? (
           <div className={styles.arch}>
             <button type="button" className={styles.archHead} onClick={() => setArchivedOpen((v) => !v)}>
               <Icon name={archivedOpen ? "chevD" : "chevR"} size={13} />
@@ -154,14 +211,16 @@ export function SidebarView(props: {
             </button>
             {archivedOpen ? (
               <div className={styles.archList}>
-                {store.archivedSessions.map((session) => (
+                {store.archivedSessions.map((s) => (
                   <SessionRow
-                    key={session.id}
-                    session={session}
-                    active={!props.settingsOpen && session.id === store.activeId}
+                    key={s.id}
+                    session={s}
+                    active={!props.settingsOpen && s.id === store.activeId}
                     unread={false}
-                    onSelect={() => props.onSelectSession(session.id)}
-                    onArchive={() => void store.archive(false, session.id)}
+                    pinned={false}
+                    onSelect={() => props.onSelectSession(s.id)}
+                    onPin={() => store.togglePin(s.id)}
+                    onArchive={() => void store.archive(false, s.id)}
                   />
                 ))}
               </div>
@@ -175,98 +234,44 @@ export function SidebarView(props: {
             className={props.settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
             onClick={props.onOpenSettings}
           >
-            <Icon name="gear" size={15} />
+            <Icon name="gear" size={16} />
             <span>设置</span>
           </button>
         </div>
       </div>
+
+      <div
+        className={styles.drag}
+        title="拖动调整宽度，双击还原"
+        onMouseDown={(event) => { if (event.button === 0) props.onStartDrag(event.clientX); }}
+        onDoubleClick={props.onResetWidth}
+      />
     </aside>
   );
-}
-
-function SessionRow(props: {
-  session: Session;
-  active: boolean;
-  unread: boolean;
-  onSelect: () => void;
-  onArchive: () => void;
-}) {
-  const { session } = props;
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      className={props.active ? `${styles.row} ${styles.rowOn}` : styles.row}
-      onClick={props.onSelect}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") props.onSelect();
-      }}
-    >
-      <StatusDot tone={resolveTone(session, props.unread)} />
-      <span className={styles.rowTitle}>{session.title}</span>
-      <span className={styles.rowMeta}>
-        <VendorBadge kind={session.provider} size="xs" />
-        <span className={styles.rowTime}>{formatShortTime(session.updated_at)}</span>
-      </span>
-      <span className={styles.rowActs}>
-        <button
-          type="button"
-          className={styles.rowActBtn}
-          title={session.archived ? "恢复会话" : "归档会话"}
-          onClick={(event) => {
-            event.stopPropagation();
-            props.onArchive();
-          }}
-        >
-          <Icon name={session.archived ? "restore" : "archive"} size={13} />
-        </button>
-      </span>
-    </div>
-  );
-}
-
-function groupByProject(sessions: Session[]): ProjectGroup[] {
-  const map = new Map<string, ProjectGroup>();
-  for (const session of sessions) {
-    const cwd = session.cwd && session.cwd.trim().length > 0 ? session.cwd : null;
-    const key = cwd ?? "__none__";
-    const existing = map.get(key);
-    if (existing) existing.sessions.push(session);
-    else map.set(key, { key, cwd, label: cwd ? folderName(cwd) : "无项目", sessions: [session] });
-  }
-  return [...map.values()].sort((a, b) => {
-    if (a.cwd === null && b.cwd !== null) return 1;
-    if (a.cwd !== null && b.cwd === null) return -1;
-    return (b.sessions[0]?.updated_at ?? 0) - (a.sessions[0]?.updated_at ?? 0);
-  });
-}
-
-function resolveTone(session: Session, unread: boolean): StatusTone {
-  if (session.status === "running") return "running";
-  if (session.status === "waiting_approval") return "approval";
-  if (session.status === "queued") return "queued";
-  if (session.status === "error") return "error";
-  if (session.archived) return "offline";
-  if (unread) return "unread";
-  return "idle";
 }
 
 function describeHub(
   connection: MeshController["connection"],
   daemonRunning: boolean,
-): { tone: StatusTone; label: string; detail: string } {
+): { tone: StatusTone; label: string; detail: string; meta: string } {
   switch (connection.state) {
     case "connected":
-      return { tone: "online", label: connection.server.name, detail: `已连接 · ${connection.server.platform}` };
+      return {
+        tone: "online",
+        label: connection.server.name,
+        detail: `已连接 · ${connection.server.platform}`,
+        meta: connection.latencyMs !== null ? `局域网 · ${connection.latencyMs}ms` : "本机直连",
+      };
     case "connecting":
-      return { tone: "running", label: "连接 Hub 中…", detail: "正在握手" };
+      return { tone: "running", label: "连接 Hub 中…", detail: "正在握手", meta: "连接中" };
     case "reconnecting":
-      return { tone: "approval", label: `重连中 (${connection.attempt})`, detail: connection.lastError };
+      return { tone: "approval", label: `重连中 (${connection.attempt})`, detail: connection.lastError, meta: "重连中" };
     default:
       return {
         tone: "offline",
         label: daemonRunning ? "Hub 未连接" : "Hub 已停止",
-        detail: daemonRunning ? "点击查看设置" : "点击电源启动本机 Hub 服务",
+        detail: "点击管理本机 Hub 服务",
+        meta: "离线",
       };
   }
 }

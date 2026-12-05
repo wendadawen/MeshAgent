@@ -1,26 +1,27 @@
-/* MeshAgent 唯一设计系统变量源（精工极简中性风，亮色与深炭暗色双主题） */
+/* MeshAgent 唯一设计系统变量源（1:1 对齐 docs/prototype/meshagent.html） */
 
 :root {
   color-scheme: light;
+  --fz: 1;
 
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-  /* 字号标尺 */
-  --text-2xs: 11px;
-  --text-xs: 11.5px;
-  --text-sm: 12.5px;
-  --text-ui: 13px;
-  --text-md: 13.5px;
-  --text-body: 14.5px;
-  --text-code: 13px;
-  --text-lg: 16px;
-  --text-xl: 19px;
-  --text-2xl: 24px;
+  /* 字号标尺（随 --fz 动态缩放） */
+  --text-2xs: calc(11px * var(--fz));
+  --text-xs: calc(11.5px * var(--fz));
+  --text-sm: calc(12.5px * var(--fz));
+  --text-ui: calc(13px * var(--fz));
+  --text-md: calc(13.5px * var(--fz));
+  --text-body: calc(14.5px * var(--fz));
+  --text-code: calc(13px * var(--fz));
+  --text-lg: calc(16px * var(--fz));
+  --text-xl: calc(19px * var(--fz));
+  --text-2xl: calc(24px * var(--fz));
   --lh-body: 1.65;
-  --lh-input: 23px;
+  --lh-input: calc(23px * var(--fz));
 
-  /* 间距与尺寸标尺 */
+  /* 间距与尺寸 */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -40,7 +41,7 @@
   --radius-2xl: 18px;
   --radius-pill: 999px;
 
-  /* 表面与文字层次（克制灰阶，轻边框） */
+  /* 表面与文字层次 */
   --bg-canvas: #ffffff;
   --bg-side: #f7f7f8;
   --bg-elevated: #ffffff;
@@ -60,7 +61,7 @@
   --border-subtle: rgba(15, 15, 20, 0.07);
   --border-strong: rgba(15, 15, 20, 0.13);
 
-  /* 语义色（克制系统蓝点缀） */
+  /* 语义色 */
   --accent: #0a6cf0;
   --accent-hover: #085ed4;
   --accent-soft: rgba(10, 108, 240, 0.09);
@@ -73,32 +74,34 @@
   --danger: #e5484d;
   --danger-bg: rgba(229, 72, 77, 0.09);
 
-  /* 厂商识别微色 */
+  /* 厂商识别色 */
   --vendor-cursor: #2f2f35;
   --vendor-agy: #3a6ee0;
   --vendor-codex: #0f9a76;
   --vendor-claude: #d0693f;
   --vendor-mock: #7b61ff;
 
-  /* 浮层、阴影与遮罩 */
+  /* 浮层与阴影 */
   --toast-bg: #1c1c1f;
   --toast-fg: #f5f5f7;
   --scrim: rgba(20, 20, 24, 0.28);
+  --lightbox-bg: rgba(0, 0, 0, 0.78);
+  --knob-bg: #ffffff;
   --shadow-sm: 0 1px 2px rgba(15, 15, 20, 0.06);
   --shadow-float: 0 1px 2px rgba(15, 15, 20, 0.04), 0 6px 24px -6px rgba(15, 15, 20, 0.12);
   --shadow-pop: 0 2px 6px rgba(15, 15, 20, 0.06), 0 16px 40px -8px rgba(15, 15, 20, 0.18);
 
-  /* 层级与缓动 */
   --z-base: 1;
   --z-dock: 10;
   --z-topbar: 15;
   --z-sidebar: 20;
   --z-popover: 50;
   --z-modal: 60;
+  --z-lightbox: 70;
   --z-toast: 80;
   --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
   --duration-fast: 150ms;
-  --duration-normal: 260ms;
+  --duration-normal: 280ms;
 }
 
 :root[data-theme="dark"] {
@@ -130,10 +133,10 @@
   --success: #3fb871;
   --success-bg: rgba(63, 184, 113, 0.14);
   --warning: #e3a32b;
-  --warning-bg: rgba(227, 163, 43, 0.085);
+  --warning-bg: rgba(227, 163, 43, 0.08);
   --warning-ring: rgba(227, 163, 43, 0.38);
   --danger: #f2555a;
-  --danger-bg: rgba(242, 85, 90, 0.13);
+  --danger-bg: rgba(242, 85, 90, 0.12);
 
   --vendor-cursor: #d6d6da;
   --vendor-agy: #6f9bff;
@@ -143,7 +146,7 @@
 
   --toast-bg: #ececee;
   --toast-fg: #1b1b1d;
-  --scrim: rgba(0, 0, 0, 0.52);
+  --scrim: rgba(0, 0, 0, 0.5);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-float: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 28px -6px rgba(0, 0, 0, 0.5);
   --shadow-pop: 0 2px 8px rgba(0, 0, 0, 0.35), 0 18px 44px -8px rgba(0, 0, 0, 0.6);

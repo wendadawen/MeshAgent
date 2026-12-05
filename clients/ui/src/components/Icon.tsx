@@ -44,7 +44,13 @@ export type IconName =
   | "moon"
   | "monitor"
   | "refresh"
-  | "trash";
+  | "trash"
+  | "pin"
+  | "panelR"
+  | "info"
+  | "sliders"
+  | "cpu"
+  | "phone";
 
 const PATHS: Record<IconName, ReactNode> = {
   plus: <path d="M12 5v14M5 12h14" />,
@@ -202,29 +208,51 @@ const PATHS: Record<IconName, ReactNode> = {
     </>
   ),
   trash: <path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5" />,
+  pin: (
+    <>
+      <path d="M14.5 3.8l5.7 5.7-2.7 1-3.6 3.6-.4 3.9-1.4 1.4-6.6-6.6 1.4-1.4 3.9-.4 3.6-3.6z" />
+      <path d="M8.2 15.8L3.8 20.2" />
+    </>
+  ),
+  panelR: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M14.5 4v16" />
+    </>
+  ),
+  info: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 11v5M12 8v.2" />
+    </>
+  ),
+  sliders: (
+    <>
+      <path d="M4 7h10M18 7h2M4 17h4M12 17h8" />
+      <circle cx="16" cy="7" r="2" />
+      <circle cx="10" cy="17" r="2" />
+    </>
+  ),
+  cpu: (
+    <>
+      <rect x="6.5" y="6.5" width="11" height="11" rx="2" />
+      <path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21" />
+    </>
+  ),
+  phone: (
+    <>
+      <rect x="7" y="3" width="10" height="18" rx="2.5" />
+      <path d="M11 17.8h2" />
+    </>
+  ),
 };
 
 const VENDOR_GLYPHS: Record<ProviderKind, ReactNode> = {
-  cursor: (
-    <>
-      <path d="M12 2.8l8 4.6v9.2l-8 4.6-8-4.6V7.4z" />
-      <path d="M4.4 7.6L12 12l7.6-4.4M12 12v8.9" />
-    </>
-  ),
-  agy: (
-    <>
-      <path d="M4.5 19L12 4.5 19.5 19" />
-      <path d="M8.2 13.5h7.6" />
-    </>
-  ),
+  cursor: <><path d="M12 2.8l8 4.6v9.2l-8 4.6-8-4.6V7.4z" /><path d="M4.4 7.6L12 12l7.6-4.4M12 12v8.9" /></>,
+  agy: <><path d="M4.5 19L12 4.5 19.5 19" /><path d="M8.2 13.5h7.6" /></>,
   codex: <path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5.5l-3 13" />,
   claude: <path d="M12 3.5v17M4.6 7.75l14.8 8.5M4.6 16.25l14.8-8.5" />,
-  mock: (
-    <>
-      <circle cx="12" cy="12" r="7" />
-      <path d="M9 12h6M12 9v6" />
-    </>
-  ),
+  mock: <><circle cx="12" cy="12" r="7" /><path d="M9 12h6M12 9v6" /></>,
 };
 
 export const VENDOR_LABELS: Record<ProviderKind, string> = {

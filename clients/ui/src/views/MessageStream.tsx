@@ -22,6 +22,7 @@ export function MessageStream(props: {
   const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const [away, setAway] = useState(false);
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
 
   useEffect(() => {
     const inner = content.current;
@@ -82,6 +83,7 @@ export function MessageStream(props: {
                     onAnswer={props.onAnswer}
                     onRetry={props.onRetry}
                     onCopyNotice={props.onCopyNotice}
+                    onOpenImage={setLightboxSrc}
                   />
                 </div>
               );
@@ -95,6 +97,14 @@ export function MessageStream(props: {
           <span>回到底部</span>
         </button>
       ) : null}
+      {lightboxSrc ? (
+        <div className={styles.lightbox} onClick={() => setLightboxSrc(null)}>
+          <img src={lightboxSrc} alt="大图预览" />
+          <button type="button" className={styles.lbClose} aria-label="关闭">
+            <Icon name="x" size={18} />
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -105,6 +115,7 @@ const EntryRow = memo(function EntryRow(props: {
   onAnswer: (questionId: string, answer: string) => void;
   onRetry: (text: string, images: ImageAttachment[]) => void;
   onCopyNotice: (msg: string) => void;
+  onOpenImage: (src: string) => void;
 }) {
   const { entry } = props;
   if (entry.kind === "user") {
@@ -112,14 +123,19 @@ const EntryRow = memo(function EntryRow(props: {
       <div className={styles.userMsg}>
         {entry.images.length > 0 ? (
           <div className={styles.imgRow}>
-            {entry.images.map((img, i) => (
-              <img
-                key={`${img.name}-${i}`}
-                className={styles.userImg}
-                src={`data:${img.mime_type};base64,${img.data_base64}`}
-                alt={img.name}
-              />
-            ))}
+            {entry.images.map((img, i) => {
+              const src = `data:${img.mime_type};base64,${img.data_base64}`;
+              return (
+                <button
+                  key={`${img.name}-${i}`}
+                  type="button"
+                  className={styles.imgBtn}
+                  onClick={() => props.onOpenImage(src)}
+                >
+                  <img className={styles.userImg} src={src} alt={img.name} />
+                </button>
+              );
+            })}
           </div>
         ) : null}
         {entry.text ? <div className={styles.bubble}>{entry.text}</div> : null}

@@ -73,6 +73,7 @@ export function ChatView(props: {
       <ComposerBar
         session={active}
         providerInfo={providerInfo}
+        sendKey={store.sendKey}
         draft={store.getDraft(active.id)}
         onDraftChange={(next) => store.setDraft(active.id, next)}
         queue={store.queue}
@@ -80,6 +81,10 @@ export function ChatView(props: {
         busy={busy}
         onSend={(text, images, steer) => void store.send(text, images, steer)}
         onCancel={(queueId) => void store.cancelQueued(queueId)}
+        onSteerQueued={(item) => {
+          void store.cancelQueued(item.id);
+          void store.send(item.text, item.images, true);
+        }}
         onInterrupt={() => void store.interrupt()}
         onModelChange={(model, effort, fast) => void store.setModel(model, effort, fast)}
         onPermissionChange={(perm) => void store.setPermission(perm)}

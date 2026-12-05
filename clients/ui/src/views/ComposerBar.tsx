@@ -1,15 +1,16 @@
-// 悬浮一体化输入舱：自适应增高、图片粘贴/拖拽、模型/推理强度/快速档弹层、权限切换与排队/插话/打断。
+// 悬浮一体化输入舱（1:1 对齐 docs/prototype/meshagent.html：单主按钮、队内插话、顶沿拖动条与模型弹层）。
 
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
-import { Icon } from "../components/Icon";
-import { EFFORT_LABELS, ModelPopover } from "../components/ModelPopover";
-import { readFileBase64 } from "../state/prefs";
+import { Icon, VENDOR_LABELS, VendorBadge } from "../components/Icon";
+import { ModelPopover, formatModelBadge } from "../components/ModelPopover";
+import { lsGet, lsSet, readFileBase64, type SendKeyPref } from "../state/prefs";
 import type { ImageAttachment, ProviderInfo, QueuedMessage, Session, SessionDraft, SlashCommand } from "../state/types";
 import styles from "./ComposerBar.module.css";
 
 export function ComposerBar(props: {
   session: Session;
   providerInfo: ProviderInfo | null;
+  sendKey: SendKeyPref;
   draft: SessionDraft;
   onDraftChange: (next: SessionDraft) => void;
   queue: QueuedMessage[];
@@ -17,23 +18,24 @@ export function ComposerBar(props: {
   busy: boolean;
   onSend: (text: string, images: ImageAttachment[], steer: boolean) => void;
   onCancel: (queueId: string) => void;
+  onSteerQueued: (item: QueuedMessage) => void;
   onInterrupt: () => void;
   onModelChange: (model: string, effort: string | null, fast: boolean) => void;
   onPermissionChange: (permission: "auto" | "ask") => void;
 }) {
   const { session, draft } = props;
   const [focused, setFocused] = useState(false);
-  const [dragging, setDragging] = useState(false);
+  const [draggingFile, setDraggingFile] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [minH, setMinH] = useState<number>(() => Number(lsGet("meshagent.inMin")) || 0);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
 
   const models = props.providerInfo?.models ?? [];
-  const activeModelInfo = models.find((m) => m.id === session.model) ?? null;
-  const supportsImage = activeModelInfo ? activeModelInfo.supports_image : true;
-
+  const activeModel = models.find((m) => m.id === session.model) ?? null;
+  const supportsImage = activeModel ? activeModel.supports_image : true;
   const keyword =
     draft.text.startsWith("/") && !draft.text.includes("\n")
       ? (draft.text.slice(1).split(/\s/)[0] ?? "")
@@ -51,8 +53,11 @@ export function ComposerBar(props: {
     const el = textRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(184, Math.max(40, el.scrollHeight))}px`;
-  }, [draft.text]);
+    const base = Math.max(40, minH);
+    const max = Math.max(200, base);
+    el.style.height = `${Math.max(base, Math.min(el.scrollHeight, max))}px`;
+    el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
+  }, [draft.text, minH]);
 
   useEffect(() => {
     if (!modelOpen) return;
@@ -71,50 +76,55 @@ export function ComposerBar(props: {
     for (const file of Array.from(files)) {
       if (!file.type.startsWith("image/") || next.length >= 6) continue;
       const b64 = await readFileBase64(file);
-      if (b64) next.push({ name: file.name || "image.png", mime_type: file.type, data_base64: b64 });
+      if (b64) next.push({ name: file.name || "粘贴的图片.png", mime_type: file.type, data_base64: b64 });
     }
     props.onDraftChange({ ...draft, images: next });
   };
 
-  const submit = (steer: boolean) => {
+  const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
+
+  const submit = () => {
+    if (props.busy && !hasInput) { props.onInterrupt(); return; }
+    if (!hasInput) return;
     const text = draft.text.trim();
-    if (!text && draft.images.length === 0) return;
     const images = draft.images;
     props.onDraftChange({ text: "", images: [] });
-    props.onSend(text, images, steer);
+    props.onSend(text, images, false);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (hints.length > 0) {
       if (event.key === "ArrowDown") { event.preventDefault(); setSlashIndex((i) => (i + 1) % hints.length); return; }
       if (event.key === "ArrowUp") { event.preventDefault(); setSlashIndex((i) => (i - 1 + hints.length) % hints.length); return; }
-      if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.nativeEvent.isComposing) {
         const picked = hints[slashIndex];
         if (picked) { event.preventDefault(); setText(`${picked.name.startsWith("/") ? picked.name : `/${picked.name}`} `); return; }
       }
     }
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(false); }
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    const mod = event.metaKey || event.ctrlKey;
+    if ((props.sendKey === "mod" ? mod : !event.shiftKey && !mod) && hasInput) { event.preventDefault(); submit(); }
   };
 
-  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData.items)
-      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => file !== null);
-    if (files.length > 0) {
-      event.preventDefault();
-      void appendFiles(files);
-    }
+  const startHeightDrag = (startY: number) => {
+    const startH = textRef.current?.offsetHeight ?? 44;
+    let latest = startH;
+    const onMove = (ev: MouseEvent) => { latest = Math.max(0, Math.min(Math.round(window.innerHeight * 0.5), startH + startY - ev.clientY)); setMinH(latest); };
+    const onUp = () => { document.removeEventListener("mousemove", onMove); document.removeEventListener("mouseup", onUp); lsSet("meshagent.inMin", String(latest)); };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
   };
 
-  const onDrop = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    setDragging(false);
-    if (event.dataTransfer.files.length > 0) void appendFiles(event.dataTransfer.files);
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.items).map((i) => (i.kind === "file" && i.type.startsWith("image/") ? i.getAsFile() : null)).filter((f): f is File => f !== null);
+    if (files.length > 0) { e.preventDefault(); void appendFiles(files); }
   };
-
-  const canSend = draft.text.trim().length > 0 || draft.images.length > 0;
-  const composerClass = [styles.composer, focused ? styles.focus : "", dragging ? styles.drop : ""]
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault(); setDraggingFile(false);
+    if (e.dataTransfer.files.length > 0) void appendFiles(e.dataTransfer.files);
+  };
+  const stopMode = props.busy && !hasInput;
+  const composerClass = [styles.composer, focused ? styles.focus : "", draggingFile ? styles.drop : ""]
     .filter(Boolean)
     .join(" ");
 
@@ -125,12 +135,20 @@ export function ComposerBar(props: {
           <div className={styles.queue}>
             {props.queue.map((item) => (
               <div key={item.id} className={styles.qChip}>
-                <Icon name="queue" size={13} className={styles.mutedIco} />
+                <Icon name="queue" size={14} className={styles.mutedIco} />
                 <span className={styles.qText} title={item.text}>
                   {item.text}
                 </span>
-                <button type="button" className={styles.qCancel} onClick={() => props.onCancel(item.id)}>
-                  <Icon name="x" size={12} />
+                <button
+                  type="button"
+                  className={styles.qAct}
+                  title="立即发送（插话）"
+                  onClick={() => props.onSteerQueued(item)}
+                >
+                  <Icon name="steer" size={14} />
+                </button>
+                <button type="button" className={styles.qAct} title="移除" onClick={() => props.onCancel(item.id)}>
+                  <Icon name="x" size={13} />
                 </button>
               </div>
             ))}
@@ -139,10 +157,17 @@ export function ComposerBar(props: {
 
         <div
           className={composerClass}
-          onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
-          onDragLeave={() => setDragging(false)}
+          onDragOver={(e) => { e.preventDefault(); setDraggingFile(true); }}
+          onDragLeave={() => setDraggingFile(false)}
           onDrop={onDrop}
         >
+          <div
+            className={styles.cgrip}
+            title="拖动调整输入框高度，双击还原"
+            onMouseDown={(e) => { if (e.button === 0) startHeightDrag(e.clientY); }}
+            onDoubleClick={() => { setMinH(0); lsSet("meshagent.inMin", "0"); }}
+          />
+
           {hints.length > 0 ? (
             <div className={styles.slash}>
               {hints.map((item, idx) => {
@@ -172,7 +197,7 @@ export function ComposerBar(props: {
                   <button
                     type="button"
                     className={styles.attDel}
-                    aria-label="移除图片"
+                    aria-label="移除"
                     onClick={() =>
                       props.onDraftChange({ ...draft, images: draft.images.filter((_, idx) => idx !== i) })
                     }
@@ -189,7 +214,7 @@ export function ComposerBar(props: {
             className={styles.input}
             rows={1}
             value={draft.text}
-            placeholder={props.busy ? "运行中，输入可排队或插话…" : "发消息，/ 查看命令，支持粘贴图片…"}
+            placeholder={`发消息给 ${VENDOR_LABELS[session.provider]}`}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             onChange={(event) => setText(event.target.value)}
@@ -202,10 +227,10 @@ export function ComposerBar(props: {
               type="button"
               className={styles.ib}
               disabled={!supportsImage}
-              title={supportsImage ? "添加图片" : "当前模型不支持图片输入"}
+              title={supportsImage ? "添加图片" : `${activeModel?.label ?? session.model} 不支持图片`}
               onClick={() => fileRef.current?.click()}
             >
-              <Icon name="image" size={15} />
+              <Icon name="image" size={16} />
             </button>
             <input
               ref={fileRef}
@@ -213,10 +238,7 @@ export function ComposerBar(props: {
               accept="image/*"
               multiple
               className={styles.hiddenFile}
-              onChange={(e) => {
-                if (e.target.files) void appendFiles(e.target.files);
-                e.target.value = "";
-              }}
+              onChange={(e) => { if (e.target.files) void appendFiles(e.target.files); e.target.value = ""; }}
             />
 
             <button
@@ -224,49 +246,34 @@ export function ComposerBar(props: {
               className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
               onClick={() => setModelOpen((v) => !v)}
             >
-              <span className={styles.chipModel}>{activeModelInfo?.label ?? session.model}</span>
-              {session.effort ? (
-                <span className={styles.chipMeta}>{EFFORT_LABELS[session.effort] ?? session.effort}</span>
-              ) : null}
-              {session.fast ? <Icon name="bolt" size={12} className={styles.accentIco} /> : null}
-              <Icon name="updown" size={12} />
+              <VendorBadge kind={session.provider} size="xs" />
+              <span className={styles.chipModel}>
+                {formatModelBadge(activeModel?.label ?? session.model, session.effort, session.fast)}
+              </span>
+              <Icon name="chevD" size={12} />
             </button>
 
             <button
               type="button"
               className={session.permission === "ask" ? `${styles.chip} ${styles.chipAsk}` : styles.chip}
-              title="切换工具执行权限"
+              title={session.permission === "ask" ? "需审批" : "全自动"}
               onClick={() => props.onPermissionChange(session.permission === "auto" ? "ask" : "auto")}
             >
-              <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={13} />
-              <span>{session.permission === "ask" ? "需审批" : "全自动"}</span>
+              <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />
+              <span className={styles.permLb}>{session.permission === "ask" ? "需审批" : "全自动"}</span>
             </button>
 
             <span className={styles.spacer} />
 
-            {props.busy ? (
-              <div className={styles.busyActs}>
-                {canSend ? (
-                  <>
-                    <button type="button" className={styles.queueBtn} onClick={() => submit(false)}>排队</button>
-                    <button type="button" className={styles.steerBtn} onClick={() => submit(true)}>插话</button>
-                  </>
-                ) : null}
-                <button type="button" className={styles.stopBtn} title="打断当前轮次" onClick={props.onInterrupt}>
-                  <Icon name="stop" size={14} />
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className={styles.sendBtn}
-                disabled={!canSend}
-                title="发送 (Enter)"
-                onClick={() => submit(false)}
-              >
-                <Icon name="up" size={16} />
-              </button>
-            )}
+            <button
+              type="button"
+              className={stopMode ? `${styles.sendBtn} ${styles.stopBtn}` : styles.sendBtn}
+              disabled={!stopMode && !hasInput}
+              title={stopMode ? "打断" : props.busy ? "加入排队" : "发送"}
+              onClick={submit}
+            >
+              <Icon name={stopMode ? "stop" : "up"} size={stopMode ? 14 : 16} />
+            </button>
 
             {modelOpen ? (
               <ModelPopover
@@ -275,6 +282,7 @@ export function ComposerBar(props: {
                 currentModel={session.model}
                 currentEffort={session.effort}
                 currentFast={session.fast}
+                busy={props.busy}
                 onChange={props.onModelChange}
               />
             ) : null}

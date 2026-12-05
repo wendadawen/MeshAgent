@@ -1,7 +1,8 @@
-// 静谧双栏响应式骨架：无双顶栏堆砌，桌面宽屏可折叠侧栏，窄屏（<960px）平滑滑切。
+// 静谧双栏响应式骨架（1:1 对齐 docs/prototype/meshagent.html，支持拖动调宽与全局快捷键）。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
+import { lsGet, lsSet } from "../state/prefs";
 import type { MeshController } from "../state/types";
 import { ChatView } from "./ChatView";
 import { NewSessionModal } from "./NewSessionModal";
@@ -13,12 +14,19 @@ type ViewMode = "chat" | "settings";
 
 export function AppShell(props: { store: MeshController }) {
   const { store } = props;
+  const appRef = useRef<HTMLDivElement>(null);
   const [narrow, setNarrow] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [mobileView, setMobileView] = useState<"list" | "main">("list");
   const [mode, setMode] = useState<ViewMode>("chat");
   const [creating, setCreating] = useState(false);
   const [seedCwd, setSeedCwd] = useState<string | null>(null);
+  const sideWRef = useRef<number>(Number(lsGet("meshagent.sideW")) || 268);
+
+  useEffect(() => {
+    appRef.current?.style.setProperty("--side-w", `${sideWRef.current}px`);
+  }, []);
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 959px)");
@@ -27,6 +35,47 @@ export function AppShell(props: { store: MeshController }) {
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
   }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        setSeedCwd(null);
+        setCreating(true);
+      } else if (mod && event.key.toLowerCase() === "b" && !narrow) {
+        event.preventDefault();
+        setCollapsed((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [narrow]);
+
+  const startSideDrag = (startX: number) => {
+    if (narrow || collapsed) return;
+    const baseW = sideWRef.current;
+    setDragging(true);
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(220, Math.min(440, baseW + ev.clientX - startX));
+      sideWRef.current = next;
+      appRef.current?.style.setProperty("--side-w", `${next}px`);
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      setDragging(false);
+      lsSet("meshagent.sideW", String(sideWRef.current));
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  };
+
+  const resetSideWidth = () => {
+    sideWRef.current = 268;
+    appRef.current?.style.setProperty("--side-w", "268px");
+    lsSet("meshagent.sideW", "268");
+  };
 
   const openCreate = (presetCwd?: string | null) => {
     setSeedCwd(presetCwd ?? null);
@@ -43,17 +92,20 @@ export function AppShell(props: { store: MeshController }) {
     styles.app,
     narrow ? styles.narrow : "",
     !narrow && collapsed ? styles.collapsed : "",
+    dragging ? styles.dragging : "",
     narrow && mobileView === "list" ? styles.narrowList : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   return (
-    <div className={appClasses}>
+    <div className={appClasses} ref={appRef}>
       <SidebarView
         store={store}
         settingsOpen={mode === "settings"}
         onCollapse={() => setCollapsed(true)}
+        onStartDrag={startSideDrag}
+        onResetWidth={resetSideWidth}
         onCreate={openCreate}
         onSelectSession={(sessionId) => {
           store.selectSession(sessionId);
@@ -77,10 +129,7 @@ export function AppShell(props: { store: MeshController }) {
             narrow={narrow}
             sidebarCollapsed={!narrow && collapsed}
             onExpandSidebar={() => setCollapsed(false)}
-            onBack={() => {
-              if (narrow) setMobileView("list");
-              setMode("chat");
-            }}
+            onBack={() => setMobileView("list")}
           />
         ) : (
           <ChatView
@@ -109,6 +158,7 @@ export function AppShell(props: { store: MeshController }) {
       {store.notice ? (
         <div className={styles.toasts}>
           <button type="button" className={styles.toast} onClick={store.dismissNotice}>
+            <Icon name="check" size={14} />
             <span>{store.notice}</span>
           </button>
         </div>

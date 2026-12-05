@@ -35,6 +35,14 @@
   border-right-color: transparent;
 }
 
+.dragging {
+  user-select: none;
+}
+
+.dragging > aside {
+  transition: none;
+}
+
 .narrow > aside {
   position: absolute;
   inset: 0;
