@@ -1,9 +1,9 @@
 // 「Agents」设置：厂商列表与单个厂商的账号、用量与额度、CLI 维护。
 
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton, Switch, Tag } from "../../components/controls";
+import { Button, IconButton, PhaseTag, Switch, Tag } from "../../components/controls";
 import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
-import { notYet, refreshProviders } from "../../state/hubActions";
+import { refreshProviders } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import type { ProviderKind } from "../../state/types";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
@@ -52,10 +52,13 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
       <Group
         title="账号"
         extra={
-          <Button size="xs" onClick={() => notYet(3)}>
-            <Icon name="plus" size={13} />
-            添加账号
-          </Button>
+          <>
+            <PhaseTag phase={3} />
+            <Button size="xs" disabled>
+              <Icon name="plus" size={13} />
+              添加账号
+            </Button>
+          </>
         }
       />
       <Card>
@@ -81,10 +84,11 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
           </span>
         </Row>
         <Row label="防国内直连">
-          <Switch on={false} label="防国内直连" onChange={() => notYet(3)} />
+          <PhaseTag phase={3} />
+          <Switch on={false} label="防国内直连" disabled />
         </Row>
       </Card>
-      <Group title="用量与额度" />
+      <Group title="用量与额度" extra={<PhaseTag phase={3} />} />
       <Card>
         <EmptyRow>暂无额度数据</EmptyRow>
       </Card>
@@ -94,13 +98,15 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
           <Value>{provider.available ? version(provider.version) : "—"}</Value>
         </Row>
         <Row label="自动升级">
-          <Switch on={false} label="自动升级" onChange={() => notYet(3)} />
+          <PhaseTag phase={3} />
+          <Switch on={false} label="自动升级" disabled />
         </Row>
         <Row label="维护">
           <Button size="xs" onClick={() => void refreshProviders()}>
             重新检测
           </Button>
-          <Button variant="danger" size="xs" onClick={() => notYet(3)}>
+          <PhaseTag phase={3} />
+          <Button variant="danger" size="xs" disabled>
             卸载
           </Button>
         </Row>

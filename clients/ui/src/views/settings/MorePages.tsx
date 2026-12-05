@@ -1,9 +1,8 @@
 // 用量（第 5 期）、外部 MCP（第 4 期）与关于页。
 
 import { VendorMark } from "../../components/Icon";
-import { Button, Switch, TextInput } from "../../components/controls";
+import { Button, PhaseTag, Switch, TextInput } from "../../components/controls";
 import { VENDOR_NAME } from "../../state/format";
-import { notYet } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
@@ -59,9 +58,10 @@ export function McpPage() {
     <Card>
       <EmptyRow>暂无外部 MCP</EmptyRow>
       <div className={styles.row}>
-        <TextInput placeholder="名称" className={styles.nameInput} />
-        <TextInput grow placeholder="命令或 URL" />
-        <Button size="sm" onClick={() => notYet(4)}>
+        <TextInput placeholder="名称" className={styles.nameInput} disabled />
+        <TextInput grow placeholder="命令或 URL" disabled />
+        <PhaseTag phase={4} />
+        <Button size="sm" disabled>
           添加
         </Button>
       </div>
@@ -75,12 +75,14 @@ export function AboutPage() {
   return (
     <Card>
       <Row label="MeshAgent" sub={ver} mono>
-        <Button size="sm" onClick={() => notYet(5)}>
+        <PhaseTag phase={5} />
+        <Button size="sm" disabled>
           检查更新
         </Button>
       </Row>
       <Row label="自动更新">
-        <Switch on={false} label="自动更新" onChange={() => notYet(5)} />
+        <PhaseTag phase={5} />
+        <Switch on={false} label="自动更新" disabled />
       </Row>
       <Row label="项目主页" sub="github.com/wendadawen/MeshAgent" mono />
     </Card>

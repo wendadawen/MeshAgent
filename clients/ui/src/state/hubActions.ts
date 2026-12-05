@@ -138,8 +138,3 @@ export async function loadPending(): Promise<PendingItem[]> {
   }
   return out.sort((a, b) => b.ts - a.ts);
 }
-
-/** 后端尚未支持的操作统一提示，不伪造成功。 */
-export function notYet(phase: number) {
-  toast(`该功能将在第 ${phase} 期上线`, "alert");
-}
