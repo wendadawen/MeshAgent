@@ -1,4 +1,4 @@
-//! 一次性设备配对码数据结构与编解码（无相机扫码依赖，纯文本粘贴即可配对）。
+//! 一次性 Link 配对码数据结构与编解码（无相机扫码依赖，纯文本粘贴即可配对）。
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

@@ -5,11 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mesh_connector::{
-    ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubPool,
-};
+use mesh_connector::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubPool};
 use mesh_protocol::{
-    ApprovalDecision, Command, DeviceLevel, Event, EventEnvelope, PAIRING_PREFIX, PermissionMode,
+    ApprovalDecision, Command, Event, EventEnvelope, LinkLevel, PAIRING_PREFIX, PermissionMode,
     ProviderKind, Reply, Session,
 };
 use mesh_server::{ServerConfig, ServerHandle, start_server};
@@ -196,13 +194,11 @@ async fn wait_connected(
             return Err(format!("连接 {hub_id} 超时"));
         }
         match timeout(remaining, events.recv()).await {
-            Ok(Ok(HubEvent::StateChanged { hub_id: id, state })) if id == hub_id => {
-                match state {
-                    ConnectionState::Connected { .. } => return Ok(()),
-                    ConnectionState::Disconnected => return Err(format!("连接 {hub_id} 已断开")),
-                    ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => {}
-                }
-            }
+            Ok(Ok(HubEvent::StateChanged { hub_id: id, state })) if id == hub_id => match state {
+                ConnectionState::Connected { .. } => return Ok(()),
+                ConnectionState::Disconnected => return Err(format!("连接 {hub_id} 已断开")),
+                ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => {}
+            },
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
             Ok(Err(broadcast::error::RecvError::Closed)) => return Err("连接事件通道已关闭".into()),
             Err(_) => return Err(format!("连接 {hub_id} 超时")),
@@ -778,7 +774,7 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
         admin,
         hub_id,
         Command::CreatePairingCode {
-            level: DeviceLevel::Write,
+            level: LinkLevel::Write,
         },
     )
     .await?
@@ -796,16 +792,16 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
         "e2e-pair",
         Command::RedeemPairingCode {
             code,
-            device_name: "e2e-phone".into(),
+            link_name: "e2e-phone".into(),
         },
     )
     .await?;
-    let (device, token) = match reply {
-        Reply::Paired { device, token } => (device, token),
+    let (link, token) = match reply {
+        Reply::Paired { link, token } => (link, token),
         other => return Err(format!("兑换配对码失败: {other:?}")),
     };
-    if device.level != DeviceLevel::Write || device.name != "e2e-phone" || token.trim().is_empty() {
-        return Err(format!("配对结果不正确: {device:?}"));
+    if link.level != LinkLevel::Write || link.name != "e2e-phone" || token.trim().is_empty() {
+        return Err(format!("配对结果不正确: {link:?}"));
     }
     pair_pool
         .disconnect("e2e-pair")
@@ -830,7 +826,7 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
         .send_command(
             "e2e-writer",
             Command::CreatePairingCode {
-                level: DeviceLevel::Write,
+                level: LinkLevel::Write,
             },
         )
         .await
@@ -844,27 +840,27 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
         .await
         .map_err(|err| format!("断开读写连接失败: {err}"))?;
 
-    let devices = match rpc(admin, hub_id, Command::ListDevices).await? {
-        Reply::Devices { devices } => devices,
-        other => return Err(format!("ListDevices 失败: {other:?}")),
+    let links = match rpc(admin, hub_id, Command::ListLinks).await? {
+        Reply::Links { links } => links,
+        other => return Err(format!("ListLinks 失败: {other:?}")),
     };
-    if !devices.iter().any(|item| item.id == device.id) {
-        return Err("管理员设备列表缺少刚配对的设备".into());
+    if !links.iter().any(|item| item.id == link.id) {
+        return Err("Link 列表缺少刚配对的 Link".into());
     }
     rpc(
         admin,
         hub_id,
-        Command::RevokeDevice {
-            device_id: device.id.clone(),
+        Command::RevokeLink {
+            link_id: link.id.clone(),
         },
     )
     .await?;
-    let devices = match rpc(admin, hub_id, Command::ListDevices).await? {
-        Reply::Devices { devices } => devices,
-        other => return Err(format!("撤销后 ListDevices 失败: {other:?}")),
+    let links = match rpc(admin, hub_id, Command::ListLinks).await? {
+        Reply::Links { links } => links,
+        other => return Err(format!("撤销后 ListLinks 失败: {other:?}")),
     };
-    if devices.iter().any(|item| item.id == device.id) {
-        return Err("撤销后设备仍在列表中".into());
+    if links.iter().any(|item| item.id == link.id) {
+        return Err("撤销后 Link 仍在列表中".into());
     }
     Ok(())
 }

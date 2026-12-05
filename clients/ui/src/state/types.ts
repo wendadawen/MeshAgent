@@ -11,8 +11,8 @@ import type {
 export type {
   ApprovalDecision,
   DecisionActor,
-  DeviceInfo,
-  DeviceLevel,
+  LinkInfo,
+  LinkLevel,
   ImageAttachment,
   ModelInfo,
   PermissionMode,

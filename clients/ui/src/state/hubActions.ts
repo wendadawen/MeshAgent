@@ -1,6 +1,6 @@
 // Hub 级操作：本机 Hub 启停、Hub 设置、Link 配对与授权、目录浏览、汇总待处理。
 
-import type { DeviceLevel, DirEntryInfo } from "../protocol";
+import type { LinkLevel, DirEntryInfo } from "../protocol";
 import { connectLocal, invoke, messageOf, stopLocal } from "./connection";
 import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
@@ -36,16 +36,16 @@ export async function refreshProviders() {
   }
 }
 
-export async function refreshDevices() {
+export async function refreshLinks() {
   try {
-    const reply = await invoke({ type: "list_devices" });
-    if (reply.type === "devices") useMesh.setState({ devices: reply.devices });
+    const reply = await invoke({ type: "list_links" });
+    if (reply.type === "links") useMesh.setState({ links: reply.links });
   } catch (err) {
     toast(messageOf(err), "alert");
   }
 }
 
-export async function createPairingCode(level: DeviceLevel): Promise<{ code: string; expiresAt: number } | null> {
+export async function createPairingCode(level: LinkLevel): Promise<{ code: string; expiresAt: number } | null> {
   try {
     const reply = await invoke({ type: "create_pairing_code", level });
     if (reply.type !== "pairing_code") throw new Error("生成配对码失败");
@@ -56,11 +56,11 @@ export async function createPairingCode(level: DeviceLevel): Promise<{ code: str
   }
 }
 
-export async function revokeDevice(deviceId: string) {
+export async function revokeLink(linkId: string) {
   try {
-    await invoke({ type: "revoke_device", device_id: deviceId });
+    await invoke({ type: "revoke_link", link_id: linkId });
     toast("已踢下线", "check");
-    await refreshDevices();
+    await refreshLinks();
   } catch (err) {
     toast(messageOf(err), "alert");
   }

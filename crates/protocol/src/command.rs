@@ -5,9 +5,9 @@ use ts_rs::TS;
 
 use crate::event::EventEnvelope;
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo, HubSettings,
-    ImageAttachment, PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage, ServerInfo,
-    Session, SlashCommand,
+    ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings, ImageAttachment, LinkInfo,
+    LinkLevel, PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage,
+    ServerInfo, Session, SlashCommand,
 };
 
 /// 统一结构化错误载荷。
@@ -57,13 +57,13 @@ pub enum Command {
         idle_minutes: Option<u32>,
     },
     /// 生成一次性 Link 配对码。
-    CreatePairingCode { level: DeviceLevel },
+    CreatePairingCode { level: LinkLevel },
     /// 使用一次性配对码换取 Link 凭证。
-    RedeemPairingCode { code: String, device_name: String },
+    RedeemPairingCode { code: String, link_name: String },
     /// 列出已配对 Link。
-    ListDevices,
+    ListLinks,
     /// 撤销指定 Link 凭证（一键踢下线）。
-    RevokeDevice { device_id: String },
+    RevokeLink { link_id: String },
     /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单。
     ListProviders,
     /// 列出 Hub 本机目录用于新建会话时选择项目路径。
@@ -165,11 +165,11 @@ pub enum Reply {
         expires_at: i64,
     },
     Paired {
-        device: DeviceInfo,
+        link: LinkInfo,
         token: String,
     },
-    Devices {
-        devices: Vec<DeviceInfo>,
+    Links {
+        links: Vec<LinkInfo>,
     },
     Providers {
         providers: Vec<ProviderInfo>,

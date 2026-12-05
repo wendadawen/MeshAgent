@@ -15,10 +15,10 @@ pub const PROTOCOL_VERSION: u16 = 1;
 #[serde(tag = "frame", rename_all = "snake_case")]
 #[ts(export)]
 pub enum ClientFrame {
-    /// 建连后首帧握手：携带设备凭证与上次收到的最新序号。
+    /// 建连后首帧握手：携带 Link 凭证与上次收到的最新序号。
     Hello {
         protocol_version: u16,
-        /// 已配对设备令牌；配对前仅允许发送 `RedeemPairingCode`。
+        /// 已配对 Link 的凭证；配对前仅允许发送 `RedeemPairingCode`。
         token: Option<String>,
         /// 若携带，服务端握手成功后自动推送 `(since_seq, latest_seq]` 补齐断线遗漏事件。
         #[ts(type = "number | null")]
@@ -48,7 +48,7 @@ pub enum ServerFrame {
         server: ServerInfo,
         #[ts(type = "number")]
         latest_seq: u64,
-        device_id: Option<String>,
+        link_id: Option<String>,
     },
     /// 鉴权或协议版本不兼容错误。
     AuthError { message: String },

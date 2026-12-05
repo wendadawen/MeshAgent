@@ -1,20 +1,20 @@
-//! SQLite 持久化：会话、事件序号、设备令牌哈希与节点元数据。
+//! SQLite 持久化：会话、事件序号、Link 凭证哈希与节点元数据。
 
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{AccountProfile, DeviceInfo, Event, EventEnvelope, ExternalMcpServer, Session};
+use mesh_protocol::{AccountProfile, Event, EventEnvelope, ExternalMcpServer, LinkInfo, Session};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
-use crate::storage::traits::{Store, StoreError, StoredDevice};
+use crate::storage::traits::{Store, StoreError, StoredLink};
 
 mod codec;
 
 use codec::{
-    DeviceRow, EventRow, MIGRATIONS, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64,
+    EventRow, LinkRow, MIGRATIONS, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64,
     as_u64, codec_err, enum_token, like_pattern, opt_i64, query_err,
 };
 
@@ -104,26 +104,26 @@ impl Store for SqliteStore {
         let cwd = session.cwd.as_deref().unwrap_or("");
         sqlx::query(UPSERT_SESSION_SQL)
             .bind(&session.id)
-        .bind(&session.title)
-        .bind(provider)
-        .bind(&session.model)
-        .bind(&session.effort)
-        .bind(fast)
-        .bind(cwd)
-        .bind(permission)
-        .bind(status)
-        .bind(&session.account_id)
-        .bind(&session.external_id)
-        .bind(&session.parent_id)
-        .bind(&session.worktree_branch)
-        .bind(&session.roster_row_id)
-        .bind(archived)
-        .bind(opt_i64(session.context_used, "context_used")?)
-        .bind(session.created_at)
-        .bind(session.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(query_err)?;
+            .bind(&session.title)
+            .bind(provider)
+            .bind(&session.model)
+            .bind(&session.effort)
+            .bind(fast)
+            .bind(cwd)
+            .bind(permission)
+            .bind(status)
+            .bind(&session.account_id)
+            .bind(&session.external_id)
+            .bind(&session.parent_id)
+            .bind(&session.worktree_branch)
+            .bind(&session.roster_row_id)
+            .bind(archived)
+            .bind(opt_i64(session.context_used, "context_used")?)
+            .bind(session.created_at)
+            .bind(session.updated_at)
+            .execute(&self.pool)
+            .await
+            .map_err(query_err)?;
         Ok(())
     }
 
@@ -268,68 +268,68 @@ impl Store for SqliteStore {
         as_u64(row.0, "seq")
     }
 
-    async fn save_device(&self, device: &StoredDevice) -> Result<(), StoreError> {
-        let level = enum_token(&device.info.level)?;
+    async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {
+        let level = enum_token(&link.info.level)?;
         sqlx::query(
-            "INSERT INTO devices (id, name, level, token_hash, paired_at, last_seen_at) \
+            "INSERT INTO links (id, name, level, token_hash, paired_at, last_seen_at) \
              VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO UPDATE SET \
              name = excluded.name, level = excluded.level, token_hash = excluded.token_hash, \
              paired_at = excluded.paired_at, last_seen_at = excluded.last_seen_at",
         )
-        .bind(&device.info.id)
-        .bind(&device.info.name)
+        .bind(&link.info.id)
+        .bind(&link.info.name)
         .bind(level)
-        .bind(&device.token_hash)
-        .bind(device.info.paired_at)
-        .bind(device.info.last_seen_at)
+        .bind(&link.token_hash)
+        .bind(link.info.paired_at)
+        .bind(link.info.last_seen_at)
         .execute(&self.pool)
         .await
         .map_err(query_err)?;
         Ok(())
     }
 
-    async fn find_device_by_token_hash(
+    async fn find_link_by_token_hash(
         &self,
         token_hash: &str,
-    ) -> Result<Option<StoredDevice>, StoreError> {
-        let row: Option<DeviceRow> = sqlx::query_as(
+    ) -> Result<Option<StoredLink>, StoreError> {
+        let row: Option<LinkRow> = sqlx::query_as(
             "SELECT id, name, level, token_hash, paired_at, last_seen_at \
-             FROM devices WHERE token_hash = ?",
+             FROM links WHERE token_hash = ?",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)
         .await
         .map_err(query_err)?;
-        row.map(DeviceRow::into_stored).transpose()
+        row.map(LinkRow::into_stored).transpose()
     }
 
-    async fn list_devices(&self) -> Result<Vec<DeviceInfo>, StoreError> {
-        let rows: Vec<DeviceRow> = sqlx::query_as(
+    async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
+        let rows: Vec<LinkRow> = sqlx::query_as(
             "SELECT id, name, level, token_hash, paired_at, last_seen_at \
-             FROM devices ORDER BY paired_at ASC",
+             FROM links ORDER BY paired_at ASC",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(query_err)?;
         rows.into_iter()
-            .map(|row| row.into_stored().map(|device| device.info))
+            .map(|row| row.into_stored().map(|link| link.info))
             .collect()
     }
 
-    async fn touch_device(&self, device_id: &str, seen_at: i64) -> Result<(), StoreError> {
-        sqlx::query("UPDATE devices SET last_seen_at = ? WHERE id = ?")
+    async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError> {
+        sqlx::query("UPDATE links SET last_seen_at = ? WHERE id = ?")
             .bind(seen_at)
-            .bind(device_id)
+            .bind(link_id)
             .execute(&self.pool)
             .await
             .map_err(query_err)?;
         Ok(())
     }
 
-    async fn delete_device(&self, device_id: &str) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM devices WHERE id = ?")
-            .bind(device_id)
+    async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM links WHERE id = ?")
+            .bind(link_id)
             .execute(&self.pool)
             .await
             .map_err(query_err)?;
@@ -393,7 +393,7 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_protocol::{DeviceLevel, PermissionMode, ProviderKind, SessionStatus};
+    use mesh_protocol::{LinkLevel, PermissionMode, ProviderKind, SessionStatus};
 
     fn sample_session(
         id: &str,
@@ -528,29 +528,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn devices_accounts_and_file_roundtrip() -> Result<(), StoreError> {
+    async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         let store = SqliteStore::open_in_memory().await?;
-        let device = StoredDevice {
-            info: DeviceInfo {
+        let link = StoredLink {
+            info: LinkInfo {
                 id: "dev-1".into(),
                 name: "Pixel".into(),
-                level: DeviceLevel::Write,
+                level: LinkLevel::Write,
                 paired_at: 10,
                 last_seen_at: 10,
             },
             token_hash: "hash-1".into(),
         };
-        store.save_device(&device).await?;
-        store.touch_device("dev-1", 99).await?;
-        let found = store.find_device_by_token_hash("hash-1").await?;
+        store.save_link(&link).await?;
+        store.touch_link("dev-1", 99).await?;
+        let found = store.find_link_by_token_hash("hash-1").await?;
         let Some(found) = found else {
             return Err(StoreError::NotFound("hash-1".into()));
         };
         assert_eq!(found.info.last_seen_at, 99);
-        assert_eq!(store.list_devices().await?.len(), 1);
-        assert!(store.delete_device("dev-1").await?);
-        assert!(!store.delete_device("dev-1").await?);
-        assert!(store.find_device_by_token_hash("hash-1").await?.is_none());
+        assert_eq!(store.list_links().await?.len(), 1);
+        assert!(store.delete_link("dev-1").await?);
+        assert!(!store.delete_link("dev-1").await?);
+        assert!(store.find_link_by_token_hash("hash-1").await?.is_none());
 
         store.set_meta("node_id", "node-1").await?;
         assert_eq!(store.get_meta("node_id").await?.as_deref(), Some("node-1"));

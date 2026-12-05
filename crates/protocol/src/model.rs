@@ -257,10 +257,12 @@ pub struct DirEntryInfo {
 }
 
 /// 已配对 Link 权限级别（仅保留读写与管理两级）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS,
+)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
-pub enum DeviceLevel {
+pub enum LinkLevel {
     /// 读写：正常会话与工作区控制，不可修改 Hub 系统设置。
     #[default]
     Write,
@@ -271,10 +273,10 @@ pub enum DeviceLevel {
 /// 已配对 Link 元数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct DeviceInfo {
+pub struct LinkInfo {
     pub id: String,
     pub name: String,
-    pub level: DeviceLevel,
+    pub level: LinkLevel,
     #[ts(type = "number")]
     pub paired_at: i64,
     #[ts(type = "number")]

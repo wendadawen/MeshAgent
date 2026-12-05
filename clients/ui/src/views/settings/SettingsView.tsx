@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { refreshDevices } from "../../state/hubActions";
+import { refreshLinks } from "../../state/hubActions";
 import { setNarrowView } from "../../state/ui";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
@@ -37,7 +37,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   const go = (next: Page) => {
     setPage(next);
     setAgent(null);
-    if (next === "links") void refreshDevices();
+    if (next === "links") void refreshLinks();
   };
   const back = () => {
     if (agent) setAgent(null);
