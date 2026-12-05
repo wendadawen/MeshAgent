@@ -177,20 +177,20 @@ function resolvePart(t: Timeline, id: string, patch: (p: Part) => Part): Timelin
   return t;
 }
 
-/** 回合结束时仍未处理的审批与提问视为已取消。 */
-function cancelPending(parts: Part[]): Part[] {
-  return parts.map((p) =>
-    (p.kind === "approval" && p.decision === null) || (p.kind === "question" && p.answer === null)
-      ? { ...p, cancelled: true }
-      : p,
-  );
+/** 回合结束时：仍未处理的审批与提问视为已取消，没等到结果的工具调用视为未完成。 */
+function settlePending(parts: Part[]): Part[] {
+  return parts.map((p) => {
+    if ((p.kind === "approval" && p.decision === null) || (p.kind === "question" && p.answer === null)) return { ...p, cancelled: true };
+    if (p.kind === "tool" && p.ok === null) return { ...p, ok: false };
+    return p;
+  });
 }
 
 /** 新的用户消息或回合到来时，仍未结束的旧回合直接收尾。 */
 function closeOpen(t: Timeline): Timeline {
   const turn = openTurn(t);
   if (!turn || t.open === null) return t;
-  return { ...replaceAt(t, t.open, { ...turn, state: "done", parts: cancelPending(turn.parts) }), open: null };
+  return { ...replaceAt(t, t.open, { ...turn, state: "done", parts: settlePending(turn.parts) }), open: null };
 }
 
 function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: "turn_finished" }>): Timeline {
@@ -205,7 +205,7 @@ function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: 
   }
   const finished: TurnEntry = {
     ...turn,
-    parts: cancelPending(turn.parts),
+    parts: settlePending(turn.parts),
     state,
     error: state === "error" ? (ev.error ?? "执行失败") : null,
     finishedAt: env.ts,
@@ -221,7 +221,7 @@ function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: 
 function noticeError(t: Timeline, env: EventEnvelope, text: string): Timeline {
   const turn = openTurn(t);
   if (turn && t.open !== null) {
-    const failed: TurnEntry = { ...turn, parts: cancelPending(turn.parts), state: "error", error: text, finishedAt: env.ts };
+    const failed: TurnEntry = { ...turn, parts: settlePending(turn.parts), state: "error", error: text, finishedAt: env.ts };
     return { ...replaceAt(t, t.open, failed), open: null };
   }
   const prev = t.entries[t.entries.length - 1];
