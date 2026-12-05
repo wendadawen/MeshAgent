@@ -1,0 +1,369 @@
+.queue {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.qchip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 4px 0 12px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-1), 0 0 0 1px var(--color-line);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+  animation: chip-in 0.2s var(--ease);
+}
+
+@keyframes chip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+}
+
+.qIco {
+  color: var(--color-text-4);
+}
+
+.qText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.box {
+  position: relative;
+  border-radius: var(--radius-2xl);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-float), 0 0 0 1px var(--color-line);
+  transition: box-shadow 0.2s;
+}
+
+.focus {
+  box-shadow: var(--shadow-float), 0 0 0 1px var(--color-accent-ring), 0 0 0 4px var(--color-accent-soft);
+}
+
+.drop {
+  box-shadow: var(--shadow-float), 0 0 0 2px var(--color-accent), 0 0 0 6px var(--color-accent-soft);
+}
+
+.grip {
+  position: absolute;
+  top: -5px;
+  left: 50%;
+  z-index: 2;
+  width: 56px;
+  height: 12px;
+  transform: translateX(-50%);
+  cursor: ns-resize;
+}
+
+.grip::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 14px;
+  left: 14px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--color-line-strong);
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.box:hover .grip::after,
+:global(body[data-dragging="y"]) .grip::after {
+  opacity: 1;
+}
+
+.slash {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: var(--z-popover);
+  width: min(340px, 100%);
+  padding: 5px;
+  border-radius: var(--radius-xl);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-pop), 0 0 0 1px var(--color-line);
+  animation: rise 0.16s var(--ease);
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.sl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  text-align: left;
+}
+
+.slOn {
+  background: var(--color-hover);
+}
+
+.slName {
+  min-width: 74px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-ui);
+}
+
+.slDesc {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px 0;
+}
+
+.att {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 220px;
+  height: 44px;
+  padding: 0 10px 0 4px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.attThumb {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+  object-fit: cover;
+}
+
+.attName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attRemove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+
+/* 自动增高：隐藏的镜像元素撑开高度，输入框与它重叠在同一网格格子里。 */
+.grow {
+  display: grid;
+}
+
+.grow::after,
+.grow > textarea {
+  grid-area: 1 / 1 / 2 / 2;
+  min-height: max(calc(var(--lh-input) + 17px), var(--input-min));
+  max-height: max(calc(var(--lh-input) * 8 + 17px), var(--input-min));
+  padding: 13px 16px 4px;
+  font-size: var(--fs-body);
+  line-height: var(--lh-input);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.grow::after {
+  content: attr(data-value) " ";
+  overflow: hidden;
+  visibility: hidden;
+}
+
+.grow > textarea {
+  display: block;
+  width: 100%;
+  overflow-y: auto;
+  resize: none;
+}
+
+.grow > textarea::placeholder {
+  color: var(--color-text-4);
+}
+
+.ctl {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px 8px;
+}
+
+.modelAnchor {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  max-width: 56%;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+  white-space: nowrap;
+}
+
+.chip:hover,
+.chipOn {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+.chipAsk {
+  color: var(--color-warn);
+}
+
+.chipLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.send {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-lg);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  transition: background 0.2s, transform 0.1s;
+}
+
+.send:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.send:disabled {
+  background: var(--color-active);
+  color: var(--color-text-4);
+}
+
+.stop {
+  background: var(--color-text);
+  color: var(--color-bg);
+}
+
+.mpop {
+  width: 300px;
+}
+
+.mlist {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.mrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: var(--fs-ui);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.mrow:hover {
+  background: var(--color-hover);
+}
+
+.mname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mmeta {
+  margin-left: auto;
+  padding-left: 16px;
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.mcheck {
+  flex: none;
+  width: 14px;
+  color: var(--color-accent);
+}
+
+.mopt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+  padding: 2px 10px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.mfoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 4px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
+.mparams {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 959px) {
+  .grip,
+  .permLabel {
+    display: none;
+  }
+
+  .grow::after,
+  .grow > textarea {
+    min-height: calc(var(--lh-input) + 17px);
+  }
+}
