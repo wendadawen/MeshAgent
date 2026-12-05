@@ -81,9 +81,7 @@ export interface MeshController {
   notice: string | null;
   dismissNotice: () => void;
   createSession: (input: NewSessionInput) => Promise<void>;
-  importTerminal: (provider: ProviderKind, externalId: string, cwd: string, title: string) => Promise<void>;
   listDirs: (path: string | null) => Promise<{ current: string; parent: string | null; entries: { name: string; path: string; is_dir: boolean }[] }>;
-  listTerminal: (provider: ProviderKind) => Promise<{ external_id: string; provider: ProviderKind; cwd: string; title: string }[]>;
   send: (text: string, steer: boolean) => Promise<void>;
   cancelQueued: (queueId: string) => Promise<void>;
   interrupt: () => Promise<void>;

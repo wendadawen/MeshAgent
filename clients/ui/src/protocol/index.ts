@@ -25,4 +25,3 @@ export type { ServerInfo } from "./generated/ServerInfo";
 export type { Session } from "./generated/Session";
 export type { SessionStatus } from "./generated/SessionStatus";
 export type { SlashCommand } from "./generated/SlashCommand";
-export type { TerminalSessionCandidate } from "./generated/TerminalSessionCandidate";

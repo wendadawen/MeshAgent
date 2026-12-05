@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use mesh_protocol::{
     AccountProfile, ApprovalDecision, ExternalMcpServer, PermissionMode, ProviderInfo,
-    ProviderKind, SlashCommand, TerminalSessionCandidate,
+    ProviderKind, SlashCommand,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -128,12 +128,6 @@ pub trait SessionDriver: Send + Sync {
             name: "/compact".into(),
             description: "压缩当前会话上下文".into(),
         }]
-    }
-    /// 扫描本机终端里可导入的历史会话（默认返回空）。
-    async fn list_terminal_sessions(
-        &self,
-    ) -> Result<Vec<TerminalSessionCandidate>, ProviderError> {
-        Ok(Vec::new())
     }
     /// 生成在终端中续聊指定会话的命令字符串。
     fn resume_command(&self, _external_id: &str, _cwd: &str) -> Option<String> {

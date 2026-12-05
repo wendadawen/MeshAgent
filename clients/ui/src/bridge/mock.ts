@@ -141,13 +141,6 @@ export function createMockBridge(): ClientBridge {
       }
       case "list_slash_commands":
         return { type: "slash_commands", commands: [{ name: "compact", description: "压缩上下文" }, { name: "model", description: "切换模型" }] };
-      case "list_terminal_sessions":
-        return { type: "terminal_sessions", candidates: [{ external_id: `${command.provider}-term-1`, provider: command.provider, cwd: ROOT, title: "终端里的架构讨论", updated_at: Date.now() - 7_200_000 }] };
-      case "import_terminal_session": {
-        const created = addSession(command.title?.trim() || "终端导入", command.provider, null, command.cwd, "auto", command.external_id);
-        push(created.id, { type: "user_message", text: "（从本机终端导入）" });
-        return { type: "session", ...created };
-      }
       case "get_resume_command":
         return { type: "resume_command", command: `agent --resume ${find(command.session_id)?.external_id ?? command.session_id}` };
       default:

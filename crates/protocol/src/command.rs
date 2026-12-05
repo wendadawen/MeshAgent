@@ -7,7 +7,6 @@ use crate::event::EventEnvelope;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo, PermissionMode,
     ProviderInfo, ProviderKind, QueuedMessage, ServerInfo, Session, SlashCommand,
-    TerminalSessionCandidate,
 };
 
 /// 统一结构化错误载荷。
@@ -108,15 +107,6 @@ pub enum Command {
     CompactSession { session_id: String },
     /// 获取会话支持的斜杠命令清单。
     ListSlashCommands { session_id: String },
-    /// 扫描本机终端中可导入的历史会话。
-    ListTerminalSessions { provider: ProviderKind },
-    /// 将本机终端历史会话导入 MeshAgent 管理。
-    ImportTerminalSession {
-        provider: ProviderKind,
-        external_id: String,
-        cwd: String,
-        title: Option<String>,
-    },
     /// 生成在本机终端中续聊当前会话的命令。
     GetResumeCommand { session_id: String },
     /// 拉取指定序号之后的全部增量事件（断线续传核心指令）。
@@ -174,9 +164,6 @@ pub enum Reply {
     },
     SlashCommands {
         commands: Vec<SlashCommand>,
-    },
-    TerminalSessions {
-        candidates: Vec<TerminalSessionCandidate>,
     },
     ResumeCommand {
         command: String,

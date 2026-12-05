@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mesh_protocol::{AccountProfile, DeviceInfo, Event, EventEnvelope, ExternalMcpServer, Session};
 use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::storage::traits::{Store, StoreError, StoredDevice};
 
@@ -33,6 +33,7 @@ impl SqliteStore {
             .filename(data_dir.join("mesh.db"))
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(5000));
         Self::connect(options, false).await
     }

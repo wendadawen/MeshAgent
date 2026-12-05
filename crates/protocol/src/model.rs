@@ -163,18 +163,6 @@ pub struct DirEntryInfo {
     pub is_dir: bool,
 }
 
-/// 可从本机终端导入的历史会话候选。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct TerminalSessionCandidate {
-    pub external_id: String,
-    pub provider: ProviderKind,
-    pub cwd: String,
-    pub title: String,
-    #[ts(type = "number")]
-    pub updated_at: i64,
-}
-
 /// 已配对设备权限级别。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

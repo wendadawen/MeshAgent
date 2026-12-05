@@ -15,7 +15,7 @@ pub use event::{Event, EventEnvelope, NoticeLevel};
 pub use model::{
     AccountProfile, ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo,
     ExternalMcpServer, ModelInfo, PermissionMode, ProviderInfo, ProviderKind, QueuedMessage,
-    ServerInfo, Session, SessionStatus, SlashCommand, TerminalSessionCandidate,
+    ServerInfo, Session, SessionStatus, SlashCommand,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -40,7 +40,6 @@ mod ts_export {
             ApprovalRequest::export_all(),
             SlashCommand::export_all(),
             DirEntryInfo::export_all(),
-            TerminalSessionCandidate::export_all(),
             DeviceLevel::export_all(),
             DeviceInfo::export_all(),
             ServerInfo::export_all(),

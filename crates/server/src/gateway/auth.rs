@@ -244,8 +244,7 @@ fn min_level(command: &Command) -> DeviceLevel {
         | Command::SetSessionPermission { .. }
         | Command::RenameSession { .. }
         | Command::ArchiveSession { .. }
-        | Command::CompactSession { .. }
-        | Command::ImportTerminalSession { .. } => DeviceLevel::Write,
+        | Command::CompactSession { .. } => DeviceLevel::Write,
         Command::Ping
         | Command::ServerInfo
         | Command::RedeemPairingCode { .. }
@@ -254,7 +253,6 @@ fn min_level(command: &Command) -> DeviceLevel {
         | Command::ListSessions { .. }
         | Command::GetSession { .. }
         | Command::ListSlashCommands { .. }
-        | Command::ListTerminalSessions { .. }
         | Command::GetResumeCommand { .. }
         | Command::EventsSince { .. } => DeviceLevel::Read,
     }

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientBridge, HostConnectionState, LocalDaemonStatus } from "../bridge/interface";
 import type { ProviderInfo, QueuedMessage, SlashCommand } from "../protocol";
 import { createMeshActions } from "./actions";
-import { applyEnvelope, type LiveData } from "./apply";
+import { applyEnvelopes, type LiveData } from "./apply";
 import { foldTimeline, unionEvents } from "./timeline";
 import { messageOf, type MeshController, type ThemeMode } from "./types";
 
@@ -63,6 +63,15 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
 
   useEffect(() => {
     let alive = true;
+    let pending: Parameters<typeof applyEnvelopes>[1] = [];
+    let rafId: number | null = null;
+    const flush = () => {
+      rafId = null;
+      if (!alive || pending.length === 0) return;
+      const batch = pending;
+      pending = [];
+      setLive((prev) => applyEnvelopes(prev, batch, snapRef.current));
+    };
     const unsub = bridge.subscribe((event) => {
       if (!alive) return;
       if (event.kind === "state_changed") {
@@ -70,7 +79,10 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
         setConnection(event.connection);
         return;
       }
-      setLive((prev) => applyEnvelope(prev, event.envelope, snapRef.current));
+      pending.push(event.envelope);
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flush);
+      }
     });
     void (async () => {
       try {
@@ -94,6 +106,7 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
     })();
     return () => {
       alive = false;
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       unsub();
     };
   }, [bridge]);
