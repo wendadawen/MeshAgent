@@ -1,7 +1,7 @@
 // 稳定的操作集合：只依赖桥实例与只读引用，避免渲染抖动触发子组件副作用重跑。
 
 import type { ClientBridge, HostConnectionState, LocalDaemonStatus } from "../bridge/interface";
-import type { ApprovalDecision, Command, ProviderKind } from "../protocol";
+import type { ApprovalDecision, Command } from "../protocol";
 import { messageOf, type MeshController, type NewSessionInput } from "./types";
 
 export interface ActionContext {
@@ -22,9 +22,7 @@ export type MeshActions = Pick<
   MeshController,
   | "toggleDaemon"
   | "createSession"
-  | "importTerminal"
   | "listDirs"
-  | "listTerminal"
   | "send"
   | "cancelQueued"
   | "interrupt"
@@ -97,31 +95,11 @@ export function createMeshActions(ctx: ActionContext): MeshActions {
       ctx.onSessionSelected(reply.id);
     },
 
-    importTerminal: async (provider: ProviderKind, externalId: string, cwd: string, title: string) => {
-      requireConnected();
-      const reply = await ctx.bridge.invoke(ctx.getHostId(), {
-        type: "import_terminal_session",
-        provider,
-        external_id: externalId,
-        cwd,
-        title,
-      });
-      if (reply.type !== "session") throw new Error("导入失败");
-      ctx.onSessionSelected(reply.id);
-    },
-
     listDirs: async (path: string | null) => {
       requireConnected();
       const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "list_dirs", path });
       if (reply.type !== "dirs") throw new Error("无法读取目录");
       return { current: reply.current, parent: reply.parent, entries: reply.entries };
-    },
-
-    listTerminal: async (provider: ProviderKind) => {
-      requireConnected();
-      const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "list_terminal_sessions", provider });
-      if (reply.type !== "terminal_sessions") throw new Error("无法读取终端会话");
-      return reply.candidates;
     },
 
     send: (text: string, steer: boolean) =>

@@ -15,7 +15,7 @@ export function ChatView(props: { store: MeshController }) {
   return (
     <section className={styles.chat}>
       <ChatToolbar store={store} />
-      <MessageStream entries={store.timeline} onDecide={(approvalId, decision) => void store.decide(approvalId, decision)} />
+      <MessageStream entries={store.timeline} onDecide={store.decide} />
       <ComposerBar
         queue={store.queue}
         slash={store.slash}

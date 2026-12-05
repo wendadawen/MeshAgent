@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use mesh_protocol::{
-    Event, PermissionMode, ProviderKind, Session, SessionStatus, SlashCommand,
-    TerminalSessionCandidate,
-};
+use mesh_protocol::{Event, PermissionMode, ProviderKind, Session, SessionStatus, SlashCommand};
 use uuid::Uuid;
 
 use crate::sessions::engine::{self, now_ms};
@@ -189,28 +186,6 @@ impl SessionManager {
             SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
         })?;
         Ok(driver.slash_commands())
-    }
-
-    pub async fn list_terminal_sessions(
-        &self,
-        provider: ProviderKind,
-    ) -> Result<Vec<TerminalSessionCandidate>, SessionError> {
-        terminal_sync::scan_terminal_sessions(&self.engine.providers, provider).await
-    }
-
-    pub async fn import_terminal_session(
-        &self,
-        provider: ProviderKind,
-        external_id: String,
-        cwd: String,
-        title: Option<String>,
-    ) -> Result<Session, SessionError> {
-        if external_id.trim().is_empty() {
-            return Err(SessionError::InvalidInput("终端会话 ID 不能为空".into()));
-        }
-        let title = title.or_else(|| Some(format!("终端会话 {external_id}")));
-        self.insert_session(provider, None, cwd, title, None, Some(external_id))
-            .await
     }
 
     pub async fn get_resume_command(&self, session_id: &str) -> Result<String, SessionError> {

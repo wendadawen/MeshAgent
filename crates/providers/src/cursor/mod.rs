@@ -1,6 +1,5 @@
 //! Cursor CLI 驱动：真实 `agent` / `cursor-agent` 进程，适配 Grok 4.7 流式输出与重启续聊。
 
-mod chats;
 mod cli;
 mod parse;
 mod turn;
@@ -10,10 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use mesh_protocol::{
-    ApprovalDecision, PermissionMode, ProviderInfo, ProviderKind, SlashCommand,
-    TerminalSessionCandidate,
-};
+use mesh_protocol::{ApprovalDecision, PermissionMode, ProviderInfo, ProviderKind, SlashCommand};
 use tokio::sync::{RwLock, mpsc};
 
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
@@ -59,10 +55,6 @@ impl SessionDriver for CursorDriver {
             *self.probe_cache.write().await = Some((Instant::now(), fresh.clone()));
         }
         fresh
-    }
-
-    async fn list_terminal_sessions(&self) -> Result<Vec<TerminalSessionCandidate>, ProviderError> {
-        Ok(chats::list_cursor_chats().await)
     }
 
     async fn open(

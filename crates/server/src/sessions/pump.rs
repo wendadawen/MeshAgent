@@ -1,15 +1,62 @@
-//! 驱动事件泵：消费底层 `DriverEvent`，持久化为带序号 `Event` 并驱动队列续跑。
+//! 驱动事件泵：消费底层 `DriverEvent`，按短窗口聚合流式增量并持久化广播。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mesh_protocol::{ApprovalRequest, Event, NoticeLevel, SessionStatus};
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
 use crate::sessions::manager::SessionError;
 use crate::sessions::turn::{begin_turn, publish_session};
+
+/// 流式文字/思考增量合并窗口（~25 FPS），大幅降低 SQLite 写放大与前端 IPC 抖动。
+const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(40);
+/// 单批增量达到上限立即落盘，避免大块输出积压。
+const DELTA_FLUSH_BYTES: usize = 2048;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeltaKind {
+    Text,
+    Thinking,
+}
+
+#[derive(Default)]
+struct DeltaBatch {
+    kind: Option<DeltaKind>,
+    buf: String,
+    deadline: Option<Instant>,
+}
+
+impl DeltaBatch {
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn take_event(&mut self) -> Option<Event> {
+        let kind = self.kind.take()?;
+        self.deadline = None;
+        let text = std::mem::take(&mut self.buf);
+        if text.is_empty() {
+            return None;
+        }
+        Some(match kind {
+            DeltaKind::Text => Event::TextDelta { text },
+            DeltaKind::Thinking => Event::ThinkingDelta { text },
+        })
+    }
+
+    fn push(&mut self, kind: DeltaKind, text: &str) {
+        if self.kind.is_none() {
+            self.kind = Some(kind);
+            self.deadline = Some(Instant::now() + DELTA_FLUSH_WINDOW);
+        }
+        self.buf.push_str(text);
+    }
+}
 
 /// 持续消费单个活跃驱动会话的事件流，直到驱动关闭。
 pub(super) async fn run_pump(
@@ -18,15 +65,69 @@ pub(super) async fn run_pump(
     live: Arc<LiveSession>,
     generation: u64,
 ) {
-    while let Some(event) = rx.recv().await {
-        let _action = live.action.lock().await;
-        if let Err(err) = handle_event(&engine, &live, event).await {
-            tracing::warn!("驱动事件处理失败: {err}");
+    let mut batch = DeltaBatch::default();
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_deadline(batch.deadline) => {
+                flush_batch(&engine, &live, &mut batch).await;
+            }
+            next = rx.recv() => {
+                let Some(event) = next else {
+                    break;
+                };
+                match event {
+                    DriverEvent::TextDelta { text } => {
+                        if batch.kind == Some(DeltaKind::Thinking) {
+                            flush_batch(&engine, &live, &mut batch).await;
+                        }
+                        batch.push(DeltaKind::Text, &text);
+                        if batch.buf.len() >= DELTA_FLUSH_BYTES {
+                            flush_batch(&engine, &live, &mut batch).await;
+                        }
+                    }
+                    DriverEvent::ThinkingDelta { text } => {
+                        if batch.kind == Some(DeltaKind::Text) {
+                            flush_batch(&engine, &live, &mut batch).await;
+                        }
+                        batch.push(DeltaKind::Thinking, &text);
+                        if batch.buf.len() >= DELTA_FLUSH_BYTES {
+                            flush_batch(&engine, &live, &mut batch).await;
+                        }
+                    }
+                    other => {
+                        flush_batch(&engine, &live, &mut batch).await;
+                        let _action = live.action.lock().await;
+                        if let Err(err) = handle_event(&engine, &live, other).await {
+                            tracing::warn!("驱动事件处理失败: {err}");
+                        }
+                    }
+                }
+            }
         }
     }
+    flush_batch(&engine, &live, &mut batch).await;
     let _action = live.action.lock().await;
     if let Err(err) = on_driver_closed(&engine, &live, generation).await {
         tracing::warn!("驱动关闭后的状态回写失败: {err}");
+    }
+}
+
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn flush_batch(engine: &Engine, live: &LiveSession, batch: &mut DeltaBatch) {
+    if batch.is_empty() {
+        return;
+    }
+    if let Some(event) = batch.take_event()
+        && let Err(err) = relay(engine, live, event).await
+    {
+        tracing::warn!("流式增量落盘失败: {err}");
     }
 }
 

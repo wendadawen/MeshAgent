@@ -174,25 +174,6 @@ pub(crate) async fn dispatch(
                 Err(error) => session_err(error),
             }
         }
-        Command::ListTerminalSessions { provider } => {
-            match state.sessions.list_terminal_sessions(provider).await {
-                Ok(candidates) => ok(Reply::TerminalSessions { candidates }),
-                Err(error) => session_err(error),
-            }
-        }
-        Command::ImportTerminalSession {
-            provider,
-            external_id,
-            cwd,
-            title,
-        } => match state
-            .sessions
-            .import_terminal_session(provider, external_id, cwd, title)
-            .await
-        {
-            Ok(session) => ok(Reply::Session(Box::new(session))),
-            Err(error) => session_err(error),
-        },
         Command::GetResumeCommand { session_id } => {
             match state.sessions.get_resume_command(&session_id).await {
                 Ok(command) => ok(Reply::ResumeCommand { command }),
