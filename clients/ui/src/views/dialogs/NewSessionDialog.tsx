@@ -1,0 +1,148 @@
+// 新建会话：Agent、账号、模型、推理强度、快速档、项目目录、权限、子会话编组；默认沿用上一次的选择。
+
+import { useMemo, useState } from "react";
+import { Icon, VendorMark } from "../../components/Icon";
+import { Button, Segmented, StatusDot, Switch, Tag } from "../../components/controls";
+import { Dialog } from "../../components/overlays";
+import { createSession } from "../../state/actions";
+import { EFFORT_LABEL, version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
+import { usePrefs } from "../../state/prefs";
+import { useMesh } from "../../state/store";
+import type { ModelInfo, PermissionMode, ProviderKind } from "../../state/types";
+import { closeDialog } from "../../state/ui";
+import { DirPicker } from "./DirPicker";
+import { RosterEditor } from "./RosterDialogs";
+import styles from "./Dialogs.module.css";
+
+function pickModel(models: ModelInfo[], preferred: string | null, fallback: string | null): ModelInfo | null {
+  return models.find((m) => m.id === preferred) ?? models.find((m) => m.id === fallback) ?? models[0] ?? null;
+}
+
+export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) {
+  const providers = useMesh((s) => s.providers);
+  const recentDir = useMesh((s) => s.sessions.find((x) => x.id === s.activeId)?.cwd ?? s.sessions.find((x) => x.cwd && !x.archived)?.cwd ?? null);
+  const last = usePrefs((s) => s.last);
+  const [provider, setProvider] = useState<ProviderKind>(last.provider);
+  const info = providers.find((p) => p.kind === provider) ?? null;
+  const [modelId, setModelId] = useState<string | null>(last.model);
+  const model = pickModel(info?.models ?? [], modelId, info?.default_model ?? null);
+  const [effort, setEffort] = useState<string | null>(last.effort);
+  const [fast, setFast] = useState(last.fast);
+  const [permission, setPermission] = useState<PermissionMode>(last.permission);
+  const [noDir, setNoDir] = useState(props.noDir);
+  const [dir, setDir] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const initialDir = useMemo(() => props.dir ?? last.dir ?? recentDir, [props.dir, last.dir, recentDir]);
+  const effortValue = model && model.efforts.length > 0 ? (effort && model.efforts.includes(effort) ? effort : model.default_effort) : null;
+
+  const create = async () => {
+    if (!model) return;
+    setBusy(true);
+    const ok = await createSession({
+      provider,
+      model: model.id,
+      effort: effortValue,
+      fast: model.supports_fast && fast,
+      dir: noDir ? null : dir,
+      permission,
+    });
+    setBusy(false);
+    if (ok) closeDialog();
+  };
+
+  return (
+    <Dialog
+      title="新建会话"
+      onClose={closeDialog}
+      footer={
+        <>
+          <Button onClick={closeDialog}>取消</Button>
+          <Button variant="primary" disabled={busy || !model || (!noDir && !dir)} onClick={() => void create()}>
+            创建
+          </Button>
+        </>
+      }
+    >
+      <div className={styles.label}>Agent</div>
+      <div className={styles.vgrid}>
+        {providers.map((p) => (
+          <button
+            key={p.kind}
+            type="button"
+            disabled={!p.available}
+            className={p.kind === provider ? `${styles.vcard} ${styles.on}` : styles.vcard}
+            onClick={() => {
+              setProvider(p.kind);
+              setModelId(null);
+            }}
+          >
+            <VendorMark kind={p.kind} size="tile" />
+            <span className={styles.vinfo}>
+              <span className={styles.vname}>{VENDOR_NAME[p.kind]}</span>
+              <span className={styles.vmeta} title={p.version ?? undefined}>
+                <StatusDot tone={p.available ? "online" : "offline"} />
+                {p.available ? version(p.version) : "未安装"}
+                <span className={styles.vacct}> · 1 个账号</span>
+              </span>
+            </span>
+            <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
+          </button>
+        ))}
+      </div>
+
+      <div className={styles.label}>账号</div>
+      <div className={styles.achips}>
+        <button type="button" className={`${styles.achip} ${styles.on}`}>
+          <b>本机登录</b>
+          <small>Hub 上 {VENDOR_NAME[provider]} 的默认登录</small>
+        </button>
+      </div>
+
+      {info && info.models.length > 0 ? (
+        <>
+          <div className={styles.label}>模型</div>
+          <div className={styles.mlist}>
+            {info.models.map((m) => (
+              <button key={m.id} type="button" className={m.id === model?.id ? `${styles.mrow} ${styles.mrowOn}` : styles.mrow} onClick={() => setModelId(m.id)}>
+                <span className={styles.mname}>{m.label}</span>
+                <span className={styles.spacer} />
+                {m.supports_image ? null : <Tag>不收图片</Tag>}
+                <span className={styles.check}>{m.id === model?.id ? <Icon name="check" size={14} /> : null}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      ) : null}
+      {model && model.efforts.length > 1 ? (
+        <div className={styles.label}>
+          推理强度
+          <span className={styles.spacer} />
+          <Segmented value={effortValue ?? ""} options={model.efforts.map((e) => [e, EFFORT_LABEL[e] ?? e] as const)} onChange={setEffort} />
+        </div>
+      ) : null}
+      {model?.supports_fast ? (
+        <div className={styles.label}>
+          快速档
+          <span className={styles.spacer} />
+          <Switch on={fast} label="快速档" onChange={setFast} />
+        </div>
+      ) : null}
+
+      <div className={styles.label}>
+        项目目录
+        <span className={styles.spacer} />
+        <Segmented value={noDir ? "none" : "dir"} options={[["dir", "选择"], ["none", "不选"]] as const} onChange={(v) => setNoDir(v === "none")} />
+      </div>
+      {noDir ? null : <DirPicker initial={initialDir} onChange={setDir} />}
+
+      <div className={styles.label}>
+        权限
+        <span className={styles.spacer} />
+        <Segmented value={permission} options={[["auto", "全自动"], ["ask", "需审批"]] as const} onChange={setPermission} />
+      </div>
+
+      <div className={styles.label}>子会话编组</div>
+      <RosterEditor />
+    </Dialog>
+  );
+}
