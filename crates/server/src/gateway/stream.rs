@@ -83,7 +83,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         channel.as_ref().as_ref(),
         &ServerFrame::Welcome {
             protocol_version: PROTOCOL_VERSION,
-            server: state.info.clone(),
+            server: state.server_info().await,
             latest_seq,
             device_id,
         },

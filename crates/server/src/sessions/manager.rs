@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -19,8 +20,8 @@ use crate::sessions::records::CreateParams;
 use crate::sessions::turn::{begin_turn, enqueue};
 use crate::storage::Store;
 
-/// 热进程空闲超时休眠阈值（15 分钟无活动即回收，下次发消息按 `external_id` 自动恢复）。
-const IDLE_DRIVER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// 默认空闲休眠分钟数（回收后下次发消息按 `external_id` 自动恢复）。
+pub const DEFAULT_IDLE_MINUTES: u32 = 15;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 会话层业务错误。
@@ -50,13 +51,15 @@ pub struct SessionDetail {
 pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
+    idle_minutes: Arc<AtomicU32>,
 }
 
 impl SessionManager {
     pub fn new(store: Arc<dyn Store>, providers: Arc<ProviderRegistry>, data_dir: PathBuf) -> Self {
         let (events, _) = broadcast::channel(2048);
         let lives = Arc::new(Mutex::new(HashMap::new()));
-        spawn_idle_reaper(Arc::downgrade(&lives));
+        let idle_minutes = Arc::new(AtomicU32::new(DEFAULT_IDLE_MINUTES));
+        spawn_idle_reaper(Arc::downgrade(&lives), Arc::clone(&idle_minutes));
         Self {
             engine: Engine {
                 store,
@@ -65,7 +68,13 @@ impl SessionManager {
                 data_dir,
             },
             lives,
+            idle_minutes,
         }
+    }
+
+    /// 调整空闲休眠阈值（分钟，0 表示不休眠），下一次巡检即生效。
+    pub fn set_idle_minutes(&self, minutes: u32) {
+        self.idle_minutes.store(minutes, Ordering::Relaxed);
     }
 
     /// 优雅关闭全部活跃会话的常驻子进程（带上限超时，避免单个卡死子进程阻塞停机）。
@@ -337,7 +346,10 @@ impl SessionManager {
     }
 }
 
-fn spawn_idle_reaper(lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>) {
+fn spawn_idle_reaper(
+    lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>,
+    idle_minutes: Arc<AtomicU32>,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -349,7 +361,11 @@ fn spawn_idle_reaper(lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>) {
             let Some(map) = lives.upgrade() else {
                 break;
             };
-            let reaped = sweep_idle(&map, IDLE_DRIVER_TIMEOUT).await;
+            let minutes = idle_minutes.load(Ordering::Relaxed);
+            if minutes == 0 {
+                continue;
+            }
+            let reaped = sweep_idle(&map, Duration::from_secs(u64::from(minutes) * 60)).await;
             if reaped > 0 {
                 tracing::info!("已空闲休眠 {reaped} 个常驻会话进程");
             }

@@ -5,8 +5,8 @@ use ts_rs::TS;
 
 use crate::event::EventEnvelope;
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo, ImageAttachment,
-    PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage, ServerInfo,
+    ApprovalDecision, ApprovalRequest, DeviceInfo, DeviceLevel, DirEntryInfo, HubSettings,
+    ImageAttachment, PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage, ServerInfo,
     Session, SlashCommand,
 };
 
@@ -47,6 +47,15 @@ pub enum Command {
     Ping,
     /// 获取当前 Hub 基础信息。
     ServerInfo,
+    /// 获取 Hub 可调设置。
+    GetHubSettings,
+    /// 修改 Hub 可调设置（未填字段保持不变）。
+    UpdateHubSettings {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        idle_minutes: Option<u32>,
+    },
     /// 生成一次性 Link 配对码。
     CreatePairingCode { level: DeviceLevel },
     /// 使用一次性配对码换取 Link 凭证。
@@ -149,6 +158,7 @@ pub enum Reply {
         server_time: i64,
     },
     ServerInfo(ServerInfo),
+    HubSettings(HubSettings),
     PairingCode {
         code: String,
         #[ts(type = "number")]
