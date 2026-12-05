@@ -1,0 +1,224 @@
+// 输入舱：排队胶囊、斜杠命令、待发图片、自动增高的输入框、模型 / 权限 / 发送按钮。
+
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
+import { Icon, VendorGlyph } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
+import { isComposing } from "../../components/keys";
+import { cancelQueued, clear, compact, interrupt, send, sendQueuedNow, setPermission, showHelp } from "../../state/actions";
+import { modelLabel, VENDOR_NAME } from "../../state/format";
+import { usePrefs } from "../../state/prefs";
+import { isBusy, useModels, useQueue, useSlash } from "../../state/selectors";
+import { toast, useMesh } from "../../state/store";
+import type { ImageAttachment, Session } from "../../state/types";
+import { draftOf, setDraft } from "../../state/ui";
+import { clamp, useDismiss, useDragSize, useNarrow } from "../hooks";
+import { Attachments, QueueBar, readImage, SlashMenu } from "./ComposerParts";
+import { ModelMenu } from "./ModelMenu";
+import styles from "./Composer.module.css";
+
+const MAX_IMAGES = 6;
+
+export function Composer(props: { session: Session }) {
+  const { session } = props;
+  const sid = session.id;
+  const draft = useMesh((s) => s.drafts[sid]) ?? draftOf(sid);
+  const focusTick = useMesh((s) => s.focusTick);
+  const connected = useMesh((s) => s.connection.state === "connected");
+  const queue = useQueue(sid);
+  const slash = useSlash(sid);
+  const models = useModels(session.provider);
+  const sendKey = usePrefs((s) => s.sendKey);
+  const setPrefs = usePrefs((s) => s.set);
+  const narrow = useNarrow();
+  const [focused, setFocused] = useState(false);
+  const [dropping, setDropping] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const file = useRef<HTMLInputElement>(null);
+  const modelRef = useRef<HTMLDivElement>(null);
+  const closeModel = useCallback(() => setModelOpen(false), []);
+  useDismiss(modelRef, modelOpen, closeModel);
+
+  const busy = isBusy(session);
+  const model = models.find((m) => m.id === session.model);
+  const imagesOk = model?.supports_image ?? true;
+  const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
+  const hints = /^\/\S*$/.test(draft.text) ? slash.filter((c) => c.name.startsWith(draft.text)) : [];
+
+  useEffect(() => {
+    if (!narrow) input.current?.focus({ preventScroll: true });
+  }, [sid, focusTick, narrow]);
+
+  const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draft, ...patch });
+
+  const runCommand = (name: string): boolean => {
+    if (name === "/compact") void compact();
+    else if (name === "/clear") void clear();
+    else if (name === "/model") setModelOpen(true);
+    else if (name === "/help") showHelp();
+    else return false;
+    update({ text: "" });
+    return true;
+  };
+
+  const submit = () => {
+    if (busy && !hasInput) {
+      void interrupt();
+      return;
+    }
+    if (!hasInput) return;
+    if (!connected) {
+      toast(useMesh.getState().daemon.running ? "连接恢复后再发送" : "Hub 服务已停止", "alert");
+      return;
+    }
+    const text = draft.text.trim();
+    if (draft.images.length === 0 && runCommand(text)) return;
+    void send(text, draft.images);
+    setDraft(sid, { text: "", images: [] });
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isComposing(e)) return;
+    if (hints.length > 0) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        setSlashIndex((i) => (i + step + hints.length) % hints.length);
+        return;
+      }
+      const picked = hints[Math.min(slashIndex, hints.length - 1)];
+      if ((e.key === "Enter" || e.key === "Tab") && picked) {
+        e.preventDefault();
+        runCommand(picked.name);
+        return;
+      }
+    }
+    if (e.key !== "Enter") return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (!(sendKey === "mod" ? mod : !e.shiftKey && !mod && !narrow)) return;
+    e.preventDefault();
+    const head = queue[0];
+    if (hasInput) submit();
+    else if (head) void sendQueuedNow(head);
+  };
+
+  const addImages = async (files: File[]) => {
+    const images = files.filter((f) => f.type.startsWith("image/"));
+    if (images.length === 0) return;
+    if (!imagesOk) {
+      toast(`${model?.label ?? session.model} 不支持图片`, "alert");
+      return;
+    }
+    if (draft.images.length + images.length > MAX_IMAGES) toast("一次最多 6 张图片", "alert");
+    const read = await Promise.all(images.slice(0, Math.max(0, MAX_IMAGES - draft.images.length)).map(readImage));
+    const added = read.filter((x): x is ImageAttachment => x !== null);
+    setDraft(sid, { ...draftOf(sid), images: [...draftOf(sid).images, ...added] });
+  };
+
+  const onPaste = (e: ClipboardEvent) => {
+    const files = Array.from(e.clipboardData.files);
+    if (files.some((f) => f.type.startsWith("image/"))) {
+      e.preventDefault();
+      void addImages(files);
+    }
+  };
+  const onDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDropping(false);
+    void addImages(Array.from(e.dataTransfer.files));
+  };
+  const dragHeight = useDragSize({
+    axis: "y",
+    sign: -1,
+    get: () => input.current?.offsetHeight ?? 0,
+    apply: (h) => setPrefs({ inputMin: clamp(h, 0, Math.round(window.innerHeight * 0.6)) }),
+  });
+
+  const stopMode = busy && !hasInput;
+  const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""].filter(Boolean).join(" ");
+  return (
+    <>
+      <QueueBar queue={queue} onSendNow={(q) => void sendQueuedNow(q)} onRemove={(id) => void cancelQueued(id)} />
+      <div
+        className={boxClass}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes("Files")) {
+            e.preventDefault();
+            setDropping(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+        }}
+        onDrop={onDrop}
+      >
+        <div className={styles.grip} title="拖动调整输入框高度" onMouseDown={dragHeight} onDoubleClick={() => setPrefs({ inputMin: 0 })} />
+        <SlashMenu items={hints} active={Math.min(slashIndex, hints.length - 1)} onHover={setSlashIndex} onPick={runCommand} />
+        <Attachments images={draft.images} onRemove={(i) => update({ images: draft.images.filter((_, j) => j !== i) })} />
+        <div className={styles.grow} data-value={draft.text}>
+          <textarea
+            ref={input}
+            rows={1}
+            value={draft.text}
+            placeholder={`发消息给 ${VENDOR_NAME[session.provider]}`}
+            onChange={(e) => {
+              setSlashIndex(0);
+              update({ text: e.target.value });
+            }}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+          />
+        </div>
+        <div className={styles.ctl}>
+          <IconButton disabled={!imagesOk} title={imagesOk ? "添加图片" : `${model?.label ?? session.model} 不支持图片`} onClick={() => file.current?.click()}>
+            <Icon name="image" size={16} />
+          </IconButton>
+          <input
+            ref={file}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={(e) => {
+              void addImages(Array.from(e.target.files ?? []));
+              e.target.value = "";
+            }}
+          />
+          <div className={styles.modelAnchor} ref={modelRef}>
+            <button type="button" className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip} onClick={() => setModelOpen((v) => !v)}>
+              <VendorGlyph kind={session.provider} size={13} />
+              <span className={styles.chipLabel}>{modelLabel(models, session.model, session.effort, session.fast)}</span>
+              <Icon name="chevD" size={12} />
+            </button>
+            {modelOpen ? <ModelMenu session={session} busy={busy} /> : null}
+          </div>
+          <button
+            type="button"
+            className={session.permission === "ask" ? `${styles.chip} ${styles.chipAsk}` : styles.chip}
+            title={session.permission === "ask" ? "需审批" : "全自动"}
+            onClick={() => void setPermission(session.permission === "ask" ? "auto" : "ask")}
+          >
+            <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />
+            <span className={styles.permLabel}>{session.permission === "ask" ? "需审批" : "全自动"}</span>
+          </button>
+          <span className={styles.spacer} />
+          <button
+            type="button"
+            className={stopMode ? `${styles.send} ${styles.stop}` : styles.send}
+            disabled={!stopMode && !hasInput}
+            title={stopMode ? "打断" : busy ? "加入排队" : "发送"}
+            onClick={() => {
+              submit();
+              if (!narrow) input.current?.focus({ preventScroll: true });
+            }}
+          >
+            <Icon name={stopMode ? "stop" : "up"} size={stopMode ? 14 : 16} />
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
