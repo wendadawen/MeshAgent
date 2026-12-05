@@ -126,6 +126,8 @@ pub enum Command {
     ArchiveSession { session_id: String, archived: bool },
     /// 触发上下文压缩（`/compact`）。
     CompactSession { session_id: String },
+    /// 清空当前会话上下文并重置底层续聊状态（`/clear`，历史记录仍在 SQLite 保留）。
+    ClearSession { session_id: String },
     /// 获取会话支持的斜杠命令清单。
     ListSlashCommands { session_id: String },
     /// 拉取指定序号之后的全部增量事件（断线续传核心指令）。

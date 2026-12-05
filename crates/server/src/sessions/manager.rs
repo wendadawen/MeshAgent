@@ -925,4 +925,70 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result<(), String> {
+        let Harness { manager, dir, .. } = harness().await?;
+        let mut rx = manager.subscribe();
+        let session = manager
+            .create_session(
+                ProviderKind::Mock,
+                None,
+                None,
+                false,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        manager
+            .send_message(&session.id, "first", Vec::new(), false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| {
+            matches!(event, Event::TurnFinished { ok: true, .. })
+        })
+        .await?;
+        let before = manager
+            .get_session_detail(&session.id)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(before.session.external_id.is_some());
+
+        let cleared = manager
+            .clear_session(&session.id)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(cleared.external_id.is_none());
+        assert_eq!(cleared.context_used, Some(0));
+        assert!(manager.driver_of(&session.id).await.is_none());
+
+        let after = manager
+            .get_session_detail(&session.id)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(after
+            .events
+            .iter()
+            .any(|env| matches!(env.event, Event::UserMessage { .. })));
+        assert!(after
+            .events
+            .iter()
+            .any(|env| matches!(env.event, Event::SessionCleared)));
+
+        manager
+            .send_message(&session.id, "block", Vec::new(), false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| {
+            matches!(event, Event::ApprovalRequested { .. })
+        })
+        .await?;
+        assert!(manager.clear_session(&session.id).await.is_err());
+
+        manager.shutdown_all().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
 }

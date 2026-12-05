@@ -170,6 +170,11 @@ export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
         }
         break;
       }
+      case "session_cleared":
+        items.length = 0;
+        current = null;
+        lastUser = null;
+        break;
       case "notice":
         if (event.level === "error") {
           items.push({
@@ -218,4 +223,42 @@ function isStrictlyAscending(events: EventEnvelope[]): boolean {
 
 export function unionEvents(current: EventEnvelope[], incoming: EventEnvelope[]): EventEnvelope[] {
   return dedupeSort([...current, ...incoming]);
+}
+
+const HELP_TEXT = [
+  "### 可用斜杠命令",
+  "",
+  "- `/compact` — 压缩当前会话上下文，保留关键摘要",
+  "- `/clear` — 清空当前会话上下文，下一轮开启新上下文（原始历史仍在 Hub 完整保留）",
+  "- `/model` — 打开模型、推理强度与快速档选择面板",
+  "- `/help` — 显示本帮助",
+  "",
+  "### 常用快捷键",
+  "",
+  "- `⌘N` 新建会话 · `⌘B` 折叠/展开侧栏 · `Shift+Enter` 换行",
+].join("\n");
+
+export function makeHelpEntries(seed: number): TimelineEntry[] {
+  const ts = Date.now();
+  return [
+    { kind: "user", key: `help-u-${seed}`, seq: seed, ts, text: "/help", images: [] },
+    {
+      kind: "assistant",
+      key: `help-a-${seed}`,
+      seq: seed + 1,
+      ts,
+      turnId: `help-${seed}`,
+      segments: [{ kind: "text", id: `help-text-${seed}`, text: HELP_TEXT }],
+      error: null,
+      interrupted: false,
+      live: false,
+      durationMs: 0,
+      waitMs: 0,
+      model: null,
+      usage: null,
+      finishedAt: null,
+      retryText: null,
+      retryImages: [],
+    },
+  ];
 }

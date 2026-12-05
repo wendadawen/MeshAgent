@@ -4,6 +4,7 @@ import { useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionOption } from "../protocol";
 import { Button } from "./Button";
 import { Icon } from "./Icon";
+import { useImeGuard } from "./useImeGuard";
 import styles from "./ApprovalCard.module.css";
 
 export function ApprovalCard(props: {
@@ -54,6 +55,7 @@ export function QuestionCard(props: {
   onAnswer: (answer: string) => void;
 }) {
   const [draft, setDraft] = useState("");
+  const { imeProps, isImeKeyDown } = useImeGuard();
   const pending = props.answer === null;
 
   const submitCustom = () => {
@@ -95,8 +97,10 @@ export function QuestionCard(props: {
               value={draft}
               placeholder="输入自定义回答…"
               onChange={(event) => setDraft(event.target.value)}
+              {...imeProps}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.nativeEvent.isComposing) submitCustom();
+                if (isImeKeyDown(event)) return;
+                if (event.key === "Enter") submitCustom();
               }}
             />
             <Button variant="primary" size="sm" disabled={!draft.trim()} onClick={submitCustom}>

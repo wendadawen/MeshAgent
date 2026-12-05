@@ -38,6 +38,48 @@ pub(super) async fn begin_compact(
     finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
 }
 
+/// 清空会话上下文：停止旧热进程并清空 `external_id` 与上下文用量，历史事件仍在 SQLite 保留。
+pub(super) async fn reset_context(
+    engine: &Engine,
+    live: &LiveSession,
+) -> Result<Session, SessionError> {
+    {
+        let state = live.inner.lock().await;
+        if state.session.archived {
+            return Err(SessionError::InvalidInput("会话已归档".into()));
+        }
+        if is_busy(state.session.status) {
+            return Err(SessionError::InvalidInput(
+                "会话正忙，请等本轮完成后再清空".into(),
+            ));
+        }
+    }
+    live.force_stop().await;
+    let session = {
+        let mut state = live.inner.lock().await;
+        state.queue.clear();
+        state.hold_queue = false;
+        state.session.external_id = None;
+        state.session.context_used = Some(0);
+        state.session.status = SessionStatus::Idle;
+        state.session.updated_at = now_ms();
+        state.session.clone()
+    };
+    engine::persist(engine, &session).await?;
+    publish_session(engine, &session).await?;
+    engine::publish(
+        engine,
+        Some(&session.id),
+        Event::ContextUpdated {
+            used: 0,
+            limit: session.context_limit,
+        },
+    )
+    .await?;
+    engine::publish(engine, Some(&session.id), Event::SessionCleared).await?;
+    Ok(session)
+}
+
 async fn reserve_turn(
     engine: &Engine,
     live: &LiveSession,

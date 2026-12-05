@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../components/Button";
 import { Icon, VENDOR_LABELS } from "../components/Icon";
 import { EFFORT_LABELS } from "../components/ModelPopover";
+import { useImeGuard } from "../components/useImeGuard";
 import { formatShortTime, shortPath, shortTokens, tailPath } from "../state/prefs";
 import type { MeshController } from "../state/types";
 import styles from "./ChatToolbar.module.css";
@@ -22,6 +23,7 @@ export function ChatToolbar(props: {
   const rightRef = useRef<HTMLDivElement>(null);
   const barFillRef = useRef<HTMLElement>(null);
   const meterFillRef = useRef<HTMLElement>(null);
+  const { imeProps, isImeKeyDown } = useImeGuard();
 
   useEffect(() => {
     if (!infoOpen) return;
@@ -91,7 +93,9 @@ export function ChatToolbar(props: {
             autoFocus
             onChange={(event) => setDraft(event.target.value)}
             onBlur={commitEdit}
+            {...imeProps}
             onKeyDown={(event) => {
+              if (isImeKeyDown(event)) return;
               if (event.key === "Enter") commitEdit();
               if (event.key === "Escape") setEditing(false);
             }}

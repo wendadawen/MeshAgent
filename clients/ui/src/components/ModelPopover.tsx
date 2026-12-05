@@ -5,12 +5,14 @@ import { Icon, VENDOR_LABELS } from "./Icon";
 import styles from "./ModelPopover.module.css";
 
 export const EFFORT_LABELS: Record<string, string> = {
+  none: "关闭",
   minimal: "极低",
   low: "低",
   medium: "中",
   high: "高",
   xhigh: "极高",
   max: "最大",
+  ultra: "极致",
 };
 
 export function formatLimit(limit: number | null): string {
