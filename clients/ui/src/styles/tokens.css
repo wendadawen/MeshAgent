@@ -1,153 +1,144 @@
-/* MeshAgent 唯一设计系统变量源（1:1 对齐 docs/prototype/meshagent.html） */
+/* 唯一设计变量源（数值见 docs/prototype/UI_SPEC.md 第 1 节）。 */
 
 :root {
-  color-scheme: light;
   --fz: 1;
-
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-  /* 字号标尺（随 --fz 动态缩放） */
-  --text-2xs: calc(11px * var(--fz));
-  --text-xs: calc(11.5px * var(--fz));
-  --text-sm: calc(12.5px * var(--fz));
-  --text-ui: calc(13px * var(--fz));
-  --text-md: calc(13.5px * var(--fz));
-  --text-body: calc(14.5px * var(--fz));
-  --text-code: calc(13px * var(--fz));
-  --text-lg: calc(16px * var(--fz));
-  --text-xl: calc(19px * var(--fz));
-  --text-2xl: calc(24px * var(--fz));
-  --lh-body: 1.65;
+  --fs-2xs: calc(11px * var(--fz));
+  --fs-xs: calc(11.5px * var(--fz));
+  --fs-sm: calc(12.5px * var(--fz));
+  --fs-ui: calc(13px * var(--fz));
+  --fs-md: calc(13.5px * var(--fz));
+  --fs-body: calc(14.5px * var(--fz));
+  --fs-code: calc(13px * var(--fz));
+  --fs-lg: calc(16px * var(--fz));
+  --fs-xl: calc(19px * var(--fz));
+  --fs-2xl: calc(24px * var(--fz));
+  --lh: 1.65;
   --lh-input: calc(23px * var(--fz));
 
-  /* 间距与尺寸 */
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 20px;
-  --space-6: 24px;
-  --space-8: 32px;
-  --side-w: 268px;
-  --top-h: 48px;
-  --read-w: 780px;
-
-  /* 圆角 */
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 10px;
   --radius-xl: 14px;
   --radius-2xl: 18px;
-  --radius-pill: 999px;
+  --radius-full: 999px;
 
-  /* 表面与文字层次 */
-  --bg-canvas: #ffffff;
-  --bg-side: #f7f7f8;
-  --bg-elevated: #ffffff;
-  --bg-subtle: #f4f4f6;
-  --bg-hover: rgba(15, 15, 20, 0.045);
-  --bg-active: rgba(15, 15, 20, 0.075);
-  --bg-user-bubble: #f1f1f3;
-  --bg-code: #f7f7f9;
-  --bg-term: #fafafb;
+  /* 可拖动尺寸的当前值由偏好层写入，这里是默认值。 */
+  --side-w: 268px;
+  --panel-w: 420px;
+  --tree-h: 220px;
+  --input-min: 0px;
+  --top-h: 48px;
+  --read-w: 780px;
 
-  --text-primary: #1c1c1f;
-  --text-secondary: #4f5057;
-  --text-muted: #86878e;
-  --text-faint: #b3b4ba;
-  --text-on-accent: #ffffff;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
-  --border-subtle: rgba(15, 15, 20, 0.07);
-  --border-strong: rgba(15, 15, 20, 0.13);
+  --z-dock: 4;
+  --z-top: 5;
+  --z-popover: 50;
+  --z-dialog: 60;
+  --z-lightbox: 70;
+  --z-toast: 80;
 
-  /* 语义色 */
-  --accent: #0a6cf0;
-  --accent-hover: #085ed4;
-  --accent-soft: rgba(10, 108, 240, 0.09);
-  --accent-ring: rgba(10, 108, 240, 0.42);
-  --success: #1f9d55;
-  --success-bg: rgba(31, 157, 85, 0.1);
-  --warning: #cf8a06;
-  --warning-bg: rgba(207, 138, 6, 0.075);
-  --warning-ring: rgba(207, 138, 6, 0.35);
-  --danger: #e5484d;
-  --danger-bg: rgba(229, 72, 77, 0.09);
-
-  /* 厂商识别色 */
+  --color-bg: #fff;
+  --color-bg-side: #f7f7f8;
+  --color-surface: #fff;
+  --color-surface-sub: #f4f4f6;
+  --color-hover: rgba(15, 15, 20, 0.045);
+  --color-active: rgba(15, 15, 20, 0.075);
+  --color-text: #1c1c1f;
+  --color-text-2: #4f5057;
+  --color-text-3: #86878e;
+  --color-text-4: #b3b4ba;
+  --color-line: rgba(15, 15, 20, 0.07);
+  --color-line-strong: rgba(15, 15, 20, 0.13);
+  --color-accent: #0a6cf0;
+  --color-on-accent: #fff;
+  --color-accent-soft: rgba(10, 108, 240, 0.09);
+  --color-accent-ring: rgba(10, 108, 240, 0.42);
+  --color-ok: #1f9d55;
+  --color-warn: #cf8a06;
+  --color-warn-soft: rgba(207, 138, 6, 0.075);
+  --color-warn-ring: rgba(207, 138, 6, 0.35);
+  --color-err: #e5484d;
+  --color-err-soft: rgba(229, 72, 77, 0.09);
+  --color-bubble: #f1f1f3;
+  --color-code-bg: #f7f7f9;
+  --color-term-bg: #fafafb;
+  --color-toast-bg: #1c1c1f;
+  --color-toast-fg: #f5f5f7;
+  --color-scrim: rgba(20, 20, 24, 0.28);
+  --color-lightbox: rgba(0, 0, 0, 0.78);
+  --color-knob: #fff;
   --vendor-cursor: #2f2f35;
   --vendor-agy: #3a6ee0;
   --vendor-codex: #0f9a76;
   --vendor-claude: #d0693f;
   --vendor-mock: #7b61ff;
 
-  /* 浮层与阴影 */
-  --toast-bg: #1c1c1f;
-  --toast-fg: #f5f5f7;
-  --scrim: rgba(20, 20, 24, 0.28);
-  --lightbox-bg: rgba(0, 0, 0, 0.78);
-  --knob-bg: #ffffff;
-  --shadow-sm: 0 1px 2px rgba(15, 15, 20, 0.06);
+  --shadow-1: 0 1px 2px rgba(15, 15, 20, 0.06);
   --shadow-float: 0 1px 2px rgba(15, 15, 20, 0.04), 0 6px 24px -6px rgba(15, 15, 20, 0.12);
   --shadow-pop: 0 2px 6px rgba(15, 15, 20, 0.06), 0 16px 40px -8px rgba(15, 15, 20, 0.18);
-
-  --z-base: 1;
-  --z-dock: 10;
-  --z-topbar: 15;
-  --z-sidebar: 20;
-  --z-popover: 50;
-  --z-modal: 60;
-  --z-lightbox: 70;
-  --z-toast: 80;
-  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --duration-fast: 150ms;
-  --duration-normal: 280ms;
+  --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.25);
 }
 
 :root[data-theme="dark"] {
-  color-scheme: dark;
-
-  --bg-canvas: #1b1b1d;
-  --bg-side: #151517;
-  --bg-elevated: #242427;
-  --bg-subtle: #232326;
-  --bg-hover: rgba(255, 255, 255, 0.05);
-  --bg-active: rgba(255, 255, 255, 0.085);
-  --bg-user-bubble: #2a2a2e;
-  --bg-code: #202023;
-  --bg-term: #1f1f22;
-
-  --text-primary: #ececee;
-  --text-secondary: #b4b5bb;
-  --text-muted: #85868d;
-  --text-faint: #5c5d63;
-  --text-on-accent: #ffffff;
-
-  --border-subtle: rgba(255, 255, 255, 0.07);
-  --border-strong: rgba(255, 255, 255, 0.13);
-
-  --accent: #3b8bff;
-  --accent-hover: #539bff;
-  --accent-soft: rgba(59, 139, 255, 0.13);
-  --accent-ring: rgba(59, 139, 255, 0.5);
-  --success: #3fb871;
-  --success-bg: rgba(63, 184, 113, 0.14);
-  --warning: #e3a32b;
-  --warning-bg: rgba(227, 163, 43, 0.08);
-  --warning-ring: rgba(227, 163, 43, 0.38);
-  --danger: #f2555a;
-  --danger-bg: rgba(242, 85, 90, 0.12);
-
+  --color-bg: #1b1b1d;
+  --color-bg-side: #151517;
+  --color-surface: #242427;
+  --color-surface-sub: #232326;
+  --color-hover: rgba(255, 255, 255, 0.05);
+  --color-active: rgba(255, 255, 255, 0.085);
+  --color-text: #ececee;
+  --color-text-2: #b4b5bb;
+  --color-text-3: #85868d;
+  --color-text-4: #5c5d63;
+  --color-line: rgba(255, 255, 255, 0.07);
+  --color-line-strong: rgba(255, 255, 255, 0.13);
+  --color-accent: #3b8bff;
+  --color-accent-soft: rgba(59, 139, 255, 0.13);
+  --color-accent-ring: rgba(59, 139, 255, 0.5);
+  --color-ok: #3fb871;
+  --color-warn: #e3a32b;
+  --color-warn-soft: rgba(227, 163, 43, 0.08);
+  --color-warn-ring: rgba(227, 163, 43, 0.38);
+  --color-err: #f2555a;
+  --color-err-soft: rgba(242, 85, 90, 0.12);
+  --color-bubble: #2a2a2e;
+  --color-code-bg: #202023;
+  --color-term-bg: #1f1f22;
+  --color-toast-bg: #ececee;
+  --color-toast-fg: #1b1b1d;
+  --color-scrim: rgba(0, 0, 0, 0.5);
   --vendor-cursor: #d6d6da;
   --vendor-agy: #6f9bff;
   --vendor-codex: #37c39b;
   --vendor-claude: #e88b62;
   --vendor-mock: #a590ff;
-
-  --toast-bg: #ececee;
-  --toast-fg: #1b1b1d;
-  --scrim: rgba(0, 0, 0, 0.5);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-float: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 28px -6px rgba(0, 0, 0, 0.5);
   --shadow-pop: 0 2px 8px rgba(0, 0, 0, 0.35), 0 18px 44px -8px rgba(0, 0, 0, 0.6);
+}
+
+/* 厂商色通过 data-vendor 属性映射为 --vc，组件里只写 color: var(--vc)。 */
+[data-vendor="cursor"] {
+  --vc: var(--vendor-cursor);
+}
+
+[data-vendor="agy"] {
+  --vc: var(--vendor-agy);
+}
+
+[data-vendor="codex"] {
+  --vc: var(--vendor-codex);
+}
+
+[data-vendor="claude"] {
+  --vc: var(--vendor-claude);
+}
+
+[data-vendor="mock"] {
+  --vc: var(--vendor-mock);
 }

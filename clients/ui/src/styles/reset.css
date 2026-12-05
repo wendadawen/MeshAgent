@@ -1,27 +1,28 @@
-/* 全局极简重置样式（仅允许 reset.css 与 tokens.css 作为全局样式表，其余一律使用 CSS Modules） */
+/* 全局重置：仅允许 reset.css 与 tokens.css 两个全局样式表，其余一律使用 CSS Modules。 */
 
 *,
 *::before,
 *::after {
   box-sizing: border-box;
+  margin: 0;
+  padding: 0;
 }
 
 html,
 body,
 #root {
-  margin: 0;
-  padding: 0;
-  width: 100%;
   height: 100%;
   overflow: hidden;
-  background-color: var(--bg-canvas);
-  color: var(--text-primary);
+}
+
+body {
   font-family: var(--font-sans);
-  font-size: var(--text-body);
-  line-height: var(--lh-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh);
+  color: var(--color-text);
+  background: var(--color-bg);
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
 }
 
 button,
@@ -30,12 +31,12 @@ textarea,
 select {
   font: inherit;
   color: inherit;
+  background: none;
+  border: 0;
+  outline: 0;
 }
 
 button {
-  background: none;
-  border: 0;
-  padding: 0;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
@@ -44,12 +45,28 @@ button:disabled {
   cursor: default;
 }
 
-input,
-textarea,
-select {
-  background: none;
-  border: 0;
-  outline: none;
+img {
+  display: block;
+  max-width: 100%;
+}
+
+code,
+pre,
+kbd {
+  font-family: var(--font-mono);
+}
+
+/* 拖动调整尺寸期间禁止选中文字，光标保持拖动样式。 */
+body[data-dragging] {
+  user-select: none;
+}
+
+body[data-dragging="x"] {
+  cursor: col-resize;
+}
+
+body[data-dragging="y"] {
+  cursor: row-resize;
 }
 
 ::-webkit-scrollbar {
@@ -58,8 +75,8 @@ select {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: var(--radius-pill);
+  background: var(--color-line-strong);
+  border-radius: var(--radius-full);
   border: 3px solid transparent;
   background-clip: padding-box;
 }
