@@ -150,7 +150,6 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
         }
         let label = strip_paren_effort(label.trim(), effort.as_deref(), &family);
         families.push(ModelInfo {
-            context_limit: infer_context_limit(&family),
             id: family,
             label,
             efforts: effort.into_iter().collect(),
@@ -200,16 +199,6 @@ fn strip_paren_effort(label: &str, effort: Option<&str>, fallback: &str) -> Stri
     trimmed.to_string()
 }
 
-fn infer_context_limit(family: &str) -> Option<u64> {
-    if family.starts_with("gemini-") {
-        Some(1_048_576)
-    } else if family.starts_with("claude-") {
-        Some(200_000)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,7 +217,6 @@ mod tests {
         assert_eq!(models[0].label, "Gemini 4 Neon");
         assert_eq!(models[0].efforts, vec!["medium", "high"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("high"));
-        assert_eq!(models[0].context_limit, Some(1_048_576));
         assert_eq!(models[1].label, "Orchestrator (Neon)");
         assert_eq!(models[2].label, "Orchestrator (Carbon)");
         assert_eq!(models[3].id, "claude-opus-5-5");

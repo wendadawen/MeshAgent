@@ -44,6 +44,6 @@ roster_row_id: string | null, archived: boolean,
  */
 context_used: number | null, 
 /**
- * 模型上下文上限 token 数（若已知）。
+ * 模型上下文上限 token 数；0 表示尚未接入。
  */
-context_limit: number | null, created_at: number, updated_at: number, };
+context_limit: number, created_at: number, updated_at: number, };

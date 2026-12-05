@@ -136,7 +136,10 @@ impl SessionManager {
             for session in &mut sessions {
                 if let Some(live) = lives.get(&session.id) {
                     *session = live.inner.lock().await.session.clone();
-                } else if is_busy(session.status) {
+                    continue;
+                }
+                session.context_limit = self.context_limit(session.provider, &session.model);
+                if is_busy(session.status) {
                     *session = normalize_restarted(session.clone());
                     stale.push(session.clone());
                 }
@@ -473,10 +476,7 @@ mod tests {
         }
 
         async fn compact(&self) -> Result<(), ProviderError> {
-            let _ = self.tx.send(DriverEvent::ContextUpdated {
-                used: 32,
-                limit: Some(1024),
-            });
+            let _ = self.tx.send(DriverEvent::ContextUpdated { used: 32 });
             let _ = self.tx.send(DriverEvent::TurnFinished {
                 ok: true,
                 interrupted: false,
@@ -506,7 +506,6 @@ mod tests {
                 models: vec![ModelInfo {
                     id: "fake-model".into(),
                     label: "Fake".into(),
-                    context_limit: Some(128_000),
                     efforts: vec!["medium".into()],
                     default_effort: Some("medium".into()),
                     supports_fast: false,

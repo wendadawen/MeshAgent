@@ -77,10 +77,6 @@ pub struct ModelInfo {
     pub id: String,
     /// 面向界面展示的友好名称。
     pub label: String,
-    /// 模型上下文上限（token 数，若已知）。
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub context_limit: Option<u64>,
     /// 支持的推理强度列表（空表示无独立强度档）。
     #[serde(default)]
     pub efforts: Vec<String>,
@@ -144,9 +140,10 @@ pub struct Session {
     /// 当前上下文已使用 token 数（若厂商上报）。
     #[ts(type = "number | null")]
     pub context_used: Option<u64>,
-    /// 模型上下文上限 token 数（若已知）。
-    #[ts(type = "number | null")]
-    pub context_limit: Option<u64>,
+    /// 模型上下文上限 token 数；0 表示尚未接入。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub context_limit: u64,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]

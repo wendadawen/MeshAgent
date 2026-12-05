@@ -28,7 +28,6 @@ pub(crate) fn parse_models_output(raw: &str) -> Vec<ModelInfo> {
         let clean_label = clean_family_label(&family, &label);
         let efforts = effort.into_iter().collect();
         families.push(ModelInfo {
-            context_limit: infer_context_limit(&family),
             id: family,
             label: clean_label,
             efforts,
@@ -104,21 +103,6 @@ fn pick_default_effort(efforts: &[String]) -> Option<String> {
     efforts.first().cloned()
 }
 
-fn infer_context_limit(family: &str) -> Option<u64> {
-    let lower = family.to_ascii_lowercase();
-    if lower.starts_with("grok-4.7") || lower.starts_with("grok-4.6") {
-        Some(256_000)
-    } else if lower.starts_with("gemini-") {
-        Some(300_000)
-    } else if lower.starts_with("gpt-6") || lower.starts_with("gpt-5") {
-        Some(272_000)
-    } else if lower.starts_with("claude-") {
-        Some(200_000)
-    } else {
-        None
-    }
-}
-
 fn model_priority(id: &str) -> (u8, usize) {
     let featured = [
         "grok-4.7",
@@ -173,7 +157,6 @@ mod tests {
         assert_eq!(models[0].efforts, vec!["low", "medium", "high"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
         assert!(models[0].supports_fast);
-        assert_eq!(models[0].context_limit, Some(256_000));
         assert_eq!(pick_default_model(&models).as_deref(), Some("grok-4.7"));
     }
 }

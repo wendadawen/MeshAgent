@@ -119,7 +119,6 @@ impl Store for SqliteStore {
         .bind(&session.roster_row_id)
         .bind(archived)
         .bind(opt_i64(session.context_used, "context_used")?)
-        .bind(opt_i64(session.context_limit, "context_limit")?)
         .bind(session.created_at)
         .bind(session.updated_at)
         .execute(&self.pool)
@@ -424,7 +423,7 @@ mod tests {
             roster_row_id: None,
             archived,
             context_used: Some(12),
-            context_limit: Some(128),
+            context_limit: 0,
             created_at: 1,
             updated_at,
         }

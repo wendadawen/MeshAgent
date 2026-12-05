@@ -13,10 +13,6 @@ id: string,
  */
 label: string, 
 /**
- * 模型上下文上限（token 数，若已知）。
- */
-context_limit: number | null, 
-/**
  * 支持的推理强度列表（空表示无独立强度档）。
  */
 efforts: Array<string>, 

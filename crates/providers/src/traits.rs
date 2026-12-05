@@ -104,8 +104,8 @@ pub enum DriverEvent {
         prompt: String,
         options: Vec<QuestionOption>,
     },
-    /// 上下文 token 用量更新。
-    ContextUpdated { used: u64, limit: Option<u64> },
+    /// 上下文 token 用量更新（上限统一走 `SessionDriver::context_limit`）。
+    ContextUpdated { used: u64 },
     /// 当前轮次结束。
     TurnFinished {
         ok: bool,
@@ -163,6 +163,10 @@ pub trait SessionDriver: Send + Sync {
         &self,
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>;
+    /// 指定模型族的上下文上限 token 数；0 表示尚未接入（各厂商统一设计待定）。
+    fn context_limit(&self, _model: &str) -> u64 {
+        0
+    }
     /// 返回该厂商支持的通用斜杠命令列表。
     fn slash_commands(&self) -> Vec<SlashCommand> {
         vec![

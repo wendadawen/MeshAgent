@@ -189,10 +189,7 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
     };
     if send(
         shared,
-        DriverEvent::ContextUpdated {
-            used,
-            limit: Some(CONTEXT_LIMIT),
-        },
+        DriverEvent::ContextUpdated { used },
     ) {
         Outcome::Done(Some(usage))
     } else {

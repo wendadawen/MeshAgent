@@ -48,7 +48,7 @@ impl SessionManager {
             .effort
             .filter(|e| !e.trim().is_empty())
             .or_else(|| matched.and_then(|m| m.default_effort.clone()));
-        let context_limit = matched.and_then(|m| m.context_limit);
+        let context_limit = driver.context_limit(&model);
         let title = match params.title {
             Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
             _ => DEFAULT_TITLE.to_owned(),
@@ -88,13 +88,7 @@ impl SessionManager {
         if let Some(live) = lives.get(session_id).cloned() {
             return Ok(live);
         }
-        let stored = self
-            .engine
-            .store
-            .get_session(session_id)
-            .await
-            .map_err(engine::map_store)?
-            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
+        let stored = self.stored_session(session_id).await?;
         let restarted = is_busy(stored.status);
         let session = normalize_restarted(stored);
         if restarted {
@@ -109,12 +103,27 @@ impl SessionManager {
         if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
             return Ok(live.inner.lock().await.session.clone());
         }
-        self.engine
+        self.stored_session(session_id).await
+    }
+
+    /// 从存储读取会话；上下文上限不落盘，统一按驱动接口补齐。
+    async fn stored_session(&self, session_id: &str) -> Result<Session, SessionError> {
+        let mut session = self
+            .engine
             .store
             .get_session(session_id)
             .await
             .map_err(engine::map_store)?
-            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))
+            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
+        session.context_limit = self.context_limit(session.provider, &session.model);
+        Ok(session)
+    }
+
+    pub(super) fn context_limit(&self, provider: ProviderKind, model: &str) -> u64 {
+        self.engine
+            .providers
+            .get(provider)
+            .map_or(0, |driver| driver.context_limit(model))
     }
 
     pub(super) async fn mutate<F>(
@@ -131,13 +140,7 @@ impl SessionManager {
             state.session.updated_at = now_ms();
             state.session.clone()
         } else {
-            let mut session = self
-                .engine
-                .store
-                .get_session(session_id)
-                .await
-                .map_err(engine::map_store)?
-                .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
+            let mut session = self.stored_session(session_id).await?;
             update(&mut session);
             session.updated_at = now_ms();
             session
@@ -251,17 +254,7 @@ impl SessionManager {
                     None
                 }
             });
-        let next_limit = if let Some(driver) = self.engine.providers.get(current.provider) {
-            driver
-                .probe()
-                .await
-                .models
-                .into_iter()
-                .find(|m| m.id == model)
-                .and_then(|m| m.context_limit)
-        } else {
-            None
-        };
+        let next_limit = self.context_limit(current.provider, model);
         if let Some(driver) = self.driver_of(session_id).await {
             driver
                 .set_model(model, next_effort.as_deref(), next_fast)
@@ -278,9 +271,7 @@ impl SessionManager {
                 session.model = model_owned;
                 session.effort = eff_for_save;
                 session.fast = next_fast;
-                if next_limit.is_some() {
-                    session.context_limit = next_limit;
-                }
+                session.context_limit = next_limit;
             })
             .await?;
         if changed && was_idle {

@@ -128,7 +128,6 @@ async fn probe_claude_cli() -> ProviderInfo {
         ModelInfo {
             id: "sonnet".into(),
             label: "Claude Sonnet".into(),
-            context_limit: Some(200_000),
             efforts: efforts.clone(),
             default_effort: Some("high".into()),
             supports_fast: false,
@@ -137,7 +136,6 @@ async fn probe_claude_cli() -> ProviderInfo {
         ModelInfo {
             id: "opus".into(),
             label: "Claude Opus".into(),
-            context_limit: Some(200_000),
             efforts,
             default_effort: Some("high".into()),
             supports_fast: false,
@@ -146,7 +144,6 @@ async fn probe_claude_cli() -> ProviderInfo {
         ModelInfo {
             id: "haiku".into(),
             label: "Claude Haiku".into(),
-            context_limit: Some(200_000),
             efforts: Vec::new(),
             default_effort: None,
             supports_fast: false,

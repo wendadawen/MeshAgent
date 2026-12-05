@@ -98,8 +98,9 @@ pub enum Event {
     ContextUpdated {
         #[ts(type = "number")]
         used: u64,
-        #[ts(type = "number | null")]
-        limit: Option<u64>,
+        /// 上下文上限 token 数；0 表示尚未接入。
+        #[ts(type = "number")]
+        limit: u64,
     },
     /// 当前轮次结束（含执行耗时、单独计量的等待人处理耗时、实际模型与 token 用量）。
     TurnFinished {
