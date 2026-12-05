@@ -1,66 +1,59 @@
 .ico {
+  display: block;
+  flex: none;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.5;
   stroke-linecap: round;
   stroke-linejoin: round;
-  flex: none;
-  display: block;
+}
+
+.ico * {
+  vector-effect: non-scaling-stroke;
 }
 
 .spin {
-  animation: icon-spin 0.9s linear infinite;
+  animation: spin 0.9s linear infinite;
 }
 
-@keyframes icon-spin {
+@keyframes spin {
   to {
     transform: rotate(360deg);
   }
 }
 
-.vm {
+.vendor {
   display: grid;
   place-items: center;
   flex: none;
   color: var(--vc);
-  background: color-mix(in srgb, var(--vc) 12%, transparent);
 }
 
-.xs {
+.mark {
   width: 16px;
   height: 16px;
   border-radius: 5px;
+  background: color-mix(in srgb, var(--vc) 12%, transparent);
 }
 
-.md {
+.small {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--vc) 11%, transparent);
+}
+
+.tile {
   width: 34px;
   height: 34px;
   border-radius: 9px;
+  background: color-mix(in srgb, var(--vc) 11%, transparent);
 }
 
-.lg {
+.hero {
   width: 52px;
   height: 52px;
   border-radius: 14px;
-  box-shadow: 0 0 0 1px var(--border-subtle);
-}
-
-.vm[data-vendor="cursor"] {
-  --vc: var(--vendor-cursor);
-}
-
-.vm[data-vendor="agy"] {
-  --vc: var(--vendor-agy);
-}
-
-.vm[data-vendor="codex"] {
-  --vc: var(--vendor-codex);
-}
-
-.vm[data-vendor="claude"] {
-  --vc: var(--vendor-claude);
-}
-
-.vm[data-vendor="mock"] {
-  --vc: var(--vendor-mock);
+  background: var(--color-surface-sub);
+  box-shadow: 0 0 0 1px var(--color-line);
 }

@@ -1,0 +1,156 @@
+.card {
+  padding: 12px 14px 12px 17px;
+  border-radius: var(--radius-lg);
+}
+
+.warn {
+  background: var(--color-warn-soft);
+  box-shadow: inset 3px 0 0 var(--color-warn), 0 0 0 1px var(--color-line);
+}
+
+.ask {
+  background: var(--color-accent-soft);
+  box-shadow: inset 3px 0 0 var(--color-accent), 0 0 0 1px var(--color-line);
+}
+
+.settled {
+  background: var(--color-surface-sub);
+  box-shadow: inset 3px 0 0 var(--color-line-strong), 0 0 0 1px var(--color-line);
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-ui);
+}
+
+.head b {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.icoWarn {
+  color: var(--color-warn);
+}
+
+.icoAccent {
+  color: var(--color-accent);
+}
+
+.icoMuted {
+  color: var(--color-text-3);
+}
+
+.chip {
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--color-active);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+  white-space: nowrap;
+}
+
+.allowed {
+  color: var(--color-ok);
+}
+
+.denied {
+  color: var(--color-err);
+}
+
+.cmd {
+  margin: 10px 0 8px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-size: var(--fs-code);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.reason {
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.question {
+  margin: 8px 0 10px;
+  font-size: var(--fs-md);
+}
+
+.questionDone {
+  margin-bottom: 4px;
+  color: var(--color-text-2);
+}
+
+.options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.option {
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+
+.option:hover {
+  box-shadow: 0 0 0 1.5px var(--color-accent);
+}
+
+.custom {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+  font-size: var(--fs-sm);
+}
+
+.input:focus {
+  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
+}
+
+.input::placeholder {
+  color: var(--color-text-4);
+}
+
+.answer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-ui);
+}

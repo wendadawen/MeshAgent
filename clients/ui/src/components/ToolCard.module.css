@@ -1,7 +1,7 @@
 .tool {
-  border-radius: var(--radius-lg);
-  background: var(--bg-subtle);
   overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
 }
 
 .head {
@@ -11,99 +11,100 @@
   width: 100%;
   height: 34px;
   padding: 0 10px 0 11px;
-  font-size: var(--text-ui);
+  font-size: var(--fs-ui);
   text-align: left;
-  transition: background var(--duration-fast);
 }
 
 .head:hover {
-  background: var(--bg-hover);
+  background: var(--color-hover);
 }
 
 .kind {
-  color: var(--text-secondary);
-  font-weight: 500;
   flex: none;
+  font-weight: 500;
+  color: var(--color-text-2);
 }
 
-.preview {
+.cmd {
   flex: 1;
   min-width: 0;
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  color: var(--text-muted);
-  white-space: nowrap;
   overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dur {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
 }
 
 .chev {
-  color: var(--text-faint);
-  transition: transform 200ms var(--ease-standard);
-  flex: none;
+  color: var(--color-text-4);
+  transition: transform 0.2s var(--ease);
 }
 
 .open .chev {
   transform: rotate(90deg);
 }
 
-.stOk {
-  color: var(--success);
+.ok,
+.add {
+  color: var(--color-ok);
 }
 
-.stErr {
-  color: var(--danger);
+.err,
+.del {
+  color: var(--color-err);
 }
 
-.stRun {
-  color: var(--accent);
+.run {
+  color: var(--color-accent);
 }
 
 .term {
+  max-height: 280px;
   margin: 0 6px 6px;
-  border-radius: 7px;
-  background: var(--bg-term);
-  box-shadow: 0 0 0 1px var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  line-height: 1.6;
-  max-height: 320px;
   overflow: auto;
+  border-radius: 7px;
+  background: var(--color-term-bg);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
 }
 
-.cmd {
-  padding: 8px 12px 4px;
-  color: var(--text-primary);
+.line {
+  padding: 8px 12px 2px;
+  color: var(--color-text);
   white-space: pre-wrap;
   word-break: break-all;
 }
 
 .prompt {
-  color: var(--text-faint);
   margin-right: 6px;
+  color: var(--color-text-4);
   user-select: none;
 }
 
 .out {
-  margin: 0;
   padding: 2px 12px 10px;
-  color: var(--text-muted);
+  font-family: inherit;
+  color: var(--color-text-3);
   white-space: pre-wrap;
   word-break: break-word;
-  font-family: inherit;
 }
 
-.moreBar {
-  padding: 4px 12px 8px;
-  border-top: 1px solid var(--border-subtle);
+.more {
+  margin: 0 12px 10px;
+  font-size: var(--fs-xs);
+  color: var(--color-accent);
 }
 
-.moreBtn {
-  font-family: var(--font-sans);
-  font-size: var(--text-xs);
-  color: var(--accent);
-}
-
-.moreBtn:hover {
+.more:hover {
   text-decoration: underline;
 }
