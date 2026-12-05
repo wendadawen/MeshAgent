@@ -1,167 +1,84 @@
-// Link 本地偏好存储与轻量格式化工具（主题、字号、发送快捷键、置顶、拖动尺寸与时间格式）。
+// 只存在本 Link 的偏好（持久化到本地）：主题、字号、发送键、可拖动尺寸、置顶与上次新建会话的选择。
 
-import type { LastUsedPreset, ThemePref } from "./types";
+import { useEffect } from "react";
+import { create } from "zustand";
+import { persist } from "zustand/middleware";
+import type { PermissionMode, ProviderKind } from "./types";
 
-export type SendKeyPref = "enter" | "mod";
+export type ThemePref = "system" | "light" | "dark";
+export type SendKey = "enter" | "mod";
 
-const DEFAULT_PRESET: LastUsedPreset = {
-  provider: "cursor",
-  model: "grok-4.7",
-  effort: "medium",
-  fast: false,
-  permission: "auto",
-};
-
-export function lsGet(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
+export interface LastChoice {
+  provider: ProviderKind;
+  model: string | null;
+  effort: string | null;
+  fast: boolean;
+  permission: PermissionMode;
+  dir: string | null;
 }
 
-export function lsSet(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // 隐私模式或存储受限时忽略。
-  }
+interface Prefs {
+  theme: ThemePref;
+  fontScale: number;
+  sendKey: SendKey;
+  sideWidth: number;
+  panelWidth: number;
+  treeHeight: number;
+  inputMin: number;
+  pinned: string[];
+  last: LastChoice;
+  set: (patch: Partial<Omit<Prefs, "set" | "togglePin">>) => void;
+  togglePin: (sessionId: string) => void;
 }
 
-export function querySystemDark(): boolean {
-  return typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
-}
+export const SIZE = {
+  side: { def: 268, min: 220, max: 440 },
+  panel: { def: 420, min: 320 },
+  tree: { def: 220, min: 72 },
+} as const;
 
-export function readThemePref(): ThemePref {
-  const val = lsGet("meshagent.theme");
-  return val === "light" || val === "dark" || val === "system" ? val : "system";
-}
+export const usePrefs = create<Prefs>()(
+  persist(
+    (set) => ({
+      theme: "system",
+      fontScale: 1,
+      sendKey: "enter",
+      sideWidth: SIZE.side.def,
+      panelWidth: SIZE.panel.def,
+      treeHeight: SIZE.tree.def,
+      inputMin: 0,
+      pinned: [],
+      last: { provider: "cursor", model: null, effort: null, fast: false, permission: "auto", dir: null },
+      set: (patch) => set(patch),
+      togglePin: (sessionId) =>
+        set((s) => ({
+          pinned: s.pinned.includes(sessionId) ? s.pinned.filter((id) => id !== sessionId) : [sessionId, ...s.pinned],
+        })),
+    }),
+    { name: "meshagent.prefs" },
+  ),
+);
 
-export function writeThemePref(pref: ThemePref) {
-  lsSet("meshagent.theme", pref);
-}
+/** 把主题、字号与可拖动尺寸同步到根元素（CSS 变量与 data-theme）。 */
+export function useApplyPrefs() {
+  const { theme, fontScale, sideWidth, panelWidth, treeHeight, inputMin } = usePrefs();
 
-export function readFontScale(): number {
-  const raw = parseFloat(lsGet("meshagent.fz") ?? "");
-  return Number.isFinite(raw) && raw >= 0.85 && raw <= 1.3 ? raw : 1;
-}
-
-export function writeFontScale(scale: number) {
-  lsSet("meshagent.fz", String(scale));
-}
-
-export function readSendKey(): SendKeyPref {
-  return lsGet("meshagent.sendKey") === "mod" ? "mod" : "enter";
-}
-
-export function writeSendKey(key: SendKeyPref) {
-  lsSet("meshagent.sendKey", key);
-}
-
-export function readPinnedIds(): string[] {
-  try {
-    const raw = lsGet("meshagent.pinned");
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-export function writePinnedIds(ids: string[]) {
-  lsSet("meshagent.pinned", JSON.stringify(ids));
-}
-
-export function readPreset(): LastUsedPreset {
-  try {
-    const raw = lsGet("meshagent.last_preset");
-    if (!raw) return DEFAULT_PRESET;
-    const parsed = JSON.parse(raw) as Partial<LastUsedPreset>;
-    if (parsed.provider && parsed.model) {
-      return {
-        provider: parsed.provider,
-        model: parsed.model,
-        effort: parsed.effort ?? null,
-        fast: Boolean(parsed.fast),
-        permission: parsed.permission === "ask" ? "ask" : "auto",
-      };
-    }
-  } catch {
-    // 忽略损坏的本地缓存。
-  }
-  return DEFAULT_PRESET;
-}
-
-export function writePreset(preset: LastUsedPreset) {
-  lsSet("meshagent.last_preset", JSON.stringify(preset));
-}
-
-export function formatShortTime(ts: number): string {
-  const diff = Math.max(0, Date.now() - ts);
-  const mins = Math.floor(diff / 60_000);
-  if (mins < 1) return "刚刚";
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
-
-export function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const secs = ms / 1000;
-  if (secs < 60) return `${secs.toFixed(1)}s`;
-  const m = Math.floor(secs / 60);
-  const s = Math.round(secs % 60);
-  return `${m}m${s}s`;
-}
-
-export function shortTokens(n: number): string {
-  if (n >= 1_000_000) return `${Math.round(n / 100_000) / 10}M`;
-  if (n >= 1000) return `${Math.round(n / 100) / 10}k`;
-  return String(n);
-}
-
-export function formatClock(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-export function formatStamp(ts: number): string {
-  const d = new Date(ts);
-  const today = new Date();
-  const sameDay =
-    d.getFullYear() === today.getFullYear() &&
-    d.getMonth() === today.getMonth() &&
-    d.getDate() === today.getDate();
-  return sameDay ? formatClock(ts) : `${d.getMonth() + 1}月${d.getDate()}日 ${formatClock(ts)}`;
-}
-
-export function shortPath(path: string): string {
-  return path.replace(/^\/Users\/[^/]+/, "~");
-}
-
-export function tailPath(path: string, segments = 3): string {
-  const shortened = shortPath(path);
-  const parts = shortened.split("/").filter(Boolean);
-  if (parts.length <= segments) return shortened;
-  return `…/${parts.slice(-segments).join("/")}`;
-}
-
-export function folderName(path: string): string {
-  const clean = path.replace(/\/+$/, "");
-  const idx = clean.lastIndexOf("/");
-  return idx >= 0 ? clean.slice(idx + 1) || clean : clean;
-}
-
-export function readFileBase64(file: File): Promise<string | null> {
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : null);
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      document.documentElement.dataset.theme = theme === "system" ? (media.matches ? "dark" : "light") : theme;
     };
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
-  });
+    apply();
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
+  }, [theme]);
+
+  useEffect(() => {
+    const root = document.documentElement.style;
+    root.setProperty("--fz", String(fontScale));
+    root.setProperty("--side-w", `${sideWidth}px`);
+    root.setProperty("--panel-w", `${panelWidth}px`);
+    root.setProperty("--tree-h", `${treeHeight}px`);
+    root.setProperty("--input-min", `${inputMin}px`);
+  }, [fontScale, sideWidth, panelWidth, treeHeight, inputMin]);
 }

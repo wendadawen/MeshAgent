@@ -1,226 +1,206 @@
-// 稳定的操作集合：只依赖桥实例与只读引用，避免渲染抖动触发子组件副作用重跑。
+// 会话相关的用户操作：每个操作只做一件事，失败统一弹出错误提示。
 
-import type { ClientBridge, HostConnectionState, LocalDaemonStatus } from "../bridge/interface";
-import type { ApprovalDecision, Command, DeviceInfo, DeviceLevel, ImageAttachment } from "../protocol";
-import { messageOf, type LastUsedPreset, type MeshController, type NewSessionInput } from "./types";
+import type { ApprovalDecision, Command, ImageAttachment, PermissionMode, ProviderKind } from "../protocol";
+import { invoke, messageOf } from "./link";
+import { usePrefs } from "./prefs";
+import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
+import { EMPTY_TIMELINE, appendLocal, foldEvents } from "./timeline";
+import type { Entry, QueuedMessage } from "./types";
 
-export interface ActionContext {
-  bridge: ClientBridge;
-  getHostId: () => string;
-  setHostId: (hostId: string) => void;
-  isConnected: () => boolean;
-  getActiveId: () => string | null;
-  isDaemonRunning: () => boolean;
-  setDaemonBusy: (busy: boolean) => void;
-  setDaemon: (status: LocalDaemonStatus) => void;
-  setConnection: (connection: HostConnectionState) => void;
-  setDevices: (devices: DeviceInfo[]) => void;
-  savePreset: (preset: LastUsedPreset) => void;
-  onSessionSelected: (sessionId: string) => void;
-  onCleared: (sessionId: string) => void;
-  notify: (message: string | null) => void;
+async function run(task: () => Promise<unknown>) {
+  try {
+    await task();
+  } catch (err) {
+    toast(messageOf(err), "alert");
+  }
 }
 
-export type MeshActions = Pick<
-  MeshController,
-  | "toggleDaemon"
-  | "createSession"
-  | "listDirs"
-  | "send"
-  | "cancelQueued"
-  | "interrupt"
-  | "decide"
-  | "answerQuestion"
-  | "setModel"
-  | "setPermission"
-  | "rename"
-  | "archive"
-  | "compact"
-  | "clear"
-  | "refreshDevices"
-  | "createPairingCode"
-  | "revokeDevice"
->;
+async function mutate(command: Command) {
+  const reply = await invoke(command);
+  if (reply.type !== "ok" && reply.type !== "session" && reply.type !== "message_accepted") {
+    throw new Error("操作失败");
+  }
+}
 
-export function createMeshActions(ctx: ActionContext): MeshActions {
-  const requireConnected = () => {
-    if (!ctx.isConnected()) throw new Error("Hub 未连接");
-  };
+function requireActive(): string {
+  const id = useMesh.getState().activeId;
+  if (!id) throw new Error("未选择会话");
+  return id;
+}
 
-  const requireSession = () => {
-    requireConnected();
-    const activeId = ctx.getActiveId();
-    if (!activeId) throw new Error("未选择会话");
-    return activeId;
-  };
+function isBusy(sessionId: string): boolean {
+  const status = useMesh.getState().sessions.find((s) => s.id === sessionId)?.status;
+  return status === "running" || status === "waiting_approval";
+}
 
-  const guard = async (task: () => Promise<void>) => {
-    try {
-      await task();
-    } catch (err) {
-      ctx.notify(messageOf(err));
-    }
-  };
+export function selectSession(sessionId: string) {
+  useMesh.setState((s) => {
+    const { [sessionId]: _read, ...unread } = s.unread;
+    return { activeId: sessionId, mode: "chat", narrowView: "chat", unread };
+  });
+  void ensureLoaded(sessionId);
+}
 
-  const mutate = async (command: Command) => {
-    const reply = await ctx.bridge.invoke(ctx.getHostId(), command);
-    if (reply.type !== "ok" && reply.type !== "session") {
-      throw new Error("操作失败");
-    }
-  };
+/** 首次打开会话时拉取历史与斜杠命令；加载期间到达的实时事件先缓存再补上。 */
+export async function ensureLoaded(sessionId: string) {
+  if (useMesh.getState().timelines[sessionId] || loadingBuffers.has(sessionId)) return;
+  loadingBuffers.set(sessionId, []);
+  try {
+    const [detail, slash] = await Promise.all([
+      invoke({ type: "get_session", session_id: sessionId }),
+      invoke({ type: "list_slash_commands", session_id: sessionId }),
+    ]);
+    if (detail.type !== "session_detail") return;
+    const buffered = loadingBuffers.get(sessionId) ?? [];
+    const timeline = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
+    useMesh.setState((s) => ({
+      timelines: { ...s.timelines, [sessionId]: timeline },
+      queues: { ...s.queues, [sessionId]: detail.queue },
+      slash: slash.type === "slash_commands" ? { ...s.slash, [sessionId]: slash.commands } : s.slash,
+    }));
+  } catch (err) {
+    toast(messageOf(err), "alert");
+  } finally {
+    loadingBuffers.delete(sessionId);
+  }
+}
 
-  return {
-    toggleDaemon: () =>
-      guard(async () => {
-        ctx.setDaemonBusy(true);
-        try {
-          if (ctx.isDaemonRunning()) {
-            await ctx.bridge.stopLocalDaemon();
-          } else {
-            const target = await ctx.bridge.startLocalDaemon();
-            ctx.setHostId(target.hostId);
-            await ctx.bridge.connect(target);
-            ctx.setConnection(await ctx.bridge.getHostState(target.hostId));
-          }
-          ctx.setDaemon(await ctx.bridge.localDaemonStatus());
-        } finally {
-          ctx.setDaemonBusy(false);
-        }
-      }),
+export interface NewSession {
+  provider: ProviderKind;
+  model: string | null;
+  effort: string | null;
+  fast: boolean;
+  dir: string | null;
+  permission: PermissionMode;
+}
 
-    createSession: async (input: NewSessionInput) => {
-      requireConnected();
-      const reply = await ctx.bridge.invoke(ctx.getHostId(), {
-        type: "create_session",
-        provider: input.provider,
-        model: input.model,
-        effort: input.effort,
-        fast: input.fast,
-        cwd: input.cwd,
-        title: input.title,
-        permission: input.permission,
-      });
-      if (reply.type !== "session") throw new Error("未能新建会话");
-      ctx.savePreset({
-        provider: input.provider,
-        model: input.model,
-        effort: input.effort,
-        fast: input.fast,
-        permission: input.permission,
-      });
-      ctx.onSessionSelected(reply.id);
+export async function createSession(input: NewSession): Promise<boolean> {
+  try {
+    const reply = await invoke({
+      type: "create_session",
+      provider: input.provider,
+      model: input.model,
+      effort: input.effort,
+      fast: input.fast,
+      cwd: input.dir,
+      title: null,
+      permission: input.permission,
+    });
+    if (reply.type !== "session") throw new Error("未能新建会话");
+    const { type: _t, ...session } = reply;
+    useMesh.setState((s) => ({ sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]) }));
+    const prev = usePrefs.getState().last;
+    usePrefs.getState().set({ last: { ...input, dir: input.dir ?? prev.dir } });
+    selectSession(session.id);
+    return true;
+  } catch (err) {
+    toast(messageOf(err), "alert");
+    return false;
+  }
+}
+
+export function send(text: string, images: ImageAttachment[], steer = false) {
+  return run(async () => {
+    const body = text.trim();
+    if (!body && images.length === 0) return;
+    const sessionId = requireActive();
+    await mutate({ type: "send_message", session_id: sessionId, text: body, images, steer });
+  });
+}
+
+/** 立即发送一条排队消息：从队列移除后作为插话发出。 */
+export function sendQueuedNow(item: QueuedMessage) {
+  return run(async () => {
+    const sessionId = requireActive();
+    await mutate({ type: "cancel_queued_message", session_id: sessionId, queue_id: item.id });
+    await mutate({ type: "send_message", session_id: sessionId, text: item.text, images: item.images, steer: isBusy(sessionId) });
+  });
+}
+
+export function cancelQueued(queueId: string) {
+  return run(() => mutate({ type: "cancel_queued_message", session_id: requireActive(), queue_id: queueId }));
+}
+
+export function interrupt() {
+  return run(() => mutate({ type: "interrupt_session", session_id: requireActive() }));
+}
+
+export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
+  return run(() => mutate({ type: "respond_approval", session_id: sessionId, approval_id: approvalId, decision }));
+}
+
+export function answer(sessionId: string, questionId: string, text: string) {
+  return run(() => mutate({ type: "respond_question", session_id: sessionId, question_id: questionId, answer: text }));
+}
+
+export function setModel(model: string, effort: string | null, fast: boolean) {
+  return run(async () => {
+    await mutate({ type: "set_session_model", session_id: requireActive(), model, effort, fast });
+    const s = useMesh.getState().sessions.find((x) => x.id === useMesh.getState().activeId);
+    if (s) usePrefs.getState().set({ last: { ...usePrefs.getState().last, provider: s.provider, model, effort, fast } });
+  });
+}
+
+export function setPermission(permission: PermissionMode) {
+  return run(() => mutate({ type: "set_session_permission", session_id: requireActive(), permission }));
+}
+
+export function rename(sessionId: string, title: string) {
+  return run(() => mutate({ type: "rename_session", session_id: sessionId, title }));
+}
+
+export function archive(sessionId: string, archived: boolean) {
+  return run(() => mutate({ type: "archive_session", session_id: sessionId, archived }));
+}
+
+export function compact() {
+  return run(async () => {
+    const sessionId = requireActive();
+    if (isBusy(sessionId)) throw new Error("生成中，稍后再试");
+    await mutate({ type: "compact_session", session_id: sessionId });
+  });
+}
+
+export function clear() {
+  return run(async () => {
+    const sessionId = requireActive();
+    if (isBusy(sessionId)) throw new Error("生成中，稍后再试");
+    await mutate({ type: "clear_session", session_id: sessionId });
+  });
+}
+
+const HELP_TEXT = [
+  "### 可用命令",
+  "- `/compact` 压缩上下文，保留关键摘要",
+  "- `/clear` 清空当前会话的上下文",
+  "- `/model` 切换当前会话使用的模型",
+  "- `/help` 显示本帮助",
+].join("\n");
+
+/** /help 只在本 Link 显示，不发给 Agent。 */
+export function showHelp() {
+  const sessionId = useMesh.getState().activeId;
+  if (!sessionId) return;
+  const ts = Date.now();
+  const entries: Entry[] = [
+    { kind: "user", key: `help-u${ts}`, ts, text: "/help", images: [] },
+    {
+      kind: "turn",
+      key: `help-t${ts}`,
+      ts,
+      parts: [{ kind: "text", id: `help${ts}`, text: HELP_TEXT }],
+      state: "done",
+      error: null,
+      finishedAt: null,
+      durationMs: 0,
+      waitMs: 0,
+      model: null,
+      usage: null,
+      retry: null,
+      compactFrom: null,
     },
-
-    listDirs: async (path: string | null) => {
-      requireConnected();
-      const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "list_dirs", path });
-      if (reply.type !== "dirs") throw new Error("无法读取目录");
-      return { current: reply.current, parent: reply.parent, entries: reply.entries };
-    },
-
-    send: (text: string, images: ImageAttachment[], steer: boolean) =>
-      guard(async () => {
-        const body = text.trim();
-        const sessionId = requireSession();
-        if (!body && images.length === 0) return;
-        if (body === "/compact" && images.length === 0) {
-          await mutate({ type: "compact_session", session_id: sessionId });
-          return;
-        }
-        const reply = await ctx.bridge.invoke(ctx.getHostId(), {
-          type: "send_message",
-          session_id: sessionId,
-          text: body,
-          images,
-          steer,
-        });
-        if (reply.type !== "message_accepted") throw new Error("发送失败");
-      }),
-
-    cancelQueued: (queueId: string) =>
-      guard(() => mutate({ type: "cancel_queued_message", session_id: requireSession(), queue_id: queueId })),
-
-    interrupt: () =>
-      guard(() => mutate({ type: "interrupt_session", session_id: requireSession() })),
-
-    decide: (approvalId: string, decision: ApprovalDecision) =>
-      guard(() =>
-        mutate({
-          type: "respond_approval",
-          session_id: requireSession(),
-          approval_id: approvalId,
-          decision,
-        }),
-      ),
-
-    answerQuestion: (questionId: string, answer: string) =>
-      guard(() =>
-        mutate({
-          type: "respond_question",
-          session_id: requireSession(),
-          question_id: questionId,
-          answer,
-        }),
-      ),
-
-    setModel: (model: string, effort: string | null, fast: boolean) =>
-      guard(() =>
-        mutate({
-          type: "set_session_model",
-          session_id: requireSession(),
-          model,
-          effort,
-          fast,
-        }),
-      ),
-
-    setPermission: (permission: "auto" | "ask") =>
-      guard(() => mutate({ type: "set_session_permission", session_id: requireSession(), permission })),
-
-    rename: (title: string) =>
-      guard(() => mutate({ type: "rename_session", session_id: requireSession(), title })),
-
-    archive: (archived: boolean, sessionId?: string) =>
-      guard(() =>
-        mutate({
-          type: "archive_session",
-          session_id: sessionId ?? requireSession(),
-          archived,
-        }),
-      ),
-
-    compact: () =>
-      guard(() => mutate({ type: "compact_session", session_id: requireSession() })),
-
-    clear: () =>
-      guard(async () => {
-        const sessionId = requireSession();
-        await mutate({ type: "clear_session", session_id: sessionId });
-        ctx.onCleared(sessionId);
-        ctx.notify("已清空当前会话上下文");
-      }),
-
-    refreshDevices: () =>
-      guard(async () => {
-        requireConnected();
-        const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "list_devices" });
-        if (reply.type === "devices") ctx.setDevices(reply.devices);
-      }),
-
-    createPairingCode: async (level: DeviceLevel) => {
-      requireConnected();
-      const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "create_pairing_code", level });
-      if (reply.type !== "pairing_code") throw new Error("生成配对码失败");
-      return { code: reply.code, expiresAt: reply.expires_at };
-    },
-
-    revokeDevice: (deviceId: string) =>
-      guard(async () => {
-        requireConnected();
-        await mutate({ type: "revoke_device", device_id: deviceId });
-        const reply = await ctx.bridge.invoke(ctx.getHostId(), { type: "list_devices" });
-        if (reply.type === "devices") ctx.setDevices(reply.devices);
-        ctx.notify("已撤销 Link 授权");
-      }),
-  };
+  ];
+  useMesh.setState((s) => ({
+    timelines: { ...s.timelines, [sessionId]: appendLocal(s.timelines[sessionId] ?? EMPTY_TIMELINE, entries) },
+  }));
 }

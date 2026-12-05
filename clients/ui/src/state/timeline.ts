@@ -1,264 +1,230 @@
-// 将递增序号事件流折叠为严格按发生顺序交错的时间线条目。
+// 把 Hub 事件增量折叠为对话条目：每个事件只替换受影响的那一条，已完成的回合保持引用不变。
 
-import type { EventEnvelope, ImageAttachment } from "../protocol";
-import type { AssistantSegment, TimelineEntry } from "./types";
+import type { Event, EventEnvelope } from "../protocol";
+import { tokens } from "./format";
+import type { Entry, Part, Timeline, TurnEntry } from "./types";
 
-type Assistant = Extract<TimelineEntry, { kind: "assistant" }>;
+export const EMPTY_TIMELINE: Timeline = {
+  entries: [],
+  open: null,
+  lastSeq: 0,
+  lastUser: null,
+  userPending: false,
+  context: null,
+};
 
-export function foldTimeline(events: EventEnvelope[]): TimelineEntry[] {
-  const ordered = dedupeSort(events);
-  const items: TimelineEntry[] = [];
-  let current: Assistant | null = null;
-  let lastUser: { text: string; images: ImageAttachment[] } | null = null;
+export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
+  return events.reduce(applyEvent, base);
+}
 
-  const ensure = (env: EventEnvelope, turnId: string): Assistant => {
-    if (current) return current;
-    const created: Assistant = {
-      kind: "assistant",
-      key: `a-${turnId}`,
-      seq: env.seq,
-      ts: env.ts,
-      turnId,
-      segments: [],
-      error: null,
-      interrupted: false,
-      live: true,
-      durationMs: 0,
-      waitMs: 0,
-      model: null,
-      usage: null,
-      finishedAt: null,
-      retryText: lastUser?.text ?? null,
-      retryImages: lastUser?.images ?? [],
-    };
-    current = created;
-    items.push(created);
-    return created;
-  };
-
-  const finishCurrent = (apply: (item: Assistant) => void): boolean => {
-    if (!current) return false;
-    apply(current);
-    current = null;
-    return true;
-  };
-
-  const seal = (error: string | null) => {
-    finishCurrent((item) => {
-      item.live = false;
-      if (error) item.error = error;
-    });
-  };
-
-  for (const env of ordered) {
-    const event = env.event;
-    switch (event.type) {
-      case "user_message":
-        seal(null);
-        lastUser = { text: event.text, images: event.images ?? [] };
-        items.push({
-          kind: "user",
-          key: `u-${env.seq}`,
-          seq: env.seq,
-          ts: env.ts,
-          text: event.text,
-          images: event.images ?? [],
-        });
-        break;
-      case "model_changed":
-        seal(null);
-        items.push({
-          kind: "model_changed",
-          key: `mc-${env.seq}`,
-          seq: env.seq,
-          ts: env.ts,
-          model: event.model,
-          effort: event.effort,
-          fast: event.fast,
-        });
-        break;
-      case "turn_started":
-        seal(null);
-        ensure(env, event.turn_id);
-        break;
-      case "thinking_delta":
-        appendDelta(ensure(env, `live-${env.seq}`), "thinking", event.text, env.seq);
-        break;
-      case "text_delta":
-        appendDelta(ensure(env, `live-${env.seq}`), "text", event.text, env.seq);
-        break;
-      case "tool_started": {
-        const block = ensure(env, `live-${env.seq}`);
-        block.segments = [
-          ...block.segments,
-          {
-            kind: "tool",
-            callId: event.call_id,
-            name: event.name,
-            inputSummary: event.input_summary,
-            outputSummary: null,
-            ok: null,
-          },
-        ];
-        break;
-      }
-      case "tool_finished": {
-        const block = ensure(env, `live-${env.seq}`);
-        block.segments = block.segments.map((seg) =>
-          seg.kind === "tool" && seg.callId === event.call_id
-            ? { ...seg, ok: event.ok, outputSummary: event.output_summary }
-            : seg,
-        );
-        break;
-      }
-      case "approval_requested":
-        items.push({
-          kind: "approval",
-          key: `p-${event.request.id}`,
-          seq: env.seq,
-          ts: env.ts,
-          approvalId: event.request.id,
-          toolName: event.request.tool_name,
-          summary: event.request.summary,
-          detail: event.request.detail,
-          decision: null,
-          resolvedBy: "human",
-        });
-        break;
-      case "approval_resolved":
-        for (const item of items) {
-          if (item.kind === "approval" && item.approvalId === event.approval_id) {
-            item.decision = event.decision;
-            item.resolvedBy = event.resolved_by ?? "human";
-          }
-        }
-        break;
-      case "question_requested":
-        items.push({
-          kind: "question",
-          key: `q-${event.request.id}`,
-          seq: env.seq,
-          ts: env.ts,
-          questionId: event.request.id,
-          prompt: event.request.prompt,
-          options: event.request.options,
-          answer: null,
-          resolvedBy: "human",
-        });
-        break;
-      case "question_resolved":
-        for (const item of items) {
-          if (item.kind === "question" && item.questionId === event.question_id) {
-            item.answer = event.answer;
-            item.resolvedBy = event.resolved_by ?? "human";
-          }
-        }
-        break;
-      case "turn_finished": {
-        const closed = finishCurrent((item) => {
-          item.live = false;
-          item.interrupted = Boolean(event.interrupted);
-          item.error = event.error;
-          item.durationMs = event.duration_ms ?? 0;
-          item.waitMs = event.wait_ms ?? 0;
-          item.model = event.model ?? null;
-          item.usage = event.usage ?? null;
-          item.finishedAt = env.ts;
-        });
-        if (!closed && event.error) {
-          items.push({ kind: "error", key: `e-${env.seq}`, seq: env.seq, ts: env.ts, text: event.error });
-        }
-        break;
-      }
-      case "session_cleared":
-        items.length = 0;
-        current = null;
-        lastUser = null;
-        break;
-      case "notice":
-        if (event.level === "error") {
-          items.push({
-            kind: "error",
-            key: `n-${env.seq}`,
-            seq: env.seq,
-            ts: env.ts,
-            text: event.body ? `${event.title}：${event.body}` : event.title,
-          });
-        }
-        break;
-      default:
-        break;
+export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
+  if (env.seq <= tl.lastSeq) return tl;
+  const t: Timeline = { ...tl, lastSeq: env.seq };
+  const ev = env.event;
+  switch (ev.type) {
+    case "user_message": {
+      const images = ev.images ?? [];
+      const c = closeOpen(t);
+      return push({ ...c, lastUser: { text: ev.text, images }, userPending: true }, {
+        kind: "user",
+        key: `u${env.seq}`,
+        ts: env.ts,
+        text: ev.text,
+        images,
+      });
     }
+    case "model_changed":
+      return push(closeOpen(t), { kind: "model", key: `m${env.seq}`, ts: env.ts, model: ev.model, effort: ev.effort, fast: ev.fast });
+    case "turn_started": {
+      const c = closeOpen(t);
+      return { ...push(c, newTurn(c, env)), open: c.entries.length, userPending: false };
+    }
+    case "thinking_delta":
+      return withOpen(t, env, (parts) => appendText(parts, "think", ev.text, env.seq));
+    case "text_delta":
+      return withOpen(t, env, (parts) => appendText(parts, "text", ev.text, env.seq));
+    case "tool_started":
+      return withOpen(t, env, (parts) => [
+        ...parts,
+        { kind: "tool", id: ev.call_id, name: ev.name, input: ev.input_summary, output: null, ok: null, startedAt: env.ts, durationMs: null },
+      ]);
+    case "tool_finished":
+      return withOpen(t, env, (parts) =>
+        parts.map((p) =>
+          p.kind === "tool" && p.id === ev.call_id
+            ? { ...p, ok: ev.ok, output: ev.output_summary, durationMs: Math.max(0, env.ts - p.startedAt) }
+            : p,
+        ),
+      );
+    case "approval_requested":
+      return withOpen(t, env, (parts) => [
+        ...parts,
+        {
+          kind: "approval",
+          id: ev.request.id,
+          ts: env.ts,
+          tool: ev.request.tool_name,
+          command: ev.request.summary,
+          reason: ev.request.detail,
+          decision: null,
+          by: "human",
+          resolvedAt: null,
+          cancelled: false,
+        },
+      ]);
+    case "approval_resolved":
+      return resolvePart(t, ev.approval_id, (p) =>
+        p.kind === "approval" ? { ...p, decision: ev.decision, by: ev.resolved_by ?? "human", resolvedAt: env.ts } : p,
+      );
+    case "question_requested":
+      return withOpen(t, env, (parts) => [
+        ...parts,
+        {
+          kind: "question",
+          id: ev.request.id,
+          ts: env.ts,
+          prompt: ev.request.prompt,
+          options: ev.request.options,
+          answer: null,
+          by: "human",
+          resolvedAt: null,
+          cancelled: false,
+        },
+      ]);
+    case "question_resolved":
+      return resolvePart(t, ev.question_id, (p) =>
+        p.kind === "question" ? { ...p, answer: ev.answer, by: ev.resolved_by ?? "human", resolvedAt: env.ts } : p,
+      );
+    case "context_updated":
+      return { ...t, context: ev.used };
+    case "turn_finished":
+      return finishTurn(t, env, ev);
+    case "session_cleared":
+      return { ...EMPTY_TIMELINE, lastSeq: env.seq, context: 0 };
+    case "notice":
+      return ev.level === "error" ? noticeError(t, env, ev.body || ev.title) : t;
+    default:
+      return t;
   }
-  return items;
 }
 
-function appendDelta(block: Assistant, kind: "thinking" | "text", text: string, seq: number) {
-  const last = block.segments[block.segments.length - 1];
-  if (last && last.kind === kind) {
-    const updated: AssistantSegment = { ...last, text: last.text + text };
-    block.segments = [...block.segments.slice(0, -1), updated];
-    return;
+/** 本地插入的条目（如 /help），不占用 Hub 序号。 */
+export function appendLocal(tl: Timeline, entries: Entry[]): Timeline {
+  return { ...tl, entries: [...tl.entries, ...entries] };
+}
+
+function push(t: Timeline, entry: Entry): Timeline {
+  return { ...t, entries: [...t.entries, entry] };
+}
+
+function replaceAt(t: Timeline, index: number, entry: Entry): Timeline {
+  const entries = t.entries.slice();
+  entries[index] = entry;
+  return { ...t, entries };
+}
+
+function openTurn(t: Timeline): TurnEntry | null {
+  const e = t.open === null ? undefined : t.entries[t.open];
+  return e?.kind === "turn" ? e : null;
+}
+
+function newTurn(t: Timeline, env: EventEnvelope): TurnEntry {
+  return {
+    kind: "turn",
+    key: `t${env.seq}`,
+    ts: env.ts,
+    parts: [],
+    state: "live",
+    error: null,
+    finishedAt: null,
+    durationMs: 0,
+    waitMs: 0,
+    model: null,
+    usage: null,
+    retry: t.userPending ? t.lastUser : null,
+    compactFrom: t.userPending ? null : (t.context ?? 0),
+  };
+}
+
+/** 对当前回合的片段做修改；回合尚未开始（如断线补齐从中途开始）时补建一个。 */
+function withOpen(t: Timeline, env: EventEnvelope, update: (parts: Part[]) => Part[]): Timeline {
+  let base = t;
+  let turn = openTurn(base);
+  if (!turn) {
+    turn = { ...newTurn(base, env), compactFrom: null };
+    base = { ...push(base, turn), open: base.entries.length, userPending: false };
   }
-  block.segments = [...block.segments, { kind, id: `${kind}-${seq}`, text }];
+  return replaceAt(base, base.open ?? 0, { ...turn, parts: update(turn.parts) });
 }
 
-export function dedupeSort(events: EventEnvelope[]): EventEnvelope[] {
-  if (isStrictlyAscending(events)) return events;
-  const map = new Map<number, EventEnvelope>();
-  for (const event of events) {
-    if (!map.has(event.seq)) map.set(event.seq, event);
+function appendText(parts: Part[], kind: "think" | "text", text: string, seq: number): Part[] {
+  const last = parts[parts.length - 1];
+  if (last && last.kind === kind) return [...parts.slice(0, -1), { ...last, text: last.text + text }];
+  return [...parts, { kind, id: `${kind}${seq}`, text }];
+}
+
+function resolvePart(t: Timeline, id: string, patch: (p: Part) => Part): Timeline {
+  for (let i = t.entries.length - 1; i >= 0; i -= 1) {
+    const e = t.entries[i];
+    if (e?.kind !== "turn") continue;
+    const idx = e.parts.findIndex((p) => (p.kind === "approval" || p.kind === "question") && p.id === id);
+    if (idx < 0) continue;
+    const parts = e.parts.slice();
+    const target = parts[idx];
+    if (target) parts[idx] = patch(target);
+    return replaceAt(t, i, { ...e, parts });
   }
-  return [...map.values()].sort((left, right) => left.seq - right.seq);
+  return t;
 }
 
-function isStrictlyAscending(events: EventEnvelope[]): boolean {
-  for (let i = 1; i < events.length; i += 1) {
-    const prev = events[i - 1];
-    const curr = events[i];
-    if (!prev || !curr || curr.seq <= prev.seq) return false;
+/** 回合结束时仍未处理的审批与提问视为已取消。 */
+function cancelPending(parts: Part[]): Part[] {
+  return parts.map((p) =>
+    (p.kind === "approval" && p.decision === null) || (p.kind === "question" && p.answer === null)
+      ? { ...p, cancelled: true }
+      : p,
+  );
+}
+
+/** 新的用户消息或回合到来时，仍未结束的旧回合直接收尾。 */
+function closeOpen(t: Timeline): Timeline {
+  const turn = openTurn(t);
+  if (!turn || t.open === null) return t;
+  return { ...replaceAt(t, t.open, { ...turn, state: "done", parts: cancelPending(turn.parts) }), open: null };
+}
+
+function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: "turn_finished" }>): Timeline {
+  const turn = openTurn(t);
+  if (!turn || t.open === null) {
+    return ev.error && !ev.interrupted ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, text: ev.error }) : t;
   }
-  return true;
+  const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
+  if (turn.compactFrom !== null && state === "done") {
+    const text = t.context === null ? "上下文已压缩" : `上下文已压缩 · ${tokens(turn.compactFrom)} → ${tokens(t.context)}`;
+    return { ...replaceAt(t, t.open, { kind: "note", key: turn.key, ts: env.ts, text }), open: null };
+  }
+  const finished: TurnEntry = {
+    ...turn,
+    parts: cancelPending(turn.parts),
+    state,
+    error: state === "error" ? (ev.error ?? "执行失败") : null,
+    finishedAt: env.ts,
+    durationMs: ev.duration_ms ?? 0,
+    waitMs: ev.wait_ms ?? 0,
+    model: ev.model ?? null,
+    usage: ev.usage ?? null,
+  };
+  return { ...replaceAt(t, t.open, finished), open: null };
 }
 
-export function unionEvents(current: EventEnvelope[], incoming: EventEnvelope[]): EventEnvelope[] {
-  return dedupeSort([...current, ...incoming]);
-}
-
-const HELP_TEXT = [
-  "### 可用斜杠命令",
-  "",
-  "- `/compact` — 压缩当前会话上下文，保留关键摘要",
-  "- `/clear` — 清空当前会话上下文，下一轮开启新上下文（原始历史仍在 Hub 完整保留）",
-  "- `/model` — 打开模型、推理强度与快速档选择面板",
-  "- `/help` — 显示本帮助",
-  "",
-  "### 常用快捷键",
-  "",
-  "- `⌘N` 新建会话 · `⌘B` 折叠/展开侧栏 · `Shift+Enter` 换行",
-].join("\n");
-
-export function makeHelpEntries(seed: number): TimelineEntry[] {
-  const ts = Date.now();
-  return [
-    { kind: "user", key: `help-u-${seed}`, seq: seed, ts, text: "/help", images: [] },
-    {
-      kind: "assistant",
-      key: `help-a-${seed}`,
-      seq: seed + 1,
-      ts,
-      turnId: `help-${seed}`,
-      segments: [{ kind: "text", id: `help-text-${seed}`, text: HELP_TEXT }],
-      error: null,
-      interrupted: false,
-      live: false,
-      durationMs: 0,
-      waitMs: 0,
-      model: null,
-      usage: null,
-      finishedAt: null,
-      retryText: null,
-      retryImages: [],
-    },
-  ];
+/** 驱动异常退出时不会再有 turn_finished，只能靠错误通知收尾。 */
+function noticeError(t: Timeline, env: EventEnvelope, text: string): Timeline {
+  const turn = openTurn(t);
+  if (turn && t.open !== null) {
+    const failed: TurnEntry = { ...turn, parts: cancelPending(turn.parts), state: "error", error: text, finishedAt: env.ts };
+    return { ...replaceAt(t, t.open, failed), open: null };
+  }
+  const prev = t.entries[t.entries.length - 1];
+  if (prev?.kind === "turn" && prev.state === "error") return t;
+  return push(t, { kind: "error", key: `n${env.seq}`, ts: env.ts, text });
 }

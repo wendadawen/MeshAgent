@@ -1,12 +1,21 @@
-// 界面聚合模型：交错式时间线片段、本地草稿、未读与状态层对外类型。
+// 界面数据模型：由 Hub 事件折叠出的对话条目，以及只存在本 Link 的界面状态。
 
 import type {
+  ApprovalDecision,
+  DecisionActor,
+  ImageAttachment,
+  QuestionOption,
+  TurnUsage,
+} from "../protocol";
+
+export type {
   ApprovalDecision,
   DecisionActor,
   DeviceInfo,
   DeviceLevel,
   ImageAttachment,
   ModelInfo,
+  PermissionMode,
   ProviderInfo,
   ProviderKind,
   QuestionOption,
@@ -16,168 +25,115 @@ import type {
   SlashCommand,
   TurnUsage,
 } from "../protocol";
-import type { HostConnectionState, LocalDaemonStatus } from "../bridge/interface";
 
-export type {
-  ApprovalDecision,
-  DecisionActor,
-  DeviceInfo,
-  DeviceLevel,
-  ImageAttachment,
-  ModelInfo,
-  ProviderInfo,
-  ProviderKind,
-  QuestionOption,
-  QueuedMessage,
-  Session,
-  SessionStatus,
-  SlashCommand,
-  TurnUsage,
-};
-
-export type ThemeMode = "light" | "dark";
-export type ThemePref = "system" | "light" | "dark";
-
-export interface ToolSegment {
+export interface ToolPart {
   kind: "tool";
-  callId: string;
+  id: string;
   name: string;
-  inputSummary: string;
-  outputSummary: string | null;
+  input: string;
+  output: string | null;
   ok: boolean | null;
+  startedAt: number;
+  durationMs: number | null;
 }
 
-export type AssistantSegment =
-  | { kind: "thinking"; id: string; text: string }
+export interface ApprovalPart {
+  kind: "approval";
+  id: string;
+  ts: number;
+  tool: string;
+  command: string;
+  reason: string | null;
+  decision: ApprovalDecision | null;
+  by: DecisionActor;
+  resolvedAt: number | null;
+  cancelled: boolean;
+}
+
+export interface QuestionPart {
+  kind: "question";
+  id: string;
+  ts: number;
+  prompt: string;
+  options: QuestionOption[];
+  answer: string | null;
+  by: DecisionActor;
+  resolvedAt: number | null;
+  cancelled: boolean;
+}
+
+export type Part =
+  | { kind: "think"; id: string; text: string }
   | { kind: "text"; id: string; text: string }
-  | ToolSegment;
+  | ToolPart
+  | ApprovalPart
+  | QuestionPart;
 
-export type TimelineEntry =
-  | { kind: "user"; key: string; seq: number; ts: number; text: string; images: ImageAttachment[] }
-  | { kind: "model_changed"; key: string; seq: number; ts: number; model: string; effort: string | null; fast: boolean }
-  | {
-      kind: "assistant";
-      key: string;
-      seq: number;
-      ts: number;
-      turnId: string;
-      segments: AssistantSegment[];
-      error: string | null;
-      interrupted: boolean;
-      live: boolean;
-      durationMs: number;
-      waitMs: number;
-      model: string | null;
-      usage: TurnUsage | null;
-      finishedAt: number | null;
-      retryText: string | null;
-      retryImages: ImageAttachment[];
-    }
-  | {
-      kind: "approval";
-      key: string;
-      seq: number;
-      ts: number;
-      approvalId: string;
-      toolName: string;
-      summary: string;
-      detail: string | null;
-      decision: ApprovalDecision | null;
-      resolvedBy: DecisionActor;
-    }
-  | {
-      kind: "question";
-      key: string;
-      seq: number;
-      ts: number;
-      questionId: string;
-      prompt: string;
-      options: QuestionOption[];
-      answer: string | null;
-      resolvedBy: DecisionActor;
-    }
-  | { kind: "error"; key: string; seq: number; ts: number; text: string };
+export type TurnState = "live" | "done" | "stopped" | "error";
 
-export interface NewSessionInput {
-  provider: ProviderKind;
-  model: string;
-  effort: string | null;
-  fast: boolean;
-  cwd: string | null;
-  permission: "auto" | "ask";
-  title: string | null;
+export interface TurnEntry {
+  kind: "turn";
+  key: string;
+  ts: number;
+  parts: Part[];
+  state: TurnState;
+  error: string | null;
+  finishedAt: number | null;
+  durationMs: number;
+  waitMs: number;
+  model: string | null;
+  usage: TurnUsage | null;
+  retry: { text: string; images: ImageAttachment[] } | null;
+  /** 压缩上下文的回合（没有对应的用户消息），记录开始时的上下文用量。 */
+  compactFrom: number | null;
 }
 
-export interface SessionDraft {
+export type Entry =
+  | { kind: "user"; key: string; ts: number; text: string; images: ImageAttachment[] }
+  | TurnEntry
+  | { kind: "model"; key: string; ts: number; model: string; effort: string | null; fast: boolean }
+  | { kind: "note"; key: string; ts: number; text: string }
+  | { kind: "error"; key: string; ts: number; text: string };
+
+export interface Timeline {
+  entries: Entry[];
+  /** 正在进行的回合在 entries 中的下标。 */
+  open: number | null;
+  lastSeq: number;
+  lastUser: { text: string; images: ImageAttachment[] } | null;
+  userPending: boolean;
+  context: number | null;
+}
+
+export interface Draft {
   text: string;
   images: ImageAttachment[];
 }
 
-export interface LastUsedPreset {
-  provider: ProviderKind;
-  model: string;
-  effort: string | null;
-  fast: boolean;
-  permission: "auto" | "ask";
+export type ToastIcon = "check" | "copy" | "alert" | "monitor";
+
+export interface Toast {
+  id: number;
+  text: string;
+  icon: ToastIcon;
 }
 
-export interface MeshController {
-  theme: ThemeMode;
-  themePref: ThemePref;
-  setThemePref: (pref: ThemePref) => void;
-  fontScale: number;
-  setFontScale: (scale: number) => void;
-  sendKey: "enter" | "mod";
-  setSendKey: (key: "enter" | "mod") => void;
-  daemon: LocalDaemonStatus;
-  daemonBusy: boolean;
-  toggleDaemon: () => Promise<void>;
-  connection: HostConnectionState;
-  capabilities: { canManageLocalDaemon: boolean };
-  sessions: Session[];
-  archivedSessions: Session[];
-  unreadIds: Set<string>;
-  pinnedIds: Set<string>;
-  togglePin: (sessionId: string) => void;
-  query: string;
-  setQuery: (query: string) => void;
-  activeId: string | null;
-  active: Session | null;
-  selectSession: (sessionId: string) => void;
-  timeline: TimelineEntry[];
-  queue: QueuedMessage[];
-  providers: ProviderInfo[];
-  devices: DeviceInfo[];
-  slash: SlashCommand[];
-  notice: string | null;
-  dismissNotice: () => void;
-  notify: (message: string | null) => void;
-  getDraft: (sessionId: string) => SessionDraft;
-  setDraft: (sessionId: string, draft: SessionDraft) => void;
-  lastPreset: LastUsedPreset;
-  createSession: (input: NewSessionInput) => Promise<void>;
-  listDirs: (
-    path: string | null,
-  ) => Promise<{ current: string; parent: string | null; entries: { name: string; path: string; is_dir: boolean }[] }>;
-  send: (text: string, images: ImageAttachment[], steer: boolean) => Promise<void>;
-  cancelQueued: (queueId: string) => Promise<void>;
-  interrupt: () => Promise<void>;
-  decide: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
-  answerQuestion: (questionId: string, answer: string) => Promise<void>;
-  setModel: (model: string, effort: string | null, fast: boolean) => Promise<void>;
-  setPermission: (permission: "auto" | "ask") => Promise<void>;
-  rename: (title: string) => Promise<void>;
-  archive: (archived: boolean, sessionId?: string) => Promise<void>;
-  compact: () => Promise<void>;
-  clear: () => Promise<void>;
-  showHelp: () => void;
-  refreshDevices: () => Promise<void>;
-  createPairingCode: (level: DeviceLevel) => Promise<{ code: string; expiresAt: number }>;
-  revokeDevice: (deviceId: string) => Promise<void>;
+export type PanelTab = "files" | "git" | "bg" | string;
+
+export interface PanelTabItem {
+  id: string;
+  type: "term" | "web";
+  title: string;
 }
 
-export function messageOf(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (typeof err === "string" && err) return err;
-  return "操作失败";
+export interface PanelState {
+  open: boolean;
+  tab: PanelTab;
+  tabs: PanelTabItem[];
 }
+
+export type PendingItem =
+  | { kind: "approval"; sessionId: string; ts: number; id: string; command: string; reason: string | null }
+  | { kind: "question"; sessionId: string; ts: number; id: string; prompt: string; options: QuestionOption[] };
+
+export type NarrowView = "list" | "chat" | "panel";
