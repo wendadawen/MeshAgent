@@ -278,6 +278,10 @@ fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<Ac
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     let call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("call").to_string();
     let kind = update.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("tool");
+    // Cursor 把本机钩子执行（如 hookAdditionalContexts）也报成工具调用，并非模型行为，不上报。
+    if kind.starts_with("hook") {
+        return Vec::new();
+    }
     let input_summary = update
         .get("title")
         .and_then(Value::as_str)
@@ -409,6 +413,11 @@ mod tests {
             "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "思路" } }
         }));
         assert!(matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路"));
+
+        let hook = map_session_update(&json!({
+            "update": { "sessionUpdate": "tool_call", "toolCallId": "h1", "kind": "hookAdditionalContexts", "title": "" }
+        }));
+        assert!(hook.is_empty());
 
         let done = map_session_update(&json!({
             "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": { "stdout": "Cargo.toml\n" } }
