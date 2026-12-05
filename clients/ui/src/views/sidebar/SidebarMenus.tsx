@@ -6,7 +6,7 @@ import { Button, PhaseTag, StatusDot, type DotTone } from "../../components/cont
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { reportError } from "../../state/errors";
-import { relAgo } from "../../state/format";
+import { relAgo, titleOf } from "../../state/format";
 import { loadPending } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -108,10 +108,10 @@ function InboxPopover(props: { version: string; onOpen: (sessionId: string) => v
             <div className={styles.ibxHead}>
               <StatusDot tone="waiting" />
               {s ? <VendorMark kind={s.provider} /> : null}
-              <span className={styles.ibxTitle}>{s?.title ?? "会话"}</span>
+              <span className={styles.ibxTitle}>{titleOf(s)}</span>
               <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
             </div>
-            {parent ? <div className={styles.ibxSub}>子会话 · {parent.title}</div> : null}
+            {parent ? <div className={styles.ibxSub}>子会话 · {titleOf(parent)}</div> : null}
             {item.kind === "approval" ? (
               <>
                 <div className={styles.ibxCmd}>{item.command}</div>

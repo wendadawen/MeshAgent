@@ -2,7 +2,7 @@
 
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
-import { fullTime, relShort, tick, VENDOR_NAME } from "../../state/format";
+import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../state/format";
 import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
 import styles from "./Sidebar.module.css";
@@ -71,7 +71,7 @@ export function SessionRow(props: {
         </button>
       ) : null}
       <StatusDot tone={toneOf(session, props.unread)} />
-      <span className={styles.title}>{session.title}</span>
+      <span className={styles.title}>{titleOf(session)}</span>
       <span className={styles.meta}>
         {kids && kids.total > 0 ? (
           <span className={styles.count} title={`子会话：${kids.running} 个进行中 / 共 ${kids.total} 个`}>

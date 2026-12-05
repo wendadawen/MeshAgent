@@ -9,7 +9,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, normalize_restarted};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{DEFAULT_TITLE, begin_compact, reset_context};
+use crate::sessions::turn::{begin_compact, reset_context};
 
 pub(super) struct CreateParams {
     pub provider: ProviderKind,
@@ -53,10 +53,10 @@ impl SessionManager {
             .filter(|e| !e.trim().is_empty())
             .or_else(|| matched.and_then(|m| m.default_effort.clone()));
         let context_limit = driver.context_limit(&model);
-        let title = match params.title {
-            Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
-            _ => DEFAULT_TITLE.to_owned(),
-        };
+        let title = params
+            .title
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default();
         let now = now_ms();
         let session = Session {
             id: Uuid::new_v4().to_string(),

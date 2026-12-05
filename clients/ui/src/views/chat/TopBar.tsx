@@ -6,7 +6,7 @@ import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { rename } from "../../state/actions";
-import { limit, sessionDir, tailPath, tokens } from "../../state/format";
+import { limit, sessionDir, tailPath, titleOf, tokens } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
@@ -48,7 +48,7 @@ export function TopBar(props: { session: Session; narrow: boolean; collapsed: bo
 
       <div className={styles.titleWrap}>
         <EditableText
-          value={session.title}
+          value={titleOf(session)}
           onCommit={(next) => void rename(session.id, next)}
           className={styles.title}
           inputClassName={styles.titleInput}

@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, ProgressBar } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
-import { fullTime, modelLabel, modelParams, relAgo, sessionDir, tailPath, tokens, VENDOR_NAME } from "../../state/format";
+import { fullTime, modelLabel, modelParams, relAgo, sessionDir, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
 import { useModels, useSession, useTimeline } from "../../state/selectors";
 import type { Session } from "../../state/types";
 import { copyText, openDialog } from "../../state/ui";
@@ -72,7 +72,7 @@ export function SessionInfo(props: { session: Session }) {
           <div className={styles.ur}>
             <span>父会话</span>
             <button type="button" className={styles.upath} onClick={() => selectSession(parent.id)}>
-              <span>{parent.title}</span>
+              <span>{titleOf(parent)}</span>
               <Icon name="chevR" size={12} />
             </button>
           </div>
