@@ -1,0 +1,133 @@
+//! 同机 Hub 的启动与状态：探测数据目录、复用健康进程或拉起子进程，并读取首次配对码。
+//!
+//! 启动 Hub 是「这台机器能运行程序」的能力，不是 Link 特权；停止 Hub 与其它 Link 一样走协议指令。
+
+mod proc;
+
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::Serialize;
+
+const READY_WAIT: Duration = Duration::from_secs(5);
+const POLL_STEP: Duration = Duration::from_millis(50);
+
+/// 同机 Hub 状态（`pairing_code` 仅在 Hub 还没有任何 Link 时存在）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalHubStatus {
+    pub supported: bool,
+    pub running: bool,
+    pub pairing_code: Option<String>,
+}
+
+/// 启动选项（生产环境走默认数据目录与端口，集成测试可注入独立目录与随机端口）。
+#[derive(Debug, Default, Clone)]
+pub struct LocalHubOptions {
+    pub data_dir: Option<PathBuf>,
+    pub bind_addr: Option<String>,
+    pub server_bin: Option<PathBuf>,
+}
+
+/// 同机 Hub 管理器。
+#[derive(Debug)]
+pub struct LocalHub {
+    options: LocalHubOptions,
+    start_lock: tokio::sync::Mutex<()>,
+    child: Mutex<Option<Child>>,
+}
+
+impl Default for LocalHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalHub {
+    pub fn new() -> Self {
+        Self::with_options(LocalHubOptions::default())
+    }
+
+    pub fn with_options(options: LocalHubOptions) -> Self {
+        Self {
+            options,
+            start_lock: tokio::sync::Mutex::new(()),
+            child: Mutex::new(None),
+        }
+    }
+
+    pub async fn status(&self) -> LocalHubStatus {
+        let Ok(dir) = self.data_dir() else {
+            return LocalHubStatus {
+                supported: true,
+                running: false,
+                pairing_code: None,
+            };
+        };
+        let running = proc::is_ready(&dir).await;
+        LocalHubStatus {
+            supported: true,
+            running,
+            pairing_code: running.then(|| proc::read_pairing_code(&dir)).flatten(),
+        }
+    }
+
+    /// 启动同机 Hub（已在运行则直接返回），等到可连接为止。
+    pub async fn start(&self) -> Result<(), String> {
+        let _guard = self.start_lock.lock().await;
+        let dir = self.data_dir()?;
+        if proc::is_ready(&dir).await {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建数据目录: {err}"))?;
+        let _ = std::fs::remove_file(dir.join("server.json"));
+
+        if self.need_spawn()? {
+            let binary = match &self.options.server_bin {
+                Some(path) => path.clone(),
+                None => proc::locate_server()?,
+            };
+            let child = proc::launch(&binary, &dir, self.options.bind_addr.as_deref())?;
+            *lock_child(&self.child)? = Some(child);
+            tracing::info!(path = %binary.display(), "已启动同机 Hub");
+        }
+
+        let deadline = tokio::time::Instant::now() + READY_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            if proc::is_ready(&dir).await {
+                return Ok(());
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+        if let Some(mut child) = lock_child(&self.child)?.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Err("同机 Hub 未在 5 秒内就绪".into())
+    }
+
+    fn data_dir(&self) -> Result<PathBuf, String> {
+        match &self.options.data_dir {
+            Some(custom) => Ok(custom.clone()),
+            None => proc::default_data_dir(),
+        }
+    }
+
+    /// 已拉起的子进程若已退出（例如被某个 Link 停止）则回收，再判断是否需要重新拉起。
+    fn need_spawn(&self) -> Result<bool, String> {
+        let mut child = lock_child(&self.child)?;
+        if child
+            .as_mut()
+            .is_some_and(|proc| !matches!(proc.try_wait(), Ok(None)))
+        {
+            *child = None;
+        }
+        Ok(child.is_none())
+    }
+}
+
+fn lock_child(child: &Mutex<Option<Child>>) -> Result<std::sync::MutexGuard<'_, Option<Child>>, String> {
+    child.lock().map_err(|_| "同机 Hub 状态锁异常".to_string())
+}
