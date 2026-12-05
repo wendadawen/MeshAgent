@@ -326,13 +326,31 @@ fn server_file_name() -> &'static str {
 }
 
 fn launch(binary: &Path, data_dir: &Path) -> Result<Child, String> {
+    let (stdout, stderr) = match open_server_log(data_dir) {
+        Some(file) => {
+            let err = file
+                .try_clone()
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            (Stdio::from(file), err)
+        }
+        None => (Stdio::null(), Stdio::null()),
+    };
     Command::new(binary)
         .env("MESHAGENT_HOME", data_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|err| format!("无法启动本机后台: {err}"))
+}
+
+fn open_server_log(data_dir: &Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join("server.log"))
+        .ok()
 }
 
 async fn terminate_child(mut child: Child) {

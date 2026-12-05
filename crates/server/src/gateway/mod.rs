@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use mesh_protocol::ServerInfo;
 use mesh_providers::ProviderRegistry;
-use mesh_transport::{Listener, Transport};
+use mesh_transport::{Listener, Transport, TransportError};
 use tokio::sync::oneshot;
 
 use crate::gateway::auth::AuthService;
@@ -125,9 +125,10 @@ async fn accept_loop(
                             stream::handle_connection(channel, state).await;
                         });
                     }
+                    Err(TransportError::Closed) => break,
                     Err(err) => {
-                        tracing::warn!("接受连接失败: {err}");
-                        break;
+                        tracing::warn!("接受连接暂遇错误，继续保持监听: {err}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
             }

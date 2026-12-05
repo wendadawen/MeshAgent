@@ -159,4 +159,43 @@ mod tests {
             Err(err) => panic!("绑定错误类型不符: {err}"),
         }
     }
+
+    #[tokio::test]
+    async fn raw_tcp_probe_does_not_break_listener() {
+        let transport = LanTransport::new();
+        let listener = transport.listen("127.0.0.1:0").await.expect("监听");
+        let addr = listener.local_addr();
+
+        // 模拟桌面端本机探活：只做裸 TCP 建连后立刻断开，不应导致监听退出。
+        for _ in 0..3 {
+            let probe = tokio::net::TcpStream::connect(&addr)
+                .await
+                .expect("裸 TCP 探活连接");
+            drop(probe);
+        }
+
+        let url = format!("ws://{addr}");
+        let connector = transport.clone();
+        let client_task = tokio::spawn(async move {
+            connector
+                .connect(&Endpoint::LanWs { url })
+                .await
+                .expect("探活后的正式 WebSocket 连接")
+        });
+        let server = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("等待正式连接超时")
+            .expect("监听仍应正常接入");
+        let client = timeout(Duration::from_secs(2), client_task)
+            .await
+            .expect("客户端连接任务超时")
+            .expect("客户端连接");
+
+        client.send(b"after-probe".to_vec()).await.expect("发送");
+        let got = timeout(Duration::from_secs(2), server.recv())
+            .await
+            .expect("接收超时")
+            .expect("接收");
+        assert_eq!(got, Some(b"after-probe".to_vec()));
+    }
 }

@@ -57,13 +57,19 @@ export function useMeshStore(bridge: ClientBridge): MeshController {
         const status = await bridge.localDaemonStatus();
         if (!alive) return;
         setDaemon(status);
-        if (status.running) {
-          const target = await bridge.startLocalDaemon();
-          if (!alive) return;
-          await bridge.connect(target);
-        }
+        if (!status.running && !bridge.capabilities.canManageLocalDaemon) return;
+        setDaemonBusy(true);
+        const target = await bridge.startLocalDaemon();
+        if (!alive) return;
+        hostRef.current = target.hostId;
+        await bridge.connect(target);
+        if (!alive) return;
+        setDaemon(await bridge.localDaemonStatus());
+        setConnection(await bridge.getHostState(target.hostId));
       } catch (err) {
         if (alive) setLive((prev) => ({ ...prev, notice: messageOf(err) }));
+      } finally {
+        if (alive) setDaemonBusy(false);
       }
     })();
     return () => {
