@@ -1,6 +1,6 @@
 // Hub 连接：订阅通信桥、本机 Hub 已在运行时直接连接（不自动启动）、连上后拉取会话、厂商与 Hub 设置、断线时复查 Hub 是否在运行。
 
-import type { ClientBridge, HostConnectionState } from "../bridge/interface";
+import type { ClientBridge, HubConnectionState } from "../bridge/interface";
 import type { Command, EventEnvelope, Reply } from "../protocol";
 import { ingest, sortSessions, toast, useMesh } from "./store";
 
@@ -26,17 +26,17 @@ export function capabilities() {
 export async function invoke(command: Command): Promise<Reply> {
   const b = bridge;
   if (!b) throw new Error("通信桥未就绪");
-  return b.invoke(useMesh.getState().hostId, command);
+  return b.invoke(useMesh.getState().hubId, command);
 }
 
 /** 启动连接，返回停止函数（重复启动时旧的一次自动作废）。 */
-export function startLink(b: ClientBridge): () => void {
+export function startConnection(b: ClientBridge): () => void {
   bridge = b;
   const gen = (generation += 1);
   const pending: EventEnvelope[] = [];
   let timer = 0;
   const off = b.subscribe((event) => {
-    if (gen !== generation || event.hostId !== useMesh.getState().hostId) return;
+    if (gen !== generation || event.hubId !== useMesh.getState().hubId) return;
     if (event.kind === "state_changed") {
       onConnection(event.connection);
       return;
@@ -65,9 +65,9 @@ async function bootstrap(b: ClientBridge, gen: number) {
     if (status.supported) {
       if (status.running) await connectLocal(b, gen);
     } else if (status.running && status.wsUrl) {
-      const hostId = useMesh.getState().hostId;
-      await b.connect({ hostId, name: status.nodeName ?? "本机 Hub", lanUrls: [status.wsUrl] });
-      if (gen === generation) onConnection(await b.getHostState(hostId));
+      const hubId = useMesh.getState().hubId;
+      await b.connect({ hubId, name: status.nodeName ?? "本机 Hub", lanUrls: [status.wsUrl] });
+      if (gen === generation) onConnection(await b.getHubState(hubId));
     }
   } catch (err) {
     if (gen === generation) toast(messageOf(err), "alert");
@@ -80,9 +80,9 @@ export async function connectLocal(b: ClientBridge = requireBridge(), gen = gene
   try {
     const target = await b.startLocalDaemon();
     if (gen !== generation) return;
-    useMesh.setState({ hostId: target.hostId });
+    useMesh.setState({ hubId: target.hubId });
     await b.connect(target);
-    const [status, state] = await Promise.all([b.localDaemonStatus(), b.getHostState(target.hostId)]);
+    const [status, state] = await Promise.all([b.localDaemonStatus(), b.getHubState(target.hubId)]);
     if (gen !== generation) return;
     useMesh.setState({ daemon: status });
     onConnection(state);
@@ -118,7 +118,7 @@ async function refreshDaemon() {
   }
 }
 
-function onConnection(next: HostConnectionState) {
+function onConnection(next: HubConnectionState) {
   const prev = useMesh.getState().connection.state;
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {

@@ -44,7 +44,7 @@ pub struct ServerConfig {
     pub bind_addr: String,
     /// 本地数据目录（存放 SQLite 数据库与本机令牌）。
     pub data_dir: PathBuf,
-    /// 可读节点名称（默认取主机名）。
+    /// Hub 默认名称（未在 Hub 设置里改过名时使用，默认取电脑名）。
     pub node_name: String,
     /// 是否注册确定性 `mock` 驱动（用于端到端自动化测试）。
     pub enable_mock_provider: bool,

@@ -1,4 +1,4 @@
-//! 多主机连接池。
+//! 多 Hub 连接池。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
@@ -10,43 +10,43 @@ use mesh_transport::Transport;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::link::{LinkArgs, LinkTiming, PendingRpc, spawn_link};
-use crate::traits::{ConnectionState, ConnectorError, HostConfig, HostConnector, HostEvent};
+use crate::conn::{ConnArgs, ConnTiming, PendingRpc, spawn_conn};
+use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent};
 
-struct HostSlot {
+struct HubSlot {
     cancel_tx: watch::Sender<bool>,
     state_rx: watch::Receiver<ConnectionState>,
     rpc_tx: mpsc::Sender<PendingRpc>,
     join: StdMutex<Option<JoinHandle<()>>>,
 }
 
-/// 原生端共享多主机连接池。
-pub struct HostPool {
+/// Link 原生端共享的多 Hub 连接池。
+pub struct HubPool {
     transport: Arc<dyn Transport>,
-    events_tx: broadcast::Sender<HostEvent>,
-    hosts: StdMutex<HashMap<String, HostSlot>>,
-    timing: LinkTiming,
+    events_tx: broadcast::Sender<HubEvent>,
+    hubs: StdMutex<HashMap<String, HubSlot>>,
+    timing: ConnTiming,
 }
 
-impl HostPool {
+impl HubPool {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
-        Self::with_timing(transport, LinkTiming::default())
+        Self::with_timing(transport, ConnTiming::default())
     }
 
-    pub(crate) fn with_timing(transport: Arc<dyn Transport>, timing: LinkTiming) -> Self {
+    pub(crate) fn with_timing(transport: Arc<dyn Transport>, timing: ConnTiming) -> Self {
         let (events_tx, _) = broadcast::channel(512);
         Self {
             transport,
             events_tx,
-            hosts: StdMutex::new(HashMap::new()),
+            hubs: StdMutex::new(HashMap::new()),
             timing,
         }
     }
 
-    async fn stop_host(&self, host_id: &str) -> bool {
+    async fn stop_host(&self, hub_id: &str) -> bool {
         let slot = {
-            let mut hosts = lock(&self.hosts);
-            hosts.remove(host_id)
+            let mut hubs = lock(&self.hubs);
+            hubs.remove(hub_id)
         };
         let Some(slot) = slot else {
             return false;
@@ -76,10 +76,10 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 
 async fn wait_ready(
     state_rx: &mut watch::Receiver<ConnectionState>,
-    host_id: &str,
+    hub_id: &str,
     limit: Duration,
 ) -> Result<(), ConnectorError> {
-    if let Some(result) = ready_result(&state_rx.borrow(), host_id) {
+    if let Some(result) = ready_result(&state_rx.borrow(), hub_id) {
         return result;
     }
     let wait = state_rx.wait_for(|state| {
@@ -90,39 +90,39 @@ async fn wait_ready(
     });
     let reached = tokio::time::timeout(limit, wait).await;
     match reached {
-        Ok(Ok(state)) => ready_result(&state, host_id)
-            .unwrap_or_else(|| Err(ConnectorError::Disconnected(host_id.to_owned()))),
-        _ => Err(ConnectorError::Disconnected(host_id.to_owned())),
+        Ok(Ok(state)) => ready_result(&state, hub_id)
+            .unwrap_or_else(|| Err(ConnectorError::Disconnected(hub_id.to_owned()))),
+        _ => Err(ConnectorError::Disconnected(hub_id.to_owned())),
     }
 }
 
-fn ready_result(state: &ConnectionState, host_id: &str) -> Option<Result<(), ConnectorError>> {
+fn ready_result(state: &ConnectionState, hub_id: &str) -> Option<Result<(), ConnectorError>> {
     match state {
         ConnectionState::Connected { .. } => Some(Ok(())),
         ConnectionState::Disconnected => {
-            Some(Err(ConnectorError::Disconnected(host_id.to_owned())))
+            Some(Err(ConnectorError::Disconnected(hub_id.to_owned())))
         }
         _ => None,
     }
 }
 
 #[async_trait]
-impl HostConnector for HostPool {
-    async fn connect(&self, config: HostConfig) -> Result<(), ConnectorError> {
-        self.stop_host(&config.host_id).await;
+impl HubConnector for HubPool {
+    async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError> {
+        self.stop_host(&config.hub_id).await;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Connecting);
         let (rpc_tx, rpc_rx) = mpsc::channel(64);
-        let args = LinkArgs {
+        let args = ConnArgs {
             config: config.clone(),
             transport: Arc::clone(&self.transport),
             events_tx: self.events_tx.clone(),
             timing: self.timing,
         };
-        let join = spawn_link(args, state_tx, rpc_rx, cancel_rx);
-        lock(&self.hosts).insert(
-            config.host_id,
-            HostSlot {
+        let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx);
+        lock(&self.hubs).insert(
+            config.hub_id,
+            HubSlot {
                 cancel_tx,
                 state_rx,
                 rpc_tx,
@@ -132,42 +132,42 @@ impl HostConnector for HostPool {
         Ok(())
     }
 
-    async fn disconnect(&self, host_id: &str) -> Result<(), ConnectorError> {
-        if self.stop_host(host_id).await {
+    async fn disconnect(&self, hub_id: &str) -> Result<(), ConnectorError> {
+        if self.stop_host(hub_id).await {
             Ok(())
         } else {
-            Err(ConnectorError::HostNotFound(host_id.to_owned()))
+            Err(ConnectorError::HubNotFound(hub_id.to_owned()))
         }
     }
 
-    async fn state(&self, host_id: &str) -> Option<ConnectionState> {
-        lock(&self.hosts)
-            .get(host_id)
+    async fn state(&self, hub_id: &str) -> Option<ConnectionState> {
+        lock(&self.hubs)
+            .get(hub_id)
             .map(|slot| slot.state_rx.borrow().clone())
     }
 
-    async fn send_command(&self, host_id: &str, command: Command) -> Result<Reply, ConnectorError> {
+    async fn send_command(&self, hub_id: &str, command: Command) -> Result<Reply, ConnectorError> {
         let (rpc_tx, mut state_rx) = {
-            let hosts = lock(&self.hosts);
-            let slot = hosts
-                .get(host_id)
-                .ok_or_else(|| ConnectorError::HostNotFound(host_id.to_owned()))?;
+            let hubs = lock(&self.hubs);
+            let slot = hubs
+                .get(hub_id)
+                .ok_or_else(|| ConnectorError::HubNotFound(hub_id.to_owned()))?;
             (slot.rpc_tx.clone(), slot.state_rx.clone())
         };
-        wait_ready(&mut state_rx, host_id, self.timing.connect_wait).await?;
+        wait_ready(&mut state_rx, hub_id, self.timing.connect_wait).await?;
         let (reply_tx, reply_rx) = oneshot::channel();
         rpc_tx
             .send(PendingRpc { command, reply_tx })
             .await
-            .map_err(|_| ConnectorError::Disconnected(host_id.to_owned()))?;
+            .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
         match tokio::time::timeout(self.timing.request_timeout, reply_rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ConnectorError::Disconnected(host_id.to_owned())),
-            Err(_) => Err(ConnectorError::Timeout(host_id.to_owned())),
+            Ok(Err(_)) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
+            Err(_) => Err(ConnectorError::Timeout(hub_id.to_owned())),
         }
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
+    fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events_tx.subscribe()
     }
 }
@@ -186,10 +186,10 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::traits::HostEvent;
+    use crate::traits::HubEvent;
 
-    fn fast_timing() -> LinkTiming {
-        LinkTiming {
+    fn fast_timing() -> ConnTiming {
+        ConnTiming {
             heartbeat_interval: Duration::from_millis(30),
             heartbeat_timeout: Duration::from_millis(300),
             request_timeout: Duration::from_secs(2),
@@ -240,7 +240,7 @@ mod tests {
         serde_json::from_slice(&bytes).expect("解码客户端帧")
     }
 
-    async fn next_event(rx: &mut broadcast::Receiver<HostEvent>) -> HostEvent {
+    async fn next_event(rx: &mut broadcast::Receiver<HubEvent>) -> HubEvent {
         loop {
             match rx.recv().await {
                 Ok(event) => return event,
@@ -428,16 +428,16 @@ mod tests {
             }
         });
 
-        let pool = Arc::new(HostPool::with_timing(transport, fast_timing()));
+        let pool = Arc::new(HubPool::with_timing(transport, fast_timing()));
         let mut events = pool.subscribe();
         let missing = pool
             .send_command("missing", Command::Ping)
             .await
-            .expect_err("未知主机");
-        assert!(matches!(missing, ConnectorError::HostNotFound(_)));
+            .expect_err("未知 Hub");
+        assert!(matches!(missing, ConnectorError::HubNotFound(_)));
 
-        pool.connect(HostConfig {
-            host_id: "h1".into(),
+        pool.connect(HubConfig {
+            hub_id: "h1".into(),
             name: "本机".into(),
             lan_urls: vec![dead_url, url],
             relay_url: None,
@@ -471,20 +471,20 @@ mod tests {
             let mut state_changes_during_events = 0usize;
             loop {
                 match next_event(&mut events).await {
-                    HostEvent::Envelope { envelope, .. } => {
+                    HubEvent::Envelope { envelope, .. } => {
                         seqs.push(envelope.seq);
                         if envelope.seq == 3 {
                             return (seqs, state_changes_during_events);
                         }
                     }
-                    HostEvent::StateChanged {
+                    HubEvent::StateChanged {
                         state: ConnectionState::Connected { latency_ms: None, .. },
                         ..
                     } => {
                         // 仅首次握手后允许一次 latency_ms=None 的 Connected，事件本身不应重复触发。
                         state_changes_during_events += 1;
                     }
-                    HostEvent::StateChanged { .. } => {}
+                    HubEvent::StateChanged { .. } => {}
                 }
             }
         })
@@ -526,7 +526,7 @@ mod tests {
         let replay = timeout(Duration::from_secs(2), async {
             let mut seqs = Vec::new();
             loop {
-                if let HostEvent::Envelope { envelope, .. } = next_event(&mut events).await {
+                if let HubEvent::Envelope { envelope, .. } = next_event(&mut events).await {
                     seqs.push(envelope.seq);
                     if envelope.seq == 4 {
                         return seqs;
@@ -583,10 +583,10 @@ mod tests {
             }
         });
 
-        let pool = HostPool::with_timing(transport, fast_timing());
+        let pool = HubPool::with_timing(transport, fast_timing());
         let mut events = pool.subscribe();
-        pool.connect(HostConfig {
-            host_id: "h2".into(),
+        pool.connect(HubConfig {
+            hub_id: "h2".into(),
             name: "远端".into(),
             lan_urls: vec![url],
             relay_url: None,
@@ -597,7 +597,7 @@ mod tests {
 
         timeout(Duration::from_secs(2), async {
             loop {
-                if let HostEvent::StateChanged {
+                if let HubEvent::StateChanged {
                     state: ConnectionState::Disconnected,
                     ..
                 } = next_event(&mut events).await
@@ -618,7 +618,7 @@ mod tests {
             .expect("接入计数");
         let again = timeout(Duration::from_millis(400), count_rx.recv()).await;
         assert!(again.is_err(), "鉴权失败后不应重连");
-        let err = pool.disconnect("missing").await.expect_err("未知主机");
-        assert!(matches!(err, ConnectorError::HostNotFound(_)));
+        let err = pool.disconnect("missing").await.expect_err("未知 Hub");
+        assert!(matches!(err, ConnectorError::HubNotFound(_)));
     }
 }

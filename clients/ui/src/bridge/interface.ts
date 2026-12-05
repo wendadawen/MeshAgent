@@ -5,17 +5,17 @@
 
 import type { Command, EventEnvelope, Reply, ServerInfo } from "../protocol";
 
-/** 单台主机的连接目标配置。 */
-export interface HostTarget {
-  hostId: string;
+/** 单个 Hub 的连接目标。 */
+export interface HubTarget {
+  hubId: string;
   name: string;
   lanUrls: string[];
   relayUrl?: string | null;
   token?: string | null;
 }
 
-/** 主机连接状态快照。 */
-export type HostConnectionState =
+/** Hub 连接状态快照。 */
+export type HubConnectionState =
   | { state: "disconnected" }
   | { state: "connecting" }
   | {
@@ -28,8 +28,8 @@ export type HostConnectionState =
 
 /** 桥接层推送给状态层的统一事件。 */
 export type BridgeEvent =
-  | { kind: "state_changed"; hostId: string; connection: HostConnectionState }
-  | { kind: "envelope"; hostId: string; envelope: EventEnvelope };
+  | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
+  | { kind: "envelope"; hubId: string; envelope: EventEnvelope };
 
 /** 本机后台守护进程状态（仅桌面端支持启停）。 */
 export interface LocalDaemonStatus {
@@ -48,20 +48,20 @@ export interface BridgeCapabilities {
 /** 前端唯一允许调用的通信契约。 */
 export interface ClientBridge {
   readonly capabilities: BridgeCapabilities;
-  /** 连接指定主机（若已存在同 hostId 连接则更新重连）。 */
-  connect(target: HostTarget): Promise<void>;
-  /** 断开指定主机。 */
-  disconnect(hostId: string): Promise<void>;
-  /** 查询指定主机当前连接状态。 */
-  getHostState(hostId: string): Promise<HostConnectionState>;
-  /** 向指定主机发送强类型 RPC 指令并获取强类型返回。 */
-  invoke(hostId: string, command: Command): Promise<Reply>;
-  /** 订阅所有主机的连接状态变化与实时事件流，返回取消订阅函数。 */
+  /** 连接指定 Hub（若已存在同 hubId 连接则更新重连）。 */
+  connect(target: HubTarget): Promise<void>;
+  /** 断开指定 Hub。 */
+  disconnect(hubId: string): Promise<void>;
+  /** 查询指定 Hub 当前连接状态。 */
+  getHubState(hubId: string): Promise<HubConnectionState>;
+  /** 向指定 Hub 发送强类型 RPC 指令并获取强类型返回。 */
+  invoke(hubId: string, command: Command): Promise<Reply>;
+  /** 订阅所有 Hub 的连接状态变化与实时事件流，返回取消订阅函数。 */
   subscribe(listener: (event: BridgeEvent) => void): () => void;
   /** 查询本机后台状态（移动端与网页端返回 supported: false）。 */
   localDaemonStatus(): Promise<LocalDaemonStatus>;
   /** 一键启动并连接本机后台服务（仅桌面端可用）。 */
-  startLocalDaemon(): Promise<HostTarget>;
+  startLocalDaemon(): Promise<HubTarget>;
   /** 停止本机后台服务（仅桌面端可用）。 */
   stopLocalDaemon(): Promise<void>;
 }

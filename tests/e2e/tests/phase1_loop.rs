@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionState, ConnectorError, HostConfig, HostConnector, HostEvent, HostPool,
+    ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubPool,
 };
 use mesh_protocol::{
     ApprovalDecision, Command, DeviceLevel, Event, EventEnvelope, PAIRING_PREFIX, PermissionMode,
@@ -133,7 +133,7 @@ fn server_config(data_dir: &Path) -> ServerConfig {
 
 /// 在超时内读取下一条满足谓词的事件信封。
 async fn wait_for_event<F>(
-    rx: &mut broadcast::Receiver<HostEvent>,
+    rx: &mut broadcast::Receiver<HubEvent>,
     timeout_after: Duration,
     mut predicate: F,
 ) -> Result<EventEnvelope, String>
@@ -147,7 +147,7 @@ where
             return Err("等待事件超时".into());
         }
         match timeout(remaining, rx.recv()).await {
-            Ok(Ok(HostEvent::Envelope { envelope, .. })) if predicate(&envelope) => {
+            Ok(Ok(HubEvent::Envelope { envelope, .. })) if predicate(&envelope) => {
                 return Ok(envelope);
             }
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
@@ -160,58 +160,58 @@ where
 async fn connect(
     ws_url: &str,
     token: Option<&str>,
-    host_id: &str,
-) -> Result<(HostPool, broadcast::Receiver<HostEvent>), String> {
+    hub_id: &str,
+) -> Result<(HubPool, broadcast::Receiver<HubEvent>), String> {
     let transport: Arc<dyn Transport> = Arc::new(LanTransport::new());
-    let pool = HostPool::new(transport);
+    let pool = HubPool::new(transport);
     let mut events = pool.subscribe();
-    pool.connect(HostConfig {
-        host_id: host_id.to_owned(),
-        name: host_id.to_owned(),
+    pool.connect(HubConfig {
+        hub_id: hub_id.to_owned(),
+        name: hub_id.to_owned(),
         lan_urls: vec![ws_url.to_owned()],
         relay_url: None,
         token: token.map(ToOwned::to_owned),
     })
     .await
-    .map_err(|err| format!("连接 {host_id} 失败: {err}"))?;
-    wait_connected(&pool, host_id, &mut events).await?;
+    .map_err(|err| format!("连接 {hub_id} 失败: {err}"))?;
+    wait_connected(&pool, hub_id, &mut events).await?;
     Ok((pool, events))
 }
 
 async fn wait_connected(
-    pool: &HostPool,
-    host_id: &str,
-    events: &mut broadcast::Receiver<HostEvent>,
+    pool: &HubPool,
+    hub_id: &str,
+    events: &mut broadcast::Receiver<HubEvent>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
         if matches!(
-            pool.state(host_id).await,
+            pool.state(hub_id).await,
             Some(ConnectionState::Connected { .. })
         ) {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(format!("连接 {host_id} 超时"));
+            return Err(format!("连接 {hub_id} 超时"));
         }
         match timeout(remaining, events.recv()).await {
-            Ok(Ok(HostEvent::StateChanged { host_id: id, state })) if id == host_id => {
+            Ok(Ok(HubEvent::StateChanged { hub_id: id, state })) if id == hub_id => {
                 match state {
                     ConnectionState::Connected { .. } => return Ok(()),
-                    ConnectionState::Disconnected => return Err(format!("连接 {host_id} 已断开")),
+                    ConnectionState::Disconnected => return Err(format!("连接 {hub_id} 已断开")),
                     ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => {}
                 }
             }
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
             Ok(Err(broadcast::error::RecvError::Closed)) => return Err("连接事件通道已关闭".into()),
-            Err(_) => return Err(format!("连接 {host_id} 超时")),
+            Err(_) => return Err(format!("连接 {hub_id} 超时")),
         }
     }
 }
 
-async fn rpc(pool: &HostPool, host_id: &str, command: Command) -> Result<Reply, String> {
-    pool.send_command(host_id, command)
+async fn rpc(pool: &HubPool, hub_id: &str, command: Command) -> Result<Reply, String> {
+    pool.send_command(hub_id, command)
         .await
         .map_err(|err| format!("指令失败: {err}"))
 }
@@ -246,15 +246,15 @@ fn expect_events(reply: Reply) -> Result<EventPage, String> {
 }
 
 async fn send_text(
-    pool: &HostPool,
-    host_id: &str,
+    pool: &HubPool,
+    hub_id: &str,
     session_id: &str,
     text: &str,
     steer: bool,
 ) -> Result<(bool, Option<String>), String> {
     let reply = rpc(
         pool,
-        host_id,
+        hub_id,
         Command::SendMessage {
             session_id: session_id.to_owned(),
             text: text.to_owned(),
@@ -266,10 +266,10 @@ async fn send_text(
     message_accepted(reply)
 }
 
-async fn create_session(pool: &HostPool, host_id: &str, cwd: &Path) -> Result<String, String> {
+async fn create_session(pool: &HubPool, hub_id: &str, cwd: &Path) -> Result<String, String> {
     let reply = rpc(
         pool,
-        host_id,
+        hub_id,
         Command::CreateSession {
             provider: ProviderKind::Mock,
             model: None,
@@ -302,7 +302,7 @@ fn is_turn_finished(env: &EventEnvelope, session_id: &str) -> bool {
 }
 
 async fn next_relevant(
-    rx: &mut broadcast::Receiver<HostEvent>,
+    rx: &mut broadcast::Receiver<HubEvent>,
     deadline: Instant,
     session_id: &str,
 ) -> Result<EventEnvelope, String> {
@@ -317,7 +317,7 @@ async fn next_relevant(
 }
 
 async fn collect_own_turn(
-    rx: &mut broadcast::Receiver<HostEvent>,
+    rx: &mut broadcast::Receiver<HubEvent>,
     session_id: &str,
     text: &str,
     timeout_after: Duration,
@@ -353,7 +353,7 @@ async fn collect_own_turn(
 }
 
 async fn wait_turn_started(
-    rx: &mut broadcast::Receiver<HostEvent>,
+    rx: &mut broadcast::Receiver<HubEvent>,
     session_id: &str,
     text: &str,
     timeout_after: Duration,
@@ -504,17 +504,17 @@ fn queue_without(env: &EventEnvelope, session_id: &str, queue_id: &str) -> bool 
         && matches!(&env.event, Event::QueueUpdated { queue } if queue.iter().all(|item| item.id != queue_id))
 }
 
-async fn verify_baseline(pool: &HostPool, host_id: &str) -> Result<(), String> {
-    match rpc(pool, host_id, Command::Ping).await? {
+async fn verify_baseline(pool: &HubPool, hub_id: &str) -> Result<(), String> {
+    match rpc(pool, hub_id, Command::Ping).await? {
         Reply::Pong { .. } => {}
         other => return Err(format!("Ping 失败: {other:?}")),
     }
-    match rpc(pool, host_id, Command::ServerInfo).await? {
+    match rpc(pool, hub_id, Command::ServerInfo).await? {
         Reply::ServerInfo(info) if info.name == "e2e-mac" && !info.node_id.is_empty() => {}
         Reply::ServerInfo(info) => return Err(format!("节点信息不正确: {info:?}")),
         other => return Err(format!("ServerInfo 失败: {other:?}")),
     }
-    match rpc(pool, host_id, Command::ListProviders).await? {
+    match rpc(pool, hub_id, Command::ListProviders).await? {
         Reply::Providers { providers } => {
             let Some(mock) = providers
                 .iter()
@@ -530,7 +530,7 @@ async fn verify_baseline(pool: &HostPool, host_id: &str) -> Result<(), String> {
         }
         other => return Err(format!("ListProviders 失败: {other:?}")),
     }
-    match rpc(pool, host_id, Command::ListDirs { path: None }).await? {
+    match rpc(pool, hub_id, Command::ListDirs { path: None }).await? {
         Reply::Dirs { current, .. } if !current.is_empty() => Ok(()),
         Reply::Dirs { .. } => Err("目录列表缺少当前路径".into()),
         other => Err(format!("ListDirs 失败: {other:?}")),
@@ -538,17 +538,17 @@ async fn verify_baseline(pool: &HostPool, host_id: &str) -> Result<(), String> {
 }
 
 async fn verify_queue_interrupt(
-    pool: &HostPool,
-    events: &mut broadcast::Receiver<HostEvent>,
-    host_id: &str,
+    pool: &HubPool,
+    events: &mut broadcast::Receiver<HubEvent>,
+    hub_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
-    let (queued, _) = send_text(pool, host_id, session_id, "[slow]", false).await?;
+    let (queued, _) = send_text(pool, hub_id, session_id, "[slow]", false).await?;
     if queued {
         return Err("空闲时 [slow] 不应排队".into());
     }
     wait_turn_started(events, session_id, "[slow]", EVENT_TIMEOUT).await?;
-    let (queued, queue_id) = send_text(pool, host_id, session_id, "请排队", false).await?;
+    let (queued, queue_id) = send_text(pool, hub_id, session_id, "请排队", false).await?;
     if !queued {
         return Err("执行中的普通消息应返回 queued=true".into());
     }
@@ -561,7 +561,7 @@ async fn verify_queue_interrupt(
     .await?;
     rpc(
         pool,
-        host_id,
+        hub_id,
         Command::CancelQueuedMessage {
             session_id: session_id.to_owned(),
             queue_id: queue_id.clone(),
@@ -574,7 +574,7 @@ async fn verify_queue_interrupt(
     .await?;
     rpc(
         pool,
-        host_id,
+        hub_id,
         Command::InterruptSession {
             session_id: session_id.to_owned(),
         },
@@ -589,21 +589,21 @@ async fn verify_queue_interrupt(
 }
 
 async fn verify_approval(
-    pool: &HostPool,
-    events: &mut broadcast::Receiver<HostEvent>,
-    host_id: &str,
+    pool: &HubPool,
+    events: &mut broadcast::Receiver<HubEvent>,
+    hub_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
     rpc(
         pool,
-        host_id,
+        hub_id,
         Command::SetSessionPermission {
             session_id: session_id.to_owned(),
             permission: PermissionMode::Ask,
         },
     )
     .await?;
-    let (queued, _) = send_text(pool, host_id, session_id, "[need_approval]", false).await?;
+    let (queued, _) = send_text(pool, hub_id, session_id, "[need_approval]", false).await?;
     if queued {
         return Err("空闲会话的审批消息不应排队".into());
     }
@@ -621,7 +621,7 @@ async fn verify_approval(
                 let id = request.id.clone();
                 rpc(
                     pool,
-                    host_id,
+                    hub_id,
                     Command::RespondApproval {
                         session_id: session_id.to_owned(),
                         approval_id: id.clone(),
@@ -656,14 +656,14 @@ async fn verify_approval(
 }
 
 async fn verify_daily(
-    pool: &HostPool,
-    events: &mut broadcast::Receiver<HostEvent>,
-    host_id: &str,
+    pool: &HubPool,
+    events: &mut broadcast::Receiver<HubEvent>,
+    hub_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
     rpc(
         pool,
-        host_id,
+        hub_id,
         Command::SetSessionModel {
             session_id: session_id.to_owned(),
             model: "mock-pro".into(),
@@ -672,7 +672,7 @@ async fn verify_daily(
         },
     )
     .await?;
-    let (queued, _) = send_text(pool, host_id, session_id, "探测模型", false).await?;
+    let (queued, _) = send_text(pool, hub_id, session_id, "探测模型", false).await?;
     if queued {
         return Err("切换模型后的消息不应排队".into());
     }
@@ -685,7 +685,7 @@ async fn verify_daily(
 
     rpc(
         pool,
-        host_id,
+        hub_id,
         Command::RenameSession {
             session_id: session_id.to_owned(),
             title: "e2e-renamed-marker".into(),
@@ -695,7 +695,7 @@ async fn verify_daily(
     let found = expect_sessions(
         rpc(
             pool,
-            host_id,
+            hub_id,
             Command::ListSessions {
                 include_archived: false,
                 query: Some("e2e-renamed-marker".into()),
@@ -711,7 +711,7 @@ async fn verify_daily(
 
     rpc(
         pool,
-        host_id,
+        hub_id,
         Command::CompactSession {
             session_id: session_id.to_owned(),
         },
@@ -719,7 +719,7 @@ async fn verify_daily(
     .await?;
     match rpc(
         pool,
-        host_id,
+        hub_id,
         Command::ListSlashCommands {
             session_id: session_id.to_owned(),
         },
@@ -734,7 +734,7 @@ async fn verify_daily(
 
     rpc(
         pool,
-        host_id,
+        hub_id,
         Command::ArchiveSession {
             session_id: session_id.to_owned(),
             archived: true,
@@ -744,7 +744,7 @@ async fn verify_daily(
     let active = expect_sessions(
         rpc(
             pool,
-            host_id,
+            hub_id,
             Command::ListSessions {
                 include_archived: false,
                 query: Some("e2e-renamed-marker".into()),
@@ -758,7 +758,7 @@ async fn verify_daily(
     let archived = expect_sessions(
         rpc(
             pool,
-            host_id,
+            hub_id,
             Command::ListSessions {
                 include_archived: true,
                 query: Some("e2e-renamed-marker".into()),
@@ -773,10 +773,10 @@ async fn verify_daily(
     }
 }
 
-async fn verify_pairing(admin: &HostPool, host_id: &str, ws_url: &str) -> Result<(), String> {
+async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(), String> {
     let (code, _) = match rpc(
         admin,
-        host_id,
+        hub_id,
         Command::CreatePairingCode {
             level: DeviceLevel::Write,
         },
@@ -844,7 +844,7 @@ async fn verify_pairing(admin: &HostPool, host_id: &str, ws_url: &str) -> Result
         .await
         .map_err(|err| format!("断开读写连接失败: {err}"))?;
 
-    let devices = match rpc(admin, host_id, Command::ListDevices).await? {
+    let devices = match rpc(admin, hub_id, Command::ListDevices).await? {
         Reply::Devices { devices } => devices,
         other => return Err(format!("ListDevices 失败: {other:?}")),
     };
@@ -853,13 +853,13 @@ async fn verify_pairing(admin: &HostPool, host_id: &str, ws_url: &str) -> Result
     }
     rpc(
         admin,
-        host_id,
+        hub_id,
         Command::RevokeDevice {
             device_id: device.id.clone(),
         },
     )
     .await?;
-    let devices = match rpc(admin, host_id, Command::ListDevices).await? {
+    let devices = match rpc(admin, hub_id, Command::ListDevices).await? {
         Reply::Devices { devices } => devices,
         other => return Err(format!("撤销后 ListDevices 失败: {other:?}")),
     };
@@ -897,8 +897,8 @@ async fn verify_lifecycle(running: &Running, cwd: &Path) -> Result<(), String> {
 }
 
 async fn finish_turn1(
-    pool: &HostPool,
-    events: &mut broadcast::Receiver<HostEvent>,
+    pool: &HubPool,
+    events: &mut broadcast::Receiver<HubEvent>,
     cwd: &Path,
 ) -> Result<(String, String, u64), String> {
     let session_id = create_session(pool, "e2e-admin", cwd).await?;

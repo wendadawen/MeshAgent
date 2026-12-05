@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 #[derive(Debug, Error)]
 pub enum ConnectorError {
     #[error("未找到该 Hub")]
-    HostNotFound(String),
+    HubNotFound(String),
     #[error("Hub 未连接")]
     Disconnected(String),
     #[error("鉴权失败: {0}")]
@@ -30,20 +30,20 @@ pub enum ConnectorError {
     Credential(String),
 }
 
-/// 单台远程或本机主机的连接配置。
+/// 单台 Hub 的连接配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostConfig {
-    pub host_id: String,
+pub struct HubConfig {
+    pub hub_id: String,
     pub name: String,
     /// 本机或局域网 WebSocket 地址列表（优先尝试）。
     pub lan_urls: Vec<String>,
     /// 远程 WSS 中继地址（第 2 阶段局域网不通时自动回退）。
     pub relay_url: Option<String>,
-    /// 已配对或本机管理令牌。
+    /// 配对换来的 Link 凭证。
     pub token: Option<String>,
 }
 
-/// 主机当前连接状态。
+/// Hub 当前连接状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ConnectionState {
@@ -60,73 +60,73 @@ pub enum ConnectionState {
     },
 }
 
-/// 连接引擎对外发出的事件（携带所属主机 ID）。
+/// 连接引擎对外发出的事件（携带所属 Hub 编号）。
 #[derive(Debug, Clone)]
-pub enum HostEvent {
-    /// 某主机连接状态变化。
+pub enum HubEvent {
+    /// 某个 Hub 的连接状态变化。
     StateChanged {
-        host_id: String,
+        hub_id: String,
         state: ConnectionState,
     },
     /// 收到带序号的实时事件（已按 `seq` 去重保证有序）。
     Envelope {
-        host_id: String,
+        hub_id: String,
         envelope: EventEnvelope,
     },
 }
 
-/// 主机连接池核心抽象接口。
+/// Hub 连接池核心抽象接口。
 #[async_trait]
-pub trait HostConnector: Send + Sync {
-    /// 注册并启动对某台主机的持久连接（含自动心跳与秒级重连）。
-    async fn connect(&self, config: HostConfig) -> Result<(), ConnectorError>;
-    /// 断开并移除指定主机。
-    async fn disconnect(&self, host_id: &str) -> Result<(), ConnectorError>;
-    /// 获取主机当前连接状态。
-    async fn state(&self, host_id: &str) -> Option<ConnectionState>;
-    /// 向指定主机发送强类型 RPC 指令并等待带超时的响应。
-    async fn send_command(&self, host_id: &str, command: Command) -> Result<Reply, ConnectorError>;
-    /// 订阅全部主机的实时事件与连接状态变更。
-    fn subscribe(&self) -> broadcast::Receiver<HostEvent>;
+pub trait HubConnector: Send + Sync {
+    /// 注册并启动对某个 Hub 的持久连接（含自动心跳与秒级重连）。
+    async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError>;
+    /// 断开并移除指定 Hub。
+    async fn disconnect(&self, hub_id: &str) -> Result<(), ConnectorError>;
+    /// 获取指定 Hub 当前连接状态。
+    async fn state(&self, hub_id: &str) -> Option<ConnectionState>;
+    /// 向指定 Hub 发送强类型 RPC 指令并等待带超时的响应。
+    async fn send_command(&self, hub_id: &str, command: Command) -> Result<Reply, ConnectorError>;
+    /// 订阅全部 Hub 的实时事件与连接状态变更。
+    fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
 }
 
 /// 平台凭据安全存储抽象（桌面钥匙串 / Android Keystore / 内存测试实现）。
 pub trait CredentialStore: Send + Sync {
-    fn save_token(&self, host_id: &str, token: &str) -> Result<(), ConnectorError>;
-    fn load_token(&self, host_id: &str) -> Result<Option<String>, ConnectorError>;
-    fn remove_token(&self, host_id: &str) -> Result<(), ConnectorError>;
+    fn save_token(&self, hub_id: &str, token: &str) -> Result<(), ConnectorError>;
+    fn load_token(&self, hub_id: &str) -> Result<Option<String>, ConnectorError>;
+    fn remove_token(&self, hub_id: &str) -> Result<(), ConnectorError>;
 }
 
-/// 内存凭据实现（供单元测试与 CLI 临时连接使用）。
+/// 内存凭据实现（供单元测试使用）。
 #[derive(Debug, Default)]
 pub struct MemoryCredentialStore {
     tokens: Mutex<HashMap<String, String>>,
 }
 
 impl CredentialStore for MemoryCredentialStore {
-    fn save_token(&self, host_id: &str, token: &str) -> Result<(), ConnectorError> {
+    fn save_token(&self, hub_id: &str, token: &str) -> Result<(), ConnectorError> {
         let mut guard = self
             .tokens
             .lock()
             .map_err(|_| ConnectorError::Credential("凭据锁异常".into()))?;
-        guard.insert(host_id.to_owned(), token.to_owned());
+        guard.insert(hub_id.to_owned(), token.to_owned());
         Ok(())
     }
 
-    fn load_token(&self, host_id: &str) -> Result<Option<String>, ConnectorError> {
+    fn load_token(&self, hub_id: &str) -> Result<Option<String>, ConnectorError> {
         let guard = self
             .tokens
             .lock()
             .map_err(|_| ConnectorError::Credential("凭据锁异常".into()))?;
-        Ok(guard.get(host_id).cloned())
+        Ok(guard.get(hub_id).cloned())
     }
 
-    fn remove_token(&self, host_id: &str) -> Result<(), ConnectorError> {
+    fn remove_token(&self, hub_id: &str) -> Result<(), ConnectorError> {
         let mut guard = self
             .tokens
             .lock()
             .map_err(|_| ConnectorError::Credential("凭据锁异常".into()))?;
-        guard.remove(host_id);
+        guard.remove(hub_id);
         Ok(())
     }
 }

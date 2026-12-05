@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { baseName, homePath } from "../../state/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
-import { messageOf } from "../../state/link";
+import { messageOf } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import styles from "./Dialogs.module.css";
 

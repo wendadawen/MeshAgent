@@ -1,10 +1,10 @@
 // 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、清空、自动标题）模拟四家 Agent。
 
 import type { Command, DeviceInfo, Event, EventEnvelope, HubSettings, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
-import type { BridgeEvent, ClientBridge, HostConnectionState } from "./interface";
+import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
 
-const HOST = "local";
+const HUB = "local";
 const SERVER = { node_id: "mock", name: "MacBook Pro", version: "0.1.0", platform: "macos" };
 
 interface Run {
@@ -29,7 +29,7 @@ export function createMockBridge(): ClientBridge {
     seq += 1;
     const envelope = { seq, ts: Date.now(), session_id: sid, event };
     history.push(envelope);
-    emit({ kind: "envelope", hostId: HOST, envelope });
+    emit({ kind: "envelope", hubId: HUB, envelope });
   };
   const find = (id: string) => sessions.find((s) => s.id === id);
   const patch = (id: string, partial: Partial<Session>) => {
@@ -38,7 +38,7 @@ export function createMockBridge(): ClientBridge {
     Object.assign(s, partial, { updated_at: Date.now() });
     push(id, { type: "session_updated", session: { ...s } });
   };
-  const state = (): HostConnectionState =>
+  const state = (): HubConnectionState =>
     connected ? { state: "connected", server: SERVER, latestSeq: seq, latencyMs: 6 } : { state: "disconnected" };
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -256,16 +256,16 @@ export function createMockBridge(): ClientBridge {
     capabilities: { canManageLocalDaemon: true, canNativeNotify: false },
     async connect() {
       connected = true;
-      emit({ kind: "state_changed", hostId: HOST, connection: state() });
+      emit({ kind: "state_changed", hubId: HUB, connection: state() });
     },
     async disconnect() {
       connected = false;
-      emit({ kind: "state_changed", hostId: HOST, connection: state() });
+      emit({ kind: "state_changed", hubId: HUB, connection: state() });
     },
-    async getHostState() {
+    async getHubState() {
       return state();
     },
-    async invoke(_hostId, command) {
+    async invoke(_hubId, command) {
       return answer(command);
     },
     subscribe(listener) {
@@ -279,12 +279,12 @@ export function createMockBridge(): ClientBridge {
     },
     async startLocalDaemon() {
       daemon = true;
-      return { hostId: HOST, name: SERVER.name, lanUrls: ["ws://127.0.0.1:39771/ws"], token: "mock" };
+      return { hubId: HUB, name: SERVER.name, lanUrls: ["ws://127.0.0.1:39771/ws"], token: "mock" };
     },
     async stopLocalDaemon() {
       daemon = false;
       connected = false;
-      emit({ kind: "state_changed", hostId: HOST, connection: state() });
+      emit({ kind: "state_changed", hubId: HUB, connection: state() });
     },
   };
 }

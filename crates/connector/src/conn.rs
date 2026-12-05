@@ -1,4 +1,4 @@
-//! 单主机长连接：局域网优先、强心跳、退避重连与 `since_seq` 续传。
+//! 单条 Hub 长连接：局域网优先、强心跳、退避重连与 `since_seq` 续传。
 
 mod session;
 
@@ -9,7 +9,7 @@ use mesh_transport::Transport;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::traits::{ConnectionState, ConnectorError, HostConfig, HostEvent};
+use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
 /// 默认心跳发送间隔。超过该间隔仍未收到回包则视为假死。
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -18,7 +18,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 可注入的时序参数。生产环境走默认值，测试可缩短等待。
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LinkTiming {
+pub(crate) struct ConnTiming {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
     pub request_timeout: Duration,
@@ -28,7 +28,7 @@ pub(crate) struct LinkTiming {
     pub backoff_max: Duration,
 }
 
-impl Default for LinkTiming {
+impl Default for ConnTiming {
     fn default() -> Self {
         Self {
             heartbeat_interval: HEARTBEAT_INTERVAL,
@@ -48,11 +48,11 @@ pub(crate) struct PendingRpc {
     pub reply_tx: oneshot::Sender<Result<Reply, ConnectorError>>,
 }
 
-pub(crate) struct LinkArgs {
-    pub config: HostConfig,
+pub(crate) struct ConnArgs {
+    pub config: HubConfig,
     pub transport: std::sync::Arc<dyn Transport>,
-    pub events_tx: broadcast::Sender<HostEvent>,
-    pub timing: LinkTiming,
+    pub events_tx: broadcast::Sender<HubEvent>,
+    pub timing: ConnTiming,
 }
 
 enum SessionEnd {
@@ -61,8 +61,8 @@ enum SessionEnd {
     Lost(String),
 }
 
-struct LinkMachine {
-    args: LinkArgs,
+struct ConnMachine {
+    args: ConnArgs,
     state_tx: watch::Sender<ConnectionState>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
@@ -74,15 +74,15 @@ struct LinkMachine {
     backoff: Duration,
 }
 
-pub(crate) fn spawn_link(
-    args: LinkArgs,
+pub(crate) fn spawn_conn(
+    args: ConnArgs,
     state_tx: watch::Sender<ConnectionState>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     let backoff = args.timing.backoff_initial;
     tokio::spawn(async move {
-        let mut machine = LinkMachine {
+        let mut machine = ConnMachine {
             args,
             state_tx,
             rpc_rx,
@@ -96,7 +96,7 @@ pub(crate) fn spawn_link(
     })
 }
 
-impl LinkMachine {
+impl ConnMachine {
     async fn run(&mut self) {
         loop {
             if *self.cancel_rx.borrow() {
@@ -108,7 +108,7 @@ impl LinkMachine {
             match self.run_session().await {
                 SessionEnd::Cancelled => break,
                 SessionEnd::Auth(message) => {
-                    tracing::debug!(host = %self.args.config.host_id, %message, "鉴权失败，停止重连");
+                    tracing::debug!(host = %self.args.config.hub_id, %message, "鉴权失败，停止重连");
                     break;
                 }
                 SessionEnd::Lost(message) => {
@@ -130,18 +130,18 @@ impl LinkMachine {
 
     fn publish(&self, state: ConnectionState) {
         let _ = self.state_tx.send(state.clone());
-        let _ = self.args.events_tx.send(HostEvent::StateChanged {
-            host_id: self.args.config.host_id.clone(),
+        let _ = self.args.events_tx.send(HubEvent::StateChanged {
+            hub_id: self.args.config.hub_id.clone(),
             state,
         });
     }
 
     fn fail_queued(&mut self) {
-        let host_id = self.args.config.host_id.clone();
+        let hub_id = self.args.config.hub_id.clone();
         while let Ok(rpc) = self.rpc_rx.try_recv() {
             let _ = rpc
                 .reply_tx
-                .send(Err(ConnectorError::Disconnected(host_id.clone())));
+                .send(Err(ConnectorError::Disconnected(hub_id.clone())));
         }
     }
 

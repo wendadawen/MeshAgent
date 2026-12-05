@@ -6,7 +6,7 @@ import { IconButton } from "../../components/controls";
 import { refreshDevices } from "../../state/hubActions";
 import { setNarrowView } from "../../state/ui";
 import { AgentDetail, AgentsPage } from "./AgentPages";
-import { HostPage, LinksPage, NetworkPage } from "./HubPages";
+import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
 import { AboutPage, McpPage, UsagePage } from "./MorePages";
 import styles from "./Settings.module.css";
@@ -62,7 +62,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
       case "hubs":
         return <HubsPage />;
       case "host":
-        return <HostPage />;
+        return <HubServicePage />;
       case "links":
         return <LinksPage />;
       case "network":

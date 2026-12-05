@@ -7,7 +7,7 @@ import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays
 import { answer, decide, selectSession } from "../../state/actions";
 import { relAgo } from "../../state/format";
 import { loadPending } from "../../state/hubActions";
-import { messageOf } from "../../state/link";
+import { messageOf } from "../../state/connection";
 import { toast, useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
