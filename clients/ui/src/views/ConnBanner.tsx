@@ -1,12 +1,28 @@
-// 断线横幅：与 Hub 断开后显示重连进度。
+// 连接横幅：本机 Hub 服务停止时提供启动入口，断线时显示重连进度。
 
 import { Icon } from "../components/Icon";
+import { Button } from "../components/controls";
+import { toggleDaemon } from "../state/hubActions";
 import { useMesh } from "../state/store";
 import styles from "./ConnBanner.module.css";
 
 export function ConnBanner() {
   const connection = useMesh((s) => s.connection);
   const hubName = useMesh((s) => s.hubName);
+  const daemon = useMesh((s) => s.daemon);
+  const busy = useMesh((s) => s.daemonBusy);
+  if (busy || connection.state === "connected" || connection.state === "connecting") return null;
+  if (daemon.supported && !daemon.running) {
+    return (
+      <div className={styles.conn}>
+        <Icon name="power" size={13} />
+        Hub 服务已停止
+        <Button size="xs" variant="primary" onClick={() => void toggleDaemon()}>
+          启动
+        </Button>
+      </div>
+    );
+  }
   if (connection.state !== "reconnecting") return null;
   return (
     <div className={styles.conn}>

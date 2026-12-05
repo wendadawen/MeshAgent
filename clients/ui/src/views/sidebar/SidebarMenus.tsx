@@ -18,21 +18,23 @@ export function HubMenu() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const connection = useMesh((s) => s.connection);
-  const hubName = useMesh((s) => s.hubName);
-  const daemonRunning = useMesh((s) => s.daemon.running);
+  const name = useMesh((s) => s.hubName);
+  const daemon = useMesh((s) => s.daemon);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
 
-  const tone: DotTone = connection.state === "connected" ? "online" : connection.state === "disconnected" ? "offline" : "warn";
-  const name = connection.state === "connected" ? connection.server.name : connection.state === "disconnected" && !daemonRunning ? "Hub 服务已停止" : hubName;
+  const stopped = connection.state !== "connected" && daemon.supported && !daemon.running;
+  const tone: DotTone = connection.state === "connected" ? "online" : stopped || connection.state === "disconnected" ? "offline" : "warn";
   const meta =
     connection.state === "connected"
       ? connection.latencyMs !== null
         ? `局域网 · ${connection.latencyMs}ms`
         : "局域网"
-      : connection.state === "reconnecting"
-        ? `重连第 ${connection.attempt} 次`
-        : "离线";
+      : stopped
+        ? "已停止"
+        : connection.state === "reconnecting"
+          ? `重连第 ${connection.attempt} 次`
+          : "离线";
 
   return (
     <div className={styles.anchor} ref={ref}>
