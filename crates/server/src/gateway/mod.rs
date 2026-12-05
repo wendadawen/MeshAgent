@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod router;
+pub(crate) mod settings;
 pub mod stream;
 
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use mesh_transport::{Listener, Transport, TransportError};
 use tokio::sync::oneshot;
 
 use crate::gateway::auth::AuthService;
+use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
 use crate::storage::Store;
 use crate::workspace::FileSystem;
@@ -32,8 +34,42 @@ pub(crate) struct AppState {
     pub providers: Arc<ProviderRegistry>,
     pub auth: Arc<AuthService>,
     pub store: Arc<dyn Store>,
+    pub settings: SettingsService,
+    pub discovery: Discovery,
     pub info: ServerInfo,
     pub lan_addrs: Vec<String>,
+}
+
+impl AppState {
+    /// 节点信息（名称以 Hub 设置中的当前值为准）。
+    pub async fn server_info(&self) -> ServerInfo {
+        ServerInfo {
+            name: self.settings.get().await.name,
+            ..self.info.clone()
+        }
+    }
+}
+
+/// 服务发现文件 `server.json`：桌面端据此找到并连接本机 Hub。
+pub(crate) struct Discovery {
+    path: PathBuf,
+    ws_url: String,
+    listen_addr: String,
+    node_id: String,
+    pid: u32,
+}
+
+impl Discovery {
+    pub(crate) async fn write(&self, name: &str) -> Result<(), ServerError> {
+        let value = serde_json::json!({
+            "ws_url": &self.ws_url,
+            "listen_addr": &self.listen_addr,
+            "node_id": &self.node_id,
+            "node_name": name,
+            "pid": self.pid,
+        });
+        write_atomic(&self.path, &value, self.pid).await
+    }
 }
 
 struct DiscoveryFile {
@@ -72,11 +108,15 @@ pub async fn serve(
         data_dir,
         node_name,
     } = config;
-    let auth = AuthService::open(Arc::clone(&store), &data_dir, &node_name).await?;
+    let auth = AuthService::open(Arc::clone(&store), &data_dir).await?;
     let local_token = auth.local_token().to_owned();
+    let settings = SettingsService::load(Arc::clone(&store), node_name)
+        .await
+        .map_err(|err| ServerError::Storage(err.to_string()))?;
+    let current = settings.get().await;
     let info = ServerInfo {
         node_id: auth.node_id().to_owned(),
-        name: node_name,
+        name: current.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         platform: std::env::consts::OS.to_owned(),
     };
@@ -87,26 +127,30 @@ pub async fn serve(
     let listen_addr = listener.local_addr();
     let ws_url = format!("ws://{listen_addr}/ws");
     let pid = std::process::id();
-    let discovery = serde_json::json!({
-        "ws_url": &ws_url,
-        "listen_addr": &listen_addr,
-        "node_id": &info.node_id,
-        "node_name": &info.name,
-        "pid": pid,
-    });
     let discovery_path = data_dir.join("server.json");
-    write_atomic(&discovery_path, &discovery, pid).await?;
+    let discovery = Discovery {
+        path: discovery_path.clone(),
+        ws_url: ws_url.clone(),
+        listen_addr: listen_addr.clone(),
+        node_id: info.node_id.clone(),
+        pid,
+    };
+    discovery.write(&current.name).await?;
 
+    let sessions = Arc::new(SessionManager::new(
+        Arc::clone(&store),
+        providers.clone(),
+        data_dir,
+    ));
+    sessions.set_idle_minutes(current.idle_minutes);
     let state = Arc::new(AppState {
-        sessions: Arc::new(SessionManager::new(
-            Arc::clone(&store),
-            providers.clone(),
-            data_dir,
-        )),
+        sessions,
         fs,
         providers,
         auth: Arc::new(auth),
         store,
+        settings,
+        discovery,
         info: info.clone(),
         lan_addrs: vec![listen_addr.clone()],
     });

@@ -4,6 +4,7 @@ use mesh_protocol::{Command, ErrorPayload, Reply, RpcResult};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{self, AuthError, Principal};
+use crate::gateway::settings::{self, SettingsError};
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
 use crate::sessions::SessionError;
 use crate::storage::StoreError;
@@ -26,11 +27,20 @@ pub(crate) async fn dispatch(
         Command::Ping => ok(Reply::Pong {
             server_time: chrono::Utc::now().timestamp_millis(),
         }),
-        Command::ServerInfo => ok(Reply::ServerInfo(state.info.clone())),
+        Command::ServerInfo => ok(Reply::ServerInfo(state.server_info().await)),
+        Command::GetHubSettings => ok(Reply::HubSettings(state.settings.get().await)),
+        Command::UpdateHubSettings { name, idle_minutes } => {
+            match settings::apply(state, name, idle_minutes).await {
+                Ok(settings) => ok(Reply::HubSettings(settings)),
+                Err(SettingsError::Invalid(message)) => err("invalid_input", message),
+                Err(SettingsError::Storage(error)) => store_err(error),
+            }
+        }
         Command::CreatePairingCode { level } => {
+            let hub_name = state.settings.get().await.name;
             match state
                 .auth
-                .create_pairing_code(level, &state.lan_addrs)
+                .create_pairing_code(level, &hub_name, &state.lan_addrs)
                 .await
             {
                 Ok((code, expires_at)) => ok(Reply::PairingCode { code, expires_at }),

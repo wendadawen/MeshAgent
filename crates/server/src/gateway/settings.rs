@@ -1,0 +1,136 @@
+//! Hub 可调设置（名称、空闲休眠）：落盘到 meta 表，修改后即时生效。
+
+use std::sync::Arc;
+
+use mesh_protocol::HubSettings;
+use thiserror::Error;
+use tokio::sync::RwLock;
+
+use crate::gateway::AppState;
+use crate::sessions::DEFAULT_IDLE_MINUTES;
+use crate::storage::{Store, StoreError};
+
+const NAME_KEY: &str = "hub_name";
+const IDLE_KEY: &str = "idle_minutes";
+const NAME_MAX_CHARS: usize = 32;
+const IDLE_MAX_MINUTES: u32 = 24 * 60;
+
+#[derive(Debug, Error)]
+pub(crate) enum SettingsError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("存储读写失败: {0}")]
+    Storage(#[from] StoreError),
+}
+
+pub(crate) struct SettingsService {
+    store: Arc<dyn Store>,
+    current: RwLock<HubSettings>,
+}
+
+impl SettingsService {
+    /// 读取已保存的设置；从未改过名时沿用启动参数里的节点名。
+    pub async fn load(store: Arc<dyn Store>, default_name: String) -> Result<Self, StoreError> {
+        let name = store
+            .get_meta(NAME_KEY)
+            .await?
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(default_name);
+        let idle_minutes = store
+            .get_meta(IDLE_KEY)
+            .await?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_IDLE_MINUTES);
+        Ok(Self {
+            store,
+            current: RwLock::new(HubSettings { name, idle_minutes }),
+        })
+    }
+
+    pub async fn get(&self) -> HubSettings {
+        self.current.read().await.clone()
+    }
+
+    async fn update(
+        &self,
+        name: Option<String>,
+        idle_minutes: Option<u32>,
+    ) -> Result<HubSettings, SettingsError> {
+        let mut current = self.current.write().await;
+        let mut next = current.clone();
+        if let Some(name) = name {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
+                return Err(SettingsError::Invalid(format!(
+                    "名称需为 1–{NAME_MAX_CHARS} 个字符"
+                )));
+            }
+            next.name = name.to_owned();
+        }
+        if let Some(minutes) = idle_minutes {
+            if minutes > IDLE_MAX_MINUTES {
+                return Err(SettingsError::Invalid("空闲休眠最长 24 小时".into()));
+            }
+            next.idle_minutes = minutes;
+        }
+        self.store.set_meta(NAME_KEY, &next.name).await?;
+        self.store
+            .set_meta(IDLE_KEY, &next.idle_minutes.to_string())
+            .await?;
+        *current = next.clone();
+        Ok(next)
+    }
+}
+
+/// 保存修改并同步到会话层休眠阈值与服务发现文件。
+pub(crate) async fn apply(
+    state: &AppState,
+    name: Option<String>,
+    idle_minutes: Option<u32>,
+) -> Result<HubSettings, SettingsError> {
+    let renamed = name.is_some();
+    let settings = state.settings.update(name, idle_minutes).await?;
+    state.sessions.set_idle_minutes(settings.idle_minutes);
+    if renamed && let Err(err) = state.discovery.write(&settings.name).await {
+        tracing::warn!("改名后更新服务发现文件失败: {err}");
+    }
+    Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::SqliteStore;
+
+    #[tokio::test]
+    async fn persists_and_validates_hub_settings() -> Result<(), String> {
+        let store: Arc<dyn Store> = Arc::new(
+            SqliteStore::open_in_memory()
+                .await
+                .map_err(|err| err.to_string())?,
+        );
+        let service = SettingsService::load(Arc::clone(&store), "MacBook".into())
+            .await
+            .map_err(|err| err.to_string())?;
+        let initial = service.get().await;
+        assert_eq!(initial.name, "MacBook");
+        assert_eq!(initial.idle_minutes, DEFAULT_IDLE_MINUTES);
+
+        let updated = service
+            .update(Some("  工作站 ".into()), Some(0))
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(updated.name, "工作站");
+        assert_eq!(updated.idle_minutes, 0);
+
+        assert!(service.update(Some("   ".into()), None).await.is_err());
+        assert!(service.update(None, Some(IDLE_MAX_MINUTES + 1)).await.is_err());
+        assert_eq!(service.get().await, updated);
+
+        let reloaded = SettingsService::load(store, "MacBook".into())
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(reloaded.get().await, updated);
+        Ok(())
+    }
+}

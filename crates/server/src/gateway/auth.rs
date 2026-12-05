@@ -45,7 +45,6 @@ struct PendingCode {
 pub struct AuthService {
     store: Arc<dyn Store>,
     node_id: String,
-    node_name: String,
     local_token: String,
     pending: Mutex<VecDeque<PendingCode>>,
     revoked_tx: broadcast::Sender<String>,
@@ -53,11 +52,7 @@ pub struct AuthService {
 
 impl AuthService {
     /// 读取或创建 `node_id` 与 `<data_dir>/local.token`。
-    pub async fn open(
-        store: Arc<dyn Store>,
-        data_dir: &Path,
-        node_name: &str,
-    ) -> Result<Self, ServerError> {
+    pub async fn open(store: Arc<dyn Store>, data_dir: &Path) -> Result<Self, ServerError> {
         tokio::fs::create_dir_all(data_dir)
             .await
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
@@ -74,7 +69,6 @@ impl AuthService {
         Ok(Self {
             store,
             node_id,
-            node_name: node_name.to_owned(),
             local_token,
             pending: Mutex::new(VecDeque::new()),
             revoked_tx,
@@ -85,10 +79,6 @@ impl AuthService {
         &self.node_id
     }
 
-    pub fn node_name(&self) -> &str {
-        &self.node_name
-    }
-
     pub fn local_token(&self) -> &str {
         &self.local_token
     }
@@ -97,6 +87,7 @@ impl AuthService {
     pub async fn create_pairing_code(
         &self,
         level: DeviceLevel,
+        hub_name: &str,
         lan_addrs: &[String],
     ) -> Result<(String, i64), AuthError> {
         let now = now_secs();
@@ -110,7 +101,7 @@ impl AuthService {
         let payload = PairingPayload {
             version: 1,
             node_id: self.node_id.clone(),
-            name: self.node_name.clone(),
+            name: hub_name.to_owned(),
             lan_addrs: lan_addrs.to_vec(),
             relay_url: None,
             secret: secret.clone(),
@@ -245,9 +236,10 @@ pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPa
 
 fn min_level(command: &Command) -> DeviceLevel {
     match command {
-        Command::CreatePairingCode { .. } | Command::ListDevices | Command::RevokeDevice { .. } => {
-            DeviceLevel::Admin
-        }
+        Command::CreatePairingCode { .. }
+        | Command::ListDevices
+        | Command::RevokeDevice { .. }
+        | Command::UpdateHubSettings { .. } => DeviceLevel::Admin,
         Command::CreateSession { .. }
         | Command::SendMessage { .. }
         | Command::CancelQueuedMessage { .. }
@@ -262,6 +254,7 @@ fn min_level(command: &Command) -> DeviceLevel {
         | Command::ClearSession { .. }
         | Command::Ping
         | Command::ServerInfo
+        | Command::GetHubSettings
         | Command::RedeemPairingCode { .. }
         | Command::ListProviders
         | Command::ListDirs { .. }
@@ -347,7 +340,7 @@ mod tests {
                 .await
                 .map_err(|err| err.to_string())?,
         );
-        let auth = AuthService::open(Arc::clone(&store), &dir, "测试节点")
+        let auth = AuthService::open(Arc::clone(&store), &dir)
             .await
             .map_err(|err| err.to_string())?;
         Ok((store, auth, dir))
@@ -356,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn pairing_token_and_levels() -> Result<(), String> {
         let (store, auth, dir) = setup().await?;
-        let again = AuthService::open(Arc::clone(&store), &dir, "测试节点")
+        let again = AuthService::open(Arc::clone(&store), &dir)
             .await
             .map_err(|err| err.to_string())?;
         assert_eq!(again.node_id(), auth.node_id());
@@ -380,7 +373,7 @@ mod tests {
         assert_eq!(local.level, DeviceLevel::Admin);
 
         let (code, _) = auth
-            .create_pairing_code(DeviceLevel::Write, &["127.0.0.1:1".into()])
+            .create_pairing_code(DeviceLevel::Write, "测试节点", &["127.0.0.1:1".into()])
             .await
             .map_err(|err| err.to_string())?;
         let (device, token) = auth

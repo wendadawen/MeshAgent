@@ -7,4 +7,4 @@ mod pump;
 mod records;
 mod turn;
 
-pub use manager::{SessionDetail, SessionError, SessionManager};
+pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionError, SessionManager};

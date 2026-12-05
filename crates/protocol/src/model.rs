@@ -291,6 +291,16 @@ pub struct ServerInfo {
     pub platform: String,
 }
 
+/// Hub 可调设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HubSettings {
+    /// Hub 显示名称（侧栏、配对码与 Link 列表均使用）。
+    pub name: String,
+    /// 会话无活动多少分钟后释放常驻 CLI 进程；0 表示不休眠。
+    pub idle_minutes: u32,
+}
+
 /// 厂商账号与运行环境配置（第 3 期完善多账号与出口防护）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

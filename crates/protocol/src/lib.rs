@@ -13,9 +13,9 @@ pub use command::{Command, ErrorPayload, Reply, RpcResult};
 pub use event::{Event, EventEnvelope, NoticeLevel};
 pub use model::{
     AccountProfile, ApprovalDecision, ApprovalRequest, DecisionActor, DeviceInfo, DeviceLevel,
-    DirEntryInfo, ExternalMcpServer, ImageAttachment, ModelInfo, PermissionMode, ProviderInfo,
-    ProviderKind, QuestionOption, QuestionRequest, QueuedMessage, ServerInfo, Session,
-    SessionStatus, SlashCommand, TurnUsage,
+    DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, ModelInfo, PermissionMode,
+    ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage, ServerInfo,
+    Session, SessionStatus, SlashCommand, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -28,7 +28,7 @@ mod ts_export {
     use crate::{
         AccountProfile, ApprovalDecision, ApprovalRequest, ClientFrame, Command, DecisionActor,
         DeviceInfo, DeviceLevel, DirEntryInfo, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, ImageAttachment, ModelInfo, NoticeLevel, PairingPayload, PermissionMode,
+        ExternalMcpServer, HubSettings, ImageAttachment, ModelInfo, NoticeLevel, PairingPayload, PermissionMode,
         ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage, Reply,
         RpcResult, ServerFrame, ServerInfo, Session, SessionStatus, SlashCommand, TurnUsage,
     };
@@ -59,6 +59,7 @@ mod ts_export {
             DeviceLevel::export_all_to(&out_dir),
             DeviceInfo::export_all_to(&out_dir),
             ServerInfo::export_all_to(&out_dir),
+            HubSettings::export_all_to(&out_dir),
             AccountProfile::export_all_to(&out_dir),
             ExternalMcpServer::export_all_to(&out_dir),
             PairingPayload::export_all_to(&out_dir),
