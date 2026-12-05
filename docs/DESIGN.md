@@ -6,13 +6,15 @@
 
 ## 1. 统一命名与核心目标
 
-### 1.1 统一命名（全链路文档、界面、CLI 与通知一致）
+### 1.1 统一命名（全链路文档、界面、代码标识符与通知一致）
 
 | 名称 | 含义 |
 | --- | --- |
 | **Hub** | 运行 MeshAgent 服务、真正执行 Agent 的机器（Mac / Windows / Linux），可有多台 |
-| **Link** | 用于控制 Hub 的客户端（桌面端、手机 App、平板或命令行），需配对授权 |
+| **Link** | 用于控制 Hub 的客户端（桌面端、手机 App、平板），需配对授权；所有 Link 完全平等 |
 | **Hub 服务** | 运行在 Hub 上的常驻后台进程（`crates/server`） |
+
+代码中同样只用这两个词：表示 Hub 一律用 `hub`（不用 host），表示客户端一律用 `link`（不用 device），「一条网络连接」用 `conn`，不借用 link。
 
 ### 1.2 核心目标
 
@@ -47,7 +49,7 @@ MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 
 整个系统只有 **3 个运行体**：
 
-- **Hub 服务（`crates/server`）**：运行在 Hub 上的常驻无界面进程（Mac / Windows / Linux 通用）。直接管理各家 Agent 常驻热进程（支持 15 分钟空闲休眠与归档立即回收），按递增序号持久化事件流，对外承接 Link 指令，对内按需向父会话提供总控 MCP。
+- **Hub 服务（`crates/server`）**：运行在 Hub 上的常驻无界面进程（Mac / Windows / Linux 通用）。直接管理各家 Agent 常驻热进程（空闲休眠时长可调、默认 15 分钟，归档立即回收），按递增序号持久化事件流，对外承接 Link 指令，对内按需向父会话提供总控 MCP。
 - **Link 客户端（`clients/`）**：纯客户端。桌面端与手机 App 共享 100% React 界面与同一套 Rust 连接引擎，**桌面端与手机端功能保持一致**；未来无缝扩展 Windows / iOS / 网页端。
 - **国内中转（`wss-relay`）**：部署在自建国内服务器的极简单文件程序，仅在外出 4G/5G 时盲转端到端加密帧，不存业务数据、不可见明文。
 
@@ -77,9 +79,15 @@ MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 - **外部 MCP**：作为所有会话通用配置透传；浏览器控制等重型外围只通过外部 MCP 接入。
 
 ### 4.3 Hub / Link 连接、权限与多端体验
-- **Link 两级权限**：仅保留 **读写（`write`）** 与 **管理（`admin`）**（去掉只读）。Hub 级设置（Hub 服务、Link 授权、网络与代理、Agents 与账号、用量、外部 MCP）仅 `admin` 级 Link 可见可改。
+- **Link 完全平等**：与 Hub 同机的桌面端和手机等其它 Link 没有任何区别——都凭配对换来的凭证连接，都出现在 Hub 的 Link 列表里，都可被降级与踢下线；Hub 不存在「本机管理员」之类的特殊身份。
+- **Link 两级权限**：仅保留 **读写（`write`）** 与 **管理（`admin`）**（去掉只读）。Hub 级设置（Hub 服务、Link 授权、网络与代理、Agents 与账号、用量、外部 MCP）仅 `admin` 级 Link 可见可改。最后一个管理员 Link 不能被踢下线或降级，避免 Hub 失去管理者。
+- **首次配对**：Hub 还没有任何 Link 时，自动生成一次性管理员配对码，写入数据目录 `pairing.code`（仅本机用户可读）并打印到日志；同机桌面端读到后自动完成配对，配对成功即作废。这是「能接触到这台机器」带来的一次性信任起点，配对出的 Link 与其它 Link 完全相同。
+- **添加 Hub**：所有 Link 统一用配对码添加 Hub（码内含 Hub 编号、名称、地址与一次性密钥），Link 在本地保存 Hub 列表与凭证；配对码由任意管理员 Link 生成。
+- **Hub 启停**：任何管理员 Link 都能停止 Hub。Hub 停止后网络上无人监听，只能在 Hub 所在机器上启动（桌面端「启动」按钮、终端或系统服务）——这是机器层面的能力，不是 Link 特权；打开客户端不会自动启动 Hub。
+- **Link 名称**：默认取设备名，可在 Link 设置里修改，Hub 的 Link 列表按此显示。
 - **单 Hub 视图**：Link 一次只呈现当前所选 Hub 的会话、待处理与设置，切换 Hub 整体切换，不混合展示；Link 设置内可切换、新增与移除 Hub。
-- **稳连与补齐**：同 Wi-Fi 优先局域网直连，外出自动切国内自建 WSS 端到端加密中继（Noise 协议）；断线顶部显示重连进度条，重连后按 `since_seq` 自动补齐并提示补齐条数。
+- **稳连与补齐**：第 1 期仅本机明文 WebSocket（Hub 默认只监听 `127.0.0.1`）；第 2 期端到端加密（Noise 协议）完成后才开放同 Wi-Fi 局域网直连，外出自动切国内自建 WSS 中继。断线时状态栏显示重连进度，重连后按 `since_seq` 自动补齐并提示补齐条数。
+- **报错文案归属**：Hub 与连接层只返回错误码（必要时附参数），界面文案全部由前端编写；不认识的错误码显示通用提示并可展开原始说明；连接类错误（未连接、超时等）只体现在横幅与侧栏状态里，不弹提示。
 - **Link 本地状态**：未读蓝点、各会话输入草稿/待发图片、左右栏与输入框拖动尺寸均存在 Link 本地，不占 Hub 存储。
 - **多端能力一致**：手机 App 与桌面端功能完全对等，含右侧工作区（终端、网页、文件、提交图、后台进程）与 Hub 设置。
 
@@ -108,7 +116,7 @@ MeshAgent/
 │   │       ├── lib.rs                      # [接口 1] 统一导出全部协议类型
 │   │       ├── command.rs                  # Command 与 Reply
 │   │       ├── event.rs                    # EventEnvelope { seq, ts, event }
-│   │       ├── model.rs                    # 领域模型（Session/ModelInfo/ProviderInfo/Account/Device/Question/Image）
+│   │       ├── model.rs                    # 领域模型（Session/ModelInfo/ProviderInfo/Account/Link/Question/Image）
 │   │       └── pairing.rs                  # 一次性配对码编解码
 │   │
 │   ├── transport/                          # [1期] 仅依赖 protocol；Hub 与 Link 共用传输层
@@ -153,11 +161,9 @@ MeshAgent/
 │   │
 │   ├── connector/                          # [1期] 仅依赖 protocol + transport；Link 共享连接引擎
 │   │   └── src/
-│   │       ├── traits.rs                   # [接口 6] HostConnector / CredentialStore / Notifier
-│   │       ├── link.rs                     # 局域网优先切中继、强心跳、秒级重连、since_seq 补齐
-│   │       └── pool.rs                     # 多 Hub 连接池
-│   │
-│   └── cli/                                # [1期] 命令行 Link（仅依赖 protocol + connector）
+│   │       ├── traits.rs                   # [接口 6] HubConnector / CredentialStore / Notifier
+│   │       ├── conn.rs                     # 单条 Hub 连接：局域网优先切中继、强心跳、秒级重连、since_seq 补齐
+│   │       └── pool.rs                     # 多 Hub 连接池与配对
 │
 ├── clients/
 │   ├── ui/                                 # [1期] 100% 共享 React 界面（桌面与手机共用）
@@ -168,7 +174,7 @@ MeshAgent/
 │   │       ├── state/                      # 状态层（含本地未读/草稿/布局偏好）
 │   │       ├── components/                 # 纯展示组件（Icon / Button / Overlay / Markdown / ToolCard）
 │   │       └── views/                      # 页面组装（侧栏 / 对话 / 输入舱 / 设置 / 弹窗）
-│   ├── desktop/                            # [1期] Mac / Windows 原生壳（启停本机 Hub 服务 + 通知）
+│   ├── desktop/                            # [1期] Mac / Windows 原生壳（Hub 列表与凭证保存、启动同机 Hub、通知）
 │   └── mobile/                             # [2期] Android / iOS 原生壳（后台保活 + 通知，与桌面全功能一致）
 │
 ├── tests/                                  # [1期] 架构边界守卫（arch/）+ 真实进程 E2E（e2e/）
@@ -188,7 +194,7 @@ MeshAgent/
 | 3 | `crates/providers/src/traits.rs` | `SessionDriver` / `AccountProvider` / `CliInstaller` / `EgressResolver` | 厂商协议怪癖锁死在内部 |
 | 4 | `crates/server/src/storage/traits.rs` | `Store` / `BlobStore` | 业务层不直接写 SQL 或磁盘路径 |
 | 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` / `TerminalHost` | 本机项目操作与对话内核彻底隔离 |
-| 6 | `crates/connector/src/traits.rs` | `HostConnector` / `CredentialStore` / `Notifier` | 连接引擎与平台安全存储/通知解耦 |
+| 6 | `crates/connector/src/traits.rs` | `HubConnector` / `CredentialStore` / `Notifier` | 连接引擎与平台安全存储/通知解耦 |
 | 7 | `clients/ui/src/bridge/interface.ts` | `ClientBridge` | 界面层零原生 API 依赖，全端 100% 共用 |
 
 ---
@@ -204,9 +210,9 @@ MeshAgent/
 ## 8. 分阶段实施路线
 
 - **第 1 阶段：极简底座 + 4 家常驻 Agent + 桌面端完整闭环**
-  - 完成 7 大冻结接口、SQLite WAL、局域网直连与 `since_seq` 补齐、4 家主力 Agent 常驻驱动、热进程休眠与后台健壮性、以及按原型重做的 `clients/ui`（含无项目会话、模型族/推理强度/快速档、原文工具记录、回合页脚、图片发送与提问卡片）。
+  - 完成 7 大冻结接口、SQLite WAL、本机直连与 `since_seq` 补齐、Link 平等配对（首次配对码）、4 家主力 Agent 常驻驱动、热进程休眠与后台健壮性、以及按原型重做的 `clients/ui`（含无项目会话、模型族/推理强度/快速档、原文工具记录、回合页脚、图片发送与提问卡片）。
 - **第 2 阶段：远程加密中继 + Android App**
-  - 落地 `transport/{crypto,wss}` 与 `wss-relay`、Link 两级授权、全局待处理、`clients/mobile`（全功能一致 + 后台轻保活与系统通知）。
+  - 落地 `transport/{crypto,wss}` 与 `wss-relay`、开放局域网直连、多 Hub 切换、Link 降级、全局待处理、`clients/mobile`（全功能一致 + 后台轻保活与系统通知）。
 - **第 3 阶段：多账号隔离、中途换号与出口防护**
   - 落地 `AccountProvider`、账号级 `egress` 防国内直连与代理桥、多桶额度查询、会话中途无损换 Agent / 账号（全量原文直传 / `handoff.md`）。
 - **第 4 阶段：任意会话按编组调度子会话**
