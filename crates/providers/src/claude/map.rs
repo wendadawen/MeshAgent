@@ -2,8 +2,7 @@
 
 use std::collections::HashSet;
 
-use mesh_protocol::ExternalMcpServer;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::process::truncate_chars;
 use crate::traits::DriverEvent;
@@ -217,10 +216,7 @@ impl ClaudeTurnParser {
             .and_then(Value::as_str)
             .unwrap_or("tool")
             .to_string();
-        let input_summary = block
-            .get("input")
-            .map(summarize_input)
-            .unwrap_or_default();
+        let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
         vec![DriverEvent::ToolStarted {
             call_id,
             name,
@@ -229,32 +225,15 @@ impl ClaudeTurnParser {
     }
 }
 
-/// 将外部 MCP 配置编码为 Claude `--mcp-config` 接受的 JSON 字符串。
-pub(crate) fn encode_mcp_config(servers: &[ExternalMcpServer]) -> Option<String> {
-    if servers.is_empty() {
-        return None;
-    }
-    let mut map = serde_json::Map::new();
-    for server in servers {
-        let env: serde_json::Map<String, Value> = server
-            .env
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect();
-        map.insert(
-            server.name.clone(),
-            json!({
-                "command": server.command,
-                "args": server.args,
-                "env": env,
-            }),
-        );
-    }
-    serde_json::to_string(&json!({ "mcpServers": map })).ok()
-}
-
-fn summarize_input(input: &Value) -> String {
-    for key in ["command", "file_path", "path", "pattern", "query", "description"] {
+pub(crate) fn summarize_input(input: &Value) -> String {
+    for key in [
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "query",
+        "description",
+    ] {
         if let Some(text) = input
             .get(key)
             .and_then(Value::as_str)
@@ -303,6 +282,8 @@ fn total_usage_tokens(usage: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -327,7 +308,6 @@ mod tests {
         }));
         assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
 
-        // 已流式吐字后，汇总 assistant 文本不再重复发出。
         let (dup, _) = parser.push(&json!({
             "type": "assistant",
             "message": { "content": [{ "type": "text", "text": "你好" }] }

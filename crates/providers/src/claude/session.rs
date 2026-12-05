@@ -1,5 +1,6 @@
-//! Claude Code 常驻双向 `stream-json` 会话实现（复用 `stdio::ndjson`）。
+//! Claude Code 常驻双向 `stream-json` 会话实现（复用 `stdio::ndjson`，支持 Ask 交互审批与热切控制）。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,15 +10,20 @@ use mesh_protocol::{ApprovalDecision, ExternalMcpServer, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
+use uuid::Uuid;
 
-use crate::claude::map::{ClaudeTurnParser, encode_mcp_config};
+use crate::claude::control::{
+    build_control_error, build_control_request, build_permission_response, claude_permission_mode,
+    encode_mcp_config, parse_control_approval,
+};
+use crate::claude::map::ClaudeTurnParser;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec};
 
-struct LiveClaude {
+struct PendingApproval {
     channel: Arc<NdjsonChannel>,
-    model: String,
-    permission: PermissionMode,
+    request_id: String,
+    input: Value,
 }
 
 struct ClaudeState {
@@ -29,7 +35,8 @@ struct ClaudeState {
     external_id: Mutex<Option<String>>,
     model: Mutex<String>,
     permission: Mutex<PermissionMode>,
-    conn: Mutex<Option<Arc<LiveClaude>>>,
+    channel: Mutex<Option<Arc<NdjsonChannel>>>,
+    approvals: Mutex<HashMap<String, PendingApproval>>,
     parser: Mutex<ClaudeTurnParser>,
     turn_active: AtomicBool,
     cancelled: AtomicBool,
@@ -67,7 +74,8 @@ impl ClaudeSession {
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),
             permission: Mutex::new(spec.permission),
-            conn: Mutex::new(None),
+            channel: Mutex::new(None),
+            approvals: Mutex::new(HashMap::new()),
             parser: Mutex::new(ClaudeTurnParser::new(has_id)),
             turn_active: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -79,26 +87,19 @@ impl ClaudeSession {
 
 impl ClaudeState {
     async fn ensure_channel(self: &Arc<Self>) -> Result<Arc<NdjsonChannel>, ProviderError> {
-        let mut guard = self.conn.lock().await;
+        let mut guard = self.channel.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
-        let desired_model = self.model.lock().await.clone();
-        let desired_perm = *self.permission.lock().await;
-
         if let Some(existing) = guard.as_ref()
-            && !existing.channel.is_closed()
-            && existing.model == desired_model
-            && existing.permission == desired_perm
+            && !existing.is_closed()
         {
-            return Ok(Arc::clone(&existing.channel));
-        }
-
-        if let Some(old) = guard.take() {
-            old.channel.shutdown().await;
+            return Ok(Arc::clone(existing));
         }
 
         let saved_id = self.external_id.lock().await.clone();
+        let desired_model = self.model.lock().await.clone();
+        let desired_perm = *self.permission.lock().await;
         let args = build_claude_args(
             saved_id.as_deref(),
             &desired_model,
@@ -107,13 +108,18 @@ impl ClaudeState {
         );
         let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
         let channel = Arc::new(channel);
-        let live = Arc::new(LiveClaude {
-            channel: Arc::clone(&channel),
-            model: desired_model,
-            permission: desired_perm,
-        });
-        *guard = Some(live);
 
+        // 发起 SDK 控制协议握手，开启 host 权限审批回调、热切模型/权限与原生打断。
+        let init_frame = build_control_request(
+            &Uuid::new_v4().to_string(),
+            json!({ "subtype": "initialize" }),
+        );
+        if let Err(err) = channel.send(&init_frame).await {
+            channel.shutdown().await;
+            return Err(err);
+        }
+
+        *guard = Some(Arc::clone(&channel));
         let state_loop = Arc::clone(self);
         let ch_loop = Arc::clone(&channel);
         tokio::spawn(async move {
@@ -126,7 +132,24 @@ impl ClaudeState {
         if !self.turn_active.swap(false, Ordering::SeqCst) {
             return;
         }
+        self.cancel_pending_approvals(false).await;
         let _ = self.events.send(DriverEvent::TurnFinished { ok, error });
+    }
+
+    async fn cancel_pending_approvals(&self, interrupt: bool) {
+        let items: Vec<PendingApproval> = {
+            let mut map = self.approvals.lock().await;
+            map.drain().map(|(_, item)| item).collect()
+        };
+        for item in items {
+            let reply = build_permission_response(
+                &item.request_id,
+                ApprovalDecision::Deny,
+                &item.input,
+                interrupt,
+            );
+            let _ = item.channel.send(&reply).await;
+        }
     }
 }
 
@@ -170,12 +193,18 @@ impl DriverSession for ClaudeSession {
 
     async fn respond_approval(
         &self,
-        _approval_id: &str,
-        _decision: ApprovalDecision,
+        approval_id: &str,
+        decision: ApprovalDecision,
     ) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported(
-            "当前 Claude 双向流式模式未启用交互式审批回调，请使用自动权限模式".into(),
-        ))
+        let pending = self.state.approvals.lock().await.remove(approval_id);
+        let Some(pending) = pending else {
+            return Err(ProviderError::InvalidInput(format!(
+                "未找到待处理的审批请求: {approval_id}"
+            )));
+        };
+        let reply =
+            build_permission_response(&pending.request_id, decision, &pending.input, false);
+        pending.channel.send(&reply).await
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
@@ -183,22 +212,49 @@ impl DriverSession for ClaudeSession {
             return Ok(());
         }
         self.state.cancelled.store(true, Ordering::SeqCst);
-        if let Some(live) = self.state.conn.lock().await.take() {
-            live.channel.shutdown().await;
+        self.state.cancel_pending_approvals(true).await;
+        if let Some(ch) = self.state.channel.lock().await.clone()
+            && !ch.is_closed()
+        {
+            let frame = build_control_request(
+                &Uuid::new_v4().to_string(),
+                json!({ "subtype": "interrupt" }),
+            );
+            let _ = ch.send(&frame).await;
         }
-        self.state
-            .finish_turn(false, Some("已打断".to_string()))
-            .await;
         Ok(())
     }
 
     async fn set_model(&self, model: &str) -> Result<(), ProviderError> {
         *self.state.model.lock().await = model.to_string();
+        if let Some(ch) = self.state.channel.lock().await.clone()
+            && !ch.is_closed()
+            && !model.trim().is_empty()
+            && model != "default"
+        {
+            let frame = build_control_request(
+                &Uuid::new_v4().to_string(),
+                json!({ "subtype": "set_model", "model": model.trim() }),
+            );
+            let _ = ch.send(&frame).await;
+        }
         Ok(())
     }
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
         *self.state.permission.lock().await = permission;
+        if let Some(ch) = self.state.channel.lock().await.clone()
+            && !ch.is_closed()
+        {
+            let frame = build_control_request(
+                &Uuid::new_v4().to_string(),
+                json!({
+                    "subtype": "set_permission_mode",
+                    "mode": claude_permission_mode(permission),
+                }),
+            );
+            let _ = ch.send(&frame).await;
+        }
         Ok(())
     }
 
@@ -209,8 +265,9 @@ impl DriverSession for ClaudeSession {
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.stopped.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
-        if let Some(live) = self.state.conn.lock().await.take() {
-            live.channel.shutdown().await;
+        self.state.cancel_pending_approvals(true).await;
+        if let Some(ch) = self.state.channel.lock().await.take() {
+            ch.shutdown().await;
         }
         Ok(())
     }
@@ -228,6 +285,10 @@ fn build_claude_args(
         "--output-format=stream-json".to_string(),
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
+        "--permission-prompts=host".to_string(),
+        "--allow-dangerously-skip-permissions".to_string(),
+        "--permission-mode".to_string(),
+        claude_permission_mode(permission).to_string(),
     ];
     if let Some(id) = resume_id.filter(|id| !id.is_empty()) {
         args.push("--resume".to_string());
@@ -236,13 +297,6 @@ fn build_claude_args(
     if !model.trim().is_empty() && model != "default" {
         args.push("--model".to_string());
         args.push(model.trim().to_string());
-    }
-    match permission {
-        PermissionMode::Auto => args.push("--dangerously-skip-permissions".to_string()),
-        PermissionMode::Ask => {
-            args.push("--permission-mode".to_string());
-            args.push("default".to_string());
-        }
     }
     if let Some(mcp_json) = encode_mcp_config(mcp_servers) {
         args.push("--mcp-config".to_string());
@@ -257,6 +311,10 @@ async fn pump_claude(
     mut rx: mpsc::UnboundedReceiver<Value>,
 ) {
     while let Some(msg) = rx.recv().await {
+        if msg.get("type").and_then(Value::as_str) == Some("control_request") {
+            handle_control_request(&state, &channel, &msg).await;
+            continue;
+        }
         let (events, finish) = state.parser.lock().await.push(&msg);
         for event in events {
             if let DriverEvent::ExternalId { external_id } = &event {
@@ -291,4 +349,41 @@ async fn pump_claude(
         };
         state.finish_turn(false, Some(msg)).await;
     }
+}
+
+async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel>, msg: &Value) {
+    let Some(parsed) = parse_control_approval(msg) else {
+        if let Some(rid) = msg.get("request_id").and_then(Value::as_str) {
+            let _ = channel
+                .send(&build_control_error(rid, "客户端未实现该控制请求"))
+                .await;
+        }
+        return;
+    };
+    if *state.permission.lock().await == PermissionMode::Auto {
+        let reply = build_permission_response(
+            &parsed.request_id,
+            ApprovalDecision::Allow,
+            &parsed.input,
+            false,
+        );
+        let _ = channel.send(&reply).await;
+        return;
+    }
+
+    let approval_id = Uuid::new_v4().to_string();
+    state.approvals.lock().await.insert(
+        approval_id.clone(),
+        PendingApproval {
+            channel: Arc::clone(channel),
+            request_id: parsed.request_id,
+            input: parsed.input,
+        },
+    );
+    let _ = state.events.send(DriverEvent::ApprovalRequested {
+        approval_id,
+        tool_name: parsed.tool_name,
+        summary: parsed.summary,
+        detail: parsed.detail,
+    });
 }
