@@ -1,14 +1,57 @@
-// Hub 级操作：本机 Hub 启停、Hub 设置、Link 配对与授权、目录浏览、汇总待处理。
+// Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
-import type { LinkLevel, DirEntryInfo } from "../protocol";
-import { connectLocal, invoke, messageOf, stopLocal } from "./connection";
+import type { DirEntryInfo, LinkLevel } from "../protocol";
+import { invoke, messageOf, pairHub, removeHub, startLocalHub } from "./connection";
 import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
 
-export async function toggleDaemon() {
+/** 启动同机 Hub（只有 Hub 所在机器能启动）。 */
+export async function startHub() {
   try {
-    if (useMesh.getState().daemon.running) await stopLocal();
-    else await connectLocal();
+    await startLocalHub();
+  } catch (err) {
+    toast(messageOf(err), "alert");
+  }
+}
+
+/** 停止当前 Hub（任何管理员 Link 都可以）。 */
+export async function stopHub() {
+  try {
+    await invoke({ type: "stop_hub" });
+  } catch (err) {
+    toast(messageOf(err), "alert");
+  }
+}
+
+/** 用配对码添加 Hub，成功返回 true。 */
+export async function addHub(code: string): Promise<boolean> {
+  try {
+    const hub = await pairHub(code.trim());
+    toast(`已添加 ${hub.name}`, "check");
+    return true;
+  } catch (err) {
+    toast(messageOf(err), "alert");
+    return false;
+  }
+}
+
+export async function forgetHub(hubId: string) {
+  try {
+    await removeHub(hubId);
+    toast("已移除", "check");
+  } catch (err) {
+    toast(messageOf(err), "alert");
+  }
+}
+
+/** 修改本 Link 在当前 Hub 上显示的名称。 */
+export async function renameCurrentLink(name: string) {
+  try {
+    const reply = await invoke({ type: "rename_current_link", name });
+    if (reply.type === "link") {
+      const { type: _, ...currentLink } = reply;
+      useMesh.setState({ currentLink });
+    }
   } catch (err) {
     toast(messageOf(err), "alert");
   }
@@ -49,7 +92,7 @@ export async function createPairingCode(level: LinkLevel): Promise<{ code: strin
   try {
     const reply = await invoke({ type: "create_pairing_code", level });
     if (reply.type !== "pairing_code") throw new Error("生成配对码失败");
-    return { code: reply.code, expiresAt: reply.expires_at };
+    return { code: reply.code, expiresAt: reply.expires_at * 1000 };
   } catch (err) {
     toast(messageOf(err), "alert");
     return null;

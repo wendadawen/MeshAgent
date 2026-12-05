@@ -5,13 +5,11 @@
 
 import type { Command, EventEnvelope, Reply, ServerInfo } from "../protocol";
 
-/** 单个 Hub 的连接目标。 */
-export interface HubTarget {
+/** 本 Link 保存的 Hub（凭证只留在原生层，界面拿不到）。 */
+export interface HubEntry {
   hubId: string;
   name: string;
   lanUrls: string[];
-  relayUrl?: string | null;
-  token?: string | null;
 }
 
 /** Hub 连接状态快照。 */
@@ -31,25 +29,31 @@ export type BridgeEvent =
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
   | { kind: "envelope"; hubId: string; envelope: EventEnvelope };
 
-/** 本机后台守护进程状态（仅桌面端支持启停）。 */
-export interface LocalDaemonStatus {
+/** 同机 Hub 状态（`pairingCode` 仅在该 Hub 还没有任何 Link 时存在）。 */
+export interface LocalHubStatus {
   supported: boolean;
   running: boolean;
-  wsUrl: string | null;
-  nodeName: string | null;
+  pairingCode: string | null;
 }
 
 /** 宿主平台能力声明（用于按能力显隐局部按钮，避免在界面层写死平台判断）。 */
 export interface BridgeCapabilities {
-  canManageLocalDaemon: boolean;
+  /** 能否在本机启动 Hub（这是机器能力，不是 Link 特权）。 */
+  canStartLocalHub: boolean;
   canNativeNotify: boolean;
 }
 
 /** 前端唯一允许调用的通信契约。 */
 export interface ClientBridge {
   readonly capabilities: BridgeCapabilities;
-  /** 连接指定 Hub（若已存在同 hubId 连接则更新重连）。 */
-  connect(target: HubTarget): Promise<void>;
+  /** 本 Link 保存的 Hub（按添加顺序）。 */
+  listHubs(): Promise<HubEntry[]>;
+  /** 用配对码添加 Hub：兑换凭证并保存在本 Link。 */
+  pairHub(code: string): Promise<HubEntry>;
+  /** 从本 Link 移除 Hub（断开并删除凭证）。 */
+  removeHub(hubId: string): Promise<void>;
+  /** 连接已保存的 Hub（若已在连接则重新开始）。 */
+  connect(hubId: string): Promise<void>;
   /** 断开指定 Hub。 */
   disconnect(hubId: string): Promise<void>;
   /** 查询指定 Hub 当前连接状态。 */
@@ -58,10 +62,8 @@ export interface ClientBridge {
   invoke(hubId: string, command: Command): Promise<Reply>;
   /** 订阅所有 Hub 的连接状态变化与实时事件流，返回取消订阅函数。 */
   subscribe(listener: (event: BridgeEvent) => void): () => void;
-  /** 查询本机后台状态（移动端与网页端返回 supported: false）。 */
-  localDaemonStatus(): Promise<LocalDaemonStatus>;
-  /** 一键启动并连接本机后台服务（仅桌面端可用）。 */
-  startLocalDaemon(): Promise<HubTarget>;
-  /** 停止本机后台服务（仅桌面端可用）。 */
-  stopLocalDaemon(): Promise<void>;
+  /** 同机 Hub 状态（不能在本机启动 Hub 的平台返回 supported: false）。 */
+  localHubStatus(): Promise<LocalHubStatus>;
+  /** 启动同机 Hub 并等到可连接（仅 canStartLocalHub 为真时可用）。 */
+  startLocalHub(): Promise<void>;
 }

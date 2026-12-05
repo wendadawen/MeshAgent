@@ -6,8 +6,9 @@ import { Button, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { relAgo } from "../../state/format";
-import { loadPending } from "../../state/hubActions";
 import { messageOf } from "../../state/connection";
+import { loadPending, notYet } from "../../state/hubActions";
+import { useHubStatus } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
@@ -18,36 +19,41 @@ export function HubMenu() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const connection = useMesh((s) => s.connection);
-  const name = useMesh((s) => s.hubName);
-  const daemon = useMesh((s) => s.daemon);
+  const hubs = useMesh((s) => s.hubs);
+  const hubName = useMesh((s) => s.hubName);
+  const { current, localStopped, meta } = useHubStatus();
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
 
-  const stopped = connection.state !== "connected" && daemon.supported && !daemon.running;
-  const tone: DotTone = connection.state === "connected" ? "online" : stopped || connection.state === "disconnected" ? "offline" : "warn";
-  const meta =
-    connection.state === "connected"
-      ? connection.latencyMs !== null
-        ? `局域网 · ${connection.latencyMs}ms`
-        : "局域网"
-      : stopped
-        ? "已停止"
-        : connection.state === "reconnecting"
-          ? `重连第 ${connection.attempt} 次`
-          : "离线";
+  const tone: DotTone = connection.state === "connected" ? "online" : localStopped || connection.state === "disconnected" ? "offline" : "warn";
 
   return (
     <div className={styles.anchor} ref={ref}>
       <button type="button" className={open ? `${styles.host} ${styles.hostOn}` : styles.host} onClick={() => setOpen((v) => !v)}>
         <StatusDot tone={tone} />
-        <span className={styles.hostName}>{name}</span>
+        <span className={styles.hostName}>{current ? hubName : "未添加 Hub"}</span>
         <Icon name="updown" size={13} className={styles.hostIco} />
       </button>
       {open ? (
         <Popover placement="below-start">
           <MenuTitle>Hub</MenuTitle>
-          <MenuItem icon="monitor" label={name} meta={meta} checked onClick={close} />
-          <MenuSep />
+          {hubs.map((hub) =>
+            hub.hubId === current?.hubId ? (
+              <MenuItem key={hub.hubId} icon="monitor" label={hubName} meta={meta} checked onClick={close} />
+            ) : (
+              <MenuItem
+                key={hub.hubId}
+                icon="monitor"
+                label={hub.name}
+                meta="未连接"
+                onClick={() => {
+                  close();
+                  notYet(2);
+                }}
+              />
+            ),
+          )}
+          {hubs.length > 0 ? <MenuSep /> : null}
           <MenuItem
             icon="plus"
             label="添加 Hub"

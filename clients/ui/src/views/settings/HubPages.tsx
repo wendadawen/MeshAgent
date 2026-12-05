@@ -3,10 +3,11 @@
 import { useEffect, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Segmented, Select, StatusDot, Switch, TextInput } from "../../components/controls";
-import { relAgo } from "../../state/format";
-import { createPairingCode, notYet, revokeLink, toggleDaemon, updateHubSettings } from "../../state/hubActions";
+import { Button, IconButton, Segmented, Select, StatusDot, Switch, Tag, TextInput } from "../../components/controls";
 import { capabilities } from "../../state/connection";
+import { relAgo } from "../../state/format";
+import { createPairingCode, notYet, revokeLink, startHub, stopHub, updateHubSettings } from "../../state/hubActions";
+import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { LinkLevel } from "../../state/types";
 import { copyText } from "../../state/ui";
@@ -25,12 +26,12 @@ function idleOptions(current: number | null) {
 
 export function HubServicePage() {
   const connection = useMesh((s) => s.connection);
-  const daemon = useMesh((s) => s.daemon);
-  const busy = useMesh((s) => s.daemonBusy);
+  const busy = useMesh((s) => s.localHubBusy);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
-  const online = connection.state === "connected";
-  const port = daemon.wsUrl?.match(/:(\d+)\//)?.[1] ?? "—";
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const { current, online, localStopped, meta } = useHubStatus();
+  const canEdit = online && isAdmin;
   return (
     <>
       <Card>
@@ -41,35 +42,41 @@ export function HubServicePage() {
               <EditableText
                 value={hubName}
                 onCommit={(name) => void updateHubSettings({ name })}
-                disabled={!online}
-                title={online ? "点击改名" : undefined}
-                className={online ? `${styles.hubName} ${styles.editable}` : styles.hubName}
+                disabled={!canEdit}
+                title={canEdit ? "点击改名" : undefined}
+                className={canEdit ? `${styles.hubName} ${styles.editable}` : styles.hubName}
                 inputClassName={styles.hubNameInput}
               />
             </b>
             <small>
-              {online
+              {connection.state === "connected"
                 ? `运行中 · ${connection.server.platform} · v${connection.server.version} · seq ${connection.latestSeq.toLocaleString("en-US")}`
-                : "已停止"}
+                : meta}
             </small>
           </div>
-          {capabilities().canManageLocalDaemon ? (
-            <Button variant={daemon.running ? "danger" : "primary"} size="sm" disabled={busy} onClick={() => void toggleDaemon()}>
+          {canEdit ? (
+            <Button variant="danger" size="sm" onClick={() => void stopHub()}>
               <Icon name="power" size={14} />
-              {daemon.running ? "停止" : "启动"}
+              停止
+            </Button>
+          ) : null}
+          {localStopped && capabilities().canStartLocalHub ? (
+            <Button variant="primary" size="sm" disabled={busy} onClick={() => void startHub()}>
+              <Icon name="power" size={14} />
+              启动
             </Button>
           ) : null}
         </div>
       </Card>
       <Group title="运行" />
       <Card>
-        <Row label="端口">
-          <Value>{port}</Value>
+        <Row label="地址">
+          <Value>{current?.lanUrls[0]?.replace(/^wss?:\/\/|\/ws$/g, "") ?? "—"}</Value>
         </Row>
         <Row label="空闲休眠" hint="会话闲置超过该时长，就关闭它在后台的 CLI 进程以节省资源；下次发消息时自动重启并接上原对话。">
           <Select
             value={String(idleMinutes ?? "")}
-            disabled={!online || idleMinutes === null}
+            disabled={!canEdit || idleMinutes === null}
             groups={[{ options: idleOptions(idleMinutes) }]}
             onChange={(v) => void updateHubSettings({ idleMinutes: Number(v) })}
           />
@@ -91,6 +98,7 @@ export function HubServicePage() {
 
 export function LinksPage() {
   const links = useMesh((s) => s.links);
+  const selfId = useMesh((s) => s.currentLink?.id);
   const [level, setLevel] = useState<LinkLevel>("write");
   const [pair, setPair] = useState<{ code: string; expiresAt: number; level: LinkLevel } | null>(null);
   const now = useNow(1000);
@@ -141,7 +149,12 @@ export function LinksPage() {
           <Row
             key={d.id}
             icon={<Icon name={/mac|pc|windows/i.test(d.name) ? "monitor" : "phone"} size={18} className={styles.rowIco} />}
-            label={d.name}
+            label={
+              <>
+                {d.name}
+                {d.id === selfId ? <Tag accent>本 Link</Tag> : null}
+              </>
+            }
             sub={`${LEVEL_LABEL[d.level]} · 最近在线 ${relAgo(d.last_seen_at, now)}`}
           >
             <Select
