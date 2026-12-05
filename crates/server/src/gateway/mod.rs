@@ -4,7 +4,7 @@ pub mod auth;
 pub mod router;
 pub mod stream;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_protocol::ServerInfo;
@@ -36,15 +36,30 @@ pub(crate) struct AppState {
     pub lan_addrs: Vec<String>,
 }
 
-struct DiscoveryFile(PathBuf);
+struct DiscoveryFile {
+    path: PathBuf,
+    pid: u32,
+}
 
 impl Drop for DiscoveryFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        remove_discovery_if_owned(&self.path, self.pid);
     }
 }
 
-/// 绑定监听、写入服务发现文件，并在后台接受连接。
+/// 仅当 `server.json` 中的 `pid` 仍属于本进程时才清理，防止旧实例误删新实例的发现文件。
+pub(crate) fn remove_discovery_if_owned(path: &Path, pid: u32) {
+    let owned = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|val| val.get("pid").and_then(serde_json::Value::as_u64))
+        .is_none_or(|recorded| recorded == u64::from(pid));
+    if owned {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 绑定监听、原子写入服务发现文件，并在后台接受连接。
 pub async fn serve(
     config: GatewayConfig,
     transport: Arc<dyn Transport>,
@@ -71,19 +86,16 @@ pub async fn serve(
         .map_err(|err| ServerError::Transport(err.to_string()))?;
     let listen_addr = listener.local_addr();
     let ws_url = format!("ws://{listen_addr}/ws");
+    let pid = std::process::id();
     let discovery = serde_json::json!({
         "ws_url": &ws_url,
         "listen_addr": &listen_addr,
         "node_id": &info.node_id,
         "node_name": &info.name,
-        "pid": std::process::id(),
+        "pid": pid,
     });
     let discovery_path = data_dir.join("server.json");
-    let bytes = serde_json::to_vec_pretty(&discovery)
-        .map_err(|err| ServerError::Runtime(err.to_string()))?;
-    tokio::fs::write(&discovery_path, bytes)
-        .await
-        .map_err(|err| ServerError::Runtime(err.to_string()))?;
+    write_atomic(&discovery_path, &discovery, pid).await?;
 
     let state = Arc::new(AppState {
         sessions: Arc::new(SessionManager::new(Arc::clone(&store), providers.clone())),
@@ -95,10 +107,16 @@ pub async fn serve(
         lan_addrs: vec![listen_addr.clone()],
     });
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
     let handle_discovery = discovery_path.clone();
     tokio::spawn(async move {
-        let _discovery = DiscoveryFile(discovery_path);
-        accept_loop(listener, shutdown_rx, state).await;
+        let _discovery = DiscoveryFile {
+            path: discovery_path,
+            pid,
+        };
+        accept_loop(listener, shutdown_rx, Arc::clone(&state)).await;
+        state.sessions.shutdown_all().await;
+        let _ = done_tx.send(());
     });
     Ok(ServerHandle {
         listen_addr,
@@ -106,8 +124,26 @@ pub async fn serve(
         local_token,
         info,
         shutdown_tx: Some(shutdown_tx),
+        done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),
+        pid,
     })
+}
+
+async fn write_atomic(
+    path: &Path,
+    value: &serde_json::Value,
+    pid: u32,
+) -> Result<(), ServerError> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| ServerError::Runtime(err.to_string()))?;
+    let tmp = path.with_extension(format!("json.tmp.{pid}"));
+    tokio::fs::write(&tmp, bytes)
+        .await
+        .map_err(|err| ServerError::Runtime(err.to_string()))?;
+    tokio::fs::rename(&tmp, path)
+        .await
+        .map_err(|err| ServerError::Runtime(err.to_string()))
 }
 
 async fn accept_loop(
@@ -135,5 +171,26 @@ async fn accept_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_cleanup_only_removes_owned_pid() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mesh-disc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("server.json");
+        std::fs::write(&path, r#"{"pid": 999999}"#).map_err(|e| e.to_string())?;
+        // 非本进程写入的 server.json 不能被误删。
+        remove_discovery_if_owned(&path, 123456);
+        assert!(path.exists());
+        // 属于本进程的 server.json 应立即删除。
+        remove_discovery_if_owned(&path, 999999);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

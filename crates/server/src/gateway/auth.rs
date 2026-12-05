@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mesh_protocol::{Command, DeviceInfo, DeviceLevel, ErrorPayload, PairingPayload};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
 use uuid::Uuid;
 
 use crate::ServerError;
@@ -48,6 +48,7 @@ pub struct AuthService {
     node_name: String,
     local_token: String,
     pending: Mutex<VecDeque<PendingCode>>,
+    revoked_tx: broadcast::Sender<String>,
 }
 
 impl AuthService {
@@ -69,12 +70,14 @@ impl AuthService {
             }
         };
         let local_token = load_or_create_token(&data_dir.join("local.token"))?;
+        let (revoked_tx, _) = broadcast::channel(64);
         Ok(Self {
             store,
             node_id,
             node_name: node_name.to_owned(),
             local_token,
             pending: Mutex::new(VecDeque::new()),
+            revoked_tx,
         })
     }
 
@@ -214,10 +217,20 @@ impl AuthService {
     }
 
     pub async fn revoke_device(&self, device_id: &str) -> Result<bool, AuthError> {
-        self.store
+        let removed = self
+            .store
             .delete_device(device_id)
             .await
-            .map_err(|err| AuthError::Storage(err.to_string()))
+            .map_err(|err| AuthError::Storage(err.to_string()))?;
+        if removed {
+            let _ = self.revoked_tx.send(device_id.to_owned());
+        }
+        Ok(removed)
+    }
+
+    /// 订阅设备撤销通知，使在线的被踢设备立刻断开。
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
+        self.revoked_tx.subscribe()
     }
 }
 

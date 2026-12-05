@@ -51,7 +51,7 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(store: Arc<dyn Store>, providers: Arc<ProviderRegistry>) -> Self {
-        let (events, _) = broadcast::channel(512);
+        let (events, _) = broadcast::channel(2048);
         let lives = Arc::new(Mutex::new(HashMap::new()));
         spawn_idle_reaper(Arc::downgrade(&lives));
         Self {
@@ -62,6 +62,24 @@ impl SessionManager {
             },
             lives,
         }
+    }
+
+    /// 优雅关闭全部活跃会话的常驻子进程（带上限超时，避免单个卡死子进程阻塞停机）。
+    pub async fn shutdown_all(&self) {
+        let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
+        if snapshot.is_empty() {
+            return;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for live in snapshot {
+            tasks.spawn(async move {
+                live.force_stop().await;
+            });
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
     }
 
     /// 订阅全局带序号实时事件流。
@@ -927,6 +945,10 @@ mod tests {
             .map_err(|err| err.to_string())?;
         assert!(manager.driver_of(&idle_s.id).await.is_none());
         assert_eq!(log.lock().await.as_slice(), ["hello", "block", "again"]);
+
+        // 服务停机时 shutdown_all 会连同忙态会话一并优雅回收驱动。
+        manager.shutdown_all().await;
+        assert!(manager.driver_of(&busy_s.id).await.is_none());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())

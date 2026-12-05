@@ -2,17 +2,10 @@
 
 use std::path::PathBuf;
 
-use mesh_server::{ServerConfig, start_server};
-use tracing_subscriber::EnvFilter;
+use mesh_server::{ServerConfig, logging, start_server};
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let mut bind_addr = "127.0.0.1:39771".to_owned();
     let mut data_dir = default_data_dir();
     let mut node_name = default_node_name();
@@ -43,6 +36,8 @@ async fn main() {
         }
     }
 
+    logging::init_server_logging(&data_dir);
+
     let config = ServerConfig {
         bind_addr,
         data_dir,
@@ -58,8 +53,8 @@ async fn main() {
                 "MeshAgent 后台服务已启动"
             );
             wait_shutdown_signal().await;
-            tracing::info!("收到退出信号，正在优雅关闭后台服务");
-            handle.shutdown();
+            tracing::info!("收到退出信号，正在优雅关闭后台服务与活跃会话进程");
+            handle.shutdown_async().await;
         }
         Err(err) => {
             tracing::error!("MeshAgent 后台服务启动失败: {err}");
