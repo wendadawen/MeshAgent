@@ -1,0 +1,182 @@
+//! 模拟会话：在内存中按输入标记确定性推进事件流。
+
+mod run;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mesh_protocol::{ApprovalDecision, PermissionMode};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+
+use crate::traits::{DriverEvent, DriverSession, ProviderError};
+
+const CONTEXT_LIMIT: u64 = 128_000;
+const TURN_OVERHEAD: u64 = 64;
+/// 慢速轮次未被打断时的最长挂起时间，避免上层测试漏打断时任务永久残留。
+const SLOW_TURN_BOUND: Duration = Duration::from_secs(180);
+
+enum Outcome {
+    Done,
+    Interrupted,
+    Closed,
+}
+
+#[derive(Clone)]
+struct TurnCtrl {
+    cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl TurnCtrl {
+    fn new() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+struct Shared {
+    events: mpsc::UnboundedSender<DriverEvent>,
+    external_id: String,
+    model: Mutex<String>,
+    permission: Mutex<PermissionMode>,
+    used: Mutex<u64>,
+    stopped: AtomicBool,
+    turn: Mutex<Option<TurnCtrl>>,
+    approval: Mutex<Option<(String, oneshot::Sender<ApprovalDecision>)>>,
+}
+
+pub(super) struct MockSession {
+    shared: Arc<Shared>,
+}
+
+impl MockSession {
+    pub(super) fn new(
+        events: mpsc::UnboundedSender<DriverEvent>,
+        external_id: String,
+        model: String,
+        permission: PermissionMode,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                events,
+                external_id,
+                model: Mutex::new(model),
+                permission: Mutex::new(permission),
+                used: Mutex::new(0),
+                stopped: AtomicBool::new(false),
+                turn: Mutex::new(None),
+                approval: Mutex::new(None),
+            }),
+        }
+    }
+}
+
+#[async_trait]
+impl DriverSession for MockSession {
+    async fn send_turn(&self, text: &str) -> Result<(), ProviderError> {
+        if self.shared.stopped.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
+        let ctrl = TurnCtrl::new();
+        {
+            let mut slot = self.shared.turn.lock().await;
+            if slot.is_some() {
+                return Err(ProviderError::Process("当前已有轮次在执行".into()));
+            }
+            *slot = Some(ctrl.clone());
+        }
+        let shared = Arc::clone(&self.shared);
+        let text = text.to_string();
+        tokio::spawn(async move {
+            let outcome = run::perform(&shared, &ctrl, &text).await;
+            clear_turn(&shared, &ctrl).await;
+            *shared.approval.lock().await = None;
+            let event = match outcome {
+                Outcome::Done => Some(DriverEvent::TurnFinished {
+                    ok: true,
+                    error: None,
+                }),
+                Outcome::Interrupted => Some(DriverEvent::TurnFinished {
+                    ok: false,
+                    error: Some("已打断".into()),
+                }),
+                Outcome::Closed => None,
+            };
+            if let Some(event) = event {
+                let _ = shared.events.send(event);
+            }
+        });
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), ProviderError> {
+        let mut slot = self.shared.approval.lock().await;
+        match slot.take() {
+            Some((id, tx)) if id == approval_id => tx
+                .send(decision)
+                .map_err(|_| ProviderError::Process("审批请求已失效".into())),
+            Some(other) => {
+                *slot = Some(other);
+                Err(ProviderError::InvalidInput("审批编号不匹配".into()))
+            }
+            None => Err(ProviderError::InvalidInput("当前没有待审批请求".into())),
+        }
+    }
+
+    async fn interrupt(&self) -> Result<(), ProviderError> {
+        if let Some(ctrl) = self.shared.turn.lock().await.as_ref().cloned() {
+            ctrl.cancel.store(true, Ordering::SeqCst);
+            ctrl.notify.notify_waiters();
+        }
+        Ok(())
+    }
+
+    async fn set_model(&self, model: &str) -> Result<(), ProviderError> {
+        *self.shared.model.lock().await = model.to_string();
+        Ok(())
+    }
+
+    async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
+        *self.shared.permission.lock().await = permission;
+        Ok(())
+    }
+
+    async fn compact(&self) -> Result<(), ProviderError> {
+        let used = {
+            let mut used = self.shared.used.lock().await;
+            *used /= 2;
+            *used
+        };
+        self.shared
+            .events
+            .send(DriverEvent::ContextUpdated {
+                used,
+                limit: Some(CONTEXT_LIMIT),
+            })
+            .map_err(|_| ProviderError::Process("事件通道已关闭".into()))
+    }
+
+    async fn stop(&self) -> Result<(), ProviderError> {
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        self.interrupt().await
+    }
+}
+
+async fn clear_turn(shared: &Shared, ctrl: &TurnCtrl) {
+    let mut slot = shared.turn.lock().await;
+    let same = match slot.as_ref() {
+        Some(current) => Arc::ptr_eq(&current.notify, &ctrl.notify),
+        None => false,
+    };
+    if same {
+        *slot = None;
+    }
+}
