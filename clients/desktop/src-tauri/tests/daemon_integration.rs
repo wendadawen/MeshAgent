@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mesh_connector::{HostConfig, HostConnector, HostPool};
+use mesh_connector::{HubConfig, HubConnector, HubPool};
 use mesh_desktop::daemon::{DaemonOptions, LocalDaemonManager};
 use mesh_protocol::{Command, Reply};
 use mesh_transport::LanTransport;
@@ -72,7 +72,7 @@ async fn desktop_daemon_recovers_stale_metadata_connects_and_stops_cleanly() -> 
 
     // 2. 启动真实 mesh-server（内部会做裸 TCP 探活），验证服务不掉线并产出有效目标与令牌。
     let first = manager.start().await?;
-    assert_eq!(first.host_id, "local");
+    assert_eq!(first.hub_id, "local");
     assert!(first.token.as_deref().is_some_and(|t| !t.is_empty()));
     assert!(manager.status().await.running);
 
@@ -80,10 +80,10 @@ async fn desktop_daemon_recovers_stale_metadata_connects_and_stops_cleanly() -> 
     let second = manager.start().await?;
     assert_eq!(first.lan_urls, second.lan_urls);
 
-    // 4. 使用桌面壳同一套 HostPool 真实握手并执行 Ping / ServerInfo RPC。
-    let pool = HostPool::new(Arc::new(LanTransport::new()));
-    pool.connect(HostConfig {
-        host_id: first.host_id.clone(),
+    // 4. 使用桌面壳同一套 HubPool 真实握手并执行 Ping / ServerInfo RPC。
+    let pool = HubPool::new(Arc::new(LanTransport::new()));
+    pool.connect(HubConfig {
+        hub_id: first.hub_id.clone(),
         name: first.name.clone(),
         lan_urls: first.lan_urls.clone(),
         relay_url: first.relay_url.clone(),
@@ -93,18 +93,18 @@ async fn desktop_daemon_recovers_stale_metadata_connects_and_stops_cleanly() -> 
     .map_err(|err| err.to_string())?;
 
     let pong = pool
-        .send_command(&first.host_id, Command::Ping)
+        .send_command(&first.hub_id, Command::Ping)
         .await
         .map_err(|err| err.to_string())?;
     assert!(matches!(pong, Reply::Pong { .. }));
 
     let info = pool
-        .send_command(&first.host_id, Command::ServerInfo)
+        .send_command(&first.hub_id, Command::ServerInfo)
         .await
         .map_err(|err| err.to_string())?;
     assert!(matches!(info, Reply::ServerInfo(_)));
 
-    let _ = pool.disconnect(&first.host_id).await;
+    let _ = pool.disconnect(&first.hub_id).await;
 
     // 5. 停止后台并确认进程退出、发现文件已清理、状态回到未运行。
     manager.stop().await?;

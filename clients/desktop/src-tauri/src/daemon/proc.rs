@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::net::TcpStream;
 
-use crate::HostTargetDto;
+use crate::HubTargetDto;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const TERM_STEP: Duration = Duration::from_millis(100);
@@ -70,9 +70,9 @@ pub(super) fn display_name(meta: &ServerFile) -> String {
     }
 }
 
-pub(super) fn target_from(meta: &ServerFile, token: String) -> HostTargetDto {
-    HostTargetDto {
-        host_id: "local".into(),
+pub(super) fn target_from(meta: &ServerFile, token: String) -> HubTargetDto {
+    HubTargetDto {
+        hub_id: "local".into(),
         name: display_name(meta),
         lan_urls: vec![meta.ws_url.clone()],
         relay_url: None,

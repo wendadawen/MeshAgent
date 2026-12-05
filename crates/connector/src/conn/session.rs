@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::traits::{ConnectionState, ConnectorError};
 
-use super::{LinkMachine, PendingRpc, SessionEnd, until_cancelled};
+use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
 
 struct LiveView {
     server: mesh_protocol::ServerInfo,
@@ -91,7 +91,7 @@ impl ConnIo {
     }
 }
 
-impl LinkMachine {
+impl ConnMachine {
     pub(super) async fn run_session(&mut self) -> SessionEnd {
         let channel = match self.open_channel().await {
             Ok(channel) => channel,
@@ -197,7 +197,7 @@ impl LinkMachine {
             next: Instant::now(),
         };
         let mut cancel_rx = self.cancel_rx.clone();
-        let host_id = self.args.config.host_id.clone();
+        let hub_id = self.args.config.hub_id.clone();
         let end = loop {
             let deadline = match beat {
                 Beat::Idle { next } => next,
@@ -234,7 +234,7 @@ impl LinkMachine {
                     if let Err(end) = send_client(&io.outgoing, &frame).await {
                         let _ = rpc
                             .reply_tx
-                            .send(Err(ConnectorError::Disconnected(host_id.clone())));
+                            .send(Err(ConnectorError::Disconnected(hub_id.clone())));
                         break end;
                     }
                     pending.insert(id, rpc.reply_tx);
@@ -255,7 +255,7 @@ impl LinkMachine {
                 },
             }
         };
-        fail_pending(&mut pending, &host_id);
+        fail_pending(&mut pending, &hub_id);
         end
     }
 
@@ -321,8 +321,8 @@ impl LinkMachine {
         let _ = self
             .args
             .events_tx
-            .send(crate::traits::HostEvent::Envelope {
-                host_id: self.args.config.host_id.clone(),
+            .send(crate::traits::HubEvent::Envelope {
+                hub_id: self.args.config.hub_id.clone(),
                 envelope,
             });
     }
@@ -341,10 +341,10 @@ fn fail_pending(
         u64,
         tokio::sync::oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>,
     >,
-    host_id: &str,
+    hub_id: &str,
 ) {
     for (_, tx) in pending.drain() {
-        let _ = tx.send(Err(ConnectorError::Disconnected(host_id.to_owned())));
+        let _ = tx.send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
     }
 }
 

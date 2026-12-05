@@ -6,7 +6,7 @@ pub mod notify;
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionState, HostConfig, HostConnector, HostEvent, HostPool, Notifier,
+    ConnectionState, HubConfig, HubConnector, HubEvent, HubPool, Notifier,
 };
 use mesh_protocol::{Command, EventEnvelope, Reply, ServerInfo};
 use mesh_transport::LanTransport;
@@ -18,11 +18,11 @@ use crate::notify::DesktopNotifier;
 
 const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
 
-/// 前端传入的主机目标配置（与 `clients/ui/src/bridge/interface.ts` 字段严格对齐）。
+/// 前端传入的 Hub 连接目标（与 `clients/ui/src/bridge/interface.ts` 字段严格对齐）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HostTargetDto {
-    pub host_id: String,
+pub struct HubTargetDto {
+    pub hub_id: String,
     pub name: String,
     pub lan_urls: Vec<String>,
     pub relay_url: Option<String>,
@@ -32,7 +32,7 @@ pub struct HostTargetDto {
 /// 推给前端的连接状态快照（严格强类型，禁止裸 JSON）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum HostConnectionStateDto {
+pub enum HubConnectionStateDto {
     Disconnected,
     Connecting,
     #[serde(rename_all = "camelCase")]
@@ -48,7 +48,7 @@ pub enum HostConnectionStateDto {
     },
 }
 
-impl From<ConnectionState> for HostConnectionStateDto {
+impl From<ConnectionState> for HubConnectionStateDto {
     fn from(value: ConnectionState) -> Self {
         match value {
             ConnectionState::Disconnected => Self::Disconnected,
@@ -79,28 +79,28 @@ impl From<ConnectionState> for HostConnectionStateDto {
 enum BridgeEventDto {
     #[serde(rename_all = "camelCase")]
     StateChanged {
-        host_id: String,
-        connection: HostConnectionStateDto,
+        hub_id: String,
+        connection: HubConnectionStateDto,
     },
     #[serde(rename_all = "camelCase")]
     Envelope {
-        host_id: String,
+        hub_id: String,
         envelope: EventEnvelope,
     },
 }
 
 struct DesktopState {
-    pool: Arc<HostPool>,
+    pool: Arc<HubPool>,
     daemon: Arc<LocalDaemonManager>,
 }
 
 #[tauri::command]
 async fn mesh_connect(
     state: State<'_, DesktopState>,
-    target: HostTargetDto,
+    target: HubTargetDto,
 ) -> Result<(), String> {
-    let config = HostConfig {
-        host_id: target.host_id,
+    let config = HubConfig {
+        hub_id: target.hub_id,
         name: target.name,
         lan_urls: target.lan_urls,
         relay_url: target.relay_url,
@@ -114,36 +114,36 @@ async fn mesh_connect(
 }
 
 #[tauri::command]
-async fn mesh_disconnect(state: State<'_, DesktopState>, host_id: String) -> Result<(), String> {
+async fn mesh_disconnect(state: State<'_, DesktopState>, hub_id: String) -> Result<(), String> {
     state
         .pool
-        .disconnect(&host_id)
+        .disconnect(&hub_id)
         .await
         .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
-async fn mesh_host_state(
+async fn mesh_hub_state(
     state: State<'_, DesktopState>,
-    host_id: String,
-) -> Result<HostConnectionStateDto, String> {
+    hub_id: String,
+) -> Result<HubConnectionStateDto, String> {
     Ok(state
         .pool
-        .state(&host_id)
+        .state(&hub_id)
         .await
-        .map(HostConnectionStateDto::from)
-        .unwrap_or(HostConnectionStateDto::Disconnected))
+        .map(HubConnectionStateDto::from)
+        .unwrap_or(HubConnectionStateDto::Disconnected))
 }
 
 #[tauri::command]
 async fn mesh_send_command(
     state: State<'_, DesktopState>,
-    host_id: String,
+    hub_id: String,
     command: Command,
 ) -> Result<Reply, String> {
     state
         .pool
-        .send_command(&host_id, command)
+        .send_command(&hub_id, command)
         .await
         .map_err(|err| err.to_string())
 }
@@ -158,7 +158,7 @@ async fn mesh_local_daemon_status(
 #[tauri::command]
 async fn mesh_start_local_daemon(
     state: State<'_, DesktopState>,
-) -> Result<HostTargetDto, String> {
+) -> Result<HubTargetDto, String> {
     state.daemon.start().await
 }
 
@@ -168,24 +168,24 @@ async fn mesh_stop_local_daemon(state: State<'_, DesktopState>) -> Result<(), St
     state.daemon.stop().await
 }
 
-/// 启动后台事件转发任务：将 `HostPool` 事件桥接到前端并触发桌面通知。
-fn spawn_event_forwarder(app: AppHandle, pool: Arc<HostPool>, notifier: Arc<DesktopNotifier>) {
+/// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端并触发桌面通知。
+fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<DesktopNotifier>) {
     let mut rx = pool.subscribe();
     tauri::async_runtime::spawn(async move {
         while let Ok(event) = rx.recv().await {
             match event {
-                HostEvent::StateChanged { host_id, state } => {
+                HubEvent::StateChanged { hub_id, state } => {
                     let payload = BridgeEventDto::StateChanged {
-                        host_id,
-                        connection: HostConnectionStateDto::from(state),
+                        hub_id,
+                        connection: HubConnectionStateDto::from(state),
                     };
                     let _ = app.emit(BRIDGE_EVENT_NAME, payload);
                 }
-                HostEvent::Envelope { host_id, envelope } => {
+                HubEvent::Envelope { hub_id, envelope } => {
                     if let mesh_protocol::Event::Notice { title, body, level } = &envelope.event {
                         notifier.notify(title, body, *level, envelope.session_id.as_deref());
                     }
-                    let payload = BridgeEventDto::Envelope { host_id, envelope };
+                    let payload = BridgeEventDto::Envelope { hub_id, envelope };
                     let _ = app.emit(BRIDGE_EVENT_NAME, payload);
                 }
             }
@@ -196,7 +196,7 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HostPool>, notifier: Arc<Desk
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
     let transport = Arc::new(LanTransport::new());
-    let pool = Arc::new(HostPool::new(transport));
+    let pool = Arc::new(HubPool::new(transport));
     let daemon = Arc::new(LocalDaemonManager::new());
     let notifier = Arc::new(DesktopNotifier::new());
 
@@ -226,7 +226,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             mesh_connect,
             mesh_disconnect,
-            mesh_host_state,
+            mesh_hub_state,
             mesh_send_command,
             mesh_local_daemon_status,
             mesh_start_local_daemon,

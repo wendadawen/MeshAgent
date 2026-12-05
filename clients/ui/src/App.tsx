@@ -2,7 +2,7 @@
 
 import { useEffect } from "react";
 import { createBridge } from "./bridge";
-import { startLink } from "./state/link";
+import { startConnection } from "./state/connection";
 import { useApplyPrefs } from "./state/prefs";
 import { AppShell } from "./views/AppShell";
 
@@ -10,6 +10,6 @@ const bridge = createBridge();
 
 export function App() {
   useApplyPrefs();
-  useEffect(() => startLink(bridge), []);
+  useEffect(() => startConnection(bridge), []);
   return <AppShell />;
 }

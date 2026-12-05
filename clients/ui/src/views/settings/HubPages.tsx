@@ -6,7 +6,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Select, StatusDot, Switch, TextInput } from "../../components/controls";
 import { relAgo } from "../../state/format";
 import { createPairingCode, notYet, revokeDevice, toggleDaemon, updateHubSettings } from "../../state/hubActions";
-import { capabilities } from "../../state/link";
+import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import type { DeviceLevel } from "../../state/types";
 import { copyText } from "../../state/ui";
@@ -23,7 +23,7 @@ function idleOptions(current: number | null) {
   return [...minutes, 0].map((m) => ({ value: String(m), label: m === 0 ? "不休眠" : `${m} 分钟` }));
 }
 
-export function HostPage() {
+export function HubServicePage() {
   const connection = useMesh((s) => s.connection);
   const daemon = useMesh((s) => s.daemon);
   const busy = useMesh((s) => s.daemonBusy);

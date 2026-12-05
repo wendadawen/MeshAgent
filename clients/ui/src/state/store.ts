@@ -1,7 +1,7 @@
 // Hub 数据与界面状态的唯一仓库，以及把实时事件批量合并进仓库的入口。
 
 import { create } from "zustand";
-import type { HostConnectionState, LocalDaemonStatus } from "../bridge/interface";
+import type { HubConnectionState, LocalDaemonStatus } from "../bridge/interface";
 import type { EventEnvelope } from "../protocol";
 import { applyEvent } from "./timeline";
 import type {
@@ -19,8 +19,8 @@ import type {
 } from "./types";
 
 export interface MeshState {
-  hostId: string;
-  connection: HostConnectionState;
+  hubId: string;
+  connection: HubConnectionState;
   /** 最近一次连上的 Hub 名称（断线后仍保留，用于横幅与侧栏）。 */
   hubName: string;
   /** Hub 空闲休眠分钟数（0 表示不休眠），连上并拉取设置前为 null。 */
@@ -55,7 +55,7 @@ export type Dialog =
   | { kind: "addHub" };
 
 export const useMesh = create<MeshState>()(() => ({
-  hostId: "local",
+  hubId: "local",
   connection: { state: "disconnected" },
   hubName: "Hub",
   idleMinutes: null,

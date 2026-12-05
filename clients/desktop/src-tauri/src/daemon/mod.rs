@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::HostTargetDto;
+use crate::HubTargetDto;
 
 const READY_WAIT: Duration = Duration::from_secs(5);
 const STOP_WAIT: Duration = Duration::from_secs(2);
@@ -80,7 +80,7 @@ impl LocalDaemonManager {
         }
     }
 
-    pub async fn start(&self) -> Result<HostTargetDto, String> {
+    pub async fn start(&self) -> Result<HubTargetDto, String> {
         let _guard = self.start_lock.lock().await;
         let dir = self.resolve_data_dir()?;
         if let Some(ready) = proc::read_ready(&dir).await {

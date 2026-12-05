@@ -1,7 +1,7 @@
 // Hub 级操作：本机 Hub 启停、Hub 设置、Link 配对与授权、目录浏览、汇总待处理。
 
 import type { DeviceLevel, DirEntryInfo } from "../protocol";
-import { connectLocal, invoke, messageOf, stopLocal } from "./link";
+import { connectLocal, invoke, messageOf, stopLocal } from "./connection";
 import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
 

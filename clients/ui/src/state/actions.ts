@@ -1,7 +1,7 @@
 // 会话相关的用户操作：每个操作只做一件事，失败统一弹出错误提示。
 
 import type { ApprovalDecision, Command, ImageAttachment, PermissionMode, ProviderKind } from "../protocol";
-import { invoke, messageOf } from "./link";
+import { invoke, messageOf } from "./connection";
 import { usePrefs } from "./prefs";
 import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
 import { EMPTY_TIMELINE, appendLocal, foldEvents } from "./timeline";

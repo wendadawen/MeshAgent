@@ -6,8 +6,8 @@ import type { Command, Reply } from "../protocol";
 import type {
   BridgeEvent,
   ClientBridge,
-  HostConnectionState,
-  HostTarget,
+  HubConnectionState,
+  HubTarget,
   LocalDaemonStatus,
 } from "./interface";
 
@@ -21,18 +21,18 @@ export function createTauriBridge(): ClientBridge {
       canManageLocalDaemon: true,
       canNativeNotify: true,
     },
-    async connect(target: HostTarget): Promise<void> {
+    async connect(target: HubTarget): Promise<void> {
       await listenerReady;
       await invoke("mesh_connect", { target });
     },
-    async disconnect(hostId: string): Promise<void> {
-      await invoke("mesh_disconnect", { hostId });
+    async disconnect(hubId: string): Promise<void> {
+      await invoke("mesh_disconnect", { hubId });
     },
-    async getHostState(hostId: string): Promise<HostConnectionState> {
-      return invoke<HostConnectionState>("mesh_host_state", { hostId });
+    async getHubState(hubId: string): Promise<HubConnectionState> {
+      return invoke<HubConnectionState>("mesh_hub_state", { hubId });
     },
-    async invoke(hostId: string, command: Command): Promise<Reply> {
-      return invoke<Reply>("mesh_send_command", { hostId, command });
+    async invoke(hubId: string, command: Command): Promise<Reply> {
+      return invoke<Reply>("mesh_send_command", { hubId, command });
     },
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let active = true;
@@ -59,8 +59,8 @@ export function createTauriBridge(): ClientBridge {
     async localDaemonStatus(): Promise<LocalDaemonStatus> {
       return invoke<LocalDaemonStatus>("mesh_local_daemon_status");
     },
-    async startLocalDaemon(): Promise<HostTarget> {
-      return invoke<HostTarget>("mesh_start_local_daemon");
+    async startLocalDaemon(): Promise<HubTarget> {
+      return invoke<HubTarget>("mesh_start_local_daemon");
     },
     async stopLocalDaemon(): Promise<void> {
       await invoke("mesh_stop_local_daemon");
