@@ -161,6 +161,9 @@ fn build_claude_args(
         "--allow-dangerously-skip-permissions".to_string(),
         "--permission-mode".to_string(),
         claude_permission_mode(permission).to_string(),
+        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余三家行为不一致。
+        "--settings".to_string(),
+        r#"{"sandbox":{"enabled":false}}"#.to_string(),
     ];
     if let Some(id) = resume_id.filter(|id| !id.is_empty()) {
         args.push("--resume".to_string());

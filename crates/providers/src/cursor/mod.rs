@@ -90,7 +90,9 @@ impl AcpAdapter for CursorAdapter {
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
         let bin = find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES)
             .ok_or_else(|| ProviderError::Unavailable("未找到 Cursor CLI (`agent`)".into()))?;
-        Ok((bin, vec!["acp".to_string()]))
+        // 显式关闭沙箱，避免用户本机配置开启后与其余三家行为不一致。
+        let args = ["--sandbox", "disabled", "acp"];
+        Ok((bin, args.iter().map(|s| (*s).to_string()).collect()))
     }
 }
 

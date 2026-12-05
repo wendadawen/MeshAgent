@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
 use crate::codex::conn::CodexState;
-use crate::codex::map::{approval_policy, approval_reply, build_turn_input};
+use crate::codex::map::{approval_policy, approval_reply, build_turn_input, sandbox_policy};
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec, TurnInput};
 
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -234,6 +234,7 @@ async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), Pr
         "threadId": live.thread_id,
         "input": build_turn_input(input),
         "approvalPolicy": policy,
+        "sandboxPolicy": sandbox_policy(),
     });
     if !model.trim().is_empty() && model != "default" {
         params["model"] = Value::String(model);
