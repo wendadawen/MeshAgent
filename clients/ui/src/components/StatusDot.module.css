@@ -1,0 +1,27 @@
+.dot {
+  display: inline-block;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  flex: none;
+}
+
+.online {
+  background: var(--success);
+}
+
+.running {
+  background: var(--accent);
+}
+
+.approval {
+  background: var(--warning);
+}
+
+.error {
+  background: var(--danger);
+}
+
+.offline {
+  background: var(--text-muted);
+}

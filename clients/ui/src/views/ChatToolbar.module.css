@@ -1,0 +1,61 @@
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.title,
+.titleInput,
+.select,
+.on,
+.off,
+.pill {
+  border-radius: var(--radius-pill);
+  font-size: var(--text-sm);
+}
+
+.title {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 600;
+  padding: var(--space-1) var(--space-2);
+}
+
+.titleInput,
+.select {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  padding: var(--space-1) var(--space-3);
+}
+
+.perm {
+  display: flex;
+  padding: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+}
+
+.on,
+.off {
+  border: none;
+  padding: var(--space-1) var(--space-2);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.on {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.pill {
+  padding: var(--space-1) var(--space-3);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
