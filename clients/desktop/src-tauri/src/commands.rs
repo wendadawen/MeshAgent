@@ -7,7 +7,8 @@ use std::sync::Arc;
 use mesh_connector::{ConnectionState, HubConfig, HubConnector, HubPool, HubStore};
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, State};
+use tauri_plugin_notification::NotificationExt;
 
 use crate::device::device_name;
 use crate::hub_store::FileHubStore;
@@ -144,10 +145,12 @@ pub async fn mesh_local_hub_status(
     Ok(state.local_hub.status().await)
 }
 
+/// 以 MeshAgent 自己的身份弹系统通知（文字由界面编写）。失败只记日志，不打扰用户。
 #[tauri::command]
-pub async fn mesh_notify(title: String, body: String) -> CommandResult<()> {
-    crate::notify::notify(&title, &body);
-    Ok(())
+pub fn mesh_notify(app: AppHandle, title: String, body: String) {
+    if let Err(err) = app.notification().builder().title(title).body(body).show() {
+        tracing::warn!("系统通知发送失败: {err}");
+    }
 }
 
 #[tauri::command]
