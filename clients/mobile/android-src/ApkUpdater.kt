@@ -181,7 +181,7 @@ class ApkUpdater(
             }
             pendingInstallAfterPermission = false
         }
-        if (manifest != null && !busyInstall.get() && lastStateJson.contains("\"status\":\"installing\"")) {
+        if (manifest != null && !busyInstall.get() && stateJson.contains("\"status\":\"installing\"")) {
             emitState(
                 makeState("available")
                     .put("version", manifest.version)
@@ -359,12 +359,20 @@ class ApkUpdater(
         throw IOException("更新源重定向次数过多")
     }
 
+    /** 启动时清理所有未完成临时包与版本号不高于当前已装版本的旧 APK，不残留过期安装包占空间。 */
     private fun cleanupStaleApks() {
         val dir = File(activity.cacheDir, "updates")
         if (!dir.isDirectory) return
         val current = currentVersion()
+        val apkRe = Regex("^MeshAgent-(.+)\\.apk$")
         dir.listFiles()?.forEach { file ->
-            if (file.name.endsWith(".part") || file.name.contains(current)) {
+            val name = file.name
+            if (name.endsWith(".part")) {
+                file.delete()
+                return@forEach
+            }
+            val ver = apkRe.matchEntire(name)?.groupValues?.getOrNull(1)
+            if (ver == null || compareSemver(ver, current) <= 0) {
                 file.delete()
             }
         }
