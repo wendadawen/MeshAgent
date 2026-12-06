@@ -109,3 +109,7 @@ export async function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>) {
 export function dismissUpdateBanner(version: string) {
   useUpdater.setState({ dismissedVersion: version });
 }
+
+if (import.meta.hot) {
+  import.meta.hot.accept(() => window.location.reload());
+}

@@ -250,3 +250,8 @@ async function refreshHub() {
   const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);
 }
+
+// 连接模块持有通信桥单例，热更新替换会清空通信桥导致界面卡在假离线，开发模式下直接整页刷新。
+if (import.meta.hot) {
+  import.meta.hot.accept(() => window.location.reload());
+}
