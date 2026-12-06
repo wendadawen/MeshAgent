@@ -1,4 +1,4 @@
-//! SQLite 行映射、增量列迁移与枚举编解码。
+//! SQLite 行映射、表结构与枚举编解码。
 
 use mesh_protocol::{EventEnvelope, LinkInfo, LinkLevel, Session};
 use serde::Serialize;
@@ -16,7 +16,7 @@ pub(super) const SCHEMA: &[&str] = &[
         status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
         archived INTEGER NOT NULL, context_used INTEGER, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
-        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, account_id TEXT, \
+        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, account_id TEXT, \
         worktree_branch TEXT, roster_row_id TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
@@ -33,26 +33,17 @@ pub(super) const SCHEMA: &[&str] = &[
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
 ];
 
-/// 对既有旧库的幂等列补充（已存在该列时安全忽略）。
-pub(super) const MIGRATIONS: &[&str] = &[
-    "ALTER TABLE sessions ADD COLUMN effort TEXT",
-    "ALTER TABLE sessions ADD COLUMN fast INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE sessions ADD COLUMN account_id TEXT",
-    "ALTER TABLE sessions ADD COLUMN worktree_branch TEXT",
-    "ALTER TABLE sessions ADD COLUMN roster_row_id TEXT",
-];
-
-pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, cwd, permission, \
+pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, cwd, permission, \
     status, account_id, external_id, parent_id, worktree_branch, roster_row_id, archived, \
     context_used, created_at, updated_at";
 
-pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, cwd, \
+pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, cwd, \
     permission, status, account_id, external_id, parent_id, worktree_branch, roster_row_id, \
     archived, context_used, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
-    effort = excluded.effort, fast = excluded.fast, cwd = excluded.cwd, \
+    effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, cwd = excluded.cwd, \
     permission = excluded.permission, status = excluded.status, \
     account_id = excluded.account_id, external_id = excluded.external_id, \
     parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
@@ -68,6 +59,7 @@ pub(super) struct SessionRow {
     model: String,
     effort: Option<String>,
     fast: i64,
+    thinking: i64,
     cwd: String,
     permission: String,
     status: String,
@@ -156,6 +148,7 @@ impl SessionRow {
             model: self.model,
             effort: self.effort,
             fast: self.fast != 0,
+            thinking: self.thinking != 0,
             cwd,
             permission: parse_enum(&self.permission)?,
             status: parse_enum(&self.status)?,

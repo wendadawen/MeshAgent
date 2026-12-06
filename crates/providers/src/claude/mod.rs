@@ -110,6 +110,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             efforts: efforts.clone(),
             default_effort: Some("high".into()),
             supports_fast: false,
+            supports_thinking: false,
+            default_thinking: false,
             supports_image: true,
         },
         ModelInfo {
@@ -118,6 +120,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             efforts,
             default_effort: Some("high".into()),
             supports_fast: false,
+            supports_thinking: false,
+            default_thinking: false,
             supports_image: true,
         },
         ModelInfo {
@@ -126,6 +130,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             efforts: Vec::new(),
             default_effort: None,
             supports_fast: false,
+            supports_thinking: false,
+            default_thinking: false,
             supports_image: true,
         },
     ];

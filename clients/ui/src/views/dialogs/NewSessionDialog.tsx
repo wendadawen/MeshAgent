@@ -1,4 +1,4 @@
-// 新建会话：Agent、账号、模型、推理强度、快速档、项目目录、权限、子会话编组；默认沿用上一次的选择。
+// 新建会话：Agent、账号、模型、推理强度、Thinking、Fast、项目目录、权限、子会话编组；默认沿用上一次的选择。
 
 import { useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
@@ -44,6 +44,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const model = pickModel(visibleModels, modelId, info?.default_model ?? null);
   const [effort, setEffort] = useState<string | null>(last.effort);
   const [fast, setFast] = useState(last.fast);
+  const [thinking, setThinking] = useState<boolean | null>(null);
   const [permission, setPermission] = useState<PermissionMode>(last.permission);
   const [noDir, setNoDir] = useState(props.noDir);
   const [dir, setDir] = useState<string | null>(null);
@@ -58,6 +59,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
         ? effort
         : model.default_effort
       : null;
+  const thinkingValue = model?.supports_thinking ? (thinking ?? model.default_thinking) : false;
 
   const create = async () => {
     if (!model) return;
@@ -67,6 +69,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       model: model.id,
       effort: effortValue,
       fast: model.supports_fast && fast,
+      thinking: thinkingValue,
       dir: noDir ? null : dir,
       permission,
     });
@@ -140,7 +143,10 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
                   key={m.id}
                   type="button"
                   className={m.id === model?.id ? `${styles.mrow} ${styles.mrowOn}` : styles.mrow}
-                  onClick={() => setModelId(m.id)}
+                  onClick={() => {
+                    setModelId(m.id);
+                    setThinking(null);
+                  }}
                 >
                   <span className={styles.mname}>{m.label}</span>
                   <span className={styles.spacer} />
@@ -164,11 +170,18 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
           />
         </div>
       ) : null}
+      {model?.supports_thinking ? (
+        <div className={styles.label}>
+          Thinking
+          <span className={styles.spacer} />
+          <Switch on={thinkingValue} label="Thinking" onChange={setThinking} />
+        </div>
+      ) : null}
       {model?.supports_fast ? (
         <div className={styles.label}>
-          快速档
+          Fast
           <span className={styles.spacer} />
-          <Switch on={fast} label="快速档" onChange={setFast} />
+          <Switch on={fast} label="Fast" onChange={setFast} />
         </div>
       ) : null}
 

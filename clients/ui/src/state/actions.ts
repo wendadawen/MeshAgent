@@ -73,6 +73,7 @@ export interface NewSession {
   model: string | null;
   effort: string | null;
   fast: boolean;
+  thinking: boolean;
   dir: string | null;
   permission: PermissionMode;
 }
@@ -85,6 +86,7 @@ export async function createSession(input: NewSession): Promise<boolean> {
       model: input.model,
       effort: input.effort,
       fast: input.fast,
+      thinking: input.thinking,
       cwd: input.dir,
       title: null,
       permission: input.permission,
@@ -155,14 +157,21 @@ export function answer(sessionId: string, questionId: string, text: string) {
   );
 }
 
-export function setModel(model: string, effort: string | null, fast: boolean) {
+export function setModel(model: string, effort: string | null, fast: boolean, thinking: boolean) {
   return run(async () => {
-    await mutate({ type: "set_session_model", session_id: requireActive(), model, effort, fast });
+    await mutate({
+      type: "set_session_model",
+      session_id: requireActive(),
+      model,
+      effort,
+      fast,
+      thinking,
+    });
     const s = useMesh.getState().sessions.find((x) => x.id === useMesh.getState().activeId);
     if (s)
-      usePrefs
-        .getState()
-        .set({ last: { ...usePrefs.getState().last, provider: s.provider, model, effort, fast } });
+      usePrefs.getState().set({
+        last: { ...usePrefs.getState().last, provider: s.provider, model, effort, fast, thinking },
+      });
   });
 }
 

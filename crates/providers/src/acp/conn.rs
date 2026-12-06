@@ -44,6 +44,7 @@ pub(super) struct DesiredModel {
     pub model: String,
     pub effort: Option<String>,
     pub fast: bool,
+    pub thinking: bool,
 }
 
 pub(super) struct AcpState<A: AcpAdapter> {
@@ -138,17 +139,25 @@ impl<A: AcpAdapter> AcpState<A> {
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) {
-        let (requested, effort, fast) = {
+        let (requested, effort, fast, thinking) = {
             let guard = self.desired_model.lock().await;
-            (guard.model.clone(), guard.effort.clone(), guard.fast)
+            (
+                guard.model.clone(),
+                guard.effort.clone(),
+                guard.fast,
+                guard.thinking,
+            )
         };
         if requested.trim().is_empty() {
             return;
         }
-        let Some(resolved) =
-            self.adapter
-                .resolve_model(&requested, effort.as_deref(), fast, &live.available_models)
-        else {
+        let Some(resolved) = self.adapter.resolve_model(
+            &requested,
+            effort.as_deref(),
+            fast,
+            thinking,
+            &live.available_models,
+        ) else {
             return;
         };
         let mut applied = live.applied_model.lock().await;

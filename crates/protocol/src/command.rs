@@ -74,6 +74,8 @@ pub enum Command {
         #[serde(default)]
         fast: bool,
         #[serde(default)]
+        thinking: bool,
+        #[serde(default)]
         cwd: Option<String>,
         title: Option<String>,
         permission: Option<PermissionMode>,
@@ -107,7 +109,7 @@ pub enum Command {
         question_id: String,
         answer: String,
     },
-    /// 切换会话使用的模型族、推理强度与快速档（运行中下一轮生效）。
+    /// 切换会话使用的模型族、推理强度、快速档与思考模式（运行中下一轮生效）。
     SetSessionModel {
         session_id: String,
         model: String,
@@ -115,6 +117,8 @@ pub enum Command {
         effort: Option<String>,
         #[serde(default)]
         fast: Option<bool>,
+        #[serde(default)]
+        thinking: Option<bool>,
     },
     /// 切换会话权限档位。
     SetSessionPermission {

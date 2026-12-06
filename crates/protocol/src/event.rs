@@ -37,14 +37,6 @@ pub enum Event {
         #[serde(default)]
         images: Vec<ImageAttachment>,
     },
-    /// 空闲态修改模型/强度/快速档时在消息流中留下的分割注记。
-    ModelChanged {
-        model: String,
-        #[serde(default)]
-        effort: Option<String>,
-        #[serde(default)]
-        fast: bool,
-    },
     /// 排队等待发送的消息队列发生变化。
     QueueUpdated { queue: Vec<QueuedMessage> },
     /// 新一轮模型执行开始。

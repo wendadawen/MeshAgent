@@ -51,11 +51,12 @@ pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
     models
 }
 
-/// 将「模型族 + 推理强度 + 快速档」映射到 ACP `availableModels` 中的真实 `modelId`。
+/// 将「模型族 + 推理强度 + 快速档 + 思考模式」映射到 ACP `availableModels` 中的真实 `modelId`。
 pub(crate) fn default_resolve_model(
     requested: &str,
     effort: Option<&str>,
     fast: bool,
+    thinking: bool,
     available: &[AcpModel],
 ) -> Option<String> {
     let req = requested.trim();
@@ -68,8 +69,22 @@ pub(crate) fn default_resolve_model(
         .filter(|e| !e.is_empty())
         .map(str::to_ascii_lowercase);
 
-    // 1) 优先匹配带强度/快速后缀的精确组合（如 AGY 的 `gemini-4-neon-high` 或 Cursor 的 `grok-4.7-high-fast`）。
+    // 1) 优先匹配带思考/强度/快速后缀的精确组合（兼容 `-thinking-high` 与 `-high-thinking` 两种命名）。
     let mut candidates = Vec::new();
+    if thinking {
+        if let Some(ref eff) = effort_lower {
+            if fast {
+                candidates.push(format!("{req_lower}-thinking-{eff}-fast"));
+                candidates.push(format!("{req_lower}-{eff}-thinking-fast"));
+            }
+            candidates.push(format!("{req_lower}-thinking-{eff}"));
+            candidates.push(format!("{req_lower}-{eff}-thinking"));
+        }
+        if fast {
+            candidates.push(format!("{req_lower}-thinking-fast"));
+        }
+        candidates.push(format!("{req_lower}-thinking"));
+    }
     if let Some(ref eff) = effort_lower {
         if fast {
             candidates.push(format!("{req_lower}-{eff}-fast"));
@@ -451,12 +466,53 @@ mod tests {
             },
         ];
         assert_eq!(
-            default_resolve_model("gemini-4-neon", Some("high"), false, &models).as_deref(),
+            default_resolve_model("gemini-4-neon", Some("high"), false, false, &models).as_deref(),
             Some("gemini-4-neon-high")
         );
         assert_eq!(
-            default_resolve_model("grok-4.7", Some("medium"), false, &models).as_deref(),
+            default_resolve_model("grok-4.7", Some("medium"), false, false, &models).as_deref(),
             Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+        );
+        let thinking_models = vec![
+            AcpModel {
+                id: "claude-opus-5-high".into(),
+                name: "Claude Opus 5 1M".into(),
+            },
+            AcpModel {
+                id: "claude-opus-5-thinking-high-fast".into(),
+                name: "Claude Opus 5 1M Thinking Fast".into(),
+            },
+            AcpModel {
+                id: "claude-4.6-opus-max-thinking".into(),
+                name: "Claude Opus 4.6 1M Max Thinking".into(),
+            },
+        ];
+        assert_eq!(
+            default_resolve_model("claude-opus-5", Some("high"), true, true, &thinking_models)
+                .as_deref(),
+            Some("claude-opus-5-thinking-high-fast")
+        );
+        assert_eq!(
+            default_resolve_model(
+                "claude-opus-5",
+                Some("high"),
+                false,
+                false,
+                &thinking_models
+            )
+            .as_deref(),
+            Some("claude-opus-5-high")
+        );
+        assert_eq!(
+            default_resolve_model(
+                "claude-4.6-opus",
+                Some("max"),
+                false,
+                true,
+                &thinking_models
+            )
+            .as_deref(),
+            Some("claude-4.6-opus-max-thinking")
         );
     }
 

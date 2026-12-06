@@ -151,6 +151,8 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
             efforts: effort.into_iter().collect(),
             default_effort: None,
             supports_fast: false,
+            supports_thinking: false,
+            default_thinking: false,
             supports_image: true,
         });
     }

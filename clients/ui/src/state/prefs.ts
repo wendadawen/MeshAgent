@@ -13,6 +13,7 @@ export interface LastChoice {
   model: string | null;
   effort: string | null;
   fast: boolean;
+  thinking: boolean;
   permission: PermissionMode;
   dir: string | null;
 }
@@ -53,6 +54,7 @@ export const usePrefs = create<Prefs>()(
         model: null,
         effort: null,
         fast: false,
+        thinking: false,
         permission: "auto",
         dir: null,
       },

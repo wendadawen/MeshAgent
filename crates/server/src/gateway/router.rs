@@ -96,12 +96,15 @@ pub(crate) async fn dispatch(
             model,
             effort,
             fast,
+            thinking,
             cwd,
             title,
             permission,
         } => match state
             .sessions
-            .create_session(provider, model, effort, fast, cwd, title, permission)
+            .create_session(
+                provider, model, effort, fast, thinking, cwd, title, permission,
+            )
             .await
         {
             Ok(session) => ok(Reply::Session(Box::new(session))),
@@ -178,9 +181,10 @@ pub(crate) async fn dispatch(
             model,
             effort,
             fast,
+            thinking,
         } => match state
             .sessions
-            .set_model(&session_id, &model, effort, fast)
+            .set_model(&session_id, &model, effort, fast, thinking)
             .await
         {
             Ok(session) => ok(Reply::Session(Box::new(session))),

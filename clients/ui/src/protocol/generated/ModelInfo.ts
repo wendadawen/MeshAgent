@@ -25,6 +25,14 @@ default_effort: string | null,
  */
 supports_fast: boolean, 
 /**
+ * 是否支持开关思考模式（同时提供普通版与 Thinking 版）。
+ */
+supports_thinking: boolean, 
+/**
+ * 支持思考模式时的默认状态。
+ */
+default_thinking: boolean, 
+/**
  * 是否支持图片输入。
  */
 supports_image: boolean, };

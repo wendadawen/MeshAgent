@@ -36,15 +36,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         },
       );
     }
-    case "model_changed":
-      return push(closeOpen(t), {
-        kind: "model",
-        key: `m${env.seq}`,
-        ts: env.ts,
-        model: ev.model,
-        effort: ev.effort,
-        fast: ev.fast,
-      });
     case "turn_started": {
       const c = closeOpen(t);
       return { ...push(c, newTurn(c, env)), open: c.entries.length, userPending: false };

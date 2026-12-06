@@ -15,8 +15,8 @@ mod codec;
 mod links;
 
 use codec::{
-    EventRow, MIGRATIONS, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64, as_u64,
-    codec_err, enum_token, like_pattern, opt_i64, query_err,
+    EventRow, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64, as_u64, codec_err,
+    enum_token, like_pattern, opt_i64, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -61,13 +61,6 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
-        for stmt in MIGRATIONS {
-            if let Err(err) = sqlx::query(stmt).execute(&pool).await
-                && !err.to_string().contains("duplicate column")
-            {
-                return Err(StoreError::Init(err.to_string()));
-            }
-        }
         Ok(Self { pool })
     }
 }
@@ -102,6 +95,7 @@ impl Store for SqliteStore {
         let status = enum_token(&session.status)?;
         let archived: i64 = if session.archived { 1 } else { 0 };
         let fast: i64 = if session.fast { 1 } else { 0 };
+        let thinking: i64 = if session.thinking { 1 } else { 0 };
         let cwd = session.cwd.as_deref().unwrap_or("");
         sqlx::query(UPSERT_SESSION_SQL)
             .bind(&session.id)
@@ -110,6 +104,7 @@ impl Store for SqliteStore {
             .bind(&session.model)
             .bind(&session.effort)
             .bind(fast)
+            .bind(thinking)
             .bind(cwd)
             .bind(permission)
             .bind(status)
@@ -369,6 +364,7 @@ mod tests {
             model: "grok-4.7".to_owned(),
             effort: Some("medium".to_owned()),
             fast: false,
+            thinking: false,
             cwd: Some(cwd.to_owned()),
             permission: PermissionMode::Ask,
             status: if archived {

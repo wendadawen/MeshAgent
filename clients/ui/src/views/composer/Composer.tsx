@@ -235,7 +235,7 @@ export function Composer(props: { session: Session }) {
             >
               <VendorGlyph kind={session.provider} size={13} />
               <span className={styles.chipLabel}>
-                {modelLabel(models, session.model, session.effort, session.fast)}
+                {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
               </span>
               <Icon name="chevD" size={12} />
             </button>

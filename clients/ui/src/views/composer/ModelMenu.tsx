@@ -1,4 +1,4 @@
-// 模型弹层：当前账号可用的模型、推理强度、快速档；底部显示驱动实际下发的参数。
+// 模型弹层：当前账号可用的模型、推理强度、Thinking 与 Fast 开关；底部显示驱动实际下发的参数。
 
 import { Icon } from "../../components/Icon";
 import { Segmented, Switch } from "../../components/controls";
@@ -21,7 +21,12 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
         : session.effort && m.efforts.includes(session.effort)
           ? session.effort
           : m.default_effort;
-    void setModel(m.id, effort, session.fast && m.supports_fast);
+    const thinking = m.supports_thinking
+      ? current?.supports_thinking
+        ? session.thinking
+        : m.default_thinking
+      : false;
+    void setModel(m.id, effort, session.fast && m.supports_fast, thinking);
   };
 
   return (
@@ -46,24 +51,34 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
             <Segmented
               value={session.effort ?? current.default_effort ?? ""}
               options={current.efforts.map((e) => [e, e] as const)}
-              onChange={(e) => void setModel(session.model, e, session.fast)}
+              onChange={(e) => void setModel(session.model, e, session.fast, session.thinking)}
             />
           </div>
         </>
       ) : null}
+      {current?.supports_thinking ? (
+        <div className={styles.mopt}>
+          Thinking
+          <Switch
+            on={session.thinking}
+            label="Thinking"
+            onChange={(on) => void setModel(session.model, session.effort, session.fast, on)}
+          />
+        </div>
+      ) : null}
       {current?.supports_fast ? (
         <div className={styles.mopt}>
-          快速档
+          Fast
           <Switch
             on={session.fast}
-            label="快速档"
-            onChange={(on) => void setModel(session.model, session.effort, on)}
+            label="Fast"
+            onChange={(on) => void setModel(session.model, session.effort, on, session.thinking)}
           />
         </div>
       ) : null}
       <div className={styles.mfoot}>
         <span className={styles.mparams}>
-          {modelParams(session.model, session.effort, session.fast)}
+          {modelParams(session.model, session.effort, session.fast, session.thinking)}
         </span>
         {props.busy ? <span>下一轮生效</span> : null}
       </div>
