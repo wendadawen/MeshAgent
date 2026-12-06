@@ -40,7 +40,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
   let links: LinkInfo[] = [];
   let selfId: string | null = null;
   let firstCodeUsed = false;
-  let settings: HubSettings = { name: "MacBook Pro", idle_minutes: 15 };
+  let settings: HubSettings = { name: "MacBook Pro", idle_minutes: 15, enabled_models: {} };
   const entry = (): HubEntry => ({
     hubId: MOCK_HUB_ID,
     name: settings.name,
@@ -81,6 +81,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
         settings = {
           name: command.name?.trim() || settings.name,
           idle_minutes: command.idle_minutes ?? settings.idle_minutes,
+          enabled_models: command.enabled_models ?? settings.enabled_models,
         };
         return { type: "hub_settings", ...settings };
       case "stop_hub":

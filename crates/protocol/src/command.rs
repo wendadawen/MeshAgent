@@ -1,5 +1,7 @@
 //! Link 与 Hub 服务之间的强类型指令（Command）与响应（Reply）。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -39,6 +41,8 @@ pub enum Command {
         name: Option<String>,
         #[serde(default)]
         idle_minutes: Option<u32>,
+        #[serde(default)]
+        enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     },
     /// 生成一次性 Link 配对码。
     CreatePairingCode { level: LinkLevel },

@@ -12,6 +12,7 @@ import type {
   NarrowView,
   PanelState,
   ProviderInfo,
+  ProviderKind,
   QueuedMessage,
   Session,
   Timeline,
@@ -29,6 +30,8 @@ export interface MeshState {
   hubName: string;
   /** Hub 空闲休眠分钟数（0 表示不休眠），连上并拉取设置前为 null。 */
   idleMinutes: number | null;
+  /** Hub 上各厂商自定义启用的模型 ID 表（未包含某厂商键表示该厂商全部启用）。 */
+  enabledModels: Partial<Record<ProviderKind, string[]>>;
   /** 同机 Hub 状态（只有能在本机启动 Hub 的平台才有意义）。 */
   localHub: LocalHubStatus;
   localHubBusy: boolean;
@@ -66,6 +69,7 @@ export const useMesh = create<MeshState>()(() => ({
   connection: { state: "disconnected", reason: null },
   hubName: "Hub",
   idleMinutes: null,
+  enabledModels: {},
   localHub: { supported: false, running: false, pairingCode: null },
   localHubBusy: false,
   currentLink: null,

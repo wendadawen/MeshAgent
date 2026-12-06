@@ -3,7 +3,6 @@
 import { useMemo } from "react";
 import type { HubEntry } from "../bridge/interface";
 import { isOnThisMachine } from "./connection";
-import { usePrefs } from "./prefs";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
 import type {
@@ -81,7 +80,7 @@ export function useVisibleModels(
   alwaysKeepId?: string | null,
 ): ModelInfo[] {
   const models = useModels(kind);
-  const enabledIds = usePrefs((s) => (kind ? s.enabledModels[kind] : undefined));
+  const enabledIds = useMesh((s) => (kind ? s.enabledModels[kind] : undefined));
   return useMemo(
     () => filterVisibleModels(models, enabledIds, alwaysKeepId),
     [models, enabledIds, alwaysKeepId],

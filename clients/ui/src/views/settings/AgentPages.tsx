@@ -4,8 +4,11 @@ import { useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, PhaseTag, Switch, Tag, TextInput } from "../../components/controls";
 import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
-import { refreshProviders } from "../../state/hubActions";
-import { usePrefs } from "../../state/prefs";
+import {
+  refreshProviders,
+  setProviderEnabledModels,
+  toggleProviderModel,
+} from "../../state/hubActions";
 import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind } from "../../state/types";
@@ -14,7 +17,7 @@ import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const providers = useMesh((s) => s.providers);
-  const enabledModels = usePrefs((s) => s.enabledModels);
+  const enabledModels = useMesh((s) => s.enabledModels);
   return (
     <Card>
       {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
@@ -50,9 +53,10 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
 
 export function AgentDetail(props: { kind: string; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
-  const enabledMap = usePrefs((s) => s.enabledModels);
-  const toggleModel = usePrefs((s) => s.toggleModel);
-  const setEnabledModels = usePrefs((s) => s.setEnabledModels);
+  const enabledMap = useMesh((s) => s.enabledModels);
+  const currentLink = useMesh((s) => s.currentLink);
+  const connection = useMesh((s) => s.connection);
+  const canEdit = connection.state === "connected" && currentLink?.level === "admin";
   const [query, setQuery] = useState("");
 
   const allIds = useMemo(() => provider?.models.map((m) => m.id) ?? [], [provider]);
@@ -117,15 +121,15 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
             <>
               <Button
                 size="xs"
-                disabled={custom === undefined}
-                onClick={() => setEnabledModels(provider.kind, null)}
+                disabled={!canEdit || custom === undefined}
+                onClick={() => void setProviderEnabledModels(provider.kind, null)}
               >
                 全选
               </Button>
               <Button
                 size="xs"
-                disabled={enabledCount === 0}
-                onClick={() => setEnabledModels(provider.kind, [])}
+                disabled={!canEdit || enabledCount === 0}
+                onClick={() => void setProviderEnabledModels(provider.kind, [])}
               >
                 清空
               </Button>
@@ -158,8 +162,9 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
                     <button
                       key={m.id}
                       type="button"
+                      disabled={!canEdit}
                       className={on ? styles.modelRow : `${styles.modelRow} ${styles.modelOff}`}
-                      onClick={() => toggleModel(provider.kind, m.id, allIds)}
+                      onClick={() => void toggleProviderModel(provider.kind, m.id, allIds)}
                     >
                       <span
                         className={on ? `${styles.modelBox} ${styles.modelBoxOn}` : styles.modelBox}

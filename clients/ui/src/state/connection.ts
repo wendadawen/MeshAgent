@@ -106,10 +106,30 @@ async function adoptLocalHub(): Promise<HubEntry[]> {
   return requireBridge().listHubs();
 }
 
+/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据）。 */
+function clearHubState() {
+  useMesh.setState({
+    idleMinutes: null,
+    enabledModels: {},
+    currentLink: null,
+    providers: [],
+    links: [],
+    sessions: [],
+    activeId: null,
+    unread: {},
+    queues: {},
+    runStartedAt: {},
+    timelines: {},
+    lastSeq: 0,
+  });
+}
+
 /** 选中并连接指定 Hub。 */
 export async function connectHub(hubId: string) {
   const b = requireBridge();
+  const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
+  if (prevHubId && prevHubId !== hubId) clearHubState();
   useMesh.setState({ hubId, hubName: entry?.name ?? "Hub" });
   await b.connect(hubId);
   onConnection(await b.getHubState(hubId));
@@ -145,8 +165,19 @@ export async function pairHub(code: string): Promise<HubEntry> {
 
 export async function removeHub(hubId: string) {
   const b = requireBridge();
+  const wasCurrent = useMesh.getState().hubId === hubId;
   await b.removeHub(hubId);
-  useMesh.setState({ hubs: await b.listHubs() });
+  const hubs = await b.listHubs();
+  useMesh.setState({ hubs });
+  if (wasCurrent) {
+    clearHubState();
+    useMesh.setState({
+      hubId: null,
+      hubName: "Hub",
+      connection: { state: "disconnected", reason: null },
+    });
+    if (hubs[0]) await connectHub(hubs[0].hubId);
+  }
 }
 
 /** 能弹系统通知就一律弹（不论窗口是否在前台）；没在看的会话另外弹应用内提示。 */
@@ -204,7 +235,11 @@ async function refreshHub() {
     }),
     invoke({ type: "get_hub_settings" }).then((reply) => {
       if (reply.type === "hub_settings")
-        useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
+        useMesh.setState({
+          hubName: reply.name,
+          idleMinutes: reply.idle_minutes,
+          enabledModels: reply.enabled_models,
+        });
     }),
     invoke({ type: "current_link" }).then((reply) => {
       if (reply.type !== "link") return;

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { refreshLinks } from "../../state/hubActions";
+import { useMesh } from "../../state/store";
 import { setNarrowView } from "../../state/ui";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
@@ -40,10 +41,17 @@ const TITLES = Object.fromEntries(
   [...LINK_PAGES, ...HUB_PAGES, ["about", "关于", "info"]].map(([k, t]) => [k, t]),
 ) as Record<Page, string>;
 
+const HUB_PAGE_KEYS = new Set<Page>(HUB_PAGES.map(([k]) => k));
+
 export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const [page, setPage] = useState<Page | null>(props.narrow ? null : "general");
   const [agent, setAgent] = useState<string | null>(null);
-  const current: Page = page ?? "general";
+  const connection = useMesh((s) => s.connection);
+  const currentLink = useMesh((s) => s.currentLink);
+  // 按设计规范：Hub 级设置仅 admin 级 Link 可见可改；未连接时保留入口方便查看状态或启动同机 Hub。
+  const hideHubPages = connection.state === "connected" && currentLink?.level === "write";
+  const rawCurrent: Page = page ?? "general";
+  const current: Page = hideHubPages && HUB_PAGE_KEYS.has(rawCurrent) ? "general" : rawCurrent;
   const showContent = !props.narrow || page !== null;
 
   const go = (next: Page) => {
@@ -116,8 +124,12 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
         <nav className={styles.nav}>
           <div className={styles.navHead}>Link</div>
           {LINK_PAGES.map(navButton)}
-          <div className={styles.navHead}>Hub</div>
-          {HUB_PAGES.map(navButton)}
+          {hideHubPages ? null : (
+            <>
+              <div className={styles.navHead}>Hub</div>
+              {HUB_PAGES.map(navButton)}
+            </>
+          )}
           <div className={styles.navSep} />
           {navButton(["about", "关于", "info"])}
         </nav>

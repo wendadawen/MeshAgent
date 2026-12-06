@@ -1,5 +1,7 @@
 //! 核心领域模型定义（全链路前后端共享）。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -8,7 +10,7 @@ fn default_true() -> bool {
 }
 
 /// 支持的 Agent 厂商标识。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum ProviderKind {
@@ -293,6 +295,9 @@ pub struct HubSettings {
     pub name: String,
     /// 会话无活动多少分钟后释放常驻 CLI 进程；0 表示不休眠。
     pub idle_minutes: u32,
+    /// 各厂商自定义启用的模型 ID 列表（未包含某个厂商键表示该厂商全部启用）。
+    #[serde(default)]
+    pub enabled_models: BTreeMap<ProviderKind, Vec<String>>,
 }
 
 /// 厂商账号与运行环境配置（第 3 期完善多账号与出口防护）。
