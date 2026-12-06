@@ -44,6 +44,7 @@ jobs:
           workspaces: |
             . -> target
             clients/desktop/src-tauri -> target
+            clients/mobile/src-tauri -> target
 
       # 安装 Node.js（用于运行前端构建和检查脚本）
       - uses: actions/setup-node@v4

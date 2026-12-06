@@ -27,3 +27,4 @@ Thumbs.db
 # 自动生成的中间产物
 crates/protocol/bindings/
 clients/desktop/src-tauri/gen/
+clients/mobile/src-tauri/gen/

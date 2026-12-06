@@ -212,8 +212,8 @@ MeshAgent/
 
 - **第 1 阶段：核心底座 + 4 家常驻 Agent + 桌面端完整流程**
   - 完成 7 大冻结接口、SQLite WAL、本机直连与 `since_seq` 补齐、Link 平等配对（首次配对码与二维码）、4 家主力 Agent 常驻驱动、热进程休眠与后台进程观测启停（侧栏指示灯、会话详情 PID/内存/闲置、Hub 全局进程列表）、动态上下文窗口上限持久化、桌面端自动更新（国内镜像加速）以及 `clients/ui`（含无项目会话、模型族/推理强度/Thinking/Fast、Hub 级启用模型管理、原文工具记录、回合页脚、图片发送与提问卡片）。
-- **第 2 阶段：远程加密中继 + Android App**
-  - 落地 `transport/{crypto,wss}` 与 `wss-relay`、开放局域网直连、多 Hub 切换、Link 降级、全局待处理、`clients/mobile`（全功能一致 + 后台轻保活与系统通知）。
+- **第 2 阶段：远程加密中继 + 移动端原生壳（已完成）**
+  - 完成 `Noise_XX_25519_ChaChaPoly_BLAKE2s` 端到端加密与大帧分片（`transport/crypto`）、Hub 静态公钥持久化与公钥钉扎防中间人、默认 `0.0.0.0:39771` 局域网直连与零发包路由探测（`transport/lan/addrs`）、零内部依赖单二进制 WSS 盲转中继（`transport/wss-relay`）及动态中继监听（`transport/wss` + `MeshTransport`）、`connector` 局域网优先与自动中继回退（`ConnectionVia`）及共享 `FileHubStore`、多 Hub 切换与记忆、Link 权限升降级（即时生效与最后管理员保护）、Link 通知开关与轻提示音，以及 `clients/mobile` Tauri v2 移动端原生壳与 `.github/workflows/android.yml` 云端 APK 打包流程。
 - **第 3 阶段：多账号隔离、中途换号与出口防护**
   - 落地 `AccountProvider`、账号级 `egress` 防国内直连与代理桥、多桶额度查询、会话中途无损换 Agent / 账号（全量原文直传 / `handoff.md`）。
 - **第 4 阶段：任意会话按编组调度子会话**

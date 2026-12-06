@@ -1,0 +1,71 @@
+# GitHub Actions Android APK 打包工作流
+# 推送 v* 发版标签或手动触发时，在云端 Linux 环境自动构建 Android APK。
+
+name: Android APK
+
+on:
+  # 手动点击触发打包测试
+  workflow_dispatch:
+  # 推送版本号标签时随桌面端一同产出 Android APK
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-android:
+    name: 构建 Android APK (arm64)
+    runs-on: ubuntu-latest
+    steps:
+      # 拉取代码
+      - uses: actions/checkout@v4
+
+      # 安装 JDK 17（Android Gradle 构建要求）
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 安装 Android SDK 与 NDK
+      - uses: android-actions/setup-android@v3
+
+      - name: 安装 Android NDK 与构建工具
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      # 安装 Rust 工具链并添加 Android ARM64 编译目标
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      # 缓存 Rust 编译依赖
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            clients/mobile/src-tauri -> target
+
+      # 安装 Node.js 与前端依赖
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装前端与移动端 Tauri CLI 依赖
+        run: |
+          npm --prefix clients/ui ci
+          npm --prefix clients/mobile install
+
+      # 初始化 Android 原生工程并构建 ARM64 APK
+      - name: 构建 Android APK
+        run: |
+          npm --prefix clients/mobile run android:init -- --ci
+          npm --prefix clients/mobile run android:build -- --target aarch64
+
+      # 上传构建产物供下载测试
+      - name: 上传 APK 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshagent-android-apk
+          path: clients/mobile/src-tauri/gen/android/app/build/outputs/apk/**/*.apk

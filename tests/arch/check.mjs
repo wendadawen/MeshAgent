@@ -50,10 +50,12 @@ function checkCrateDag() {
   const allowedDeps = {
     "crates/protocol/Cargo.toml": [],
     "crates/transport/Cargo.toml": ["mesh-protocol"],
+    "crates/transport/wss-relay/Cargo.toml": [],
     "crates/providers/Cargo.toml": ["mesh-protocol"],
     "crates/connector/Cargo.toml": ["mesh-protocol", "mesh-transport"],
     "crates/server/Cargo.toml": ["mesh-protocol", "mesh-transport", "mesh-providers"],
     "clients/desktop/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-transport"],
+    "clients/mobile/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-transport"],
   };
 
   for (const [manifestRel, allowed] of Object.entries(allowedDeps)) {
@@ -136,6 +138,7 @@ function checkRustHygiene() {
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri/src"), (f) => f.endsWith(".rs")),
+    ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri/src"), (f) => f.endsWith(".rs")),
   ];
   for (const file of rsFiles) {
     const r = rel(file);
