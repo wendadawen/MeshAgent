@@ -44,16 +44,21 @@ pub struct SessionManager {
 impl SessionManager {
     pub fn new(store: Arc<dyn Store>, providers: Arc<ProviderRegistry>, data_dir: PathBuf) -> Self {
         let (events, _) = broadcast::channel(2048);
+        let engine = Engine {
+            store,
+            providers,
+            events,
+            data_dir,
+        };
         let lives = Arc::new(Mutex::new(HashMap::new()));
         let idle_minutes = Arc::new(AtomicU32::new(DEFAULT_IDLE_MINUTES));
-        spawn_idle_reaper(Arc::downgrade(&lives), Arc::clone(&idle_minutes));
+        spawn_idle_reaper(
+            Arc::downgrade(&lives),
+            engine.clone(),
+            Arc::clone(&idle_minutes),
+        );
         Self {
-            engine: Engine {
-                store,
-                providers,
-                events,
-                data_dir,
-            },
+            engine,
             lives,
             idle_minutes,
         }
@@ -330,12 +335,13 @@ impl SessionManager {
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。
     #[cfg(test)]
     pub(crate) async fn reap_idle_drivers(&self, min_idle: Duration) -> usize {
-        sweep_idle(&self.lives, min_idle).await
+        sweep_idle(&self.lives, &self.engine, min_idle).await
     }
 }
 
 fn spawn_idle_reaper(
     lives: Weak<Mutex<HashMap<String, Arc<LiveSession>>>>,
+    engine: Engine,
     idle_minutes: Arc<AtomicU32>,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -353,7 +359,8 @@ fn spawn_idle_reaper(
             if minutes == 0 {
                 continue;
             }
-            let reaped = sweep_idle(&map, Duration::from_secs(u64::from(minutes) * 60)).await;
+            let reaped =
+                sweep_idle(&map, &engine, Duration::from_secs(u64::from(minutes) * 60)).await;
             if reaped > 0 {
                 tracing::info!("已空闲休眠 {reaped} 个常驻会话进程");
             }
@@ -361,11 +368,15 @@ fn spawn_idle_reaper(
     });
 }
 
-async fn sweep_idle(lives: &Mutex<HashMap<String, Arc<LiveSession>>>, min_idle: Duration) -> usize {
+pub(super) async fn sweep_idle(
+    lives: &Mutex<HashMap<String, Arc<LiveSession>>>,
+    engine: &Engine,
+    min_idle: Duration,
+) -> usize {
     let snapshot: Vec<Arc<LiveSession>> = lives.lock().await.values().cloned().collect();
     let mut reaped = 0;
     for live in snapshot {
-        if live.detach_if_idle(Some(min_idle)).await {
+        if live.detach_if_idle(engine, Some(min_idle)).await {
             reaped += 1;
         }
     }

@@ -22,6 +22,7 @@ export type {
   QuestionOption,
   QueuedMessage,
   Session,
+  SessionProcessInfo,
   SessionStatus,
   TurnUsage,
 } from "../protocol";

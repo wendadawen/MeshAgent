@@ -13,7 +13,9 @@ use tracing::debug;
 use crate::acp::AcpAdapter;
 use crate::acp::conn::{AcpState, DesiredModel};
 use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, permission_outcome};
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec, TurnInput};
+use crate::traits::{
+    DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
+};
 
 const COMPACT_PROMPT: &str =
     "请用简洁中文总结截至目前的对话目标、已完成的改动、关键约束与下一步计划，便于继续后续工作。";
@@ -162,6 +164,25 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
 
     async fn compact(&self) -> Result<(), ProviderError> {
         self.send_turn(TurnInput::text(COMPACT_PROMPT)).await
+    }
+
+    async fn process_status(&self) -> DriverProcessStatus {
+        let guard = self.state.conn.lock().await;
+        match guard.as_ref() {
+            Some(live) if !live.rpc.is_closed() => DriverProcessStatus {
+                alive: true,
+                pid: live.rpc.pid(),
+            },
+            _ => DriverProcessStatus {
+                alive: false,
+                pid: None,
+            },
+        }
+    }
+
+    async fn warm_up(&self) -> Result<(), ProviderError> {
+        self.state.ensure_ready().await?;
+        Ok(())
     }
 
     async fn stop(&self) -> Result<(), ProviderError> {

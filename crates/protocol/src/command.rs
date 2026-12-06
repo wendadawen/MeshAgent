@@ -10,7 +10,7 @@ use crate::event::EventEnvelope;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings, ImageAttachment, LinkInfo,
     LinkLevel, PermissionMode, ProviderInfo, ProviderKind, QuestionRequest, QueuedMessage,
-    ServerInfo, Session,
+    ServerInfo, Session, SessionProcessInfo,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -133,6 +133,14 @@ pub enum Command {
     CompactSession { session_id: String },
     /// 清空当前会话上下文并重置底层续聊状态（`/clear`，历史记录仍在 SQLite 保留）。
     ClearSession { session_id: String },
+    /// 列出当前 Hub 下所有存活的后台 CLI 子进程（PID、内存、闲置时长）。
+    ListProcesses,
+    /// 手动启动（预热）单个会话的后台 CLI 子进程。
+    WakeSession { session_id: String },
+    /// 手动休眠单个会话的空闲后台 CLI 子进程（保留会话与续聊 ID）。
+    SleepSession { session_id: String },
+    /// 一键休眠当前 Hub 下全部空闲的常驻 CLI 子进程。
+    SleepIdleSessions,
     /// 拉取指定序号之后的全部增量事件（断线续传核心指令）。
     EventsSince {
         #[ts(type = "number")]
@@ -194,5 +202,11 @@ pub enum Reply {
         events: Vec<EventEnvelope>,
         #[ts(type = "number")]
         latest_seq: u64,
+    },
+    Processes {
+        processes: Vec<SessionProcessInfo>,
+    },
+    Slept {
+        count: u32,
     },
 }

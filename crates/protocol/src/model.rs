@@ -155,10 +155,35 @@ pub struct Session {
     #[serde(default)]
     #[ts(type = "number")]
     pub context_limit: u64,
+    /// 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
+    #[serde(default)]
+    pub process_alive: bool,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
     pub updated_at: i64,
+}
+
+/// 单个会话后台常驻 CLI 子进程的实时快照（PID、内存占用与活跃时间）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionProcessInfo {
+    pub session_id: String,
+    pub session_title: String,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub status: SessionStatus,
+    /// 操作系统进程 ID（拉起中或测试驱动可能为空）。
+    pub pid: Option<u32>,
+    /// 进程树常驻内存（RSS，字节）；平台不支持或进程刚退出时为空。
+    #[ts(type = "number | null")]
+    pub memory_bytes: Option<u64>,
+    /// 最近一次活跃的 Unix 毫秒时间戳。
+    #[ts(type = "number")]
+    pub last_active_at: i64,
+    /// 子进程启动的 Unix 毫秒时间戳。
+    #[ts(type = "number")]
+    pub started_at: i64,
 }
 
 /// 图片附件（仅支持图片输入）。

@@ -136,6 +136,51 @@ export async function refreshLinks() {
   }
 }
 
+export async function refreshProcesses() {
+  try {
+    const reply = await invoke({ type: "list_processes" });
+    if (reply.type === "processes") useMesh.setState({ processes: reply.processes });
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+/** 手动启动单个会话的后台 CLI 常驻进程。 */
+export async function wakeSession(sessionId: string) {
+  try {
+    const reply = await invoke({ type: "wake_session", session_id: sessionId });
+    if (reply.type !== "session") throw unexpected(reply);
+    toast("后台进程已启动", "check");
+    await refreshProcesses();
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+/** 手动休眠单个会话的空闲后台 CLI 常驻进程。 */
+export async function sleepSession(sessionId: string) {
+  try {
+    const reply = await invoke({ type: "sleep_session", session_id: sessionId });
+    if (reply.type !== "session") throw unexpected(reply);
+    toast("后台进程已休眠", "check");
+    await refreshProcesses();
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+/** 一键休眠当前 Hub 下全部空闲的常驻 CLI 子进程。 */
+export async function sleepIdleSessions() {
+  try {
+    const reply = await invoke({ type: "sleep_idle_sessions" });
+    if (reply.type !== "slept") throw unexpected(reply);
+    toast(reply.count > 0 ? `已休眠 ${reply.count} 个空闲进程` : "没有可休眠的空闲进程", "check");
+    await refreshProcesses();
+  } catch (err) {
+    reportError(err);
+  }
+}
+
 export async function createPairingCode(
   level: LinkLevel,
 ): Promise<{ code: string; expiresAt: number } | null> {

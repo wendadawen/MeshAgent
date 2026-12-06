@@ -125,6 +125,9 @@ impl CodexState {
 
         let live = Arc::new(LiveCodex { rpc, thread_id });
         *guard = Some(Arc::clone(&live));
+        let _ = self
+            .events
+            .send(DriverEvent::ProcessStateChanged { alive: true });
         Ok(live)
     }
 
@@ -255,6 +258,9 @@ async fn pump_inbound(
                         (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
                     state.finish_turn(false, cancelled, error).await;
                 }
+                let _ = state
+                    .events
+                    .send(DriverEvent::ProcessStateChanged { alive: false });
                 break;
             }
         }

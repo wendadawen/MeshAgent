@@ -91,6 +91,9 @@ impl ClaudeState {
         }
 
         *guard = Some(Arc::clone(&channel));
+        let _ = self
+            .events
+            .send(DriverEvent::ProcessStateChanged { alive: true });
         let state_loop = Arc::clone(self);
         let ch_loop = Arc::clone(&channel);
         tokio::spawn(async move {
@@ -227,6 +230,9 @@ async fn pump_claude(
         let error = (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
         state.finish_turn(false, cancelled, error, None).await;
     }
+    let _ = state
+        .events
+        .send(DriverEvent::ProcessStateChanged { alive: false });
 }
 
 async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel>, msg: &Value) {

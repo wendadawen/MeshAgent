@@ -154,6 +154,15 @@ export function describeModel(models: ModelInfo[], raw: string): string {
   return modelLabel(models, id, effort, rest.includes("fast"), rest.includes("thinking"));
 }
 
+/** 内存占用「142 MB / 1.2 GB」 */
+export function memorySize(bytes: number | null): string {
+  if (bytes === null || bytes <= 0) return "—";
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  if (mb >= 1) return `${Math.round(mb)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 /** 驱动下发的参数「grok-4.7 · medium · fast」 */
 export function modelParams(
   id: string,

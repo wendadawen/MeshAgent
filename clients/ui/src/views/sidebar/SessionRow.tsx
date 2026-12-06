@@ -18,7 +18,8 @@ export function toneOf(session: Session, unread: boolean): DotTone {
     case "error":
       return "error";
     default:
-      return unread && !session.archived ? "unread" : "idle";
+      if (unread && !session.archived) return "unread";
+      return session.process_alive ? "online" : "idle";
   }
 }
 

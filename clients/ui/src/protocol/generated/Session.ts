@@ -50,4 +50,8 @@ context_used: number | null,
 /**
  * 模型上下文上限 token 数；0 表示尚未接入。
  */
-context_limit: number, created_at: number, updated_at: number, };
+context_limit: number, 
+/**
+ * 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
+ */
+process_alive: boolean, created_at: number, updated_at: number, };

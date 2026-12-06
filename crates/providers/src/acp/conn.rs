@@ -135,6 +135,9 @@ impl<A: AcpAdapter> AcpState<A> {
         });
         self.sync_model(&live).await;
         *guard = Some(Arc::clone(&live));
+        let _ = self
+            .events
+            .send(DriverEvent::ProcessStateChanged { alive: true });
         Ok(live)
     }
 
@@ -255,6 +258,9 @@ async fn pump_inbound<A: AcpAdapter>(
                     warn!("ACP 常驻进程退出，stderr: {stderr}");
                 }
                 state.cancel_pending_approvals().await;
+                let _ = state
+                    .events
+                    .send(DriverEvent::ProcessStateChanged { alive: false });
                 break;
             }
             RpcInbound::Notification { .. } => {}

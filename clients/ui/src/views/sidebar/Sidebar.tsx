@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { IconButton, StatusDot } from "../../components/controls";
 import { archive, selectSession } from "../../state/actions";
 import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
@@ -16,6 +16,7 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const [query, setQuery] = useState("");
   const [archOpen, setArchOpen] = useState(false);
   const sessions = useMesh((s) => s.sessions);
+  const aliveCount = useMemo(() => sessions.filter((x) => x.process_alive).length, [sessions]);
   const archived = useMemo(() => sessions.filter((x) => x.archived && !x.parent_id), [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
@@ -87,10 +88,23 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
         <button
           type="button"
           className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
-          onClick={openSettings}
+          onClick={() => openSettings()}
         >
           <Icon name="gear" size={16} />
           设置
+        </button>
+        <button
+          type="button"
+          className={styles.procBtn}
+          title={
+            aliveCount > 0
+              ? `${aliveCount} 个后台进程常驻中，点击查看管理`
+              : "当前没有常驻后台进程，点击管理"
+          }
+          onClick={() => openSettings("host")}
+        >
+          <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
+          <span>{aliveCount} 进程</span>
         </button>
       </div>
     </div>

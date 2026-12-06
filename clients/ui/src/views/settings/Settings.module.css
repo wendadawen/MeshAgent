@@ -468,6 +468,18 @@
   color: var(--color-text-3);
 }
 
+.procLink {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+.procLink:hover {
+  color: var(--color-accent);
+  text-decoration: underline;
+}
+
 @media (max-width: 959px) {
   .nav {
     width: 100%;

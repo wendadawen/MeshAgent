@@ -164,6 +164,10 @@ impl JsonRpcClient {
         self.closed.load(Ordering::SeqCst) || self.channel.is_closed()
     }
 
+    pub(crate) fn pid(&self) -> Option<u32> {
+        (!self.is_closed()).then(|| self.channel.pid()).flatten()
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.channel.shutdown().await;

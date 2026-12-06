@@ -278,7 +278,8 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::ListLinks
         | Command::RevokeLink { .. }
         | Command::StopHub
-        | Command::UpdateHubSettings { .. } => LinkLevel::Admin,
+        | Command::UpdateHubSettings { .. }
+        | Command::SleepIdleSessions => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SendMessage { .. }
         | Command::CancelQueuedMessage { .. }
@@ -291,6 +292,9 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::ArchiveSession { .. }
         | Command::CompactSession { .. }
         | Command::ClearSession { .. }
+        | Command::ListProcesses
+        | Command::WakeSession { .. }
+        | Command::SleepSession { .. }
         | Command::Ping
         | Command::ServerInfo
         | Command::GetHubSettings

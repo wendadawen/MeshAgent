@@ -17,7 +17,9 @@ use crate::claude::control::{
     claude_permission_mode,
 };
 use crate::claude::map::ClaudeTurnParser;
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec, TurnInput};
+use crate::traits::{
+    DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
+};
 
 pub(crate) struct ClaudeSession {
     state: Arc<ClaudeState>,
@@ -197,6 +199,25 @@ impl DriverSession for ClaudeSession {
 
     async fn compact(&self) -> Result<(), ProviderError> {
         self.send_turn(TurnInput::text("/compact")).await
+    }
+
+    async fn process_status(&self) -> DriverProcessStatus {
+        let guard = self.state.channel.lock().await;
+        match guard.as_ref() {
+            Some(ch) if !ch.is_closed() => DriverProcessStatus {
+                alive: true,
+                pid: ch.pid(),
+            },
+            _ => DriverProcessStatus {
+                alive: false,
+                pid: None,
+            },
+        }
+    }
+
+    async fn warm_up(&self) -> Result<(), ProviderError> {
+        self.state.ensure_channel().await?;
+        Ok(())
     }
 
     async fn stop(&self) -> Result<(), ProviderError> {

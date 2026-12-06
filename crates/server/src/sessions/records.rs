@@ -86,6 +86,7 @@ impl SessionManager {
             archived: false,
             context_used: None,
             context_limit: 0,
+            process_alive: false,
             created_at: now,
             updated_at: now,
         };
@@ -331,7 +332,7 @@ impl SessionManager {
             })
             .await?;
         if archived && let Some(live) = self.lives.lock().await.get(session_id).cloned() {
-            live.detach_if_idle(None).await;
+            live.detach_if_idle(&self.engine, None).await;
         }
         Ok(session)
     }

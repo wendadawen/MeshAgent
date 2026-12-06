@@ -14,7 +14,9 @@ use tracing::debug;
 
 use crate::codex::conn::CodexState;
 use crate::codex::map::{approval_policy, approval_reply, build_turn_input, sandbox_policy};
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionLaunchSpec, TurnInput};
+use crate::traits::{
+    DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
+};
 
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -208,6 +210,25 @@ impl DriverSession for CodexSession {
                 state.finish_turn(false, false, Some(error)).await;
             }
         });
+        Ok(())
+    }
+
+    async fn process_status(&self) -> DriverProcessStatus {
+        let guard = self.state.conn.lock().await;
+        match guard.as_ref() {
+            Some(live) if !live.rpc.is_closed() => DriverProcessStatus {
+                alive: true,
+                pid: live.rpc.pid(),
+            },
+            _ => DriverProcessStatus {
+                alive: false,
+                pid: None,
+            },
+        }
+    }
+
+    async fn warm_up(&self) -> Result<(), ProviderError> {
+        self.state.ensure_ready().await?;
         Ok(())
     }
 

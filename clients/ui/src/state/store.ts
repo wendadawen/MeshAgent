@@ -15,6 +15,7 @@ import type {
   ProviderKind,
   QueuedMessage,
   Session,
+  SessionProcessInfo,
   Timeline,
   Toast,
   ToastIcon,
@@ -39,9 +40,11 @@ export interface MeshState {
   currentLink: LinkInfo | null;
   providers: ProviderInfo[];
   links: LinkInfo[];
+  processes: SessionProcessInfo[];
   sessions: Session[];
   activeId: string | null;
   mode: "chat" | "settings";
+  settingsPage: string | null;
   narrowView: NarrowView;
   unread: Record<string, true>;
   queues: Record<string, QueuedMessage[]>;
@@ -75,9 +78,11 @@ export const useMesh = create<MeshState>()(() => ({
   currentLink: null,
   providers: [],
   links: [],
+  processes: [],
   sessions: [],
   activeId: null,
   mode: "chat",
+  settingsPage: null,
   narrowView: "list",
   unread: {},
   queues: {},

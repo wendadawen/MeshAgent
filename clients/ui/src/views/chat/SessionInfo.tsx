@@ -1,12 +1,14 @@
 // 会话信息弹层：用量、运行参数、子会话编组（或子会话的来源）。
 
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, ProgressBar } from "../../components/controls";
+import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
 import {
+  duration,
   fullTime,
+  memorySize,
   modelLabel,
   modelParams,
   relAgo,
@@ -16,7 +18,9 @@ import {
   tokens,
   VENDOR_NAME,
 } from "../../state/format";
-import { useModels, useSession, useTimeline } from "../../state/selectors";
+import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActions";
+import { isBusy, useModels, useSession, useTimeline } from "../../state/selectors";
+import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, openDialog } from "../../state/ui";
 import { useNow } from "../hooks";
@@ -37,7 +41,40 @@ export function SessionInfo(props: { session: Session }) {
   const models = useModels(session.provider);
   const timeline = useTimeline(session.id);
   const parent = useSession(session.parent_id);
-  const now = useNow(20_000);
+  const proc = useMesh((s) => s.processes.find((p) => p.session_id === session.id) ?? null);
+  const idleMinutes = useMesh((s) => s.idleMinutes);
+  const online = useMesh((s) => s.connection.state === "connected");
+  const [procBusy, setProcBusy] = useState(false);
+  const alive = session.process_alive || proc !== null;
+  const busy = isBusy(session);
+  const now = useNow(alive ? 1000 : 20_000);
+
+  useEffect(() => {
+    if (!online) return;
+    void refreshProcesses();
+    const timer = window.setInterval(() => void refreshProcesses(), 5000);
+    return () => window.clearInterval(timer);
+  }, [online, session.id]);
+
+  const toggleProcess = async () => {
+    setProcBusy(true);
+    try {
+      if (alive) await sleepSession(session.id);
+      else await wakeSession(session.id);
+    } finally {
+      setProcBusy(false);
+    }
+  };
+
+  const idleText = () => {
+    if (busy) return "运行中";
+    if (!proc) return "—";
+    const idleMs = Math.max(0, now - proc.last_active_at);
+    const base = duration(idleMs);
+    if (!idleMinutes || idleMinutes <= 0) return base;
+    const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
+    return `${base}（${duration(remainMs)}后休眠）`;
+  };
   const turns = timeline.entries.filter((e) => e.kind === "turn" && e.finishedAt !== null);
   const hasUsage = turns.some((e) => e.kind === "turn" && e.usage !== null);
   const sum = (pick: "input_tokens" | "output_tokens") =>
@@ -65,6 +102,31 @@ export function SessionInfo(props: { session: Session }) {
       </Row>
       <MenuSep />
       <div className={styles.uh}>运行</div>
+      <div className={styles.ur}>
+        <span>后台进程</span>
+        <span className={styles.procAct}>
+          <StatusDot tone={alive ? (busy ? "running" : "online") : "offline"} />
+          <span>{alive ? (busy ? "运行中" : "常驻中") : "已休眠"}</span>
+          <Button
+            size="xs"
+            disabled={!online || procBusy || (alive && busy)}
+            title={alive && busy ? "会话运行中，请先打断后再休眠" : undefined}
+            onClick={() => void toggleProcess()}
+          >
+            {procBusy ? (alive ? "休眠中…" : "启动中…") : alive ? "休眠" : "启动"}
+          </Button>
+        </span>
+      </div>
+      {alive && proc ? (
+        <>
+          <Row label="PID / 内存">
+            <span className={styles.mono}>
+              {proc.pid !== null ? `PID ${proc.pid}` : "—"} · {memorySize(proc.memory_bytes)}
+            </span>
+          </Row>
+          <Row label="闲置">{idleText()}</Row>
+        </>
+      ) : null}
       <Row label="账号">{VENDOR_NAME[session.provider]} · 本机登录</Row>
       <Row label="模型">
         {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}

@@ -23,6 +23,7 @@ type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
     child: Mutex<Option<Child>>,
+    pid: Option<u32>,
     stderr: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
 }
@@ -106,9 +107,11 @@ impl NdjsonChannel {
             closed_reader.store(true, Ordering::SeqCst);
         });
 
+        let pid = child.as_ref().and_then(Child::id);
         let channel = Self {
             writer: Mutex::new(Some(writer)),
             child: Mutex::new(child),
+            pid,
             stderr,
             closed,
         };
@@ -139,6 +142,11 @@ impl NdjsonChannel {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// 返回当前存活子进程的 OS PID；通道已关闭或无子进程时为空。
+    pub(crate) fn pid(&self) -> Option<u32> {
+        (!self.is_closed()).then_some(self.pid).flatten()
     }
 
     pub(crate) async fn stderr_snapshot(&self) -> String {

@@ -35,6 +35,10 @@ pub(super) struct LiveState {
     pub(super) driver_gen: u64,
     /// 最近一次活跃时间（用于空闲超时休眠热进程）。
     pub last_activity: Instant,
+    /// 最近一次活跃的 Unix 毫秒时间戳（供前端展示闲置时长）。
+    pub last_active_at: i64,
+    /// 当前常驻子进程的启动时间戳（Unix 毫秒）。
+    pub driver_started_at: Option<i64>,
 }
 
 impl LiveState {
@@ -90,6 +94,7 @@ pub(super) fn normalize_restarted(mut session: Session) -> Session {
 
 impl LiveSession {
     pub(super) fn new(session: Session) -> Self {
+        let last_active_at = session.updated_at;
         Self {
             inner: Mutex::new(LiveState {
                 session,
@@ -104,6 +109,8 @@ impl LiveSession {
                 hold_queue: false,
                 driver_gen: 0,
                 last_activity: Instant::now(),
+                last_active_at,
+                driver_started_at: None,
             }),
             action: Mutex::new(()),
             open_gate: Mutex::new(()),
@@ -146,7 +153,9 @@ impl LiveSession {
             .await
             .map_err(|err| SessionError::Provider(err.to_string()))?;
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
-        let generation = {
+        let alive_now = driver.process_status().await.alive;
+        let now = now_ms();
+        let (generation, session_to_emit) = {
             let mut state = self.inner.lock().await;
             if state.driver.is_some() {
                 drop(state);
@@ -157,8 +166,19 @@ impl LiveSession {
             let generation = state.driver_gen;
             state.driver = Some(Arc::clone(&driver));
             state.last_activity = Instant::now();
-            generation
+            state.last_active_at = now;
+            let emit = if alive_now && !state.session.process_alive {
+                state.session.process_alive = true;
+                state.driver_started_at = Some(now);
+                Some(state.session.clone())
+            } else {
+                None
+            };
+            (generation, emit)
         };
+        if let Some(session) = session_to_emit {
+            let _ = crate::sessions::turn::publish_session(engine, &session).await;
+        }
         let engine = engine.clone();
         let live = Arc::clone(self);
         tokio::spawn(async move {
@@ -168,10 +188,12 @@ impl LiveSession {
     }
 
     pub(super) async fn touch(&self) {
-        self.inner.lock().await.last_activity = Instant::now();
+        let mut state = self.inner.lock().await;
+        state.last_activity = Instant::now();
+        state.last_active_at = now_ms();
     }
 
-    pub(super) async fn detach_if_idle(&self, min_idle: Option<Duration>) -> bool {
+    pub(super) async fn detach_if_idle(&self, engine: &Engine, min_idle: Option<Duration>) -> bool {
         let _action = match min_idle {
             Some(_) => match self.action.try_lock() {
                 Ok(guard) => guard,
@@ -179,7 +201,7 @@ impl LiveSession {
             },
             None => self.action.lock().await,
         };
-        let driver = {
+        let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
             if state.driver.is_none()
                 || is_busy(state.session.status)
@@ -195,10 +217,20 @@ impl LiveSession {
                 return false;
             }
             state.driver_gen = state.driver_gen.saturating_add(1);
-            state.driver.take()
+            state.driver_started_at = None;
+            let emit = if state.session.process_alive {
+                state.session.process_alive = false;
+                Some(state.session.clone())
+            } else {
+                None
+            };
+            (state.driver.take(), emit)
         };
         if let Some(driver) = driver {
             stop_driver(driver).await;
+            if let Some(session) = session_to_emit {
+                let _ = crate::sessions::turn::publish_session(engine, &session).await;
+            }
             return true;
         }
         false
@@ -208,6 +240,8 @@ impl LiveSession {
         let driver = {
             let mut state = self.inner.lock().await;
             state.driver_gen = state.driver_gen.saturating_add(1);
+            state.session.process_alive = false;
+            state.driver_started_at = None;
             state.driver.take()
         };
         if let Some(driver) = driver {

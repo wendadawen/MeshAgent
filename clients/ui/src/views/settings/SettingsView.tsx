@@ -1,9 +1,9 @@
 // 设置页：左侧导航（Link / Hub / 关于）+ 右侧内容；窄屏为导航与内容两级页面。
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { refreshLinks } from "../../state/hubActions";
+import { refreshLinks, refreshProcesses } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import { setNarrowView } from "../../state/ui";
 import { AgentDetail, AgentsPage } from "./AgentPages";
@@ -44,10 +44,21 @@ const TITLES = Object.fromEntries(
 const HUB_PAGE_KEYS = new Set<Page>(HUB_PAGES.map(([k]) => k));
 
 export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
-  const [page, setPage] = useState<Page | null>(props.narrow ? null : "general");
+  const requested = useMesh((s) => s.settingsPage);
+  const [page, setPage] = useState<Page | null>(
+    (requested as Page | null) ?? (props.narrow ? null : "general"),
+  );
   const [agent, setAgent] = useState<string | null>(null);
   const connection = useMesh((s) => s.connection);
   const currentLink = useMesh((s) => s.currentLink);
+
+  useEffect(() => {
+    if (!requested) return;
+    setPage(requested as Page);
+    setAgent(null);
+    useMesh.setState({ settingsPage: null });
+  }, [requested]);
+
   // 按设计规范：Hub 级设置仅 admin 级 Link 可见可改；未连接时保留入口方便查看状态或启动同机 Hub。
   const hideHubPages = connection.state === "connected" && currentLink?.level === "write";
   const rawCurrent: Page = page ?? "general";
@@ -58,6 +69,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     setPage(next);
     setAgent(null);
     if (next === "links") void refreshLinks();
+    if (next === "host") void refreshProcesses();
   };
   const back = () => {
     if (agent) setAgent(null);

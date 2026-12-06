@@ -4,6 +4,7 @@ mod engine;
 mod error;
 mod live;
 pub mod manager;
+mod processes;
 mod pump;
 mod records;
 mod turn;

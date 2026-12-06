@@ -182,6 +182,14 @@
   color: var(--color-text-3);
 }
 
+.procAct {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
 @media (max-width: 959px) {
   .path,
   .ctxBar {
