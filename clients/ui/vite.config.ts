@@ -11,5 +11,32 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // 将大体积第三方依赖拆为独立分包，利于浏览器缓存并避免主包过大
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("highlight.js") || id.includes("lowlight") || id.includes("rehype-highlight")) {
+            return "highlight";
+          }
+          if (
+            id.includes("react-markdown") ||
+            id.includes("remark-") ||
+            id.includes("rehype-") ||
+            id.includes("micromark") ||
+            id.includes("mdast-") ||
+            id.includes("hast-") ||
+            id.includes("unist-") ||
+            id.includes("vfile")
+          ) {
+            return "markdown";
+          }
+          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) {
+            return "react";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });
