@@ -25,15 +25,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # 安装 Android SDK 与 NDK
-      - uses: android-actions/setup-android@v3
-
-      - name: 安装 Android NDK 与构建工具
+      # 配置 ubuntu-latest 预装的 Android SDK 与 NDK（不依赖已废弃的 sdkmanager tools 包）
+      - name: 配置 Android SDK 与 NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
 
       # 安装 Rust 工具链并添加 Android ARM64 编译目标
       - uses: dtolnay/rust-toolchain@stable
