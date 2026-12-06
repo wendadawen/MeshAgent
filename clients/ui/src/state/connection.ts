@@ -6,6 +6,7 @@ import type { Command, EventEnvelope, Reply } from "../protocol";
 import { errorText, fail, reportError } from "./errors";
 import { ingest, sortSessions, toast, useMesh } from "./store";
 import type { Alert } from "./types";
+import { initUpdater, onUpdateEvent } from "./updater";
 
 const BATCH_MS = 16;
 const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
@@ -21,7 +22,13 @@ export function hasBridge(): boolean {
 }
 
 export function capabilities() {
-  return bridge?.capabilities ?? { canStartLocalHub: false, canNativeNotify: false };
+  return (
+    bridge?.capabilities ?? {
+      canStartLocalHub: false,
+      canNativeNotify: false,
+      canAutoUpdate: false,
+    }
+  );
 }
 
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
@@ -50,7 +57,12 @@ export function startConnection(b: ClientBridge): () => void {
   const pending: EventEnvelope[] = [];
   let timer = 0;
   const off = b.subscribe((event) => {
-    if (gen !== generation || event.hubId !== useMesh.getState().hubId) return;
+    if (gen !== generation) return;
+    if (event.kind === "update_changed") {
+      onUpdateEvent(event.update);
+      return;
+    }
+    if (event.hubId !== useMesh.getState().hubId) return;
     if (event.kind === "state_changed") {
       onConnection(event.connection);
       return;
@@ -64,6 +76,7 @@ export function startConnection(b: ClientBridge): () => void {
     }
   });
   void bootstrap(b, gen);
+  void initUpdater(b);
   return () => {
     off();
     if (timer) window.clearTimeout(timer);

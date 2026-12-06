@@ -1,0 +1,132 @@
+# GitHub Actions 正式发版配置
+# 默认行为：推送 v* 标签（例如 v0.2.0）时，云端自动打包并上传到 GitHub Releases。
+# 快速开发兼容：如果本机已提前用 scripts/publish-mac.sh 打包并上传了 Mac 更新包，
+#              云端会自动跳过 Mac 排队，不重复构建（后续 Android 任务仍在 Linux 上正常构建）。
+#
+# 仓库 Secrets 需配置：
+#   - TAURI_SIGNING_PRIVATE_KEY：自动更新签名私钥
+
+name: Release
+
+on:
+  # 推送 v 开头的版本号标签时自动触发
+  push:
+    tags: ["v*"]
+  # 允许在 GitHub 网页手动触发，并在排队久时切换 Mac 机型
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "Mac 云端打包机型（默认 macos-latest，排队久时可切 macos-15）"
+        required: false
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15
+      force_mac:
+        description: "即使 Release 里已有 Mac 包也强制在云端重打"
+        required: false
+        type: boolean
+        default: false
+
+# 允许工作流创建 Release 并上传安装包
+permissions:
+  contents: write
+
+# 同一个标签重复触发时，自动取消旧任务
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 第一步（Linux 秒跑）：校验版本号，并检查 Release 是否已由本机提前上传过 Mac 包
+  prepare:
+    name: 校验版本与检查已有产物
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      need_mac: ${{ steps.meta.outputs.need_mac }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验版本号并检测 Mac 包是否已上传
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+            test "v${version}" = "${tag}" || { echo "配置版本是 v${version}，但标签是 ${tag}"; exit 1; }
+          else
+            tag="v${version}"
+          fi
+          need_mac="true"
+          if [ "${{ inputs.force_mac }}" != "true" ] && gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'MeshAgent.app.tar.gz'; then
+            echo "检测到 Release $tag 已包含本机上传的 MeshAgent.app.tar.gz，自动跳过云端 Mac 打包"
+            need_mac="false"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "need_mac=${need_mac}" >> "$GITHUB_OUTPUT"
+
+  # 第二步（默认执行）：在云端 Mac 打包并上传；本机已提前上传时自动跳过
+  release-macos:
+    name: 打包 macOS 安装包并发布
+    needs: prepare
+    if: needs.prepare.outputs.need_mac == 'true'
+    # 标签触发默认用 macos-latest；手动触发可按参数切换
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            clients/desktop/src-tauri -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装依赖
+        run: make install
+
+      - name: 签名打包 macOS 产物
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/
+        run: |
+          # 关闭云端 Mac 的 Spotlight 索引，避免制作 .dmg 镜像时偶发资源被占用
+          sudo mdutil -a -i off || true
+          make release
+
+      - name: 校验产物完整性
+        run: |
+          test -x target/release/bundle/macos/MeshAgent.app/Contents/MacOS/mesh-server
+          ls -lh target/release/bundle/dmg/ target/release/bundle/macos/
+
+      - name: 上传到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          files=(
+            target/release/bundle/dmg/*.dmg
+            target/release/bundle/macos/*.app.tar.gz
+            target/release/bundle/macos/*.app.tar.gz.sig
+          )
+          if [ -f target/release/bundle/latest.json ]; then
+            files+=(target/release/bundle/latest.json)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --title "MeshAgent $TAG" --generate-notes
+          fi

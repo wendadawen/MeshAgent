@@ -1,0 +1,387 @@
+//! 桌面端应用内自动更新：支持国内加速镜像、进度上报、验签安装与重启。
+//!
+//! 采用「发现后提示，用户确认再下载安装」模式，不在后台静默重启打断对话。
+
+pub mod mirror;
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use mesh_protocol::{ErrorCode, ErrorPayload};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State, Url};
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+use crate::BRIDGE_EVENT_NAME;
+use crate::updater::mirror::{
+    MirrorMode, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix, build_check_attempts,
+    build_download_urls, load_config, normalize_mirror_prefix, save_config, system_proxy_url,
+};
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 推给前端的更新状态快照。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UpdateStateDto {
+    Idle {
+        current: String,
+    },
+    Checking {
+        current: String,
+    },
+    UpToDate {
+        current: String,
+    },
+    Available {
+        current: String,
+        version: String,
+        notes: Option<String>,
+    },
+    Downloading {
+        current: String,
+        version: String,
+        percent: u64,
+    },
+    Installing {
+        current: String,
+        version: String,
+    },
+    Error {
+        current: String,
+        message: String,
+    },
+}
+
+/// 前端修改更新配置时的入参。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetUpdateConfigInput {
+    pub mode: MirrorMode,
+    pub custom_url: String,
+    pub auto_check: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum UpdateBridgeEvent<'a> {
+    UpdateChanged { update: &'a UpdateStateDto },
+}
+
+struct PendingUpdate {
+    update: Update,
+    winning_prefix: Option<String>,
+}
+
+/// 桌面端更新状态容器（全局单例挂载到 Tauri State）。
+#[derive(Default)]
+pub struct UpdaterState {
+    current: Mutex<Option<UpdateStateDto>>,
+    pending: Mutex<Option<PendingUpdate>>,
+    operation: tokio::sync::Mutex<()>,
+}
+
+impl UpdaterState {
+    pub fn snapshot(&self, app: &AppHandle) -> UpdateStateDto {
+        let version = app.package_info().version.to_string();
+        match self.current.lock() {
+            Ok(guard) => guard
+                .clone()
+                .unwrap_or(UpdateStateDto::Idle { current: version }),
+            Err(_) => UpdateStateDto::Idle { current: version },
+        }
+    }
+
+    fn publish(&self, app: &AppHandle, next: UpdateStateDto) -> UpdateStateDto {
+        if let Ok(mut guard) = self.current.lock() {
+            *guard = Some(next.clone());
+        }
+        let _ = app.emit(
+            BRIDGE_EVENT_NAME,
+            UpdateBridgeEvent::UpdateChanged { update: &next },
+        );
+        next
+    }
+}
+
+fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|cfg| cfg.get("endpoints"))
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|s| Url::parse(s).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_configured(app: &AppHandle) -> bool {
+    app.config().plugins.0.get("updater").is_some_and(|cfg| {
+        cfg.get("pubkey")
+            .and_then(|v| v.as_str())
+            .is_some_and(|k| !k.is_empty())
+            && !configured_endpoints(app).is_empty()
+    })
+}
+
+#[tauri::command]
+pub fn mesh_update_state(app: AppHandle, state: State<'_, UpdaterState>) -> UpdateStateDto {
+    state.snapshot(&app)
+}
+
+#[tauri::command]
+pub async fn mesh_update_config(app: AppHandle) -> UpdaterConfigDto {
+    let cfg = load_config(&app).await;
+    UpdaterConfigDto::from_config(&cfg)
+}
+
+#[tauri::command]
+pub async fn mesh_set_update_config(
+    app: AppHandle,
+    input: SetUpdateConfigInput,
+) -> Result<UpdaterConfigDto, ErrorPayload> {
+    let custom_url = if input.custom_url.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_mirror_prefix(&input.custom_url).ok_or_else(|| {
+            ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "自定义镜像地址必须是以 https:// 开头的有效网址",
+            )
+        })?
+    };
+    let cfg = UpdaterConfig {
+        mode: input.mode,
+        custom_url,
+        auto_check: input.auto_check,
+    };
+    save_config(&app, &cfg)
+        .await
+        .map_err(|err| ErrorPayload::new(ErrorCode::Storage, err))?;
+    Ok(UpdaterConfigDto::from_config(&cfg))
+}
+
+#[tauri::command]
+pub async fn mesh_update_check(
+    app: AppHandle,
+    state: State<'_, UpdaterState>,
+) -> Result<UpdateStateDto, ErrorPayload> {
+    let current = app.package_info().version.to_string();
+    if !is_configured(&app) {
+        return Ok(state.publish(
+            &app,
+            UpdateStateDto::Error {
+                current,
+                message: "当前构建未配置更新公钥或地址".into(),
+            },
+        ));
+    }
+    let Ok(_guard) = state.operation.try_lock() else {
+        return Ok(state.snapshot(&app));
+    };
+    state.publish(
+        &app,
+        UpdateStateDto::Checking {
+            current: current.clone(),
+        },
+    );
+
+    let cfg = load_config(&app).await;
+    let proxy = system_proxy_url();
+    let base_endpoints = configured_endpoints(&app);
+    let attempts = build_check_attempts(&cfg, proxy.is_some());
+
+    let mut checked: Option<(Option<Update>, Option<String>)> = None;
+    let mut last_error: Option<String> = None;
+
+    for (prefix, use_proxy) in &attempts {
+        let mut builder = app.updater_builder().timeout(DOWNLOAD_TIMEOUT);
+        if *use_proxy && let Some(proxy_url) = proxy.as_ref() {
+            builder = builder.proxy(proxy_url.clone());
+        } else if prefix.is_some() {
+            // 国内加速镜像走直连，避免被缓慢的系统代理拖慢。
+            builder = builder.no_proxy();
+        }
+        let mapped: Vec<Url> = base_endpoints
+            .iter()
+            .map(|url| apply_mirror_prefix(prefix.as_deref(), url))
+            .collect();
+        builder = match builder.endpoints(mapped) {
+            Ok(next) => next,
+            Err(err) => {
+                last_error = Some(err.to_string());
+                continue;
+            }
+        };
+        let updater = match builder.build() {
+            Ok(u) => u,
+            Err(err) => {
+                last_error = Some(err.to_string());
+                continue;
+            }
+        };
+        match tokio::time::timeout(CHECK_TIMEOUT, updater.check()).await {
+            Ok(Ok(found)) => {
+                checked = Some((found, prefix.clone()));
+                break;
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(prefix = ?prefix, error = %err, "检查更新尝试失败");
+                last_error = Some(err.to_string());
+            }
+            Err(_) => {
+                last_error = Some("检查更新超时".into());
+            }
+        }
+    }
+
+    let Some((maybe_update, winning_prefix)) = checked else {
+        let message = last_error.unwrap_or_else(|| "无法连接到更新服务".into());
+        return Ok(state.publish(&app, UpdateStateDto::Error { current, message }));
+    };
+
+    let Some(update) = maybe_update else {
+        if let Ok(mut pending) = state.pending.lock() {
+            *pending = None;
+        }
+        return Ok(state.publish(&app, UpdateStateDto::UpToDate { current }));
+    };
+
+    let version = update.version.clone();
+    let notes = update.body.clone().filter(|s| !s.trim().is_empty());
+    if let Ok(mut pending) = state.pending.lock() {
+        *pending = Some(PendingUpdate {
+            update,
+            winning_prefix,
+        });
+    }
+    Ok(state.publish(
+        &app,
+        UpdateStateDto::Available {
+            current,
+            version,
+            notes,
+        },
+    ))
+}
+
+#[tauri::command]
+pub async fn mesh_update_install(
+    app: AppHandle,
+    state: State<'_, UpdaterState>,
+) -> Result<(), ErrorPayload> {
+    let _guard = state.operation.lock().await;
+    let current = app.package_info().version.to_string();
+    let pending = state.pending.lock().ok().and_then(|mut guard| guard.take());
+    let Some(PendingUpdate {
+        mut update,
+        winning_prefix,
+    }) = pending
+    else {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "没有待安装的新版本，请先检查更新",
+        ));
+    };
+
+    let version = update.version.clone();
+    let cfg = load_config(&app).await;
+    let original_url = update.download_url.clone();
+    let candidates = build_download_urls(winning_prefix.as_deref(), &cfg, &original_url);
+
+    let mut downloaded_bytes: Option<Vec<u8>> = None;
+    let mut last_error: Option<String> = None;
+
+    for url in candidates {
+        update.download_url = url;
+        state.publish(
+            &app,
+            UpdateStateDto::Downloading {
+                current: current.clone(),
+                version: version.clone(),
+                percent: 0,
+            },
+        );
+        let mut downloaded = 0_u64;
+        let mut last_percent = 0_u64;
+        let res = update
+            .download(
+                |chunk, total| {
+                    downloaded += chunk as u64;
+                    if let Some(total) = total.filter(|t| *t > 0) {
+                        let percent = (100 * downloaded / total).min(100);
+                        if percent != last_percent {
+                            last_percent = percent;
+                            state.publish(
+                                &app,
+                                UpdateStateDto::Downloading {
+                                    current: current.clone(),
+                                    version: version.clone(),
+                                    percent,
+                                },
+                            );
+                        }
+                    }
+                },
+                || {},
+            )
+            .await;
+        match res {
+            Ok(bytes) => {
+                downloaded_bytes = Some(bytes);
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "更新包下载尝试失败，切换下一个地址");
+                last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    let Some(bytes) = downloaded_bytes else {
+        // 放回待安装句柄，方便用户重试而不用重新检查。
+        update.download_url = original_url;
+        if let Ok(mut slot) = state.pending.lock() {
+            *slot = Some(PendingUpdate {
+                update,
+                winning_prefix,
+            });
+        }
+        let message = last_error.unwrap_or_else(|| "下载更新包失败".into());
+        state.publish(
+            &app,
+            UpdateStateDto::Error {
+                current,
+                message: message.clone(),
+            },
+        );
+        return Err(ErrorPayload::new(ErrorCode::Transport, message));
+    };
+
+    state.publish(
+        &app,
+        UpdateStateDto::Installing {
+            current: current.clone(),
+            version: version.clone(),
+        },
+    );
+    if let Err(err) = update.install(&bytes) {
+        let message = format!("安装更新失败: {err}");
+        state.publish(
+            &app,
+            UpdateStateDto::Error {
+                current,
+                message: message.clone(),
+            },
+        );
+        return Err(ErrorPayload::new(ErrorCode::Storage, message));
+    }
+    app.restart();
+}

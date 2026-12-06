@@ -7,6 +7,7 @@ import { dismissToast, useMesh } from "../state/store";
 import { openDialog, openLightbox } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
+import { UpdateBanner } from "./UpdateBanner";
 import { Dialogs } from "./dialogs/Dialogs";
 import { clamp, useDragSize, useNarrow } from "./hooks";
 import { SettingsView } from "./settings/SettingsView";
@@ -82,6 +83,7 @@ export function AppShell() {
       </aside>
       <main className={styles.main} inert={!mainShown}>
         <ConnBanner />
+        <UpdateBanner />
         {mode === "settings" ? (
           <SettingsView
             narrow={narrow}

@@ -9,6 +9,9 @@ import type {
   HubConnectionState,
   HubEntry,
   LocalHubStatus,
+  SetUpdateConfigInput,
+  UpdateConfig,
+  UpdateState,
 } from "./interface";
 
 const BRIDGE_EVENT_NAME = "mesh://bridge-event";
@@ -20,6 +23,7 @@ export function createTauriBridge(): ClientBridge {
     capabilities: {
       canStartLocalHub: true,
       canNativeNotify: true,
+      canAutoUpdate: true,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
     pairHub: (code) => invoke<HubEntry>("mesh_pair_hub", { code }),
@@ -56,5 +60,11 @@ export function createTauriBridge(): ClientBridge {
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
     notify: (title, body) => invoke("mesh_notify", { title, body }),
+    getUpdateState: () => invoke<UpdateState>("mesh_update_state"),
+    checkUpdate: () => invoke<UpdateState>("mesh_update_check"),
+    installUpdate: () => invoke("mesh_update_install"),
+    getUpdateConfig: () => invoke<UpdateConfig>("mesh_update_config"),
+    setUpdateConfig: (input: SetUpdateConfigInput) =>
+      invoke<UpdateConfig>("mesh_set_update_config", { input }),
   };
 }

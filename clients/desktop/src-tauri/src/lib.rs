@@ -4,6 +4,7 @@ pub mod commands;
 pub mod device;
 pub mod hub_store;
 pub mod local_hub;
+pub mod updater;
 
 use std::sync::Arc;
 
@@ -16,8 +17,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::commands::{DesktopState, HubConnectionStateDto};
 use crate::hub_store::FileHubStore;
 use crate::local_hub::LocalHub;
+use crate::updater::UpdaterState;
 
-const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
+pub(crate) const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
 
 /// 推给前端的统一桥接事件。
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +62,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let hubs_file = app.path().app_data_dir()?.join("hubs.json");
             app.manage(DesktopState {
@@ -67,6 +70,7 @@ pub fn run() {
                 hubs: FileHubStore::new(hubs_file),
                 local_hub: LocalHub::new(),
             });
+            app.manage(UpdaterState::default());
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool));
             Ok(())
         })
@@ -93,6 +97,11 @@ pub fn run() {
             commands::mesh_local_hub_status,
             commands::mesh_start_local_hub,
             commands::mesh_notify,
+            updater::mesh_update_state,
+            updater::mesh_update_check,
+            updater::mesh_update_install,
+            updater::mesh_update_config,
+            updater::mesh_set_update_config,
         ])
         .build(tauri::generate_context!());
 

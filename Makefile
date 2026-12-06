@@ -25,6 +25,12 @@ BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 # 获取本机系统与芯片架构标识（例如 aarch64-apple-darwin），打包内嵌程序时需要拼在文件名后面
 HOST = $(shell rustc --print host-tuple)
 
+# 正式发版的更新包下载目录前缀（用于生成 latest.json）
+RELEASE_BASE_URL ?= https://github.com/wendadawen/MeshAgent/releases/latest/download/
+
+# 本地自动更新私钥路径（云端通过环境变量 TAURI_SIGNING_PRIVATE_KEY 传入）
+SIGNING_KEY_FILE := $(HOME)/.meshagent/updater.key
+
 # 声明以下名字都是命令目标，而不是磁盘上的同名文件
 .PHONY: help install dev build release fmt test clean
 
@@ -68,14 +74,21 @@ build:
 	@echo ""
 	@echo "打包完成：$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
 
-# 正式发版打包（同时生成 .app 和 .dmg 安装镜像，内嵌后台）-> target/release/bundle/
+# 正式发版打包（同时生成 .app、.dmg；有私钥时自动生成签名更新包与 latest.json）-> target/release/bundle/
 release:
 # 编译正式版后台并按架构命名暂存
 	cargo build --release -p mesh-server
 	mkdir -p "$(TARGET_DIR)/bundle-bin"
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
-# 不传 --bundles，按 tauri.conf.json 生成全部格式的安装包（含 .dmg）
-	npm --prefix clients/desktop run build -- --config '{"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'
+# 有环境变量私钥或本机 ~/.meshagent/updater.key 时，开启自动更新签名并生成 latest.json
+	@if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ] || [ -f "$(SIGNING_KEY_FILE)" ]; then \
+		KEY="$${TAURI_SIGNING_PRIVATE_KEY:-$(SIGNING_KEY_FILE)}"; \
+		TAURI_SIGNING_PRIVATE_KEY="$$KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
+		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "darwin-aarch64=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
+	else \
+		echo "提示：未检测到更新私钥（$(SIGNING_KEY_FILE)），本次打未签名安装包"; \
+		npm --prefix clients/desktop run build -- --config '{"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
+	fi
 	@echo ""
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
 
