@@ -134,7 +134,8 @@ async fn handle_hub(ws: WsStream, node_id: String, state: Arc<RelayState>) -> Re
     info!(node_id = %node_id, "Hub 已接入中继");
 
     let (mut sink, mut stream) = ws.split();
-    let mut ticker = tokio::time::interval(PING_INTERVAL);
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
@@ -366,20 +367,33 @@ mod tests {
                 .expect("hub connect");
 
         let link_task = tokio::spawn(async move {
-            let (mut link_ws, _) = connect_async(format!("ws://{addr}/link?node_id=hub-1"))
-                .await
-                .expect("link connect");
-            link_ws
-                .send(Message::Binary(b"hello-from-link".to_vec().into()))
-                .await
-                .expect("link send");
+            // 等待 Hub 控制连接在服务端完成注册后建立链路（无需固定 sleep）
+            let mut link_ws = loop {
+                match connect_async(format!("ws://{addr}/link?node_id=hub-1")).await {
+                    Ok((mut ws, _)) => {
+                        if ws
+                            .send(Message::Binary(b"hello-from-link".to_vec().into()))
+                            .await
+                            .is_ok()
+                        {
+                            break ws;
+                        }
+                    }
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            };
             let reply = link_ws.next().await.expect("reply").expect("ok");
             assert_eq!(reply, Message::Binary(b"hello-from-hub".to_vec().into()));
         });
 
-        // Hub 收到建桥通知后建立 /bridge 并完成双向通信
-        let notice = hub_ctrl.next().await.expect("notice").expect("ok");
-        let text = notice.into_text().expect("text");
+        // Hub 收到建桥通知（忽略心跳帧）后建立 /bridge 并完成双向通信
+        let text = loop {
+            match hub_ctrl.next().await.expect("notice").expect("ok") {
+                Message::Text(t) => break t,
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("收到意外控制帧: {other:?}"),
+            }
+        };
         let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
         let conn_id = parsed["conn_id"].as_str().expect("conn_id");
 
