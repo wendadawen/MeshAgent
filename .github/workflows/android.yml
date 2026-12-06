@@ -1,31 +1,41 @@
-# GitHub Actions Android APK 打包工作流
-# 推送 v* 发版标签或手动触发时，在云端 Linux 环境自动构建 Android APK。
+# GitHub Actions Android APK 打包与发布工作流
+# 推送 v* 发版标签或手动触发时，在云端 Linux 环境自动构建、签名 Android APK，
+# 并自动上传至对应版本的 GitHub Releases 页面供直接下载安装。
 
 name: Android APK
 
 on:
-  # 手动点击触发打包测试
+  # 支持手动触发（可选填写 release_tag，将产出的 APK 补传到指定 Release）
   workflow_dispatch:
-  # 推送版本号标签时随桌面端一同产出 Android APK
+    inputs:
+      release_tag:
+        description: "可选：把打包好的 APK 同步上传到该 Release 标签（例如 v0.3.0）"
+        required: false
+        type: string
+        default: ""
+  # 推送版本号标签时随桌面端一同产出并发布 Android APK
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
   build-android:
-    name: 构建 Android APK (arm64)
+    name: 构建并发布 Android APK (arm64)
     runs-on: ubuntu-latest
     steps:
       # 拉取代码
       - uses: actions/checkout@v4
 
-      # 安装 JDK 17（Android Gradle 构建要求）
+      # 安装 JDK 17（Android Gradle 与 apksigner 要求）
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # 配置 ubuntu-latest 预装的 Android SDK 与 NDK（不依赖已废弃的 sdkmanager tools 包）
+      # 配置 ubuntu-latest 预装的 Android SDK 与 NDK
       - name: 配置 Android SDK 与 NDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -64,9 +74,72 @@ jobs:
           npm --prefix clients/mobile run android:init -- --ci
           npm --prefix clients/mobile run android:build -- --target aarch64
 
-      # 上传构建产物供下载测试
+      # 对 APK 进行对齐与签名，确保 Android 手机下载后可直接安装
+      - name: 对齐并签名 APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          test -f "$RAW_APK"
+
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
+          LABEL="${TAG:-dev}"
+          mkdir -p dist-apk
+          ALIGNED="dist-apk/aligned.apk"
+          SIGNED="dist-apk/MeshAgent-${LABEL}-android-arm64.apk"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > dist-apk/release.keystore
+            KS="dist-apk/release.keystore"
+            ALIAS="${KEY_ALIAS:-meshagent}"
+            KS_PASS="$KEYSTORE_PASS"
+            K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
+          else
+            # 未配置正式签名密钥时自动生成自签证书，保证手机可直接安装测试
+            KS="dist-apk/selfsigned.keystore"
+            ALIAS="meshagent"
+            KS_PASS="meshagent123"
+            K_PASS="meshagent123"
+            keytool -genkeypair -v -keystore "$KS" -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -dname "CN=MeshAgent, O=MeshAgent, C=CN"
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KS" --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$K_PASS" \
+            --out "$SIGNED" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" verify "$SIGNED"
+          ls -lh "$SIGNED"
+
+          echo "apk_path=$SIGNED" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # 上传构建产物到 Actions
       - name: 上传 APK 构建产物
         uses: actions/upload-artifact@v4
         with:
           name: meshagent-android-apk
-          path: clients/mobile/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: ${{ steps.sign.outputs.apk_path }}
+
+      # 标签发版或指定 release_tag 时，同步上传到 GitHub Releases 页面
+      - name: 上传 APK 到 GitHub Releases
+        if: steps.sign.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.sign.outputs.release_tag }}
+          APK: ${{ steps.sign.outputs.apk_path }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" --title "$TAG" --generate-notes
+          fi
