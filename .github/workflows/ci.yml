@@ -16,12 +16,22 @@ concurrency:
 
 jobs:
   verify:
-    name: 架构检查、后端测试与前端构建
-    # 在 Linux 云端环境运行
+    name: 架构检查、前后端测试与构建
+    # 在 Linux 云端环境运行（启动快、不排队）
     runs-on: ubuntu-latest
     steps:
       # 拉取当前仓库代码
       - uses: actions/checkout@v4
+
+      # 安装桌面端（Tauri）在 Linux 上编译所需的系统图形库
+      - name: 安装 Linux 桌面端编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
 
       # 安装 Rust 工具链，并附带代码检查工具（clippy）和格式化工具（rustfmt）
       - uses: dtolnay/rust-toolchain@stable
@@ -30,6 +40,10 @@ jobs:
 
       # 缓存 Rust 编译依赖，加快后续运行速度
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            clients/desktop/src-tauri -> target
 
       # 安装 Node.js（用于运行前端构建和检查脚本）
       - uses: actions/setup-node@v4
@@ -40,6 +54,6 @@ jobs:
       - name: 安装前端依赖
         run: npm --prefix clients/ui ci
 
-      # 运行完整检查：目录规范、前后端协议同步、代码检查、全部测试与前端构建
-      - name: 运行检查与测试
-        run: make ci
+      # 运行完整检查与测试（含后端、前端与桌面端）
+      - name: 运行全部检查与测试
+        run: make test
