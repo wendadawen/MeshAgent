@@ -75,7 +75,7 @@ export function HubServicePage() {
             </b>
             <small>
               {connection.state === "connected"
-                ? `运行中 · ${connection.server.platform} · v${connection.server.version} · seq ${connection.latestSeq.toLocaleString("en-US")}`
+                ? `运行中 · ${connection.server.platform} · v${connection.server.version}`
                 : meta}
             </small>
           </div>
