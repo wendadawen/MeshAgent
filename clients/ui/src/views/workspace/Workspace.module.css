@@ -20,8 +20,7 @@
   display: none;
 }
 
-.tabs > button:first-child,
-.anchor {
+.tabs > button:first-child {
   align-self: center;
 }
 
@@ -75,6 +74,7 @@
 .anchor {
   position: relative;
   flex: none;
+  align-self: center;
 }
 
 .body {
@@ -111,6 +111,7 @@
 
 .url {
   flex: 1;
+  min-width: 0;
   height: 28px;
 }
 

@@ -67,7 +67,7 @@ export function McpPage() {
     <Card>
       <EmptyRow>暂无外部 MCP</EmptyRow>
       <div className={styles.row}>
-        <TextInput placeholder="名称" className={styles.nameInput} disabled />
+        <TextInput placeholder="名称" className={styles.shortInput} disabled />
         <TextInput grow placeholder="命令或 URL" disabled />
         <PhaseTag phase={4} />
         <Button size="sm" disabled>

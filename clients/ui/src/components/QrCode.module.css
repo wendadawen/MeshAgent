@@ -1,0 +1,22 @@
+.box {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 132px;
+  height: 132px;
+  padding: 8px;
+  border-radius: var(--radius-lg);
+  background: var(--color-qr-bg);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  shape-rendering: crispEdges;
+}
+
+.fg {
+  fill: var(--color-qr-fg);
+}

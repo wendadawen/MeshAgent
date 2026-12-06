@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
+import { QrCode } from "../../components/QrCode";
 import {
   Button,
   IconButton,
@@ -149,21 +150,28 @@ export function LinksPage() {
       <Group title="配对" />
       <Card>
         {pair && left > 0 ? (
-          <div className={styles.row}>
-            <div className={styles.rowText}>
-              <span className={styles.pair}>{pair.code}</span>
-              <small>
-                {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} ·{" "}
-                {LEVEL_LABEL[pair.level]}
-              </small>
+          <div className={styles.pairCard}>
+            <QrCode value={pair.code} label="Hub 配对二维码" />
+            <div className={styles.pairBody}>
+              <div className={styles.pairHead}>
+                <span className={styles.pairMeta}>
+                  剩余 {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} ·{" "}
+                  {LEVEL_LABEL[pair.level]}
+                </span>
+                <span className={styles.spacer} />
+                <Button size="xs" onClick={() => copyText(pair.code)}>
+                  <Icon name="copy" size={13} />
+                  复制
+                </Button>
+                <IconButton size="sm" title="作废" onClick={() => setPair(null)}>
+                  <Icon name="x" size={14} />
+                </IconButton>
+              </div>
+              <div className={styles.pairCode} title={pair.code}>
+                {pair.code}
+              </div>
+              <div className={styles.pairHint}>用手机扫码，或复制配对码在新客户端里粘贴连接</div>
             </div>
-            <Button size="sm" onClick={() => copyText(pair.code)}>
-              <Icon name="copy" size={14} />
-              复制
-            </Button>
-            <IconButton title="作废" onClick={() => setPair(null)}>
-              <Icon name="x" size={15} />
-            </IconButton>
           </div>
         ) : (
           <Row label="权限">
@@ -232,7 +240,7 @@ export function NetworkPage() {
       <Card>
         <EmptyRow>暂无代理</EmptyRow>
         <div className={styles.row}>
-          <TextInput placeholder="名称" className={styles.nameInput} disabled />
+          <TextInput placeholder="名称" className={styles.shortInput} disabled />
           <Select
             value="SOCKS5"
             groups={[
