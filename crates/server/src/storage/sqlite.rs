@@ -11,8 +11,10 @@ use mesh_protocol::{
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+use crate::storage::secrets::AccountSecrets;
 use crate::storage::traits::{Store, StoreError, StoredLink};
 
+mod accounts;
 mod codec;
 mod links;
 
@@ -24,6 +26,7 @@ use codec::{
 /// 基于 SQLite 的存储实现。
 pub struct SqliteStore {
     pool: SqlitePool,
+    secrets: AccountSecrets,
 }
 
 impl SqliteStore {
@@ -32,23 +35,28 @@ impl SqliteStore {
         tokio::fs::create_dir_all(data_dir)
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
+        let secrets = AccountSecrets::open(data_dir)?;
         let options = SqliteConnectOptions::new()
             .filename(data_dir.join("mesh.db"))
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(5000));
-        Self::connect(options, false).await
+        Self::connect(options, false, secrets).await
     }
 
     /// 单连接内存库，供单元测试快速往返。
     pub async fn open_in_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        Self::connect(options, true).await
+        Self::connect(options, true, AccountSecrets::in_memory()).await
     }
 
-    async fn connect(options: SqliteConnectOptions, memory: bool) -> Result<Self, StoreError> {
+    async fn connect(
+        options: SqliteConnectOptions,
+        memory: bool,
+        secrets: AccountSecrets,
+    ) -> Result<Self, StoreError> {
         let mut pool = SqlitePoolOptions::new();
         if memory {
             pool = pool.max_connections(1);
@@ -63,7 +71,7 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
-        Ok(Self { pool })
+        Ok(Self { pool, secrets })
     }
 }
 
@@ -267,6 +275,21 @@ impl Store for SqliteStore {
         as_u64(row.0, "seq")
     }
 
+    async fn list_turn_events_since(
+        &self,
+        since_ts: i64,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let rows: Vec<EventRow> = sqlx::query_as(
+            "SELECT seq, ts, session_id, payload_json FROM events \
+             WHERE ts >= ? AND payload_json LIKE '%\"turn_finished\"%' ORDER BY seq ASC",
+        )
+        .bind(since_ts)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_err)?;
+        rows.into_iter().map(EventRow::into_envelope).collect()
+    }
+
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {
         links::save(&self.pool, link).await
     }
@@ -299,56 +322,37 @@ impl Store for SqliteStore {
     }
 
     async fn list_accounts(&self) -> Result<Vec<AccountProfile>, StoreError> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT payload_json FROM accounts ORDER BY id ASC")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(query_err)?;
-        rows.into_iter()
-            .map(|row| serde_json::from_str(&row.0).map_err(codec_err))
-            .collect()
+        accounts::list_accounts(&self.pool).await
     }
 
     async fn save_account(&self, account: &AccountProfile) -> Result<(), StoreError> {
-        let payload = serde_json::to_string(account).map_err(codec_err)?;
-        sqlx::query(
-            "INSERT INTO accounts (id, provider, label, payload_json) VALUES (?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET \
-             provider = excluded.provider, label = excluded.label, payload_json = excluded.payload_json",
-        )
-        .bind(&account.id)
-        .bind(account.provider.as_str())
-        .bind(&account.label)
-        .bind(payload)
-        .execute(&self.pool)
-        .await
-        .map_err(query_err)?;
-        Ok(())
+        accounts::save_account(&self.pool, account).await
+    }
+
+    async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
+        let removed = accounts::delete_account(&self.pool, account_id).await?;
+        self.secrets.set(account_id, None)?;
+        Ok(removed)
+    }
+
+    async fn get_account_secret(&self, account_id: &str) -> Result<Option<String>, StoreError> {
+        self.secrets.get(account_id)
+    }
+
+    async fn set_account_secret(
+        &self,
+        account_id: &str,
+        secret: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.secrets.set(account_id, secret)
     }
 
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT payload_json FROM external_mcps ORDER BY name ASC")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(query_err)?;
-        rows.into_iter()
-            .map(|row| serde_json::from_str(&row.0).map_err(codec_err))
-            .collect()
+        accounts::list_external_mcps(&self.pool).await
     }
 
     async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {
-        let payload = serde_json::to_string(mcp).map_err(codec_err)?;
-        sqlx::query(
-            "INSERT INTO external_mcps (name, payload_json) VALUES (?, ?) \
-             ON CONFLICT(name) DO UPDATE SET payload_json = excluded.payload_json",
-        )
-        .bind(&mcp.name)
-        .bind(payload)
-        .execute(&self.pool)
-        .await
-        .map_err(query_err)?;
-        Ok(())
+        accounts::save_external_mcp(&self.pool, mcp).await
     }
 }
 
@@ -519,11 +523,19 @@ mod tests {
             label: "测试账号".into(),
             home_dir: None,
             api_base_url: None,
+            has_api_key: false,
             proxy_url: None,
             block_cn_direct: true,
         };
         store.save_account(&account).await?;
         assert_eq!(store.list_accounts().await?, vec![account]);
+        store.set_account_secret("acc-1", Some("sk-test")).await?;
+        assert_eq!(
+            store.get_account_secret("acc-1").await?.as_deref(),
+            Some("sk-test")
+        );
+        assert!(store.delete_account("acc-1").await?);
+        assert!(store.get_account_secret("acc-1").await?.is_none());
 
         let mcp = ExternalMcpServer {
             name: "browser".into(),

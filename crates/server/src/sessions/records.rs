@@ -7,12 +7,16 @@ use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, now_ms};
+use crate::sessions::handoff::validate_account_binding;
 use crate::sessions::live::{LiveSession, is_busy, normalize_restarted};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{begin_compact, reset_context};
 
-pub(super) struct CreateParams {
+/// 创建新会话的完整参数。
+#[derive(Debug, Clone)]
+pub struct CreateParams {
     pub provider: ProviderKind,
+    pub account_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fast: bool,
@@ -43,6 +47,8 @@ impl SessionManager {
         let driver = self.engine.providers.get(params.provider).ok_or_else(|| {
             SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
         })?;
+        let account_id =
+            validate_account_binding(&self.engine, params.provider, params.account_id).await?;
         let probe = driver.probe().await;
         let model_explicit = params
             .model
@@ -78,7 +84,7 @@ impl SessionManager {
             cwd,
             permission: params.permission.unwrap_or_default(),
             status: SessionStatus::Idle,
-            account_id: None,
+            account_id,
             external_id: None,
             parent_id: None,
             worktree_branch: None,

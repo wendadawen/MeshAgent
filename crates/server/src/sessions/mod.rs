@@ -2,6 +2,7 @@
 
 mod engine;
 mod error;
+mod handoff;
 mod live;
 pub mod manager;
 mod processes;
@@ -10,4 +11,6 @@ mod records;
 mod turn;
 
 pub use error::SessionError;
+pub use handoff::SwitchAgentParams;
 pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager};
+pub use records::CreateParams as CreateSessionParams;

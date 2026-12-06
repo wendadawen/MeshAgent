@@ -8,21 +8,28 @@
 //!
 //! 上层仅依赖 `traits.rs` 中的冻结抽象接口。
 
+pub mod accounts;
 pub(crate) mod acp;
 pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
+pub mod egress;
 pub mod mock;
 pub(crate) mod process;
 pub mod registry;
 pub(crate) mod stdio;
 pub mod traits;
 
+pub use accounts::{
+    DefaultAccountProvider, build_account_env, check_account_logged_in, default_account_id,
+    is_default_account_id, proxy_env_vars,
+};
 pub use agy::AgyDriver;
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use cursor::CursorDriver;
+pub use egress::{LocalEgressResolver, ProbeTarget};
 pub use mock::MockDriver;
 pub use registry::ProviderRegistry;
 pub use traits::{

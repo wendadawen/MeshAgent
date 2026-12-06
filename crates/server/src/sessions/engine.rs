@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mesh_protocol::{Event, EventEnvelope, Session};
-use mesh_providers::ProviderRegistry;
+use mesh_providers::{EgressResolver, ProviderRegistry};
 use tokio::sync::broadcast;
 
 use crate::sessions::SessionError;
@@ -15,6 +15,7 @@ use crate::storage::{Store, StoreError};
 pub(super) struct Engine {
     pub store: Arc<dyn Store>,
     pub providers: Arc<ProviderRegistry>,
+    pub egress: Arc<dyn EgressResolver>,
     pub events: broadcast::Sender<EventEnvelope>,
     pub data_dir: PathBuf,
 }

@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{ApprovalRequest, QuestionRequest, QueuedMessage, Session, SessionStatus};
-use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
+use mesh_providers::{
+    DriverSession, EgressPolicy, ProviderError, SessionLaunchSpec, build_account_env,
+    default_account_id, proxy_env_vars,
+};
 use tokio::sync::Mutex;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{Engine, now_ms};
+use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::pump;
 
 /// 进程内正在托管的会话。
@@ -39,6 +42,8 @@ pub(super) struct LiveState {
     pub last_active_at: i64,
     /// 当前常驻子进程的启动时间戳（Unix 毫秒）。
     pub driver_started_at: Option<i64>,
+    /// 中途切换 Agent/账号后尚未注入首轮的上下文交接文本。
+    pub pending_handoff: Option<String>,
 }
 
 impl LiveState {
@@ -111,6 +116,7 @@ impl LiveSession {
                 last_activity: Instant::now(),
                 last_active_at,
                 driver_started_at: None,
+                pending_handoff: None,
             }),
             action: Mutex::new(()),
             open_gate: Mutex::new(()),
@@ -131,6 +137,7 @@ impl LiveSession {
             SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
         })?;
         let cwd = engine.resolve_working_dir(&session).await?;
+        let env = resolve_launch_env(engine, &session).await?;
         let mcp_servers = engine
             .store
             .list_external_mcps()
@@ -145,13 +152,10 @@ impl LiveSession {
             thinking: session.thinking,
             permission: session.permission,
             external_id: session.external_id.clone(),
-            env: Vec::new(),
+            env,
             mcp_servers,
         };
-        let (boxed, rx) = provider
-            .open(spec)
-            .await
-            .map_err(|err| SessionError::Provider(err.to_string()))?;
+        let (boxed, rx) = provider.open(spec).await.map_err(provider_err)?;
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
         let alive_now = driver.process_status().await.alive;
         let now = now_ms();
@@ -261,5 +265,52 @@ async fn stop_driver(driver: Arc<dyn DriverSession>) {
 }
 
 pub(super) fn provider_err(err: ProviderError) -> SessionError {
-    SessionError::Provider(err.to_string())
+    match err {
+        ProviderError::EgressBlocked(detail) => SessionError::EgressBlocked(detail),
+        other => SessionError::Provider(other.to_string()),
+    }
+}
+
+/// 按会话绑定的账号（或厂商默认登录策略）拼装隔离环境变量与 fail-closed 代理桥。
+async fn resolve_launch_env(
+    engine: &Engine,
+    session: &Session,
+) -> Result<Vec<(String, String)>, SessionError> {
+    let accounts = engine
+        .store
+        .list_accounts()
+        .await
+        .map_err(engine::map_store)?;
+    let default_id = default_account_id(session.provider);
+    let profile = match session.account_id.as_deref() {
+        Some(id) => accounts.into_iter().find(|a| a.id == id),
+        None => accounts.into_iter().find(|a| a.id == default_id),
+    };
+    let Some(profile) = profile else {
+        return Ok(Vec::new());
+    };
+
+    let secret = engine
+        .store
+        .get_account_secret(&profile.id)
+        .await
+        .map_err(engine::map_store)?;
+    let mut env = build_account_env(&profile, secret.as_deref()).map_err(provider_err)?;
+
+    let policy = if profile.block_cn_direct {
+        EgressPolicy::ProxyOnly
+    } else {
+        EgressPolicy::AllowDirect
+    };
+    if profile.block_cn_direct || profile.proxy_url.is_some() {
+        let resolved = engine
+            .egress
+            .resolve(profile.proxy_url.as_deref(), policy)
+            .await
+            .map_err(provider_err)?;
+        if let Some(local_url) = resolved.local_http_url {
+            env.extend(proxy_env_vars(&local_url));
+        }
+    }
+    Ok(env)
 }

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::handoff::{recover_pending_handoff, wrap_with_handoff};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 
 /// 未命名会话的标题为空（界面显示占位文字），首条消息发出时自动取消息开头。
@@ -34,13 +35,36 @@ pub(super) async fn begin_turn(
     text: &str,
     images: Vec<ImageAttachment>,
 ) -> Result<(), SessionError> {
+    let handoff = {
+        let mut state = live.inner.lock().await;
+        let pending = state.pending_handoff.take();
+        let needs_recover = pending.is_none() && state.session.external_id.is_none();
+        let sid = state.session.id.clone();
+        drop(state);
+        if pending.is_some() {
+            pending
+        } else if needs_recover {
+            recover_pending_handoff(engine, &sid).await?
+        } else {
+            None
+        }
+    };
+    let driver_text = match handoff.as_deref() {
+        Some(ctx) => wrap_with_handoff(ctx, text),
+        None => text.to_owned(),
+    };
     let input = TurnInput {
-        text: text.to_owned(),
+        text: driver_text,
         images: images.clone(),
     };
     let (driver, turn_id, session_id, model_label) =
         reserve_turn(engine, live, Some((text, images))).await?;
     let outcome = driver.send_turn(input).await;
+    if outcome.is_err()
+        && let Some(ctx) = handoff
+    {
+        live.inner.lock().await.pending_handoff = Some(ctx);
+    }
     finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
 }
 
@@ -70,6 +94,7 @@ pub(super) async fn reset_context(
         let mut state = live.inner.lock().await;
         state.queue.clear();
         state.hold_queue = false;
+        state.pending_handoff = None;
         state.session.external_id = None;
         state.session.context_used = Some(0);
         state.session.status = SessionStatus::Idle;
@@ -183,6 +208,8 @@ async fn finish_launch(
             duration_ms,
             wait_ms,
             model: Some(model_label),
+            provider: Some(failed.provider),
+            account_id: failed.account_id.clone(),
             usage: None,
         },
     )

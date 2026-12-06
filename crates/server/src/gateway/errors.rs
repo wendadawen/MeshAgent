@@ -17,6 +17,7 @@ impl From<SessionError> for ErrorPayload {
             SessionError::Idle => ErrorCode::SessionIdle.into(),
             SessionError::PathNotFound(path) => Self::new(ErrorCode::PathNotFound, path),
             SessionError::Provider(detail) => Self::new(ErrorCode::ProviderUnavailable, detail),
+            SessionError::EgressBlocked(detail) => Self::new(ErrorCode::EgressBlocked, detail),
             SessionError::Storage(detail) => Self::new(ErrorCode::Storage, detail),
             SessionError::InvalidInput(detail) => Self::new(ErrorCode::InvalidInput, detail),
         }

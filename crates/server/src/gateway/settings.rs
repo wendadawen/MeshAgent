@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mesh_protocol::{HubSettings, ProviderKind};
+use mesh_protocol::{HubSettings, ProviderKind, ProxyEntry};
 use mesh_transport::validate_relay_url;
 use thiserror::Error;
 use tokio::sync::{RwLock, watch};
@@ -16,6 +16,7 @@ const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
 const ENABLED_MODELS_KEY: &str = "enabled_models";
 const RELAY_URL_KEY: &str = "hub_relay_url";
+const PROXIES_KEY: &str = "hub_proxies";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
 
@@ -56,6 +57,11 @@ impl SettingsService {
             .await?
             .map(|raw| raw.trim().to_owned())
             .filter(|raw| !raw.is_empty());
+        let proxies = store
+            .get_meta(PROXIES_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         let (relay_tx, _) = watch::channel(relay_url.clone());
         Ok(Self {
             store,
@@ -64,6 +70,7 @@ impl SettingsService {
                 idle_minutes,
                 enabled_models,
                 relay_url,
+                proxies,
             }),
             relay_tx,
         })
@@ -83,6 +90,7 @@ impl SettingsService {
         idle_minutes: Option<u32>,
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         relay_url: Option<String>,
+        proxies: Option<Vec<ProxyEntry>>,
     ) -> Result<HubSettings, SettingsError> {
         let mut current = self.current.write().await;
         let mut next = current.clone();
@@ -115,6 +123,9 @@ impl SettingsService {
                 )
             };
         }
+        if let Some(list) = proxies {
+            next.proxies = clean_proxies(list)?;
+        }
         self.store.set_meta(NAME_KEY, &next.name).await?;
         self.store
             .set_meta(IDLE_KEY, &next.idle_minutes.to_string())
@@ -127,6 +138,9 @@ impl SettingsService {
         self.store
             .set_meta(RELAY_URL_KEY, next.relay_url.as_deref().unwrap_or(""))
             .await?;
+        let encoded_proxies = serde_json::to_string(&next.proxies)
+            .map_err(|err| SettingsError::Invalid(format!("代理池序列化失败: {err}")))?;
+        self.store.set_meta(PROXIES_KEY, &encoded_proxies).await?;
         let relay_changed = current.relay_url != next.relay_url;
         *current = next.clone();
         if relay_changed {
@@ -154,6 +168,35 @@ fn clean_enabled_models(
         .collect()
 }
 
+fn clean_proxies(raw: Vec<ProxyEntry>) -> Result<Vec<ProxyEntry>, SettingsError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let name = entry.name.trim().to_owned();
+        let endpoint = entry.endpoint.trim().to_owned();
+        let scheme = entry.scheme.trim().to_ascii_lowercase();
+        if name.is_empty() || endpoint.is_empty() {
+            return Err(SettingsError::Invalid("代理名称与地址不能为空".into()));
+        }
+        if scheme != "socks5" && scheme != "http" {
+            return Err(SettingsError::Invalid(
+                "代理协议仅支持 socks5 或 http".into(),
+            ));
+        }
+        let id = if entry.id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            entry.id.trim().to_owned()
+        };
+        out.push(ProxyEntry {
+            id,
+            name,
+            scheme,
+            endpoint,
+        });
+    }
+    Ok(out)
+}
+
 /// 保存修改并同步到会话层休眠阈值、中继监听与服务发现文件。
 pub(crate) async fn apply(
     state: &AppState,
@@ -161,11 +204,12 @@ pub(crate) async fn apply(
     idle_minutes: Option<u32>,
     enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     relay_url: Option<String>,
+    proxies: Option<Vec<ProxyEntry>>,
 ) -> Result<HubSettings, SettingsError> {
     let renamed = name.is_some();
     let settings = state
         .settings
-        .update(name, idle_minutes, enabled_models, relay_url)
+        .update(name, idle_minutes, enabled_models, relay_url, proxies)
         .await?;
     state.sessions.set_idle_minutes(settings.idle_minutes);
     if renamed && let Err(err) = state.discovery.write(&settings.name).await {
@@ -208,11 +252,19 @@ mod tests {
                 Some(0),
                 Some(models),
                 Some("wss://relay.example.com".into()),
+                Some(vec![ProxyEntry {
+                    id: "p1".into(),
+                    name: "日本节点".into(),
+                    scheme: "SOCKS5".into(),
+                    endpoint: "127.0.0.1:7890".into(),
+                }]),
             )
             .await
             .map_err(|err| err.to_string())?;
         assert_eq!(updated.name, "工作站");
         assert_eq!(updated.idle_minutes, 0);
+        assert_eq!(updated.proxies.len(), 1);
+        assert_eq!(updated.proxies[0].scheme, "socks5");
         assert_eq!(
             updated.relay_url.as_deref(),
             Some("wss://relay.example.com")
@@ -224,19 +276,19 @@ mod tests {
 
         assert!(
             service
-                .update(Some("   ".into()), None, None, None)
+                .update(Some("   ".into()), None, None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None)
+                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, None, None, Some("https://invalid".into()))
+                .update(None, None, None, Some("https://invalid".into()), None)
                 .await
                 .is_err()
         );

@@ -5,8 +5,8 @@ use ts_rs::TS;
 
 use crate::error::ErrorPayload;
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, QuestionRequest,
-    QueuedMessage, Session, TurnUsage,
+    ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, ProviderKind,
+    QuestionRequest, QueuedMessage, Session, TurnUsage,
 };
 
 /// 带全局单调递增序号的事件信封（客户端断线重连后凭 `seq` 精确补齐不漏消息）。
@@ -77,6 +77,18 @@ pub enum Event {
     },
     /// 会话上下文已清空（`/clear`），客户端以此为新视图起点，SQLite 原文历史仍完整保留。
     SessionCleared,
+    /// 会话中途切换了执行 Agent 或账号（在时间线留下清晰切换注记，同时记录交接文件路径）。
+    AgentSwitched {
+        from_provider: ProviderKind,
+        #[serde(default)]
+        from_account_id: Option<String>,
+        to_provider: ProviderKind,
+        #[serde(default)]
+        to_account_id: Option<String>,
+        to_model: String,
+        #[serde(default)]
+        handoff_path: Option<String>,
+    },
     /// 上下文窗口占用更新。
     ContextUpdated {
         #[ts(type = "number")]
@@ -101,6 +113,10 @@ pub enum Event {
         wait_ms: u64,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        provider: Option<ProviderKind>,
+        #[serde(default)]
+        account_id: Option<String>,
         #[serde(default)]
         usage: Option<TurnUsage>,
     },

@@ -335,24 +335,80 @@ pub struct HubSettings {
     /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
     #[serde(default)]
     pub relay_url: Option<String>,
+    /// Hub 维护的出口代理池（供各账号按需绑定）。
+    #[serde(default)]
+    pub proxies: Vec<ProxyEntry>,
 }
 
-/// 厂商账号与运行环境配置（第 3 期完善多账号与出口防护）。
+/// 代理池中的单条出口代理配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProxyEntry {
+    pub id: String,
+    pub name: String,
+    /// 代理协议（`"socks5"` 或 `"http"`）。
+    pub scheme: String,
+    /// 代理主机与端口（如 `127.0.0.1:7890`）。
+    pub endpoint: String,
+}
+
+/// 厂商账号与运行环境配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AccountProfile {
     pub id: String,
     pub provider: ProviderKind,
     pub label: String,
-    /// 隔离账号配置目录（避免污染用户本机默认目录）。
+    /// 隔离账号配置目录（空表示本机默认登录态）。
     pub home_dir: Option<String>,
     /// API 中转地址（密钥不进协议与响应）。
     pub api_base_url: Option<String>,
-    /// 账号级独立代理地址。
+    /// 是否已在 Hub 私有密钥库保存该账号的 API 密钥（仅只读标记，不暴露明文）。
+    #[serde(default)]
+    pub has_api_key: bool,
+    /// 账号级独立代理地址（如 `socks5://127.0.0.1:7890` 或 `http://...`）。
     pub proxy_url: Option<String>,
-    /// 按账号开启防国内直连保护。
+    /// 按账号开启防国内直连保护（启动前验非 CN 出口 + 运行期 fail-closed）。
     #[serde(default)]
     pub block_cn_direct: bool,
+}
+
+/// 额度数据来源（无官方接口时如实标为本地统计，绝不编造百分比）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum QuotaSource {
+    Official,
+    LocalStats,
+}
+
+/// 单个账号的一条额度统计桶（例如近 5 小时、近 7 天或官方窗口）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct QuotaBucket {
+    pub label: String,
+    pub source: QuotaSource,
+    pub remaining_percent: Option<u8>,
+    #[ts(type = "number | null")]
+    pub resets_at: Option<i64>,
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    pub turns: u32,
+}
+
+/// 单个账号的登录态与多桶额度快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AccountQuota {
+    /// `None` 表示该厂商的本机默认登录态。
+    pub account_id: Option<String>,
+    pub provider: ProviderKind,
+    pub label: String,
+    pub logged_in: bool,
+    pub plan_label: Option<String>,
+    pub buckets: Vec<QuotaBucket>,
 }
 
 /// 用户挂载的外部 MCP 服务配置（所有会话通用，如浏览器控制等外围工具）。

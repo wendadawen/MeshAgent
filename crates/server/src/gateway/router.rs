@@ -3,9 +3,11 @@
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, LinkInfo, Reply, RpcResult};
 
 use crate::gateway::AppState;
+use crate::gateway::accounts;
 use crate::gateway::auth::{self, AuthError, Principal};
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
+use crate::sessions::SwitchAgentParams;
 
 /// 按身份分发一条指令。未配对连接只能兑换配对码。
 pub(crate) async fn dispatch(
@@ -43,7 +45,17 @@ pub(crate) async fn dispatch(
             idle_minutes,
             enabled_models,
             relay_url,
-        } => match settings::apply(state, name, idle_minutes, enabled_models, relay_url).await {
+            proxies,
+        } => match settings::apply(
+            state,
+            name,
+            idle_minutes,
+            enabled_models,
+            relay_url,
+            proxies,
+        )
+        .await
+        {
             Ok(settings) => ok(Reply::HubSettings(settings)),
             Err(error) => fail(error),
         },
@@ -92,6 +104,33 @@ pub(crate) async fn dispatch(
         Command::ListProviders => ok(Reply::Providers {
             providers: state.providers.probe_all().await,
         }),
+        Command::ListAccounts => match accounts::list_accounts(state).await {
+            Ok(accounts) => ok(Reply::Accounts { accounts }),
+            Err(error) => fail(error),
+        },
+        Command::SaveAccount { profile, api_key } => {
+            match accounts::save_account(state, profile, api_key).await {
+                Ok(saved) => ok(Reply::Account(saved)),
+                Err(error) => fail(error),
+            }
+        }
+        Command::DeleteAccount { account_id } => {
+            match accounts::delete_account(state, &account_id).await {
+                Ok(true) => ok(Reply::Ok),
+                Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, account_id)),
+                Err(error) => fail(error),
+            }
+        }
+        Command::ProbeAccountQuotas { provider } => {
+            match accounts::probe_quotas(state, provider).await {
+                Ok(quotas) => ok(Reply::Quotas { quotas }),
+                Err(error) => fail(error),
+            }
+        }
+        Command::TestProxy {
+            proxy_url,
+            block_cn_direct,
+        } => ok(accounts::test_proxy(state, &proxy_url, block_cn_direct).await),
         Command::ListDirs { path } => match state.fs.list_dirs(path.as_deref()).await {
             Ok(listing) => ok(Reply::Dirs {
                 current: listing.current,
@@ -113,6 +152,7 @@ pub(crate) async fn dispatch(
         },
         Command::CreateSession {
             provider,
+            account_id,
             model,
             effort,
             fast,
@@ -123,8 +163,32 @@ pub(crate) async fn dispatch(
         } => match state
             .sessions
             .create_session(
-                provider, model, effort, fast, thinking, cwd, title, permission,
+                provider, account_id, model, effort, fast, thinking, cwd, title, permission,
             )
+            .await
+        {
+            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Err(error) => fail(error),
+        },
+        Command::SwitchSessionAgent {
+            session_id,
+            provider,
+            account_id,
+            model,
+            effort,
+            fast,
+            thinking,
+        } => match state
+            .sessions
+            .switch_session_agent(SwitchAgentParams {
+                session_id,
+                provider,
+                account_id,
+                model,
+                effort,
+                fast,
+                thinking,
+            })
             .await
         {
             Ok(session) => ok(Reply::Session(Box::new(session))),
