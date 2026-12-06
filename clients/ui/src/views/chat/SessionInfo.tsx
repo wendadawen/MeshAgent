@@ -39,6 +39,7 @@ export function SessionInfo(props: { session: Session }) {
   const parent = useSession(session.parent_id);
   const now = useNow(20_000);
   const turns = timeline.entries.filter((e) => e.kind === "turn" && e.finishedAt !== null);
+  const hasUsage = turns.some((e) => e.kind === "turn" && e.usage !== null);
   const sum = (pick: "input_tokens" | "output_tokens") =>
     turns.reduce((n, e) => n + (e.kind === "turn" ? (e.usage?.[pick] ?? 0) : 0), 0);
   const dir = sessionDir(session);
@@ -54,7 +55,9 @@ export function SessionInfo(props: { session: Session }) {
         </div>
       )}
       <Row label="tokens">
-        {tokens(sum("input_tokens"))} 输入 · {tokens(sum("output_tokens"))} 输出
+        {hasUsage
+          ? `${tokens(sum("input_tokens"))} 输入 · ${tokens(sum("output_tokens"))} 输出`
+          : "—"}
       </Row>
       <Row label="费用">—</Row>
       <Row label="回合" title={fullTime(session.created_at)}>
