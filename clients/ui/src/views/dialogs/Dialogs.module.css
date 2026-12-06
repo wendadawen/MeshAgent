@@ -8,6 +8,22 @@
   color: var(--color-text-3);
 }
 
+.effortRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 16px 0 8px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--color-text-3);
+}
+
+.effortTitle {
+  white-space: nowrap;
+}
+
 .spacer {
   flex: 1;
 }

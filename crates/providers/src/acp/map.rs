@@ -414,10 +414,13 @@ fn model_stem(model_id: &str) -> String {
 
 fn strip_effort_suffix(name: &str) -> String {
     for suffix in [
+        "-extra-high",
+        "-minimal",
         "-medium",
+        "-xhigh",
+        "-none",
         "-high",
         "-low",
-        "-xhigh",
         "-fast",
         "-max",
         "-thinking",

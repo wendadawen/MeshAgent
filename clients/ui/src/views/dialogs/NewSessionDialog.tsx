@@ -5,7 +5,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { Button, Segmented, StatusDot, Switch, Tag } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { createSession } from "../../state/actions";
-import { EFFORT_LABEL, version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
+import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -155,12 +155,11 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
         </>
       ) : null}
       {model && model.efforts.length > 1 ? (
-        <div className={styles.label}>
-          推理强度
-          <span className={styles.spacer} />
+        <div className={styles.effortRow}>
+          <span className={styles.effortTitle}>推理强度</span>
           <Segmented
             value={effortValue ?? ""}
-            options={model.efforts.map((e) => [e, EFFORT_LABEL[e] ?? e] as const)}
+            options={model.efforts.map((e) => [e, e] as const)}
             onChange={setEffort}
           />
         </div>

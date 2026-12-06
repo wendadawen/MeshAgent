@@ -299,7 +299,7 @@
 }
 
 .mpop {
-  width: 300px;
+  width: 320px;
 }
 
 .mlist {
@@ -349,6 +349,16 @@
   gap: 10px;
   min-height: 36px;
   padding: 2px 10px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.moptCol {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 10px;
   font-size: var(--fs-sm);
   color: var(--color-text-2);
 }

@@ -25,17 +25,6 @@ export const VENDOR_PROTOCOL: Record<ProviderKind, string> = {
   mock: "Mock",
 };
 
-export const EFFORT_LABEL: Record<string, string> = {
-  none: "关闭",
-  minimal: "极低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-  max: "最大",
-  ultra: "极致",
-};
-
 export function clock(ts: number): string {
   const d = new Date(ts);
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
@@ -143,7 +132,7 @@ export function version(raw: string | null): string {
   return v.startsWith("v") ? v : `v${v}`;
 }
 
-/** 「Grok 4.7 · 中 · 快速」 */
+/** 「Grok 4.7 · medium · Fast」 */
 export function modelLabel(
   models: ModelInfo[],
   id: string,
@@ -151,8 +140,8 @@ export function modelLabel(
   fast: boolean,
 ): string {
   const parts = [models.find((m) => m.id === id)?.label ?? id];
-  if (effort) parts.push(EFFORT_LABEL[effort] ?? effort);
-  if (fast) parts.push("快速");
+  if (effort) parts.push(effort);
+  if (fast) parts.push("Fast");
   return parts.join(" · ");
 }
 
