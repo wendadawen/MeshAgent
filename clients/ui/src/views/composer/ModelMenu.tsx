@@ -5,13 +5,13 @@ import { Segmented, Switch } from "../../components/controls";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { setModel } from "../../state/actions";
 import { EFFORT_LABEL, modelParams, VENDOR_NAME } from "../../state/format";
-import { useModels } from "../../state/selectors";
+import { useVisibleModels } from "../../state/selectors";
 import type { ModelInfo, Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
 export function ModelMenu(props: { session: Session; busy: boolean }) {
   const { session } = props;
-  const models = useModels(session.provider);
+  const models = useVisibleModels(session.provider, session.model);
   const current = models.find((m) => m.id === session.model) ?? null;
 
   const pick = (m: ModelInfo) => {
