@@ -25,9 +25,18 @@ pub enum TransportError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
     /// 本机或同局域网 WebSocket 地址（例如 `ws://127.0.0.1:39771/ws`）。
-    LanWs { url: String },
-    /// 经由远程加密中继接入指定节点（第 2 阶段实现）。
-    WssRelay { relay_url: String, node_id: String },
+    LanWs {
+        url: String,
+        /// 期望的 Hub 静态公钥（Base64）；启用 Noise XX 加密且有值时校验防中间人。
+        expected_pub_key: Option<String>,
+    },
+    /// 经由远程加密 WSS 中继接入指定节点。
+    WssRelay {
+        relay_url: String,
+        node_id: String,
+        /// 期望的 Hub 静态公钥（Base64）；有值时校验防中间人。
+        expected_pub_key: Option<String>,
+    },
 }
 
 /// 帧级加密抽象（第 1 阶段使用明文实现，第 2 阶段替换为 Noise 端到端加密）。

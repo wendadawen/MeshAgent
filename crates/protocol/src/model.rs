@@ -332,6 +332,9 @@ pub struct HubSettings {
     /// 各厂商自定义启用的模型 ID 列表（未包含某个厂商键表示该厂商全部启用）。
     #[serde(default)]
     pub enabled_models: BTreeMap<ProviderKind, Vec<String>>,
+    /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
+    #[serde(default)]
+    pub relay_url: Option<String>,
 }
 
 /// 厂商账号与运行环境配置（第 3 期完善多账号与出口防护）。

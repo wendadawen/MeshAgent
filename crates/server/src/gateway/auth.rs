@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, LinkInfo, LinkLevel, PairingPayload};
+use mesh_transport::{NoiseKeypair, sanitize_relay_url_for_pairing};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{Mutex, broadcast};
@@ -37,9 +38,11 @@ pub enum AuthError {
     PairingLimit,
     #[error("{0}")]
     Invalid(String),
+    #[error("未找到指定 Link: {0}")]
+    NotFound(String),
     #[error("凭证无效或已被撤销")]
     Unauthorized,
-    #[error("最后一个管理员 Link 不能被踢下线")]
+    #[error("最后一个管理员 Link 不能降级或被踢下线")]
     LastAdmin,
     #[error("{0}")]
     Storage(String),
@@ -57,17 +60,18 @@ struct PendingCode {
     expires_at: i64,
 }
 
-/// 节点身份、一次性配对码与 Link 凭证。
+/// 节点身份、静态 Noise 密钥对、一次性配对码与 Link 凭证。
 pub struct AuthService {
     store: Arc<dyn Store>,
     node_id: String,
+    keypair: NoiseKeypair,
     first_code_path: PathBuf,
     pending: Mutex<VecDeque<PendingCode>>,
     revoked_tx: broadcast::Sender<String>,
 }
 
 impl AuthService {
-    /// 读取或创建 `node_id`。
+    /// 读取或创建 `node_id` 与持久化 Curve25519 静态密钥对。
     pub async fn open(store: Arc<dyn Store>, data_dir: &Path) -> Result<Self, ServerError> {
         tokio::fs::create_dir_all(data_dir)
             .await
@@ -80,10 +84,28 @@ impl AuthService {
                 id
             }
         };
+        let keypair = match store
+            .get_meta("noise_private_key")
+            .await
+            .map_err(store_err)?
+        {
+            Some(raw) if !raw.trim().is_empty() => NoiseKeypair::from_private_base64(&raw)
+                .map_err(|err| ServerError::Runtime(err.to_string()))?,
+            _ => {
+                let kp = NoiseKeypair::generate()
+                    .map_err(|err| ServerError::Runtime(err.to_string()))?;
+                store
+                    .set_meta("noise_private_key", &kp.private_base64())
+                    .await
+                    .map_err(store_err)?;
+                kp
+            }
+        };
         let (revoked_tx, _) = broadcast::channel(64);
         Ok(Self {
             store,
             node_id,
+            keypair,
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
             pending: Mutex::new(VecDeque::new()),
             revoked_tx,
@@ -94,18 +116,27 @@ impl AuthService {
         &self.node_id
     }
 
+    pub fn keypair(&self) -> &NoiseKeypair {
+        &self.keypair
+    }
+
+    pub fn pub_key_base64(&self) -> String {
+        self.keypair.public_base64()
+    }
+
     /// Hub 还没有任何 Link 时生成不过期的管理员配对码写入首次配对码文件；已有 Link 则清掉残留文件。
     pub async fn issue_first_code(
         &self,
         hub_name: &str,
         lan_addrs: &[String],
+        relay_url: Option<&str>,
     ) -> Result<(), ServerError> {
         if !self.store.list_links().await.map_err(store_err)?.is_empty() {
             remove_quietly(&self.first_code_path);
             return Ok(());
         }
         let code = self
-            .issue(LinkLevel::Admin, hub_name, lan_addrs, i64::MAX)
+            .issue(LinkLevel::Admin, hub_name, lan_addrs, relay_url, i64::MAX)
             .await
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
         write_private(&self.first_code_path, &code)?;
@@ -122,9 +153,12 @@ impl AuthService {
         level: LinkLevel,
         hub_name: &str,
         lan_addrs: &[String],
+        relay_url: Option<&str>,
     ) -> Result<(String, i64), AuthError> {
         let expires_at = now_secs() + PAIRING_TTL_SECS;
-        let code = self.issue(level, hub_name, lan_addrs, expires_at).await?;
+        let code = self
+            .issue(level, hub_name, lan_addrs, relay_url, expires_at)
+            .await?;
         Ok((code, expires_at))
     }
 
@@ -133,6 +167,7 @@ impl AuthService {
         level: LinkLevel,
         hub_name: &str,
         lan_addrs: &[String],
+        relay_url: Option<&str>,
         expires_at: i64,
     ) -> Result<String, AuthError> {
         let now = now_secs();
@@ -142,12 +177,16 @@ impl AuthService {
             return Err(AuthError::PairingLimit);
         }
         let secret = random_token();
+        let clean_relay = relay_url
+            .map(sanitize_relay_url_for_pairing)
+            .filter(|u| !u.is_empty());
         let code = PairingPayload {
             version: 1,
             node_id: self.node_id.clone(),
             name: hub_name.to_owned(),
             lan_addrs: lan_addrs.to_vec(),
-            relay_url: None,
+            relay_url: clean_relay,
+            hub_pub_key: self.pub_key_base64(),
             secret: secret.clone(),
             expires_at,
         }
@@ -237,6 +276,29 @@ impl AuthService {
         self.link(link_id).await
     }
 
+    /// 调整指定 Link 的权限级别；禁止降级最后一个管理员。
+    pub async fn update_link_level(
+        &self,
+        link_id: &str,
+        level: LinkLevel,
+    ) -> Result<LinkInfo, AuthError> {
+        let links = self.list_links().await?;
+        let Some(target) = links.iter().find(|link| link.id == link_id) else {
+            return Err(AuthError::NotFound(link_id.to_owned()));
+        };
+        if target.level == LinkLevel::Admin && level != LinkLevel::Admin {
+            let admins = links
+                .iter()
+                .filter(|link| link.level == LinkLevel::Admin)
+                .count();
+            if admins <= 1 {
+                return Err(AuthError::LastAdmin);
+            }
+        }
+        self.store.update_link_level(link_id, level).await?;
+        self.link(link_id).await
+    }
+
     /// 撤销 Link 凭证；最后一个管理员不能撤销，避免 Hub 失去管理者。
     pub async fn revoke_link(&self, link_id: &str) -> Result<bool, AuthError> {
         let links = self.list_links().await?;
@@ -272,11 +334,17 @@ pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPa
     }
 }
 
+/// 判断指令是否需要管理级权限。
+pub fn requires_admin(command: &Command) -> bool {
+    min_level(command) == LinkLevel::Admin
+}
+
 fn min_level(command: &Command) -> LinkLevel {
     match command {
         Command::CreatePairingCode { .. }
         | Command::ListLinks
         | Command::RevokeLink { .. }
+        | Command::UpdateLinkLevel { .. }
         | Command::StopHub
         | Command::UpdateHubSettings { .. }
         | Command::SleepIdleSessions => LinkLevel::Admin,
@@ -398,11 +466,13 @@ mod tests {
     async fn first_code_pairs_an_ordinary_admin_link_once() -> Result<(), String> {
         let (auth, dir) = setup().await?;
         let addrs = vec!["127.0.0.1:1".to_owned()];
-        auth.issue_first_code("测试 Hub", &addrs)
+        auth.issue_first_code("测试 Hub", &addrs, None)
             .await
             .map_err(|err| err.to_string())?;
         let file = dir.join(FIRST_PAIRING_FILE);
         let code = std::fs::read_to_string(&file).map_err(|err| err.to_string())?;
+        let decoded = PairingPayload::decode(&code).map_err(|err| err.to_string())?;
+        assert_eq!(decoded.hub_pub_key, auth.pub_key_base64());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -423,7 +493,7 @@ mod tests {
             .map_err(|err| err.to_string())?;
         assert_eq!(principal.link_id, admin.id);
 
-        auth.issue_first_code("测试 Hub", &addrs)
+        auth.issue_first_code("测试 Hub", &addrs, None)
             .await
             .map_err(|err| err.to_string())?;
         assert!(!file.exists());
@@ -439,7 +509,9 @@ mod tests {
             let auth = &auth;
             let addrs = &addrs;
             async move {
-                let (code, _) = auth.create_pairing_code(level, "测试 Hub", addrs).await?;
+                let (code, _) = auth
+                    .create_pairing_code(level, "测试 Hub", addrs, None)
+                    .await?;
                 auth.redeem_pairing_code(&code, " 手机 ").await
             }
         };
@@ -472,6 +544,24 @@ mod tests {
             auth.revoke_link(&admin.id).await,
             Err(AuthError::LastAdmin)
         ));
+        assert!(matches!(
+            auth.update_link_level(&admin.id, LinkLevel::Write).await,
+            Err(AuthError::LastAdmin)
+        ));
+        let promoted = auth
+            .update_link_level(&phone.id, LinkLevel::Admin)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(promoted.level, LinkLevel::Admin);
+        let demoted = auth
+            .update_link_level(&admin.id, LinkLevel::Write)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(demoted.level, LinkLevel::Write);
+        let _ = auth
+            .update_link_level(&admin.id, LinkLevel::Admin)
+            .await
+            .map_err(|err| err.to_string())?;
         assert!(
             auth.revoke_link(&phone.id)
                 .await

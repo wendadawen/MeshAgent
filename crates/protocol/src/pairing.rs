@@ -20,6 +20,9 @@ pub struct PairingPayload {
     pub lan_addrs: Vec<String>,
     /// 出门走加密中继时的服务地址（第 2 阶段启用）。
     pub relay_url: Option<String>,
+    /// Hub 的 Noise 静态公钥（Base64 编码的 32 字节 Curve25519 公钥），用于端到端防中间人校验。
+    #[serde(default)]
+    pub hub_pub_key: String,
     /// 一次性随机配对密钥。
     pub secret: String,
     /// Unix 秒级过期时间。
@@ -71,6 +74,7 @@ mod tests {
             name: "MacBook Pro".into(),
             lan_addrs: vec!["192.168.1.8:39771".into()],
             relay_url: Some("wss://relay.example.com".into()),
+            hub_pub_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             secret: "secret-once".into(),
             expires_at: 1_900_000_000,
         };

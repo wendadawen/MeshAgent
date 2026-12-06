@@ -13,6 +13,10 @@ lan_addrs: Array<string>,
  */
 relay_url: string | null, 
 /**
+ * Hub 的 Noise 静态公钥（Base64 编码的 32 字节 Curve25519 公钥），用于端到端防中间人校验。
+ */
+hub_pub_key: string, 
+/**
  * 一次性随机配对密钥。
  */
 secret: string, 

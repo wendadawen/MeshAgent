@@ -4,10 +4,12 @@
 
 pub mod conn;
 pub mod pool;
+pub mod store;
 pub mod traits;
 
 pub use pool::HubPool;
+pub use store::FileHubStore;
 pub use traits::{
-    ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubStore, MemoryHubStore,
-    upsert_hub,
+    ConnectionState, ConnectionVia, ConnectorError, HubConfig, HubConnector, HubEvent, HubStore,
+    MemoryHubStore, upsert_hub,
 };

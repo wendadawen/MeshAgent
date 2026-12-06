@@ -5,7 +5,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{AccountProfile, Event, EventEnvelope, ExternalMcpServer, LinkInfo, Session};
+use mesh_protocol::{
+    AccountProfile, Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session,
+};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
@@ -286,6 +288,10 @@ impl Store for SqliteStore {
 
     async fn rename_link(&self, link_id: &str, name: &str) -> Result<bool, StoreError> {
         links::rename(&self.pool, link_id, name).await
+    }
+
+    async fn update_link_level(&self, link_id: &str, level: LinkLevel) -> Result<bool, StoreError> {
+        links::update_level(&self.pool, link_id, level).await
     }
 
     async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError> {

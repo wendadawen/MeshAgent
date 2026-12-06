@@ -1,4 +1,4 @@
-//! 局域网 WebSocket 接入监听器。
+//! 局域网 WebSocket 接入监听器（支持可选 Noise XX 端到端加密握手）。
 
 use std::time::Duration;
 
@@ -7,9 +7,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::crypto::{NoiseKeypair, handshake_responder};
 use crate::traits::{Channel, Listener, TransportError};
-
-use super::channel::LanChannel;
+use crate::ws::WsChannel;
 
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -22,7 +22,10 @@ pub(super) struct LanListener {
 }
 
 impl LanListener {
-    pub(super) async fn bind(bind_addr: &str) -> Result<Self, TransportError> {
+    pub(super) async fn bind(
+        bind_addr: &str,
+        keypair: Option<NoiseKeypair>,
+    ) -> Result<Self, TransportError> {
         let listener = TcpListener::bind(bind_addr)
             .await
             .map_err(|err| TransportError::Bind(err.to_string()))?;
@@ -31,7 +34,7 @@ impl LanListener {
             .map_err(|err| TransportError::Bind(err.to_string()))?
             .to_string();
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
-        let task = tokio::spawn(accept_tcp_loop(listener, tx));
+        let task = tokio::spawn(accept_tcp_loop(listener, keypair, tx));
         Ok(Self {
             local_addr,
             incoming: Mutex::new(rx),
@@ -46,7 +49,11 @@ impl Drop for LanListener {
     }
 }
 
-async fn accept_tcp_loop(listener: TcpListener, tx: mpsc::Sender<Box<dyn Channel>>) {
+async fn accept_tcp_loop(
+    listener: TcpListener,
+    keypair: Option<NoiseKeypair>,
+    tx: mpsc::Sender<Box<dyn Channel>>,
+) {
     loop {
         if tx.is_closed() {
             break;
@@ -60,28 +67,47 @@ async fn accept_tcp_loop(listener: TcpListener, tx: mpsc::Sender<Box<dyn Channel
             }
         };
         let tx = tx.clone();
+        let keypair = keypair.clone();
         tokio::spawn(async move {
-            upgrade_and_enqueue(stream, peer.to_string(), tx).await;
+            upgrade_and_enqueue(stream, peer.to_string(), keypair, tx).await;
         });
     }
 }
 
-/// 单独协程完成 WebSocket 握手，避免裸 TCP 探活或异常客户端拖垮主监听循环。
-async fn upgrade_and_enqueue(stream: TcpStream, peer: String, tx: mpsc::Sender<Box<dyn Channel>>) {
+/// 单独协程完成 WebSocket 升级与 Noise XX 握手，避免裸 TCP 探活或异常客户端阻塞主监听循环。
+async fn upgrade_and_enqueue(
+    stream: TcpStream,
+    peer: String,
+    keypair: Option<NoiseKeypair>,
+    tx: mpsc::Sender<Box<dyn Channel>>,
+) {
+    let _ = stream.set_nodelay(true);
     let upgraded =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_async(stream)).await;
-    match upgraded {
-        Ok(Ok(socket)) => {
-            let channel: Box<dyn Channel> = Box::new(LanChannel::from_server(socket, peer));
-            let _ = tx.send(channel).await;
-        }
+    let socket = match upgraded {
+        Ok(Ok(socket)) => socket,
         Ok(Err(err)) => {
             tracing::debug!(%peer, "忽略非 WebSocket 或提前断开的连接: {err}");
+            return;
         }
         Err(_) => {
             tracing::debug!(%peer, "WebSocket 握手超时，已丢弃连接");
+            return;
         }
-    }
+    };
+
+    let raw: Box<dyn Channel> = Box::new(WsChannel::from_server(socket, peer.clone()));
+    let channel: Box<dyn Channel> = match keypair {
+        Some(kp) => match handshake_responder(raw, &kp).await {
+            Ok(enc) => Box::new(enc),
+            Err(err) => {
+                tracing::debug!(%peer, "局域网 Noise 握手失败，已丢弃连接: {err}");
+                return;
+            }
+        },
+        None => raw,
+    };
+    let _ = tx.send(channel).await;
 }
 
 #[async_trait]

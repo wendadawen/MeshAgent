@@ -16,5 +16,6 @@ mesh-connector = { path = "../../crates/connector" } # 客户端连接层
 mesh-protocol = { path = "../../crates/protocol" }   # 协议类型
 mesh-server = { path = "../../crates/server" }       # 后台服务
 mesh-transport = { path = "../../crates/transport" } # 网络传输
+mesh-wss-relay = { path = "../../crates/transport/wss-relay" } # WSS 盲转中继服务
 tokio.workspace = true                               # 异步测试运行
 uuid.workspace = true                                # 隔离测试数据目录

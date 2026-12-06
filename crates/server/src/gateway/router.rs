@@ -14,7 +14,18 @@ pub(crate) async fn dispatch(
     command: Command,
 ) -> RpcResult {
     if let Some(principal) = principal {
-        if let Err(payload) = auth::authorize(principal, &command) {
+        let effective = if auth::requires_admin(&command) {
+            match state.auth.link(&principal.link_id).await {
+                Ok(info) => Principal {
+                    link_id: info.id,
+                    level: info.level,
+                },
+                Err(err) => return fail(err),
+            }
+        } else {
+            principal.clone()
+        };
+        if let Err(payload) = auth::authorize(&effective, &command) {
             return RpcResult::Err(payload);
         }
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
@@ -31,15 +42,21 @@ pub(crate) async fn dispatch(
             name,
             idle_minutes,
             enabled_models,
-        } => match settings::apply(state, name, idle_minutes, enabled_models).await {
+            relay_url,
+        } => match settings::apply(state, name, idle_minutes, enabled_models, relay_url).await {
             Ok(settings) => ok(Reply::HubSettings(settings)),
             Err(error) => fail(error),
         },
         Command::CreatePairingCode { level } => {
-            let hub_name = state.settings.get().await.name;
+            let current = state.settings.get().await;
             match state
                 .auth
-                .create_pairing_code(level, &hub_name, &state.lan_addrs)
+                .create_pairing_code(
+                    level,
+                    &current.name,
+                    &state.lan_addrs,
+                    current.relay_url.as_deref(),
+                )
                 .await
             {
                 Ok((code, expires_at)) => ok(Reply::PairingCode { code, expires_at }),
@@ -69,6 +86,9 @@ pub(crate) async fn dispatch(
             Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, link_id)),
             Err(error) => fail(error),
         },
+        Command::UpdateLinkLevel { link_id, level } => {
+            link_reply(state.auth.update_link_level(&link_id, level).await)
+        }
         Command::ListProviders => ok(Reply::Providers {
             providers: state.providers.probe_all().await,
         }),

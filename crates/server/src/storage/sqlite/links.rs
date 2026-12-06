@@ -1,6 +1,6 @@
 //! Link 凭证表的 SQL（库中只存凭证哈希，不存明文）。
 
-use mesh_protocol::LinkInfo;
+use mesh_protocol::{LinkInfo, LinkLevel};
 use sqlx::SqlitePool;
 
 use super::codec::{LinkRow, enum_token, query_err};
@@ -75,6 +75,20 @@ pub(super) async fn rename(
 ) -> Result<bool, StoreError> {
     let result = sqlx::query("UPDATE links SET name = ? WHERE id = ?")
         .bind(name)
+        .bind(link_id)
+        .execute(pool)
+        .await
+        .map_err(query_err)?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub(super) async fn update_level(
+    pool: &SqlitePool,
+    link_id: &str,
+    level: LinkLevel,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query("UPDATE links SET level = ? WHERE id = ?")
+        .bind(enum_token(&level)?)
         .bind(link_id)
         .execute(pool)
         .await

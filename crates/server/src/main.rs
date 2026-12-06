@@ -6,7 +6,7 @@ use mesh_server::{ServerConfig, logging, start_server};
 
 #[tokio::main]
 async fn main() {
-    let mut bind_addr = "127.0.0.1:39771".to_owned();
+    let mut bind_addr = "0.0.0.0:39771".to_owned();
     let mut data_dir = default_data_dir();
     let mut node_name = default_node_name();
     let mut enable_mock_provider = false;

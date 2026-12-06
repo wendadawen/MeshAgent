@@ -30,6 +30,7 @@ impl From<AuthError> for ErrorPayload {
             AuthError::PairingExpired => ErrorCode::PairingCodeExpired.into(),
             AuthError::PairingLimit => ErrorCode::PairingCodeLimit.into(),
             AuthError::Invalid(detail) => Self::new(ErrorCode::InvalidInput, detail),
+            AuthError::NotFound(detail) => Self::new(ErrorCode::NotFound, detail),
             AuthError::Unauthorized => ErrorCode::Unauthorized.into(),
             AuthError::LastAdmin => ErrorCode::LastAdmin.into(),
             AuthError::Storage(detail) => Self::new(ErrorCode::Storage, detail),

@@ -5,19 +5,25 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-use mesh_protocol::{ClientFrame, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame};
+use mesh_protocol::{
+    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
+};
 use mesh_transport::{Channel, Endpoint, TransportError};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::traits::{ConnectionState, ConnectorError};
+use crate::traits::{ConnectionState, ConnectionVia, ConnectorError};
 
 use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
+
+/// 存在中继回退时单条局域网地址的快速探测上限，避免离开局域网后被 TCP SYN 超时拖慢。
+const LAN_FALLBACK_PROBE: Duration = Duration::from_secs(2);
 
 struct LiveView {
     server: mesh_protocol::ServerInfo,
     latest_seq: u64,
     latency_ms: Option<u64>,
+    via: ConnectionVia,
 }
 
 enum Beat {
@@ -93,37 +99,107 @@ impl ConnIo {
 
 impl ConnMachine {
     pub(super) async fn run_session(&mut self) -> SessionEnd {
-        let channel = match self.open_channel().await {
-            Ok(channel) => channel,
+        let (channel, via) = match self.open_channel().await {
+            Ok(pair) => pair,
             Err(end) => return end,
         };
         let mut io = ConnIo::start(channel);
-        let end = self.drive(&mut io).await;
+        let end = self.drive(&mut io, via).await;
         io.shutdown().await;
         end
     }
 
-    async fn open_channel(&self) -> Result<Box<dyn Channel>, SessionEnd> {
-        if self.args.config.lan_urls.is_empty() {
-            return Err(SessionEnd::Lost("没有可用的局域网地址".into()));
+    async fn open_channel(&self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
+        let candidates = self.build_candidates();
+        if candidates.is_empty() {
+            return Err(SessionEnd::Lost("没有可用的局域网或中继地址".into()));
         }
         let mut last_error = String::from("连接失败");
-        for url in &self.args.config.lan_urls {
-            match self
-                .args
-                .transport
-                .connect(&Endpoint::LanWs { url: url.clone() })
-                .await
-            {
-                Ok(channel) => return Ok(channel),
-                Err(err) => last_error = err.to_string(),
+        let mut crypto_rejected: Option<String> = None;
+        let total = candidates.len();
+
+        for (idx, (endpoint, via)) in candidates.into_iter().enumerate() {
+            let has_more = idx + 1 < total;
+            let dial_limit = if matches!(via, ConnectionVia::Lan) && has_more {
+                self.args.timing.handshake_timeout.min(LAN_FALLBACK_PROBE)
+            } else {
+                self.args.timing.handshake_timeout
+            };
+            let mut cancel_rx = self.cancel_rx.clone();
+            let attempt = tokio::select! {
+                biased;
+                _ = until_cancelled(&mut cancel_rx) => return Err(SessionEnd::Cancelled),
+                res = tokio::time::timeout(dial_limit, self.args.transport.connect(&endpoint)) => res,
+            };
+            match attempt {
+                Ok(Ok(channel)) => return Ok((channel, via)),
+                Ok(Err(TransportError::Codec(detail))) => {
+                    crypto_rejected = Some(detail.clone());
+                    last_error = detail;
+                }
+                Ok(Err(err)) => last_error = err.to_string(),
+                Err(_) => last_error = "建立通道超时".into(),
             }
+        }
+        if let Some(detail) = crypto_rejected {
+            return Err(SessionEnd::Rejected(ErrorPayload::new(
+                ErrorCode::Transport,
+                detail,
+            )));
         }
         Err(SessionEnd::Lost(last_error))
     }
 
-    async fn drive(&mut self, io: &mut ConnIo) -> SessionEnd {
-        let view = match self.handshake(io).await {
+    fn build_candidates(&self) -> Vec<(Endpoint, ConnectionVia)> {
+        let cfg = &self.args.config;
+        let pub_key = cfg.hub_pub_key.clone();
+        let lan: Vec<(Endpoint, ConnectionVia)> = cfg
+            .lan_urls
+            .iter()
+            .map(|url| {
+                (
+                    Endpoint::LanWs {
+                        url: url.clone(),
+                        expected_pub_key: pub_key.clone(),
+                    },
+                    ConnectionVia::Lan,
+                )
+            })
+            .collect();
+        let relay = cfg
+            .use_relay
+            .then_some(cfg.relay_url.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|relay_url| {
+                (
+                    Endpoint::WssRelay {
+                        relay_url: relay_url.to_string(),
+                        node_id: cfg.hub_id.clone(),
+                        expected_pub_key: pub_key,
+                    },
+                    ConnectionVia::Relay,
+                )
+            });
+
+        let mut list = Vec::with_capacity(lan.len() + usize::from(relay.is_some()));
+        if cfg.lan_first {
+            list.extend(lan);
+            if let Some(r) = relay {
+                list.push(r);
+            }
+        } else {
+            if let Some(r) = relay {
+                list.push(r);
+            }
+            list.extend(lan);
+        }
+        list
+    }
+
+    async fn drive(&mut self, io: &mut ConnIo, via: ConnectionVia) -> SessionEnd {
+        let view = match self.handshake(io, via).await {
             Ok(view) => view,
             Err(end) => return end,
         };
@@ -131,7 +207,11 @@ impl ConnMachine {
         self.steady(io, view).await
     }
 
-    async fn handshake(&mut self, io: &mut ConnIo) -> Result<LiveView, SessionEnd> {
+    async fn handshake(
+        &mut self,
+        io: &mut ConnIo,
+        via: ConnectionVia,
+    ) -> Result<LiveView, SessionEnd> {
         let since_seq = if self.synced {
             Some(self.last_seq)
         } else {
@@ -173,6 +253,7 @@ impl ConnMachine {
                                 server,
                                 latest_seq,
                                 latency_ms: None,
+                                via,
                             });
                         }
                         ServerFrame::Rejected { error } => {
@@ -197,7 +278,7 @@ impl ConnMachine {
             next: Instant::now(),
         };
         let mut cancel_rx = self.cancel_rx.clone();
-        let hub_id = self.args.config.hub_id.clone();
+        let hub_id = self.args.slot_id.clone();
         let end = loop {
             let deadline = match beat {
                 Beat::Idle { next } => next,
@@ -316,7 +397,7 @@ impl ConnMachine {
             });
         }
         let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
-            hub_id: self.args.config.hub_id.clone(),
+            hub_id: self.args.slot_id.clone(),
             envelope,
         });
     }
@@ -326,6 +407,7 @@ impl ConnMachine {
             server: view.server.clone(),
             latest_seq: view.latest_seq,
             latency_ms: view.latency_ms,
+            via: view.via,
         });
     }
 }

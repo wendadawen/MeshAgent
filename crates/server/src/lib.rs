@@ -18,7 +18,6 @@ use mesh_protocol::ServerInfo;
 use mesh_providers::{
     AgyDriver, ClaudeDriver, CodexDriver, CursorDriver, MockDriver, ProviderRegistry,
 };
-use mesh_transport::{LanTransport, Transport};
 use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 
@@ -40,7 +39,7 @@ pub enum ServerError {
 /// 启动后台服务的配置参数。
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    /// 监听地址（默认 `127.0.0.1:39771`，测试可传 `127.0.0.1:0` 自动分配端口）。
+    /// 监听地址（默认 `0.0.0.0:39771`，测试可传 `127.0.0.1:0` 自动分配端口）。
     pub bind_addr: String,
     /// 本地数据目录（存放 SQLite 数据库、日志、服务发现与首次配对码文件）。
     pub data_dir: PathBuf,
@@ -54,6 +53,7 @@ pub struct ServerConfig {
 pub struct ServerHandle {
     pub listen_addr: String,
     pub ws_url: String,
+    pub pub_key: String,
     pub info: ServerInfo,
     stop_request: Arc<Notify>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -109,7 +109,6 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         providers.register(Arc::new(MockDriver::new()));
     }
     let providers = Arc::new(providers);
-    let transport: Arc<dyn Transport> = Arc::new(LanTransport::new());
 
     gateway::serve(
         GatewayConfig {
@@ -117,7 +116,6 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             data_dir: config.data_dir,
             node_name: config.node_name,
         },
-        transport,
         store,
         fs,
         providers,
