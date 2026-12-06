@@ -16,6 +16,9 @@ export default defineConfig({
         // 将大体积第三方依赖拆为独立分包，利于浏览器缓存并避免主包过大
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
+          if (id.includes("katex")) {
+            return "katex";
+          }
           if (id.includes("highlight.js") || id.includes("lowlight") || id.includes("rehype-highlight")) {
             return "highlight";
           }

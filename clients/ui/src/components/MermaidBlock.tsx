@@ -1,0 +1,151 @@
+// Mermaid 流程图与图表渲染块：按需懒加载 mermaid，流式输出期间平滑显示源码，完成后渲染 SVG 并支持源码切换。
+
+import { memo, useEffect, useId, useRef, useState } from "react";
+import { Icon } from "./Icon";
+import styles from "./MermaidBlock.module.css";
+
+interface MermaidApi {
+  initialize(config: {
+    startOnLoad: boolean;
+    securityLevel: "strict";
+    theme: "dark" | "neutral";
+  }): void;
+  render(id: string, text: string): Promise<{ svg: string }>;
+}
+
+let mermaidLoader: Promise<MermaidApi> | null = null;
+let lastTheme: "dark" | "neutral" | null = null;
+
+function loadMermaid(): Promise<MermaidApi> {
+  if (!mermaidLoader) {
+    mermaidLoader = import("mermaid").then((mod) => mod.default as unknown as MermaidApi);
+  }
+  return mermaidLoader;
+}
+
+function currentMermaidTheme(): "dark" | "neutral" {
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "neutral";
+}
+
+function mountSvg(container: HTMLDivElement, svgMarkup: string): boolean {
+  const doc = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
+  const svg = doc.documentElement;
+  if (!svg || svg.nodeName.toLowerCase() !== "svg" || doc.querySelector("parsererror")) {
+    return false;
+  }
+  const imported = document.importNode(svg, true);
+  container.replaceChildren(imported);
+  return true;
+}
+
+export const MermaidBlock = memo(function MermaidBlock(props: {
+  code: string;
+  streaming?: boolean;
+  onCopy?: (text: string) => Promise<boolean>;
+}) {
+  const { code, streaming = false, onCopy } = props;
+  const rawId = useId();
+  const renderId = `mmd-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [theme, setTheme] = useState<"dark" | "neutral">(currentMermaidTheme);
+  const [showSource, setShowSource] = useState(false);
+  const [status, setStatus] = useState<"idle" | "ready" | "error">("idle");
+  const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // 跟随应用亮暗主题自动重绘图表。
+  useEffect(() => {
+    const observer = new MutationObserver(() => setTheme(currentMermaidTheme()));
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  // 流式输出完成后懒加载 mermaid 并渲染 SVG；语法未闭合或非法时平滑回落源码。
+  useEffect(() => {
+    if (streaming || !code.trim()) {
+      setStatus("idle");
+      setSvgMarkup(null);
+      return;
+    }
+    let cancelled = false;
+    void loadMermaid()
+      .then(async (api) => {
+        if (lastTheme !== theme) {
+          api.initialize({ startOnLoad: false, securityLevel: "strict", theme });
+          lastTheme = theme;
+        }
+        const { svg } = await api.render(`${renderId}-${Date.now()}`, code);
+        if (cancelled) return;
+        setSvgMarkup(svg);
+        setStatus("ready");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSvgMarkup(null);
+          setStatus("error");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [code, streaming, theme, renderId]);
+
+  useEffect(() => {
+    if (showSource || status !== "ready" || !svgMarkup || !hostRef.current) return;
+    if (!mountSvg(hostRef.current, svgMarkup)) setStatus("error");
+  }, [showSource, status, svgMarkup]);
+
+  const copy = () => {
+    const task = onCopy
+      ? onCopy(code)
+      : navigator.clipboard?.writeText(code).then(
+          () => true,
+          () => false,
+        );
+    void task?.then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+
+  const renderDiagram = !streaming && !showSource && status === "ready" && svgMarkup !== null;
+
+  return (
+    <div className={styles.wrap}>
+      <div className={styles.head}>
+        <span className={styles.lang}>mermaid</span>
+        {streaming ? <span className={styles.note}>生成完成后渲染图表</span> : null}
+        {status === "error" ? <span className={styles.note}>语法待完善 · 已显示源码</span> : null}
+        <span className={styles.spacer} />
+        {status === "ready" ? (
+          <button
+            type="button"
+            className={styles.act}
+            onClick={() => setShowSource((prev) => !prev)}
+          >
+            {showSource ? "查看图表" : "查看源码"}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={copied ? `${styles.act} ${styles.done}` : styles.act}
+          onClick={copy}
+        >
+          <Icon name={copied ? "check" : "copy"} size={13} />
+          {copied ? "已复制" : "复制"}
+        </button>
+      </div>
+      {renderDiagram ? (
+        <div className={styles.canvas} ref={hostRef} />
+      ) : (
+        <pre className={styles.source}>
+          <code>{code}</code>
+        </pre>
+      )}
+    </div>
+  );
+});

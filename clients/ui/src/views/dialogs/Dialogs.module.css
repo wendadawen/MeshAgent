@@ -60,8 +60,10 @@
   text-align: left;
 }
 
-.vcard:hover:not(:disabled) {
-  background: var(--color-active);
+@media (hover: hover) and (pointer: fine) {
+  .vcard:hover:not(:disabled) {
+    background: var(--color-active);
+  }
 }
 
 .vcard:disabled {
@@ -146,14 +148,22 @@
   text-align: left;
 }
 
-.mrow:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .mrow:hover {
+    background: var(--color-hover);
+  }
 }
 
-.mrowOn,
-.mrowOn:hover {
+.mrowOn {
   background: var(--color-surface);
   box-shadow: var(--shadow-1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mrowOn:hover {
+    background: var(--color-surface);
+    box-shadow: var(--shadow-1);
+  }
 }
 
 .mname {
@@ -187,8 +197,10 @@
   color: var(--color-text-2);
 }
 
-.recentChip:hover {
-  background: var(--color-active);
+@media (hover: hover) and (pointer: fine) {
+  .recentChip:hover {
+    background: var(--color-active);
+  }
 }
 
 .recentChip.on {
@@ -226,9 +238,11 @@
   border-radius: 5px;
 }
 
-.crumb button:hover {
-  background: var(--color-hover);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .crumb button:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .crumb > span:last-child button {
@@ -256,8 +270,10 @@
   text-align: left;
 }
 
-.fsRow:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .fsRow:hover {
+    background: var(--color-hover);
+  }
 }
 
 .fsRow span {

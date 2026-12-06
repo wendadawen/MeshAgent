@@ -28,8 +28,10 @@
   color: var(--color-on-accent);
 }
 
-.closeBtn:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .closeBtn:hover {
+    background: var(--color-hover);
+  }
 }
 
 .title {

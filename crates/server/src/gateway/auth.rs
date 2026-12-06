@@ -42,6 +42,8 @@ pub enum AuthError {
     NotFound(String),
     #[error("凭证无效或已被撤销")]
     Unauthorized,
+    #[error("不能踢掉当前正在使用的 Link")]
+    SelfRevoke,
     #[error("最后一个管理员 Link 不能降级或被踢下线")]
     LastAdmin,
     #[error("{0}")]
@@ -299,8 +301,15 @@ impl AuthService {
         self.link(link_id).await
     }
 
-    /// 撤销 Link 凭证；最后一个管理员不能撤销，避免 Hub 失去管理者。
-    pub async fn revoke_link(&self, link_id: &str) -> Result<bool, AuthError> {
+    /// 撤销 Link 凭证；禁止撤销当前自身 Link 或最后一个管理员，避免误锁死 Hub。
+    pub async fn revoke_link(
+        &self,
+        caller_link_id: &str,
+        link_id: &str,
+    ) -> Result<bool, AuthError> {
+        if caller_link_id == link_id {
+            return Err(AuthError::SelfRevoke);
+        }
         let links = self.list_links().await?;
         let Some(target) = links.iter().find(|link| link.id == link_id) else {
             return Ok(false);
@@ -547,7 +556,11 @@ mod tests {
         assert!(auth.rename_link(&phone.id, "  ").await.is_err());
 
         assert!(matches!(
-            auth.revoke_link(&admin.id).await,
+            auth.revoke_link(&admin.id, &admin.id).await,
+            Err(AuthError::SelfRevoke)
+        ));
+        assert!(matches!(
+            auth.revoke_link(&phone.id, &admin.id).await,
             Err(AuthError::LastAdmin)
         ));
         assert!(matches!(
@@ -569,7 +582,7 @@ mod tests {
             .await
             .map_err(|err| err.to_string())?;
         assert!(
-            auth.revoke_link(&phone.id)
+            auth.revoke_link(&admin.id, &phone.id)
                 .await
                 .map_err(|err| err.to_string())?
         );

@@ -32,9 +32,14 @@
   border-radius: var(--radius-md);
 }
 
-.host:hover,
 .hostOn {
   background: var(--color-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .host:hover {
+    background: var(--color-hover);
+  }
 }
 
 .hostName {
@@ -61,21 +66,25 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 34px;
+  width: 100%;
+  height: 32px;
   padding: 0 10px;
-  border-radius: 9px;
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-1),
-    0 0 0 1px var(--color-line);
-  font-size: var(--fs-md);
+  border-radius: var(--radius-md);
+  font-size: var(--fs-ui);
   font-weight: 500;
+  color: var(--color-text-2);
 }
 
-.newBtn:hover {
-  box-shadow:
-    var(--shadow-float),
-    0 0 0 1px var(--color-line-strong);
+.newBtn:active {
+  background: var(--color-active);
+  color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .newBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .search {
@@ -88,8 +97,10 @@
   color: var(--color-text-3);
 }
 
-.search:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .search:hover {
+    background: var(--color-hover);
+  }
 }
 
 .search:focus-within {
@@ -120,10 +131,16 @@
   color: var(--color-text-2);
 }
 
-.inbox:hover,
 .inboxOn {
   background: var(--color-hover);
   color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .inbox:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .inboxIco {
@@ -178,8 +195,10 @@
   user-select: none;
 }
 
-.group:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .group:hover {
+    background: var(--color-hover);
+  }
 }
 
 .groupIco {
@@ -201,8 +220,10 @@
   transition: opacity 0.12s;
 }
 
-.group:hover .groupAdd {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .group:hover .groupAdd {
+    opacity: 1;
+  }
 }
 
 .more {
@@ -216,9 +237,11 @@
   text-align: left;
 }
 
-.more:hover {
-  background: var(--color-hover);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .more:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .row {
@@ -242,13 +265,20 @@
   text-align: left;
 }
 
-.row:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .row:hover {
+    background: var(--color-hover);
+  }
 }
 
-.rowOn,
-.rowOn:hover {
+.rowOn {
   background: var(--color-active);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rowOn:hover {
+    background: var(--color-active);
+  }
 }
 
 .kid {
@@ -278,9 +308,11 @@
   color: var(--color-text-4);
 }
 
-.caret:hover {
-  background: var(--color-active);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .caret:hover {
+    background: var(--color-active);
+    color: var(--color-text);
+  }
 }
 
 .title {
@@ -328,17 +360,26 @@
   gap: 1px;
 }
 
-.row:not(.kid):hover .meta {
-  display: none;
+@media (hover: hover) and (pointer: fine) {
+  .row:not(.kid):hover .meta {
+    display: none;
+  }
 }
 
-.row:not(.kid):hover .acts {
-  display: flex;
+@media (hover: hover) and (pointer: fine) {
+  .row:not(.kid):hover .acts {
+    display: flex;
+  }
 }
 
-.pinOn,
-.pinOn:hover {
+.pinOn {
   color: var(--color-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pinOn:hover {
+    color: var(--color-accent);
+  }
 }
 
 .arch {
@@ -361,9 +402,11 @@
   color: var(--color-text-3);
 }
 
-.archHead:hover {
-  background: var(--color-hover);
-  color: var(--color-text-2);
+@media (hover: hover) and (pointer: fine) {
+  .archHead:hover {
+    background: var(--color-hover);
+    color: var(--color-text-2);
+  }
 }
 
 .archCount {
@@ -393,10 +436,16 @@
   color: var(--color-text-2);
 }
 
-.footBtn:hover,
 .footOn {
   background: var(--color-hover);
   color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .footBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .procBtn {
@@ -413,9 +462,11 @@
   white-space: nowrap;
 }
 
-.procBtn:hover {
-  background: var(--color-active);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .procBtn:hover {
+    background: var(--color-active);
+    color: var(--color-text);
+  }
 }
 
 .ibx {

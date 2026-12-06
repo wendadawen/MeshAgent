@@ -41,13 +41,18 @@ interface Prefs {
   last: LastChoice;
   /** 按 Hub 隔离的「上次新建会话选择」，防止多台电脑间目录与账号串台。 */
   lastByHub: Record<string, LastChoice>;
-  set: (
-    patch: Partial<Omit<Prefs, "set" | "setNotify" | "togglePin" | "lastForHub" | "setLastForHub">>,
-  ) => void;
+  set: (patch: Partial<Omit<Prefs, "set" | "setNotify" | "togglePin" | "setLastForHub">>) => void;
   setNotify: (patch: Partial<NotifyPrefs>) => void;
   togglePin: (sessionId: string) => void;
-  lastForHub: (hubId: string | null) => LastChoice;
   setLastForHub: (hubId: string | null, next: LastChoice) => void;
+}
+
+/** 结合当前 Hub 历史与全局默认偏好生成新建会话初始值（纯函数，避免在 Zustand selector 中构造新引用）。 */
+export function resolveLastChoice(
+  hubChoice: LastChoice | undefined,
+  fallback: LastChoice,
+): LastChoice {
+  return hubChoice ?? { ...fallback, dir: null, accountId: null };
 }
 
 export const SIZE = {
@@ -58,7 +63,7 @@ export const SIZE = {
 
 export const usePrefs = create<Prefs>()(
   persist(
-    (set, get) => ({
+    (set) => ({
       theme: "system",
       fontScale: 1,
       sendKey: "enter",
@@ -93,12 +98,6 @@ export const usePrefs = create<Prefs>()(
             ? s.pinned.filter((id) => id !== sessionId)
             : [sessionId, ...s.pinned],
         })),
-      lastForHub: (hubId) => {
-        const s = get();
-        if (hubId && s.lastByHub[hubId]) return s.lastByHub[hubId];
-        // 新切换的未记录 Hub 保留模型偏好，但绝不跨机器沿用另一台电脑的目录和账号。
-        return { ...s.last, dir: null, accountId: null };
-      },
       setLastForHub: (hubId, next) =>
         set((s) => ({
           last: next,

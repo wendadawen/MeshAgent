@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Lightbox, Toasts } from "../components/overlays";
-import { dispatchBack, registerBackHandler } from "../state/back";
+import { registerBackHandler } from "../state/back";
 import { SIZE, usePrefs } from "../state/prefs";
 import { dismissToast, useMesh } from "../state/store";
 import { openDialog, openLightbox, setNarrowView } from "../state/ui";
@@ -28,9 +28,7 @@ export function AppShell() {
   const sideCollapsed = !narrow && collapsed;
 
   useEffect(() => {
-    const win = window as Window & { __meshHandleBack?: () => boolean };
-    win.__meshHandleBack = dispatchBack;
-    const off = registerBackHandler(() => {
+    return registerBackHandler(() => {
       const s = useMesh.getState();
       if (narrow && s.narrowView === "panel") {
         setNarrowView("chat");
@@ -46,10 +44,6 @@ export function AppShell() {
       }
       return false;
     });
-    return () => {
-      off();
-      if (win.__meshHandleBack === dispatchBack) delete win.__meshHandleBack;
-    };
   }, [narrow]);
 
   useEffect(() => {

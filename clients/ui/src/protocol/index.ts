@@ -30,6 +30,7 @@ export type { Reply } from "./generated/Reply";
 export type { RpcResult } from "./generated/RpcResult";
 export type { ServerFrame } from "./generated/ServerFrame";
 export type { ServerInfo } from "./generated/ServerInfo";
+export type { HubScope } from "./generated/HubScope";
 export type { HubSettings } from "./generated/HubSettings";
 export type { Session } from "./generated/Session";
 export type { SessionProcessInfo } from "./generated/SessionProcessInfo";

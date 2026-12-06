@@ -7,7 +7,8 @@ import type {
   HubEntry,
   HubNetworkPatch,
 } from "../bridge/interface";
-import type { Command, EventEnvelope, Reply } from "../protocol";
+import type { Command, EventEnvelope, HubScope, Reply } from "../protocol";
+import { dispatchBack } from "./back";
 import { errorText, fail, reportError } from "./errors";
 import { usePrefs } from "./prefs";
 import { ingest, loadingBuffers, sortSessions, toast, useMesh } from "./store";
@@ -22,6 +23,16 @@ const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
 };
 let bridge: ClientBridge | null = null;
 let generation = 0;
+/** 单调递增的 Hub 切换代际号：切 Hub 或移除 Hub 时立即递增，系统性作废所有在途旧回包。 */
+let hubEpoch = 0;
+
+export function currentHubEpoch(): number {
+  return hubEpoch;
+}
+
+export function isHubEpoch(epoch: number): boolean {
+  return epoch === hubEpoch;
+}
 
 export function hasBridge(): boolean {
   return bridge !== null;
@@ -30,10 +41,12 @@ export function hasBridge(): boolean {
 export function capabilities() {
   return (
     bridge?.capabilities ?? {
+      platform: "web" as const,
       canStartLocalHub: false,
       canNativeNotify: false,
       canAutoUpdate: false,
       canScanQr: false,
+      hasHardwareKeyboard: true,
     }
   );
 }
@@ -92,15 +105,23 @@ export function startConnection(b: ClientBridge): () => void {
     }
     pending.push(event.envelope);
     if (!timer) {
+      const epoch = hubEpoch;
       timer = window.setTimeout(() => {
         timer = 0;
-        announce(ingest(pending.splice(0)));
+        const batch = pending.splice(0);
+        if (!isHubEpoch(epoch)) return;
+        const scopes = new Set<HubScope>();
+        for (const env of batch) {
+          if (env.event.type === "hub_invalidated") scopes.add(env.event.scope);
+        }
+        announce(ingest(batch));
+        if (scopes.size > 0) void syncHubScopes(scopes, epoch);
       }, BATCH_MS);
     }
   });
-  const resumeReconnect = () => {
+  const offBack = b.onBackRequest(dispatchBack);
+  const offResume = b.onHostResume(() => {
     if (gen !== generation) return;
-    if (document.visibilityState === "hidden") return;
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
     const shouldReconnect =
@@ -109,14 +130,12 @@ export function startConnection(b: ClientBridge): () => void {
     if (shouldReconnect) {
       void b.connect(hubId).catch(() => undefined);
     }
-  };
-  document.addEventListener("visibilitychange", resumeReconnect);
-  window.addEventListener("mesh-host-resume", resumeReconnect);
+  });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
-    document.removeEventListener("visibilitychange", resumeReconnect);
-    window.removeEventListener("mesh-host-resume", resumeReconnect);
+    offBack();
+    offResume();
     off();
     if (timer) window.clearTimeout(timer);
     if (gen === generation) generation += 1;
@@ -171,11 +190,12 @@ function clearHubState() {
   });
 }
 
-/** 选中并连接指定 Hub（切换时先断开旧 Hub，避免残留后台连接）。 */
+/** 选中并连接指定 Hub（切换或重配同一 Hub 时递增代际号并清空旧缓冲，避免在途旧回包串台）。 */
 export async function connectHub(hubId: string) {
   const b = requireBridge();
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
+  hubEpoch += 1;
   if (prevHubId && prevHubId !== hubId) {
     await b.disconnect(prevHubId).catch(() => {});
     clearHubState();
@@ -240,12 +260,15 @@ export async function restartLocalHub() {
   }
 }
 
-/** 用配对码添加 Hub；本 Link 还没有当前 Hub 时直接连上它。 */
+/** 用配对码添加或重新配对 Hub：无当前 Hub 或重配当前 Hub（如被踢后重连）时立即用新凭证连接。 */
 export async function pairHub(code: string): Promise<HubEntry> {
   const b = requireBridge();
   const entry = await b.pairHub(code);
   useMesh.setState({ hubs: await b.listHubs() });
-  if (!useMesh.getState().hubId) await connectHub(entry.hubId);
+  const currentHubId = useMesh.getState().hubId;
+  if (!currentHubId || currentHubId === entry.hubId) {
+    await connectHub(entry.hubId);
+  }
   return entry;
 }
 
@@ -256,6 +279,7 @@ export async function removeHub(hubId: string) {
   const hubs = await b.listHubs();
   useMesh.setState({ hubs });
   if (wasCurrent) {
+    hubEpoch += 1;
     clearHubState();
     useMesh.setState({
       hubId: null,
@@ -335,25 +359,28 @@ function onConnection(next: HubConnectionState) {
   if (prev !== "connected") void refreshHub();
 }
 
-/**
- * 连上 Hub 后拉取会话、厂商、Hub 设置与本 Link 身份。各项到了就各自生效，互不等待：
- * 厂商检测要跑各家 CLI 列模型，可能要几秒。某一项失败只提示一次。
- */
-async function refreshHub() {
-  const results = await Promise.allSettled([
-    invoke({ type: "list_sessions", include_archived: true, query: null }).then((reply) => {
-      if (reply.type !== "sessions") return;
-      const sessions = sortSessions(reply.sessions);
-      useMesh.setState((s) => ({
-        sessions,
-        activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null,
-      }));
-    }),
-    invoke({ type: "list_providers" }).then((reply) => {
-      if (reply.type === "providers") useMesh.setState({ providers: reply.providers });
-    }),
-    invoke({ type: "get_hub_settings" }).then((reply) => {
-      if (reply.type === "hub_settings")
+/** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号防串台。 */
+async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
+  const tasks: Promise<unknown>[] = [];
+  if (scopes.has("links")) {
+    tasks.push(
+      invoke({ type: "current_link" }).then(async (reply) => {
+        if (!isHubEpoch(epoch) || reply.type !== "link") return;
+        const { type: _, ...currentLink } = reply;
+        useMesh.setState({ currentLink });
+        if (currentLink.level === "admin") {
+          const linksReply = await invoke({ type: "list_links" });
+          if (isHubEpoch(epoch) && linksReply.type === "links") {
+            useMesh.setState({ links: linksReply.links });
+          }
+        }
+      }),
+    );
+  }
+  if (scopes.has("settings")) {
+    tasks.push(
+      invoke({ type: "get_hub_settings" }).then((reply) => {
+        if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
         useMesh.setState({
           hubName: reply.name,
           idleMinutes: reply.idle_minutes,
@@ -361,16 +388,68 @@ async function refreshHub() {
           relayUrl: reply.relay_url ?? null,
           proxies: reply.proxies ?? [],
         });
+      }),
+    );
+  }
+  if (scopes.has("accounts")) {
+    tasks.push(
+      invoke({ type: "list_accounts" }).then((reply) => {
+        if (!isHubEpoch(epoch) || reply.type !== "accounts") return;
+        useMesh.setState({ accounts: reply.accounts });
+      }),
+    );
+  }
+  await Promise.allSettled(tasks);
+}
+
+/**
+ * 连上 Hub 后拉取会话、厂商、Hub 设置与本 Link 身份。各项到了就各自生效，互不等待：
+ * 厂商检测要跑各家 CLI 列模型，可能要几秒。全部写入均校验 Hub 代际号，杜绝切 Hub 串台。
+ */
+async function refreshHub() {
+  const epoch = currentHubEpoch();
+  const results = await Promise.allSettled([
+    invoke({ type: "list_sessions", include_archived: true, query: null }).then((reply) => {
+      if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
+      const sessions = sortSessions(reply.sessions);
+      useMesh.setState((s) => ({
+        sessions,
+        activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null,
+      }));
+    }),
+    invoke({ type: "list_providers" }).then((reply) => {
+      if (isHubEpoch(epoch) && reply.type === "providers") {
+        useMesh.setState({ providers: reply.providers });
+      }
+    }),
+    invoke({ type: "get_hub_settings" }).then((reply) => {
+      if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
+      useMesh.setState({
+        hubName: reply.name,
+        idleMinutes: reply.idle_minutes,
+        enabledModels: reply.enabled_models,
+        relayUrl: reply.relay_url ?? null,
+        proxies: reply.proxies ?? [],
+      });
     }),
     invoke({ type: "list_accounts" }).then((reply) => {
-      if (reply.type === "accounts") useMesh.setState({ accounts: reply.accounts });
+      if (isHubEpoch(epoch) && reply.type === "accounts") {
+        useMesh.setState({ accounts: reply.accounts });
+      }
     }),
-    invoke({ type: "current_link" }).then((reply) => {
-      if (reply.type !== "link") return;
+    invoke({ type: "current_link" }).then(async (reply) => {
+      if (!isHubEpoch(epoch) || reply.type !== "link") return;
       const { type: _, ...currentLink } = reply;
       useMesh.setState({ currentLink });
+      if (currentLink.level === "admin") {
+        const linksReply = await invoke({ type: "list_links" });
+        if (isHubEpoch(epoch) && linksReply.type === "links") {
+          useMesh.setState({ links: linksReply.links });
+        }
+      }
     }),
   ]);
+  if (!isHubEpoch(epoch)) return;
   const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);
 }

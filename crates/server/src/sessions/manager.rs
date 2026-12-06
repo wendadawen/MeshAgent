@@ -112,6 +112,12 @@ impl SessionManager {
         self.engine.events.subscribe()
     }
 
+    /// 广播 Hub 级全局事件（`session_id = None`），用于多端实时同步控制面变更。
+    pub async fn publish_global(&self, event: Event) -> Result<(), SessionError> {
+        engine::publish(&self.engine, None, event).await?;
+        Ok(())
+    }
+
     /// 查询指定厂商是否已注册。
     pub fn has_provider(&self, kind: ProviderKind) -> bool {
         self.engine.providers.get(kind).is_some()

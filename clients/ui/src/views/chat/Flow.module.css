@@ -13,9 +13,11 @@
   color: var(--color-text-2);
 }
 
-.moreBtn:hover:not(:disabled) {
-  background: var(--color-hover);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .moreBtn:hover:not(:disabled) {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .moreBtn:disabled {
@@ -93,8 +95,10 @@
   transition: opacity 0.15s;
 }
 
-.user:hover .umeta {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .user:hover .umeta {
+    opacity: 1;
+  }
 }
 
 .note {
@@ -185,8 +189,10 @@
   color: var(--color-text-3);
 }
 
-button.thinkHead:hover {
-  color: var(--color-text-2);
+@media (hover: hover) and (pointer: fine) {
+  button.thinkHead:hover {
+    color: var(--color-text-2);
+  }
 }
 
 .chev {
@@ -267,8 +273,10 @@ button.thinkHead:hover {
   transition: opacity 0.15s;
 }
 
-.turn:hover .x {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .turn:hover .x {
+    opacity: 1;
+  }
 }
 
 .foot > .err {
@@ -331,9 +339,11 @@ button.thinkHead:hover {
   text-align: left;
 }
 
-.sugg button:hover {
-  background: var(--color-active);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .sugg button:hover {
+    background: var(--color-active);
+    color: var(--color-text);
+  }
 }
 
 @media (max-width: 959px) {

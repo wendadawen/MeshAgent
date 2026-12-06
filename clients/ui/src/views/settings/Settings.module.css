@@ -61,16 +61,25 @@
   color: var(--color-text-2);
 }
 
-.navBtn:hover {
-  background: var(--color-hover);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .navBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
-.navOn,
-.navOn:hover {
+.navOn {
   background: var(--color-active);
   font-weight: 500;
   color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .navOn:hover {
+    background: var(--color-active);
+    font-weight: 500;
+    color: var(--color-text);
+  }
 }
 
 .navIco {
@@ -125,6 +134,13 @@
   flex: 1;
 }
 
+.inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .card {
   overflow: hidden;
   border-radius: 12px;
@@ -151,8 +167,10 @@
   box-shadow: 0 -1px 0 var(--color-line);
 }
 
-.click:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .click:hover {
+    background: var(--color-hover);
+  }
 }
 
 .rowText {
@@ -180,10 +198,15 @@
   color: var(--color-text-4);
 }
 
-.hint:hover,
 .hint:focus-visible,
 .hintOn {
   color: var(--color-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hint:hover {
+    color: var(--color-accent);
+  }
 }
 
 .hintNote {
@@ -288,8 +311,10 @@
   cursor: text;
 }
 
-.editable:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .editable:hover {
+    background: var(--color-hover);
+  }
 }
 
 .hubNameInput {
@@ -391,8 +416,10 @@
   text-align: left;
 }
 
-.modelRow:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .modelRow:hover {
+    background: var(--color-hover);
+  }
 }
 
 .modelOff {
@@ -462,9 +489,11 @@
   text-align: left;
 }
 
-.procLink:hover {
-  color: var(--color-accent);
-  text-decoration: underline;
+@media (hover: hover) and (pointer: fine) {
+  .procLink:hover {
+    color: var(--color-accent);
+    text-decoration: underline;
+  }
 }
 
 @media (max-width: 959px) {

@@ -112,9 +112,10 @@ test:
 	cargo clippy --workspace --all-targets -- -D warnings
 # 5. 运行工作区全部单元测试与端到端测试
 	cargo test --workspace
-# 6. 检查前端格式、TypeScript 类型，并执行生产构建（桌面端打包检查依赖此构建产物）
+# 6. 检查前端格式、TypeScript 类型、运行时渲染测试，并执行生产构建（桌面端打包检查依赖此构建产物）
 	npm --prefix clients/ui run fmt:check
 	npm --prefix clients/ui run check
+	npm --prefix clients/ui test
 	npm --prefix clients/ui run build
 # 7. 编译后台开发版，供桌面端集成测试拉起真实进程
 	cargo build -p mesh-server

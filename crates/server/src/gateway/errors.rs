@@ -33,6 +33,7 @@ impl From<AuthError> for ErrorPayload {
             AuthError::Invalid(detail) => Self::new(ErrorCode::InvalidInput, detail),
             AuthError::NotFound(detail) => Self::new(ErrorCode::NotFound, detail),
             AuthError::Unauthorized => ErrorCode::Unauthorized.into(),
+            AuthError::SelfRevoke => Self::new(ErrorCode::InvalidInput, error.to_string()),
             AuthError::LastAdmin => ErrorCode::LastAdmin.into(),
             AuthError::Storage(detail) => Self::new(ErrorCode::Storage, detail),
         }

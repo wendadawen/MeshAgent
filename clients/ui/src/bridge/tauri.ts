@@ -5,18 +5,21 @@ import { listen } from "@tauri-apps/api/event";
 import type { Command, Reply } from "../protocol";
 import {
   checkAndroidUpdate,
+  createAndroidKeepAliveTracker,
   getAndroidUpdater,
   openAndroidExternal,
   parseAndroidUpdateConfig,
   parseAndroidUpdateState,
+  registerAndroidBackHandler,
+  registerHostResume,
   requestAndroidCamera,
   setAndroidUpdateConfig,
   subscribeAndroidUpdater,
-  syncAndroidKeepAlive,
 } from "./androidNative";
 import type {
   BridgeEvent,
   ClientBridge,
+  HostPlatform,
   HubConnectionState,
   HubEntry,
   HubNetworkPatch,
@@ -27,19 +30,32 @@ import type {
 } from "./interface";
 
 const BRIDGE_EVENT_NAME = "mesh://bridge-event";
-const IS_MOBILE = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+
+function detectHostPlatform(): HostPlatform {
+  const ua = navigator.userAgent;
+  if (/android/i.test(ua)) return "android";
+  if (/iphone|ipad|ipod/i.test(ua)) return "ios";
+  if (/macintosh|mac os x/i.test(ua)) return "macos";
+  if (/windows/i.test(ua)) return "windows";
+  if (/linux/i.test(ua)) return "linux";
+  return "web";
+}
 
 export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
   const androidUpdater = getAndroidUpdater();
-  const connectedHubs = new Map<string, string>();
+  const platform = detectHostPlatform();
+  const isMobile = platform === "android" || platform === "ios";
+  const trackKeepAlive = createAndroidKeepAliveTracker();
 
   return {
     capabilities: {
-      canStartLocalHub: !IS_MOBILE,
+      platform,
+      canStartLocalHub: !isMobile,
       canNativeNotify: true,
-      canAutoUpdate: !IS_MOBILE || androidUpdater !== null,
-      canScanQr: IS_MOBILE,
+      canAutoUpdate: !isMobile || androidUpdater !== null,
+      canScanQr: isMobile,
+      hasHardwareKeyboard: !isMobile,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
     pairHub: (code) => invoke<HubEntry>("mesh_pair_hub", { code }),
@@ -63,17 +79,8 @@ export function createTauriBridge(): ClientBridge {
         : null;
       const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
         if (!active) return;
-        const payload = event.payload;
-        if (payload.kind === "state_changed") {
-          if (payload.connection.state === "connected") {
-            connectedHubs.set(payload.hubId, payload.connection.server.name);
-            syncAndroidKeepAlive(connectedHubs);
-          } else if (payload.connection.state === "disconnected") {
-            connectedHubs.delete(payload.hubId);
-            syncAndroidKeepAlive(connectedHubs);
-          }
-        }
-        listener(payload);
+        trackKeepAlive(event.payload);
+        listener(event.payload);
       }).then((fn) => {
         if (active) {
           unlisten = fn;
@@ -90,6 +97,8 @@ export function createTauriBridge(): ClientBridge {
         }
       };
     },
+    onBackRequest: (handler) => registerAndroidBackHandler(handler),
+    onHostResume: (handler) => registerHostResume(handler),
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
     notify: (title, body) => invoke("mesh_notify", { title, body }),

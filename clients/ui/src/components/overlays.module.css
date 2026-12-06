@@ -60,8 +60,10 @@
   color: var(--color-text);
 }
 
-.mi:hover:not(:disabled) {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .mi:hover:not(:disabled) {
+    background: var(--color-hover);
+  }
 }
 
 .mi:disabled {
@@ -154,9 +156,11 @@
   color: var(--color-text-3);
 }
 
-.dlgClose:hover {
-  background: var(--color-hover);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .dlgClose:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .dlgBody {
@@ -244,8 +248,10 @@
   opacity: 0.7;
 }
 
-.toastClose:hover {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .toastClose:hover {
+    opacity: 1;
+  }
 }
 
 @keyframes toast-in {

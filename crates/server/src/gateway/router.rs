@@ -1,6 +1,8 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, LinkInfo, Reply, RpcResult};
+use mesh_protocol::{
+    Command, ErrorCode, ErrorPayload, Event, HubScope, LinkInfo, Reply, RpcResult,
+};
 
 use crate::gateway::AppState;
 use crate::gateway::accounts;
@@ -56,7 +58,10 @@ pub(crate) async fn dispatch(
         )
         .await
         {
-            Ok(settings) => ok(Reply::HubSettings(settings)),
+            Ok(settings) => {
+                notify_hub(state, HubScope::Settings).await;
+                ok(Reply::HubSettings(settings))
+            }
             Err(error) => fail(error),
         },
         Command::CreatePairingCode { level } => {
@@ -78,7 +83,10 @@ pub(crate) async fn dispatch(
         }
         Command::RedeemPairingCode { code, link_name } => {
             match state.auth.redeem_pairing_code(&code, &link_name).await {
-                Ok((link, token)) => ok(Reply::Paired { link, token }),
+                Ok((link, token)) => {
+                    notify_hub(state, HubScope::Links).await;
+                    ok(Reply::Paired { link, token })
+                }
                 Err(error) => fail(error),
             }
         }
@@ -87,21 +95,37 @@ pub(crate) async fn dispatch(
             Err(error) => fail(error),
         },
         Command::CurrentLink => link_reply(state.auth.link(link_id).await),
-        Command::RenameCurrentLink { name } => {
-            link_reply(state.auth.rename_link(link_id, &name).await)
-        }
+        Command::RenameCurrentLink { name } => match state.auth.rename_link(link_id, &name).await {
+            Ok(info) => {
+                notify_hub(state, HubScope::Links).await;
+                ok(Reply::Link(info))
+            }
+            Err(error) => fail(error),
+        },
         Command::StopHub => {
             state.stop_request.notify_one();
             ok(Reply::Ok)
         }
-        Command::RevokeLink { link_id } => match state.auth.revoke_link(&link_id).await {
-            Ok(true) => ok(Reply::Ok),
-            Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, link_id)),
+        Command::RevokeLink { link_id: target } => {
+            match state.auth.revoke_link(link_id, &target).await {
+                Ok(true) => {
+                    notify_hub(state, HubScope::Links).await;
+                    ok(Reply::Ok)
+                }
+                Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, target)),
+                Err(error) => fail(error),
+            }
+        }
+        Command::UpdateLinkLevel {
+            link_id: target,
+            level,
+        } => match state.auth.update_link_level(&target, level).await {
+            Ok(info) => {
+                notify_hub(state, HubScope::Links).await;
+                ok(Reply::Link(info))
+            }
             Err(error) => fail(error),
         },
-        Command::UpdateLinkLevel { link_id, level } => {
-            link_reply(state.auth.update_link_level(&link_id, level).await)
-        }
         Command::ListProviders => ok(Reply::Providers {
             providers: state.providers.probe_all().await,
         }),
@@ -111,13 +135,19 @@ pub(crate) async fn dispatch(
         },
         Command::SaveAccount { profile, api_key } => {
             match accounts::save_account(state, profile, api_key).await {
-                Ok(saved) => ok(Reply::Account(saved)),
+                Ok(saved) => {
+                    notify_hub(state, HubScope::Accounts).await;
+                    ok(Reply::Account(saved))
+                }
                 Err(error) => fail(error),
             }
         }
         Command::DeleteAccount { account_id } => {
             match accounts::delete_account(state, &account_id).await {
-                Ok(true) => ok(Reply::Ok),
+                Ok(true) => {
+                    notify_hub(state, HubScope::Accounts).await;
+                    ok(Reply::Ok)
+                }
                 Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, account_id)),
                 Err(error) => fail(error),
             }
@@ -357,5 +387,15 @@ fn link_reply(result: Result<LinkInfo, AuthError>) -> RpcResult {
     match result {
         Ok(link) => ok(Reply::Link(link)),
         Err(error) => fail(error),
+    }
+}
+
+async fn notify_hub(state: &AppState, scope: HubScope) {
+    if let Err(err) = state
+        .sessions
+        .publish_global(Event::HubInvalidated { scope })
+        .await
+    {
+        tracing::warn!(?scope, "广播 Hub 控制面更新失败: {err}");
     }
 }

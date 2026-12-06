@@ -6,7 +6,7 @@ import { Button, Segmented, StatusDot, Switch, Tag } from "../../components/cont
 import { Dialog } from "../../components/overlays";
 import { createSession } from "../../state/actions";
 import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
-import { usePrefs } from "../../state/prefs";
+import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { customAccountsOf, useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, PermissionMode, ProviderKind } from "../../state/types";
@@ -38,7 +38,9 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       s.sessions.find((x) => x.cwd && !x.archived)?.cwd ??
       null,
   );
-  const last = usePrefs((s) => s.lastForHub(hubId));
+  const hubLast = usePrefs((s) => (hubId ? s.lastByHub[hubId] : undefined));
+  const fallbackLast = usePrefs((s) => s.last);
+  const last = useMemo(() => resolveLastChoice(hubLast, fallbackLast), [hubLast, fallbackLast]);
   const [provider, setProvider] = useState<ProviderKind>(last.provider);
   const providerAccounts = useMemo(
     () => customAccountsOf(accounts, provider),

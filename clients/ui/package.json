@@ -7,6 +7,7 @@
     "dev": "vite",
     "dev:mock": "VITE_MESH_BRIDGE=mock vite",
     "check": "tsc --noEmit",
+    "test": "vitest run",
     "fmt": "prettier --write \"src/**/*.{ts,tsx,css}\"",
     "fmt:check": "prettier --check \"src/**/*.{ts,tsx,css}\"",
     "build": "tsc --noEmit && vite build",
@@ -15,21 +16,31 @@
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",
     "jsqr": "^1.4.0",
+    "katex": "^0.19.1",
+    "mermaid": "^12.4.1",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
     "rehype-highlight": "^7.0.2",
+    "rehype-katex": "^7.0.1",
+    "rehype-raw": "^7.0.0",
+    "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
+    "@testing-library/react": "^16.3.3",
+    "@types/katex": "^0.16.8",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.1",
+    "jsdom": "^31.0.1",
     "prettier": "^3.10.2",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   }
 }
