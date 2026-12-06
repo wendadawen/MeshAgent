@@ -538,5 +538,24 @@ async fn lan_failure_falls_back_to_relay_and_reports_via() {
             ..
         })
     ));
+
+    // 已在线的同一 Hub 再次提交配对码必须被拒绝，防止误自配对或用低权限码覆盖管理员凭证。
+    let dup_code = mesh_protocol::PairingPayload {
+        version: 1,
+        node_id: "h-relay".into(),
+        name: "远程".into(),
+        hub_pub_key: String::new(),
+        lan_addrs: vec!["127.0.0.1:1".into()],
+        relay_url: None,
+        secret: "sec".into(),
+        expires_at: i64::MAX,
+    }
+    .encode()
+    .expect("编码配对码");
+    let dup_err = pool
+        .pair(&dup_code, "重复设备")
+        .await
+        .expect_err("应拒绝重复配对");
+    assert!(dup_err.to_string().contains("无需重复配对"));
     pool.disconnect("h-relay").await.expect("断开");
 }

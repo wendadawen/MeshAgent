@@ -13,8 +13,15 @@ const REQUIRED_PERMISSIONS = [
   '<uses-permission android:name="android.permission.CAMERA" />',
   '<uses-feature android:name="android.hardware.camera" android:required="false" />',
   '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+  '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+  '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />',
   '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
 ];
+
+const KEEP_ALIVE_SERVICE_XML = `        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging" />`;
 
 const FILE_PROVIDER_XML = `        <provider
             android:name=".ApkUpdateFileProvider"
@@ -70,6 +77,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_MARKER}
     override fun onResume() {
         super.onResume()
         meshUpdater?.onHostResume()
+        KeepAliveService.refreshNotification(this)
         meshWebView?.evaluateJavascript(
             "(function(){try{window.dispatchEvent(new Event('mesh-host-resume'))}catch(e){}})()",
             null,
@@ -111,8 +119,15 @@ export function patchManifestXml(rawXml) {
         )
       : tag.replace("<activity", '<activity\n            android:windowSoftInputMode="adjustResize"'),
   );
+  const appComponents = [];
   if (!xml.includes('android:name=".ApkUpdateFileProvider"')) {
-    xml = xml.replace("</application>", `${FILE_PROVIDER_XML}\n    </application>`);
+    appComponents.push(FILE_PROVIDER_XML);
+  }
+  if (!xml.includes('android:name=".KeepAliveService"')) {
+    appComponents.push(KEEP_ALIVE_SERVICE_XML);
+  }
+  if (appComponents.length > 0) {
+    xml = xml.replace("</application>", `${appComponents.join("\n")}\n    </application>`);
   }
   return xml;
 }
@@ -171,9 +186,16 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
   mkdirSync(xmlDir, { recursive: true });
   copyFileSync(path.join(srcDir, "apk_update_paths.xml"), path.join(xmlDir, "apk_update_paths.xml"));
 
+  const drawableDir = path.join(mainDir, "res", "drawable");
+  mkdirSync(drawableDir, { recursive: true });
+  copyFileSync(
+    path.join(srcDir, "ic_stat_meshagent.xml"),
+    path.join(drawableDir, "ic_stat_meshagent.xml"),
+  );
+
   const pkgDir = path.join(mainDir, "java", "dev", "meshagent", "mobile");
   mkdirSync(pkgDir, { recursive: true });
-  for (const name of ["ApkUpdateFileProvider.kt", "AndroidHostBridge.kt"]) {
+  for (const name of ["ApkUpdateFileProvider.kt", "AndroidHostBridge.kt", "KeepAliveService.kt"]) {
     copyFileSync(path.join(srcDir, name), path.join(pkgDir, name));
   }
   const updaterSrc = readFileSync(path.join(srcDir, "ApkUpdater.kt"), "utf8");

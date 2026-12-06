@@ -11,6 +11,7 @@ import {
   requestAndroidCamera,
   setAndroidUpdateConfig,
   subscribeAndroidUpdater,
+  syncAndroidKeepAlive,
 } from "./androidNative";
 import type {
   BridgeEvent,
@@ -30,6 +31,7 @@ const IS_MOBILE = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
 export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
   const androidUpdater = getAndroidUpdater();
+  const connectedHubs = new Map<string, string>();
 
   return {
     capabilities: {
@@ -59,9 +61,18 @@ export function createTauriBridge(): ClientBridge {
           })
         : null;
       const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
-        if (active) {
-          listener(event.payload);
+        if (!active) return;
+        const payload = event.payload;
+        if (payload.kind === "state_changed") {
+          if (payload.connection.state === "connected") {
+            connectedHubs.set(payload.hubId, payload.connection.server.name);
+            syncAndroidKeepAlive(connectedHubs);
+          } else if (payload.connection.state === "disconnected") {
+            connectedHubs.delete(payload.hubId);
+            syncAndroidKeepAlive(connectedHubs);
+          }
         }
+        listener(payload);
       }).then((fn) => {
         if (active) {
           unlisten = fn;

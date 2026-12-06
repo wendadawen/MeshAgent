@@ -78,9 +78,29 @@ jobs:
           npm --prefix clients/ui ci
           npm --prefix clients/mobile install
 
-      # 初始化 Android 原生工程、注入权限/安全区/更新器、生成图标并构建 ARM64 APK
+      # 初始化 Android 原生工程、注入权限/安全区/保活/更新器、生成图标并构建 ARM64 APK
       - name: 构建 Android APK
         run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat <<'EOF' > "$HOME/.gradle/init.d/maven-mirrors.gradle"
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2"
+          def rewrite = { repos ->
+            repos.all { r ->
+              if (r instanceof MavenArtifactRepository) {
+                def u = r.url?.toString() ?: ""
+                if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
+                  r.setUrl(mirrorUrl)
+                }
+              }
+            }
+          }
+          gradle.beforeProject { p -> rewrite(p.buildscript.repositories) }
+          gradle.afterProject { p ->
+            rewrite(p.buildscript.repositories)
+            try { rewrite(p.repositories) } catch (ignored) {}
+          }
+          EOF
           npm --prefix clients/mobile run android:init -- --ci
           node clients/mobile/scripts/patch-android-manifest.mjs
           npm --prefix clients/mobile run android:icons

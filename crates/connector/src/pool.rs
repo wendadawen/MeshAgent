@@ -47,6 +47,14 @@ impl HubPool {
     pub async fn pair(&self, code: &str, link_name: &str) -> Result<HubConfig, ConnectorError> {
         let payload = PairingPayload::decode(code)
             .map_err(|err| ConnectorError::InvalidPairingCode(err.to_string()))?;
+        if matches!(
+            self.state(&payload.node_id).await,
+            Some(ConnectionState::Connected { .. })
+        ) {
+            return Err(ConnectorError::Transport(
+                "已连接该 Hub，无需重复配对".into(),
+            ));
+        }
         let mut hub = HubConfig {
             hub_id: payload.node_id,
             name: payload.name,

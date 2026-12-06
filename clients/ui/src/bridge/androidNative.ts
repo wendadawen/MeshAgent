@@ -12,6 +12,8 @@ interface AndroidNativeUpdater {
 
 interface AndroidNativeHost {
   requestCameraPermission(): void;
+  startKeepAlive?(title: string, text: string): void;
+  stopKeepAlive?(): void;
 }
 
 interface AndroidBridgeWindow extends Window {
@@ -100,6 +102,20 @@ export function setAndroidUpdateConfig(
   input: SetUpdateConfigInput,
 ): UpdateConfig {
   return parseAndroidUpdateConfig(updater.setConfig(input.mode, input.customUrl, input.autoCheck));
+}
+
+/** 根据当前在线 Hub 集合同步 Android 前台保活服务，至少一个在线时保活，全部断开时停止。 */
+export function syncAndroidKeepAlive(connectedHubs: ReadonlyMap<string, string>): void {
+  const host = win().MeshAndroidHost;
+  if (!host?.startKeepAlive || !host.stopKeepAlive) return;
+  if (connectedHubs.size === 0) {
+    host.stopKeepAlive();
+    return;
+  }
+  const names = [...connectedHubs.values()];
+  const text =
+    names.length === 1 ? `已连接 ${names[0]}` : `已连接 ${names[0]} 等 ${names.length} 台 Hub`;
+  host.startKeepAlive("MeshAgent", text);
 }
 
 /** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true。 */

@@ -83,6 +83,12 @@
   word-break: break-all;
 }
 
+.tableWrap {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .md table {
   border-collapse: collapse;
   font-size: var(--fs-ui);
@@ -155,6 +161,7 @@
 .pre {
   padding: 2px 14px 13px;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   font-size: var(--fs-code);
   line-height: 1.6;
   white-space: pre;
