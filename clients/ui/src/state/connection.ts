@@ -10,7 +10,7 @@ import type {
 import type { Command, EventEnvelope, Reply } from "../protocol";
 import { errorText, fail, reportError } from "./errors";
 import { usePrefs } from "./prefs";
-import { ingest, sortSessions, toast, useMesh } from "./store";
+import { ingest, loadingBuffers, sortSessions, toast, useMesh } from "./store";
 import type { Alert } from "./types";
 import { initUpdater, onUpdateEvent } from "./updater";
 
@@ -41,6 +41,17 @@ export function capabilities() {
 /** 申请摄像头权限（供扫码前向宿主请求动态权限）。 */
 export function requestCamera(): Promise<boolean> {
   return bridge ? bridge.requestCamera() : Promise.resolve(true);
+}
+
+/** 使用系统默认浏览器打开外部 HTTP(S) 链接。 */
+export function openExternalUrl(url: string) {
+  const clean = url.trim();
+  if (!/^https?:\/\//i.test(clean)) return;
+  if (!bridge) {
+    window.open(clean, "_blank", "noopener,noreferrer");
+    return;
+  }
+  void bridge.openExternal(clean).catch(reportError);
 }
 
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
@@ -136,8 +147,9 @@ async function adoptLocalHub(): Promise<HubEntry[]> {
   return requireBridge().listHubs();
 }
 
-/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据）。 */
+/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据与加载缓冲）。 */
 function clearHubState() {
+  loadingBuffers.clear();
   useMesh.setState({
     idleMinutes: null,
     enabledModels: {},
@@ -202,6 +214,27 @@ export async function startLocalHub() {
     const adopted = hubs.length > 0 ? hubs : await adoptLocalHub();
     useMesh.setState({ hubs: adopted });
     if (adopted[0]) await connectHub(adopted[0].hubId);
+  } finally {
+    useMesh.setState({ localHubBusy: false });
+  }
+}
+
+/** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起并重连。 */
+export async function restartLocalHub() {
+  const b = requireBridge();
+  useMesh.setState({ localHubBusy: true });
+  try {
+    await invoke({ type: "stop_hub" });
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const status = await b.localHubStatus();
+      if (!status.running) break;
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+    }
+    await b.startLocalHub();
+    await refreshLocalHub();
+    const hubId = useMesh.getState().hubId;
+    if (hubId) await connectHub(hubId);
   } finally {
     useMesh.setState({ localHubBusy: false });
   }

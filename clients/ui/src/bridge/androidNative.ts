@@ -14,6 +14,7 @@ interface AndroidNativeHost {
   requestCameraPermission(): void;
   startKeepAlive?(title: string, text: string): void;
   stopKeepAlive?(): void;
+  openExternal?(url: string): boolean;
 }
 
 interface AndroidBridgeWindow extends Window {
@@ -51,7 +52,7 @@ export function parseAndroidUpdateState(raw: string): UpdateState {
 export function parseAndroidUpdateConfig(raw: string): UpdateConfig {
   const parsed = JSON.parse(raw) as Partial<UpdateConfig> & { error?: string };
   if (typeof parsed.error === "string" && parsed.error.trim()) {
-    throw { code: "invalid_argument", message: parsed.error };
+    throw { code: "invalid_input", detail: parsed.error };
   }
   return {
     mode: parsed.mode === "direct" || parsed.mode === "custom" ? parsed.mode : "auto",
@@ -116,6 +117,12 @@ export function syncAndroidKeepAlive(connectedHubs: ReadonlyMap<string, string>)
   const text =
     names.length === 1 ? `已连接 ${names[0]}` : `已连接 ${names[0]} 等 ${names.length} 台 Hub`;
   host.startKeepAlive("MeshAgent", text);
+}
+
+/** 通过 Android 原生 Intent 打开外部 HTTP(S) 链接；非 Android 宿主返回 false。 */
+export function openAndroidExternal(url: string): boolean {
+  const host = win().MeshAndroidHost;
+  return host?.openExternal ? host.openExternal(url) : false;
 }
 
 /** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true。 */

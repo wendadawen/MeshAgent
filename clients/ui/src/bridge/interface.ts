@@ -120,6 +120,8 @@ export interface ClientBridge {
   notify(title: string, body: string): Promise<void>;
   /** 申请系统摄像头权限（不支持或桌面端直接返回 true）。 */
   requestCamera(): Promise<boolean>;
+  /** 使用系统默认浏览器安全打开外部 HTTP(S) 链接。 */
+  openExternal(url: string): Promise<void>;
   /** 获取当前更新状态。 */
   getUpdateState(): Promise<UpdateState>;
   /** 检查是否有新版本。 */

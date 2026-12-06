@@ -6,8 +6,10 @@ import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard } from "../../components/ToolCard";
 import { answer, decide } from "../../state/actions";
+import { openExternalUrl } from "../../state/connection";
 import { toolDuration } from "../../state/format";
 import type { Part, TurnEntry } from "../../state/types";
+import { writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { TurnFooter } from "./TurnFooter";
 import styles from "./Flow.module.css";
@@ -85,7 +87,14 @@ function PartView(props: { sessionId: string; part: Part; live: boolean }) {
 
 function LiveMarkdown(props: { text: string; live: boolean }) {
   const shown = useSmoothText(props.text, props.live);
-  return <Markdown text={shown} streaming={props.live || shown !== props.text} />;
+  return (
+    <Markdown
+      text={shown}
+      streaming={props.live || shown !== props.text}
+      onOpenLink={openExternalUrl}
+      onCopy={writeClipboard}
+    />
+  );
 }
 
 function Thinking(props: { text: string; live: boolean }) {

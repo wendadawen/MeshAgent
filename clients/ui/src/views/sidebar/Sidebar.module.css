@@ -225,12 +225,21 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 6px;
   height: 32px;
   margin: 1px 0;
   padding: 0 6px 0 22px;
   border-radius: var(--radius-md);
-  cursor: pointer;
+}
+
+.rowMain {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 100%;
+  text-align: left;
 }
 
 .row:hover {

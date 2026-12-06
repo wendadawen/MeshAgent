@@ -120,6 +120,22 @@ export function baseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+/** 比较两个语义化版本号（如 `"0.3.3"` 与 `"0.3.2"`），前者更新返回正数。 */
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string) =>
+    (raw.trim().replace(/^[vV]/, "").split(/[-+]/)[0] ?? "")
+      .split(".")
+      .map((part) => Number.parseInt(part, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 /** 会话实际工作目录：无项目会话为 Hub 分配的沙箱目录。 */
 export function sessionDir(session: Session): string {
   return session.cwd ?? `~/.meshagent/sessions/${session.id}/workspace`;

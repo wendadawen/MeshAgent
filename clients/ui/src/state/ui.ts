@@ -94,6 +94,36 @@ export function fillComposer(sessionId: string, text: string) {
   }));
 }
 
+/** 跨端剪贴板写入：优先 Clipboard API，受限时自动回退到隐藏 textarea，返回真实成败。 */
+export async function writeClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 部分 WebView 在失焦或权限受限时拒绝 Clipboard API，走回退路径。
+    }
+  }
+  const box = document.createElement("textarea");
+  box.value = text;
+  box.setAttribute("readonly", "");
+  box.style.position = "fixed";
+  box.style.opacity = "0";
+  box.style.pointerEvents = "none";
+  document.body.appendChild(box);
+  try {
+    box.select();
+    box.setSelectionRange(0, box.value.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(box);
+  }
+}
+
 export function copyText(text: string, message = "已复制") {
-  void navigator.clipboard?.writeText(text).then(() => toast(message, "copy"));
+  void writeClipboard(text).then((ok) => {
+    toast(ok ? message : "复制失败，请手动长按选择复制", ok ? "copy" : "alert");
+  });
 }

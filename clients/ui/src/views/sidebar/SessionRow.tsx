@@ -1,4 +1,4 @@
-// 侧栏会话行：状态点、标题、子会话计数、厂商小标、时间或运行计时；悬停换成置顶与归档。
+// 侧栏会话行：外层纯布局容器，展开按钮、主选择按钮与右侧操作按钮彼此平行无嵌套。
 
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
@@ -52,44 +52,34 @@ export function SessionRow(props: {
     .join(" ");
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      className={cls}
-      title={session.title}
-      onClick={props.onSelect}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") props.onSelect();
-      }}
-    >
+    <div className={cls} title={session.title}>
       {kids && kids.total > 0 ? (
         <button
           type="button"
           className={styles.caret}
           title={kids.open ? "收起子会话" : "展开子会话"}
-          onClick={(e) => {
-            e.stopPropagation();
-            kids.onToggle();
-          }}
+          onClick={kids.onToggle}
         >
           <Icon name={kids.open ? "chevD" : "chevR"} size={12} />
         </button>
       ) : null}
-      <StatusDot tone={toneOf(session, props.unread)} />
-      <span className={styles.title}>{titleOf(session)}</span>
-      <span className={styles.meta}>
-        {kids && kids.total > 0 ? (
-          <span
-            className={styles.count}
-            title={`子会话：${kids.running} 个进行中 / 共 ${kids.total} 个`}
-          >
-            {kids.running ? `${kids.running}/` : ""}
-            {kids.total}
-          </span>
-        ) : null}
-        <VendorMark kind={session.provider} title={VENDOR_NAME[session.provider]} />
-        {time}
-      </span>
+      <button type="button" className={styles.rowMain} onClick={props.onSelect}>
+        <StatusDot tone={toneOf(session, props.unread)} />
+        <span className={styles.title}>{titleOf(session)}</span>
+        <span className={styles.meta}>
+          {kids && kids.total > 0 ? (
+            <span
+              className={styles.count}
+              title={`子会话：${kids.running} 个进行中 / 共 ${kids.total} 个`}
+            >
+              {kids.running ? `${kids.running}/` : ""}
+              {kids.total}
+            </span>
+          ) : null}
+          <VendorMark kind={session.provider} title={VENDOR_NAME[session.provider]} />
+          {time}
+        </span>
+      </button>
       {props.kid ? null : (
         <span className={styles.acts}>
           {session.archived ? null : (
@@ -98,10 +88,7 @@ export function SessionRow(props: {
               active={props.pinned}
               className={props.pinned ? styles.pinOn : undefined}
               title={props.pinned ? "取消置顶" : "置顶"}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onPin();
-              }}
+              onClick={props.onPin}
             >
               <Icon name="pin" size={14} />
             </IconButton>
@@ -109,10 +96,7 @@ export function SessionRow(props: {
           <IconButton
             size="row"
             title={session.archived ? "恢复" : "归档"}
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onArchive();
-            }}
+            onClick={props.onArchive}
           >
             <Icon name={session.archived ? "restore" : "archive"} size={14} />
           </IconButton>

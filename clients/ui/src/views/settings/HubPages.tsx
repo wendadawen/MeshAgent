@@ -26,6 +26,7 @@ import {
   testProxy,
   updateHubSettings,
   updateLinkLevel,
+  upgradeLocalHub,
   type ProxyCheckResult,
 } from "../../state/hubActions";
 import { proxyEntryUrl, useHubStatus } from "../../state/selectors";
@@ -60,7 +61,7 @@ export function HubServicePage() {
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
-  const { current, online, localStopped, meta } = useHubStatus();
+  const { current, online, localStopped, localOutdated, meta } = useHubStatus();
   const canEdit = online && isAdmin;
   return (
     <>
@@ -84,8 +85,19 @@ export function HubServicePage() {
                 : meta}
             </small>
           </div>
+          {localOutdated ? (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={busy}
+              onClick={() => void upgradeLocalHub()}
+            >
+              <Icon name="restore" size={14} />
+              {busy ? "重启中…" : "重启换新"}
+            </Button>
+          ) : null}
           {canEdit ? (
-            <Button variant="danger" size="sm" onClick={() => void stopHub()}>
+            <Button variant="danger" size="sm" disabled={busy} onClick={() => void stopHub()}>
               <Icon name="power" size={14} />
               停止
             </Button>

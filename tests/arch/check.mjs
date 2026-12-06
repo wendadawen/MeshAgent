@@ -220,6 +220,11 @@ function checkFrontendRules() {
         fail("ui-layer", `${r} 纯展示组件禁止引用 state/ 或 bridge/`);
       }
     }
+    if (r.startsWith("clients/ui/src/state/")) {
+      if (/from\s+["'][^"']*\/(components|views)\b/.test(content)) {
+        fail("ui-layer", `${r} 状态层禁止反向引用 components/ 或 views/`);
+      }
+    }
     if (r.startsWith("clients/ui/src/state/") || r.startsWith("clients/ui/src/views/")) {
       if (/from\s+["']@tauri-apps\//.test(content) || /\bnew\s+WebSocket\s*\(/.test(content)) {
         fail("ui-layer", `${r} 禁止直接调用 Tauri API 或原生 WebSocket，必须经由 bridge/interface.ts`);

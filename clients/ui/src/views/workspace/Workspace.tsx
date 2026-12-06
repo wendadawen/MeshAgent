@@ -59,26 +59,24 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
             </button>
           ))}
           {panel.tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              className={tab === t.id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
-              onClick={() => selectTab(session.id, t.id)}
-            >
-              <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
-              {t.title}
-              <span
-                role="button"
-                tabIndex={-1}
+            <div key={t.id} className={tab === t.id ? `${styles.tab} ${styles.tabOn}` : styles.tab}>
+              <button
+                type="button"
+                className={styles.tabBtn}
+                onClick={() => selectTab(session.id, t.id)}
+              >
+                <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
+                {t.title}
+              </button>
+              <button
+                type="button"
                 className={styles.tabClose}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(session.id, t.id);
-                }}
+                aria-label={`关闭 ${t.title}`}
+                onClick={() => closeTab(session.id, t.id)}
               >
                 <Icon name="x" size={11} />
-              </span>
-            </button>
+              </button>
+            </div>
           ))}
           <div className={styles.anchor} ref={addRef}>
             <IconButton title="新建标签" onClick={() => setAdding((v) => !v)}>

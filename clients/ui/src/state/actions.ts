@@ -48,12 +48,16 @@ export function selectSession(sessionId: string) {
   void ensureLoaded(sessionId);
 }
 
-/** 首次打开会话时拉取历史；加载期间到达的实时事件先缓存再补上。 */
+/** 首次打开会话时拉取历史；加载期间到达的实时事件先缓存再补上，切 Hub 后丢弃过时回包。 */
 export async function ensureLoaded(sessionId: string) {
-  if (useMesh.getState().timelines[sessionId] || loadingBuffers.has(sessionId)) return;
+  const targetHubId = useMesh.getState().hubId;
+  if (!targetHubId || useMesh.getState().timelines[sessionId] || loadingBuffers.has(sessionId)) {
+    return;
+  }
   loadingBuffers.set(sessionId, []);
   try {
     const detail = await invoke({ type: "get_session", session_id: sessionId });
+    if (useMesh.getState().hubId !== targetHubId) return;
     if (detail.type !== "session_detail") return;
     const buffered = loadingBuffers.get(sessionId) ?? [];
     const timeline = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
@@ -62,9 +66,9 @@ export async function ensureLoaded(sessionId: string) {
       queues: { ...s.queues, [sessionId]: detail.queue },
     }));
   } catch (err) {
-    reportError(err);
+    if (useMesh.getState().hubId === targetHubId) reportError(err);
   } finally {
-    loadingBuffers.delete(sessionId);
+    if (useMesh.getState().hubId === targetHubId) loadingBuffers.delete(sessionId);
   }
 }
 
@@ -80,6 +84,7 @@ export interface NewSession {
 }
 
 export async function createSession(input: NewSession): Promise<boolean> {
+  const targetHubId = useMesh.getState().hubId;
   try {
     const reply = await invoke({
       type: "create_session",
@@ -94,12 +99,14 @@ export async function createSession(input: NewSession): Promise<boolean> {
       permission: input.permission,
     });
     if (reply.type !== "session") throw unexpected(reply);
+    if (useMesh.getState().hubId !== targetHubId) return false;
     const { type: _t, ...session } = reply;
     useMesh.setState((s) => ({
       sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
     }));
-    const prev = usePrefs.getState().last;
-    usePrefs.getState().set({ last: { ...input, dir: input.dir ?? prev.dir } });
+    const prefs = usePrefs.getState();
+    const prev = prefs.lastForHub(targetHubId);
+    prefs.setLastForHub(targetHubId, { ...input, dir: input.dir ?? prev.dir });
     selectSession(session.id);
     return true;
   } catch (err) {
