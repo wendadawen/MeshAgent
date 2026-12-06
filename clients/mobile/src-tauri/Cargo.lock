@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-connector"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-mobile"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "mesh-connector",
  "mesh-protocol",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-protocol"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-transport"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
