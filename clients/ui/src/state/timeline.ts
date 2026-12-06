@@ -1,7 +1,7 @@
 // 把 Hub 事件增量折叠为对话条目：每个事件只替换受影响的那一条，已完成的回合保持引用不变。
 
 import type { Event, EventEnvelope } from "../protocol";
-import { tokens } from "./format";
+import { tokens, VENDOR_NAME } from "./format";
 import type { Entry, Part, Timeline, TurnEntry } from "./types";
 
 export const EMPTY_TIMELINE: Timeline = {
@@ -120,6 +120,17 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return finishTurn(t, env, ev);
     case "session_cleared":
       return { ...EMPTY_TIMELINE, lastSeq: env.seq, context: 0 };
+    case "agent_switched": {
+      const c = closeOpen(t);
+      const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
+      const suffix = ev.handoff_path ? "（超长历史已生成 handoff.md）" : "（已延续上下文）";
+      return push(c, {
+        kind: "note",
+        key: `sw${env.seq}`,
+        ts: env.ts,
+        text: `已切换至 ${target}${suffix}`,
+      });
+    }
     default:
       return t;
   }

@@ -157,6 +157,8 @@ export function createMockBridge(): ClientBridge {
       duration_ms: Date.now() - started,
       wait_ms: 0,
       model: s ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ") : null,
+      provider: s?.provider ?? null,
+      account_id: s?.account_id ?? null,
       usage: { input_tokens: 3200, output_tokens: 420, total_tokens: 3620 },
     });
     patch(sid, { status: "idle", context_used: used });
@@ -222,6 +224,7 @@ export function createMockBridge(): ClientBridge {
           id: `s${Date.now()}`,
           title: "",
           provider: command.provider,
+          account_id: command.account_id,
           model,
           effort: command.effort,
           fast: command.fast,
@@ -233,6 +236,36 @@ export function createMockBridge(): ClientBridge {
         });
         sessions.unshift(s);
         push(s.id, { type: "session_updated", session: { ...s } });
+        return { type: "session", ...s };
+      }
+      case "switch_session_agent": {
+        const s = find(command.session_id);
+        if (!s) throw mockError("not_found");
+        const info = PROVIDERS.find((p) => p.kind === command.provider);
+        const model = command.model ?? info?.default_model ?? "default";
+        const fromProvider = s.provider;
+        const fromAccount = s.account_id;
+        patch(s.id, {
+          provider: command.provider,
+          account_id: command.account_id,
+          model,
+          effort: command.effort,
+          fast: command.fast,
+          thinking: command.thinking,
+          external_id: null,
+          context_used: null,
+          context_limit: 0,
+          status: "idle",
+        });
+        push(s.id, {
+          type: "agent_switched",
+          from_provider: fromProvider,
+          from_account_id: fromAccount,
+          to_provider: command.provider,
+          to_account_id: command.account_id,
+          to_model: model,
+          handoff_path: null,
+        });
         return { type: "session", ...s };
       }
       case "send_message":
@@ -304,6 +337,8 @@ export function createMockBridge(): ClientBridge {
           duration_ms: 900,
           wait_ms: 0,
           model: null,
+          provider: find(sid)?.provider ?? null,
+          account_id: find(sid)?.account_id ?? null,
           usage: null,
         });
         patch(sid, { context_used: used });

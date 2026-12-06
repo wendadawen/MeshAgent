@@ -1,7 +1,13 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
 import type { HubNetworkPatch } from "../bridge/interface";
-import type { DirEntryInfo, LinkLevel, ProviderKind } from "../protocol";
+import type {
+  AccountProfile,
+  DirEntryInfo,
+  LinkLevel,
+  ProviderKind,
+  ProxyEntry,
+} from "../protocol";
 import {
   connectHub,
   invoke,
@@ -89,12 +95,13 @@ export async function renameCurrentLink(name: string) {
   }
 }
 
-/** 修改 Hub 名称、空闲休眠时长、自定义启用模型或 WSS 中继地址（只传要改的字段）。 */
+/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、WSS 中继地址或代理池（只传要改的字段）。 */
 export async function updateHubSettings(patch: {
   name?: string;
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
   relayUrl?: string;
+  proxies?: ProxyEntry[];
 }) {
   try {
     const reply = await invoke({
@@ -103,6 +110,7 @@ export async function updateHubSettings(patch: {
       idle_minutes: patch.idleMinutes ?? null,
       enabled_models: patch.enabledModels ?? null,
       relay_url: patch.relayUrl ?? null,
+      proxies: patch.proxies ?? null,
     });
     if (reply.type === "hub_settings") {
       useMesh.setState({
@@ -110,6 +118,7 @@ export async function updateHubSettings(patch: {
         idleMinutes: reply.idle_minutes,
         enabledModels: reply.enabled_models,
         relayUrl: reply.relay_url ?? null,
+        proxies: reply.proxies ?? [],
       });
       if (patch.relayUrl !== undefined) {
         const hubId = useMesh.getState().hubId;
@@ -120,9 +129,95 @@ export async function updateHubSettings(patch: {
         }
         toast(reply.relay_url ? "中继地址已保存" : "已关闭远程中继", "check");
       }
+      if (patch.proxies !== undefined) {
+        toast("代理列表已更新", "check");
+      }
     }
   } catch (err) {
     reportError(err);
+  }
+}
+
+export async function refreshAccounts() {
+  try {
+    const reply = await invoke({ type: "list_accounts" });
+    if (reply.type === "accounts") useMesh.setState({ accounts: reply.accounts });
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+/** 新增或更新厂商账号（含默认账号策略）；apiKey 仅写不回显。 */
+export async function saveAccount(
+  profile: AccountProfile,
+  apiKey?: string | null,
+): Promise<boolean> {
+  try {
+    const reply = await invoke({
+      type: "save_account",
+      profile,
+      api_key: apiKey ?? null,
+    });
+    if (reply.type !== "account") throw unexpected(reply);
+    await refreshAccounts();
+    toast("账号设置已保存", "check");
+    return true;
+  } catch (err) {
+    reportError(err);
+    return false;
+  }
+}
+
+export async function deleteAccount(accountId: string) {
+  try {
+    await invoke({ type: "delete_account", account_id: accountId });
+    await refreshAccounts();
+    toast("账号已删除", "check");
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+export async function refreshQuotas(provider?: ProviderKind) {
+  try {
+    const reply = await invoke({
+      type: "probe_account_quotas",
+      provider: provider ?? null,
+    });
+    if (reply.type === "quotas") useMesh.setState({ quotas: reply.quotas });
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+export interface ProxyCheckResult {
+  ok: boolean;
+  exitCountry: string | null;
+  latencyMs: number | null;
+  detail: string;
+}
+
+/** 实测出口代理连通性、延迟与出口国家（可开启防国内直连校验）。 */
+export async function testProxy(
+  proxyUrl: string,
+  blockCnDirect = false,
+): Promise<ProxyCheckResult | null> {
+  try {
+    const reply = await invoke({
+      type: "test_proxy",
+      proxy_url: proxyUrl,
+      block_cn_direct: blockCnDirect,
+    });
+    if (reply.type !== "proxy_check") throw unexpected(reply);
+    return {
+      ok: reply.ok,
+      exitCountry: reply.exit_country,
+      latencyMs: reply.latency_ms,
+      detail: reply.detail,
+    };
+  } catch (err) {
+    reportError(err);
+    return null;
   }
 }
 

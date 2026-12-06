@@ -23,12 +23,14 @@ import {
   setHubNetwork,
   startHub,
   stopHub,
+  testProxy,
   updateHubSettings,
   updateLinkLevel,
+  type ProxyCheckResult,
 } from "../../state/hubActions";
-import { useHubStatus } from "../../state/selectors";
+import { proxyEntryUrl, useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { LinkLevel } from "../../state/types";
+import type { LinkLevel, ProxyEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
@@ -225,15 +227,42 @@ export function LinksPage() {
 export function NetworkPage() {
   const { current, online } = useHubStatus();
   const relayUrl = useMesh((s) => s.relayUrl);
+  const proxies = useMesh((s) => s.proxies);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const [draftRelay, setDraftRelay] = useState(relayUrl ?? "");
+  const [proxyName, setProxyName] = useState("");
+  const [proxyScheme, setProxyScheme] = useState<"socks5" | "http">("socks5");
+  const [proxyEndpoint, setProxyEndpoint] = useState("");
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [results, setResults] = useState<Record<string, ProxyCheckResult>>({});
 
   useEffect(() => {
     setDraftRelay(relayUrl ?? "");
   }, [relayUrl]);
 
   const dirty = draftRelay.trim() !== (relayUrl ?? "");
-  const canEditRelay = online && isAdmin;
+  const canEdit = online && isAdmin;
+
+  const addProxy = async () => {
+    const name = proxyName.trim();
+    const endpoint = proxyEndpoint.trim();
+    if (!name || !endpoint) return;
+    const entry: ProxyEntry = { id: "", name, scheme: proxyScheme, endpoint };
+    await updateHubSettings({ proxies: [...proxies, entry] });
+    setProxyName("");
+    setProxyEndpoint("");
+  };
+
+  const removeProxy = async (id: string) => {
+    await updateHubSettings({ proxies: proxies.filter((p) => p.id !== id) });
+  };
+
+  const runTest = async (entry: ProxyEntry) => {
+    setTestingId(entry.id);
+    const res = await testProxy(proxyEntryUrl(entry), true);
+    setTestingId(null);
+    if (res) setResults((prev) => ({ ...prev, [entry.id]: res }));
+  };
 
   return (
     <>
@@ -258,7 +287,7 @@ export function NetworkPage() {
             onChange={(useRelay) => void setHubNetwork({ useRelay })}
           />
         </Row>
-        {canEditRelay ? (
+        {canEdit ? (
           <>
             <Row
               label="中继地址"
@@ -289,29 +318,86 @@ export function NetworkPage() {
           </Row>
         )}
       </Card>
-      <Group title="代理" />
+      <Group title="代理池" />
       <Card>
-        <EmptyRow>暂无代理</EmptyRow>
-        <div className={styles.row}>
-          <TextInput placeholder="名称" className={styles.shortInput} disabled />
-          <Select
-            value="SOCKS5"
-            groups={[
-              {
-                options: [
-                  { value: "SOCKS5", label: "SOCKS5" },
-                  { value: "HTTP", label: "HTTP" },
-                ],
-              },
-            ]}
-            disabled
-          />
-          <TextInput grow placeholder="host:port" disabled />
-          <PhaseTag phase={3} />
-          <Button size="sm" disabled>
-            添加
-          </Button>
-        </div>
+        {proxies.length === 0 ? (
+          <EmptyRow>暂无出口代理（可在 Agents 页面按账号绑定）</EmptyRow>
+        ) : null}
+        {proxies.map((entry) => {
+          const check = results[entry.id];
+          const url = proxyEntryUrl(entry);
+          return (
+            <Row
+              key={entry.id}
+              label={
+                <>
+                  {entry.name}
+                  <Tag>{entry.scheme.toUpperCase()}</Tag>
+                </>
+              }
+              sub={
+                check
+                  ? check.ok
+                    ? `${url} · 出口 ${check.exitCountry ?? "未知"}${check.latencyMs !== null ? ` · ${check.latencyMs}ms` : ""}`
+                    : `${url} · ${check.detail}`
+                  : url
+              }
+              mono
+            >
+              {check ? (
+                <Tag accent={check.ok}>{check.ok ? (check.exitCountry ?? "可用") : "拦截"}</Tag>
+              ) : null}
+              <Button
+                size="xs"
+                disabled={!canEdit || testingId === entry.id}
+                onClick={() => void runTest(entry)}
+              >
+                {testingId === entry.id ? "测速中…" : "测试"}
+              </Button>
+              {canEdit ? (
+                <IconButton title="删除" onClick={() => void removeProxy(entry.id)}>
+                  <Icon name="trash" size={14} />
+                </IconButton>
+              ) : null}
+            </Row>
+          );
+        })}
+        {canEdit ? (
+          <div className={styles.row}>
+            <TextInput
+              placeholder="名称（如 日本节点）"
+              className={styles.shortInput}
+              value={proxyName}
+              onChange={(e) => setProxyName(e.target.value)}
+            />
+            <Select
+              value={proxyScheme}
+              groups={[
+                {
+                  options: [
+                    { value: "socks5", label: "SOCKS5" },
+                    { value: "http", label: "HTTP" },
+                  ],
+                },
+              ]}
+              onChange={(v) => setProxyScheme(v as "socks5" | "http")}
+            />
+            <TextInput
+              grow
+              placeholder="127.0.0.1:7890"
+              value={proxyEndpoint}
+              onChange={(e) => setProxyEndpoint(e.target.value)}
+            />
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!proxyName.trim() || !proxyEndpoint.trim()}
+              onClick={() => void addProxy()}
+            >
+              添加
+            </Button>
+          </div>
+        ) : null}
       </Card>
     </>
   );

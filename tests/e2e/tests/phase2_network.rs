@@ -69,6 +69,7 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
                 idle_minutes: None,
                 enabled_models: None,
                 relay_url: Some(relay_with_token),
+                proxies: None,
             },
         )
         .await

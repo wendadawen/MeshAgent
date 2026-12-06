@@ -1,18 +1,24 @@
 // 模型弹层：当前账号可用的模型、推理强度、Thinking 与 Fast 开关；底部显示驱动实际下发的参数。
 
+import { useState } from "react";
 import { Icon } from "../../components/Icon";
-import { Segmented, Switch } from "../../components/controls";
+import { Button, Segmented, Switch } from "../../components/controls";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
-import { setModel } from "../../state/actions";
+import { setModel, switchSessionAgent } from "../../state/actions";
 import { modelParams, VENDOR_NAME } from "../../state/format";
-import { useVisibleModels } from "../../state/selectors";
-import type { ModelInfo, Session } from "../../state/types";
+import { customAccountsOf, useAccountLabel, useVisibleModels } from "../../state/selectors";
+import { useMesh } from "../../state/store";
+import type { ModelInfo, ProviderKind, Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
 export function ModelMenu(props: { session: Session; busy: boolean }) {
   const { session } = props;
+  const providers = useMesh((s) => s.providers);
+  const accounts = useMesh((s) => s.accounts);
+  const accountLabel = useAccountLabel(session.provider, session.account_id);
   const models = useVisibleModels(session.provider, session.model);
   const current = models.find((m) => m.id === session.model) ?? null;
+  const [switching, setSwitching] = useState(false);
 
   const pick = (m: ModelInfo) => {
     const effort =
@@ -29,21 +35,73 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
     void setModel(m.id, effort, session.fast && m.supports_fast, thinking);
   };
 
+  const switchTo = async (provider: ProviderKind, accountId: string | null) => {
+    if (provider === session.provider && accountId === session.account_id) {
+      setSwitching(false);
+      return;
+    }
+    const targetInfo = providers.find((p) => p.kind === provider);
+    const defaultModel = targetInfo?.default_model ?? targetInfo?.models[0]?.id ?? null;
+    const ok = await switchSessionAgent({
+      sessionId: session.id,
+      provider,
+      accountId,
+      model: defaultModel,
+      effort: null,
+      fast: false,
+      thinking: false,
+    });
+    if (ok) setSwitching(false);
+  };
+
+  const availableProviders = providers.filter((p) => p.available);
+
   return (
     <Popover placement="above-start" className={styles.mpop}>
-      <MenuTitle>{VENDOR_NAME[session.provider]} · 本机登录</MenuTitle>
-      <div className={styles.mlist}>
-        {models.map((m) => (
-          <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
-            <span className={styles.mname}>{m.label}</span>
-            <span className={styles.mmeta}>{m.supports_image ? "" : "不收图片"}</span>
-            <span className={styles.mcheck}>
-              {m.id === session.model ? <Icon name="check" size={14} /> : null}
-            </span>
-          </button>
-        ))}
-      </div>
-      {current && current.efforts.length > 1 ? (
+      <MenuTitle>
+        {VENDOR_NAME[session.provider]} · {accountLabel}
+      </MenuTitle>
+      {switching ? (
+        <div className={styles.mlist}>
+          {availableProviders.map((p) => {
+            const accts = [
+              { id: null as string | null, label: "本机登录" },
+              ...customAccountsOf(accounts, p.kind).map((a) => ({ id: a.id, label: a.label })),
+            ];
+            return accts.map((a) => {
+              const active = p.kind === session.provider && a.id === session.account_id;
+              return (
+                <button
+                  key={`${p.kind}:${a.id ?? "default"}`}
+                  type="button"
+                  className={styles.mrow}
+                  onClick={() => void switchTo(p.kind, a.id)}
+                >
+                  <span className={styles.mname}>
+                    {VENDOR_NAME[p.kind]} · {a.label}
+                  </span>
+                  <span className={styles.mcheck}>
+                    {active ? <Icon name="check" size={14} /> : null}
+                  </span>
+                </button>
+              );
+            });
+          })}
+        </div>
+      ) : (
+        <div className={styles.mlist}>
+          {models.map((m) => (
+            <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
+              <span className={styles.mname}>{m.label}</span>
+              <span className={styles.mmeta}>{m.supports_image ? "" : "不收图片"}</span>
+              <span className={styles.mcheck}>
+                {m.id === session.model ? <Icon name="check" size={14} /> : null}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {!switching && current && current.efforts.length > 1 ? (
         <>
           <MenuSep />
           <div className={styles.moptCol}>
@@ -56,7 +114,7 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
           </div>
         </>
       ) : null}
-      {current?.supports_thinking ? (
+      {!switching && current?.supports_thinking ? (
         <div className={styles.mopt}>
           Thinking
           <Switch
@@ -66,7 +124,7 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
           />
         </div>
       ) : null}
-      {current?.supports_fast ? (
+      {!switching && current?.supports_fast ? (
         <div className={styles.mopt}>
           Fast
           <Switch
@@ -80,7 +138,13 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
         <span className={styles.mparams}>
           {modelParams(session.model, session.effort, session.fast, session.thinking)}
         </span>
-        {props.busy ? <span>下一轮生效</span> : null}
+        {props.busy ? (
+          <span>下一轮生效</span>
+        ) : (
+          <Button size="xs" onClick={() => setSwitching((v) => !v)}>
+            {switching ? "返回选模型" : "换 Agent/账号"}
+          </Button>
+        )}
       </div>
     </Popover>
   );
