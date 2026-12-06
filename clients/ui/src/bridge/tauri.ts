@@ -8,6 +8,7 @@ import type {
   ClientBridge,
   HubConnectionState,
   HubEntry,
+  HubNetworkPatch,
   LocalHubStatus,
   SetUpdateConfigInput,
   UpdateConfig,
@@ -15,19 +16,22 @@ import type {
 } from "./interface";
 
 const BRIDGE_EVENT_NAME = "mesh://bridge-event";
+const IS_MOBILE = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
 
 export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
 
   return {
     capabilities: {
-      canStartLocalHub: true,
+      canStartLocalHub: !IS_MOBILE,
       canNativeNotify: true,
-      canAutoUpdate: true,
+      canAutoUpdate: !IS_MOBILE,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
     pairHub: (code) => invoke<HubEntry>("mesh_pair_hub", { code }),
     removeHub: (hubId) => invoke("mesh_remove_hub", { hubId }),
+    updateHubNetwork: (hubId, patch: HubNetworkPatch) =>
+      invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
     async connect(hubId: string): Promise<void> {
       await listenerReady;
       await invoke("mesh_connect", { hubId });

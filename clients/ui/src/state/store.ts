@@ -33,6 +33,8 @@ export interface MeshState {
   idleMinutes: number | null;
   /** Hub 上各厂商自定义启用的模型 ID 表（未包含某厂商键表示该厂商全部启用）。 */
   enabledModels: Partial<Record<ProviderKind, string[]>>;
+  /** Hub 配置的远程 WSS 中继地址（未配置为 null）。 */
+  relayUrl: string | null;
   /** 同机 Hub 状态（只有能在本机启动 Hub 的平台才有意义）。 */
   localHub: LocalHubStatus;
   localHubBusy: boolean;
@@ -73,6 +75,7 @@ export const useMesh = create<MeshState>()(() => ({
   hubName: "Hub",
   idleMinutes: null,
   enabledModels: {},
+  relayUrl: null,
   localHub: { supported: false, running: false, pairingCode: null },
   localHubBusy: false,
   currentLink: null,

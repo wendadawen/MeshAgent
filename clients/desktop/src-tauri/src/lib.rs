@@ -2,20 +2,18 @@
 
 pub mod commands;
 pub mod device;
-pub mod hub_store;
 pub mod local_hub;
 pub mod updater;
 
 use std::sync::Arc;
 
-use mesh_connector::{HubConnector, HubEvent, HubPool};
+use mesh_connector::{FileHubStore, HubConnector, HubEvent, HubPool};
 use mesh_protocol::EventEnvelope;
-use mesh_transport::LanTransport;
+use mesh_transport::MeshTransport;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::{DesktopState, HubConnectionStateDto};
-use crate::hub_store::FileHubStore;
 use crate::local_hub::LocalHub;
 use crate::updater::UpdaterState;
 
@@ -58,7 +56,7 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>) {
 
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
-    let pool = Arc::new(HubPool::new(Arc::new(LanTransport::new())));
+    let pool = Arc::new(HubPool::new(Arc::new(MeshTransport::client())));
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -90,6 +88,7 @@ pub fn run() {
             commands::mesh_list_hubs,
             commands::mesh_pair_hub,
             commands::mesh_remove_hub,
+            commands::mesh_update_hub_network,
             commands::mesh_connect,
             commands::mesh_disconnect,
             commands::mesh_hub_state,

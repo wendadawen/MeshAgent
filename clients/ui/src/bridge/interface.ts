@@ -5,11 +5,25 @@
 
 import type { Command, ErrorPayload, EventEnvelope, Reply, ServerInfo } from "../protocol";
 
+/** 当前生效的网络链路类型。 */
+export type ConnectionVia = "lan" | "relay";
+
 /** 本 Link 保存的 Hub（凭证只留在原生层，界面拿不到）。 */
 export interface HubEntry {
   hubId: string;
   name: string;
   lanUrls: string[];
+  relayUrl: string | null;
+  lanFirst: boolean;
+  useRelay: boolean;
+}
+
+/** 修改单个 Hub 本机网络偏好的入参（未传字段保持不变）。 */
+export interface HubNetworkPatch {
+  lanFirst?: boolean;
+  useRelay?: boolean;
+  /** 空字符串表示清空本地保存的中继地址。 */
+  relayUrl?: string;
 }
 
 /** Hub 连接状态快照（`reason` 为 Hub 拒绝连接的原因，如凭证已被撤销；主动断开时为 null）。 */
@@ -21,6 +35,7 @@ export type HubConnectionState =
       server: ServerInfo;
       latestSeq: number;
       latencyMs: number | null;
+      via: ConnectionVia;
     }
   | { state: "reconnecting"; attempt: number };
 
@@ -83,6 +98,8 @@ export interface ClientBridge {
   pairHub(code: string): Promise<HubEntry>;
   /** 从本 Link 移除 Hub（断开并删除凭证）。 */
   removeHub(hubId: string): Promise<void>;
+  /** 更新单个 Hub 在本 Link 保存的网络偏好（局域网优先、中继回退与中继地址）。 */
+  updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry>;
   /** 连接已保存的 Hub（若已在连接则重新开始）。 */
   connect(hubId: string): Promise<void>;
   /** 断开指定 Hub。 */

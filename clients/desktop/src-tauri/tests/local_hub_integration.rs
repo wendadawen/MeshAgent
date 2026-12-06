@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mesh_connector::{HubConnector, HubPool};
 use mesh_desktop::local_hub::{LocalHub, LocalHubOptions};
 use mesh_protocol::{Command, Reply};
-use mesh_transport::LanTransport;
+use mesh_transport::MeshTransport;
 
 const STOP_WAIT: Duration = Duration::from_secs(10);
 const POLL_STEP: Duration = Duration::from_millis(50);
@@ -67,7 +67,7 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
     local_hub.start().await?;
 
     // 3. 与其它 Link 一样用配对码换取凭证，配对后首次配对码即作废。
-    let pool = HubPool::new(Arc::new(LanTransport::new()));
+    let pool = HubPool::new(Arc::new(MeshTransport::client()));
     let hub = pool
         .pair(&code, "集成测试")
         .await

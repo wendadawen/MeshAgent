@@ -8,6 +8,13 @@ import type { PermissionMode, ProviderKind } from "./types";
 export type ThemePref = "system" | "light" | "dark";
 export type SendKey = "enter" | "mod";
 
+export interface NotifyPrefs {
+  approval: boolean;
+  done: boolean;
+  failed: boolean;
+  sound: boolean;
+}
+
 export interface LastChoice {
   provider: ProviderKind;
   model: string | null;
@@ -27,8 +34,12 @@ interface Prefs {
   treeHeight: number;
   inputMin: number;
   pinned: string[];
+  /** 上次选中的 Hub 编号（重启后自动回到该 Hub）。 */
+  lastHubId: string | null;
+  notify: NotifyPrefs;
   last: LastChoice;
-  set: (patch: Partial<Omit<Prefs, "set" | "togglePin">>) => void;
+  set: (patch: Partial<Omit<Prefs, "set" | "setNotify" | "togglePin">>) => void;
+  setNotify: (patch: Partial<NotifyPrefs>) => void;
   togglePin: (sessionId: string) => void;
 }
 
@@ -49,6 +60,13 @@ export const usePrefs = create<Prefs>()(
       treeHeight: SIZE.tree.def,
       inputMin: 0,
       pinned: [],
+      lastHubId: null,
+      notify: {
+        approval: true,
+        done: true,
+        failed: true,
+        sound: false,
+      },
       last: {
         provider: "cursor",
         model: null,
@@ -59,6 +77,7 @@ export const usePrefs = create<Prefs>()(
         dir: null,
       },
       set: (patch) => set(patch),
+      setNotify: (patch) => set((s) => ({ notify: { ...s.notify, ...patch } })),
       togglePin: (sessionId) =>
         set((s) => ({
           pinned: s.pinned.includes(sessionId)
