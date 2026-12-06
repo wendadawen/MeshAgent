@@ -74,6 +74,8 @@
   --color-scrim: rgba(20, 20, 24, 0.28);
   --color-lightbox: rgba(0, 0, 0, 0.78);
   --color-knob: #fff;
+  --color-qr-bg: #fff;
+  --color-qr-fg: #111113;
   --vendor-cursor: #2f2f35;
   --vendor-agy: #3a6ee0;
   --vendor-codex: #0f9a76;
