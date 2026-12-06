@@ -27,15 +27,16 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     async fn probe(&self) -> ProviderInfo;
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
-    /// 将「模型族 + 推理强度 + 快速档」映射到 ACP 服务端声明的真实 `modelId`。
+    /// 将「模型族 + 推理强度 + 快速档 + 思考模式」映射到 ACP 服务端声明的真实 `modelId`。
     fn resolve_model(
         &self,
         requested: &str,
         effort: Option<&str>,
         fast: bool,
+        thinking: bool,
         available: &[AcpModel],
     ) -> Option<String> {
-        map::default_resolve_model(requested, effort, fast, available)
+        map::default_resolve_model(requested, effort, fast, thinking, available)
     }
 }
 

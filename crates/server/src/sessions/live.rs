@@ -135,6 +135,7 @@ impl LiveSession {
             model: session.model.clone(),
             effort: session.effort.clone(),
             fast: session.fast,
+            thinking: session.thinking,
             permission: session.permission,
             external_id: session.external_id.clone(),
             env: Vec::new(),

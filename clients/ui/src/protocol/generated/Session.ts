@@ -16,6 +16,10 @@ effort: string | null,
  */
 fast: boolean, 
 /**
+ * 是否开启思考模式。
+ */
+thinking: boolean, 
+/**
  * 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
  */
 cwd: string | null, permission: PermissionMode, status: SessionStatus, 

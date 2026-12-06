@@ -95,12 +95,6 @@ const EntryView = memo(function EntryView(props: {
       );
     case "turn":
       return <TurnView sessionId={props.sessionId} turn={entry} isLast={props.isLast} />;
-    case "model":
-      return (
-        <div className={styles.note}>
-          模型切换为 {modelLabel(props.models, entry.model, entry.effort, entry.fast)}
-        </div>
-      );
     case "note":
       return <div className={styles.note}>{entry.text}</div>;
     case "error":
@@ -118,7 +112,9 @@ function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
       <div className={styles.emptyMeta}>
         <span title={dir}>{tailPath(dir)}</span>
         <span>本机登录</span>
-        <span>{modelLabel(props.models, session.model, session.effort, session.fast)}</span>
+        <span>
+          {modelLabel(props.models, session.model, session.effort, session.fast, session.thinking)}
+        </span>
         <span>{session.permission === "ask" ? "需审批" : "全自动"}</span>
       </div>
       <div className={styles.sugg}>

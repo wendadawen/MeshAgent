@@ -37,6 +37,8 @@ impl SessionDriver for MockDriver {
                     efforts: vec!["low".into(), "medium".into(), "high".into()],
                     default_effort: Some("medium".into()),
                     supports_fast: true,
+                    supports_thinking: false,
+                    default_thinking: false,
                     supports_image: true,
                 },
                 ModelInfo {
@@ -45,6 +47,8 @@ impl SessionDriver for MockDriver {
                     efforts: vec!["medium".into(), "high".into()],
                     default_effort: Some("high".into()),
                     supports_fast: false,
+                    supports_thinking: true,
+                    default_thinking: true,
                     supports_image: true,
                 },
             ],
@@ -98,6 +102,7 @@ mod tests {
             model: model.into(),
             effort: Some("medium".into()),
             fast: false,
+            thinking: false,
             permission,
             external_id: external_id.map(str::to_string),
             env: Vec::new(),
@@ -233,7 +238,11 @@ mod tests {
         let first = joined_text(&collect_turn(&mut rx).await);
         assert!(first.contains("[model=mock-fast]"));
         assert!(first.contains(&format!("[ext={external_id}]")));
-        assert_sent(session.set_model("mock-pro", Some("high"), false).await);
+        assert_sent(
+            session
+                .set_model("mock-pro", Some("high"), false, true)
+                .await,
+        );
         assert_sent(session.send_turn(TurnInput::text("two")).await);
         let second = joined_text(&collect_turn(&mut rx).await);
         assert!(second.contains("[model=mock-pro]"));

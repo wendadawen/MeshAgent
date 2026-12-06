@@ -153,6 +153,7 @@ impl DriverSession for ClaudeSession {
         model: &str,
         effort: Option<&str>,
         _fast: bool,
+        _thinking: bool,
     ) -> Result<(), ProviderError> {
         let effort_changed = *self.state.effort.lock().await != effort.map(str::to_string);
         *self.state.model.lock().await = model.to_string();

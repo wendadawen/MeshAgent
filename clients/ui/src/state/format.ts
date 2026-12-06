@@ -138,9 +138,11 @@ export function modelLabel(
   id: string,
   effort: string | null,
   fast: boolean,
+  thinking = false,
 ): string {
   const parts = [models.find((m) => m.id === id)?.label ?? id];
   if (effort) parts.push(effort);
+  if (thinking) parts.push("Thinking");
   if (fast) parts.push("Fast");
   return parts.join(" · ");
 }
@@ -148,10 +150,18 @@ export function modelLabel(
 /** Hub 记录的实际参数「grok-4.7 · medium · fast」转为展示名。 */
 export function describeModel(models: ModelInfo[], raw: string): string {
   const [id = raw, ...rest] = raw.split(" · ");
-  return modelLabel(models, id, rest.find((p) => p !== "fast") ?? null, rest.includes("fast"));
+  const effort = rest.find((p) => p !== "fast" && p !== "thinking") ?? null;
+  return modelLabel(models, id, effort, rest.includes("fast"), rest.includes("thinking"));
 }
 
 /** 驱动下发的参数「grok-4.7 · medium · fast」 */
-export function modelParams(id: string, effort: string | null, fast: boolean): string {
-  return [id, effort, fast ? "fast" : null].filter(Boolean).join(" · ");
+export function modelParams(
+  id: string,
+  effort: string | null,
+  fast: boolean,
+  thinking = false,
+): string {
+  return [id, effort, thinking ? "thinking" : null, fast ? "fast" : null]
+    .filter(Boolean)
+    .join(" · ");
 }

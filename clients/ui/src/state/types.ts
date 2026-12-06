@@ -97,7 +97,6 @@ export interface TurnEntry {
 export type Entry =
   | { kind: "user"; key: string; ts: number; text: string; images: ImageAttachment[] }
   | TurnEntry
-  | { kind: "model"; key: string; ts: number; model: string; effort: string | null; fast: boolean }
   | { kind: "note"; key: string; ts: number; text: string }
   | { kind: "error"; key: string; ts: number; error: ErrorPayload };
 

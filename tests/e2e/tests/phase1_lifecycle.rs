@@ -178,6 +178,7 @@ async fn verify_daily(
             model: "mock-pro".into(),
             effort: Some("high".into()),
             fast: Some(false),
+            thinking: Some(true),
         },
     )
     .await?;

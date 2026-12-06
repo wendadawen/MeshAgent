@@ -63,10 +63,12 @@ export function SessionInfo(props: { session: Session }) {
       <MenuSep />
       <div className={styles.uh}>运行</div>
       <Row label="账号">{VENDOR_NAME[session.provider]} · 本机登录</Row>
-      <Row label="模型">{modelLabel(models, session.model, session.effort, session.fast)}</Row>
+      <Row label="模型">
+        {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
+      </Row>
       <Row label="参数">
         <span className={styles.mono}>
-          {modelParams(session.model, session.effort, session.fast)}
+          {modelParams(session.model, session.effort, session.fast, session.thinking)}
         </span>
       </Row>
       <Row label="代理">直连</Row>

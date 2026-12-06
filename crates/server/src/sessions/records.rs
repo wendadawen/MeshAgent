@@ -16,6 +16,7 @@ pub(super) struct CreateParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fast: bool,
+    pub thinking: bool,
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub permission: Option<PermissionMode>,
@@ -43,6 +44,10 @@ impl SessionManager {
             SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
         })?;
         let probe = driver.probe().await;
+        let model_explicit = params
+            .model
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
         let model = match params.model {
             Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
             _ => probe.default_model.unwrap_or_else(|| "default".to_owned()),
@@ -52,6 +57,11 @@ impl SessionManager {
             .effort
             .filter(|e| !e.trim().is_empty())
             .or_else(|| matched.and_then(|m| m.default_effort.clone()));
+        let thinking = if model_explicit {
+            params.thinking
+        } else {
+            params.thinking || matched.is_some_and(|m| m.default_thinking)
+        };
         let context_limit = driver.context_limit(&model);
         let title = params
             .title
@@ -65,6 +75,7 @@ impl SessionManager {
             model,
             effort,
             fast: params.fast,
+            thinking,
             cwd,
             permission: params.permission.unwrap_or_default(),
             status: SessionStatus::Idle,
@@ -241,6 +252,7 @@ impl SessionManager {
         model: &str,
         effort: Option<String>,
         fast: Option<bool>,
+        thinking: Option<bool>,
     ) -> Result<Session, SessionError> {
         let model = model.trim();
         if model.is_empty() {
@@ -248,6 +260,11 @@ impl SessionManager {
         }
         let current = self.load_session(session_id).await?;
         let next_fast = fast.unwrap_or(current.fast);
+        let next_thinking = thinking.unwrap_or(if current.model == model {
+            current.thinking
+        } else {
+            false
+        });
         let next_effort = effort
             .map(|e| e.trim().to_owned())
             .filter(|e| !e.is_empty())
@@ -261,36 +278,20 @@ impl SessionManager {
         let next_limit = self.context_limit(current.provider, model);
         if let Some(driver) = self.driver_of(session_id).await {
             driver
-                .set_model(model, next_effort.as_deref(), next_fast)
+                .set_model(model, next_effort.as_deref(), next_fast, next_thinking)
                 .await
                 .map_err(|err| SessionError::Provider(err.to_string()))?;
         }
-        let changed =
-            current.model != model || current.effort != next_effort || current.fast != next_fast;
-        let was_idle = !is_busy(current.status);
         let model_owned = model.to_owned();
         let eff_for_save = next_effort.clone();
-        let session = self
-            .mutate(session_id, move |session| {
-                session.model = model_owned;
-                session.effort = eff_for_save;
-                session.fast = next_fast;
-                session.context_limit = next_limit;
-            })
-            .await?;
-        if changed && was_idle {
-            engine::publish(
-                &self.engine,
-                Some(session_id),
-                Event::ModelChanged {
-                    model: model.to_owned(),
-                    effort: next_effort,
-                    fast: next_fast,
-                },
-            )
-            .await?;
-        }
-        Ok(session)
+        self.mutate(session_id, move |session| {
+            session.model = model_owned;
+            session.effort = eff_for_save;
+            session.fast = next_fast;
+            session.thinking = next_thinking;
+            session.context_limit = next_limit;
+        })
+        .await
     }
 
     pub async fn set_permission(

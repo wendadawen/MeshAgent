@@ -163,6 +163,7 @@ impl DriverSession for MockSession {
         model: &str,
         _effort: Option<&str>,
         _fast: bool,
+        _thinking: bool,
     ) -> Result<(), ProviderError> {
         *self.shared.model.lock().await = model.to_string();
         Ok(())

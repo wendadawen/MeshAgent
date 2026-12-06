@@ -226,6 +226,9 @@ pub(super) fn format_model_label(session: &Session) -> String {
         label.push_str(" · ");
         label.push_str(eff);
     }
+    if session.thinking {
+        label.push_str(" · thinking");
+    }
     if session.fast {
         label.push_str(" · fast");
     }

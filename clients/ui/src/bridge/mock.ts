@@ -225,6 +225,7 @@ export function createMockBridge(): ClientBridge {
           model,
           effort: command.effort,
           fast: command.fast,
+          thinking: command.thinking,
           cwd: command.cwd,
           permission: command.permission ?? "auto",
           updated_at: Date.now(),
@@ -270,15 +271,10 @@ export function createMockBridge(): ClientBridge {
         return { type: "ok" };
       }
       case "set_session_model": {
-        const fast = command.fast ?? false;
-        patch(command.session_id, { model: command.model, effort: command.effort, fast });
-        if (!runs.has(command.session_id))
-          push(command.session_id, {
-            type: "model_changed",
-            model: command.model,
-            effort: command.effort,
-            fast,
-          });
+        const cur = find(command.session_id);
+        const fast = command.fast ?? cur?.fast ?? false;
+        const thinking = command.thinking ?? (cur?.model === command.model ? cur.thinking : false);
+        patch(command.session_id, { model: command.model, effort: command.effort, fast, thinking });
         return { type: "ok" };
       }
       case "set_session_permission":

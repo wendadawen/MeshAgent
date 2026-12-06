@@ -283,6 +283,7 @@ pub async fn create_session(pool: &HubPool, hub_id: &str, cwd: &Path) -> Result<
             model: None,
             effort: None,
             fast: false,
+            thinking: false,
             cwd: Some(cwd.display().to_string()),
             title: Some("e2e-seed".into()),
             permission: None,

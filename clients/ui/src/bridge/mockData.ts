@@ -19,6 +19,8 @@ export const PROVIDERS: ProviderInfo[] = [
         efforts: ["low", "medium", "high", "xhigh"],
         default_effort: "medium",
         supports_fast: true,
+        supports_thinking: false,
+        default_thinking: false,
         supports_image: true,
       },
       {
@@ -27,6 +29,8 @@ export const PROVIDERS: ProviderInfo[] = [
         efforts: [],
         default_effort: null,
         supports_fast: true,
+        supports_thinking: false,
+        default_thinking: false,
         supports_image: true,
       },
     ],
@@ -44,6 +48,8 @@ export const PROVIDERS: ProviderInfo[] = [
         efforts: ["low", "medium", "high", "xhigh"],
         default_effort: "high",
         supports_fast: false,
+        supports_thinking: false,
+        default_thinking: false,
         supports_image: true,
       },
     ],
@@ -61,6 +67,8 @@ export const PROVIDERS: ProviderInfo[] = [
         efforts: ["low", "medium", "high", "xhigh"],
         default_effort: "medium",
         supports_fast: false,
+        supports_thinking: false,
+        default_thinking: false,
         supports_image: true,
       },
       {
@@ -69,6 +77,8 @@ export const PROVIDERS: ProviderInfo[] = [
         efforts: ["minimal", "low", "medium", "high"],
         default_effort: "medium",
         supports_fast: false,
+        supports_thinking: false,
+        default_thinking: false,
         supports_image: false,
       },
     ],
@@ -86,6 +96,8 @@ export const PROVIDERS: ProviderInfo[] = [
         efforts: ["low", "medium", "high", "xhigh", "max"],
         default_effort: "high",
         supports_fast: false,
+        supports_thinking: false,
+        default_thinking: false,
         supports_image: true,
       },
     ],
@@ -110,6 +122,7 @@ export function makeSession(
   return {
     effort: "medium",
     fast: false,
+    thinking: false,
     cwd: PROJECT,
     permission: "auto",
     status: "idle",
@@ -299,7 +312,6 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       text: "当函数返回引用、且编译器无法推断它借用自哪个参数时，必须显式标注：\n\n```rust\nfn longest<'a>(a: &'a str, b: &'a str) -> &'a str {\n    // 返回值与两个参数活得一样久\n    if a.len() > b.len() { a } else { b }\n}\n```",
     },
     done("l1", 6_300, "gemini-4-neon · high"),
-    { type: "model_changed", model: "gemini-4-neon", effort: "xhigh", fast: false },
   ]);
   return out;
 }

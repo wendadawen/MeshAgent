@@ -88,6 +88,12 @@ pub struct ModelInfo {
     /// 是否支持快速档。
     #[serde(default)]
     pub supports_fast: bool,
+    /// 是否支持开关思考模式（同时提供普通版与 Thinking 版）。
+    #[serde(default)]
+    pub supports_thinking: bool,
+    /// 支持思考模式时的默认状态。
+    #[serde(default)]
+    pub default_thinking: bool,
     /// 是否支持图片输入。
     #[serde(default = "default_true")]
     pub supports_image: bool,
@@ -120,6 +126,9 @@ pub struct Session {
     /// 是否开启快速档。
     #[serde(default)]
     pub fast: bool,
+    /// 是否开启思考模式。
+    #[serde(default)]
+    pub thinking: bool,
     /// 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
     #[serde(default)]
     pub cwd: Option<String>,
