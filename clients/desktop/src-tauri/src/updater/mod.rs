@@ -105,6 +105,13 @@ impl UpdaterState {
     }
 }
 
+fn friendly_check_error(raw: &str) -> String {
+    if raw.contains("Could not fetch a valid release JSON") {
+        return "未获取到更新清单（仓库尚未发布正式版本，或网络不可达）".into();
+    }
+    raw.to_string()
+}
+
 fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
     app.config()
         .plugins
@@ -243,7 +250,8 @@ pub async fn mesh_update_check(
     }
 
     let Some((maybe_update, winning_prefix)) = checked else {
-        let message = last_error.unwrap_or_else(|| "无法连接到更新服务".into());
+        let raw = last_error.unwrap_or_else(|| "无法连接到更新服务".into());
+        let message = friendly_check_error(&raw);
         return Ok(state.publish(&app, UpdateStateDto::Error { current, message }));
     };
 

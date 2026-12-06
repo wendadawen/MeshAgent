@@ -3,17 +3,17 @@
 import { useEffect, useState } from "react";
 import type { UpdateMirrorMode } from "../../bridge/interface";
 import { VendorMark } from "../../components/Icon";
-import { Button, PhaseTag, Segmented, Switch, TextInput } from "../../components/controls";
+import { Button, PhaseTag, Select, Switch, TextInput } from "../../components/controls";
 import { VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import { checkForUpdates, installUpdate, saveUpdateConfig, useUpdater } from "../../state/updater";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
-const MIRROR_MODES: readonly (readonly [UpdateMirrorMode, string])[] = [
-  ["auto", "自动（国内加速）"],
-  ["direct", "直连 GitHub"],
-  ["custom", "自定义镜像"],
+const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
+  { value: "auto", label: "自动（国内加速）" },
+  { value: "direct", label: "直连 GitHub" },
+  { value: "custom", label: "自定义镜像" },
 ];
 
 export function UsagePage() {
@@ -158,10 +158,10 @@ export function AboutPage() {
               sub={`内置国内镜像：${config.builtinMirrors.join("、")}`}
               hint="安装包强制校验证书签名，走加速镜像不会影响安全性；镜像不通时自动回落直连。"
             >
-              <Segmented<UpdateMirrorMode>
+              <Select
                 value={config.mode}
-                options={MIRROR_MODES}
-                onChange={(mode) => void saveUpdateConfig({ mode })}
+                groups={[{ options: MIRROR_MODES }]}
+                onChange={(v) => void saveUpdateConfig({ mode: v as UpdateMirrorMode })}
               />
             </Row>
             {config.mode === "custom" ? (
