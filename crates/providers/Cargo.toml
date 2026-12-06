@@ -1,3 +1,6 @@
+# 助手驱动模块：对接各家编程助手（Cursor、Antigravity、Codex、Claude Code 及模拟驱动）。
+# 仅依赖协议模块。
+
 [package]
 name = "mesh-providers"
 version.workspace = true
@@ -8,12 +11,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
-chrono.workspace = true
-mesh-protocol = { path = "../protocol" }
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-uuid.workspace = true
+async-trait.workspace = true        # 异步接口
+chrono.workspace = true             # 时间戳处理
+mesh-protocol = { path = "../protocol" } # 共享会话与事件结构
+serde.workspace = true              # 序列化支持
+serde_json.workspace = true         # 助手子进程 JSON 通信
+thiserror.workspace = true          # 错误定义
+tokio.workspace = true              # 异步子进程管理
+tracing.workspace = true            # 运行日志
+uuid.workspace = true               # 临时编号与请求标识
