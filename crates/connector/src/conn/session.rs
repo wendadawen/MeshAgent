@@ -367,6 +367,12 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::Response { id, result } => {
+                // 收到真实下行响应即证明链路存活，避免高负载/移动网络抖动时误触发心跳超时。
+                if matches!(beat, Beat::WaitAck { .. }) {
+                    *beat = Beat::Idle {
+                        next: Instant::now() + self.args.timing.heartbeat_interval,
+                    };
+                }
                 if let Some(waiter) = pending.remove(&id) {
                     let mapped = match result {
                         RpcResult::Ok(reply) => Ok(*reply),
@@ -377,6 +383,11 @@ impl ConnMachine {
                 Ok(())
             }
             ServerFrame::Event { envelope } => {
+                if matches!(beat, Beat::WaitAck { .. }) {
+                    *beat = Beat::Idle {
+                        next: Instant::now() + self.args.timing.heartbeat_interval,
+                    };
+                }
                 self.on_event(envelope, view);
                 Ok(())
             }

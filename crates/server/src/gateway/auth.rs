@@ -386,7 +386,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::RedeemPairingCode { .. }
         | Command::CurrentLink
         | Command::RenameCurrentLink { .. }
-        | Command::ListProviders
+        | Command::ListProviders { .. }
         | Command::ListAccounts
         | Command::ProbeAccountQuotas { .. }
         | Command::ListDirs { .. }

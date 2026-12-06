@@ -83,6 +83,13 @@ export interface LocalHubStatus {
 /** 客户端运行的宿主平台类型。 */
 export type HostPlatform = "macos" | "windows" | "linux" | "android" | "ios" | "web";
 
+/** 同步给原生宿主用于后台推送判定的通知开关。 */
+export interface NotifySyncPrefs {
+  done: boolean;
+  failed: boolean;
+  approval: boolean;
+}
+
 /** 宿主平台能力声明（用于按物理能力显隐控件，避免在界面层写死平台判断）。 */
 export interface BridgeCapabilities {
   /** 宿主平台标识（用于快捷键符号等平台约定）。 */
@@ -90,6 +97,10 @@ export interface BridgeCapabilities {
   /** 能否在本机启动 Hub（这是机器能力，不是 Link 特权）。 */
   canStartLocalHub: boolean;
   canNativeNotify: boolean;
+  /** 宿主原生层是否直接监听事件流并发送系统通知（移动端为 true，避免 WebView 退后台冻结漏通知）。 */
+  nativeBackgroundNotify: boolean;
+  /** 宿主是否支持检测并引导用户忽略系统电池优化（Android 为 true）。 */
+  canManageBatteryOptimization: boolean;
   /** 是否支持应用内自动检查与安装更新。 */
   canAutoUpdate: boolean;
   /** 是否支持调用摄像头扫描配对二维码。 */
@@ -127,8 +138,14 @@ export interface ClientBridge {
   localHubStatus(): Promise<LocalHubStatus>;
   /** 启动同机 Hub 并等到可连接（仅 canStartLocalHub 为真时可用）。 */
   startLocalHub(): Promise<void>;
-  /** 弹出系统通知（仅 canNativeNotify 为真时可用）。 */
+  /** 弹出系统通知（仅 canNativeNotify 为真且非宿主直发时使用）。 */
   notify(title: string, body: string): Promise<void>;
+  /** 将用户通知开关同步到原生宿主（供后台直接发送系统通知时判定）。 */
+  syncNotifyPrefs(prefs: NotifySyncPrefs): Promise<void>;
+  /** 查询当前应用是否已豁免系统电池优化（不支持平台返回 true）。 */
+  isIgnoringBatteryOptimizations(): Promise<boolean>;
+  /** 引导用户跳转系统设置豁免当前应用的电池优化。 */
+  requestIgnoreBatteryOptimizations(): Promise<void>;
   /** 申请系统摄像头权限（不支持或桌面端直接返回 true）。 */
   requestCamera(): Promise<boolean>;
   /** 使用系统默认浏览器安全打开外部 HTTP(S) 链接。 */

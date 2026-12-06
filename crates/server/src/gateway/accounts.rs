@@ -133,7 +133,25 @@ pub(crate) async fn delete_account(
 struct BucketAcc {
     input_tokens: u64,
     output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    has_token_usage: bool,
     turns: u32,
+}
+
+impl BucketAcc {
+    fn record(&mut self, usage: Option<&mesh_protocol::TurnUsage>) {
+        self.turns = self.turns.saturating_add(1);
+        if let Some(u) = usage {
+            self.has_token_usage = true;
+            self.input_tokens = self.input_tokens.saturating_add(u.input_tokens);
+            self.output_tokens = self.output_tokens.saturating_add(u.output_tokens);
+            self.cache_read_tokens = self.cache_read_tokens.saturating_add(u.cache_read_tokens);
+            self.cache_creation_tokens = self
+                .cache_creation_tokens
+                .saturating_add(u.cache_creation_tokens);
+        }
+    }
 }
 
 /// 汇总各厂商「本机默认登录」与隔离账号的登录态与近 5 小时 / 近 7 天真实用量统计。
@@ -150,32 +168,45 @@ pub(crate) async fn probe_quotas(
         .list_turn_events_since(since_7d)
         .await
         .map_err(ErrorPayload::from)?;
+    // 早期历史回合事件可能未写 provider/account_id，通过会话表兜底归属，避免静默漏算。
+    let session_owners: HashMap<String, (ProviderKind, Option<String>)> = state
+        .store
+        .list_sessions(true, None)
+        .await
+        .map_err(ErrorPayload::from)?
+        .into_iter()
+        .map(|s| (s.id, (s.provider, s.account_id)))
+        .collect();
+
     let mut acc_5h: HashMap<(ProviderKind, Option<String>), BucketAcc> = HashMap::new();
     let mut acc_7d: HashMap<(ProviderKind, Option<String>), BucketAcc> = HashMap::new();
 
     for env in events {
         if let Event::TurnFinished {
-            provider: Some(prov),
+            provider,
             account_id,
             usage,
             ..
         } = env.event
         {
-            let norm_acct = account_id.filter(|id| !is_default_account_id(id));
+            let owner = env
+                .session_id
+                .as_deref()
+                .and_then(|sid| session_owners.get(sid));
+            let Some(prov) = provider.or_else(|| owner.map(|(p, _)| *p)) else {
+                continue;
+            };
+            let norm_acct = account_id
+                .or_else(|| owner.and_then(|(_, acct)| acct.clone()))
+                .filter(|id| !is_default_account_id(id));
             let key = (prov, norm_acct);
-            let (inp, out) = usage
-                .as_ref()
-                .map_or((0, 0), |u| (u.input_tokens, u.output_tokens));
-            let e7 = acc_7d.entry(key.clone()).or_default();
-            e7.input_tokens = e7.input_tokens.saturating_add(inp);
-            e7.output_tokens = e7.output_tokens.saturating_add(out);
-            e7.turns = e7.turns.saturating_add(1);
+            acc_7d
+                .entry(key.clone())
+                .or_default()
+                .record(usage.as_ref());
 
             if env.ts >= since_5h {
-                let e5 = acc_5h.entry(key).or_default();
-                e5.input_tokens = e5.input_tokens.saturating_add(inp);
-                e5.output_tokens = e5.output_tokens.saturating_add(out);
-                e5.turns = e5.turns.saturating_add(1);
+                acc_5h.entry(key).or_default().record(usage.as_ref());
             }
         }
     }
@@ -187,13 +218,7 @@ pub(crate) async fn probe_quotas(
         .map_err(ErrorPayload::from)?;
     let providers: Vec<ProviderKind> = match provider_filter {
         Some(kind) => vec![kind],
-        None => state
-            .providers
-            .probe_all()
-            .await
-            .into_iter()
-            .map(|p| p.kind)
-            .collect(),
+        None => state.providers.registered_kinds(),
     };
 
     let mut out = Vec::new();
@@ -231,6 +256,21 @@ pub(crate) async fn probe_quotas(
     Ok(out)
 }
 
+fn build_bucket(label: &str, acc: Option<&BucketAcc>) -> QuotaBucket {
+    QuotaBucket {
+        label: label.to_owned(),
+        source: QuotaSource::LocalStats,
+        remaining_percent: None,
+        resets_at: None,
+        input_tokens: acc.map_or(0, |v| v.input_tokens),
+        output_tokens: acc.map_or(0, |v| v.output_tokens),
+        cache_read_tokens: acc.map_or(0, |v| v.cache_read_tokens),
+        cache_creation_tokens: acc.map_or(0, |v| v.cache_creation_tokens),
+        has_token_usage: acc.is_some_and(|v| v.has_token_usage),
+        turns: acc.map_or(0, |v| v.turns),
+    }
+}
+
 fn build_quota_item(
     account_id: Option<String>,
     profile: &AccountProfile,
@@ -254,26 +294,7 @@ fn build_quota_item(
         label: profile.label.clone(),
         logged_in,
         plan_label,
-        buckets: vec![
-            QuotaBucket {
-                label: "近 5 小时（本地统计）".to_owned(),
-                source: QuotaSource::LocalStats,
-                remaining_percent: None,
-                resets_at: None,
-                input_tokens: b5.map_or(0, |v| v.input_tokens),
-                output_tokens: b5.map_or(0, |v| v.output_tokens),
-                turns: b5.map_or(0, |v| v.turns),
-            },
-            QuotaBucket {
-                label: "近 7 天（本地统计）".to_owned(),
-                source: QuotaSource::LocalStats,
-                remaining_percent: None,
-                resets_at: None,
-                input_tokens: b7.map_or(0, |v| v.input_tokens),
-                output_tokens: b7.map_or(0, |v| v.output_tokens),
-                turns: b7.map_or(0, |v| v.turns),
-            },
-        ],
+        buckets: vec![build_bucket("近 5 小时", b5), build_bucket("近 7 天", b7)],
     }
 }
 
@@ -296,5 +317,37 @@ pub(crate) async fn test_proxy(state: &AppState, proxy_url: &str, block_cn_direc
             latency_ms: None,
             detail: err.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mesh_protocol::TurnUsage;
+
+    use super::*;
+
+    #[test]
+    fn bucket_tracks_cache_tokens_and_distinguishes_missing_usage() {
+        let mut without_usage = BucketAcc::default();
+        without_usage.record(None);
+        let b_empty = build_bucket("近 5 小时", Some(&without_usage));
+        assert_eq!(b_empty.turns, 1);
+        assert!(!b_empty.has_token_usage);
+        assert_eq!(b_empty.input_tokens, 0);
+
+        let mut with_usage = BucketAcc::default();
+        with_usage.record(Some(&TurnUsage {
+            input_tokens: 1000,
+            output_tokens: 200,
+            total_tokens: 1200,
+            cache_read_tokens: 800,
+            cache_creation_tokens: 100,
+        }));
+        let b_full = build_bucket("近 7 天", Some(&with_usage));
+        assert_eq!(b_full.turns, 1);
+        assert!(b_full.has_token_usage);
+        assert_eq!(b_full.input_tokens, 1000);
+        assert_eq!(b_full.cache_read_tokens, 800);
+        assert_eq!(b_full.cache_creation_tokens, 100);
     }
 }

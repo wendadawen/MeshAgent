@@ -1,17 +1,16 @@
 //! Antigravity (`agy`) CLI 驱动适配：直接复用标准 ACP 常驻会话引擎（`agy acp`）。
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 
 use crate::acp::{AcpAdapter, AcpDriver};
 use crate::process::{find_binary, first_non_empty_line, run_short, strip_noise};
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
 
-const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["agy"];
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -19,20 +18,11 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。
 pub struct AgyDriver(AcpDriver<AgyAdapter>);
 
-struct CachedProbe {
-    at: Instant,
-    info: ProviderInfo,
-}
-
-struct AgyAdapter {
-    probe_cache: Mutex<Option<CachedProbe>>,
-}
+struct AgyAdapter;
 
 impl AgyDriver {
     pub fn new() -> Self {
-        Self(AcpDriver::from_adapter(AgyAdapter {
-            probe_cache: Mutex::new(None),
-        }))
+        Self(AcpDriver::from_adapter(AgyAdapter))
     }
 }
 
@@ -67,19 +57,7 @@ impl AcpAdapter for AgyAdapter {
     }
 
     async fn probe(&self) -> ProviderInfo {
-        if let Some(cached) = self.probe_cache.lock().await.as_ref()
-            && cached.at.elapsed() < PROBE_CACHE_TTL
-        {
-            return cached.info.clone();
-        }
-        let info = probe_agy_cli().await;
-        if info.available {
-            *self.probe_cache.lock().await = Some(CachedProbe {
-                at: Instant::now(),
-                info: info.clone(),
-            });
-        }
-        info
+        probe_agy_cli().await
     }
 
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {

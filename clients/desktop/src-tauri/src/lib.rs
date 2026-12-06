@@ -7,7 +7,9 @@ pub mod updater;
 
 use std::sync::Arc;
 
-use mesh_connector::{FileHubStore, HubConnector, HubEvent, HubPool};
+use mesh_connector::{
+    ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool, sync_hub_name,
+};
 use mesh_protocol::EventEnvelope;
 use mesh_transport::MeshTransport;
 use serde::Serialize;
@@ -35,8 +37,8 @@ enum BridgeEventDto {
     },
 }
 
-/// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端（遇广播滞后跳过而非终止转发循环）。
-fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>) {
+/// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端，并在 Hub 名称变化时同步持久化到本地列表。
+fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubStore>) {
     let mut rx = pool.subscribe();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -49,10 +51,17 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>) {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             let payload = match event {
-                HubEvent::StateChanged { hub_id, state } => BridgeEventDto::StateChanged {
-                    hub_id,
-                    connection: HubConnectionStateDto::from(state),
-                },
+                HubEvent::StateChanged { hub_id, state } => {
+                    if let ConnectionState::Connected { ref server, .. } = state
+                        && let Err(err) = sync_hub_name(hubs.as_ref(), &hub_id, &server.name)
+                    {
+                        tracing::warn!(hub = %hub_id, "同步桌面端 Hub 名称失败: {err}");
+                    }
+                    BridgeEventDto::StateChanged {
+                        hub_id,
+                        connection: HubConnectionStateDto::from(state),
+                    }
+                }
                 HubEvent::Envelope { hub_id, envelope } => {
                     BridgeEventDto::Envelope { hub_id, envelope }
                 }
@@ -70,14 +79,16 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            let hubs_file = app.path().app_data_dir()?.join("hubs.json");
+            let hubs = Arc::new(FileHubStore::new(
+                app.path().app_data_dir()?.join("hubs.json"),
+            ));
             app.manage(DesktopState {
                 pool: Arc::clone(&pool),
-                hubs: FileHubStore::new(hubs_file),
+                hubs: Arc::clone(&hubs),
                 local_hub: LocalHub::new(),
             });
             app.manage(UpdaterState::default());
-            spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool));
+            spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -104,6 +115,7 @@ pub fn run() {
             commands::mesh_local_hub_status,
             commands::mesh_start_local_hub,
             commands::mesh_notify,
+            commands::mesh_sync_notify_prefs,
             commands::mesh_open_external,
             updater::mesh_update_state,
             updater::mesh_update_check,

@@ -93,8 +93,28 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
       <span>用时 {duration(turn.durationMs)}</span>
       {turn.waitMs > 1000 ? <span className={styles.x}>等待你 {duration(turn.waitMs)}</span> : null}
       {turn.usage ? (
-        <span className={styles.x}>
-          {tokens(turn.usage.input_tokens)} 输入 · {tokens(turn.usage.output_tokens)} 输出
+        <span
+          className={styles.x}
+          title={
+            turn.usage.cache_read_tokens > 0 || turn.usage.cache_creation_tokens > 0
+              ? [
+                  `输入 ${tokens(turn.usage.input_tokens)}`,
+                  turn.usage.cache_read_tokens > 0
+                    ? `缓存命中 ${tokens(turn.usage.cache_read_tokens)}`
+                    : null,
+                  turn.usage.cache_creation_tokens > 0
+                    ? `缓存写入 ${tokens(turn.usage.cache_creation_tokens)}`
+                    : null,
+                  `输出 ${tokens(turn.usage.output_tokens)}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : undefined
+          }
+        >
+          {turn.usage.cache_read_tokens > 0
+            ? `${tokens(turn.usage.input_tokens)} 输入（含 ${tokens(turn.usage.cache_read_tokens)} 缓存）· ${tokens(turn.usage.output_tokens)} 输出`
+            : `${tokens(turn.usage.input_tokens)} 输入 · ${tokens(turn.usage.output_tokens)} 输出`}
         </span>
       ) : null}
       {turn.model ? <span className={styles.x}>{describeModel(models, turn.model)}</span> : null}

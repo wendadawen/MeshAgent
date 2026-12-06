@@ -1,9 +1,15 @@
 // 「Link」设置：通用（本 Link 名称、外观、输入、语言）、通知、Hub 列表。
 
+import { useEffect, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Switch, Tag } from "../../components/controls";
-import { capabilities } from "../../state/connection";
+import {
+  capabilities,
+  isIgnoringBatteryOptimizations,
+  requestIgnoreBatteryOptimizations,
+  subscribeHostResume,
+} from "../../state/connection";
 import { forgetHub, renameCurrentLink, switchHub } from "../../state/hubActions";
 import { usePrefs, type NotifyPrefs, type SendKey, type ThemePref } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
@@ -93,6 +99,25 @@ export function GeneralPage() {
 export function NotifyPage() {
   const notify = usePrefs((s) => s.notify);
   const setNotify = usePrefs((s) => s.setNotify);
+  const caps = capabilities();
+  const [batteryIgnored, setBatteryIgnored] = useState(true);
+
+  useEffect(() => {
+    if (!caps.canManageBatteryOptimization) return;
+    let active = true;
+    const check = () => {
+      void isIgnoringBatteryOptimizations().then((ignored) => {
+        if (active) setBatteryIgnored(ignored);
+      });
+    };
+    check();
+    const off = subscribeHostResume(check);
+    return () => {
+      active = false;
+      off();
+    };
+  }, [caps.canManageBatteryOptimization]);
+
   const rows: { key: keyof NotifyPrefs; label: string; hint?: string }[] = [
     { key: "approval", label: "审批请求", hint: "需要你允许操作或回答提问时提醒" },
     { key: "done", label: "任务完成", hint: "会话一轮回复结束时提醒" },
@@ -100,13 +125,42 @@ export function NotifyPage() {
     { key: "sound", label: "提示音", hint: "弹出提醒时播放轻柔提示音" },
   ];
   return (
-    <Card>
-      {rows.map(({ key, label, hint }) => (
-        <Row key={key} label={label} hint={hint}>
-          <Switch on={notify[key]} label={label} onChange={(on) => setNotify({ [key]: on })} />
-        </Row>
-      ))}
-    </Card>
+    <>
+      <Card>
+        {rows.map(({ key, label, hint }) => (
+          <Row key={key} label={label} hint={hint}>
+            <Switch on={notify[key]} label={label} onChange={(on) => setNotify({ [key]: on })} />
+          </Row>
+        ))}
+      </Card>
+      {caps.canManageBatteryOptimization ? (
+        <>
+          <Group title="后台保活" />
+          <Card>
+            <Row
+              label="忽略电池优化"
+              hint="允许 MeshAgent 在后台保持连接，避免系统休眠或省电策略断网导致漏通知与切回前台重连。"
+              sub={
+                batteryIgnored
+                  ? "系统已允许后台持续保持 Hub 连接"
+                  : "当前受系统省电限制，退后台后可能断开连接并延误通知"
+              }
+            >
+              <span className={styles.inline}>
+                <Value tone={batteryIgnored ? "ok" : "off"}>
+                  {batteryIgnored ? "已放行" : "受限制"}
+                </Value>
+                {!batteryIgnored ? (
+                  <Button size="xs" onClick={() => void requestIgnoreBatteryOptimizations()}>
+                    去设置
+                  </Button>
+                ) : null}
+              </span>
+            </Row>
+          </Card>
+        </>
+      ) : null}
+    </>
   );
 }
 

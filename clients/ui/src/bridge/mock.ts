@@ -159,7 +159,13 @@ export function createMockBridge(): ClientBridge {
       model: s ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ") : null,
       provider: s?.provider ?? null,
       account_id: s?.account_id ?? null,
-      usage: { input_tokens: 3200, output_tokens: 420, total_tokens: 3620 },
+      usage: {
+        input_tokens: 3200,
+        output_tokens: 420,
+        total_tokens: 3620,
+        cache_read_tokens: 2400,
+        cache_creation_tokens: 0,
+      },
     });
     patch(sid, { status: "idle", context_used: used });
     const next = queues.get(sid)?.shift();
@@ -416,6 +422,8 @@ export function createMockBridge(): ClientBridge {
       platform: /macintosh|mac os x/i.test(navigator.userAgent) ? "macos" : "web",
       canStartLocalHub: true,
       canNativeNotify: false,
+      nativeBackgroundNotify: false,
+      canManageBatteryOptimization: false,
       canAutoUpdate: false,
       canScanQr: false,
       hasHardwareKeyboard: true,
@@ -455,6 +463,9 @@ export function createMockBridge(): ClientBridge {
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
     notify: async () => undefined,
+    syncNotifyPrefs: async () => undefined,
+    isIgnoringBatteryOptimizations: async () => true,
+    requestIgnoreBatteryOptimizations: async () => undefined,
     requestCamera: async () => true,
     openExternal: async (url) => {
       window.open(url, "_blank", "noopener,noreferrer");

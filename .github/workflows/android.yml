@@ -58,14 +58,15 @@ jobs:
             . -> target
             clients/mobile/src-tauri -> target
 
-      # 缓存 Gradle 依赖与 Wrapper，减少重复下载与限流风险
+      # 缓存 Gradle 依赖与 Wrapper（不绑含版本号的 Cargo.toml，避免每次发版缓存失效）
       - uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-android-gradle-${{ hashFiles('clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
+          key: ${{ runner.os }}-android-gradle-v2-${{ hashFiles('clients/mobile/package-lock.json', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
           restore-keys: |
+            ${{ runner.os }}-android-gradle-v2-
             ${{ runner.os }}-android-gradle-
 
       # 安装 Node.js 与前端依赖
@@ -82,29 +83,81 @@ jobs:
       - name: 构建 Android APK
         run: |
           mkdir -p "$HOME/.gradle/init.d"
+          cat <<'EOF' > "$HOME/.gradle/gradle.properties"
+          org.gradle.internal.http.connectionTimeout=60000
+          org.gradle.internal.http.socketTimeout=60000
+          org.gradle.internal.repository.max.retries=5
+          org.gradle.internal.repository.initial.backoff=2000
+          EOF
           cat <<'EOF' > "$HOME/.gradle/init.d/maven-mirrors.gradle"
+          import java.net.URI
           import org.gradle.api.artifacts.repositories.MavenArtifactRepository
           def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2"
-          def rewrite = { repos ->
-            repos.all { r ->
+          def mirrorUri = new URI(mirrorUrl)
+          def patchRepos = { repos ->
+            if (repos == null) return
+            def snapshot = new ArrayList(repos)
+            def hasPluginPortal = false
+            def existingMirror = null
+            for (def r : snapshot) {
               if (r instanceof MavenArtifactRepository) {
                 def u = r.url?.toString() ?: ""
                 if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
-                  r.setUrl(mirrorUrl)
+                  r.setUrl(mirrorUri)
+                  existingMirror = r
+                } else if (u.startsWith(mirrorUrl)) {
+                  existingMirror = r
+                } else if (u.startsWith("https://plugins.gradle.org")) {
+                  hasPluginPortal = true
                 }
               }
             }
+            // 将 Google Maven Central 镜像置于首位，确保 kotlin-* 等公共构件先命中镜像，不再经 plugins.gradle.org 303 跳转回 repo.maven.apache.org
+            if (hasPluginPortal) {
+              if (existingMirror != null) {
+                repos.remove(existingMirror)
+                repos.addFirst(existingMirror)
+              } else {
+                def created = repos.maven { url = mirrorUri }
+                repos.remove(created)
+                repos.addFirst(created)
+              }
+            }
           }
-          gradle.beforeProject { p -> rewrite(p.buildscript.repositories) }
-          gradle.afterProject { p ->
-            rewrite(p.buildscript.repositories)
-            try { rewrite(p.repositories) } catch (ignored) {}
+          gradle.settingsEvaluated { settings ->
+            try { patchRepos(settings.pluginManagement.repositories) } catch (ignored) {}
+            try { patchRepos(settings.dependencyResolutionManagement.repositories) } catch (ignored) {}
+          }
+          gradle.projectsEvaluated {
+            gradle.allprojects { p ->
+              try { patchRepos(p.buildscript.repositories) } catch (ignored) {}
+              try { patchRepos(p.repositories) } catch (ignored) {}
+            }
+          }
+          gradle.beforeProject { p ->
+            p.buildscript.repositories.all { r ->
+              if (r instanceof MavenArtifactRepository) {
+                def u = r.url?.toString() ?: ""
+                if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
+                  r.setUrl(mirrorUri)
+                }
+              }
+            }
           }
           EOF
           npm --prefix clients/mobile run android:init -- --ci
           node clients/mobile/scripts/patch-android-manifest.mjs
           npm --prefix clients/mobile run android:icons
-          npm --prefix clients/mobile run android:build -- --target aarch64
+          for attempt in 1 2; do
+            if npm --prefix clients/mobile run android:build -- --target aarch64; then
+              break
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "Android Gradle 构建首次失败，等待 15 秒后重试一次以规避上游瞬时限流..."
+            sleep 15
+          done
 
       # 对 APK 进行对齐、签名并生成 android-latest.json 更新清单
       - name: 对齐并签名 APK

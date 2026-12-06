@@ -20,6 +20,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Icon } from "./Icon";
 import { MermaidBlock } from "./MermaidBlock";
+import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
 import styles from "./Markdown.module.css";
 
 interface HastNode {
@@ -164,7 +165,7 @@ const SANITIZE_SCHEMA = {
   },
 };
 
-const REMARK: Options["remarkPlugins"] = [remarkGfm, remarkMath];
+const REMARK: Options["remarkPlugins"] = [remarkCjkEmphasis, remarkGfm, remarkMath];
 const REHYPE: Options["rehypePlugins"] = [
   rehypeRaw,
   [rehypeSanitize, SANITIZE_SCHEMA],

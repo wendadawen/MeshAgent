@@ -11,12 +11,22 @@ use tokio::task::JoinHandle;
 
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
-/// 默认心跳发送间隔。超过该间隔仍未收到回包则视为假死。
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// 默认桌面端心跳发送间隔。超过超时仍无下行帧则视为假死。
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// 默认单次 RPC 请求超时时间。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 可注入的时序参数。生产环境走默认值，测试可缩短等待。
+/// 客户端运行形态预设：将桌面端与移动端的心跳/超时策略收敛为单一抽象，避免向外暴露零散时序参数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConnectionProfile {
+    /// 桌面端（低延迟局域网/宽带常驻）。
+    #[default]
+    Desktop,
+    /// 移动端（适配后台 Doze 与蜂窝/Wi-Fi 抖动，同时保持在 WSS 中继 25s 与 NAT 超时窗口内）。
+    Mobile,
+}
+
+/// 可注入的时序参数。生产环境由 `ConnectionProfile` 生成，测试可缩短等待。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConnTiming {
     pub heartbeat_interval: Duration,
@@ -26,6 +36,19 @@ pub(crate) struct ConnTiming {
     pub connect_wait: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
+}
+
+impl ConnTiming {
+    pub(crate) fn for_profile(profile: ConnectionProfile) -> Self {
+        match profile {
+            ConnectionProfile::Desktop => Self::default(),
+            ConnectionProfile::Mobile => Self {
+                heartbeat_interval: Duration::from_secs(20),
+                heartbeat_timeout: Duration::from_secs(25),
+                ..Self::default()
+            },
+        }
+    }
 }
 
 impl Default for ConnTiming {

@@ -4,4 +4,8 @@ import type { QuotaSource } from "./QuotaSource";
 /**
  * 单个账号的一条额度统计桶（例如近 5 小时、近 7 天或官方窗口）。
  */
-export type QuotaBucket = { label: string, source: QuotaSource, remaining_percent: number | null, resets_at: number | null, input_tokens: number, output_tokens: number, turns: number, };
+export type QuotaBucket = { label: string, source: QuotaSource, remaining_percent: number | null, resets_at: number | null, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_creation_tokens: number, 
+/**
+ * 该时间窗口内是否存在任意一轮上报了 token 用量（区分「未上报」与「真实为 0」）。
+ */
+has_token_usage: boolean, turns: number, };

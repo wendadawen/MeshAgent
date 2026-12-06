@@ -221,7 +221,13 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
     model,
     provider: null,
     account_id: null,
-    usage: { input_tokens: 16_200, output_tokens: 820, total_tokens: 17_020 },
+    usage: {
+      input_tokens: 16_200,
+      output_tokens: 820,
+      total_tokens: 17_020,
+      cache_read_tokens: 12_800,
+      cache_creation_tokens: 900,
+    },
   });
   add("s-cursor", [
     { type: "user_message", text: "cli 的权限配置在哪里？", images: [] },

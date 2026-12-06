@@ -86,8 +86,13 @@ export function SessionInfo(props: { session: Session }) {
   };
   const turns = timeline.entries.filter((e) => e.kind === "turn" && e.finishedAt !== null);
   const hasUsage = turns.some((e) => e.kind === "turn" && e.usage !== null);
-  const sum = (pick: "input_tokens" | "output_tokens") =>
-    turns.reduce((n, e) => n + (e.kind === "turn" ? (e.usage?.[pick] ?? 0) : 0), 0);
+  const sum = (
+    pick: "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_creation_tokens",
+  ) => turns.reduce((n, e) => n + (e.kind === "turn" ? (e.usage?.[pick] ?? 0) : 0), 0);
+  const totalIn = sum("input_tokens");
+  const totalOut = sum("output_tokens");
+  const totalCacheRead = sum("cache_read_tokens");
+  const totalCacheWrite = sum("cache_creation_tokens");
   const dir = sessionDir(session);
   const pct = contextPercent(session);
 
@@ -102,9 +107,14 @@ export function SessionInfo(props: { session: Session }) {
       )}
       <Row label="tokens">
         {hasUsage
-          ? `${tokens(sum("input_tokens"))} 输入 · ${tokens(sum("output_tokens"))} 输出`
+          ? totalCacheRead > 0
+            ? `${tokens(totalIn)} 输入（含 ${tokens(totalCacheRead)} 缓存）· ${tokens(totalOut)} 输出`
+            : `${tokens(totalIn)} 输入 · ${tokens(totalOut)} 输出`
           : "—"}
       </Row>
+      {hasUsage && totalCacheWrite > 0 ? (
+        <Row label="缓存写入">{tokens(totalCacheWrite)}</Row>
+      ) : null}
       <Row label="费用">—</Row>
       <Row label="回合" title={fullTime(session.created_at)}>
         {turns.length} 轮 · 创建于 {relAgo(session.created_at, now)}

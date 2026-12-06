@@ -136,9 +136,18 @@ pub(crate) async fn dispatch(
             }
             Err(error) => fail(error),
         },
-        Command::ListProviders => ok(Reply::Providers {
-            providers: state.providers.probe_all().await,
-        }),
+        Command::ListProviders { force_refresh } => {
+            let providers = if force_refresh {
+                let (list, changed) = state.providers.refresh_all().await;
+                if changed {
+                    notify_hub(state, HubScope::Providers).await;
+                }
+                list
+            } else {
+                state.providers.probe_all().await
+            };
+            ok(Reply::Providers { providers })
+        }
         Command::ListAccounts => match accounts::list_accounts(state).await {
             Ok(accounts) => ok(Reply::Accounts {
                 accounts: if is_admin {

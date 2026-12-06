@@ -275,22 +275,21 @@ fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
 }
 
 fn parse_usage(usage: &Value) -> Option<TurnUsage> {
-    let input = usage
+    let raw_input = usage
         .get("input_tokens")
         .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .saturating_add(
-            usage
-                .get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        )
-        .saturating_add(
-            usage
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let input = raw_input
+        .saturating_add(cache_read)
+        .saturating_add(cache_creation);
     let output = usage
         .get("output_tokens")
         .and_then(Value::as_u64)
@@ -300,6 +299,8 @@ fn parse_usage(usage: &Value) -> Option<TurnUsage> {
         input_tokens: input,
         output_tokens: output,
         total_tokens: total,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_creation,
     })
 }
 
@@ -344,13 +345,18 @@ mod tests {
             "type": "result",
             "is_error": true,
             "result": "认证失败",
-            "usage": { "input_tokens": 10, "output_tokens": 5 },
+            "usage": {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 5,
+                "output_tokens": 5
+            },
             "modelUsage": { "claude-sonnet": { "contextWindow": 200000 } }
         }));
         assert!(matches!(
             res_events.as_slice(),
             [DriverEvent::ContextUpdated {
-                used: 15,
+                used: 60,
                 limit: Some(200000)
             }]
         ));
@@ -360,9 +366,11 @@ mod tests {
                 false,
                 Some("认证失败".into()),
                 Some(TurnUsage {
-                    input_tokens: 10,
+                    input_tokens: 55,
                     output_tokens: 5,
-                    total_tokens: 15
+                    total_tokens: 60,
+                    cache_read_tokens: 40,
+                    cache_creation_tokens: 5,
                 })
             ))
         );

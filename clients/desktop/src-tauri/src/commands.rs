@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use mesh_connector::{
     ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubPool, HubStore,
+    sync_hub_name,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use crate::local_hub::{LocalHub, LocalHubStatus};
 
 pub struct DesktopState {
     pub pool: Arc<HubPool>,
-    pub hubs: FileHubStore,
+    pub hubs: Arc<FileHubStore>,
     pub local_hub: LocalHub,
 }
 
@@ -182,7 +183,13 @@ pub async fn mesh_send_command(
     hub_id: String,
     command: Command,
 ) -> CommandResult<Reply> {
-    Ok(state.pool.send_command(&hub_id, command).await?)
+    let reply = state.pool.send_command(&hub_id, command).await?;
+    if let Reply::HubSettings(ref settings) = reply
+        && let Err(err) = sync_hub_name(state.hubs.as_ref(), &hub_id, &settings.name)
+    {
+        tracing::warn!(hub = %hub_id, "同步桌面端 Hub 设置名称失败: {err}");
+    }
+    Ok(reply)
 }
 
 #[tauri::command]
@@ -199,6 +206,10 @@ pub fn mesh_notify(app: AppHandle, title: String, body: String) {
         tracing::warn!("系统通知发送失败: {err}");
     }
 }
+
+/// 桌面端 WebView 常驻不冻结，由界面层按本地偏好直接调用 `mesh_notify`，此处保持统一契约为空操作。
+#[tauri::command]
+pub fn mesh_sync_notify_prefs(_done: bool, _failed: bool, _approval: bool) {}
 
 #[tauri::command]
 pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResult<()> {

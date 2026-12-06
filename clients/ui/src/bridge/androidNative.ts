@@ -15,6 +15,8 @@ interface AndroidNativeHost {
   startKeepAlive?(title: string, text: string): void;
   stopKeepAlive?(): void;
   openExternal?(url: string): boolean;
+  isIgnoringBatteryOptimizations?(): boolean;
+  requestIgnoreBatteryOptimizations?(): boolean;
 }
 
 interface AndroidBridgeWindow extends Window {
@@ -162,6 +164,25 @@ export function registerHostResume(handler: () => void): () => void {
 export function openAndroidExternal(url: string): boolean {
   const host = win().MeshAndroidHost;
   return host?.openExternal ? host.openExternal(url) : false;
+}
+
+/** 查询 Android 宿主是否支持电池优化检测与引导。 */
+export function hasAndroidBatteryOptControl(): boolean {
+  const host = win().MeshAndroidHost;
+  return Boolean(host?.isIgnoringBatteryOptimizations && host?.requestIgnoreBatteryOptimizations);
+}
+
+/** 查询当前应用是否已豁免 Android 电池优化；非 Android 宿主默认返回 true。 */
+export function isAndroidIgnoringBatteryOptimizations(): boolean {
+  const host = win().MeshAndroidHost;
+  return host?.isIgnoringBatteryOptimizations
+    ? Boolean(host.isIgnoringBatteryOptimizations())
+    : true;
+}
+
+/** 跳转 Android 系统电池优化设置页引导放行后台运行。 */
+export function requestAndroidIgnoreBatteryOptimizations(): void {
+  win().MeshAndroidHost?.requestIgnoreBatteryOptimizations?.();
 }
 
 /** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true；超时按拒绝处理并清理回调。 */

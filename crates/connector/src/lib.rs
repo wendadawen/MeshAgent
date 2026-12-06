@@ -7,9 +7,10 @@ pub mod pool;
 pub mod store;
 pub mod traits;
 
+pub use conn::ConnectionProfile;
 pub use pool::HubPool;
 pub use store::FileHubStore;
 pub use traits::{
     ConnectionState, ConnectionVia, ConnectorError, HubConfig, HubConnector, HubEvent, HubStore,
-    MemoryHubStore, upsert_hub,
+    MemoryHubStore, sync_hub_name, upsert_hub,
 };

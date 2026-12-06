@@ -144,19 +144,29 @@ pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
     Value::Array(blocks)
 }
 
-/// 从 ACP `session/prompt` 响应中提取本轮 token 用量。
+/// 从 ACP `session/prompt` 响应中提取本轮 token 用量（含可选缓存读写字段）。
 pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
     let usage = result.get("usage")?;
-    let input_tokens = usage
-        .get("inputTokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("outputTokens")
-        .or_else(|| usage.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| usage.get(*k).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    let cache_read_tokens = pick(&[
+        "cacheReadTokens",
+        "cache_read_tokens",
+        "cachedInputTokens",
+        "cache_read_input_tokens",
+    ]);
+    let cache_creation_tokens = pick(&[
+        "cacheCreationTokens",
+        "cache_creation_tokens",
+        "cacheWriteTokens",
+        "cache_creation_input_tokens",
+    ]);
+    let input_tokens = pick(&["inputTokens", "input_tokens"])
+        .max(cache_read_tokens.saturating_add(cache_creation_tokens));
+    let output_tokens = pick(&["outputTokens", "output_tokens"]);
     let total_tokens = usage
         .get("totalTokens")
         .or_else(|| usage.get("total_tokens"))
@@ -169,6 +179,8 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
         input_tokens,
         output_tokens,
         total_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
     })
 }
 
@@ -556,14 +568,16 @@ mod tests {
         ));
 
         let usage = parse_prompt_usage(
-            &json!({ "usage": { "inputTokens": 100, "outputTokens": 25, "totalTokens": 125 } }),
+            &json!({ "usage": { "inputTokens": 100, "cacheReadTokens": 80, "outputTokens": 25, "totalTokens": 125 } }),
         );
         assert_eq!(
             usage,
             Some(TurnUsage {
                 input_tokens: 100,
                 output_tokens: 25,
-                total_tokens: 125
+                total_tokens: 125,
+                cache_read_tokens: 80,
+                cache_creation_tokens: 0,
             })
         );
     }

@@ -9,6 +9,7 @@ import type {
   ProxyEntry,
 } from "../protocol";
 import {
+  applyHubName,
   connectHub,
   currentHubEpoch,
   invoke,
@@ -137,8 +138,8 @@ export async function updateHubSettings(patch: {
         await updateHubNetwork(targetHubId, { relayUrl: clean });
       }
       if (!isHubEpoch(epoch)) return;
+      applyHubName(targetHubId, reply.name);
       useMesh.setState({
-        hubName: reply.name,
         idleMinutes: reply.idle_minutes,
         enabledModels: reply.enabled_models,
         relayUrl: reply.relay_url ?? null,
@@ -285,7 +286,7 @@ export async function setProviderEnabledModels(provider: ProviderKind, ids: stri
 export async function refreshProviders() {
   const epoch = currentHubEpoch();
   try {
-    const reply = await invoke({ type: "list_providers" });
+    const reply = await invoke({ type: "list_providers", force_refresh: true });
     if (isHubEpoch(epoch) && reply.type === "providers") {
       useMesh.setState({ providers: reply.providers });
       toast("检测完成", "check");

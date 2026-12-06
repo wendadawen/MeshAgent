@@ -7,12 +7,15 @@ import {
   checkAndroidUpdate,
   createAndroidKeepAliveTracker,
   getAndroidUpdater,
+  hasAndroidBatteryOptControl,
+  isAndroidIgnoringBatteryOptimizations,
   openAndroidExternal,
   parseAndroidUpdateConfig,
   parseAndroidUpdateState,
   registerAndroidBackHandler,
   registerHostResume,
   requestAndroidCamera,
+  requestAndroidIgnoreBatteryOptimizations,
   setAndroidUpdateConfig,
   subscribeAndroidUpdater,
 } from "./androidNative";
@@ -24,6 +27,7 @@ import type {
   HubEntry,
   HubNetworkPatch,
   LocalHubStatus,
+  NotifySyncPrefs,
   SetUpdateConfigInput,
   UpdateConfig,
   UpdateState,
@@ -53,6 +57,8 @@ export function createTauriBridge(): ClientBridge {
       platform,
       canStartLocalHub: !isMobile,
       canNativeNotify: true,
+      nativeBackgroundNotify: isMobile,
+      canManageBatteryOptimization: hasAndroidBatteryOptControl(),
       canAutoUpdate: !isMobile || androidUpdater !== null,
       canScanQr: isMobile,
       hasHardwareKeyboard: !isMobile,
@@ -102,6 +108,17 @@ export function createTauriBridge(): ClientBridge {
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
     notify: (title, body) => invoke("mesh_notify", { title, body }),
+    syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
+      invoke("mesh_sync_notify_prefs", {
+        done: prefs.done,
+        failed: prefs.failed,
+        approval: prefs.approval,
+      }),
+    isIgnoringBatteryOptimizations: () => Promise.resolve(isAndroidIgnoringBatteryOptimizations()),
+    requestIgnoreBatteryOptimizations: () => {
+      requestAndroidIgnoreBatteryOptimizations();
+      return Promise.resolve();
+    },
     requestCamera: () => requestAndroidCamera(),
     openExternal: (url: string) =>
       openAndroidExternal(url) ? Promise.resolve() : invoke("mesh_open_external", { url }),

@@ -22,6 +22,7 @@ import { AgentDetail } from "../src/views/settings/AgentPages";
 import { LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
+import { TurnFooter } from "../src/views/chat/TurnFooter";
 
 const SAMPLE_HUB: HubEntry = {
   hubId: "hub-1",
@@ -130,6 +131,8 @@ function makeFakeBridge(
       platform: "macos",
       canStartLocalHub: true,
       canNativeNotify: false,
+      nativeBackgroundNotify: false,
+      canManageBatteryOptimization: false,
       canAutoUpdate: false,
       canScanQr: false,
       hasHardwareKeyboard: true,
@@ -152,6 +155,9 @@ function makeFakeBridge(
     localHubStatus: async () => ({ supported: false, running: false, pairingCode: null }),
     startLocalHub: async () => undefined,
     notify: async () => undefined,
+    syncNotifyPrefs: async () => undefined,
+    isIgnoringBatteryOptimizations: async () => true,
+    requestIgnoreBatteryOptimizations: async () => undefined,
     requestCamera: async () => true,
     openExternal: async () => undefined,
     getUpdateState: async () => ({ status: "idle", current: "0.3.5" }),
@@ -404,5 +410,98 @@ describe("核心页面与状态机运行时防回归", () => {
     );
     expect(container.textContent).not.toContain("顶层弹层内容");
     expect(document.body.textContent).toContain("顶层弹层内容");
+  });
+
+  it("Markdown 正确渲染中文紧邻全角标点的加粗，且不插入零宽字符", () => {
+    const text = "简单说，缓存分**「存进去」**和**「用上它」**两步，另测**（括号）**正常。";
+    const { container } = render(<Markdown text={text} />);
+    const strongs = [...container.querySelectorAll("strong")].map((el) => el.textContent);
+    expect(strongs).toEqual(["「存进去」", "「用上它」", "（括号）"]);
+    expect(container.textContent).not.toContain("**");
+    expect(container.textContent).not.toContain("\u200b");
+  });
+
+  it("Hub 改名广播同步刷新本地 hubs 列表，Providers 广播刷新厂商清单，且页脚展示缓存命中", async () => {
+    const nextProviders: ProviderInfo[] = [
+      { ...SAMPLE_PROVIDERS[0]!, version: "2.0.0" },
+    ];
+    const { bridge, emit } = makeFakeBridge({}, (command) => {
+      if (command.type === "get_hub_settings") {
+        return {
+          type: "hub_settings",
+          name: "客厅 Mac Mini",
+          idle_minutes: 15,
+          enabled_models: {},
+          relay_url: null,
+          proxies: [],
+        };
+      }
+      if (command.type === "list_providers") {
+        return { type: "providers", providers: nextProviders };
+      }
+      if (command.type === "list_sessions") return { type: "sessions", sessions: [] };
+      if (command.type === "list_accounts") return { type: "accounts", accounts: [] };
+      if (command.type === "list_links") return { type: "links", links: SAMPLE_LINKS };
+      if (command.type === "current_link") return { type: "link", ...SAMPLE_LINKS[0]! };
+      return { type: "ok" };
+    });
+    const stop = startConnection(bridge);
+    try {
+      emit({
+        kind: "envelope",
+        hubId: "hub-1",
+        envelope: {
+          seq: 101,
+          ts: Date.now(),
+          session_id: null,
+          event: { type: "hub_invalidated", scope: "settings" },
+        },
+      });
+      emit({
+        kind: "envelope",
+        hubId: "hub-1",
+        envelope: {
+          seq: 102,
+          ts: Date.now(),
+          session_id: null,
+          event: { type: "hub_invalidated", scope: "providers" },
+        },
+      });
+      await waitFor(() => {
+        expect(useMesh.getState().hubs[0]?.name).toBe("客厅 Mac Mini");
+        expect(useMesh.getState().providers[0]?.version).toBe("2.0.0");
+      });
+
+      const { container } = render(
+        <TurnFooter
+          sessionId="s1"
+          isLast
+          turn={{
+            kind: "turn",
+            id: "t1",
+            ts: 1000,
+            finishedAt: 2000,
+            durationMs: 1000,
+            waitMs: 0,
+            state: "done",
+            error: null,
+            retry: null,
+            model: "claude-4",
+            usage: {
+              input_tokens: 16200,
+              output_tokens: 820,
+              total_tokens: 17020,
+              cache_read_tokens: 12800,
+              cache_creation_tokens: 900,
+            },
+            parts: [{ kind: "text", text: "ok" }],
+          }}
+        />,
+      );
+      expect(container.textContent).toContain("16.2k 输入（含 12.8k 缓存）· 820 输出");
+      expect(container.querySelector('[title*="缓存写入 900"]')).toBeTruthy();
+    } finally {
+      stop();
+    }
   });
 });
