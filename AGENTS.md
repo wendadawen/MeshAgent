@@ -50,5 +50,5 @@
 
 - **单测禁起外部重进程**：单元测试仅用内存 SQLite 与本机回环；真实子进程测试集中在 `tests/e2e`（使用 `mock` 驱动）。
 - **禁止固定 `sleep` 同步**：一律使用显式事件/通道等待并加有界超时。
-- **控制单文件体量与类型安全**：格式化后单文件生产代码 ≤ 600 行；严禁生产代码出现 `.unwrap()` / `.expect()` / `panic!()`；严禁 TS 出现 `any` / `@ts-ignore` / `@ts-expect-error`。
+- **控制单文件体量与类型安全**：格式化后任意代码文件（含测试与样式）总行数 ≤ 600 行；严禁生产代码出现 `.unwrap()` / `.expect()` / `panic!()`；严禁 TS 出现 `any` / `@ts-ignore` / `@ts-expect-error`。
 - **保持仓库干净**：不提交构建产物（`target/`、`dist/`、`node_modules/`、`*.db*`）；多 worktree 并行开发建议通过 `CARGO_TARGET_DIR` 共享编译缓存。

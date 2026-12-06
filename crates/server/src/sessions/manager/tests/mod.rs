@@ -1,0 +1,429 @@
+//! 会话管理器单元测试：夹具、基础对话轮次、自动取标题与排队插话。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mesh_protocol::{
+    ApprovalDecision, Event, EventEnvelope, PermissionMode, ProviderKind, SessionStatus,
+};
+use mesh_protocol::{ModelInfo, ProviderInfo};
+use mesh_providers::{
+    DriverEvent, DriverSession, ProviderError, ProviderRegistry, SessionDriver, SessionLaunchSpec,
+    TurnInput,
+};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::sessions::SessionManager;
+use crate::storage::SqliteStore;
+
+struct FakeDriver {
+    log: Arc<Mutex<Vec<String>>>,
+    interrupts: Arc<AtomicUsize>,
+    approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
+}
+
+struct FakeSession {
+    tx: mpsc::UnboundedSender<DriverEvent>,
+    log: Arc<Mutex<Vec<String>>>,
+    interrupts: Arc<AtomicUsize>,
+    approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
+}
+
+#[async_trait]
+impl DriverSession for FakeSession {
+    async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
+        let text = input.text;
+        self.log.lock().await.push(text.clone());
+        let _ = self.tx.send(DriverEvent::ExternalId {
+            external_id: "ext-1".into(),
+        });
+        if text == "block" {
+            let _ = self.tx.send(DriverEvent::ApprovalRequested {
+                approval_id: "ap-1".into(),
+                tool_name: "shell".into(),
+                summary: "执行命令".into(),
+                detail: None,
+            });
+            return Ok(());
+        }
+        let _ = self.tx.send(DriverEvent::TextDelta {
+            text: format!("echo:{text}"),
+        });
+        let _ = self.tx.send(DriverEvent::TurnFinished {
+            ok: true,
+            interrupted: false,
+            error: None,
+            usage: None,
+        });
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), ProviderError> {
+        self.approvals
+            .lock()
+            .await
+            .push((approval_id.to_owned(), decision));
+        let _ = self.tx.send(DriverEvent::TurnFinished {
+            ok: true,
+            interrupted: false,
+            error: None,
+            usage: None,
+        });
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<(), ProviderError> {
+        self.interrupts.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(DriverEvent::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            usage: None,
+        });
+        Ok(())
+    }
+
+    async fn set_model(
+        &self,
+        _model: &str,
+        _effort: Option<&str>,
+        _fast: bool,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    async fn set_permission(&self, _permission: PermissionMode) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    async fn compact(&self) -> Result<(), ProviderError> {
+        let _ = self.tx.send(DriverEvent::ContextUpdated { used: 32 });
+        let _ = self.tx.send(DriverEvent::TurnFinished {
+            ok: true,
+            interrupted: false,
+            error: None,
+            usage: None,
+        });
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SessionDriver for FakeDriver {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+
+    async fn probe(&self) -> ProviderInfo {
+        ProviderInfo {
+            kind: ProviderKind::Mock,
+            label: "Fake".into(),
+            available: true,
+            version: Some("0".into()),
+            models: vec![ModelInfo {
+                id: "fake-model".into(),
+                label: "Fake".into(),
+                efforts: vec!["medium".into()],
+                default_effort: Some("medium".into()),
+                supports_fast: false,
+                supports_image: true,
+            }],
+            default_model: Some("fake-model".into()),
+        }
+    }
+
+    async fn open(
+        &self,
+        _spec: SessionLaunchSpec,
+    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = FakeSession {
+            tx,
+            log: Arc::clone(&self.log),
+            interrupts: Arc::clone(&self.interrupts),
+            approvals: Arc::clone(&self.approvals),
+        };
+        Ok((Box::new(session), rx))
+    }
+}
+
+struct Harness {
+    manager: SessionManager,
+    log: Arc<Mutex<Vec<String>>>,
+    interrupts: Arc<AtomicUsize>,
+    approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
+    dir: std::path::PathBuf,
+}
+
+async fn harness() -> Result<Harness, String> {
+    let dir = std::env::temp_dir().join(format!("mesh-ses-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|err| err.to_string())?;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let interrupts = Arc::new(AtomicUsize::new(0));
+    let approvals = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeDriver {
+        log: Arc::clone(&log),
+        interrupts: Arc::clone(&interrupts),
+        approvals: Arc::clone(&approvals),
+    });
+    let store = SqliteStore::open_in_memory()
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut registry = ProviderRegistry::new();
+    registry.register(fake);
+    Ok(Harness {
+        manager: SessionManager::new(Arc::new(store), Arc::new(registry), dir.clone()),
+        log,
+        interrupts,
+        approvals,
+        dir,
+    })
+}
+
+async fn wait_event(
+    rx: &mut tokio::sync::broadcast::Receiver<EventEnvelope>,
+    mut pred: impl FnMut(&Event) -> bool,
+) -> Result<(), String> {
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rx.recv().await {
+                Ok(envelope) if pred(&envelope.event) => return Ok(()),
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(inner) => inner,
+        Err(_) => Err("等待事件超时".into()),
+    }
+}
+
+#[tokio::test]
+async fn creates_session_and_runs_turn() -> Result<(), String> {
+    let Harness { manager, dir, .. } = harness().await?;
+    assert!(
+        manager
+            .create_session(
+                ProviderKind::Mock,
+                None,
+                None,
+                false,
+                Some("/missing".into()),
+                None,
+                None,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        manager
+            .create_session(
+                ProviderKind::Codex,
+                None,
+                None,
+                false,
+                Some(dir.to_string_lossy().into()),
+                None,
+                None,
+            )
+            .await
+            .is_err()
+    );
+    let mut rx = manager.subscribe();
+    // 不传 cwd 时属于无项目会话，后台自动分配沙箱目录。
+    let no_proj = manager
+        .create_session(
+            ProviderKind::Mock,
+            None,
+            None,
+            false,
+            None,
+            Some("无项目".into()),
+            None,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(no_proj.cwd.is_none());
+    let (queued, queue_id) = manager
+        .send_message(&no_proj.id, "hello", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(!queued);
+    assert!(queue_id.is_none());
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert!(
+        dir.join("sessions")
+            .join(&no_proj.id)
+            .join("workspace")
+            .is_dir()
+    );
+
+    let detail = manager
+        .get_session_detail(&no_proj.id)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(detail.session.status, SessionStatus::Idle);
+    assert_eq!(detail.session.external_id.as_deref(), Some("ext-1"));
+    assert_eq!(detail.session.effort.as_deref(), Some("medium"));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
+    let Harness { manager, dir, .. } = harness().await?;
+    let cwd = Some(dir.to_string_lossy().into_owned());
+    let mut rx = manager.subscribe();
+    let untitled = manager
+        .create_session(
+            ProviderKind::Mock,
+            None,
+            None,
+            false,
+            cwd.clone(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(untitled.title.is_empty());
+    manager
+        .send_message(
+            &untitled.id,
+            "  帮我检查\n一下全量测试的失败用例并逐个修复  ",
+            Vec::new(),
+            false,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
+    let renamed = manager
+        .load_session(&untitled.id)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(renamed.title, "帮我检查 一下全量测试的失败用例并逐");
+
+    let named = manager
+        .create_session(
+            ProviderKind::Mock,
+            None,
+            None,
+            false,
+            cwd,
+            Some("自定义".into()),
+            None,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    manager
+        .send_message(&named.id, "hello", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
+    let kept = manager
+        .load_session(&named.id)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(kept.title, "自定义");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queues_steers_and_cancels() -> Result<(), String> {
+    let Harness {
+        manager,
+        log,
+        interrupts,
+        dir,
+        ..
+    } = harness().await?;
+    let mut rx = manager.subscribe();
+    let session = manager
+        .create_session(
+            ProviderKind::Mock,
+            Some("fake-model".into()),
+            None,
+            false,
+            Some(dir.to_string_lossy().into_owned()),
+            None,
+            Some(PermissionMode::Ask),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    manager
+        .send_message(&session.id, "block", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+    let (queued, drop_id) = manager
+        .send_message(&session.id, "drop", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(queued);
+    let drop_id = drop_id.ok_or("缺少队列 ID")?;
+    manager
+        .cancel_queued_message(&session.id, &drop_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    let detail = manager
+        .get_session_detail(&session.id)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(detail.queue.is_empty());
+    assert_eq!(detail.session.status, SessionStatus::WaitingApproval);
+    let (queued, _) = manager
+        .send_message(&session.id, "later", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(queued);
+    let (queued, _) = manager
+        .send_message(&session.id, "now", Vec::new(), true)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(queued);
+    let mut finished = 0;
+    wait_event(&mut rx, |event| {
+        if matches!(event, Event::TurnFinished { ok: true, .. }) {
+            finished += 1;
+        }
+        finished == 2
+    })
+    .await?;
+    assert_eq!(interrupts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        log.lock().await.clone(),
+        vec!["block".to_owned(), "now".to_owned(), "later".to_owned()]
+    );
+    let detail = manager
+        .get_session_detail(&session.id)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(detail.queue.is_empty());
+    assert_eq!(detail.session.status, SessionStatus::Idle);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+mod extra;

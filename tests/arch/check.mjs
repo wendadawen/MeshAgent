@@ -8,8 +8,8 @@ import process from "node:process";
 const ROOT = process.cwd();
 const errors = [];
 
-const RUST_MAX_PROD_LINES = 600;
-const TS_MAX_LINES = 600;
+const MAX_FILE_LINES = 600;
+const CODE_EXTS = [".rs", ".ts", ".tsx", ".css", ".mjs", ".sh"];
 
 function fail(rule, message) {
   errors.push(`[${rule}] ${message}`);
@@ -107,31 +107,53 @@ function checkServerLayers() {
   }
 }
 
-// 3. 检查 Rust 生产代码体量与零 panic 习惯
+// 3. 检查全仓库所有代码文件体量（含测试与样式，一律 ≤ 600 行）
+function checkFileSizes() {
+  const roots = ["crates", "clients", "tests", "scripts"];
+  for (const dir of roots) {
+    const files = walkFiles(path.join(ROOT, dir), (f) =>
+      CODE_EXTS.some((ext) => f.endsWith(ext)),
+    );
+    for (const file of files) {
+      const r = rel(file);
+      if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
+      const lineCount = fs.readFileSync(file, "utf8").split("\n").length;
+      if (lineCount > MAX_FILE_LINES) {
+        fail("file-size", `${r} 共 ${lineCount} 行，超过上限 ${MAX_FILE_LINES} 行`);
+      }
+    }
+  }
+}
+
+function isRustTestOnlyFile(relPath) {
+  return (
+    relPath.includes("/tests/") || relPath.endsWith("/tests.rs") || relPath.endsWith("_tests.rs")
+  );
+}
+
+// 4. 检查 Rust 生产代码禁止 unwrap / expect / panic
 function checkRustHygiene() {
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/desktop/src-tauri/src"), (f) => f.endsWith(".rs")),
   ];
   for (const file of rsFiles) {
+    const r = rel(file);
+    if (isRustTestOnlyFile(r)) continue;
     const raw = fs.readFileSync(file, "utf8");
     const prod = stripRustTestSection(raw);
-    const lineCount = prod.split("\n").length;
-    if (lineCount > RUST_MAX_PROD_LINES) {
-      fail("rust-size", `${rel(file)} 生产代码 ${lineCount} 行，超过上限 ${RUST_MAX_PROD_LINES} 行`);
-    }
     const strippedComments = prod
       .split("\n")
       .filter((line) => !line.trimStart().startsWith("//"))
       .join("\n");
     if (/\.unwrap\s*\(/.test(strippedComments)) {
-      fail("rust-no-unwrap", `${rel(file)} 生产代码禁止使用 .unwrap()`);
+      fail("rust-no-unwrap", `${r} 生产代码禁止使用 .unwrap()`);
     }
     if (/\.expect\s*\(/.test(strippedComments)) {
-      fail("rust-no-expect", `${rel(file)} 生产代码禁止使用 .expect()`);
+      fail("rust-no-expect", `${r} 生产代码禁止使用 .expect()`);
     }
     if (/\bpanic!\s*\(/.test(strippedComments)) {
-      fail("rust-no-panic", `${rel(file)} 生产代码禁止使用 panic!()`);
+      fail("rust-no-panic", `${r} 生产代码禁止使用 panic!()`);
     }
   }
 }
@@ -173,10 +195,6 @@ function checkFrontendRules() {
     if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
 
     const content = fs.readFileSync(file, "utf8");
-    const lines = content.split("\n").length;
-    if (lines > TS_MAX_LINES) {
-      fail("ts-size", `${r} 共 ${lines} 行，超过上限 ${TS_MAX_LINES} 行`);
-    }
     if (/\bany\b/.test(content.replace(/\/\/.*$/gm, ""))) {
       const hasTypeAny = /:\s*any\b|\bas\s+any\b|<any>/.test(content);
       if (hasTypeAny) {
@@ -223,6 +241,7 @@ function checkTestHygiene() {
 
 checkCrateDag();
 checkServerLayers();
+checkFileSizes();
 checkRustHygiene();
 checkFrontendRules();
 checkTestHygiene();
