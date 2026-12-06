@@ -33,18 +33,17 @@
 2. **独立 worktree 严格划界**：并行任务在各自独立 worktree 中开发指定包，严禁修改范围外的包与公共契约。
 3. **先审阅再合入**：每个分支合入主分支前必须通过架构守卫、测试验证与架构一致性审阅。
 
-## 4. 标准化三档验证流程（本机与 CI 同源）
+## 4. 标准化三档验证流程（本机与 CI 同源，统一通过 `Makefile` 执行）
+
+所有编译与打包产物由 `.cargo/config.toml` 统一输出至根目录 `target/`（无需手动传 `CARGO_TARGET_DIR`，多 worktree 时仍可按需覆盖）。常用运行与打包命令见 `make help` / `README.md`。
 
 1. **开发自检（秒级）**：
-   - 架构守卫：`node tests/arch/check.mjs`
+   - `make check`（架构守卫 + 前端类型检查）
    - 改动包单测：`cargo test -p <crate> --lib`
-   - 前端检查（改到 UI 时）：`npm --prefix clients/ui run check`
-2. **合入与 CI 门禁（< 30 秒，每次 Push / PR 必跑）**：
-   - `node tests/arch/check.mjs`
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo test --workspace`（全量单测 + `tests/e2e` 精简真实进程闭环）
-   - `npm --prefix clients/ui run check && npm --prefix clients/ui run build`
-   - 桌面/移动多端重打包仅在打版本标签（`v*`）或手动触发时执行。
+2. **合入与 CI 门禁（每次 Push / PR 必跑）**：
+   - CI 无界面门禁：`make ci`（架构守卫 + 协议 TS 同步校验 + Clippy 零警告 + 全量单测/E2E + 前端检查与构建）
+   - 本机完整合入门禁：`make verify`（包含 `make ci` + 桌面端 Clippy 与集成测试）
+   - 桌面独立打包：`make build`（`.app`，内嵌 `mesh-server`）/ `make dist`（含 `.dmg`），按需或发版时执行。
 3. **真机 CLI 冒烟（按需手动运行，不进 CI）**：
    - 本地连接已认证真实 CLI 验证完整对话与续聊，避免 CI 绑定厂商账号与额度。
 
