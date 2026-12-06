@@ -27,12 +27,14 @@ pub(crate) async fn dispatch(
         }),
         Command::ServerInfo => ok(Reply::ServerInfo(state.server_info().await)),
         Command::GetHubSettings => ok(Reply::HubSettings(state.settings.get().await)),
-        Command::UpdateHubSettings { name, idle_minutes } => {
-            match settings::apply(state, name, idle_minutes).await {
-                Ok(settings) => ok(Reply::HubSettings(settings)),
-                Err(error) => fail(error),
-            }
-        }
+        Command::UpdateHubSettings {
+            name,
+            idle_minutes,
+            enabled_models,
+        } => match settings::apply(state, name, idle_minutes, enabled_models).await {
+            Ok(settings) => ok(Reply::HubSettings(settings)),
+            Err(error) => fail(error),
+        },
         Command::CreatePairingCode { level } => {
             let hub_name = state.settings.get().await.name;
             match state

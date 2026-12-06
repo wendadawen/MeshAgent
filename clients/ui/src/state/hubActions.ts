@@ -1,6 +1,6 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
-import type { DirEntryInfo, LinkLevel } from "../protocol";
+import type { DirEntryInfo, LinkLevel, ProviderKind } from "../protocol";
 import { invoke, pairHub, removeHub, startLocalHub } from "./connection";
 import { alertError, reportError, unexpected } from "./errors";
 import { toast, useMesh } from "./store";
@@ -58,19 +58,61 @@ export async function renameCurrentLink(name: string) {
   }
 }
 
-/** 修改 Hub 名称或空闲休眠时长（只传要改的字段）。 */
-export async function updateHubSettings(patch: { name?: string; idleMinutes?: number }) {
+/** 修改 Hub 名称、空闲休眠时长或自定义启用模型（只传要改的字段）。 */
+export async function updateHubSettings(patch: {
+  name?: string;
+  idleMinutes?: number;
+  enabledModels?: Partial<Record<ProviderKind, string[]>>;
+}) {
   try {
     const reply = await invoke({
       type: "update_hub_settings",
       name: patch.name ?? null,
       idle_minutes: patch.idleMinutes ?? null,
+      enabled_models: patch.enabledModels ?? null,
     });
     if (reply.type === "hub_settings")
-      useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
+      useMesh.setState({
+        hubName: reply.name,
+        idleMinutes: reply.idle_minutes,
+        enabledModels: reply.enabled_models,
+      });
   } catch (err) {
     reportError(err);
   }
+}
+
+/** 切换单个厂商下某个模型在 Hub 上是否对外显示。 */
+export async function toggleProviderModel(
+  provider: ProviderKind,
+  modelId: string,
+  allIds: string[],
+) {
+  const curMap = useMesh.getState().enabledModels;
+  const current = curMap[provider] ?? allIds;
+  const nextList = current.includes(modelId)
+    ? current.filter((id) => id !== modelId)
+    : [...current, modelId];
+  const nextMap: Partial<Record<ProviderKind, string[]>> = { ...curMap };
+  if (allIds.every((id) => nextList.includes(id))) {
+    delete nextMap[provider];
+  } else {
+    nextMap[provider] = nextList;
+  }
+  await updateHubSettings({ enabledModels: nextMap });
+}
+
+/** 批量设置单个厂商在 Hub 上启用的模型（传 null 表示恢复全部启用）。 */
+export async function setProviderEnabledModels(provider: ProviderKind, ids: string[] | null) {
+  const nextMap: Partial<Record<ProviderKind, string[]>> = {
+    ...useMesh.getState().enabledModels,
+  };
+  if (ids === null) {
+    delete nextMap[provider];
+  } else {
+    nextMap[provider] = ids;
+  }
+  await updateHubSettings({ enabledModels: nextMap });
 }
 
 export async function refreshProviders() {

@@ -1,8 +1,9 @@
 //! Hub 可调设置（名称、空闲休眠）：落盘到 meta 表，修改后即时生效。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mesh_protocol::HubSettings;
+use mesh_protocol::{HubSettings, ProviderKind};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -12,6 +13,7 @@ use crate::storage::{Store, StoreError};
 
 const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
+const ENABLED_MODELS_KEY: &str = "enabled_models";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
 
@@ -41,9 +43,18 @@ impl SettingsService {
             .await?
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_IDLE_MINUTES);
+        let enabled_models = store
+            .get_meta(ENABLED_MODELS_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         Ok(Self {
             store,
-            current: RwLock::new(HubSettings { name, idle_minutes }),
+            current: RwLock::new(HubSettings {
+                name,
+                idle_minutes,
+                enabled_models,
+            }),
         })
     }
 
@@ -55,6 +66,7 @@ impl SettingsService {
         &self,
         name: Option<String>,
         idle_minutes: Option<u32>,
+        enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     ) -> Result<HubSettings, SettingsError> {
         let mut current = self.current.write().await;
         let mut next = current.clone();
@@ -73,13 +85,39 @@ impl SettingsService {
             }
             next.idle_minutes = minutes;
         }
+        if let Some(map) = enabled_models {
+            next.enabled_models = clean_enabled_models(map);
+        }
         self.store.set_meta(NAME_KEY, &next.name).await?;
         self.store
             .set_meta(IDLE_KEY, &next.idle_minutes.to_string())
             .await?;
+        let encoded_models = serde_json::to_string(&next.enabled_models)
+            .map_err(|err| SettingsError::Invalid(format!("模型列表序列化失败: {err}")))?;
+        self.store
+            .set_meta(ENABLED_MODELS_KEY, &encoded_models)
+            .await?;
         *current = next.clone();
         Ok(next)
     }
+}
+
+/// 去除模型 ID 首尾空白与重复项，保持原有顺序。
+fn clean_enabled_models(
+    raw: BTreeMap<ProviderKind, Vec<String>>,
+) -> BTreeMap<ProviderKind, Vec<String>> {
+    raw.into_iter()
+        .map(|(provider, ids)| {
+            let mut deduped = Vec::new();
+            for id in ids {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() && !deduped.iter().any(|x| x == trimmed) {
+                    deduped.push(trimmed.to_owned());
+                }
+            }
+            (provider, deduped)
+        })
+        .collect()
 }
 
 /// 保存修改并同步到会话层休眠阈值与服务发现文件。
@@ -87,9 +125,13 @@ pub(crate) async fn apply(
     state: &AppState,
     name: Option<String>,
     idle_minutes: Option<u32>,
+    enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
 ) -> Result<HubSettings, SettingsError> {
     let renamed = name.is_some();
-    let settings = state.settings.update(name, idle_minutes).await?;
+    let settings = state
+        .settings
+        .update(name, idle_minutes, enabled_models)
+        .await?;
     state.sessions.set_idle_minutes(settings.idle_minutes);
     if renamed && let Err(err) = state.discovery.write(&settings.name).await {
         tracing::warn!("改名后更新服务发现文件失败: {err}");
@@ -116,17 +158,35 @@ mod tests {
         assert_eq!(initial.name, "MacBook");
         assert_eq!(initial.idle_minutes, DEFAULT_IDLE_MINUTES);
 
+        let mut models = BTreeMap::new();
+        models.insert(
+            ProviderKind::Cursor,
+            vec![
+                " grok-4.7 ".into(),
+                "grok-4.7".into(),
+                "claude-opus-5".into(),
+            ],
+        );
         let updated = service
-            .update(Some("  工作站 ".into()), Some(0))
+            .update(Some("  工作站 ".into()), Some(0), Some(models))
             .await
             .map_err(|err| err.to_string())?;
         assert_eq!(updated.name, "工作站");
         assert_eq!(updated.idle_minutes, 0);
+        assert_eq!(
+            updated.enabled_models.get(&ProviderKind::Cursor),
+            Some(&vec!["grok-4.7".to_string(), "claude-opus-5".to_string()])
+        );
 
-        assert!(service.update(Some("   ".into()), None).await.is_err());
         assert!(
             service
-                .update(None, Some(IDLE_MAX_MINUTES + 1))
+                .update(Some("   ".into()), None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .update(None, Some(IDLE_MAX_MINUTES + 1), None)
                 .await
                 .is_err()
         );
