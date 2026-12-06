@@ -43,8 +43,9 @@ make build
 
 ```bash
 make dev     # 编译后台并启动桌面端开发模式
-make test    # 运行全部测试
-make verify  # 运行提交前完整检查
+make fmt     # 格式化全部后端与前端代码
+make check   # 快速检查（目录规范、代码格式、前端类型）
+make test    # 完整测试与验收（提交前运行）
 make help    # 查看全部命令
 ```
 

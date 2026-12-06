@@ -19,9 +19,9 @@ BUNDLE_BIN_DIR := $(TARGET_DIR)/bundle-bin
 BUNDLE_SERVER_BASE := $(BUNDLE_BIN_DIR)/mesh-server
 BUNDLE_CONFIG := {"bundle":{"externalBin":["$(BUNDLE_SERVER_BASE)"]}}
 
-.PHONY: help install dev server ui build-server stage-server build dist fmt check test ci verify sync-protocol clean
+.PHONY: help install dev server ui build-server stage-server build dist fmt check ci test sync-protocol clean
 
-# 打印命令列表
+# 打印日常命令列表
 help:
 	@echo ""
 	@echo "MeshAgent 常用命令："
@@ -33,11 +33,10 @@ help:
 	@echo "    make server         编译并在前台运行后台 Hub 服务"
 	@echo "    make ui             用模拟数据启动网页界面"
 	@echo ""
-	@echo "  检查与测试："
+	@echo "  格式、检查与测试："
 	@echo "    make fmt            格式化全部后端与前端代码"
-	@echo "    make check          运行架构检查与前端类型检查"
-	@echo "    make test           运行后端与桌面端全部测试"
-	@echo "    make verify         运行提交前完整检查与测试"
+	@echo "    make check          快速检查（目录规范、代码格式、前端类型）"
+	@echo "    make test           完整测试与验收（全部检查、前后端测试与前端构建）"
 	@echo ""
 	@echo "  其他："
 	@echo "    make install        安装前端与桌面端依赖"
@@ -94,17 +93,15 @@ fmt:
 	cargo fmt --manifest-path $(DESKTOP_CARGO)
 	npm --prefix clients/ui run fmt
 
-# 快速检查：目录边界规则 + 前端类型检查
+# 快速检查：目录边界规则、前后端代码格式、前端类型检查
 check:
 	node tests/arch/check.mjs
+	cargo fmt --all -- --check
+	cargo fmt --manifest-path $(DESKTOP_CARGO) -- --check
+	npm --prefix clients/ui run fmt:check
 	npm --prefix clients/ui run check
 
-# 运行全部测试：工作区测试 + 桌面端集成测试
-test: build-server
-	cargo test --workspace
-	cargo test --manifest-path $(DESKTOP_CARGO)
-
-# 无界面完整检查（CI 执行项）：架构检查、格式检查、协议同步校验、Clippy、工作区测试、前端构建
+# 云端 CI 使用的无界面完整检查（不依赖桌面图形库）
 ci:
 	node tests/arch/check.mjs
 	cargo fmt --all -- --check
@@ -116,8 +113,8 @@ ci:
 	npm --prefix clients/ui run check
 	npm --prefix clients/ui run build
 
-# 本机完整检查：无界面检查 + 桌面端格式检查、Clippy 与集成测试
-verify: ci build-server
+# 本机完整测试与验收：云端检查项 + 桌面端格式检查、Clippy 与集成测试
+test: ci build-server
 	cargo fmt --manifest-path $(DESKTOP_CARGO) -- --check
 	cargo clippy --manifest-path $(DESKTOP_CARGO) --all-targets -- -D warnings
 	cargo test --manifest-path $(DESKTOP_CARGO)
