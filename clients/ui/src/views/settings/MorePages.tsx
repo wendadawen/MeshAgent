@@ -106,7 +106,7 @@ export function AboutPage() {
       case "downloading":
         return `正在下载 v${update.version}（${update.percent}%）`;
       case "installing":
-        return `正在安装 v${update.version} 并重启…`;
+        return `正在准备安装 v${update.version}…`;
       case "error":
         return `${appVer} · 检查失败：${update.message}`;
       default:
@@ -127,7 +127,7 @@ export function AboutPage() {
           {supported ? (
             update.status === "available" ? (
               <Button size="sm" variant="primary" onClick={() => void installUpdate()}>
-                更新并重启
+                立即更新
               </Button>
             ) : (
               <Button size="sm" disabled={busy} onClick={() => void checkForUpdates()}>

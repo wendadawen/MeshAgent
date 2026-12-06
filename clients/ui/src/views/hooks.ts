@@ -7,6 +7,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type RefObject,
 } from "react";
+import { registerBackHandler } from "../state/back";
 
 export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));
@@ -35,15 +36,22 @@ export function useNarrow(): boolean {
   return narrow;
 }
 
-/** 点击 ref 之外的区域时关闭（用于弹层）。 */
+/** 点击 ref 之外的区域或触发返回键时关闭（用于弹层）。 */
 export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, onClose: () => void) {
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     };
+    const offBack = registerBackHandler(() => {
+      onClose();
+      return true;
+    });
     document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
+    return () => {
+      offBack();
+      document.removeEventListener("mousedown", onDown);
+    };
   }, [ref, open, onClose]);
 }
 

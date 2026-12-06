@@ -61,12 +61,13 @@ pub(crate) async fn dispatch(
         },
         Command::CreatePairingCode { level } => {
             let current = state.settings.get().await;
+            let lan_addrs = state.lan_addrs();
             match state
                 .auth
                 .create_pairing_code(
                     level,
                     &current.name,
-                    &state.lan_addrs,
+                    &lan_addrs,
                     current.relay_url.as_deref(),
                 )
                 .await

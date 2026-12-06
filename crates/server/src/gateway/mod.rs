@@ -44,7 +44,7 @@ pub(crate) struct AppState {
     pub settings: SettingsService,
     pub discovery: Discovery,
     pub info: ServerInfo,
-    pub lan_addrs: Vec<String>,
+    pub listen_addr: String,
     /// 管理员 Link 发出「停止 Hub」时通知进程入口走优雅停机。
     pub stop_request: Arc<Notify>,
 }
@@ -56,6 +56,11 @@ impl AppState {
             name: self.settings.get().await.name,
             ..self.info.clone()
         }
+    }
+
+    /// 实时探测当前可用局域网地址，切换 Wi-Fi 或热点后生成配对码立即生效。
+    pub fn lan_addrs(&self) -> Vec<String> {
+        detect_lan_addrs(&self.listen_addr)
     }
 }
 
@@ -174,7 +179,7 @@ pub async fn serve(
         settings,
         discovery,
         info: info.clone(),
-        lan_addrs,
+        listen_addr: listen_addr.clone(),
         stop_request: Arc::clone(&stop_request),
     });
     let (shutdown_tx, shutdown_rx) = oneshot::channel();

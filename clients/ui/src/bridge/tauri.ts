@@ -3,6 +3,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Command, Reply } from "../protocol";
+import {
+  checkAndroidUpdate,
+  getAndroidUpdater,
+  parseAndroidUpdateConfig,
+  parseAndroidUpdateState,
+  requestAndroidCamera,
+  setAndroidUpdateConfig,
+  subscribeAndroidUpdater,
+} from "./androidNative";
 import type {
   BridgeEvent,
   ClientBridge,
@@ -20,12 +29,14 @@ const IS_MOBILE = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
 
 export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
+  const androidUpdater = getAndroidUpdater();
 
   return {
     capabilities: {
       canStartLocalHub: !IS_MOBILE,
       canNativeNotify: true,
-      canAutoUpdate: !IS_MOBILE,
+      canAutoUpdate: !IS_MOBILE || androidUpdater !== null,
+      canScanQr: IS_MOBILE,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
     pairHub: (code) => invoke<HubEntry>("mesh_pair_hub", { code }),
@@ -42,6 +53,11 @@ export function createTauriBridge(): ClientBridge {
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let active = true;
       let unlisten: (() => void) | null = null;
+      const offAndroidUpdate = androidUpdater
+        ? subscribeAndroidUpdater((update) => {
+            if (active) listener({ kind: "update_changed", update });
+          })
+        : null;
       const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
         if (active) {
           listener(event.payload);
@@ -56,6 +72,7 @@ export function createTauriBridge(): ClientBridge {
       listenerReady = ready;
       return () => {
         active = false;
+        offAndroidUpdate?.();
         if (unlisten) {
           unlisten();
         }
@@ -64,11 +81,29 @@ export function createTauriBridge(): ClientBridge {
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
     notify: (title, body) => invoke("mesh_notify", { title, body }),
-    getUpdateState: () => invoke<UpdateState>("mesh_update_state"),
-    checkUpdate: () => invoke<UpdateState>("mesh_update_check"),
-    installUpdate: () => invoke("mesh_update_install"),
-    getUpdateConfig: () => invoke<UpdateConfig>("mesh_update_config"),
+    requestCamera: () => requestAndroidCamera(),
+    getUpdateState: () =>
+      androidUpdater
+        ? Promise.resolve(parseAndroidUpdateState(androidUpdater.getStateJson()))
+        : invoke<UpdateState>("mesh_update_state"),
+    checkUpdate: () =>
+      androidUpdater
+        ? checkAndroidUpdate(androidUpdater)
+        : invoke<UpdateState>("mesh_update_check"),
+    installUpdate: () => {
+      if (androidUpdater) {
+        androidUpdater.install();
+        return Promise.resolve();
+      }
+      return invoke("mesh_update_install");
+    },
+    getUpdateConfig: () =>
+      androidUpdater
+        ? Promise.resolve(parseAndroidUpdateConfig(androidUpdater.getConfigJson()))
+        : invoke<UpdateConfig>("mesh_update_config"),
     setUpdateConfig: (input: SetUpdateConfigInput) =>
-      invoke<UpdateConfig>("mesh_set_update_config", { input }),
+      androidUpdater
+        ? Promise.resolve(setAndroidUpdateConfig(androidUpdater, input))
+        : invoke<UpdateConfig>("mesh_set_update_config", { input }),
   };
 }

@@ -405,7 +405,12 @@ export function createMockBridge(): ClientBridge {
   };
 
   return {
-    capabilities: { canStartLocalHub: true, canNativeNotify: false, canAutoUpdate: false },
+    capabilities: {
+      canStartLocalHub: true,
+      canNativeNotify: false,
+      canAutoUpdate: false,
+      canScanQr: false,
+    },
     listHubs: async () => hub.listHubs(),
     pairHub: async (code) => hub.pairHub(code),
     async removeHub(hubId) {
@@ -433,6 +438,7 @@ export function createMockBridge(): ClientBridge {
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
     notify: async () => undefined,
+    requestCamera: async () => true,
     getUpdateState: async () => ({ status: "idle", current: "0.1.0" }),
     checkUpdate: async () => ({ status: "up_to_date", current: "0.1.0" }),
     installUpdate: async () => undefined,

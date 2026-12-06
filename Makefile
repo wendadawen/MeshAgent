@@ -125,6 +125,8 @@ test:
 	cargo fmt --manifest-path $(MOBILE_CARGO) -- --check
 	cargo clippy --manifest-path $(MOBILE_CARGO) --all-targets -- -D warnings
 	cargo test --manifest-path $(MOBILE_CARGO)
+# 9. 运行移动端清单注入脚本单元测试
+	node --test clients/mobile/scripts/patch-android-manifest.test.mjs
 
 # 清理全部编译产物与缓存
 clean:

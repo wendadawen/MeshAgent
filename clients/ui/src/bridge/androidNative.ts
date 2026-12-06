@@ -1,0 +1,121 @@
+// Android 原生 WebView 桥接适配：仅由 `bridge/tauri.ts` 内部使用，界面层与状态层严禁直接感知。
+
+import type { SetUpdateConfigInput, UpdateConfig, UpdateState } from "./interface";
+
+interface AndroidNativeUpdater {
+  getStateJson(): string;
+  getConfigJson(): string;
+  setConfig(mode: string, customUrl: string, autoCheck: boolean): string;
+  check(): void;
+  install(): void;
+}
+
+interface AndroidNativeHost {
+  requestCameraPermission(): void;
+}
+
+interface AndroidBridgeWindow extends Window {
+  MeshAndroidUpdater?: AndroidNativeUpdater;
+  MeshAndroidHost?: AndroidNativeHost;
+  __meshAndroidUpdateState?: (rawJson: string) => void;
+  __meshCameraPermissionResult?: (granted: boolean) => void;
+}
+
+const DEFAULT_CONFIG: UpdateConfig = {
+  mode: "auto",
+  customUrl: "",
+  autoCheck: true,
+  builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
+};
+
+function win(): AndroidBridgeWindow {
+  return window as AndroidBridgeWindow;
+}
+
+export function getAndroidUpdater(): AndroidNativeUpdater | null {
+  return win().MeshAndroidUpdater ?? null;
+}
+
+export function parseAndroidUpdateState(raw: string): UpdateState {
+  try {
+    const parsed = JSON.parse(raw) as UpdateState;
+    if (parsed && typeof parsed.status === "string") return parsed;
+  } catch {
+    // 忽略损坏 JSON
+  }
+  return { status: "idle", current: "" };
+}
+
+export function parseAndroidUpdateConfig(raw: string): UpdateConfig {
+  const parsed = JSON.parse(raw) as Partial<UpdateConfig> & { error?: string };
+  if (typeof parsed.error === "string" && parsed.error.trim()) {
+    throw { code: "invalid_argument", message: parsed.error };
+  }
+  return {
+    mode: parsed.mode === "direct" || parsed.mode === "custom" ? parsed.mode : "auto",
+    customUrl: typeof parsed.customUrl === "string" ? parsed.customUrl : "",
+    autoCheck: typeof parsed.autoCheck === "boolean" ? parsed.autoCheck : true,
+    builtinMirrors: Array.isArray(parsed.builtinMirrors)
+      ? parsed.builtinMirrors.filter((v): v is string => typeof v === "string")
+      : DEFAULT_CONFIG.builtinMirrors,
+  };
+}
+
+const updateListeners = new Set<(state: UpdateState) => void>();
+
+export function subscribeAndroidUpdater(listener: (state: UpdateState) => void): () => void {
+  updateListeners.add(listener);
+  win().__meshAndroidUpdateState = (rawJson: string) => {
+    const state = parseAndroidUpdateState(rawJson);
+    updateListeners.forEach((fn) => fn(state));
+  };
+  return () => {
+    updateListeners.delete(listener);
+  };
+}
+
+/** 触发 Android 检查更新，并等待本次检查结束后的状态（超时返回当前快照）。 */
+export function checkAndroidUpdate(updater: AndroidNativeUpdater): Promise<UpdateState> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (state: UpdateState) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      off();
+      resolve(state);
+    };
+    const off = subscribeAndroidUpdater((state) => {
+      if (state.status !== "checking") finish(state);
+    });
+    const timer = window.setTimeout(() => {
+      finish(parseAndroidUpdateState(updater.getStateJson()));
+    }, 30_000);
+    updater.check();
+  });
+}
+
+export function setAndroidUpdateConfig(
+  updater: AndroidNativeUpdater,
+  input: SetUpdateConfigInput,
+): UpdateConfig {
+  return parseAndroidUpdateConfig(updater.setConfig(input.mode, input.customUrl, input.autoCheck));
+}
+
+/** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true。 */
+export function requestAndroidCamera(): Promise<boolean> {
+  const host = win().MeshAndroidHost;
+  if (!host) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (granted: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(granted);
+    };
+    win().__meshCameraPermissionResult = finish;
+    const timer = window.setTimeout(() => finish(true), 15_000);
+    host.requestCameraPermission();
+  });
+}

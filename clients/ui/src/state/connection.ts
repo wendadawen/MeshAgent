@@ -33,8 +33,14 @@ export function capabilities() {
       canStartLocalHub: false,
       canNativeNotify: false,
       canAutoUpdate: false,
+      canScanQr: false,
     }
   );
+}
+
+/** 申请摄像头权限（供扫码前向宿主请求动态权限）。 */
+export function requestCamera(): Promise<boolean> {
+  return bridge ? bridge.requestCamera() : Promise.resolve(true);
 }
 
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
@@ -81,9 +87,25 @@ export function startConnection(b: ClientBridge): () => void {
       }, BATCH_MS);
     }
   });
+  const resumeReconnect = () => {
+    if (gen !== generation) return;
+    if (document.visibilityState === "hidden") return;
+    const { hubId, connection } = useMesh.getState();
+    if (!hubId) return;
+    const shouldReconnect =
+      connection.state === "reconnecting" ||
+      (connection.state === "disconnected" && connection.reason === null);
+    if (shouldReconnect) {
+      void b.connect(hubId).catch(() => undefined);
+    }
+  };
+  document.addEventListener("visibilitychange", resumeReconnect);
+  window.addEventListener("mesh-host-resume", resumeReconnect);
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
+    document.removeEventListener("visibilitychange", resumeReconnect);
+    window.removeEventListener("mesh-host-resume", resumeReconnect);
     off();
     if (timer) window.clearTimeout(timer);
     if (gen === generation) generation += 1;

@@ -9,7 +9,7 @@ const ROOT = process.cwd();
 const errors = [];
 
 const MAX_FILE_LINES = 600;
-const CODE_EXTS = [".rs", ".ts", ".tsx", ".css", ".mjs", ".sh"];
+const CODE_EXTS = [".rs", ".ts", ".tsx", ".css", ".mjs", ".sh", ".kt"];
 
 function fail(rule, message) {
   errors.push(`[${rule}] ${message}`);

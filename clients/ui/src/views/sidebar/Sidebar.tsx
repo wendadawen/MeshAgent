@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
 import { archive, selectSession } from "../../state/actions";
+import { capabilities } from "../../state/connection";
 import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
@@ -21,13 +22,28 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
   const togglePin = usePrefs((s) => s.togglePin);
+  const canScan = capabilities().canScanQr;
 
   return (
     <div className={styles.side}>
       <div className={styles.top}>
         <HubMenu />
         <span className={styles.spacer} />
-        {props.narrow ? null : (
+        {props.narrow ? (
+          <>
+            {canScan ? (
+              <IconButton
+                title="扫码添加 Hub"
+                onClick={() => openDialog({ kind: "addHub", scan: true })}
+              >
+                <Icon name="scan" size={16} />
+              </IconButton>
+            ) : null}
+            <IconButton title="设置" onClick={() => openSettings()}>
+              <Icon name="gear" size={16} />
+            </IconButton>
+          </>
+        ) : (
           <IconButton title="收起侧栏" onClick={props.onCollapse}>
             <Icon name="sidebar" size={15} />
           </IconButton>
@@ -84,29 +100,31 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
         </div>
       ) : null}
 
-      <div className={styles.foot}>
-        <button
-          type="button"
-          className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
-          onClick={() => openSettings()}
-        >
-          <Icon name="gear" size={16} />
-          设置
-        </button>
-        <button
-          type="button"
-          className={styles.procBtn}
-          title={
-            aliveCount > 0
-              ? `${aliveCount} 个后台进程常驻中，点击查看管理`
-              : "当前没有常驻后台进程，点击管理"
-          }
-          onClick={() => openSettings("host")}
-        >
-          <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
-          <span>{aliveCount} 进程</span>
-        </button>
-      </div>
+      {props.narrow ? null : (
+        <div className={styles.foot}>
+          <button
+            type="button"
+            className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
+            onClick={() => openSettings()}
+          >
+            <Icon name="gear" size={16} />
+            设置
+          </button>
+          <button
+            type="button"
+            className={styles.procBtn}
+            title={
+              aliveCount > 0
+                ? `${aliveCount} 个后台进程常驻中，点击查看管理`
+                : "当前没有常驻后台进程，点击管理"
+            }
+            onClick={() => openSettings("host")}
+          >
+            <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
+            <span>{aliveCount} 进程</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
