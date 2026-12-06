@@ -38,11 +38,12 @@
 所有编译与打包产物由 `.cargo/config.toml` 输出至根目录 `target/`，常用命令见 `make help`。
 
 1. **开发自检**：
-   - `make check`：架构检查与前端类型检查
+   - `make fmt`：格式化全部前后端代码
+   - `make check`：目录规范、前后端格式与前端类型检查
    - `cargo test -p <crate> --lib`：改动包单测
-2. **合入与 CI 检查**：
-   - `make ci`：架构检查、协议类型同步校验、Clippy、全量单测与 E2E、前端检查与构建
-   - `make verify`：`make ci` 加桌面端 Clippy 与集成测试
+2. **提交前与 CI 检查**：
+   - `make test`：本机完整验收（规范、格式、协议同步、Clippy、全量单测与 E2E、前端构建及桌面端检查与集成测试）
+   - `make ci`：云端无界面 CI 入口（由 `.github/workflows/ci.yml` 自动调用）
    - `make build` / `make dist`：桌面独立打包，按需或发版时执行
 3. **真机冒烟**：
    - 本地连接已认证真实 CLI 验证对话与续聊，不进 CI。
