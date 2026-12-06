@@ -7,7 +7,14 @@ import { MenuItem, Popover } from "../../components/overlays";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PanelState, PanelTabItem, Session } from "../../state/types";
-import { addTab, closeTab, DEFAULT_PANEL, selectTab, setNarrowView } from "../../state/ui";
+import {
+  addTab,
+  closeTab,
+  DEFAULT_PANEL,
+  selectTab,
+  setNarrowView,
+  togglePanel,
+} from "../../state/ui";
 import { useDismiss } from "../hooks";
 import styles from "./Workspace.module.css";
 
@@ -34,69 +41,76 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
 
   return (
     <div className={styles.panel}>
-      <div className={styles.tabs}>
-        {props.narrow ? (
-          <IconButton title="返回" onClick={() => setNarrowView("chat")}>
-            <Icon name="back" size={15} />
-          </IconButton>
-        ) : null}
-        {fixed.map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
-            onClick={() => selectTab(session.id, id)}
-          >
-            {label}
-          </button>
-        ))}
-        {panel.tabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            className={tab === t.id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
-            onClick={() => selectTab(session.id, t.id)}
-          >
-            <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
-            {t.title}
-            <span
-              role="button"
-              tabIndex={-1}
-              className={styles.tabClose}
-              onClick={(e) => {
-                e.stopPropagation();
-                closeTab(session.id, t.id);
-              }}
-            >
-              <Icon name="x" size={11} />
-            </span>
-          </button>
-        ))}
-        <div className={styles.anchor} ref={addRef}>
-          <IconButton title="新建标签" onClick={() => setAdding((v) => !v)}>
-            <Icon name="plus" size={15} />
-          </IconButton>
-          {adding ? (
-            <Popover placement="below-end">
-              <MenuItem
-                icon="terminal"
-                label="终端"
-                onClick={() => {
-                  closeAdd();
-                  addTab(session.id, "term");
-                }}
-              />
-              <MenuItem
-                icon="globe"
-                label="新标签页"
-                onClick={() => {
-                  closeAdd();
-                  addTab(session.id, "web");
-                }}
-              />
-            </Popover>
+      <div className={styles.tabBar}>
+        <div className={styles.tabs}>
+          {props.narrow ? (
+            <IconButton title="返回" onClick={() => setNarrowView("chat")}>
+              <Icon name="back" size={15} />
+            </IconButton>
           ) : null}
+          {fixed.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
+              onClick={() => selectTab(session.id, id)}
+            >
+              {label}
+            </button>
+          ))}
+          {panel.tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={tab === t.id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
+              onClick={() => selectTab(session.id, t.id)}
+            >
+              <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
+              {t.title}
+              <span
+                role="button"
+                tabIndex={-1}
+                className={styles.tabClose}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeTab(session.id, t.id);
+                }}
+              >
+                <Icon name="x" size={11} />
+              </span>
+            </button>
+          ))}
+          <div className={styles.anchor} ref={addRef}>
+            <IconButton title="新建标签" onClick={() => setAdding((v) => !v)}>
+              <Icon name="plus" size={15} />
+            </IconButton>
+            {adding ? (
+              <Popover placement="below-end">
+                <MenuItem
+                  icon="terminal"
+                  label="终端"
+                  onClick={() => {
+                    closeAdd();
+                    addTab(session.id, "term");
+                  }}
+                />
+                <MenuItem
+                  icon="globe"
+                  label="新标签页"
+                  onClick={() => {
+                    closeAdd();
+                    addTab(session.id, "web");
+                  }}
+                />
+              </Popover>
+            ) : null}
+          </div>
         </div>
+        {props.narrow ? null : (
+          <IconButton title="收起工作区" active onClick={() => togglePanel(session.id, false)}>
+            <Icon name="panelR" />
+          </IconButton>
+        )}
       </div>
       <div className={styles.body}>
         {dynamic ? <DynamicTab tab={dynamic} /> : <FixedTab tab={tab} session={session} />}

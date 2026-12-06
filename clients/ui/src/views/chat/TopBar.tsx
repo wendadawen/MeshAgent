@@ -90,13 +90,11 @@ export function TopBar(props: {
           </Popover>
         ) : null}
       </div>
-      <IconButton
-        title="工作区"
-        active={panelOpen && !props.narrow}
-        onClick={() => togglePanel(session.id, props.narrow)}
-      >
-        <Icon name="panelR" />
-      </IconButton>
+      {props.narrow || !panelOpen ? (
+        <IconButton title="展开工作区" onClick={() => togglePanel(session.id, props.narrow)}>
+          <Icon name="panelR" />
+        </IconButton>
+      ) : null}
     </header>
   );
 }
