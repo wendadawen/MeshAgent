@@ -189,7 +189,7 @@ async fn handle_event(
             prompt,
             options,
         } => on_question(engine, live, question_id, prompt, options).await,
-        DriverEvent::ContextUpdated { used } => on_context(engine, live, used).await,
+        DriverEvent::ContextUpdated { used, limit } => on_context(engine, live, used, limit).await,
         DriverEvent::TurnFinished {
             ok,
             interrupted,
@@ -288,10 +288,18 @@ async fn on_question(
     publish_session(engine, &session).await
 }
 
-async fn on_context(engine: &Engine, live: &LiveSession, used: u64) -> Result<(), SessionError> {
+async fn on_context(
+    engine: &Engine,
+    live: &LiveSession,
+    used: u64,
+    limit: Option<u64>,
+) -> Result<(), SessionError> {
     let session = {
         let mut state = live.inner.lock().await;
         state.session.context_used = Some(used);
+        if let Some(window) = limit.filter(|&n| n > 0) {
+            state.session.context_limit = window;
+        }
         state.session.updated_at = now_ms();
         state.session.clone()
     };

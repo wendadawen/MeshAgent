@@ -136,7 +136,6 @@ impl SessionManager {
                     *session = live.inner.lock().await.session.clone();
                     continue;
                 }
-                session.context_limit = self.context_limit(session.provider, &session.model);
                 if is_busy(session.status) {
                     *session = normalize_restarted(session.clone());
                     stale.push(session.clone());

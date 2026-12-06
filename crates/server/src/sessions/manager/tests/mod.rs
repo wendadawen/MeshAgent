@@ -104,7 +104,10 @@ impl DriverSession for FakeSession {
     }
 
     async fn compact(&self) -> Result<(), ProviderError> {
-        let _ = self.tx.send(DriverEvent::ContextUpdated { used: 32 });
+        let _ = self.tx.send(DriverEvent::ContextUpdated {
+            used: 32,
+            limit: None,
+        });
         let _ = self.tx.send(DriverEvent::TurnFinished {
             ok: true,
             interrupted: false,

@@ -115,6 +115,7 @@ impl Store for SqliteStore {
             .bind(&session.roster_row_id)
             .bind(archived)
             .bind(opt_i64(session.context_used, "context_used")?)
+            .bind(as_i64(session.context_limit, "context_limit")?)
             .bind(session.created_at)
             .bind(session.updated_at)
             .execute(&self.pool)

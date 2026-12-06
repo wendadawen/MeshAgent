@@ -106,8 +106,8 @@ pub enum DriverEvent {
         prompt: String,
         options: Vec<QuestionOption>,
     },
-    /// 上下文 token 用量更新（上限统一走 `SessionDriver::context_limit`）。
-    ContextUpdated { used: u64 },
+    /// 上下文 token 用量更新（`limit` 为驱动动态上报的窗口上限，未上报时保持已有值）。
+    ContextUpdated { used: u64, limit: Option<u64> },
     /// 当前轮次结束。
     TurnFinished {
         ok: bool,
@@ -169,10 +169,6 @@ pub trait SessionDriver: Send + Sync {
         &self,
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>;
-    /// 指定模型族的上下文上限 token 数；0 表示尚未接入（各厂商统一设计待定）。
-    fn context_limit(&self, _model: &str) -> u64 {
-        0
-    }
 }
 
 /// 账号额度快照（第 3 / 5 期多桶额度接口底座）。
