@@ -16,7 +16,8 @@ use crate::sessions::turn::publish_session;
 
 const INLINE_HANDOFF_MAX_CHARS: usize = 24_000;
 const TAIL_SUMMARY_CHARS: usize = 4_000;
-const HANDOFF_EVENT_LIMIT: u32 = 2000;
+const HANDOFF_BATCH_SIZE: u32 = 2000;
+const HANDOFF_MAX_EVENTS: usize = 50_000;
 
 /// 会话中途切换 Agent / 账号的入参。
 pub struct SwitchAgentParams {
@@ -29,16 +30,49 @@ pub struct SwitchAgentParams {
     pub thinking: bool,
 }
 
+/// 通过游标向前分页加载自最近一次 `/clear` 之后的完整会话事件，避免被流式 delta 数量截断。
+async fn load_events_since_clear(
+    engine: &Engine,
+    session_id: &str,
+) -> Result<Vec<EventEnvelope>, SessionError> {
+    let mut batches: Vec<Vec<EventEnvelope>> = Vec::new();
+    let mut before_seq: Option<u64> = None;
+    let mut total = 0usize;
+
+    while total < HANDOFF_MAX_EVENTS {
+        let batch = engine
+            .store
+            .list_session_events_before(session_id, before_seq, HANDOFF_BATCH_SIZE)
+            .await
+            .map_err(engine::map_store)?;
+        if batch.is_empty() {
+            break;
+        }
+        let reached_clear = batch
+            .iter()
+            .any(|e| matches!(e.event, Event::SessionCleared));
+        let done = batch.len() < HANDOFF_BATCH_SIZE as usize || reached_clear;
+        before_seq = batch.first().map(|e| e.seq);
+        total = total.saturating_add(batch.len());
+        batches.push(batch);
+        if done {
+            break;
+        }
+    }
+
+    let mut all = Vec::with_capacity(total);
+    for batch in batches.into_iter().rev() {
+        all.extend(batch);
+    }
+    Ok(all)
+}
+
 /// 生成待交给新 Agent 的交接上下文，返回 `(首轮前置提示, 可选 handoff.md 路径)`。
 pub(super) async fn build_handoff_context(
     engine: &Engine,
     session_id: &str,
 ) -> Result<Option<(String, Option<String>)>, SessionError> {
-    let events = engine
-        .store
-        .list_session_events(session_id, HANDOFF_EVENT_LIMIT)
-        .await
-        .map_err(engine::map_store)?;
+    let events = load_events_since_clear(engine, session_id).await?;
     let transcript = render_transcript(&events);
     if transcript.trim().is_empty() {
         return Ok(None);
@@ -60,23 +94,21 @@ pub(super) async fn build_handoff_context(
     Ok(Some((prompt, Some(path_str))))
 }
 
-/// 若 Hub 重启发生在「切换后、发新消息前」，按持久化事件检查是否仍需补发交接上下文。
+/// 检查持久化事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次（也未 `/clear`），重建交接上下文。
 pub(super) async fn recover_pending_handoff(
     engine: &Engine,
     session_id: &str,
 ) -> Result<Option<String>, SessionError> {
-    let events = engine
-        .store
-        .list_session_events(session_id, HANDOFF_EVENT_LIMIT)
-        .await
-        .map_err(engine::map_store)?;
+    let events = load_events_since_clear(engine, session_id).await?;
     let needs_handoff = events
         .iter()
         .rev()
         .find(|e| {
             matches!(
                 e.event,
-                Event::AgentSwitched { .. } | Event::UserMessage { .. } | Event::SessionCleared
+                Event::AgentSwitched { .. }
+                    | Event::TurnFinished { ok: true, .. }
+                    | Event::SessionCleared
             )
         })
         .is_some_and(|e| matches!(e.event, Event::AgentSwitched { .. }));
@@ -111,11 +143,14 @@ pub(super) async fn switch_agent(
         state.session.clone()
     };
 
-    let driver = engine.providers.get(params.provider).ok_or_else(|| {
-        SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
-    })?;
+    let probe = engine
+        .providers
+        .probe_one(params.provider)
+        .await
+        .ok_or_else(|| {
+            SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
+        })?;
     let account_id = validate_account_binding(engine, params.provider, params.account_id).await?;
-    let probe = driver.probe().await;
     let model_explicit = params
         .model
         .as_deref()
@@ -135,6 +170,17 @@ pub(super) async fn switch_agent(
         params.thinking || matched.is_some_and(|m| m.default_thinking)
     };
 
+    // 幂等保护：目标厂商/账号/模型参数与当前一致时直接返回，防止连点重复杀进程与刷屏注记。
+    if prev.provider == params.provider
+        && prev.account_id == account_id
+        && prev.model == model
+        && prev.effort == effort
+        && prev.fast == params.fast
+        && prev.thinking == thinking
+    {
+        return Ok(prev);
+    }
+
     // 停掉旧常驻驱动，准备切到新厂商/账号
     live.force_stop().await;
 
@@ -147,6 +193,8 @@ pub(super) async fn switch_agent(
     let updated = {
         let mut state = live.inner.lock().await;
         state.pending_handoff = pending_prompt;
+        state.in_flight_handoff = None;
+        state.handoff_checked = true;
         state.session.provider = params.provider;
         state.session.account_id = account_id.clone();
         state.session.model = model.clone();

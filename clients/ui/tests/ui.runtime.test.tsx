@@ -1,6 +1,6 @@
 // 前端核心视图与状态机运行时测试：用 React 19 + jsdom 真实挂载组件，杜绝白屏死循环、跨端文案错位与富文本回归。
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   BridgeCapabilities,
@@ -23,6 +23,7 @@ import { LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
+import { TurnView } from "../src/views/chat/TurnView";
 
 const SAMPLE_HUB: HubEntry = {
   hubId: "hub-1",
@@ -486,6 +487,7 @@ describe("核心页面与状态机运行时防回归", () => {
             state: "done",
             error: null,
             retry: null,
+            provider: "cursor",
             model: "claude-4",
             usage: {
               input_tokens: 16200,
@@ -495,13 +497,89 @@ describe("核心页面与状态机运行时防回归", () => {
               cache_creation_tokens: 900,
             },
             parts: [{ kind: "text", text: "ok" }],
+            genMs: 2000,
+            genEstTokens: 0,
+            lastStreamAt: null,
+            streamSamples: [],
           }}
         />,
       );
       expect(container.textContent).toContain("16.2k 输入（含 12.8k 缓存）· 820 输出");
+      expect(container.textContent).toContain("410 tok/s");
       expect(container.querySelector('[title*="缓存写入 900"]')).toBeTruthy();
     } finally {
       stop();
+    }
+  });
+
+  it("连续工具调用自动聚合折叠（有失败则展开），流式生成按活跃耗时计算 tok/s", () => {
+    const tl = foldEvents([
+      { seq: 1, ts: 1000, session_id: "s1", event: { type: "turn_started", turn_id: "t1" } },
+      { seq: 2, ts: 1200, session_id: "s1", event: { type: "thinking_delta", text: "分析代码" } },
+      {
+        seq: 3,
+        ts: 1500,
+        session_id: "s1",
+        event: { type: "tool_started", call_id: "c1", name: "read", input_summary: "a.ts" },
+      },
+      {
+        seq: 4,
+        ts: 6500,
+        session_id: "s1",
+        event: { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" },
+      },
+      {
+        seq: 5,
+        ts: 6600,
+        session_id: "s1",
+        event: { type: "tool_started", call_id: "c2", name: "bash", input_summary: "ls" },
+      },
+      {
+        seq: 6,
+        ts: 6800,
+        session_id: "s1",
+        event: { type: "tool_finished", call_id: "c2", ok: true, output_summary: "ok" },
+      },
+      { seq: 7, ts: 7000, session_id: "s1", event: { type: "text_delta", text: "第一段输出内容测试" } },
+      { seq: 8, ts: 8000, session_id: "s1", event: { type: "text_delta", text: "第二段输出内容测试" } },
+      {
+        seq: 9,
+        ts: 8100,
+        session_id: "s1",
+        event: {
+          type: "turn_finished",
+          turn_id: "t1",
+          ok: true,
+          interrupted: false,
+          error: null,
+          duration_ms: 7100,
+          wait_ms: 0,
+          model: "claude-4",
+          provider: "cursor",
+          account_id: null,
+          usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+            total_tokens: 150,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+          },
+        },
+      },
+    ]);
+    const turn = tl.entries[0];
+    expect(turn?.kind).toBe("turn");
+    if (turn?.kind === "turn") {
+      // 工具执行耗时（5s）未计入活跃生成耗时 genMs（1000ms）
+      expect(turn.genMs).toBe(1000);
+      const { container } = render(<TurnView sessionId="s1" turn={turn} isLast />);
+      expect(container.textContent).toContain("已执行 2 项操作");
+      expect(container.textContent).toContain("读取 ×1 · 终端 ×1");
+      expect(container.textContent).toContain("50 tok/s");
+      // 默认折叠，点击展开全部工具
+      expect(container.textContent).not.toContain("a.ts");
+      fireEvent.click(screen.getByRole("button", { name: /已执行 2 项操作/ }));
+      expect(container.textContent).toContain("a.ts");
     }
   });
 });

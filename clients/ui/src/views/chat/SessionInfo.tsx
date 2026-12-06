@@ -149,13 +149,11 @@ export function SessionInfo(props: { session: Session }) {
       <Row label="账号">
         {VENDOR_NAME[session.provider]} · {accountLabel}
       </Row>
-      <Row label="模型">
+      <Row
+        label="模型"
+        title={modelParams(session.model, session.effort, session.fast, session.thinking)}
+      >
         {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
-      </Row>
-      <Row label="参数">
-        <span className={styles.mono}>
-          {modelParams(session.model, session.effort, session.fast, session.thinking)}
-        </span>
       </Row>
       <Row label="代理">{proxySummary}</Row>
       <div className={styles.ur}>

@@ -52,6 +52,7 @@ impl ClaudeSession {
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),
             effort: Mutex::new(spec.effort),
+            applied_effort: Mutex::new(None),
             permission: Mutex::new(spec.permission),
             channel: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),

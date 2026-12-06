@@ -190,3 +190,24 @@ export function modelParams(
     .filter(Boolean)
     .join(" · ");
 }
+
+const CJK_CHAR_RE = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+
+/** 流式吐字阶段的轻量 token 估算（中文约 1.5 字/tok，其余字符约 4 字符/tok）。 */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    if (CJK_CHAR_RE.test(ch)) cjk += 1;
+    else other += 1;
+  }
+  return cjk / 1.5 + other / 4;
+}
+
+/** 格式化生成速率：「~58 tok/s」（流式估算）或「62 tok/s」（驱动精确上报）。 */
+export function formatTokRate(rate: number, estimated: boolean): string {
+  const prefix = estimated ? "~" : "";
+  const num = rate >= 10 ? String(Math.round(rate)) : rate.toFixed(1);
+  return `${prefix}${num} tok/s`;
+}

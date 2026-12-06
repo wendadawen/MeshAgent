@@ -354,6 +354,11 @@ async fn on_turn_finished(
         let mut state = live.inner.lock().await;
         state.pending.clear();
         state.pending_questions.clear();
+        if ok {
+            state.in_flight_handoff = None;
+        } else if let Some(ctx) = state.in_flight_handoff.take() {
+            state.pending_handoff.get_or_insert(ctx);
+        }
         let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
         let (duration_ms, wait_ms) = state.take_turn_timing();
         let hold = state.hold_queue;
@@ -431,6 +436,9 @@ async fn on_driver_closed(
         } else {
             state.pending.clear();
             state.pending_questions.clear();
+            if let Some(ctx) = state.in_flight_handoff.take() {
+                state.pending_handoff.get_or_insert(ctx);
+            }
             let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
             let (duration_ms, wait_ms) = state.take_turn_timing();
             state.session.status = SessionStatus::Error;

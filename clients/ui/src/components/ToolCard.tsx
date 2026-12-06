@@ -82,6 +82,92 @@ export function ToolCard(props: {
   );
 }
 
+export interface ToolGroupItem {
+  id: string;
+  name: string;
+  input: string;
+  output: string | null;
+  ok: boolean | null;
+  duration: string | null;
+}
+
+/** 连续多条工具调用自动聚合卡片：已完成且无失败时默认折叠为一行摘要，运行中仅显露最近两条，有失败则保持展开。 */
+export function ToolGroup(props: {
+  items: ToolGroupItem[];
+  totalDuration: string | null;
+  live: boolean;
+}) {
+  const { items, live } = props;
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+
+  const runningCount = items.filter((item) => item.ok === null).length;
+  const failedCount = items.filter((item) => item.ok === false).length;
+  const doneCount = items.length - runningCount;
+
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const label = kindOf(item.name).label;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const breakdown = [...counts.entries()].map(([label, n]) => `${label} ×${n}`).join(" · ");
+
+  const expanded = manualOpen !== null ? manualOpen : failedCount > 0;
+  const preview = !expanded && (runningCount > 0 || live) ? items.slice(-2) : [];
+  const visible = expanded ? items : preview;
+
+  const status =
+    runningCount > 0 ? (
+      <Icon name="spin" size={14} spin className={styles.run} />
+    ) : failedCount > 0 ? (
+      <Icon name="x" size={14} className={styles.err} />
+    ) : (
+      <Icon name="check" size={14} className={styles.ok} />
+    );
+
+  const title =
+    runningCount > 0
+      ? `执行中 · 已完成 ${doneCount}/${items.length} 项`
+      : failedCount > 0
+        ? `已执行 ${items.length} 项（${failedCount} 项失败）`
+        : `已执行 ${items.length} 项操作`;
+
+  return (
+    <div className={expanded ? `${styles.group} ${styles.open}` : styles.group}>
+      <button
+        type="button"
+        className={styles.head}
+        aria-expanded={expanded}
+        onClick={() => setManualOpen(!expanded)}
+      >
+        {status}
+        <span className={styles.kind}>{title}</span>
+        <span className={styles.summary}>{breakdown}</span>
+        {props.totalDuration ? <span className={styles.dur}>{props.totalDuration}</span> : null}
+        <Icon name="chevR" size={13} className={styles.chev} />
+      </button>
+      {visible.length > 0 ? (
+        <div className={styles.groupBody}>
+          {!expanded && items.length > visible.length ? (
+            <button type="button" className={styles.groupHint} onClick={() => setManualOpen(true)}>
+              已折叠前 {items.length - visible.length} 项，点击展开全部
+            </button>
+          ) : null}
+          {visible.map((item) => (
+            <ToolCard
+              key={item.id}
+              name={item.name}
+              input={item.input}
+              output={item.output}
+              ok={item.ok}
+              duration={item.duration}
+            />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** diff 增删行与 ok / passed / FAILED / error 关键词着色。 */
 function colorize(text: string): ReactNode[] {
   return text.split("\n").flatMap((line, i) => {

@@ -5,6 +5,7 @@ import type {
   DecisionActor,
   ErrorPayload,
   ImageAttachment,
+  ProviderKind,
   QuestionOption,
   TurnUsage,
 } from "../protocol";
@@ -83,6 +84,11 @@ export type Part =
 
 export type TurnState = "live" | "done" | "stopped" | "error";
 
+export interface StreamSample {
+  ts: number;
+  tokens: number;
+}
+
 export interface TurnEntry {
   kind: "turn";
   key: string;
@@ -93,17 +99,33 @@ export interface TurnEntry {
   finishedAt: number | null;
   durationMs: number;
   waitMs: number;
+  provider: ProviderKind | null;
   model: string | null;
   usage: TurnUsage | null;
   retry: { text: string; images: ImageAttachment[] } | null;
   /** 压缩上下文的回合（没有对应的用户消息），记录开始时的上下文用量。 */
   compactFrom: number | null;
+  /** 累计活跃吐字耗时（毫秒，剔除工具执行与等待人工空窗）。 */
+  genMs: number;
+  /** 累计流式估算输出 token 数（按中英文混合规则统计思考与正文增量）。 */
+  genEstTokens: number;
+  /** 最近一次收到流式吐字增量块的时间戳（用于累计活跃吐字耗时）。 */
+  lastStreamAt: number | null;
+  /** 最近 2.5 秒的滑动窗口吐字样本（用于实时 `~tok/s` 速度显示）。 */
+  streamSamples: StreamSample[];
+}
+
+export interface SwitchNoteMeta {
+  provider: ProviderKind;
+  model: string;
+  handoffPath: string | null;
+  hasContext: boolean;
 }
 
 export type Entry =
   | { kind: "user"; key: string; ts: number; text: string; images: ImageAttachment[] }
   | TurnEntry
-  | { kind: "note"; key: string; ts: number; text: string }
+  | { kind: "note"; key: string; ts: number; text: string; switched?: SwitchNoteMeta }
   | { kind: "error"; key: string; ts: number; error: ErrorPayload };
 
 export interface Timeline {

@@ -1,8 +1,13 @@
 // 把 Hub 事件增量折叠为对话条目：每个事件只替换受影响的那一条，已完成的回合保持引用不变。
 
 import type { Event, EventEnvelope } from "../protocol";
-import { tokens, VENDOR_NAME } from "./format";
+import { estimateTokens, tokens, VENDOR_NAME } from "./format";
 import type { Entry, Part, Timeline, TurnEntry } from "./types";
+
+/** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
+const STREAM_GAP_MAX_MS = 2000;
+/** 流式实时速度滑动窗口长度（毫秒）。 */
+const SPEED_WINDOW_MS = 2500;
 
 export const EMPTY_TIMELINE: Timeline = {
   entries: [],
@@ -72,23 +77,27 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return { ...push(c, newTurn(c, env)), open: c.entries.length, userPending: false };
     }
     case "thinking_delta":
-      return withOpen(t, env, (parts) => appendText(parts, "think", ev.text, env.seq));
+      return withOpenStream(t, env, "think", ev.text);
     case "text_delta":
-      return withOpen(t, env, (parts) => appendText(parts, "text", ev.text, env.seq));
+      return withOpenStream(t, env, "text", ev.text);
     case "tool_started":
-      return withOpen(t, env, (parts) => [
-        ...parts,
-        {
-          kind: "tool",
-          id: ev.call_id,
-          name: ev.name,
-          input: ev.input_summary,
-          output: null,
-          ok: null,
-          startedAt: env.ts,
-          durationMs: null,
-        },
-      ]);
+      return withOpenTurn(t, env, (turn) => ({
+        ...turn,
+        lastStreamAt: null,
+        parts: [
+          ...turn.parts,
+          {
+            kind: "tool",
+            id: ev.call_id,
+            name: ev.name,
+            input: ev.input_summary,
+            output: null,
+            ok: null,
+            startedAt: env.ts,
+            durationMs: null,
+          },
+        ],
+      }));
     case "tool_finished":
       return withOpen(t, env, (parts) =>
         parts.map((p) =>
@@ -103,21 +112,25 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         ),
       );
     case "approval_requested":
-      return withOpen(t, env, (parts) => [
-        ...parts,
-        {
-          kind: "approval",
-          id: ev.request.id,
-          ts: env.ts,
-          tool: ev.request.tool_name,
-          command: ev.request.summary,
-          reason: ev.request.detail,
-          decision: null,
-          by: "human",
-          resolvedAt: null,
-          cancelled: false,
-        },
-      ]);
+      return withOpenTurn(t, env, (turn) => ({
+        ...turn,
+        lastStreamAt: null,
+        parts: [
+          ...turn.parts,
+          {
+            kind: "approval",
+            id: ev.request.id,
+            ts: env.ts,
+            tool: ev.request.tool_name,
+            command: ev.request.summary,
+            reason: ev.request.detail,
+            decision: null,
+            by: "human",
+            resolvedAt: null,
+            cancelled: false,
+          },
+        ],
+      }));
     case "approval_resolved":
       return resolvePart(t, ev.approval_id, (p) =>
         p.kind === "approval"
@@ -125,20 +138,24 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           : p,
       );
     case "question_requested":
-      return withOpen(t, env, (parts) => [
-        ...parts,
-        {
-          kind: "question",
-          id: ev.request.id,
-          ts: env.ts,
-          prompt: ev.request.prompt,
-          options: ev.request.options,
-          answer: null,
-          by: "human",
-          resolvedAt: null,
-          cancelled: false,
-        },
-      ]);
+      return withOpenTurn(t, env, (turn) => ({
+        ...turn,
+        lastStreamAt: null,
+        parts: [
+          ...turn.parts,
+          {
+            kind: "question",
+            id: ev.request.id,
+            ts: env.ts,
+            prompt: ev.request.prompt,
+            options: ev.request.options,
+            answer: null,
+            by: "human",
+            resolvedAt: null,
+            cancelled: false,
+          },
+        ],
+      }));
     case "question_resolved":
       return resolvePart(t, ev.question_id, (p) =>
         p.kind === "question"
@@ -159,14 +176,29 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       };
     case "agent_switched": {
       const c = closeOpen(t);
+      const hasContext =
+        Boolean(ev.handoff_path) || c.entries.some((e) => e.kind === "user" || e.kind === "turn");
       const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
-      const suffix = ev.handoff_path ? "（超长历史已生成 handoff.md）" : "（已延续上下文）";
-      return push(c, {
-        kind: "note",
-        key: `sw${env.seq}`,
-        ts: env.ts,
-        text: `已切换至 ${target}${suffix}`,
-      });
+      const suffix = ev.handoff_path
+        ? "（超长历史已生成 handoff.md）"
+        : hasContext
+          ? "（已延续上下文）"
+          : "";
+      return {
+        ...push(c, {
+          kind: "note",
+          key: `sw${env.seq}`,
+          ts: env.ts,
+          text: `已切换至 ${target}${suffix}`,
+          switched: {
+            provider: ev.to_provider,
+            model: ev.to_model,
+            handoffPath: ev.handoff_path ?? null,
+            hasContext,
+          },
+        }),
+        context: null,
+      };
     }
     default:
       return t;
@@ -204,23 +236,62 @@ function newTurn(t: Timeline, env: EventEnvelope): TurnEntry {
     finishedAt: null,
     durationMs: 0,
     waitMs: 0,
+    provider: null,
     model: null,
     usage: null,
     retry: t.userPending ? t.lastUser : null,
     // 仅当当前时间线已有前置上下文且非用户提问触发时视为压缩回合，绝不把分页首页误吞为压缩注记。
     compactFrom: !t.userPending && t.entries.length > 0 && t.context !== null ? t.context : null,
+    genMs: 0,
+    genEstTokens: 0,
+    lastStreamAt: null,
+    streamSamples: [],
   };
 }
 
-/** 对当前回合的片段做修改；回合尚未开始（如断线补齐从中途开始）时补建一个。 */
-function withOpen(t: Timeline, env: EventEnvelope, update: (parts: Part[]) => Part[]): Timeline {
+/** 对当前回合做整体更新；回合尚未开始（如断线补齐从中途开始）时补建一个。 */
+function withOpenTurn(
+  t: Timeline,
+  env: EventEnvelope,
+  update: (turn: TurnEntry) => TurnEntry,
+): Timeline {
   let base = t;
   let turn = openTurn(base);
   if (!turn) {
     turn = { ...newTurn(base, env), compactFrom: null };
     base = { ...push(base, turn), open: base.entries.length, userPending: false };
   }
-  return replaceAt(base, base.open ?? 0, { ...turn, parts: update(turn.parts) });
+  return replaceAt(base, base.open ?? 0, update(turn));
+}
+
+/** 对当前回合的片段做修改。 */
+function withOpen(t: Timeline, env: EventEnvelope, update: (parts: Part[]) => Part[]): Timeline {
+  return withOpenTurn(t, env, (turn) => ({ ...turn, parts: update(turn.parts) }));
+}
+
+/** 追加思考或正文增量，并同步累计活跃吐字耗时与 2.5s 滑动窗口估算 token 样本。 */
+function withOpenStream(
+  t: Timeline,
+  env: EventEnvelope,
+  kind: "think" | "text",
+  text: string,
+): Timeline {
+  return withOpenTurn(t, env, (turn) => {
+    const est = estimateTokens(text);
+    const deltaMs = turn.lastStreamAt !== null ? Math.max(0, env.ts - turn.lastStreamAt) : 0;
+    const addMs = deltaMs > 0 && deltaMs <= STREAM_GAP_MAX_MS ? deltaMs : 0;
+    const cutoff = env.ts - SPEED_WINDOW_MS;
+    const samples = turn.streamSamples.filter((s) => s.ts >= cutoff);
+    if (est > 0) samples.push({ ts: env.ts, tokens: est });
+    return {
+      ...turn,
+      parts: appendText(turn.parts, kind, text, env.seq),
+      genMs: turn.genMs + addMs,
+      genEstTokens: turn.genEstTokens + est,
+      lastStreamAt: env.ts,
+      streamSamples: samples,
+    };
+  });
 }
 
 function appendText(parts: Part[], kind: "think" | "text", text: string, seq: number): Part[] {
@@ -299,8 +370,11 @@ function finishTurn(
     finishedAt: env.ts,
     durationMs: ev.duration_ms ?? 0,
     waitMs: ev.wait_ms ?? 0,
+    provider: ev.provider ?? null,
     model: ev.model ?? null,
     usage: ev.usage ?? null,
+    lastStreamAt: null,
+    streamSamples: [],
   };
   return { ...replaceAt(t, t.open, finished), open: null };
 }

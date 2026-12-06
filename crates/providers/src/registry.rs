@@ -50,6 +50,33 @@ impl ProviderRegistry {
         self.order.clone()
     }
 
+    /// 探测单个已注册厂商的可用性与模型列表（优先复用 60 秒有效缓存，避免建会话/切 Agent 每次阻塞起 CLI）。
+    pub async fn probe_one(&self, kind: ProviderKind) -> Option<ProviderInfo> {
+        {
+            let guard = self.cache.lock().await;
+            if let Some(entry) = guard.get(&kind)
+                && entry.at.elapsed() < PROBE_CACHE_TTL
+            {
+                return Some(entry.info.clone());
+            }
+        }
+        let driver = self.drivers.get(&kind).cloned()?;
+        let info = driver.probe().await;
+        let mut guard = self.cache.lock().await;
+        if info.available && !info.models.is_empty() {
+            guard.insert(
+                kind,
+                CachedProbe {
+                    at: Instant::now(),
+                    info: info.clone(),
+                },
+            );
+        } else {
+            guard.remove(&kind);
+        }
+        Some(info)
+    }
+
     /// 并发探测全部已注册厂商的可用性与模型列表（命中 60 秒有效缓存时直接复用）。
     pub async fn probe_all(&self) -> Vec<ProviderInfo> {
         self.probe_with_policy(false).await.0
@@ -205,6 +232,14 @@ mod tests {
         // 模型非空后命中缓存
         let third = reg.probe_all().await;
         assert_eq!(third[0].version.as_deref(), Some("v2"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // probe_one 与 probe_all 共享同一份缓存
+        let single = reg.probe_one(ProviderKind::Cursor).await;
+        assert_eq!(
+            single.as_ref().and_then(|p| p.version.as_deref()),
+            Some("v2")
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // refresh_all 跳过缓存并感知变化

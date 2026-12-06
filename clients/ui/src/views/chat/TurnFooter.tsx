@@ -4,18 +4,53 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine } from "../../state/errors";
-import { describeModel, duration, fullTime, relAgo, tick, tokens } from "../../state/format";
+import {
+  describeModel,
+  duration,
+  formatTokRate,
+  fullTime,
+  relAgo,
+  tick,
+  tokens,
+} from "../../state/format";
 import { useModels, useSession } from "../../state/selectors";
 import type { TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import styles from "./Flow.module.css";
 
+function liveTokRate(turn: TurnEntry, now: number): string | null {
+  const samples = turn.streamSamples;
+  const last = samples[samples.length - 1];
+  const first = samples[0];
+  if (!first || !last || now - last.ts > 3000) return null;
+  const sum = samples.reduce((acc, s) => acc + s.tokens, 0);
+  if (sum < 2) return null;
+  const spanMs = Math.max(400, last.ts - first.ts, now - first.ts);
+  const rate = sum / (spanMs / 1000);
+  return rate > 0.2 ? formatTokRate(rate, true) : null;
+}
+
+function finishedTokRate(turn: TurnEntry): string | null {
+  if (turn.usage && turn.usage.output_tokens > 0) {
+    const activeMs = turn.genMs >= 300 ? turn.genMs : turn.durationMs >= 300 ? turn.durationMs : 0;
+    if (activeMs <= 0) return null;
+    const rate = turn.usage.output_tokens / (activeMs / 1000);
+    return rate > 0.2 ? formatTokRate(rate, false) : null;
+  }
+  if (turn.genEstTokens >= 4 && turn.genMs >= 400) {
+    const rate = turn.genEstTokens / (turn.genMs / 1000);
+    return rate > 0.2 ? formatTokRate(rate, true) : null;
+  }
+  return null;
+}
+
 export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: boolean }) {
   const { turn } = props;
   const live = turn.state === "live";
   const now = useNow(live ? 1000 : 20_000);
-  const models = useModels(useSession(props.sessionId)?.provider);
+  const sessionProvider = useSession(props.sessionId)?.provider;
+  const models = useModels(turn.provider ?? sessionProvider);
 
   if (live) {
     const waiting = turn.parts.find(
@@ -41,11 +76,13 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
           : ms,
       0,
     );
+    const liveRate = liveTokRate(turn, now);
     return (
       <div className={`${styles.foot} ${styles.footLive}`}>
         <span>
           <Icon name="spin" size={12} spin className={styles.run} />
           进行中 {tick(now - turn.ts - waited)}
+          {liveRate ? ` · ${liveRate}` : ""}
         </span>
       </div>
     );
@@ -87,10 +124,12 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
       </div>
     );
   }
+  const finRate = finishedTokRate(turn);
   return (
     <div className={styles.foot}>
       <span title={fullTime(fin)}>完成于 {relAgo(fin, now)}</span>
       <span>用时 {duration(turn.durationMs)}</span>
+      {finRate ? <span>{finRate}</span> : null}
       {turn.waitMs > 1000 ? <span className={styles.x}>等待你 {duration(turn.waitMs)}</span> : null}
       {turn.usage ? (
         <span

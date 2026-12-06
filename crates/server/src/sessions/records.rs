@@ -44,12 +44,16 @@ impl SessionManager {
         {
             return Err(SessionError::PathNotFound(dir.clone()));
         }
-        let driver = self.engine.providers.get(params.provider).ok_or_else(|| {
-            SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
-        })?;
+        let probe = self
+            .engine
+            .providers
+            .probe_one(params.provider)
+            .await
+            .ok_or_else(|| {
+                SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
+            })?;
         let account_id =
             validate_account_binding(&self.engine, params.provider, params.account_id).await?;
-        let probe = driver.probe().await;
         let model_explicit = params
             .model
             .as_deref()
