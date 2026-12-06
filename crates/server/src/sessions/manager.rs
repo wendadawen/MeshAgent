@@ -10,11 +10,12 @@ use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, Event, EventEnvelope, ImageAttachment,
     PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus,
 };
-use mesh_providers::ProviderRegistry;
+use mesh_providers::{EgressResolver, LocalEgressResolver, ProviderRegistry};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::handoff::{self, SwitchAgentParams};
 use crate::sessions::live::{self, LiveSession, is_busy, normalize_restarted, provider_err};
 use crate::sessions::records::CreateParams;
 use crate::sessions::turn::{begin_turn, enqueue};
@@ -43,10 +44,25 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(store: Arc<dyn Store>, providers: Arc<ProviderRegistry>, data_dir: PathBuf) -> Self {
+        Self::with_egress(
+            store,
+            providers,
+            Arc::new(LocalEgressResolver::new()),
+            data_dir,
+        )
+    }
+
+    pub fn with_egress(
+        store: Arc<dyn Store>,
+        providers: Arc<ProviderRegistry>,
+        egress: Arc<dyn EgressResolver>,
+        data_dir: PathBuf,
+    ) -> Self {
         let (events, _) = broadcast::channel(2048);
         let engine = Engine {
             store,
             providers,
+            egress,
             events,
             data_dir,
         };
@@ -101,6 +117,7 @@ impl SessionManager {
     pub async fn create_session(
         &self,
         provider: ProviderKind,
+        account_id: Option<String>,
         model: Option<String>,
         effort: Option<String>,
         fast: bool,
@@ -111,6 +128,7 @@ impl SessionManager {
     ) -> Result<Session, SessionError> {
         self.insert_session(CreateParams {
             provider,
+            account_id,
             model,
             effort,
             fast,
@@ -120,6 +138,15 @@ impl SessionManager {
             permission,
         })
         .await
+    }
+
+    /// 会话中途无损切换执行 Agent 或账号（仅空闲/出错态允许）。
+    pub async fn switch_session_agent(
+        &self,
+        params: SwitchAgentParams,
+    ) -> Result<Session, SessionError> {
+        let live = self.live_for(&params.session_id).await?;
+        handoff::switch_agent(&self.engine, &live, params).await
     }
 
     pub async fn list_sessions(

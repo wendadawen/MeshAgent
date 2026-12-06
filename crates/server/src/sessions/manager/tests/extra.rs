@@ -17,6 +17,7 @@ async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
             ProviderKind::Mock,
             None,
             None,
+            None,
             false,
             false,
             Some(dir.to_string_lossy().into_owned()),
@@ -112,6 +113,7 @@ async fn compact_runs_lifecycle_and_rejects_busy() -> Result<(), String> {
             ProviderKind::Mock,
             None,
             None,
+            None,
             false,
             false,
             Some(dir.to_string_lossy().into_owned()),
@@ -161,6 +163,7 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<()
             ProviderKind::Mock,
             None,
             None,
+            None,
             false,
             false,
             cwd.clone(),
@@ -172,6 +175,7 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<()
     let busy_s = manager
         .create_session(
             ProviderKind::Mock,
+            None,
             None,
             None,
             false,
@@ -236,6 +240,7 @@ async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result
     let session = manager
         .create_session(
             ProviderKind::Mock,
+            None,
             None,
             None,
             false,

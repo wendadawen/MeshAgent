@@ -395,6 +395,8 @@ async fn on_turn_finished(
             duration_ms,
             wait_ms,
             model: Some(model_label),
+            provider: Some(session.provider),
+            account_id: session.account_id.clone(),
             usage,
         },
     )
@@ -438,6 +440,8 @@ async fn on_driver_closed(
         duration_ms,
         wait_ms,
         model: Some(format_model_label(&session)),
+        provider: Some(session.provider),
+        account_id: session.account_id.clone(),
         usage: None,
     };
     engine::publish(engine, Some(&session.id), finished).await?;

@@ -228,6 +228,7 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
                 ProviderKind::Mock,
                 None,
                 None,
+                None,
                 false,
                 false,
                 Some("/missing".into()),
@@ -241,6 +242,7 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
         manager
             .create_session(
                 ProviderKind::Codex,
+                None,
                 None,
                 None,
                 false,
@@ -257,6 +259,7 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
     let no_proj = manager
         .create_session(
             ProviderKind::Mock,
+            None,
             None,
             None,
             false,
@@ -306,6 +309,7 @@ async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
             ProviderKind::Mock,
             None,
             None,
+            None,
             false,
             false,
             cwd.clone(),
@@ -334,6 +338,7 @@ async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
     let named = manager
         .create_session(
             ProviderKind::Mock,
+            None,
             None,
             None,
             false,
@@ -371,6 +376,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
     let session = manager
         .create_session(
             ProviderKind::Mock,
+            None,
             Some("fake-model".into()),
             None,
             false,

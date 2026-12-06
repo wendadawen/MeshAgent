@@ -1,5 +1,6 @@
 //! 客户端网络入口层：承接传输连接、鉴权配对、指令分发与实时事件推送。
 
+pub(crate) mod accounts;
 pub mod auth;
 mod errors;
 pub mod router;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_protocol::ServerInfo;
-use mesh_providers::ProviderRegistry;
+use mesh_providers::{EgressResolver, LocalEgressResolver, ProviderRegistry};
 use mesh_transport::{
     LanTransport, Listener, NoiseKeypair, Transport, TransportError, WssTransport,
     detect_lan_addrs, lan_url,
@@ -36,6 +37,8 @@ pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<dyn FileSystem>,
     pub providers: Arc<ProviderRegistry>,
+    pub egress: Arc<dyn EgressResolver>,
+    pub data_dir: PathBuf,
     pub auth: Arc<AuthService>,
     pub store: Arc<dyn Store>,
     pub settings: SettingsService,
@@ -151,10 +154,12 @@ pub async fn serve(
     };
     discovery.write(&current.name).await?;
 
-    let sessions = Arc::new(SessionManager::new(
+    let egress: Arc<dyn EgressResolver> = Arc::new(LocalEgressResolver::new());
+    let sessions = Arc::new(SessionManager::with_egress(
         Arc::clone(&store),
         providers.clone(),
-        data_dir,
+        Arc::clone(&egress),
+        data_dir.clone(),
     ));
     sessions.set_idle_minutes(current.idle_minutes);
     let stop_request = Arc::new(Notify::new());
@@ -162,6 +167,8 @@ pub async fn serve(
         sessions,
         fs,
         providers,
+        egress,
+        data_dir,
         auth: Arc::new(auth),
         store,
         settings,

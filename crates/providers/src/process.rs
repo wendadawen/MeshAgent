@@ -24,6 +24,26 @@ const STRIPPED_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_ENTRYPOINT",
 ];
 
+/// 当账号注入自定义代理或隔离目录时，需要同步清理的宿主机覆盖变量。
+const PROXY_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+const ISOLATED_BASE_KEYS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CURSOR_CONFIG_DIR",
+];
+
 /// 短命令执行输出。
 pub(crate) struct CommandOutput {
     pub success: bool,
@@ -66,6 +86,28 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
 pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)]) {
     for key in STRIPPED_ENV_KEYS {
         cmd.env_remove(key);
+    }
+    let has_proxy_override = extra_env.iter().any(|(k, _)| {
+        matches!(
+            k.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "http_proxy" | "https_proxy"
+        )
+    });
+    if has_proxy_override {
+        for key in PROXY_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+    }
+    let has_isolated_home = extra_env.iter().any(|(k, _)| {
+        matches!(
+            k.as_str(),
+            "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "CURSOR_CONFIG_DIR" | "XDG_CONFIG_HOME"
+        )
+    });
+    if has_isolated_home {
+        for key in ISOLATED_BASE_KEYS {
+            cmd.env_remove(key);
+        }
     }
     if let Some(path) = extended_path() {
         cmd.env("PATH", path);

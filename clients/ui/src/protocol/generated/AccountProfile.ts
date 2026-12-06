@@ -2,11 +2,11 @@
 import type { ProviderKind } from "./ProviderKind";
 
 /**
- * 厂商账号与运行环境配置（第 3 期完善多账号与出口防护）。
+ * 厂商账号与运行环境配置。
  */
 export type AccountProfile = { id: string, provider: ProviderKind, label: string, 
 /**
- * 隔离账号配置目录（避免污染用户本机默认目录）。
+ * 隔离账号配置目录（空表示本机默认登录态）。
  */
 home_dir: string | null, 
 /**
@@ -14,10 +14,14 @@ home_dir: string | null,
  */
 api_base_url: string | null, 
 /**
- * 账号级独立代理地址。
+ * 是否已在 Hub 私有密钥库保存该账号的 API 密钥（仅只读标记，不暴露明文）。
+ */
+has_api_key: boolean, 
+/**
+ * 账号级独立代理地址（如 `socks5://127.0.0.1:7890` 或 `http://...`）。
  */
 proxy_url: string | null, 
 /**
- * 按账号开启防国内直连保护。
+ * 按账号开启防国内直连保护（启动前验非 CN 出口 + 运行期 fail-closed）。
  */
 block_cn_direct: boolean, };

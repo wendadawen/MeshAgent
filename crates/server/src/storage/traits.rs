@@ -64,6 +64,9 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 获取当前最新事件序号（空库返回 0）。
     async fn latest_seq(&self) -> Result<u64, StoreError>;
+    /// 按时间窗口查询回合完成事件（用于多桶额度本地真实统计）。
+    async fn list_turn_events_since(&self, since_ts: i64)
+    -> Result<Vec<EventEnvelope>, StoreError>;
 
     /// 已配对 Link 与凭证管理。
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;
@@ -77,9 +80,16 @@ pub trait Store: Send + Sync {
     async fn update_link_level(&self, link_id: &str, level: LinkLevel) -> Result<bool, StoreError>;
     async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError>;
 
-    /// 账号配置与外部 MCP 配置（第 1 期建表留口，后续阶段直接使用）。
+    /// 账号配置、私有密钥与外部 MCP 配置。
     async fn list_accounts(&self) -> Result<Vec<AccountProfile>, StoreError>;
     async fn save_account(&self, account: &AccountProfile) -> Result<(), StoreError>;
+    async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError>;
+    async fn get_account_secret(&self, account_id: &str) -> Result<Option<String>, StoreError>;
+    async fn set_account_secret(
+        &self,
+        account_id: &str,
+        secret: Option<&str>,
+    ) -> Result<(), StoreError>;
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError>;
     async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError>;
 }
