@@ -356,10 +356,15 @@ export function showHelp() {
       finishedAt: null,
       durationMs: 0,
       waitMs: 0,
+      provider: null,
       model: null,
       usage: null,
       retry: null,
       compactFrom: null,
+      genMs: 0,
+      genEstTokens: 0,
+      lastStreamAt: null,
+      streamSamples: [],
     },
   ];
   useMesh.setState((s) => ({

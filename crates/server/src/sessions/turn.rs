@@ -38,13 +38,15 @@ pub(super) async fn begin_turn(
     let handoff = {
         let mut state = live.inner.lock().await;
         let pending = state.pending_handoff.take();
-        let needs_recover = pending.is_none() && state.session.external_id.is_none();
+        let needs_recover = pending.is_none() && !state.handoff_checked;
         let sid = state.session.id.clone();
         drop(state);
         if pending.is_some() {
             pending
         } else if needs_recover {
-            recover_pending_handoff(engine, &sid).await?
+            let recovered = recover_pending_handoff(engine, &sid).await?;
+            live.inner.lock().await.handoff_checked = true;
+            recovered
         } else {
             None
         }
@@ -58,12 +60,25 @@ pub(super) async fn begin_turn(
         images: images.clone(),
     };
     let (driver, turn_id, session_id, model_label) =
-        reserve_turn(engine, live, Some((text, images))).await?;
+        match reserve_turn(engine, live, Some((text, images))).await {
+            Ok(reserved) => reserved,
+            Err(err) => {
+                if let Some(ctx) = handoff {
+                    live.inner.lock().await.pending_handoff = Some(ctx);
+                }
+                return Err(err);
+            }
+        };
+    // 交接文本挂入 in_flight_handoff，仅在本轮 TurnFinished(ok=true) 时结清；失败或打断时自动回滚。
+    if let Some(ctx) = handoff {
+        live.inner.lock().await.in_flight_handoff = Some(ctx);
+    }
     let outcome = driver.send_turn(input).await;
-    if outcome.is_err()
-        && let Some(ctx) = handoff
-    {
-        live.inner.lock().await.pending_handoff = Some(ctx);
+    if outcome.is_err() {
+        let mut state = live.inner.lock().await;
+        if let Some(ctx) = state.in_flight_handoff.take() {
+            state.pending_handoff.get_or_insert(ctx);
+        }
     }
     finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
 }
@@ -95,6 +110,8 @@ pub(super) async fn reset_context(
         state.queue.clear();
         state.hold_queue = false;
         state.pending_handoff = None;
+        state.in_flight_handoff = None;
+        state.handoff_checked = true;
         state.session.external_id = None;
         state.session.context_used = Some(0);
         state.session.status = SessionStatus::Idle;

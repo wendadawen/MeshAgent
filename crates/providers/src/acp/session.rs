@@ -55,6 +55,7 @@ impl<A: AcpAdapter> AcpSession<A> {
                 fast: spec.fast,
                 thinking: spec.thinking,
             }),
+            known_models: Mutex::new(Vec::new()),
             permission: Mutex::new(spec.permission),
             conn: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),

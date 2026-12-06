@@ -372,3 +372,111 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> Result<(), String>
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_turn()
+-> Result<(), String> {
+    let Harness {
+        manager, log, dir, ..
+    } = harness().await?;
+    let mut rx = manager.subscribe();
+    let session = manager
+        .create_session(
+            ProviderKind::Mock,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(dir.to_string_lossy().into_owned()),
+            Some("切号回滚测试".into()),
+            Some(PermissionMode::Auto),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+
+    manager
+        .send_message(&session.id, "原始需求：请实现交接保护", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
+
+    // 切到不同模型：写入一次 AgentSwitched
+    let params = crate::sessions::SwitchAgentParams {
+        session_id: session.id.clone(),
+        provider: ProviderKind::Mock,
+        account_id: None,
+        model: Some("mock-fast".into()),
+        effort: None,
+        fast: false,
+        thinking: false,
+    };
+    manager
+        .switch_session_agent(params)
+        .await
+        .map_err(|err| err.to_string())?;
+    // 重复切到完全相同的目标：幂等短路，不再追加第二次 AgentSwitched
+    manager
+        .switch_session_agent(crate::sessions::SwitchAgentParams {
+            session_id: session.id.clone(),
+            provider: ProviderKind::Mock,
+            account_id: None,
+            model: Some("mock-fast".into()),
+            effort: None,
+            fast: false,
+            thinking: false,
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let detail = manager
+        .get_session_detail(&session.id, None, Some(100))
+        .await
+        .map_err(|err| err.to_string())?;
+    let switch_count = detail
+        .events
+        .iter()
+        .filter(|e| matches!(e.event, Event::AgentSwitched { .. }))
+        .count();
+    assert_eq!(switch_count, 1);
+
+    // 切换后的首轮执行失败：即使驱动已回传 external_id，交接上下文仍必须回滚保留
+    manager
+        .send_message(&session.id, "[FAIL] 首轮异常", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::TurnFinished { ok: false, .. })
+    })
+    .await?;
+
+    // 重试发送：必须仍然携带 [会话交接上下文] 与「原始需求」
+    manager
+        .send_message(&session.id, "重试继续", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+
+    // 交接成功后的下一轮：不再重复附带交接上下文
+    manager
+        .send_message(&session.id, "后续正常对话", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+
+    let sent = log.lock().await.clone();
+    assert!(sent.len() >= 4);
+    assert!(sent[2].contains("[会话交接上下文]"));
+    assert!(sent[2].contains("原始需求：请实现交接保护"));
+    assert!(!sent[3].contains("[会话交接上下文]"));
+
+    manager.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

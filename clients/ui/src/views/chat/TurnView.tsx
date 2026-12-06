@@ -4,15 +4,51 @@ import { memo, useEffect, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
-import { ToolCard } from "../../components/ToolCard";
+import { ToolCard, ToolGroup } from "../../components/ToolCard";
 import { answer, decide } from "../../state/actions";
 import { openExternalUrl } from "../../state/connection";
 import { toolDuration } from "../../state/format";
-import type { Part, TurnEntry } from "../../state/types";
+import type { Part, ToolPart, TurnEntry } from "../../state/types";
 import { writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { TurnFooter } from "./TurnFooter";
 import styles from "./Flow.module.css";
+
+type RenderBlock =
+  | { kind: "part"; part: Part; isTail: boolean }
+  | { kind: "tool_group"; key: string; items: ToolPart[]; isTail: boolean };
+
+/** 将相邻且数量 ≥ 2 的连续工具调用聚合成一组，保留与思考/正文/审批的精确交错顺序。 */
+function groupParts(parts: Part[]): RenderBlock[] {
+  const blocks: RenderBlock[] = [];
+  const lastIndex = parts.length - 1;
+  let i = 0;
+  while (i < parts.length) {
+    const current = parts[i];
+    if (!current) break;
+    if (current.kind !== "tool") {
+      blocks.push({ kind: "part", part: current, isTail: i === lastIndex });
+      i += 1;
+      continue;
+    }
+    const batch: ToolPart[] = [current];
+    let j = i + 1;
+    while (j < parts.length) {
+      const next = parts[j];
+      if (!next || next.kind !== "tool") break;
+      batch.push(next);
+      j += 1;
+    }
+    const isTail = j - 1 === lastIndex;
+    if (batch.length === 1) {
+      blocks.push({ kind: "part", part: current, isTail });
+    } else {
+      blocks.push({ kind: "tool_group", key: `tg:${current.id}`, items: batch, isTail });
+    }
+    i = j;
+  }
+  return blocks;
+}
 
 export const TurnView = memo(function TurnView(props: {
   sessionId: string;
@@ -21,7 +57,7 @@ export const TurnView = memo(function TurnView(props: {
 }) {
   const { turn } = props;
   const live = turn.state === "live";
-  const last = turn.parts.length - 1;
+  const blocks = groupParts(turn.parts);
   return (
     <article className={styles.turn}>
       {turn.parts.length === 0 && live ? (
@@ -34,9 +70,34 @@ export const TurnView = memo(function TurnView(props: {
           等待回复…
         </div>
       ) : null}
-      {turn.parts.map((part, i) => (
-        <PartView key={part.id} sessionId={props.sessionId} part={part} live={live && i === last} />
-      ))}
+      {blocks.map((block) =>
+        block.kind === "tool_group" ? (
+          <ToolGroup
+            key={block.key}
+            live={live && block.isTail}
+            totalDuration={
+              block.items.some((item) => item.durationMs !== null)
+                ? toolDuration(block.items.reduce((sum, item) => sum + (item.durationMs ?? 0), 0))
+                : null
+            }
+            items={block.items.map((item) => ({
+              id: item.id,
+              name: item.name,
+              input: item.input,
+              output: item.output,
+              ok: item.ok,
+              duration: item.durationMs === null ? null : toolDuration(item.durationMs),
+            }))}
+          />
+        ) : (
+          <PartView
+            key={block.part.id}
+            sessionId={props.sessionId}
+            part={block.part}
+            live={live && block.isTail}
+          />
+        ),
+      )}
       <TurnFooter sessionId={props.sessionId} turn={turn} isLast={props.isLast} />
     </article>
   );
@@ -109,7 +170,7 @@ function Thinking(props: { text: string; live: boolean }) {
     return (
       <div>
         <div className={styles.thinkHead}>
-          <Icon name="spark" size={14} />
+          <Icon name="spark" size={14} className={styles.thinkSpin} />
           <span className={styles.shimmer}>思考中…</span>
         </div>
         <div className={`${styles.thinkBody} ${styles.thinkLive}`} ref={box}>

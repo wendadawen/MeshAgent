@@ -43,6 +43,8 @@ pub(super) struct ClaudeState {
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
     pub effort: Mutex<Option<String>>,
+    /// 当前存活进程实际启动时使用的 `--effort`，用于检测运行中修改强度后在下一轮自动重启生效。
+    pub applied_effort: Mutex<Option<String>>,
     pub permission: Mutex<PermissionMode>,
     pub channel: Mutex<Option<Arc<NdjsonChannel>>>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -61,15 +63,20 @@ impl ClaudeState {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
+        let desired_effort = self.effort.lock().await.clone();
         if let Some(existing) = guard.as_ref()
             && !existing.is_closed()
         {
-            return Ok(Arc::clone(existing));
+            if *self.applied_effort.lock().await == desired_effort {
+                return Ok(Arc::clone(existing));
+            }
+            if let Some(old) = guard.take() {
+                old.shutdown().await;
+            }
         }
 
         let saved_id = self.external_id.lock().await.clone();
         let desired_model = self.model.lock().await.clone();
-        let desired_effort = self.effort.lock().await.clone();
         let desired_perm = *self.permission.lock().await;
         let args = build_claude_args(
             saved_id.as_deref(),
@@ -90,6 +97,7 @@ impl ClaudeState {
             return Err(err);
         }
 
+        *self.applied_effort.lock().await = desired_effort;
         *guard = Some(Arc::clone(&channel));
         let _ = self
             .events

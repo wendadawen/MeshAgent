@@ -15,7 +15,7 @@ import {
   VENDOR_NAME,
 } from "../../state/format";
 import { useAccountLabel, useModels, useTimeline } from "../../state/selectors";
-import type { Entry, ModelInfo, Session } from "../../state/types";
+import type { Entry, ModelInfo, Session, SwitchNoteMeta } from "../../state/types";
 import { copyText, fillComposer, openLightbox } from "../../state/ui";
 import { useNow } from "../hooks";
 import { TurnView } from "./TurnView";
@@ -109,11 +109,28 @@ const EntryView = memo(function EntryView(props: {
     case "turn":
       return <TurnView sessionId={props.sessionId} turn={entry} isLast={props.isLast} />;
     case "note":
-      return <div className={styles.note}>{entry.text}</div>;
+      return <NoteRow text={entry.text} switched={entry.switched} />;
     case "error":
       return <div className={styles.error}>{errorLine(entry.error)}</div>;
   }
 });
+
+function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
+  const models = useModels(props.switched?.provider);
+  const suffix = props.switched?.handoffPath
+    ? "（超长历史已生成 handoff.md）"
+    : props.switched?.hasContext
+      ? "（已延续上下文）"
+      : "";
+  const label = props.switched
+    ? `已切换至 ${VENDOR_NAME[props.switched.provider]} · ${modelLabel(models, props.switched.model, null, false)}${suffix}`
+    : props.text;
+  return (
+    <div className={styles.note}>
+      <span className={styles.noteText}>{label}</span>
+    </div>
+  );
+}
 
 function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
   const { session } = props;

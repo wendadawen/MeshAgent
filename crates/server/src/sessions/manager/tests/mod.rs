@@ -48,6 +48,15 @@ impl DriverSession for FakeSession {
             });
             return Ok(());
         }
+        if text.contains("[FAIL]") {
+            let _ = self.tx.send(DriverEvent::TurnFinished {
+                ok: false,
+                interrupted: false,
+                error: Some(mesh_protocol::ErrorCode::TurnFailed.into()),
+                usage: None,
+            });
+            return Ok(());
+        }
         let _ = self.tx.send(DriverEvent::TextDelta {
             text: format!("echo:{text}"),
         });

@@ -44,6 +44,10 @@ pub(super) struct LiveState {
     pub driver_started_at: Option<i64>,
     /// 中途切换 Agent/账号后尚未注入首轮的上下文交接文本。
     pub pending_handoff: Option<String>,
+    /// 本轮正在随首条消息发送的交接文本：仅在本轮 `TurnFinished { ok: true }` 后结清，失败/打断则回滚。
+    pub in_flight_handoff: Option<String>,
+    /// 启动/重启后是否已校验过持久化事件流中的未完成交接（避免依赖 `external_id.is_none()` 误跳过）。
+    pub handoff_checked: bool,
 }
 
 impl LiveState {
@@ -117,6 +121,8 @@ impl LiveSession {
                 last_active_at,
                 driver_started_at: None,
                 pending_handoff: None,
+                in_flight_handoff: None,
+                handoff_checked: false,
             }),
             action: Mutex::new(()),
             open_gate: Mutex::new(()),

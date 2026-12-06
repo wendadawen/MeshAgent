@@ -55,6 +55,8 @@ pub(super) struct AcpState<A: AcpAdapter> {
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub desired_model: Mutex<DesiredModel>,
+    /// 跨重连缓存上次从 `session/new` 获取的模型目录，供 `session/load` 未返回 `availableModels` 时兜底。
+    pub known_models: Mutex<Vec<AcpModel>>,
     pub permission: Mutex<PermissionMode>,
     pub conn: Mutex<Option<Arc<LiveConn>>>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
@@ -122,16 +124,20 @@ impl<A: AcpAdapter> AcpState<A> {
             });
         }
 
-        let current_model = session_res
-            .get("models")
-            .and_then(|m| m.get("currentModelId"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let parsed_models = parse_available_models(&session_res);
+        let available_models = if !parsed_models.is_empty() {
+            *self.known_models.lock().await = parsed_models.clone();
+            parsed_models
+        } else {
+            self.known_models.lock().await.clone()
+        };
+        // 不盲信 `session/new` 自报的 `currentModelId`（如 Cursor ACP 建连自报具体模型但实际走 Auto 路由），
+        // `applied_model` 仅记录本连接已由客户端显式 `session/set_model` 确认落地的模型，确保首次必下发。
         let live = Arc::new(LiveConn {
             rpc,
             session_id,
-            available_models: parse_available_models(&session_res),
-            applied_model: Mutex::new(current_model),
+            available_models,
+            applied_model: Mutex::new(None),
         });
         self.sync_model(&live).await;
         *guard = Some(Arc::clone(&live));
@@ -154,13 +160,21 @@ impl<A: AcpAdapter> AcpState<A> {
         if requested.trim().is_empty() {
             return;
         }
-        let Some(resolved) = self.adapter.resolve_model(
-            &requested,
-            effort.as_deref(),
-            fast,
-            thinking,
-            &live.available_models,
-        ) else {
+        let resolved = self
+            .adapter
+            .resolve_model(
+                &requested,
+                effort.as_deref(),
+                fast,
+                thinking,
+                &live.available_models,
+            )
+            .or_else(|| {
+                // `session/load` 冷恢复未携带 `availableModels` 时，对显式指定的非 default 模型兜底尝试一次下发。
+                (live.available_models.is_empty() && requested.trim() != "default")
+                    .then(|| requested.trim().to_owned())
+            });
+        let Some(resolved) = resolved else {
             return;
         };
         let mut applied = live.applied_model.lock().await;

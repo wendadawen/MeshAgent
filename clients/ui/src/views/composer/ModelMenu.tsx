@@ -6,7 +6,12 @@ import { Button, Segmented, Switch } from "../../components/controls";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
 import { modelParams, VENDOR_NAME } from "../../state/format";
-import { customAccountsOf, useAccountLabel, useVisibleModels } from "../../state/selectors";
+import {
+  customAccountsOf,
+  filterVisibleModels,
+  useAccountLabel,
+  useVisibleModels,
+} from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, ProviderKind, Session } from "../../state/types";
 import styles from "./Composer.module.css";
@@ -14,11 +19,13 @@ import styles from "./Composer.module.css";
 export function ModelMenu(props: { session: Session; busy: boolean }) {
   const { session } = props;
   const providers = useMesh((s) => s.providers);
+  const enabledModels = useMesh((s) => s.enabledModels);
   const accounts = useMesh((s) => s.accounts);
   const accountLabel = useAccountLabel(session.provider, session.account_id);
   const models = useVisibleModels(session.provider, session.model);
   const current = models.find((m) => m.id === session.model) ?? null;
   const [switching, setSwitching] = useState(false);
+  const [busyTarget, setBusyTarget] = useState<string | null>(null);
 
   const pick = (m: ModelInfo) => {
     const effort =
@@ -36,22 +43,34 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
   };
 
   const switchTo = async (provider: ProviderKind, accountId: string | null) => {
+    if (busyTarget !== null) return;
     if (provider === session.provider && accountId === session.account_id) {
       setSwitching(false);
       return;
     }
-    const targetInfo = providers.find((p) => p.kind === provider);
-    const defaultModel = targetInfo?.default_model ?? targetInfo?.models[0]?.id ?? null;
-    const ok = await switchSessionAgent({
-      sessionId: session.id,
-      provider,
-      accountId,
-      model: defaultModel,
-      effort: null,
-      fast: false,
-      thinking: false,
-    });
-    if (ok) setSwitching(false);
+    const targetKey = `${provider}:${accountId ?? "default"}`;
+    setBusyTarget(targetKey);
+    try {
+      const targetInfo = providers.find((p) => p.kind === provider);
+      const visible = filterVisibleModels(targetInfo?.models ?? [], enabledModels[provider]);
+      const defaultModel =
+        visible.find((m) => m.id === targetInfo?.default_model)?.id ??
+        visible[0]?.id ??
+        targetInfo?.default_model ??
+        null;
+      const ok = await switchSessionAgent({
+        sessionId: session.id,
+        provider,
+        accountId,
+        model: defaultModel,
+        effort: null,
+        fast: false,
+        thinking: false,
+      });
+      if (ok) setSwitching(false);
+    } finally {
+      setBusyTarget(null);
+    }
   };
 
   const availableProviders = providers.filter((p) => p.available);
@@ -69,19 +88,26 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
               ...customAccountsOf(accounts, p.kind).map((a) => ({ id: a.id, label: a.label })),
             ];
             return accts.map((a) => {
+              const rowKey = `${p.kind}:${a.id ?? "default"}`;
               const active = p.kind === session.provider && a.id === session.account_id;
+              const pending = busyTarget === rowKey;
               return (
                 <button
-                  key={`${p.kind}:${a.id ?? "default"}`}
+                  key={rowKey}
                   type="button"
                   className={styles.mrow}
+                  disabled={busyTarget !== null}
                   onClick={() => void switchTo(p.kind, a.id)}
                 >
                   <span className={styles.mname}>
                     {VENDOR_NAME[p.kind]} · {a.label}
                   </span>
                   <span className={styles.mcheck}>
-                    {active ? <Icon name="check" size={14} /> : null}
+                    {pending ? (
+                      <Icon name="spin" size={14} spin />
+                    ) : active ? (
+                      <Icon name="check" size={14} />
+                    ) : null}
                   </span>
                 </button>
               );
@@ -141,8 +167,8 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
         {props.busy ? (
           <span>下一轮生效</span>
         ) : (
-          <Button size="xs" onClick={() => setSwitching((v) => !v)}>
-            {switching ? "返回选模型" : "换 Agent/账号"}
+          <Button size="xs" disabled={busyTarget !== null} onClick={() => setSwitching((v) => !v)}>
+            {busyTarget !== null ? "切换中…" : switching ? "返回选模型" : "换 Agent/账号"}
           </Button>
         )}
       </div>
