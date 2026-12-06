@@ -26,22 +26,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: 运行架构边界守卫
-        run: node tests/arch/check.mjs
+      - name: 安装前端依赖
+        run: npm --prefix clients/ui ci
 
-      - name: 校验协议 TS 绑定是否与 Rust 同步
-        run: |
-          TS_RS_EXPORT_DIR="$PWD/clients/ui/src/protocol/generated" cargo test -p mesh-protocol
-          git diff --exit-code clients/ui/src/protocol/generated
-
-      - name: Rust Clippy（零警告门禁）
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Rust 全量单测与精简 E2E
-        run: cargo test --workspace
-
-      - name: 前端类型检查与生产构建
-        run: |
-          npm --prefix clients/ui ci
-          npm --prefix clients/ui run check
-          npm --prefix clients/ui run build
+      - name: 运行标准化 CI 门禁（与本机 make ci 同源）
+        run: make ci
