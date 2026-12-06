@@ -67,16 +67,9 @@ async fn accept_tcp_loop(listener: TcpListener, tx: mpsc::Sender<Box<dyn Channel
 }
 
 /// 单独协程完成 WebSocket 握手，避免裸 TCP 探活或异常客户端拖垮主监听循环。
-async fn upgrade_and_enqueue(
-    stream: TcpStream,
-    peer: String,
-    tx: mpsc::Sender<Box<dyn Channel>>,
-) {
-    let upgraded = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::accept_async(stream),
-    )
-    .await;
+async fn upgrade_and_enqueue(stream: TcpStream, peer: String, tx: mpsc::Sender<Box<dyn Channel>>) {
+    let upgraded =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_async(stream)).await;
     match upgraded {
         Ok(Ok(socket)) => {
             let channel: Box<dyn Channel> = Box::new(LanChannel::from_server(socket, peer));

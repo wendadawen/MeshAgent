@@ -1,4 +1,4 @@
-//! 确定性模拟驱动：不启动外部进程，供真实服务进程的 E2E 闭环使用。
+//! 模拟驱动：不启动外部进程，用于端到端自动化测试。
 
 mod session;
 
@@ -311,7 +311,11 @@ mod tests {
         else {
             return;
         };
-        assert_sent(session.send_turn(TurnInput::text("run [need_approval]")).await);
+        assert_sent(
+            session
+                .send_turn(TurnInput::text("run [need_approval]"))
+                .await,
+        );
         let Some(DriverEvent::ApprovalRequested { approval_id, .. }) = must_recv(&mut rx).await
         else {
             panic!("应先请求审批");
@@ -324,7 +328,11 @@ mod tests {
         let allowed = collect_turn(&mut rx).await;
         assert!(joined_text(&allowed).contains("已允许"));
 
-        assert_sent(session.send_turn(TurnInput::text("ask [ask_question]")).await);
+        assert_sent(
+            session
+                .send_turn(TurnInput::text("ask [ask_question]"))
+                .await,
+        );
         let Some(DriverEvent::QuestionRequested { question_id, .. }) = must_recv(&mut rx).await
         else {
             panic!("应发起提问");

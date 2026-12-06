@@ -3,7 +3,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Command, Reply } from "../protocol";
-import type { BridgeEvent, ClientBridge, HubConnectionState, HubEntry, LocalHubStatus } from "./interface";
+import type {
+  BridgeEvent,
+  ClientBridge,
+  HubConnectionState,
+  HubEntry,
+  LocalHubStatus,
+} from "./interface";
 
 const BRIDGE_EVENT_NAME = "mesh://bridge-event";
 

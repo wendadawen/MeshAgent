@@ -7,4 +7,6 @@ pub mod lan;
 pub mod traits;
 
 pub use lan::{LanTransport, lan_url};
-pub use traits::{Channel, Endpoint, FrameCipher, Listener, PlainCipher, Transport, TransportError};
+pub use traits::{
+    Channel, Endpoint, FrameCipher, Listener, PlainCipher, Transport, TransportError,
+};

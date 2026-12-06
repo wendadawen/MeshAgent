@@ -11,7 +11,17 @@ import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
 import { AboutPage, McpPage, UsagePage } from "./MorePages";
 import styles from "./Settings.module.css";
 
-type Page = "general" | "notify" | "hubs" | "host" | "links" | "network" | "agents" | "usage" | "mcp" | "about";
+type Page =
+  | "general"
+  | "notify"
+  | "hubs"
+  | "host"
+  | "links"
+  | "network"
+  | "agents"
+  | "usage"
+  | "mcp"
+  | "about";
 
 const LINK_PAGES: [Page, string, IconName][] = [
   ["general", "通用", "sliders"],
@@ -26,7 +36,9 @@ const HUB_PAGES: [Page, string, IconName][] = [
   ["usage", "用量", "chart"],
   ["mcp", "外部 MCP", "plug"],
 ];
-const TITLES = Object.fromEntries([...LINK_PAGES, ...HUB_PAGES, ["about", "关于", "info"]].map(([k, t]) => [k, t])) as Record<Page, string>;
+const TITLES = Object.fromEntries(
+  [...LINK_PAGES, ...HUB_PAGES, ["about", "关于", "info"]].map(([k, t]) => [k, t]),
+) as Record<Page, string>;
 
 export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const [page, setPage] = useState<Page | null>(props.narrow ? null : "general");
@@ -45,7 +57,14 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     else setNarrowView("list");
   };
   const navButton = ([key, label, icon]: [Page, string, IconName]) => (
-    <button key={key} type="button" className={!props.narrow && current === key ? `${styles.navBtn} ${styles.navOn}` : styles.navBtn} onClick={() => go(key)}>
+    <button
+      key={key}
+      type="button"
+      className={
+        !props.narrow && current === key ? `${styles.navBtn} ${styles.navOn}` : styles.navBtn
+      }
+      onClick={() => go(key)}
+    >
       <Icon name={icon} size={15} className={styles.navIco} />
       {label}
       <Icon name="chevR" size={13} className={styles.navChev} />
@@ -53,7 +72,8 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   );
 
   const content = () => {
-    if (current === "agents" && agent) return <AgentDetail kind={agent} onBack={() => setAgent(null)} />;
+    if (current === "agents" && agent)
+      return <AgentDetail kind={agent} onBack={() => setAgent(null)} />;
     switch (current) {
       case "general":
         return <GeneralPage />;
@@ -104,7 +124,9 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
         <div className={styles.content}>
           {showContent ? (
             <div className={styles.contentIn}>
-              {props.narrow || (current === "agents" && agent) ? null : <h1 className={styles.heading}>{TITLES[current]}</h1>}
+              {props.narrow || (current === "agents" && agent) ? null : (
+                <h1 className={styles.heading}>{TITLES[current]}</h1>
+              )}
               {content()}
             </div>
           ) : null}

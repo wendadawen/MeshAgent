@@ -76,7 +76,9 @@ export function QuestionCard(props: {
         <div className={styles.head}>
           <Icon name="help" size={15} className={styles.icoMuted} />
           <b>{props.cancelled ? "提问已取消" : "提问"}</b>
-          {props.by === "parent_session" && !props.cancelled ? <span className={styles.chip}>父会话已回答</span> : null}
+          {props.by === "parent_session" && !props.cancelled ? (
+            <span className={styles.chip}>父会话已回答</span>
+          ) : null}
         </div>
         <div className={`${styles.question} ${styles.questionDone}`}>{props.prompt}</div>
         {props.answer ? (
@@ -99,7 +101,12 @@ export function QuestionCard(props: {
       {props.options.length > 0 ? (
         <div className={styles.options}>
           {props.options.map((o) => (
-            <button key={o.id} type="button" className={styles.option} onClick={() => props.onAnswer(o.label)}>
+            <button
+              key={o.id}
+              type="button"
+              className={styles.option}
+              onClick={() => props.onAnswer(o.label)}
+            >
               {o.label}
             </button>
           ))}

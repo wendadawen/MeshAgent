@@ -26,7 +26,9 @@ export function capabilities() {
 
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
 export function isOnThisMachine(hub: HubEntry | undefined): boolean {
-  return hub?.lanUrls.some((url) => /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(url)) ?? false;
+  return (
+    hub?.lanUrls.some((url) => /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(url)) ?? false
+  );
 }
 
 function requireBridge(): ClientBridge {
@@ -138,7 +140,10 @@ export async function removeHub(hubId: string) {
 function announce(alerts: Alert[]) {
   const native = bridge?.capabilities.canNativeNotify ? bridge : null;
   for (const alert of alerts) {
-    const text = alert.kind === "failed" ? `出错：${errorText(alert.error ?? fail("turn_failed"))}` : ALERT_TEXT[alert.kind];
+    const text =
+      alert.kind === "failed"
+        ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
+        : ALERT_TEXT[alert.kind];
     if (native) void native.notify(alert.title, text).catch(reportError);
     if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
   }
@@ -176,13 +181,17 @@ async function refreshHub() {
     invoke({ type: "list_sessions", include_archived: true, query: null }).then((reply) => {
       if (reply.type !== "sessions") return;
       const sessions = sortSessions(reply.sessions);
-      useMesh.setState((s) => ({ sessions, activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null }));
+      useMesh.setState((s) => ({
+        sessions,
+        activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null,
+      }));
     }),
     invoke({ type: "list_providers" }).then((reply) => {
       if (reply.type === "providers") useMesh.setState({ providers: reply.providers });
     }),
     invoke({ type: "get_hub_settings" }).then((reply) => {
-      if (reply.type === "hub_settings") useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
+      if (reply.type === "hub_settings")
+        useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
     }),
     invoke({ type: "current_link" }).then((reply) => {
       if (reply.type !== "link") return;

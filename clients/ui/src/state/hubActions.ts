@@ -61,8 +61,13 @@ export async function renameCurrentLink(name: string) {
 /** 修改 Hub 名称或空闲休眠时长（只传要改的字段）。 */
 export async function updateHubSettings(patch: { name?: string; idleMinutes?: number }) {
   try {
-    const reply = await invoke({ type: "update_hub_settings", name: patch.name ?? null, idle_minutes: patch.idleMinutes ?? null });
-    if (reply.type === "hub_settings") useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
+    const reply = await invoke({
+      type: "update_hub_settings",
+      name: patch.name ?? null,
+      idle_minutes: patch.idleMinutes ?? null,
+    });
+    if (reply.type === "hub_settings")
+      useMesh.setState({ hubName: reply.name, idleMinutes: reply.idle_minutes });
   } catch (err) {
     reportError(err);
   }
@@ -89,7 +94,9 @@ export async function refreshLinks() {
   }
 }
 
-export async function createPairingCode(level: LinkLevel): Promise<{ code: string; expiresAt: number } | null> {
+export async function createPairingCode(
+  level: LinkLevel,
+): Promise<{ code: string; expiresAt: number } | null> {
   try {
     const reply = await invoke({ type: "create_pairing_code", level });
     if (reply.type !== "pairing_code") throw unexpected(reply);
@@ -119,21 +126,41 @@ export interface DirListing {
 export async function listDirs(path: string | null): Promise<DirListing> {
   const reply = await invoke({ type: "list_dirs", path });
   if (reply.type !== "dirs") throw unexpected(reply);
-  return { current: reply.current, parent: reply.parent, entries: reply.entries.filter((e) => e.is_dir) };
+  return {
+    current: reply.current,
+    parent: reply.parent,
+    entries: reply.entries.filter((e) => e.is_dir),
+  };
 }
 
 /** 汇总当前 Hub 所有等待处理的审批与提问（最新的在前）。 */
 export async function loadPending(): Promise<PendingItem[]> {
-  const waiting = useMesh.getState().sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
+  const waiting = useMesh
+    .getState()
+    .sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
   const out: PendingItem[] = [];
   for (const session of waiting) {
     const reply = await invoke({ type: "get_session", session_id: session.id });
     if (reply.type !== "session_detail") continue;
     for (const a of reply.pending_approvals) {
-      out.push({ kind: "approval", sessionId: session.id, ts: a.created_at, id: a.id, command: a.summary, reason: a.detail });
+      out.push({
+        kind: "approval",
+        sessionId: session.id,
+        ts: a.created_at,
+        id: a.id,
+        command: a.summary,
+        reason: a.detail,
+      });
     }
     for (const q of reply.pending_questions) {
-      out.push({ kind: "question", sessionId: session.id, ts: q.created_at, id: q.id, prompt: q.prompt, options: q.options });
+      out.push({
+        kind: "question",
+        sessionId: session.id,
+        ts: q.created_at,
+        id: q.id,
+        prompt: q.prompt,
+        options: q.options,
+      });
     }
   }
   return out.sort((a, b) => b.ts - a.ts);

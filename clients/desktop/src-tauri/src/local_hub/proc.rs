@@ -83,7 +83,8 @@ pub(super) fn launch(
     if let Some(addr) = bind_addr {
         cmd.args(["--bind", addr]);
     }
-    cmd.spawn().map_err(|err| format!("无法启动同机 Hub: {err}"))
+    cmd.spawn()
+        .map_err(|err| format!("无法启动同机 Hub: {err}"))
 }
 
 fn tcp_target(meta: &ServerFile) -> String {

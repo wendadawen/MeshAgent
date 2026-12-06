@@ -285,7 +285,11 @@ mod tests {
             Some(RpcInbound::Notification { method, .. }) if method == "session/update"
         ));
         let rev_id = match inbound.recv().await {
-            Some(RpcInbound::Request { id, method, .. }) if method == "session/request_permission" => id,
+            Some(RpcInbound::Request { id, method, .. })
+                if method == "session/request_permission" =>
+            {
+                id
+            }
             other => panic!("unexpected inbound: {other:?}"),
         };
         rpc.reply_ok(rev_id, json!({"outcome": "selected"}))

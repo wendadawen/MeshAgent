@@ -95,7 +95,9 @@ let toastSeq = 0;
 /** 弹出提示；带原始说明的提示可展开查看，且不自动消失，需手动关闭。 */
 export function toast(text: string, icon: ToastIcon = "check", detail = "") {
   const id = (toastSeq += 1);
-  useMesh.setState((s) => ({ toasts: [...s.toasts, { id, text, icon, detail }].slice(-TOAST_MAX) }));
+  useMesh.setState((s) => ({
+    toasts: [...s.toasts, { id, text, icon, detail }].slice(-TOAST_MAX),
+  }));
   if (!detail) window.setTimeout(() => dismissToast(id), TOAST_MS);
 }
 

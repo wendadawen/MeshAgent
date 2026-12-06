@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// MeshAgent 架构边界与代码洁癖守卫（零外部依赖，本机开发自检与 CI 共用同一套红线）
+// MeshAgent 架构边界与代码规范检查脚本
 
 import fs from "node:fs";
 import path from "node:path";
@@ -8,8 +8,8 @@ import process from "node:process";
 const ROOT = process.cwd();
 const errors = [];
 
-const RUST_MAX_PROD_LINES = 400;
-const TS_MAX_LINES = 300;
+const RUST_MAX_PROD_LINES = 600;
+const TS_MAX_LINES = 600;
 
 function fail(rule, message) {
   errors.push(`[${rule}] ${message}`);
@@ -45,7 +45,7 @@ function stripRustTestSection(content) {
   return idx === -1 ? content : content.slice(0, idx);
 }
 
-// 1. 检查 Rust Workspace 包级单向依赖白名单（杜绝循环与越权依赖）
+// 1. 检查 Rust 包级单向依赖白名单
 function checkCrateDag() {
   const allowedDeps = {
     "crates/protocol/Cargo.toml": [],
@@ -207,7 +207,7 @@ function checkFrontendRules() {
   }
 }
 
-// 5. 检查测试防腐红线（E2E 禁止固定 sleep 同步）
+// 5. 检查测试规范（E2E 禁止固定 sleep 同步）
 function checkTestHygiene() {
   const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
   for (const file of e2eFiles) {

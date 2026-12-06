@@ -6,7 +6,9 @@
   padding: 5px;
   border-radius: 12px;
   background: var(--color-surface);
-  box-shadow: var(--shadow-pop), 0 0 0 1px var(--color-line);
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--color-line);
   animation: pop-in 0.15s var(--ease);
 }
 
@@ -114,7 +116,9 @@
   max-height: 100%;
   border-radius: 16px;
   background: var(--color-surface);
-  box-shadow: var(--shadow-pop), 0 0 0 1px var(--color-line);
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--color-line);
   animation: dlg-in 0.25s var(--ease);
 }
 

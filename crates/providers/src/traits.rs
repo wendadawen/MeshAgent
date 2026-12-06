@@ -133,7 +133,9 @@ pub trait DriverSession: Send + Sync {
         _question_id: &str,
         _answer: &str,
     ) -> Result<(), ProviderError> {
-        Err(ProviderError::Unsupported("当前驱动不支持交互式提问回调".into()))
+        Err(ProviderError::Unsupported(
+            "当前驱动不支持交互式提问回调".into(),
+        ))
     }
     /// 打断当前正在执行的轮次（优先原生协议打断，保留常驻热进程）。
     async fn interrupt(&self) -> Result<(), ProviderError>;
@@ -152,7 +154,7 @@ pub trait DriverSession: Send + Sync {
     async fn stop(&self) -> Result<(), ProviderError>;
 }
 
-/// 核心接口 1：会话驱动抽象（每个 Agent 厂商只需实现此接口即可接入对话闭环）。
+/// 会话驱动抽象，每个 Agent 厂商实现此接口接入对话流程。
 #[async_trait]
 pub trait SessionDriver: Send + Sync {
     /// 厂商标识。

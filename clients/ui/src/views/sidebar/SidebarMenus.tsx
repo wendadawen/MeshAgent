@@ -25,11 +25,20 @@ export function HubMenu() {
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
 
-  const tone: DotTone = connection.state === "connected" ? "online" : localStopped || connection.state === "disconnected" ? "offline" : "warn";
+  const tone: DotTone =
+    connection.state === "connected"
+      ? "online"
+      : localStopped || connection.state === "disconnected"
+        ? "offline"
+        : "warn";
 
   return (
     <div className={styles.anchor} ref={ref}>
-      <button type="button" className={open ? `${styles.host} ${styles.hostOn}` : styles.host} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className={open ? `${styles.host} ${styles.hostOn}` : styles.host}
+        onClick={() => setOpen((v) => !v)}
+      >
         <StatusDot tone={tone} />
         <span className={styles.hostName}>{current ? hubName : "未添加 Hub"}</span>
         <Icon name="updown" size={13} className={styles.hostIco} />
@@ -39,9 +48,22 @@ export function HubMenu() {
           <MenuTitle>Hub</MenuTitle>
           {hubs.map((hub) =>
             hub.hubId === current?.hubId ? (
-              <MenuItem key={hub.hubId} icon="monitor" label={hubName} meta={meta} checked onClick={close} />
+              <MenuItem
+                key={hub.hubId}
+                icon="monitor"
+                label={hubName}
+                meta={meta}
+                checked
+                onClick={close}
+              />
             ) : (
-              <MenuItem key={hub.hubId} icon="monitor" label={hub.name} meta={<PhaseTag phase={2} />} disabled />
+              <MenuItem
+                key={hub.hubId}
+                icon="monitor"
+                label={hub.name}
+                meta={<PhaseTag phase={2} />}
+                disabled
+              />
             ),
           )}
           {hubs.length > 0 ? <MenuSep /> : null}
@@ -69,12 +91,24 @@ export function InboxMenu() {
   if (waiting.length === 0) return null;
   return (
     <div className={styles.anchor} ref={ref}>
-      <button type="button" className={open ? `${styles.inbox} ${styles.inboxOn}` : styles.inbox} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className={open ? `${styles.inbox} ${styles.inboxOn}` : styles.inbox}
+        onClick={() => setOpen((v) => !v)}
+      >
         <Icon name="inbox" size={15} className={styles.inboxIco} />
         待处理
         <span className={styles.badge}>{waiting.length}</span>
       </button>
-      {open ? <InboxPopover version={waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")} onOpen={(id) => { close(); selectSession(id); }} /> : null}
+      {open ? (
+        <InboxPopover
+          version={waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")}
+          onOpen={(id) => {
+            close();
+            selectSession(id);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -99,7 +133,9 @@ function InboxPopover(props: { version: string; onOpen: (sessionId: string) => v
   return (
     <Popover placement="below-start" className={styles.ibx}>
       <MenuTitle>待处理 · {list.length}</MenuTitle>
-      {items !== null && list.length === 0 ? <div className={styles.ibxEmpty}>没有待处理</div> : null}
+      {items !== null && list.length === 0 ? (
+        <div className={styles.ibxEmpty}>没有待处理</div>
+      ) : null}
       {list.map((item) => {
         const s = sessions.find((x) => x.id === item.sessionId);
         const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;
@@ -117,10 +153,20 @@ function InboxPopover(props: { version: string; onOpen: (sessionId: string) => v
                 <div className={styles.ibxCmd}>{item.command}</div>
                 {item.reason ? <div className={styles.ibxSub}>{item.reason}</div> : null}
                 <div className={styles.ibxActs}>
-                  <Button variant="primary" size="xs" onClick={() => void decide(item.sessionId, item.id, "allow")}>允许</Button>
-                  <Button size="xs" onClick={() => void decide(item.sessionId, item.id, "deny")}>拒绝</Button>
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    onClick={() => void decide(item.sessionId, item.id, "allow")}
+                  >
+                    允许
+                  </Button>
+                  <Button size="xs" onClick={() => void decide(item.sessionId, item.id, "deny")}>
+                    拒绝
+                  </Button>
                   <span className={styles.spacer} />
-                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>查看</Button>
+                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
+                    查看
+                  </Button>
                 </div>
               </>
             ) : (
@@ -128,14 +174,21 @@ function InboxPopover(props: { version: string; onOpen: (sessionId: string) => v
                 <div className={styles.ibxQ}>{item.prompt}</div>
                 <div className={styles.ibxOpts}>
                   {item.options.map((o) => (
-                    <Button key={o.id} size="xs" className={styles.ibxOpt} onClick={() => void answer(item.sessionId, item.id, o.label)}>
+                    <Button
+                      key={o.id}
+                      size="xs"
+                      className={styles.ibxOpt}
+                      onClick={() => void answer(item.sessionId, item.id, o.label)}
+                    >
                       {o.label}
                     </Button>
                   ))}
                 </div>
                 <div className={styles.ibxActs}>
                   <span className={styles.spacer} />
-                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>查看</Button>
+                  <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
+                    查看
+                  </Button>
                 </div>
               </>
             )}

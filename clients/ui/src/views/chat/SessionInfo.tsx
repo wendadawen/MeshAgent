@@ -5,7 +5,17 @@ import { Icon } from "../../components/Icon";
 import { Button, ProgressBar } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
-import { fullTime, modelLabel, modelParams, relAgo, sessionDir, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
+import {
+  fullTime,
+  modelLabel,
+  modelParams,
+  relAgo,
+  sessionDir,
+  tailPath,
+  titleOf,
+  tokens,
+  VENDOR_NAME,
+} from "../../state/format";
 import { useModels, useSession, useTimeline } from "../../state/selectors";
 import type { Session } from "../../state/types";
 import { copyText, openDialog } from "../../state/ui";
@@ -55,12 +65,19 @@ export function SessionInfo(props: { session: Session }) {
       <Row label="账号">{VENDOR_NAME[session.provider]} · 本机登录</Row>
       <Row label="模型">{modelLabel(models, session.model, session.effort, session.fast)}</Row>
       <Row label="参数">
-        <span className={styles.mono}>{modelParams(session.model, session.effort, session.fast)}</span>
+        <span className={styles.mono}>
+          {modelParams(session.model, session.effort, session.fast)}
+        </span>
       </Row>
       <Row label="代理">直连</Row>
       <div className={styles.ur}>
         <span>目录</span>
-        <button type="button" className={styles.upath} title={dir} onClick={() => copyText(dir, "已复制路径")}>
+        <button
+          type="button"
+          className={styles.upath}
+          title={dir}
+          onClick={() => copyText(dir, "已复制路径")}
+        >
           <span>{tailPath(dir)}</span>
           <Icon name="copy" size={12} />
         </button>

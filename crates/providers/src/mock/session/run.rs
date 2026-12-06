@@ -187,10 +187,7 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
         output_tokens: 32,
         total_tokens: text.chars().count() as u64 + TURN_OVERHEAD,
     };
-    if send(
-        shared,
-        DriverEvent::ContextUpdated { used },
-    ) {
+    if send(shared, DriverEvent::ContextUpdated { used }) {
         Outcome::Done(Some(usage))
     } else {
         Outcome::Closed

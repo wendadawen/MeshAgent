@@ -36,8 +36,8 @@ export function ConnBanner() {
   if (connection.state !== "reconnecting") return null;
   return (
     <div className={styles.conn}>
-      <Icon name="spin" size={13} spin />
-      与 {hubName} 的连接已断开，正在重连（第 {connection.attempt} 次）
+      <Icon name="spin" size={13} spin />与 {hubName} 的连接已断开，正在重连（第{" "}
+      {connection.attempt} 次）
     </div>
   );
 }

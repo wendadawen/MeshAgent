@@ -145,12 +145,10 @@ impl<A: AcpAdapter> AcpState<A> {
         if requested.trim().is_empty() {
             return;
         }
-        let Some(resolved) = self.adapter.resolve_model(
-            &requested,
-            effort.as_deref(),
-            fast,
-            &live.available_models,
-        ) else {
+        let Some(resolved) =
+            self.adapter
+                .resolve_model(&requested, effort.as_deref(), fast, &live.available_models)
+        else {
             return;
         };
         let mut applied = live.applied_model.lock().await;

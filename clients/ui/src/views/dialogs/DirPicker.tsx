@@ -9,12 +9,22 @@ import { listDirs, type DirListing } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import styles from "./Dialogs.module.css";
 
-export function DirPicker(props: { initial: string | null; onChange: (dir: string | null) => void }) {
+export function DirPicker(props: {
+  initial: string | null;
+  onChange: (dir: string | null) => void;
+}) {
   const { onChange } = props;
   const [listing, setListing] = useState<DirListing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const sessions = useMesh((s) => s.sessions);
-  const recent = useMemo(() => [...new Set(sessions.filter((s) => s.cwd && !s.parent_id).map((s) => s.cwd ?? ""))].slice(0, 4), [sessions]);
+  const recent = useMemo(
+    () =>
+      [...new Set(sessions.filter((s) => s.cwd && !s.parent_id).map((s) => s.cwd ?? ""))].slice(
+        0,
+        4,
+      ),
+    [sessions],
+  );
 
   const enter = (path: string | null) => {
     setError(null);
@@ -56,7 +66,15 @@ export function DirPicker(props: { initial: string | null; onChange: (dir: strin
       {recent.length > 0 ? (
         <div className={styles.recent}>
           {recent.map((dir) => (
-            <button key={dir} type="button" title={dir} className={listing?.current === dir ? `${styles.recentChip} ${styles.on}` : styles.recentChip} onClick={() => enter(dir)}>
+            <button
+              key={dir}
+              type="button"
+              title={dir}
+              className={
+                listing?.current === dir ? `${styles.recentChip} ${styles.on}` : styles.recentChip
+              }
+              onClick={() => enter(dir)}
+            >
               <Icon name="folder" size={13} />
               {baseName(dir)}
             </button>
@@ -65,7 +83,11 @@ export function DirPicker(props: { initial: string | null; onChange: (dir: strin
       ) : null}
       <div className={styles.fs}>
         <div className={styles.fsBar}>
-          <IconButton title="上级" disabled={!listing?.parent} onClick={() => enter(listing?.parent ?? null)}>
+          <IconButton
+            title="上级"
+            disabled={!listing?.parent}
+            onClick={() => enter(listing?.parent ?? null)}
+          >
             <Icon name="back" size={15} />
           </IconButton>
           <span className={styles.crumb}>
@@ -81,9 +103,16 @@ export function DirPicker(props: { initial: string | null; onChange: (dir: strin
         </div>
         <div className={styles.fsList}>
           {error ? <div className={styles.fsEmpty}>{error}</div> : null}
-          {listing && listing.entries.length === 0 ? <div className={styles.fsEmpty}>无子目录</div> : null}
+          {listing && listing.entries.length === 0 ? (
+            <div className={styles.fsEmpty}>无子目录</div>
+          ) : null}
           {listing?.entries.map((e) => (
-            <button key={e.path} type="button" className={styles.fsRow} onClick={() => enter(e.path)}>
+            <button
+              key={e.path}
+              type="button"
+              className={styles.fsRow}
+              onClick={() => enter(e.path)}
+            >
               <Icon name="folder" size={15} className={styles.muted} />
               <span>{e.name}</span>
               <Icon name="chevR" size={13} className={styles.muted} />

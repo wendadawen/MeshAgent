@@ -24,7 +24,11 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
   const addRef = useRef<HTMLDivElement>(null);
   const closeAdd = useCallback(() => setAdding(false), []);
   useDismiss(addRef, adding, closeAdd);
-  const fixed: [string, string][] = [["files", "文件"], ...(session.cwd ? [["git", "提交图"] as [string, string]] : []), ["bg", "后台"]];
+  const fixed: [string, string][] = [
+    ["files", "文件"],
+    ...(session.cwd ? [["git", "提交图"] as [string, string]] : []),
+    ["bg", "后台"],
+  ];
   const tab = panel.tab === "git" && !session.cwd ? "files" : panel.tab;
   const dynamic = panel.tabs.find((t) => t.id === tab);
 
@@ -37,12 +41,22 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
           </IconButton>
         ) : null}
         {fixed.map(([id, label]) => (
-          <button key={id} type="button" className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab} onClick={() => selectTab(session.id, id)}>
+          <button
+            key={id}
+            type="button"
+            className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
+            onClick={() => selectTab(session.id, id)}
+          >
             {label}
           </button>
         ))}
         {panel.tabs.map((t) => (
-          <button key={t.id} type="button" className={tab === t.id ? `${styles.tab} ${styles.tabOn}` : styles.tab} onClick={() => selectTab(session.id, t.id)}>
+          <button
+            key={t.id}
+            type="button"
+            className={tab === t.id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
+            onClick={() => selectTab(session.id, t.id)}
+          >
             <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
             {t.title}
             <span
@@ -64,18 +78,37 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
           </IconButton>
           {adding ? (
             <Popover placement="below-end">
-              <MenuItem icon="terminal" label="终端" onClick={() => { closeAdd(); addTab(session.id, "term"); }} />
-              <MenuItem icon="globe" label="新标签页" onClick={() => { closeAdd(); addTab(session.id, "web"); }} />
+              <MenuItem
+                icon="terminal"
+                label="终端"
+                onClick={() => {
+                  closeAdd();
+                  addTab(session.id, "term");
+                }}
+              />
+              <MenuItem
+                icon="globe"
+                label="新标签页"
+                onClick={() => {
+                  closeAdd();
+                  addTab(session.id, "web");
+                }}
+              />
             </Popover>
           ) : null}
         </div>
       </div>
-      <div className={styles.body}>{dynamic ? <DynamicTab tab={dynamic} /> : <FixedTab tab={tab} session={session} />}</div>
+      <div className={styles.body}>
+        {dynamic ? <DynamicTab tab={dynamic} /> : <FixedTab tab={tab} session={session} />}
+      </div>
     </div>
   );
 }
 
-function Soon(props: { icon: "file" | "branch" | "cpu" | "terminal" | "globe"; children: ReactNode }) {
+function Soon(props: {
+  icon: "file" | "branch" | "cpu" | "terminal" | "globe";
+  children: ReactNode;
+}) {
   return (
     <div className={styles.soon}>
       <Icon name={props.icon} size={28} />
@@ -126,7 +159,9 @@ function DynamicTab(props: { tab: PanelTabItem }) {
           <input placeholder="输入网址" autoComplete="off" disabled />
         </label>
       </div>
-      <Soon icon="globe">网页标签将在第 5 期上线，届时显示 Agent 通过浏览器 MCP 操作的实时画面</Soon>
+      <Soon icon="globe">
+        网页标签将在第 5 期上线，届时显示 Agent 通过浏览器 MCP 操作的实时画面
+      </Soon>
     </>
   );
 }

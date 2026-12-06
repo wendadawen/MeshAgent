@@ -41,7 +41,9 @@ impl NdjsonChannel {
         let stderr = child.stderr.take();
         let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
             let _ = child.start_kill();
-            return Err(ProviderError::Process("无法连接子进程的标准输入/输出管道".into()));
+            return Err(ProviderError::Process(
+                "无法连接子进程的标准输入/输出管道".into(),
+            ));
         };
         Ok(Self::from_parts(
             Box::new(stdin),
@@ -53,10 +55,7 @@ impl NdjsonChannel {
 
     /// 基于任意异步读写流构造通道（供单测使用内存双工流，无需拉起外部子进程）。
     #[cfg(test)]
-    pub(crate) fn from_streams<W, R>(
-        writer: W,
-        reader: R,
-    ) -> (Self, mpsc::UnboundedReceiver<Value>)
+    pub(crate) fn from_streams<W, R>(writer: W, reader: R) -> (Self, mpsc::UnboundedReceiver<Value>)
     where
         W: AsyncWrite + Send + Unpin + 'static,
         R: AsyncRead + Send + Unpin + 'static,

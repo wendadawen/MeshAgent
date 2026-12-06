@@ -1,8 +1,15 @@
 // 视图共用的小钩子：定时刷新的当前时间、窄屏判断、点击外部关闭、平滑吐字、拖动调整尺寸。
 
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type RefObject,
+} from "react";
 
-export const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+export const clamp = (value: number, min: number, max: number) =>
+  Math.max(min, Math.min(max, value));
 
 /** 每隔 ms 毫秒刷新一次的当前时间，用于计时与相对时间。 */
 export function useNow(ms: number): number {

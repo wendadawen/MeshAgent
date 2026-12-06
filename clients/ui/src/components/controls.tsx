@@ -1,25 +1,50 @@
 // 基础控件：按钮、图标按钮、开关、分段选择、下拉选择、输入框、标签、状态点、进度条。
 
-import { Fragment, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
+import {
+  Fragment,
+  type ButtonHTMLAttributes,
+  type InputHTMLAttributes,
+  type ReactNode,
+} from "react";
 import styles from "./controls.module.css";
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
 
 export function Button(
-  props: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "danger"; size?: "md" | "sm" | "xs" },
+  props: ButtonHTMLAttributes<HTMLButtonElement> & {
+    variant?: "primary" | "ghost" | "danger";
+    size?: "md" | "sm" | "xs";
+  },
 ) {
   const { variant = "ghost", size = "md", className, type = "button", ...rest } = props;
-  return <button type={type} className={cx(styles.btn, styles[variant], styles[size], className)} {...rest} />;
+  return (
+    <button
+      type={type}
+      className={cx(styles.btn, styles[variant], styles[size], className)}
+      {...rest}
+    />
+  );
 }
 
 export function IconButton(
   props: ButtonHTMLAttributes<HTMLButtonElement> & { size?: "md" | "sm" | "row"; active?: boolean },
 ) {
   const { size = "md", active, className, type = "button", ...rest } = props;
-  return <button type={type} className={cx(styles.ib, styles[`ib-${size}`], active && styles.ibOn, className)} {...rest} />;
+  return (
+    <button
+      type={type}
+      className={cx(styles.ib, styles[`ib-${size}`], active && styles.ibOn, className)}
+      {...rest}
+    />
+  );
 }
 
-export function Switch(props: { on: boolean; onChange?: (on: boolean) => void; label?: string; disabled?: boolean }) {
+export function Switch(props: {
+  on: boolean;
+  onChange?: (on: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+}) {
   return (
     <button
       type="button"
@@ -93,7 +118,13 @@ export function Select(props: {
 
 export function TextInput(props: InputHTMLAttributes<HTMLInputElement> & { grow?: boolean }) {
   const { grow, className, ...rest } = props;
-  return <input className={cx(styles.inp, grow && styles.grow, className)} autoComplete="off" {...rest} />;
+  return (
+    <input
+      className={cx(styles.inp, grow && styles.grow, className)}
+      autoComplete="off"
+      {...rest}
+    />
+  );
 }
 
 export function Tag(props: { children: ReactNode; accent?: boolean }) {
@@ -105,19 +136,43 @@ export function PhaseTag(props: { phase: number }) {
   return <Tag>第 {props.phase} 期</Tag>;
 }
 
-export type DotTone = "idle" | "running" | "waiting" | "unread" | "error" | "queued" | "online" | "relay" | "warn" | "offline";
+export type DotTone =
+  | "idle"
+  | "running"
+  | "waiting"
+  | "unread"
+  | "error"
+  | "queued"
+  | "online"
+  | "relay"
+  | "warn"
+  | "offline";
 
 export function StatusDot(props: { tone: DotTone; large?: boolean; title?: string }) {
-  return <span className={cx(styles.dot, styles[`dot-${props.tone}`], props.large && styles.dotLarge)} title={props.title} />;
+  return (
+    <span
+      className={cx(styles.dot, styles[`dot-${props.tone}`], props.large && styles.dotLarge)}
+      title={props.title}
+    />
+  );
 }
 
 /** 进度条用 SVG 绘制，宽度是元素属性而非内联样式；超过阈值变警示色。 */
 export function ProgressBar(props: { percent: number; variant: "thin" | "meter"; warnAt: number }) {
   const pct = Math.max(0, Math.min(100, props.percent));
   return (
-    <svg className={cx(styles.bar, styles[props.variant])} preserveAspectRatio="none" viewBox="0 0 100 1" aria-hidden="true">
+    <svg
+      className={cx(styles.bar, styles[props.variant])}
+      preserveAspectRatio="none"
+      viewBox="0 0 100 1"
+      aria-hidden="true"
+    >
       <rect className={styles.barTrack} width="100" height="1" />
-      <rect className={cx(styles.barFill, pct > props.warnAt && styles.barWarn)} width={pct} height="1" />
+      <rect
+        className={cx(styles.barFill, pct > props.warnAt && styles.barWarn)}
+        width={pct}
+        height="1"
+      />
     </svg>
   );
 }

@@ -27,7 +27,9 @@ export const DEFAULT_PANEL: PanelState = {
 };
 
 function updatePanel(sessionId: string, update: (p: PanelState) => PanelState) {
-  useMesh.setState((s) => ({ panels: { ...s.panels, [sessionId]: update(s.panels[sessionId] ?? DEFAULT_PANEL) } }));
+  useMesh.setState((s) => ({
+    panels: { ...s.panels, [sessionId]: update(s.panels[sessionId] ?? DEFAULT_PANEL) },
+  }));
 }
 
 export function togglePanel(sessionId: string, narrow: boolean) {

@@ -142,9 +142,18 @@ pub(crate) fn map_notification(method: &str, params: &Value) -> Vec<DriverEvent>
 
 pub(crate) fn parse_turn_usage(params: &Value) -> Option<TurnUsage> {
     let usage = params.get("tokenUsage")?;
-    let total = usage.get("last").or_else(|| usage.get("total")).unwrap_or(usage);
-    let input_tokens = total.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-    let output_tokens = total.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+    let total = usage
+        .get("last")
+        .or_else(|| usage.get("total"))
+        .unwrap_or(usage);
+    let input_tokens = total
+        .get("inputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = total
+        .get("outputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let total_tokens = total
         .get("totalTokens")
         .and_then(Value::as_u64)
@@ -168,7 +177,11 @@ pub(crate) fn parse_turn_completed(params: &Value) -> (bool, bool, Option<String
         _ => {
             let err = turn
                 .get("error")
-                .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| e.as_str())
+                })
                 .filter(|msg| !msg.is_empty())
                 .map(str::to_string);
             (false, false, err)
@@ -214,7 +227,12 @@ pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<Par
         }
         "execCommandApproval" | "applyPatchApproval" => Some(ParsedCodexApproval {
             style: ApprovalStyle::LegacyV1,
-            tool_name: if method == "execCommandApproval" { "shell" } else { "edit" }.into(),
+            tool_name: if method == "execCommandApproval" {
+                "shell"
+            } else {
+                "edit"
+            }
+            .into(),
             summary: truncate_chars(
                 params
                     .get("reason")
@@ -235,7 +253,11 @@ pub(crate) fn parse_user_question(params: &Value) -> Option<ParsedCodexQuestion>
         .and_then(Value::as_array)
         .and_then(|arr| arr.first());
     let prompt = first
-        .and_then(|q| q.get("question").or_else(|| q.get("prompt")).and_then(Value::as_str))
+        .and_then(|q| {
+            q.get("question")
+                .or_else(|| q.get("prompt"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| params.get("prompt").and_then(Value::as_str))?
         .trim()
         .to_string();
@@ -308,17 +330,30 @@ fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
     let (name, summary) = match kind {
         "commandExecution" => (
             "shell",
-            item.get("command").and_then(Value::as_str).unwrap_or("执行命令").to_string(),
+            item.get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("执行命令")
+                .to_string(),
         ),
         "fileChange" => ("edit", "修改文件".to_string()),
         "mcpToolCall" => {
             let tool = item.get("tool").and_then(Value::as_str).unwrap_or("mcp");
             let server = item.get("server").and_then(Value::as_str).unwrap_or("");
-            ("mcp", if server.is_empty() { tool.to_string() } else { format!("{server}:{tool}") })
+            (
+                "mcp",
+                if server.is_empty() {
+                    tool.to_string()
+                } else {
+                    format!("{server}:{tool}")
+                },
+            )
         }
         "webSearch" => (
             "search",
-            item.get("query").and_then(Value::as_str).unwrap_or("搜索").to_string(),
+            item.get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("搜索")
+                .to_string(),
         ),
         _ => return Vec::new(),
     };
@@ -334,7 +369,10 @@ fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
         return Vec::new();
     };
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    if !matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch") {
+    if !matches!(
+        kind,
+        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch"
+    ) {
         return Vec::new();
     }
     let call_id = item
@@ -342,7 +380,10 @@ fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
         .and_then(Value::as_str)
         .unwrap_or("item")
         .to_string();
-    let status = item.get("status").and_then(Value::as_str).unwrap_or("completed");
+    let status = item
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
     let ok = !matches!(status, "failed" | "declined" | "error" | "cancelled")
         && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0;
     let output = item
@@ -364,7 +405,10 @@ fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
 fn map_token_usage(params: &Value) -> Option<DriverEvent> {
     let usage = params.get("tokenUsage")?;
     // `total` 是整条线程累计消耗，`last` 才是最近一次模型调用的真实当前上下文窗口占用。
-    let current = usage.get("last").or_else(|| usage.get("total")).unwrap_or(usage);
+    let current = usage
+        .get("last")
+        .or_else(|| usage.get("total"))
+        .unwrap_or(usage);
     let used = current
         .get("totalTokens")
         .and_then(Value::as_u64)

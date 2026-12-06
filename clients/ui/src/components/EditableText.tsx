@@ -36,7 +36,11 @@ export function EditableText(props: {
     );
   }
   return (
-    <span className={props.className} title={props.title} onClick={props.disabled ? undefined : () => setDraft(props.value)}>
+    <span
+      className={props.className}
+      title={props.title}
+      onClick={props.disabled ? undefined : () => setDraft(props.value)}
+    >
       {props.value}
     </span>
   );

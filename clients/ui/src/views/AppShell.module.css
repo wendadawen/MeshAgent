@@ -14,7 +14,9 @@
   overflow: hidden;
   border-right: 1px solid var(--color-line);
   background: var(--color-bg-side);
-  transition: width 0.28s var(--ease), border-color 0.28s;
+  transition:
+    width 0.28s var(--ease),
+    border-color 0.28s;
 }
 
 .sideIn {
@@ -61,7 +63,9 @@
   overflow: hidden;
   border-left: 1px solid transparent;
   background: var(--color-bg);
-  transition: width 0.28s var(--ease), border-color 0.28s;
+  transition:
+    width 0.28s var(--ease),
+    border-color 0.28s;
 }
 
 .app[data-panel] .panel {
@@ -99,7 +103,9 @@
   z-index: 1;
   width: 100%;
   border: 0;
-  transition: transform 0.32s var(--ease), opacity 0.32s;
+  transition:
+    transform 0.32s var(--ease),
+    opacity 0.32s;
 }
 
 .app[data-narrow] .sideIn,

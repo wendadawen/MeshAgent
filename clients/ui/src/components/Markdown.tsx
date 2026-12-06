@@ -40,7 +40,11 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
     <div className={styles.cb}>
       <div className={styles.cbHead}>
         <span className={styles.cbLang}>{langOf(props.node)}</span>
-        <button type="button" className={copied ? `${styles.cbCopy} ${styles.cbDone}` : styles.cbCopy} onClick={copy}>
+        <button
+          type="button"
+          className={copied ? `${styles.cbCopy} ${styles.cbDone}` : styles.cbCopy}
+          onClick={copy}
+        >
           <Icon name={copied ? "check" : "copy"} size={13} />
           {copied ? "已复制" : "复制"}
         </button>
@@ -51,7 +55,9 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
 }
 
 const COMPONENTS: Components = {
-  pre: ({ node, children }) => <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>,
+  pre: ({ node, children }) => (
+    <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>
+  ),
   a: ({ href, children }) => (
     <a href={href} target="_blank" rel="noreferrer">
       {children}

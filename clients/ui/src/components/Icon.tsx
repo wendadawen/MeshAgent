@@ -8,7 +8,9 @@ export type { IconName };
 
 export function Icon(props: { name: IconName; size?: number; spin?: boolean; className?: string }) {
   const size = props.size ?? 16;
-  const cls = [styles.ico, props.spin ? styles.spin : "", props.className ?? ""].filter(Boolean).join(" ");
+  const cls = [styles.ico, props.spin ? styles.spin : "", props.className ?? ""]
+    .filter(Boolean)
+    .join(" ");
   return (
     <svg className={cls} viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
       {ICONS[props.name]}
@@ -29,10 +31,18 @@ export function VendorGlyph(props: { kind: ProviderKind; size?: number }) {
 const MARK_GLYPH = { mark: 10, small: 13, tile: 18, hero: 24 } as const;
 
 /** 厂商色标识：mark 16px 小标、small 26px 图块、tile 34px 图块、hero 52px 空态图块。 */
-export function VendorMark(props: { kind: ProviderKind; size?: keyof typeof MARK_GLYPH; title?: string }) {
+export function VendorMark(props: {
+  kind: ProviderKind;
+  size?: keyof typeof MARK_GLYPH;
+  title?: string;
+}) {
   const size = props.size ?? "mark";
   return (
-    <span className={`${styles.vendor} ${styles[size]}`} data-vendor={props.kind} title={props.title}>
+    <span
+      className={`${styles.vendor} ${styles[size]}`}
+      data-vendor={props.kind}
+      title={props.title}
+    >
       <VendorGlyph kind={props.kind} size={MARK_GLYPH[size]} />
     </span>
   );

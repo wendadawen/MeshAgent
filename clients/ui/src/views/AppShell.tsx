@@ -83,9 +83,17 @@ export function AppShell() {
       <main className={styles.main} inert={!mainShown}>
         <ConnBanner />
         {mode === "settings" ? (
-          <SettingsView narrow={narrow} collapsed={sideCollapsed} onExpand={() => setCollapsed(false)} />
+          <SettingsView
+            narrow={narrow}
+            collapsed={sideCollapsed}
+            onExpand={() => setCollapsed(false)}
+          />
         ) : (
-          <ChatView narrow={narrow} collapsed={sideCollapsed} onExpand={() => setCollapsed(false)} />
+          <ChatView
+            narrow={narrow}
+            collapsed={sideCollapsed}
+            onExpand={() => setCollapsed(false)}
+          />
         )}
       </main>
       <aside className={styles.panel} inert={!panelShown}>

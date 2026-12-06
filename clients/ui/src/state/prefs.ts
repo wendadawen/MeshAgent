@@ -48,11 +48,20 @@ export const usePrefs = create<Prefs>()(
       treeHeight: SIZE.tree.def,
       inputMin: 0,
       pinned: [],
-      last: { provider: "cursor", model: null, effort: null, fast: false, permission: "auto", dir: null },
+      last: {
+        provider: "cursor",
+        model: null,
+        effort: null,
+        fast: false,
+        permission: "auto",
+        dir: null,
+      },
       set: (patch) => set(patch),
       togglePin: (sessionId) =>
         set((s) => ({
-          pinned: s.pinned.includes(sessionId) ? s.pinned.filter((id) => id !== sessionId) : [sessionId, ...s.pinned],
+          pinned: s.pinned.includes(sessionId)
+            ? s.pinned.filter((id) => id !== sessionId)
+            : [sessionId, ...s.pinned],
         })),
     }),
     { name: "meshagent.prefs" },
@@ -66,7 +75,8 @@ export function useApplyPrefs() {
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
-      document.documentElement.dataset.theme = theme === "system" ? (media.matches ? "dark" : "light") : theme;
+      document.documentElement.dataset.theme =
+        theme === "system" ? (media.matches ? "dark" : "light") : theme;
     };
     apply();
     media.addEventListener("change", apply);

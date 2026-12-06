@@ -14,13 +14,27 @@ import { DirPicker } from "./DirPicker";
 import { RosterEditor } from "./RosterDialogs";
 import styles from "./Dialogs.module.css";
 
-function pickModel(models: ModelInfo[], preferred: string | null, fallback: string | null): ModelInfo | null {
-  return models.find((m) => m.id === preferred) ?? models.find((m) => m.id === fallback) ?? models[0] ?? null;
+function pickModel(
+  models: ModelInfo[],
+  preferred: string | null,
+  fallback: string | null,
+): ModelInfo | null {
+  return (
+    models.find((m) => m.id === preferred) ??
+    models.find((m) => m.id === fallback) ??
+    models[0] ??
+    null
+  );
 }
 
 export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) {
   const providers = useMesh((s) => s.providers);
-  const recentDir = useMesh((s) => s.sessions.find((x) => x.id === s.activeId)?.cwd ?? s.sessions.find((x) => x.cwd && !x.archived)?.cwd ?? null);
+  const recentDir = useMesh(
+    (s) =>
+      s.sessions.find((x) => x.id === s.activeId)?.cwd ??
+      s.sessions.find((x) => x.cwd && !x.archived)?.cwd ??
+      null,
+  );
   const last = usePrefs((s) => s.last);
   const [provider, setProvider] = useState<ProviderKind>(last.provider);
   const info = providers.find((p) => p.kind === provider) ?? null;
@@ -32,8 +46,16 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const [noDir, setNoDir] = useState(props.noDir);
   const [dir, setDir] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const initialDir = useMemo(() => props.dir ?? last.dir ?? recentDir, [props.dir, last.dir, recentDir]);
-  const effortValue = model && model.efforts.length > 0 ? (effort && model.efforts.includes(effort) ? effort : model.default_effort) : null;
+  const initialDir = useMemo(
+    () => props.dir ?? last.dir ?? recentDir,
+    [props.dir, last.dir, recentDir],
+  );
+  const effortValue =
+    model && model.efforts.length > 0
+      ? effort && model.efforts.includes(effort)
+        ? effort
+        : model.default_effort
+      : null;
 
   const create = async () => {
     if (!model) return;
@@ -57,7 +79,11 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       footer={
         <>
           <Button onClick={closeDialog}>取消</Button>
-          <Button variant="primary" disabled={busy || !model || (!noDir && !dir)} onClick={() => void create()}>
+          <Button
+            variant="primary"
+            disabled={busy || !model || (!noDir && !dir)}
+            onClick={() => void create()}
+          >
             创建
           </Button>
         </>
@@ -103,11 +129,18 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
           <div className={styles.label}>模型</div>
           <div className={styles.mlist}>
             {info.models.map((m) => (
-              <button key={m.id} type="button" className={m.id === model?.id ? `${styles.mrow} ${styles.mrowOn}` : styles.mrow} onClick={() => setModelId(m.id)}>
+              <button
+                key={m.id}
+                type="button"
+                className={m.id === model?.id ? `${styles.mrow} ${styles.mrowOn}` : styles.mrow}
+                onClick={() => setModelId(m.id)}
+              >
                 <span className={styles.mname}>{m.label}</span>
                 <span className={styles.spacer} />
                 {m.supports_image ? null : <Tag>不收图片</Tag>}
-                <span className={styles.check}>{m.id === model?.id ? <Icon name="check" size={14} /> : null}</span>
+                <span className={styles.check}>
+                  {m.id === model?.id ? <Icon name="check" size={14} /> : null}
+                </span>
               </button>
             ))}
           </div>
@@ -117,7 +150,11 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
         <div className={styles.label}>
           推理强度
           <span className={styles.spacer} />
-          <Segmented value={effortValue ?? ""} options={model.efforts.map((e) => [e, EFFORT_LABEL[e] ?? e] as const)} onChange={setEffort} />
+          <Segmented
+            value={effortValue ?? ""}
+            options={model.efforts.map((e) => [e, EFFORT_LABEL[e] ?? e] as const)}
+            onChange={setEffort}
+          />
         </div>
       ) : null}
       {model?.supports_fast ? (
@@ -131,14 +168,32 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       <div className={styles.label}>
         项目目录
         <span className={styles.spacer} />
-        <Segmented value={noDir ? "none" : "dir"} options={[["dir", "选择"], ["none", "不选"]] as const} onChange={(v) => setNoDir(v === "none")} />
+        <Segmented
+          value={noDir ? "none" : "dir"}
+          options={
+            [
+              ["dir", "选择"],
+              ["none", "不选"],
+            ] as const
+          }
+          onChange={(v) => setNoDir(v === "none")}
+        />
       </div>
       {noDir ? null : <DirPicker initial={initialDir} onChange={setDir} />}
 
       <div className={styles.label}>
         权限
         <span className={styles.spacer} />
-        <Segmented value={permission} options={[["auto", "全自动"], ["ask", "需审批"]] as const} onChange={setPermission} />
+        <Segmented
+          value={permission}
+          options={
+            [
+              ["auto", "全自动"],
+              ["ask", "需审批"],
+            ] as const
+          }
+          onChange={setPermission}
+        />
       </div>
 
       <div className={styles.label}>子会话编组</div>
