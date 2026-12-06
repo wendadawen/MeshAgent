@@ -4,14 +4,17 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
+# 项目根目录（按当前 Makefile 文件本身的位置计算）
+ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+
 # 产物输出根目录；如设置了环境变量 CARGO_TARGET_DIR 则以环境变量为准
-TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(CURDIR)/target)
+TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
 
 # 桌面端工程配置文件路径
-DESKTOP_CARGO := clients/desktop/src-tauri/Cargo.toml
+DESKTOP_CARGO := $(ROOT_DIR)/clients/desktop/src-tauri/Cargo.toml
 
 # 后端协议导出到前端类型文件的目录
-PROTOCOL_TS_DIR := $(CURDIR)/clients/ui/src/protocol/generated
+PROTOCOL_TS_DIR := $(ROOT_DIR)/clients/ui/src/protocol/generated
 
 # 打包时把后台程序按芯片架构命名后暂存到 target/bundle-bin/，供打包工具一并打进应用
 HOST_TRIPLE = $(shell rustc -vV | awk '/^host:/ {print $$2}')
@@ -121,4 +124,4 @@ test: ci build-server
 
 # 清理编译产物与前端打包目录
 clean:
-	rm -rf "$(TARGET_DIR)" clients/ui/dist clients/desktop/src-tauri/target
+	rm -rf "$(TARGET_DIR)" "$(ROOT_DIR)/clients/ui/dist" "$(ROOT_DIR)/clients/desktop/src-tauri/target"
