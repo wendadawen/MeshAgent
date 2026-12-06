@@ -7,6 +7,7 @@ import { Dialog } from "../../components/overlays";
 import { createSession } from "../../state/actions";
 import { EFFORT_LABEL, version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
+import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, PermissionMode, ProviderKind } from "../../state/types";
 import { closeDialog } from "../../state/ui";
@@ -38,8 +39,9 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const last = usePrefs((s) => s.last);
   const [provider, setProvider] = useState<ProviderKind>(last.provider);
   const info = providers.find((p) => p.kind === provider) ?? null;
+  const visibleModels = useVisibleModels(provider);
   const [modelId, setModelId] = useState<string | null>(last.model);
-  const model = pickModel(info?.models ?? [], modelId, info?.default_model ?? null);
+  const model = pickModel(visibleModels, modelId, info?.default_model ?? null);
   const [effort, setEffort] = useState<string | null>(last.effort);
   const [fast, setFast] = useState(last.fast);
   const [permission, setPermission] = useState<PermissionMode>(last.permission);
@@ -128,21 +130,27 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
         <>
           <div className={styles.label}>模型</div>
           <div className={styles.mlist}>
-            {info.models.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                className={m.id === model?.id ? `${styles.mrow} ${styles.mrowOn}` : styles.mrow}
-                onClick={() => setModelId(m.id)}
-              >
-                <span className={styles.mname}>{m.label}</span>
-                <span className={styles.spacer} />
-                {m.supports_image ? null : <Tag>不收图片</Tag>}
-                <span className={styles.check}>
-                  {m.id === model?.id ? <Icon name="check" size={14} /> : null}
-                </span>
-              </button>
-            ))}
+            {visibleModels.length === 0 ? (
+              <div className={styles.fsEmpty}>
+                已隐藏全部模型，请到「设置 → Agents」勾选常用模型
+              </div>
+            ) : (
+              visibleModels.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={m.id === model?.id ? `${styles.mrow} ${styles.mrowOn}` : styles.mrow}
+                  onClick={() => setModelId(m.id)}
+                >
+                  <span className={styles.mname}>{m.label}</span>
+                  <span className={styles.spacer} />
+                  {m.supports_image ? null : <Tag>不收图片</Tag>}
+                  <span className={styles.check}>
+                    {m.id === model?.id ? <Icon name="check" size={14} /> : null}
+                  </span>
+                </button>
+              ))
+            )}
           </div>
         </>
       ) : null}

@@ -1,7 +1,9 @@
 // 视图读取仓库的常用选择器（只订阅需要的那一小块，避免无关重绘）。
 
+import { useMemo } from "react";
 import type { HubEntry } from "../bridge/interface";
 import { isOnThisMachine } from "./connection";
+import { usePrefs } from "./prefs";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
 import type {
@@ -62,6 +64,28 @@ export function useProvider(kind: ProviderKind | undefined): ProviderInfo | null
 
 export function useModels(kind: ProviderKind | undefined): ModelInfo[] {
   return useMesh((s) => s.providers.find((p) => p.kind === kind)?.models ?? NO_MODELS);
+}
+
+/** 按用户自定义勾选过滤模型；未自定义时返回全部，并可强制保留当前会话正在使用的模型。 */
+export function filterVisibleModels(
+  models: ModelInfo[],
+  enabledIds: string[] | undefined,
+  alwaysKeepId?: string | null,
+): ModelInfo[] {
+  if (enabledIds === undefined) return models;
+  return models.filter((m) => enabledIds.includes(m.id) || (alwaysKeepId && m.id === alwaysKeepId));
+}
+
+export function useVisibleModels(
+  kind: ProviderKind | undefined,
+  alwaysKeepId?: string | null,
+): ModelInfo[] {
+  const models = useModels(kind);
+  const enabledIds = usePrefs((s) => (kind ? s.enabledModels[kind] : undefined));
+  return useMemo(
+    () => filterVisibleModels(models, enabledIds, alwaysKeepId),
+    [models, enabledIds, alwaysKeepId],
+  );
 }
 
 export function useTimeline(sessionId: string | null): Timeline {

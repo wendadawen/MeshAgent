@@ -26,9 +26,15 @@ interface Prefs {
   treeHeight: number;
   inputMin: number;
   pinned: string[];
+  /** 每个厂商自定义启用的模型 ID 列表；未配置该键时表示全部启用。 */
+  enabledModels: Partial<Record<ProviderKind, string[]>>;
   last: LastChoice;
-  set: (patch: Partial<Omit<Prefs, "set" | "togglePin">>) => void;
+  set: (
+    patch: Partial<Omit<Prefs, "set" | "togglePin" | "toggleModel" | "setEnabledModels">>,
+  ) => void;
   togglePin: (sessionId: string) => void;
+  toggleModel: (provider: ProviderKind, modelId: string, allIds: string[]) => void;
+  setEnabledModels: (provider: ProviderKind, ids: string[] | null) => void;
 }
 
 export const SIZE = {
@@ -48,6 +54,7 @@ export const usePrefs = create<Prefs>()(
       treeHeight: SIZE.tree.def,
       inputMin: 0,
       pinned: [],
+      enabledModels: {},
       last: {
         provider: "cursor",
         model: null,
@@ -63,6 +70,30 @@ export const usePrefs = create<Prefs>()(
             ? s.pinned.filter((id) => id !== sessionId)
             : [sessionId, ...s.pinned],
         })),
+      toggleModel: (provider, modelId, allIds) =>
+        set((s) => {
+          const current = s.enabledModels[provider] ?? allIds;
+          const next = current.includes(modelId)
+            ? current.filter((id) => id !== modelId)
+            : [...current, modelId];
+          const updated = { ...s.enabledModels };
+          if (allIds.every((id) => next.includes(id))) {
+            delete updated[provider];
+          } else {
+            updated[provider] = next;
+          }
+          return { enabledModels: updated };
+        }),
+      setEnabledModels: (provider, ids) =>
+        set((s) => {
+          const updated = { ...s.enabledModels };
+          if (ids === null) {
+            delete updated[provider];
+          } else {
+            updated[provider] = ids;
+          }
+          return { enabledModels: updated };
+        }),
     }),
     { name: "meshagent.prefs" },
   ),

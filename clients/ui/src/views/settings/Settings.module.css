@@ -379,12 +379,61 @@
   color: var(--vc);
 }
 
-.tags {
+.modelSearch {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 4px;
-  max-width: 70%;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.modelList {
+  max-height: 280px;
+  padding: 4px;
+  overflow-y: auto;
+}
+
+.modelRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+  text-align: left;
+}
+
+.modelRow:hover {
+  background: var(--color-hover);
+}
+
+.modelOff {
+  color: var(--color-text-3);
+}
+
+.modelBox {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+  color: var(--color-on-accent);
+}
+
+.modelBoxOn {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+
+.modelName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .kpis {
