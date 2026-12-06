@@ -58,6 +58,16 @@ jobs:
             . -> target
             clients/mobile/src-tauri -> target
 
+      # 缓存 Gradle 依赖与 Wrapper，减少重复下载与限流风险
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-android-gradle-${{ hashFiles('clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
+          restore-keys: |
+            ${{ runner.os }}-android-gradle-
+
       # 安装 Node.js 与前端依赖
       - uses: actions/setup-node@v4
         with:
@@ -68,13 +78,15 @@ jobs:
           npm --prefix clients/ui ci
           npm --prefix clients/mobile install
 
-      # 初始化 Android 原生工程并构建 ARM64 APK
+      # 初始化 Android 原生工程、注入权限/安全区/更新器、生成图标并构建 ARM64 APK
       - name: 构建 Android APK
         run: |
           npm --prefix clients/mobile run android:init -- --ci
+          node clients/mobile/scripts/patch-android-manifest.mjs
+          npm --prefix clients/mobile run android:icons
           npm --prefix clients/mobile run android:build -- --target aarch64
 
-      # 对 APK 进行对齐与签名，确保 Android 手机下载后可直接安装
+      # 对 APK 进行对齐、签名并生成 android-latest.json 更新清单
       - name: 对齐并签名 APK
         id: sign
         env:
@@ -87,11 +99,13 @@ jobs:
           RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
           test -f "$RAW_APK"
 
+          VERSION=$(node -p "require('./clients/mobile/package.json').version")
           TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
-          LABEL="${TAG:-dev}"
+          LABEL="${TAG:-v${VERSION}}"
           mkdir -p dist-apk
           ALIGNED="dist-apk/aligned.apk"
-          SIGNED="dist-apk/MeshAgent-${LABEL}-android-arm64.apk"
+          APK_NAME="MeshAgent-${LABEL}-android-arm64.apk"
+          SIGNED="dist-apk/${APK_NAME}"
 
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
 
@@ -102,7 +116,7 @@ jobs:
             KS_PASS="$KEYSTORE_PASS"
             K_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
           else
-            # 未配置正式签名密钥时自动生成自签证书，保证手机可直接安装测试
+            # 未配置永久签名密钥时回落自签证书（仅测试用，无法覆盖升级旧包）
             KS="dist-apk/selfsigned.keystore"
             ALIAS="meshagent"
             KS_PASS="meshagent123"
@@ -120,7 +134,26 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify "$SIGNED"
           ls -lh "$SIGNED"
 
+          APK_SHA256=$(sha256sum "$SIGNED" | awk '{print $1}')
+          APK_SIZE=$(stat -c%s "$SIGNED")
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/${LABEL}/${APK_NAME}"
+          MANIFEST="dist-apk/android-latest.json"
+          node -e '
+            const fs = require("node:fs");
+            const data = {
+              version: process.argv[1],
+              tag: process.argv[2],
+              url: process.argv[3],
+              sha256: process.argv[4],
+              size: Number(process.argv[5]),
+              published_at: new Date().toISOString(),
+            };
+            fs.writeFileSync(process.argv[6], JSON.stringify(data, null, 2) + "\n");
+          ' "$VERSION" "$LABEL" "$APK_URL" "$APK_SHA256" "$APK_SIZE" "$MANIFEST"
+          cat "$MANIFEST"
+
           echo "apk_path=$SIGNED" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=$MANIFEST" >> "$GITHUB_OUTPUT"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 
       # 上传构建产物到 Actions
@@ -128,18 +161,21 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: meshagent-android-apk
-          path: ${{ steps.sign.outputs.apk_path }}
+          path: |
+            ${{ steps.sign.outputs.apk_path }}
+            ${{ steps.sign.outputs.manifest_path }}
 
-      # 标签发版或指定 release_tag 时，同步上传到 GitHub Releases 页面
+      # 标签发版或指定 release_tag 时，同步上传 APK 与更新清单到 GitHub Releases
       - name: 上传 APK 到 GitHub Releases
         if: steps.sign.outputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.sign.outputs.release_tag }}
           APK: ${{ steps.sign.outputs.apk_path }}
+          MANIFEST: ${{ steps.sign.outputs.manifest_path }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" --clobber
+            gh release upload "$TAG" "$APK" "$MANIFEST" --clobber
           else
-            gh release create "$TAG" "$APK" --title "$TAG" --generate-notes
+            gh release create "$TAG" "$APK" "$MANIFEST" --title "$TAG" --generate-notes
           fi

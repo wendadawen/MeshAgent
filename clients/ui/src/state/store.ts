@@ -75,7 +75,7 @@ export interface MeshState {
 export type Dialog =
   | { kind: "new"; dir: string | null; noDir: boolean }
   | { kind: "roster"; sessionId: string }
-  | { kind: "addHub" };
+  | { kind: "addHub"; scan?: boolean };
 
 export const useMesh = create<MeshState>()(() => ({
   hubs: [],

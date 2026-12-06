@@ -32,6 +32,12 @@
   width: 100%;
 }
 
+.scanRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .on {
   box-shadow:
     0 0 0 1.5px var(--color-accent),

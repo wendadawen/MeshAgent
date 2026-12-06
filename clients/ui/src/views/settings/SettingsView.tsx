@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
+import { registerBackHandler } from "../../state/back";
 import { refreshLinks, refreshProcesses } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import { setNarrowView } from "../../state/ui";
@@ -58,6 +59,21 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     setAgent(null);
     useMesh.setState({ settingsPage: null });
   }, [requested]);
+
+  useEffect(() => {
+    if (!props.narrow) return;
+    return registerBackHandler(() => {
+      if (agent) {
+        setAgent(null);
+        return true;
+      }
+      if (page) {
+        setPage(null);
+        return true;
+      }
+      return false;
+    });
+  }, [props.narrow, agent, page]);
 
   // 按设计规范：Hub 级设置仅 admin 级 Link 可见可改；未连接时保留入口方便查看状态或启动同机 Hub。
   const hideHubPages = connection.state === "connected" && currentLink?.level === "write";

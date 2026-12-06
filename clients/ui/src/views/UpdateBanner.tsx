@@ -16,7 +16,7 @@ export function UpdateBanner() {
         <Icon name="download" size={13} />
         发现新版本 v{update.version}
         <Button size="xs" variant="primary" onClick={() => void installUpdate()}>
-          更新并重启
+          立即更新
         </Button>
         <Button size="xs" onClick={() => dismissUpdateBanner(update.version)}>
           稍后
@@ -38,7 +38,7 @@ export function UpdateBanner() {
     return (
       <div className={styles.banner}>
         <Icon name="spin" size={13} spin />
-        正在安装 v{update.version} 并重启…
+        正在准备安装 v{update.version}…
       </div>
     );
   }

@@ -99,7 +99,8 @@
 
 .app[data-narrow] .side {
   position: absolute;
-  inset: 0;
+  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   z-index: 1;
   width: 100%;
   border: 0;
@@ -120,7 +121,8 @@
 
 .app[data-narrow] .main {
   position: absolute;
-  inset: 0;
+  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   z-index: 2;
   transition: transform 0.32s var(--ease);
 }
@@ -137,7 +139,8 @@
 
 .app[data-narrow] .panel {
   position: absolute;
-  inset: 0;
+  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   z-index: 3;
   width: 100%;
   border: 0;

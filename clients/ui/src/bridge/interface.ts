@@ -87,6 +87,8 @@ export interface BridgeCapabilities {
   canNativeNotify: boolean;
   /** 是否支持应用内自动检查与安装更新。 */
   canAutoUpdate: boolean;
+  /** 是否支持调用摄像头扫描配对二维码。 */
+  canScanQr: boolean;
 }
 
 /** 前端唯一允许调用的通信契约。所有方法失败时一律以 `ErrorPayload` 拒绝。 */
@@ -116,6 +118,8 @@ export interface ClientBridge {
   startLocalHub(): Promise<void>;
   /** 弹出系统通知（仅 canNativeNotify 为真时可用）。 */
   notify(title: string, body: string): Promise<void>;
+  /** 申请系统摄像头权限（不支持或桌面端直接返回 true）。 */
+  requestCamera(): Promise<boolean>;
   /** 获取当前更新状态。 */
   getUpdateState(): Promise<UpdateState>;
   /** 检查是否有新版本。 */

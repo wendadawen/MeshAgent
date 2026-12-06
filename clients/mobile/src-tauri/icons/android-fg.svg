@@ -1,0 +1,24 @@
+<!-- MeshAgent Android 自适应图标前景层：复用桌面端主图标的蓝色网状 M 图形，按 Android 66dp 安全区居中缩放。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="250" y1="250" x2="774" y2="774">
+      <stop offset="0" stop-color="#3b8bff"/>
+      <stop offset="1" stop-color="#0a55d6"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(512 512) scale(0.74) translate(-512 -512)">
+    <g stroke="#9cc3ff" stroke-width="50" stroke-linecap="round" fill="none">
+      <line x1="262" y1="732" x2="512" y2="580"/>
+      <line x1="512" y1="580" x2="762" y2="732"/>
+      <line x1="262" y1="732" x2="762" y2="732"/>
+    </g>
+    <polyline points="262,732 262,292 512,580 762,292 762,732" stroke="url(#ink)" stroke-width="80" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <g fill="url(#ink)">
+      <circle cx="262" cy="292" r="82"/>
+      <circle cx="262" cy="732" r="82"/>
+      <circle cx="512" cy="580" r="88"/>
+      <circle cx="762" cy="292" r="82"/>
+      <circle cx="762" cy="732" r="82"/>
+    </g>
+  </g>
+</svg>

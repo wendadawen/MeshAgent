@@ -2,9 +2,10 @@
 
 import { useEffect, useState } from "react";
 import { Lightbox, Toasts } from "../components/overlays";
+import { dispatchBack, registerBackHandler } from "../state/back";
 import { SIZE, usePrefs } from "../state/prefs";
 import { dismissToast, useMesh } from "../state/store";
-import { openDialog, openLightbox } from "../state/ui";
+import { openDialog, openLightbox, setNarrowView } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
@@ -25,6 +26,39 @@ export function AppShell() {
   const lightbox = useMesh((s) => s.lightbox);
   const setPrefs = usePrefs((s) => s.set);
   const sideCollapsed = !narrow && collapsed;
+
+  useEffect(() => {
+    const win = window as Window & { __meshHandleBack?: () => boolean };
+    win.__meshHandleBack = dispatchBack;
+    const off = registerBackHandler(() => {
+      const s = useMesh.getState();
+      if (narrow && s.narrowView === "panel") {
+        setNarrowView("chat");
+        return true;
+      }
+      if (s.mode === "settings") {
+        useMesh.setState({ mode: "chat", narrowView: narrow ? "list" : s.narrowView });
+        return true;
+      }
+      if (narrow && s.narrowView === "chat") {
+        setNarrowView("list");
+        return true;
+      }
+      return false;
+    });
+    return () => {
+      off();
+      if (win.__meshHandleBack === dispatchBack) delete win.__meshHandleBack;
+    };
+  }, [narrow]);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    return registerBackHandler(() => {
+      openLightbox(null);
+      return true;
+    });
+  }, [lightbox]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

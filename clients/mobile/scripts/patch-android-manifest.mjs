@@ -1,0 +1,201 @@
+// 在 `tauri android init` 生成原生工程后，注入权限、安全区、返回键、扫码与自动更新桥接。
+
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const BRIDGE_MARKER = "// MESHAGENT_ANDROID_BRIDGES";
+const DEFAULT_REPO = "wendadawen/MeshAgent";
+
+const REQUIRED_PERMISSIONS = [
+  '<uses-permission android:name="android.permission.INTERNET" />',
+  '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+  '<uses-permission android:name="android.permission.CAMERA" />',
+  '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+  '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+  '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+];
+
+const FILE_PROVIDER_XML = `        <provider
+            android:name=".ApkUpdateFileProvider"
+            android:authorities="\${applicationId}.apkupdate.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/apk_update_paths" />
+        </provider>`;
+
+const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_MARKER}
+    private var meshUpdater: ApkUpdater? = null
+    private var meshHost: AndroidHostBridge? = null
+    private var meshWebView: WebView? = null
+
+    override fun onWebViewCreate(webView: WebView) {
+        meshWebView = webView
+        val updater = ApkUpdater(this, webView)
+        val host = AndroidHostBridge(this, webView)
+        meshUpdater = updater
+        meshHost = host
+        webView.addJavascriptInterface(updater, "MeshAndroidUpdater")
+        webView.addJavascriptInterface(host, "MeshAndroidHost")
+        super.onWebViewCreate(webView)
+        fitPageToVisibleArea()
+        host.ensureNotificationPermission()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                webView.evaluateJavascript(
+                    "(function(){try{return Boolean(window.__meshHandleBack&&window.__meshHandleBack())}catch(e){return false}})()",
+                ) { result ->
+                    if (result?.trim() != "true") {
+                        moveTaskToBack(true)
+                    }
+                }
+            }
+        })
+    }
+
+    // 统一在原生内容容器扣掉状态栏、挖孔区、底部导航栏与软键盘高度，避免顶部重叠及 Android 15 软键盘顶飞标题栏。
+    private fun fitPageToVisibleArea() {
+        val content = findViewById<ViewGroup>(android.R.id.content) ?: return
+        ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(content)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        meshUpdater?.onHostResume()
+        meshWebView?.evaluateJavascript(
+            "(function(){try{window.dispatchEvent(new Event('mesh-host-resume'))}catch(e){}})()",
+            null,
+        )
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        meshHost?.onRequestPermissionsResult(requestCode, grantResults)
+    }
+
+    override fun onDestroy() {
+        meshUpdater?.destroy()
+        meshUpdater = null
+        meshHost = null
+        meshWebView = null
+        super.onDestroy()
+    }`;
+
+export function patchManifestXml(rawXml) {
+  let xml = rawXml;
+  if (!xml.includes("<application") || !xml.includes("</application>")) {
+    throw new Error("patch-android-manifest: AndroidManifest.xml 缺少 <application> 标签");
+  }
+  const additions = REQUIRED_PERMISSIONS.filter((line) => !xml.includes(line));
+  if (additions.length > 0) {
+    const inserted = additions.map((line) => `    ${line}`).join("\n");
+    xml = xml.replace("<application", `${inserted}\n    <application`);
+  }
+  xml = xml.replace(/<activity\b[^>]*android:name="\.MainActivity"[^>]*>/s, (tag) =>
+    /android:windowSoftInputMode="[^"]*"/.test(tag)
+      ? tag.replace(
+          /android:windowSoftInputMode="[^"]*"/,
+          'android:windowSoftInputMode="adjustResize"',
+        )
+      : tag.replace("<activity", '<activity\n            android:windowSoftInputMode="adjustResize"'),
+  );
+  if (!xml.includes('android:name=".ApkUpdateFileProvider"')) {
+    xml = xml.replace("</application>", `${FILE_PROVIDER_XML}\n    </application>`);
+  }
+  return xml;
+}
+
+export function patchMainActivityKt(rawSource) {
+  let source = rawSource;
+  if (source.includes(BRIDGE_MARKER)) {
+    return source;
+  }
+  for (const importLine of [
+    "import android.view.ViewGroup",
+    "import android.webkit.WebView",
+    "import androidx.activity.OnBackPressedCallback",
+    "import androidx.core.view.ViewCompat",
+    "import androidx.core.view.WindowInsetsCompat",
+  ]) {
+    if (!source.includes(importLine)) {
+      const pkgMatch = source.match(/^package\s+[^\r\n]+/m);
+      if (!pkgMatch) {
+        throw new Error("patch-android-manifest: MainActivity.kt 缺少 package 声明");
+      }
+      const insertAt = pkgMatch.index + pkgMatch[0].length;
+      source = `${source.slice(0, insertAt)}\n${importLine}${source.slice(insertAt)}`;
+    }
+  }
+  const classMatch = source.match(/class\s+MainActivity\s*:\s*TauriActivity\(\s*\)/);
+  if (!classMatch) {
+    throw new Error("patch-android-manifest: MainActivity.kt 缺少 MainActivity 类定义");
+  }
+  const afterHeader = classMatch.index + classMatch[0].length;
+  const rest = source.slice(afterHeader);
+  const openRel = rest.search(/\{/);
+  if (openRel === -1) {
+    return `${source.slice(0, afterHeader)} {\n${MAIN_ACTIVITY_BRIDGES}\n}\n${rest.replace(/^\s*/, "")}`;
+  }
+  const closeIdx = source.lastIndexOf("}");
+  if (closeIdx <= afterHeader + openRel) {
+    throw new Error("patch-android-manifest: MainActivity.kt 大括号不匹配");
+  }
+  const beforeClose = source.slice(0, closeIdx).replace(/[ \t]*$/, "");
+  const sep = beforeClose.endsWith("{") || !beforeClose.endsWith("\n") ? "\n" : "";
+  return `${beforeClose}${sep}${MAIN_ACTIVITY_BRIDGES}\n${source.slice(closeIdx)}`;
+}
+
+export function applyAndroidPatches(androidGenRoot, opts = {}) {
+  const srcDir = opts.srcDir ?? fileURLToPath(new URL("../android-src", import.meta.url));
+  const repo = (opts.repo ?? process.env.GITHUB_REPOSITORY ?? DEFAULT_REPO).trim() || DEFAULT_REPO;
+  const mainDir = path.join(androidGenRoot, "app", "src", "main");
+  const manifestPath = path.join(mainDir, "AndroidManifest.xml");
+  if (!existsSync(manifestPath)) {
+    throw new Error(`patch-android-manifest: 找不到 ${manifestPath}`);
+  }
+  writeFileSync(manifestPath, patchManifestXml(readFileSync(manifestPath, "utf8")));
+
+  const xmlDir = path.join(mainDir, "res", "xml");
+  mkdirSync(xmlDir, { recursive: true });
+  copyFileSync(path.join(srcDir, "apk_update_paths.xml"), path.join(xmlDir, "apk_update_paths.xml"));
+
+  const pkgDir = path.join(mainDir, "java", "dev", "meshagent", "mobile");
+  mkdirSync(pkgDir, { recursive: true });
+  for (const name of ["ApkUpdateFileProvider.kt", "AndroidHostBridge.kt"]) {
+    copyFileSync(path.join(srcDir, name), path.join(pkgDir, name));
+  }
+  const updaterSrc = readFileSync(path.join(srcDir, "ApkUpdater.kt"), "utf8");
+  if (!updaterSrc.includes("__GITHUB_REPOSITORY__")) {
+    throw new Error("patch-android-manifest: ApkUpdater.kt 缺少 __GITHUB_REPOSITORY__ 占位符");
+  }
+  writeFileSync(
+    path.join(pkgDir, "ApkUpdater.kt"),
+    updaterSrc.replaceAll("__GITHUB_REPOSITORY__", repo),
+  );
+
+  const mainActivityPath = path.join(pkgDir, "MainActivity.kt");
+  if (!existsSync(mainActivityPath)) {
+    throw new Error(`patch-android-manifest: 找不到 ${mainActivityPath}`);
+  }
+  writeFileSync(mainActivityPath, patchMainActivityKt(readFileSync(mainActivityPath, "utf8")));
+  return { manifestPath, mainActivityPath, pkgDir, xmlDir };
+}
+
+const isCli = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isCli) {
+  const androidGenRoot = fileURLToPath(new URL("../src-tauri/gen/android", import.meta.url));
+  const res = applyAndroidPatches(androidGenRoot);
+  console.log("patch-android-manifest: 已更新", res.manifestPath, "与", res.mainActivityPath);
+}
