@@ -139,6 +139,7 @@ async fn handle_event(
     event: DriverEvent,
 ) -> Result<(), SessionError> {
     match event {
+        DriverEvent::ProcessStateChanged { alive } => on_process_state(engine, live, alive).await,
         DriverEvent::ExternalId { external_id } => {
             apply_external_id(engine, live, external_id).await
         }
@@ -203,6 +204,29 @@ async fn relay(engine: &Engine, live: &LiveSession, event: Event) -> Result<(), 
     let session_id = live.inner.lock().await.session.id.clone();
     engine::publish(engine, Some(&session_id), event).await?;
     Ok(())
+}
+
+async fn on_process_state(
+    engine: &Engine,
+    live: &LiveSession,
+    alive: bool,
+) -> Result<(), SessionError> {
+    let session = {
+        let mut state = live.inner.lock().await;
+        if state.session.process_alive == alive {
+            return Ok(());
+        }
+        state.session.process_alive = alive;
+        if alive {
+            let now = now_ms();
+            state.driver_started_at = Some(now);
+            state.last_active_at = now;
+        } else {
+            state.driver_started_at = None;
+        }
+        state.session.clone()
+    };
+    publish_session(engine, &session).await
 }
 
 async fn apply_external_id(

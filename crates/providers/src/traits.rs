@@ -72,9 +72,18 @@ pub struct SessionLaunchSpec {
     pub mcp_servers: Vec<ExternalMcpServer>,
 }
 
+/// 底层常驻 CLI 子进程的实时存活状态与 PID。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverProcessStatus {
+    pub alive: bool,
+    pub pid: Option<u32>,
+}
+
 /// 驱动向会话中心推送的标准化底层事件。
 #[derive(Debug, Clone)]
 pub enum DriverEvent {
+    /// 底层 CLI 子进程拉起或退出时的存活态变化通知。
+    ProcessStateChanged { alive: bool },
     /// 底层 CLI 分配或确认的持久化会话 ID（落盘后供休眠与重启自动续聊）。
     ExternalId { external_id: String },
     /// 助手正文增量。
@@ -153,6 +162,17 @@ pub trait DriverSession: Send + Sync {
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError>;
     /// 触发上下文压缩（`/compact`）。
     async fn compact(&self) -> Result<(), ProviderError>;
+    /// 查询底层常驻 CLI 子进程是否存活及其 OS PID。
+    async fn process_status(&self) -> DriverProcessStatus {
+        DriverProcessStatus {
+            alive: false,
+            pid: None,
+        }
+    }
+    /// 主动预热并建立底层常驻 CLI 子进程连接（已在运行则直接返回）。
+    async fn warm_up(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
     /// 关闭并清理底层常驻子进程资源。
     async fn stop(&self) -> Result<(), ProviderError>;
 }

@@ -30,6 +30,7 @@ import type { LinkLevel } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
 
 const LEVELS = [
@@ -122,6 +123,7 @@ export function HubServicePage() {
           </Button>
         </Row>
       </Card>
+      <ProcessCard online={online} canSleepAll={canEdit} />
     </>
   );
 }

@@ -381,6 +381,7 @@ mod tests {
             archived,
             context_used: Some(12),
             context_limit: 0,
+            process_alive: false,
             created_at: 1,
             updated_at,
         }

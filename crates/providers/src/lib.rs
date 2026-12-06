@@ -26,7 +26,7 @@ pub use cursor::CursorDriver;
 pub use mock::MockDriver;
 pub use registry::ProviderRegistry;
 pub use traits::{
-    AccountProvider, CliInstaller, CliProbe, DriverEvent, DriverSession, EgressPolicy,
-    EgressResolver, ProviderError, QuotaSnapshot, ResolvedProxy, SessionDriver, SessionLaunchSpec,
-    TurnInput,
+    AccountProvider, CliInstaller, CliProbe, DriverEvent, DriverProcessStatus, DriverSession,
+    EgressPolicy, EgressResolver, ProviderError, QuotaSnapshot, ResolvedProxy, SessionDriver,
+    SessionLaunchSpec, TurnInput,
 };

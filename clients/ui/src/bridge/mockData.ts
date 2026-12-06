@@ -134,6 +134,7 @@ export function makeSession(
     archived: false,
     context_used: 0,
     context_limit: 0,
+    process_alive: false,
     created_at: now - 3_600_000,
     updated_at: now - 120_000,
     ...partial,

@@ -66,8 +66,12 @@ export function setNarrowView(view: NarrowView) {
   useMesh.setState({ narrowView: view });
 }
 
-export function openSettings() {
-  useMesh.setState({ mode: "settings", narrowView: "chat" });
+export function openSettings(page?: string) {
+  useMesh.setState((s) => ({
+    mode: "settings",
+    narrowView: "chat",
+    settingsPage: page ?? s.settingsPage,
+  }));
 }
 
 export function openDialog(dialog: Dialog) {

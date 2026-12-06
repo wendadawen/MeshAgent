@@ -114,6 +114,7 @@ function clearHubState() {
     currentLink: null,
     providers: [],
     links: [],
+    processes: [],
     sessions: [],
     activeId: null,
     unread: {},

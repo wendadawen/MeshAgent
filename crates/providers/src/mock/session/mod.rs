@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, PermissionMode, TurnUsage};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
-use crate::traits::{DriverEvent, DriverSession, ProviderError, TurnInput};
+use crate::traits::{DriverEvent, DriverProcessStatus, DriverSession, ProviderError, TurnInput};
 
 const CONTEXT_LIMIT: u64 = 128_000;
 const TURN_OVERHEAD: u64 = 64;
@@ -199,6 +199,24 @@ impl DriverSession for MockSession {
                 usage: None,
             })
             .map_err(|_| ProviderError::Process("事件通道已关闭".into()))
+    }
+
+    async fn process_status(&self) -> DriverProcessStatus {
+        DriverProcessStatus {
+            alive: !self.shared.stopped.load(Ordering::SeqCst),
+            pid: None,
+        }
+    }
+
+    async fn warm_up(&self) -> Result<(), ProviderError> {
+        if self.shared.stopped.load(Ordering::SeqCst) {
+            return Err(ProviderError::Process("会话已停止".into()));
+        }
+        let _ = self
+            .shared
+            .events
+            .send(DriverEvent::ProcessStateChanged { alive: true });
+        Ok(())
     }
 
     async fn stop(&self) -> Result<(), ProviderError> {

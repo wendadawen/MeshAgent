@@ -313,6 +313,45 @@ export function createMockBridge(): ClientBridge {
         patch(command.session_id, { context_used: 0 });
         push(command.session_id, { type: "session_cleared" });
         return { type: "ok" };
+      case "list_processes":
+        return {
+          type: "processes",
+          processes: sessions
+            .filter((s) => s.process_alive)
+            .map((s, idx) => ({
+              session_id: s.id,
+              session_title: s.title,
+              provider: s.provider,
+              model: s.model,
+              status: s.status,
+              pid: 42000 + idx,
+              memory_bytes: 128 * 1024 * 1024,
+              last_active_at: s.updated_at,
+              started_at: s.updated_at - 60_000,
+            })),
+        };
+      case "wake_session": {
+        const s = find(command.session_id);
+        if (!s) return { type: "ok" };
+        patch(s.id, { process_alive: true });
+        return { type: "session", ...s };
+      }
+      case "sleep_session": {
+        const s = find(command.session_id);
+        if (!s) return { type: "ok" };
+        patch(s.id, { process_alive: false });
+        return { type: "session", ...s };
+      }
+      case "sleep_idle_sessions": {
+        let count = 0;
+        for (const s of sessions) {
+          if (s.process_alive && s.status === "idle") {
+            patch(s.id, { process_alive: false });
+            count += 1;
+          }
+        }
+        return { type: "slept", count };
+      }
       case "list_dirs": {
         const current = command.path || HOME;
         const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;

@@ -222,6 +222,24 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
+        Command::ListProcesses => ok(Reply::Processes {
+            processes: state.sessions.list_processes().await,
+        }),
+        Command::WakeSession { session_id } => {
+            match state.sessions.wake_session(&session_id).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
+        Command::SleepSession { session_id } => {
+            match state.sessions.sleep_session(&session_id).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
+        Command::SleepIdleSessions => ok(Reply::Slept {
+            count: state.sessions.sleep_idle_sessions().await,
+        }),
         Command::EventsSince { since_seq, limit } => {
             let limit = limit.unwrap_or(DEFAULT_CATCHUP_LIMIT);
             match state.store.list_events_since(since_seq, limit).await {

@@ -17,7 +17,7 @@ pub use model::{
     AccountProfile, ApprovalDecision, ApprovalRequest, DecisionActor, DirEntryInfo,
     ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
     PermissionMode, ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage,
-    ServerInfo, Session, SessionStatus, TurnUsage,
+    ServerInfo, Session, SessionProcessInfo, SessionStatus, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -32,7 +32,8 @@ mod ts_export {
         DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope, ExternalMcpServer,
         HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PairingPayload,
         PermissionMode, ProviderInfo, ProviderKind, QuestionOption, QuestionRequest, QueuedMessage,
-        Reply, RpcResult, ServerFrame, ServerInfo, Session, SessionStatus, TurnUsage,
+        Reply, RpcResult, ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionStatus,
+        TurnUsage,
     };
 
     #[test]
@@ -48,6 +49,7 @@ mod ts_export {
             ModelInfo::export_all_to(&out_dir),
             ProviderInfo::export_all_to(&out_dir),
             Session::export_all_to(&out_dir),
+            SessionProcessInfo::export_all_to(&out_dir),
             ImageAttachment::export_all_to(&out_dir),
             QueuedMessage::export_all_to(&out_dir),
             DecisionActor::export_all_to(&out_dir),
