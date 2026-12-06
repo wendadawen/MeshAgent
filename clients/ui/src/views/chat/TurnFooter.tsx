@@ -19,20 +19,26 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
 
   if (live) {
     const waiting = turn.parts.find(
-      (p) => (p.kind === "approval" && p.decision === null) || (p.kind === "question" && p.answer === null),
+      (p) =>
+        (p.kind === "approval" && p.decision === null) ||
+        (p.kind === "question" && p.answer === null),
     );
     if (waiting && (waiting.kind === "approval" || waiting.kind === "question")) {
       return (
         <div className={`${styles.foot} ${styles.footLive}`}>
           <span>
             <Icon name="alert" size={12} />
-            {waiting.kind === "approval" ? "等待审批" : "等待回答"} · 已等待 {tick(now - waiting.ts)}
+            {waiting.kind === "approval" ? "等待审批" : "等待回答"} · 已等待{" "}
+            {tick(now - waiting.ts)}
           </span>
         </div>
       );
     }
     const waited = turn.parts.reduce(
-      (ms, p) => ((p.kind === "approval" || p.kind === "question") && p.resolvedAt ? ms + p.resolvedAt - p.ts : ms),
+      (ms, p) =>
+        (p.kind === "approval" || p.kind === "question") && p.resolvedAt
+          ? ms + p.resolvedAt - p.ts
+          : ms,
       0,
     );
     return (

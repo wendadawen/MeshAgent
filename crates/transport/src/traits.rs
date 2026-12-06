@@ -30,7 +30,7 @@ pub enum Endpoint {
     WssRelay { relay_url: String, node_id: String },
 }
 
-/// 帧级加密抽象（第 1 阶段局域网回环可使用明文实现，第 2 阶段无缝替换为 Noise 端到端加密）。
+/// 帧级加密抽象（第 1 阶段使用明文实现，第 2 阶段替换为 Noise 端到端加密）。
 pub trait FrameCipher: Send + Sync {
     /// 加密待发送的明文帧。
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError>;

@@ -29,7 +29,10 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     return (
       <section className={styles.welcome}>
         <p>选择左侧的会话，或新建一个会话开始</p>
-        <Button variant="primary" onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}>
+        <Button
+          variant="primary"
+          onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}
+        >
           <Icon name="compose" size={15} />
           新建会话
         </Button>
@@ -38,7 +41,12 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   }
   return (
     <section className={styles.chat}>
-      <TopBar session={session} narrow={props.narrow} collapsed={props.collapsed} onExpand={props.onExpand} />
+      <TopBar
+        session={session}
+        narrow={props.narrow}
+        collapsed={props.collapsed}
+        onExpand={props.onExpand}
+      />
       <ChatScroll key={session.id} session={session} />
     </section>
   );
@@ -101,7 +109,11 @@ function ChatScroll(props: { session: Session }) {
         <div className={styles.dock} ref={dock}>
           <div className={styles.dockIn}>
             {away ? (
-              <button type="button" className={fresh ? `${styles.jump} ${styles.jumpNew}` : styles.jump} onClick={jump}>
+              <button
+                type="button"
+                className={fresh ? `${styles.jump} ${styles.jumpNew}` : styles.jump}
+                onClick={jump}
+              >
                 <Icon name="down" size={14} />
                 {fresh ? "新消息" : null}
               </button>

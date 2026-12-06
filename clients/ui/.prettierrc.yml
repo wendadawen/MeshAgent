@@ -1,0 +1,8 @@
+# 前端代码格式化配置（Prettier）
+# 单行宽度与后端 rustfmt 保持一致。
+
+printWidth: 100
+tabWidth: 2
+semi: true
+singleQuote: false
+trailingComma: all

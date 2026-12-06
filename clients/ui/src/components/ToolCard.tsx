@@ -68,7 +68,9 @@ export function ToolCard(props: {
             <span className={styles.prompt}>{kind.prompt}</span>
             {command}
           </div>
-          <pre className={styles.out}>{props.ok === null ? "执行中…" : colorize(shown || "(无输出)")}</pre>
+          <pre className={styles.out}>
+            {props.ok === null ? "执行中…" : colorize(shown || "(无输出)")}
+          </pre>
           {long ? (
             <button type="button" className={styles.more} onClick={() => setFull((v) => !v)}>
               {full ? "收起" : `展开全部（共 ${output.length} 字）`}
@@ -84,14 +86,29 @@ export function ToolCard(props: {
 function colorize(text: string): ReactNode[] {
   return text.split("\n").flatMap((line, i) => {
     const br = i === 0 ? [] : ["\n"];
-    if (/^\+(?!\+)/.test(line)) return [...br, <span key={i} className={styles.add}>{line}</span>];
-    if (/^-(?!-)/.test(line)) return [...br, <span key={i} className={styles.del}>{line}</span>];
+    if (/^\+(?!\+)/.test(line))
+      return [
+        ...br,
+        <span key={i} className={styles.add}>
+          {line}
+        </span>,
+      ];
+    if (/^-(?!-)/.test(line))
+      return [
+        ...br,
+        <span key={i} className={styles.del}>
+          {line}
+        </span>,
+      ];
     const parts = line.split(/\b(FAILED|error|ok|passed|Finished)\b/);
     return [
       ...br,
       ...parts.map((part, j) =>
         j % 2 === 1 ? (
-          <span key={`${i}.${j}`} className={part === "FAILED" || part === "error" ? styles.del : styles.add}>
+          <span
+            key={`${i}.${j}`}
+            className={part === "FAILED" || part === "error" ? styles.del : styles.add}
+          >
             {part}
           </span>
         ) : (

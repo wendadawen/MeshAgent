@@ -128,6 +128,8 @@ impl LocalHub {
     }
 }
 
-fn lock_child(child: &Mutex<Option<Child>>) -> Result<std::sync::MutexGuard<'_, Option<Child>>, String> {
+fn lock_child(
+    child: &Mutex<Option<Child>>,
+) -> Result<std::sync::MutexGuard<'_, Option<Child>>, String> {
     child.lock().map_err(|_| "同机 Hub 状态锁异常".to_string())
 }

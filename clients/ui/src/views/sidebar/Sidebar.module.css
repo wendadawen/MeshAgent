@@ -65,13 +65,17 @@
   padding: 0 10px;
   border-radius: 9px;
   background: var(--color-surface);
-  box-shadow: var(--shadow-1), 0 0 0 1px var(--color-line);
+  box-shadow:
+    var(--shadow-1),
+    0 0 0 1px var(--color-line);
   font-size: var(--fs-md);
   font-weight: 500;
 }
 
 .newBtn:hover {
-  box-shadow: var(--shadow-float), 0 0 0 1px var(--color-line-strong);
+  box-shadow:
+    var(--shadow-float),
+    0 0 0 1px var(--color-line-strong);
 }
 
 .search {

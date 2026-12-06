@@ -15,7 +15,12 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
   const current = models.find((m) => m.id === session.model) ?? null;
 
   const pick = (m: ModelInfo) => {
-    const effort = m.efforts.length === 0 ? null : session.effort && m.efforts.includes(session.effort) ? session.effort : m.default_effort;
+    const effort =
+      m.efforts.length === 0
+        ? null
+        : session.effort && m.efforts.includes(session.effort)
+          ? session.effort
+          : m.default_effort;
     void setModel(m.id, effort, session.fast && m.supports_fast);
   };
 
@@ -27,7 +32,9 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
           <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
             <span className={styles.mname}>{m.label}</span>
             <span className={styles.mmeta}>{m.supports_image ? "" : "不收图片"}</span>
-            <span className={styles.mcheck}>{m.id === session.model ? <Icon name="check" size={14} /> : null}</span>
+            <span className={styles.mcheck}>
+              {m.id === session.model ? <Icon name="check" size={14} /> : null}
+            </span>
           </button>
         ))}
       </div>
@@ -47,11 +54,17 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
       {current?.supports_fast ? (
         <div className={styles.mopt}>
           快速档
-          <Switch on={session.fast} label="快速档" onChange={(on) => void setModel(session.model, session.effort, on)} />
+          <Switch
+            on={session.fast}
+            label="快速档"
+            onChange={(on) => void setModel(session.model, session.effort, on)}
+          />
         </div>
       ) : null}
       <div className={styles.mfoot}>
-        <span className={styles.mparams}>{modelParams(session.model, session.effort, session.fast)}</span>
+        <span className={styles.mparams}>
+          {modelParams(session.model, session.effort, session.fast)}
+        </span>
         {props.busy ? <span>下一轮生效</span> : null}
       </div>
     </Popover>

@@ -1,6 +1,12 @@
 // 会话相关的用户操作：每个操作只做一件事，失败统一弹出错误提示。
 
-import type { ApprovalDecision, Command, ImageAttachment, PermissionMode, ProviderKind } from "../protocol";
+import type {
+  ApprovalDecision,
+  Command,
+  ImageAttachment,
+  PermissionMode,
+  ProviderKind,
+} from "../protocol";
 import { invoke } from "./connection";
 import { fail, reportError, unexpected } from "./errors";
 import { usePrefs } from "./prefs";
@@ -85,7 +91,9 @@ export async function createSession(input: NewSession): Promise<boolean> {
     });
     if (reply.type !== "session") throw unexpected(reply);
     const { type: _t, ...session } = reply;
-    useMesh.setState((s) => ({ sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]) }));
+    useMesh.setState((s) => ({
+      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+    }));
     const prev = usePrefs.getState().last;
     usePrefs.getState().set({ last: { ...input, dir: input.dir ?? prev.dir } });
     selectSession(session.id);
@@ -110,12 +118,20 @@ export function sendQueuedNow(item: QueuedMessage) {
   return run(async () => {
     const sessionId = requireActive();
     await mutate({ type: "cancel_queued_message", session_id: sessionId, queue_id: item.id });
-    await mutate({ type: "send_message", session_id: sessionId, text: item.text, images: item.images, steer: isBusy(sessionId) });
+    await mutate({
+      type: "send_message",
+      session_id: sessionId,
+      text: item.text,
+      images: item.images,
+      steer: isBusy(sessionId),
+    });
   });
 }
 
 export function cancelQueued(queueId: string) {
-  return run(() => mutate({ type: "cancel_queued_message", session_id: requireActive(), queue_id: queueId }));
+  return run(() =>
+    mutate({ type: "cancel_queued_message", session_id: requireActive(), queue_id: queueId }),
+  );
 }
 
 export function interrupt() {
@@ -123,23 +139,37 @@ export function interrupt() {
 }
 
 export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
-  return run(() => mutate({ type: "respond_approval", session_id: sessionId, approval_id: approvalId, decision }));
+  return run(() =>
+    mutate({ type: "respond_approval", session_id: sessionId, approval_id: approvalId, decision }),
+  );
 }
 
 export function answer(sessionId: string, questionId: string, text: string) {
-  return run(() => mutate({ type: "respond_question", session_id: sessionId, question_id: questionId, answer: text }));
+  return run(() =>
+    mutate({
+      type: "respond_question",
+      session_id: sessionId,
+      question_id: questionId,
+      answer: text,
+    }),
+  );
 }
 
 export function setModel(model: string, effort: string | null, fast: boolean) {
   return run(async () => {
     await mutate({ type: "set_session_model", session_id: requireActive(), model, effort, fast });
     const s = useMesh.getState().sessions.find((x) => x.id === useMesh.getState().activeId);
-    if (s) usePrefs.getState().set({ last: { ...usePrefs.getState().last, provider: s.provider, model, effort, fast } });
+    if (s)
+      usePrefs
+        .getState()
+        .set({ last: { ...usePrefs.getState().last, provider: s.provider, model, effort, fast } });
   });
 }
 
 export function setPermission(permission: PermissionMode) {
-  return run(() => mutate({ type: "set_session_permission", session_id: requireActive(), permission }));
+  return run(() =>
+    mutate({ type: "set_session_permission", session_id: requireActive(), permission }),
+  );
 }
 
 export function rename(sessionId: string, title: string) {
@@ -173,7 +203,10 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "/help", description: "显示可用命令" },
 ];
 
-const HELP_TEXT = ["### 可用命令", ...SLASH_COMMANDS.map((c) => `- \`${c.name}\` ${c.description}`)].join("\n");
+const HELP_TEXT = [
+  "### 可用命令",
+  ...SLASH_COMMANDS.map((c) => `- \`${c.name}\` ${c.description}`),
+].join("\n");
 
 /** /help 只在本 Link 显示，不发给 Agent。 */
 export function showHelp() {
@@ -199,6 +232,9 @@ export function showHelp() {
     },
   ];
   useMesh.setState((s) => ({
-    timelines: { ...s.timelines, [sessionId]: appendLocal(s.timelines[sessionId] ?? EMPTY_TIMELINE, entries) },
+    timelines: {
+      ...s.timelines,
+      [sessionId]: appendLocal(s.timelines[sessionId] ?? EMPTY_TIMELINE, entries),
+    },
   }));
 }

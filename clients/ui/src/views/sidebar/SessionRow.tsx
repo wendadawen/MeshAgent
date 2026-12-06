@@ -38,13 +38,17 @@ export function SessionRow(props: {
   const running = session.status === "running" && props.runStartedAt !== null;
   const now = useNow(running ? 1000 : 30_000);
   const time = running ? (
-    <span className={`${styles.time} ${styles.timeRun}`}>{tick(now - (props.runStartedAt ?? now))}</span>
+    <span className={`${styles.time} ${styles.timeRun}`}>
+      {tick(now - (props.runStartedAt ?? now))}
+    </span>
   ) : props.kid ? null : (
     <span className={styles.time} title={fullTime(session.updated_at)}>
       {relShort(session.updated_at, now)}
     </span>
   );
-  const cls = [styles.row, props.kid ? styles.kid : "", props.active ? styles.rowOn : ""].filter(Boolean).join(" ");
+  const cls = [styles.row, props.kid ? styles.kid : "", props.active ? styles.rowOn : ""]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div
@@ -74,7 +78,10 @@ export function SessionRow(props: {
       <span className={styles.title}>{titleOf(session)}</span>
       <span className={styles.meta}>
         {kids && kids.total > 0 ? (
-          <span className={styles.count} title={`子会话：${kids.running} 个进行中 / 共 ${kids.total} 个`}>
+          <span
+            className={styles.count}
+            title={`子会话：${kids.running} 个进行中 / 共 ${kids.total} 个`}
+          >
             {kids.running ? `${kids.running}/` : ""}
             {kids.total}
           </span>

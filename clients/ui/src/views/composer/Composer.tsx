@@ -1,10 +1,28 @@
 // 输入舱：排队胶囊、斜杠命令、待发图片、自动增高的输入框、模型 / 权限 / 发送按钮。
 
-import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
 import { Icon, VendorGlyph } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
-import { cancelQueued, clear, compact, interrupt, send, sendQueuedNow, setPermission, showHelp, SLASH_COMMANDS } from "../../state/actions";
+import {
+  cancelQueued,
+  clear,
+  compact,
+  interrupt,
+  send,
+  sendQueuedNow,
+  setPermission,
+  showHelp,
+  SLASH_COMMANDS,
+} from "../../state/actions";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
@@ -43,7 +61,9 @@ export function Composer(props: { session: Session }) {
   const model = models.find((m) => m.id === session.model);
   const imagesOk = model?.supports_image ?? true;
   const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
-  const hints = /^\/\S*$/.test(draft.text) ? SLASH_COMMANDS.filter((c) => c.name.startsWith(draft.text)) : [];
+  const hints = /^\/\S*$/.test(draft.text)
+    ? SLASH_COMMANDS.filter((c) => c.name.startsWith(draft.text))
+    : [];
 
   useEffect(() => {
     if (!narrow) input.current?.focus({ preventScroll: true });
@@ -106,7 +126,9 @@ export function Composer(props: { session: Session }) {
       return;
     }
     if (draft.images.length + images.length > MAX_IMAGES) toast("一次最多 6 张图片", "alert");
-    const read = await Promise.all(images.slice(0, Math.max(0, MAX_IMAGES - draft.images.length)).map(readImage));
+    const read = await Promise.all(
+      images.slice(0, Math.max(0, MAX_IMAGES - draft.images.length)).map(readImage),
+    );
     const added = read.filter((x): x is ImageAttachment => x !== null);
     setDraft(sid, { ...draftOf(sid), images: [...draftOf(sid).images, ...added] });
   };
@@ -131,10 +153,16 @@ export function Composer(props: { session: Session }) {
   });
 
   const stopMode = busy && !hasInput;
-  const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""].filter(Boolean).join(" ");
+  const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""]
+    .filter(Boolean)
+    .join(" ");
   return (
     <>
-      <QueueBar queue={queue} onSendNow={(q) => void sendQueuedNow(q)} onRemove={(id) => void cancelQueued(id)} />
+      <QueueBar
+        queue={queue}
+        onSendNow={(q) => void sendQueuedNow(q)}
+        onRemove={(id) => void cancelQueued(id)}
+      />
       <div
         className={boxClass}
         onDragOver={(e) => {
@@ -148,9 +176,22 @@ export function Composer(props: { session: Session }) {
         }}
         onDrop={onDrop}
       >
-        <div className={styles.grip} title="拖动调整输入框高度" onMouseDown={dragHeight} onDoubleClick={() => setPrefs({ inputMin: 0 })} />
-        <SlashMenu items={hints} active={Math.min(slashIndex, hints.length - 1)} onHover={setSlashIndex} onPick={runCommand} />
-        <Attachments images={draft.images} onRemove={(i) => update({ images: draft.images.filter((_, j) => j !== i) })} />
+        <div
+          className={styles.grip}
+          title="拖动调整输入框高度"
+          onMouseDown={dragHeight}
+          onDoubleClick={() => setPrefs({ inputMin: 0 })}
+        />
+        <SlashMenu
+          items={hints}
+          active={Math.min(slashIndex, hints.length - 1)}
+          onHover={setSlashIndex}
+          onPick={runCommand}
+        />
+        <Attachments
+          images={draft.images}
+          onRemove={(i) => update({ images: draft.images.filter((_, j) => j !== i) })}
+        />
         <div className={styles.grow} data-value={draft.text}>
           <textarea
             ref={input}
@@ -168,7 +209,11 @@ export function Composer(props: { session: Session }) {
           />
         </div>
         <div className={styles.ctl}>
-          <IconButton disabled={!imagesOk} title={imagesOk ? "添加图片" : `${model?.label ?? session.model} 不支持图片`} onClick={() => file.current?.click()}>
+          <IconButton
+            disabled={!imagesOk}
+            title={imagesOk ? "添加图片" : `${model?.label ?? session.model} 不支持图片`}
+            onClick={() => file.current?.click()}
+          >
             <Icon name="image" size={16} />
           </IconButton>
           <input
@@ -183,21 +228,31 @@ export function Composer(props: { session: Session }) {
             }}
           />
           <div className={styles.modelAnchor} ref={modelRef}>
-            <button type="button" className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip} onClick={() => setModelOpen((v) => !v)}>
+            <button
+              type="button"
+              className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
+              onClick={() => setModelOpen((v) => !v)}
+            >
               <VendorGlyph kind={session.provider} size={13} />
-              <span className={styles.chipLabel}>{modelLabel(models, session.model, session.effort, session.fast)}</span>
+              <span className={styles.chipLabel}>
+                {modelLabel(models, session.model, session.effort, session.fast)}
+              </span>
               <Icon name="chevD" size={12} />
             </button>
             {modelOpen ? <ModelMenu session={session} busy={busy} /> : null}
           </div>
           <button
             type="button"
-            className={session.permission === "ask" ? `${styles.chip} ${styles.chipAsk}` : styles.chip}
+            className={
+              session.permission === "ask" ? `${styles.chip} ${styles.chipAsk}` : styles.chip
+            }
             title={session.permission === "ask" ? "需审批" : "全自动"}
             onClick={() => void setPermission(session.permission === "ask" ? "auto" : "ask")}
           >
             <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />
-            <span className={styles.permLabel}>{session.permission === "ask" ? "需审批" : "全自动"}</span>
+            <span className={styles.permLabel}>
+              {session.permission === "ask" ? "需审批" : "全自动"}
+            </span>
           </button>
           <span className={styles.spacer} />
           <button

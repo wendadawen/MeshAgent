@@ -25,16 +25,26 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     case "user_message": {
       const images = ev.images ?? [];
       const c = closeOpen(t);
-      return push({ ...c, lastUser: { text: ev.text, images }, userPending: true }, {
-        kind: "user",
-        key: `u${env.seq}`,
-        ts: env.ts,
-        text: ev.text,
-        images,
-      });
+      return push(
+        { ...c, lastUser: { text: ev.text, images }, userPending: true },
+        {
+          kind: "user",
+          key: `u${env.seq}`,
+          ts: env.ts,
+          text: ev.text,
+          images,
+        },
+      );
     }
     case "model_changed":
-      return push(closeOpen(t), { kind: "model", key: `m${env.seq}`, ts: env.ts, model: ev.model, effort: ev.effort, fast: ev.fast });
+      return push(closeOpen(t), {
+        kind: "model",
+        key: `m${env.seq}`,
+        ts: env.ts,
+        model: ev.model,
+        effort: ev.effort,
+        fast: ev.fast,
+      });
     case "turn_started": {
       const c = closeOpen(t);
       return { ...push(c, newTurn(c, env)), open: c.entries.length, userPending: false };
@@ -46,13 +56,27 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     case "tool_started":
       return withOpen(t, env, (parts) => [
         ...parts,
-        { kind: "tool", id: ev.call_id, name: ev.name, input: ev.input_summary, output: null, ok: null, startedAt: env.ts, durationMs: null },
+        {
+          kind: "tool",
+          id: ev.call_id,
+          name: ev.name,
+          input: ev.input_summary,
+          output: null,
+          ok: null,
+          startedAt: env.ts,
+          durationMs: null,
+        },
       ]);
     case "tool_finished":
       return withOpen(t, env, (parts) =>
         parts.map((p) =>
           p.kind === "tool" && p.id === ev.call_id
-            ? { ...p, ok: ev.ok, output: ev.output_summary, durationMs: Math.max(0, env.ts - p.startedAt) }
+            ? {
+                ...p,
+                ok: ev.ok,
+                output: ev.output_summary,
+                durationMs: Math.max(0, env.ts - p.startedAt),
+              }
             : p,
         ),
       );
@@ -74,7 +98,9 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       ]);
     case "approval_resolved":
       return resolvePart(t, ev.approval_id, (p) =>
-        p.kind === "approval" ? { ...p, decision: ev.decision, by: ev.resolved_by ?? "human", resolvedAt: env.ts } : p,
+        p.kind === "approval"
+          ? { ...p, decision: ev.decision, by: ev.resolved_by ?? "human", resolvedAt: env.ts }
+          : p,
       );
     case "question_requested":
       return withOpen(t, env, (parts) => [
@@ -93,7 +119,9 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       ]);
     case "question_resolved":
       return resolvePart(t, ev.question_id, (p) =>
-        p.kind === "question" ? { ...p, answer: ev.answer, by: ev.resolved_by ?? "human", resolvedAt: env.ts } : p,
+        p.kind === "question"
+          ? { ...p, answer: ev.answer, by: ev.resolved_by ?? "human", resolvedAt: env.ts }
+          : p,
       );
     case "context_updated":
       return { ...t, context: ev.used };
@@ -157,7 +185,8 @@ function withOpen(t: Timeline, env: EventEnvelope, update: (parts: Part[]) => Pa
 
 function appendText(parts: Part[], kind: "think" | "text", text: string, seq: number): Part[] {
   const last = parts[parts.length - 1];
-  if (last && last.kind === kind) return [...parts.slice(0, -1), { ...last, text: last.text + text }];
+  if (last && last.kind === kind)
+    return [...parts.slice(0, -1), { ...last, text: last.text + text }];
   return [...parts, { kind, id: `${kind}${seq}`, text }];
 }
 
@@ -165,7 +194,9 @@ function resolvePart(t: Timeline, id: string, patch: (p: Part) => Part): Timelin
   for (let i = t.entries.length - 1; i >= 0; i -= 1) {
     const e = t.entries[i];
     if (e?.kind !== "turn") continue;
-    const idx = e.parts.findIndex((p) => (p.kind === "approval" || p.kind === "question") && p.id === id);
+    const idx = e.parts.findIndex(
+      (p) => (p.kind === "approval" || p.kind === "question") && p.id === id,
+    );
     if (idx < 0) continue;
     const parts = e.parts.slice();
     const target = parts[idx];
@@ -178,7 +209,11 @@ function resolvePart(t: Timeline, id: string, patch: (p: Part) => Part): Timelin
 /** 回合结束时：仍未处理的审批与提问视为已取消，没等到结果的工具调用视为未完成。 */
 function settlePending(parts: Part[]): Part[] {
   return parts.map((p) => {
-    if ((p.kind === "approval" && p.decision === null) || (p.kind === "question" && p.answer === null)) return { ...p, cancelled: true };
+    if (
+      (p.kind === "approval" && p.decision === null) ||
+      (p.kind === "question" && p.answer === null)
+    )
+      return { ...p, cancelled: true };
     if (p.kind === "tool" && p.ok === null) return { ...p, ok: false };
     return p;
   });
@@ -188,18 +223,33 @@ function settlePending(parts: Part[]): Part[] {
 function closeOpen(t: Timeline): Timeline {
   const turn = openTurn(t);
   if (!turn || t.open === null) return t;
-  return { ...replaceAt(t, t.open, { ...turn, state: "done", parts: settlePending(turn.parts) }), open: null };
+  return {
+    ...replaceAt(t, t.open, { ...turn, state: "done", parts: settlePending(turn.parts) }),
+    open: null,
+  };
 }
 
-function finishTurn(t: Timeline, env: EventEnvelope, ev: Extract<Event, { type: "turn_finished" }>): Timeline {
+function finishTurn(
+  t: Timeline,
+  env: EventEnvelope,
+  ev: Extract<Event, { type: "turn_finished" }>,
+): Timeline {
   const turn = openTurn(t);
   if (!turn || t.open === null) {
-    return ev.error ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error }) : t;
+    return ev.error
+      ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error })
+      : t;
   }
   const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   if (turn.compactFrom !== null && state === "done") {
-    const text = t.context === null ? "上下文已压缩" : `上下文已压缩 · ${tokens(turn.compactFrom)} → ${tokens(t.context)}`;
-    return { ...replaceAt(t, t.open, { kind: "note", key: turn.key, ts: env.ts, text }), open: null };
+    const text =
+      t.context === null
+        ? "上下文已压缩"
+        : `上下文已压缩 · ${tokens(turn.compactFrom)} → ${tokens(t.context)}`;
+    return {
+      ...replaceAt(t, t.open, { kind: "note", key: turn.key, ts: env.ts, text }),
+      open: null,
+    };
   }
   const finished: TurnEntry = {
     ...turn,

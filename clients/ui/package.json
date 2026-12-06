@@ -7,6 +7,8 @@
     "dev": "vite",
     "dev:mock": "VITE_MESH_BRIDGE=mock vite",
     "check": "tsc --noEmit",
+    "fmt": "prettier --write \"src/**/*.{ts,tsx,css}\"",
+    "fmt:check": "prettier --check \"src/**/*.{ts,tsx,css}\"",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },
@@ -23,6 +25,7 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.1",
+    "prettier": "^3.10.2",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
   }

@@ -25,7 +25,12 @@ function groupByDir(list: Session[]): Group[] {
   const map = new Map<string, Group>();
   for (const s of list) {
     const key = s.cwd ?? "";
-    const g = map.get(key) ?? { key, name: s.cwd ? baseName(s.cwd) : "无项目", dir: s.cwd, sessions: [] };
+    const g = map.get(key) ?? {
+      key,
+      name: s.cwd ? baseName(s.cwd) : "无项目",
+      dir: s.cwd,
+      sessions: [],
+    };
     g.sessions.push(s);
     map.set(key, g);
   }
@@ -65,11 +70,25 @@ export function SessionList(props: { query: string }) {
         <SessionRow
           session={s}
           {...rowProps}
-          kids={{ running: kids.filter(busy).length, total: kids.length, open, onToggle: () => setKidsClosed((m) => ({ ...m, [s.id]: open })) }}
+          kids={{
+            running: kids.filter(busy).length,
+            total: kids.length,
+            open,
+            onToggle: () => setKidsClosed((m) => ({ ...m, [s.id]: open })),
+          }}
         />
         {open
           ? kids.map((k) => (
-              <SessionRow key={k.id} session={k} kid {...rowProps} active={k.id === activeId} unread={Boolean(unread[k.id])} runStartedAt={runStartedAt[k.id] ?? null} onSelect={() => selectSession(k.id)} />
+              <SessionRow
+                key={k.id}
+                session={k}
+                kid
+                {...rowProps}
+                active={k.id === activeId}
+                unread={Boolean(unread[k.id])}
+                runStartedAt={runStartedAt[k.id] ?? null}
+                onSelect={() => selectSession(k.id)}
+              />
             ))
           : null}
       </div>
@@ -78,11 +97,17 @@ export function SessionList(props: { query: string }) {
 
   const q = props.query.trim().toLowerCase();
   if (q) {
-    const hits = sessions.filter((s) => `${titleOf(s)} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q));
+    const hits = sessions.filter((s) =>
+      `${titleOf(s)} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q),
+    );
     return (
       <>
         <div className={styles.sec}>搜索结果</div>
-        {hits.length ? hits.map((s) => row(s, true)) : <div className={styles.empty}>没有匹配的会话</div>}
+        {hits.length ? (
+          hits.map((s) => row(s, true))
+        ) : (
+          <div className={styles.empty}>没有匹配的会话</div>
+        )}
       </>
     );
   }
@@ -100,10 +125,20 @@ export function SessionList(props: { query: string }) {
       {groups.map((g) => {
         const isClosed = Boolean(closed[g.key]);
         const shown = expanded[g.key] ? g.sessions : g.sessions.slice(0, PREVIEW);
-        const waiting = isClosed && g.sessions.some((s) => s.status === "waiting_approval" || kidsOf(s.id).some((k) => k.status === "waiting_approval"));
+        const waiting =
+          isClosed &&
+          g.sessions.some(
+            (s) =>
+              s.status === "waiting_approval" ||
+              kidsOf(s.id).some((k) => k.status === "waiting_approval"),
+          );
         return (
           <div key={g.key}>
-            <div className={styles.group} title={g.dir ?? undefined} onClick={() => setClosed((m) => ({ ...m, [g.key]: !isClosed }))}>
+            <div
+              className={styles.group}
+              title={g.dir ?? undefined}
+              onClick={() => setClosed((m) => ({ ...m, [g.key]: !isClosed }))}
+            >
               <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
               <span className={styles.groupName}>{g.name}</span>
               {waiting ? <StatusDot tone="waiting" /> : null}
@@ -123,7 +158,11 @@ export function SessionList(props: { query: string }) {
               <>
                 {shown.map((s) => row(s))}
                 {g.sessions.length > PREVIEW ? (
-                  <button type="button" className={styles.more} onClick={() => setExpanded((m) => ({ ...m, [g.key]: !m[g.key] }))}>
+                  <button
+                    type="button"
+                    className={styles.more}
+                    onClick={() => setExpanded((m) => ({ ...m, [g.key]: !m[g.key] }))}
+                  >
                     {expanded[g.key] ? "收起" : "更多"}
                   </button>
                 ) : null}

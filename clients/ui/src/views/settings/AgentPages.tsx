@@ -25,7 +25,11 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
               <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
             </>
           }
-          sub={p.available ? `${version(p.version)} · 1 个账号 · ${p.models.length} 个模型` : "未检测到 CLI"}
+          sub={
+            p.available
+              ? `${version(p.version)} · 1 个账号 · ${p.models.length} 个模型`
+              : "未检测到 CLI"
+          }
           mono
         >
           <Value tone={p.available ? "ok" : "off"}>{p.available ? "可用" : "未安装"}</Value>

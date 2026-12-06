@@ -5,17 +5,23 @@
 
 .warn {
   background: var(--color-warn-soft);
-  box-shadow: inset 3px 0 0 var(--color-warn), 0 0 0 1px var(--color-line);
+  box-shadow:
+    inset 3px 0 0 var(--color-warn),
+    0 0 0 1px var(--color-line);
 }
 
 .ask {
   background: var(--color-accent-soft);
-  box-shadow: inset 3px 0 0 var(--color-accent), 0 0 0 1px var(--color-line);
+  box-shadow:
+    inset 3px 0 0 var(--color-accent),
+    0 0 0 1px var(--color-line);
 }
 
 .settled {
   background: var(--color-surface-sub);
-  box-shadow: inset 3px 0 0 var(--color-line-strong), 0 0 0 1px var(--color-line);
+  box-shadow:
+    inset 3px 0 0 var(--color-line-strong),
+    0 0 0 1px var(--color-line);
 }
 
 .head {

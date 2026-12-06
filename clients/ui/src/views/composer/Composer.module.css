@@ -13,7 +13,9 @@
   padding: 0 4px 0 12px;
   border-radius: var(--radius-lg);
   background: var(--color-surface);
-  box-shadow: var(--shadow-1), 0 0 0 1px var(--color-line);
+  box-shadow:
+    var(--shadow-1),
+    0 0 0 1px var(--color-line);
   font-size: var(--fs-sm);
   color: var(--color-text-2);
   animation: chip-in 0.2s var(--ease);
@@ -42,16 +44,24 @@
   position: relative;
   border-radius: var(--radius-2xl);
   background: var(--color-surface);
-  box-shadow: var(--shadow-float), 0 0 0 1px var(--color-line);
+  box-shadow:
+    var(--shadow-float),
+    0 0 0 1px var(--color-line);
   transition: box-shadow 0.2s;
 }
 
 .focus {
-  box-shadow: var(--shadow-float), 0 0 0 1px var(--color-accent-ring), 0 0 0 4px var(--color-accent-soft);
+  box-shadow:
+    var(--shadow-float),
+    0 0 0 1px var(--color-accent-ring),
+    0 0 0 4px var(--color-accent-soft);
 }
 
 .drop {
-  box-shadow: var(--shadow-float), 0 0 0 2px var(--color-accent), 0 0 0 6px var(--color-accent-soft);
+  box-shadow:
+    var(--shadow-float),
+    0 0 0 2px var(--color-accent),
+    0 0 0 6px var(--color-accent-soft);
 }
 
 .grip {
@@ -92,7 +102,9 @@
   padding: 5px;
   border-radius: var(--radius-xl);
   background: var(--color-surface);
-  box-shadow: var(--shadow-pop), 0 0 0 1px var(--color-line);
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--color-line);
   animation: rise 0.16s var(--ease);
 }
 
@@ -267,7 +279,9 @@
   border-radius: var(--radius-lg);
   background: var(--color-accent);
   color: var(--color-on-accent);
-  transition: background 0.2s, transform 0.1s;
+  transition:
+    background 0.2s,
+    transform 0.1s;
 }
 
 .send:active:not(:disabled) {

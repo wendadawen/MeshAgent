@@ -1,0 +1,4 @@
+# 自动生成的协议类型与构建目录，不参与格式化
+src/protocol/generated/
+dist/
+node_modules/

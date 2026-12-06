@@ -11,9 +11,21 @@ import { openDialog } from "../../state/ui";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
-const THEMES = [["system", "跟随系统"], ["light", "亮色"], ["dark", "暗色"]] as const;
-const FONT_SCALES = [["0.93", "小"], ["1", "标准"], ["1.07", "大"], ["1.15", "特大"]] as const;
-const SEND_KEYS = [["enter", "Enter"], ["mod", "⌘ Enter"]] as const;
+const THEMES = [
+  ["system", "跟随系统"],
+  ["light", "亮色"],
+  ["dark", "暗色"],
+] as const;
+const FONT_SCALES = [
+  ["0.93", "小"],
+  ["1", "标准"],
+  ["1.07", "大"],
+  ["1.15", "特大"],
+] as const;
+const SEND_KEYS = [
+  ["enter", "Enter"],
+  ["mod", "⌘ Enter"],
+] as const;
 
 export function GeneralPage() {
   const prefs = usePrefs();
@@ -39,16 +51,28 @@ export function GeneralPage() {
       <Group title="外观" />
       <Card>
         <Row label="主题">
-          <Segmented<ThemePref> value={prefs.theme} options={THEMES} onChange={(theme) => prefs.set({ theme })} />
+          <Segmented<ThemePref>
+            value={prefs.theme}
+            options={THEMES}
+            onChange={(theme) => prefs.set({ theme })}
+          />
         </Row>
         <Row label="字体大小">
-          <Segmented value={String(prefs.fontScale)} options={FONT_SCALES} onChange={(v) => prefs.set({ fontScale: Number(v) })} />
+          <Segmented
+            value={String(prefs.fontScale)}
+            options={FONT_SCALES}
+            onChange={(v) => prefs.set({ fontScale: Number(v) })}
+          />
         </Row>
       </Card>
       <Group title="输入" />
       <Card>
         <Row label="发送消息">
-          <Segmented<SendKey> value={prefs.sendKey} options={SEND_KEYS} onChange={(sendKey) => prefs.set({ sendKey })} />
+          <Segmented<SendKey>
+            value={prefs.sendKey}
+            options={SEND_KEYS}
+            onChange={(sendKey) => prefs.set({ sendKey })}
+          />
         </Row>
       </Card>
       <Group title="语言" />
@@ -112,7 +136,12 @@ export function HubsPage() {
               sub={`${meta} · ${count} 个会话`}
             />
           ) : (
-            <Row key={hub.hubId} icon={<Icon name="monitor" size={18} className={styles.rowIco} />} label={hub.name} sub="未连接">
+            <Row
+              key={hub.hubId}
+              icon={<Icon name="monitor" size={18} className={styles.rowIco} />}
+              label={hub.name}
+              sub="未连接"
+            >
               <PhaseTag phase={2} />
               <Button size="xs" disabled>
                 切换

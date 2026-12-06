@@ -150,7 +150,21 @@ export interface PanelState {
 }
 
 export type PendingItem =
-  | { kind: "approval"; sessionId: string; ts: number; id: string; command: string; reason: string | null }
-  | { kind: "question"; sessionId: string; ts: number; id: string; prompt: string; options: QuestionOption[] };
+  | {
+      kind: "approval";
+      sessionId: string;
+      ts: number;
+      id: string;
+      command: string;
+      reason: string | null;
+    }
+  | {
+      kind: "question";
+      sessionId: string;
+      ts: number;
+      id: string;
+      prompt: string;
+      options: QuestionOption[];
+    };
 
 export type NarrowView = "list" | "chat" | "panel";

@@ -12,7 +12,9 @@ export function Popover(props: {
   className?: string;
   children: ReactNode;
 }) {
-  return <div className={cx(styles.pop, styles[props.placement], props.className)}>{props.children}</div>;
+  return (
+    <div className={cx(styles.pop, styles[props.placement], props.className)}>{props.children}</div>
+  );
 }
 
 export function MenuTitle(props: { children: ReactNode }) {
@@ -37,7 +39,9 @@ export function MenuItem(props: {
       <span className={styles.miLabel}>{props.label}</span>
       {props.meta !== undefined ? <span className={styles.miMeta}>{props.meta}</span> : null}
       {props.checked !== undefined ? (
-        <span className={styles.miCheck}>{props.checked ? <Icon name="check" size={14} /> : null}</span>
+        <span className={styles.miCheck}>
+          {props.checked ? <Icon name="check" size={14} /> : null}
+        </span>
       ) : null}
     </button>
   );
@@ -60,7 +64,12 @@ export function Dialog(props: {
   }, [onClose]);
   return (
     <div className={styles.ovl} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={cx(styles.dlg, props.narrow && styles.dlgNarrow)} role="dialog" aria-modal="true" aria-label={props.title}>
+      <div
+        className={cx(styles.dlg, props.narrow && styles.dlgNarrow)}
+        role="dialog"
+        aria-modal="true"
+        aria-label={props.title}
+      >
         <div className={styles.dlgHead}>
           <div className={styles.dlgTitle}>{props.title}</div>
           <button type="button" className={styles.dlgClose} aria-label="关闭" onClick={onClose}>
@@ -95,7 +104,12 @@ export function Toasts(props: {
             ) : null}
           </div>
           {t.detail ? (
-            <button type="button" className={styles.toastClose} aria-label="关闭" onClick={() => props.onClose(t.id)}>
+            <button
+              type="button"
+              className={styles.toastClose}
+              aria-label="关闭"
+              onClick={() => props.onClose(t.id)}
+            >
               <Icon name="x" size={13} />
             </button>
           ) : null}

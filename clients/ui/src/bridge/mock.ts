@@ -1,6 +1,14 @@
 // 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、清空、自动标题）模拟四家 Agent。
 
-import type { Command, Event, EventEnvelope, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
+import type {
+  Command,
+  Event,
+  EventEnvelope,
+  ImageAttachment,
+  QueuedMessage,
+  Reply,
+  Session,
+} from "../protocol";
 import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
 import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
@@ -44,7 +52,12 @@ export function createMockBridge(): ClientBridge {
 
   for (const { sessionId, event } of seedEvents()) push(sessionId, event);
 
-  async function stream(sid: string, run: Run, type: "text_delta" | "thinking_delta", text: string) {
+  async function stream(
+    sid: string,
+    run: Run,
+    type: "text_delta" | "thinking_delta",
+    text: string,
+  ) {
     for (let i = 0; i < text.length && !run.stopped; i += 4) {
       push(sid, { type, text: text.slice(i, i + 4) });
       await sleep(30);
@@ -69,26 +82,57 @@ export function createMockBridge(): ClientBridge {
     const turnId = `t${started}`;
     patch(sid, { status: "running" });
     push(sid, { type: "turn_started", turn_id: turnId });
-    await stream(sid, run, "thinking_delta", `用户说「${text.slice(0, 20)}」。先看一下当前目录，再给出结论。`);
+    await stream(
+      sid,
+      run,
+      "thinking_delta",
+      `用户说「${text.slice(0, 20)}」。先看一下当前目录，再给出结论。`,
+    );
     let ok = true;
     if (!run.stopped && find(sid)?.permission === "ask") {
       const id = `ap${started}`;
       const decision = await wait(sid, run, {
         type: "approval_requested",
-        request: { id, session_id: sid, tool_name: "shell", summary: "ls -la", detail: "当前为需审批模式", created_at: Date.now() },
+        request: {
+          id,
+          session_id: sid,
+          tool_name: "shell",
+          summary: "ls -la",
+          detail: "当前为需审批模式",
+          created_at: Date.now(),
+        },
       });
       ok = decision === "allow";
     }
     if (!run.stopped && ok) {
-      push(sid, { type: "tool_started", call_id: `${turnId}-ls`, name: "shell", input_summary: "ls -la" });
+      push(sid, {
+        type: "tool_started",
+        call_id: `${turnId}-ls`,
+        name: "shell",
+        input_summary: "ls -la",
+      });
       await sleep(400);
-      push(sid, { type: "tool_finished", call_id: `${turnId}-ls`, ok: true, output_summary: "Cargo.toml\ncrates\nclients\ndocs" });
+      push(sid, {
+        type: "tool_finished",
+        call_id: `${turnId}-ls`,
+        ok: true,
+        output_summary: "Cargo.toml\ncrates\nclients\ndocs",
+      });
     }
     if (!run.stopped && text.includes("问我")) {
       const id = `q${started}`;
       const reply = await wait(sid, run, {
         type: "question_requested",
-        request: { id, session_id: sid, prompt: "要继续修改文件吗？", options: [{ id: "a", label: "继续修改" }, { id: "b", label: "先不改" }], created_at: Date.now() },
+        request: {
+          id,
+          session_id: sid,
+          prompt: "要继续修改文件吗？",
+          options: [
+            { id: "a", label: "继续修改" },
+            { id: "b", label: "先不改" },
+          ],
+          created_at: Date.now(),
+        },
       });
       await stream(sid, run, "text_delta", `收到：${reply ?? ""}。\n\n`);
     }
@@ -125,7 +169,8 @@ export function createMockBridge(): ClientBridge {
 
   function startTurn(sid: string, text: string, images: ImageAttachment[]) {
     const s = find(sid);
-    if (s && !s.title) patch(sid, { title: (text || images[0]?.name || "").replace(/\s+/g, " ").slice(0, 18) });
+    if (s && !s.title)
+      patch(sid, { title: (text || images[0]?.name || "").replace(/\s+/g, " ").slice(0, 18) });
     push(sid, { type: "user_message", text, images });
     void turn(sid, text);
   }
@@ -161,12 +206,30 @@ export function createMockBridge(): ClientBridge {
         const s = find(command.session_id);
         if (!s) return { type: "ok" };
         const events = history.filter((e) => e.session_id === s.id);
-        return { type: "session_detail", session: { ...s }, events, queue: [...(queues.get(s.id) ?? [])], pending_approvals: [], pending_questions: [] };
+        return {
+          type: "session_detail",
+          session: { ...s },
+          events,
+          queue: [...(queues.get(s.id) ?? [])],
+          pending_approvals: [],
+          pending_questions: [],
+        };
       }
       case "create_session": {
         const info = PROVIDERS.find((p) => p.kind === command.provider);
         const model = command.model ?? info?.default_model ?? "default";
-        const s = makeSession({ id: `s${Date.now()}`, title: "", provider: command.provider, model, effort: command.effort, fast: command.fast, cwd: command.cwd, permission: command.permission ?? "auto", updated_at: Date.now(), created_at: Date.now() });
+        const s = makeSession({
+          id: `s${Date.now()}`,
+          title: "",
+          provider: command.provider,
+          model,
+          effort: command.effort,
+          fast: command.fast,
+          cwd: command.cwd,
+          permission: command.permission ?? "auto",
+          updated_at: Date.now(),
+          created_at: Date.now(),
+        });
         sessions.unshift(s);
         push(s.id, { type: "session_updated", session: { ...s } });
         return { type: "session", ...s };
@@ -174,7 +237,9 @@ export function createMockBridge(): ClientBridge {
       case "send_message":
         return send(command.session_id, command.text, command.images, command.steer);
       case "cancel_queued_message": {
-        const list = (queues.get(command.session_id) ?? []).filter((q) => q.id !== command.queue_id);
+        const list = (queues.get(command.session_id) ?? []).filter(
+          (q) => q.id !== command.queue_id,
+        );
         queues.set(command.session_id, list);
         push(command.session_id, { type: "queue_updated", queue: [...list] });
         return { type: "ok" };
@@ -185,16 +250,35 @@ export function createMockBridge(): ClientBridge {
       case "respond_approval":
       case "respond_question": {
         const isAppr = command.type === "respond_approval";
-        push(command.session_id, isAppr
-          ? { type: "approval_resolved", approval_id: command.approval_id, decision: command.decision, resolved_by: "human" }
-          : { type: "question_resolved", question_id: command.question_id, answer: command.answer, resolved_by: "human" });
+        push(
+          command.session_id,
+          isAppr
+            ? {
+                type: "approval_resolved",
+                approval_id: command.approval_id,
+                decision: command.decision,
+                resolved_by: "human",
+              }
+            : {
+                type: "question_resolved",
+                question_id: command.question_id,
+                answer: command.answer,
+                resolved_by: "human",
+              },
+        );
         runs.get(command.session_id)?.resolve?.(isAppr ? command.decision : command.answer);
         return { type: "ok" };
       }
       case "set_session_model": {
         const fast = command.fast ?? false;
         patch(command.session_id, { model: command.model, effort: command.effort, fast });
-        if (!runs.has(command.session_id)) push(command.session_id, { type: "model_changed", model: command.model, effort: command.effort, fast });
+        if (!runs.has(command.session_id))
+          push(command.session_id, {
+            type: "model_changed",
+            model: command.model,
+            effort: command.effort,
+            fast,
+          });
         return { type: "ok" };
       }
       case "set_session_permission":
@@ -205,14 +289,27 @@ export function createMockBridge(): ClientBridge {
         return { type: "ok" };
       case "archive_session":
         if (command.archived) stop(command.session_id);
-        patch(command.session_id, { archived: command.archived, status: command.archived ? "archived" : "idle" });
+        patch(command.session_id, {
+          archived: command.archived,
+          status: command.archived ? "archived" : "idle",
+        });
         return { type: "ok" };
       case "compact_session": {
         const sid = command.session_id;
         const used = Math.round((find(sid)?.context_used ?? 0) * 0.2);
         push(sid, { type: "turn_started", turn_id: `k${Date.now()}` });
         push(sid, { type: "context_updated", used, limit: find(sid)?.context_limit ?? 0 });
-        push(sid, { type: "turn_finished", turn_id: "k", ok: true, interrupted: false, error: null, duration_ms: 900, wait_ms: 0, model: null, usage: null });
+        push(sid, {
+          type: "turn_finished",
+          turn_id: "k",
+          ok: true,
+          interrupted: false,
+          error: null,
+          duration_ms: 900,
+          wait_ms: 0,
+          model: null,
+          usage: null,
+        });
         patch(sid, { context_used: used });
         return { type: "ok" };
       }

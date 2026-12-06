@@ -4,7 +4,14 @@ import type { HubEntry } from "../bridge/interface";
 import { isOnThisMachine } from "./connection";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
-import type { ModelInfo, ProviderInfo, ProviderKind, QueuedMessage, Session, Timeline } from "./types";
+import type {
+  ModelInfo,
+  ProviderInfo,
+  ProviderKind,
+  QueuedMessage,
+  Session,
+  Timeline,
+} from "./types";
 
 export interface HubStatus {
   current: HubEntry | undefined;
@@ -23,7 +30,8 @@ export function useHubStatus(): HubStatus {
   const localHub = useMesh((s) => s.localHub);
   const current = hubs.find((hub) => hub.hubId === hubId);
   const online = connection.state === "connected";
-  const localStopped = !online && localHub.supported && !localHub.running && (!current || isOnThisMachine(current));
+  const localStopped =
+    !online && localHub.supported && !localHub.running && (!current || isOnThisMachine(current));
   const meta =
     connection.state === "connected"
       ? connection.latencyMs !== null

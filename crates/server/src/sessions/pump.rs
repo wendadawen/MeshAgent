@@ -11,9 +11,9 @@ use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
-use crate::sessions::SessionError;
 use crate::sessions::turn::{begin_turn, format_model_label, publish_session};
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
@@ -139,25 +139,63 @@ async fn handle_event(
     event: DriverEvent,
 ) -> Result<(), SessionError> {
     match event {
-        DriverEvent::ExternalId { external_id } => apply_external_id(engine, live, external_id).await,
+        DriverEvent::ExternalId { external_id } => {
+            apply_external_id(engine, live, external_id).await
+        }
         DriverEvent::TextDelta { text } => relay(engine, live, Event::TextDelta { text }).await,
-        DriverEvent::ThinkingDelta { text } => relay(engine, live, Event::ThinkingDelta { text }).await,
-        DriverEvent::ToolStarted { call_id, name, input_summary } => {
-            relay(engine, live, Event::ToolStarted { call_id, name, input_summary }).await
+        DriverEvent::ThinkingDelta { text } => {
+            relay(engine, live, Event::ThinkingDelta { text }).await
         }
-        DriverEvent::ToolFinished { call_id, ok, output_summary } => {
-            relay(engine, live, Event::ToolFinished { call_id, ok, output_summary }).await
+        DriverEvent::ToolStarted {
+            call_id,
+            name,
+            input_summary,
+        } => {
+            relay(
+                engine,
+                live,
+                Event::ToolStarted {
+                    call_id,
+                    name,
+                    input_summary,
+                },
+            )
+            .await
         }
-        DriverEvent::ApprovalRequested { approval_id, tool_name, summary, detail } => {
-            on_approval(engine, live, approval_id, tool_name, summary, detail).await
+        DriverEvent::ToolFinished {
+            call_id,
+            ok,
+            output_summary,
+        } => {
+            relay(
+                engine,
+                live,
+                Event::ToolFinished {
+                    call_id,
+                    ok,
+                    output_summary,
+                },
+            )
+            .await
         }
-        DriverEvent::QuestionRequested { question_id, prompt, options } => {
-            on_question(engine, live, question_id, prompt, options).await
-        }
+        DriverEvent::ApprovalRequested {
+            approval_id,
+            tool_name,
+            summary,
+            detail,
+        } => on_approval(engine, live, approval_id, tool_name, summary, detail).await,
+        DriverEvent::QuestionRequested {
+            question_id,
+            prompt,
+            options,
+        } => on_question(engine, live, question_id, prompt, options).await,
         DriverEvent::ContextUpdated { used } => on_context(engine, live, used).await,
-        DriverEvent::TurnFinished { ok, interrupted, error, usage } => {
-            on_turn_finished(engine, live, ok, interrupted, error, usage).await
-        }
+        DriverEvent::TurnFinished {
+            ok,
+            interrupted,
+            error,
+            usage,
+        } => on_turn_finished(engine, live, ok, interrupted, error, usage).await,
     }
 }
 
@@ -208,7 +246,12 @@ async fn on_approval(
     };
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();
-    engine::publish(engine, Some(&session_id), Event::ApprovalRequested { request }).await?;
+    engine::publish(
+        engine,
+        Some(&session_id),
+        Event::ApprovalRequested { request },
+    )
+    .await?;
     publish_session(engine, &session).await
 }
 
@@ -236,15 +279,16 @@ async fn on_question(
     };
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();
-    engine::publish(engine, Some(&session_id), Event::QuestionRequested { request }).await?;
+    engine::publish(
+        engine,
+        Some(&session_id),
+        Event::QuestionRequested { request },
+    )
+    .await?;
     publish_session(engine, &session).await
 }
 
-async fn on_context(
-    engine: &Engine,
-    live: &LiveSession,
-    used: u64,
-) -> Result<(), SessionError> {
+async fn on_context(engine: &Engine, live: &LiveSession, used: u64) -> Result<(), SessionError> {
     let session = {
         let mut state = live.inner.lock().await;
         state.session.context_used = Some(used);
@@ -272,7 +316,8 @@ async fn on_turn_finished(
     error: Option<ErrorPayload>,
     usage: Option<TurnUsage>,
 ) -> Result<(), SessionError> {
-    let error = (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
+    let error =
+        (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
     let (session, turn_id, duration_ms, wait_ms, next, queue) = {
         let mut state = live.inner.lock().await;
         state.pending.clear();
@@ -294,7 +339,14 @@ async fn on_turn_finished(
             state.queue.pop_front().map(|item| (item.text, item.images))
         };
         let queue = queue_snapshot(&state.queue);
-        (state.session.clone(), turn_id, duration_ms, wait_ms, next, queue)
+        (
+            state.session.clone(),
+            turn_id,
+            duration_ms,
+            wait_ms,
+            next,
+            queue,
+        )
     };
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();

@@ -124,7 +124,12 @@ mod tests {
         assert_eq!(updated.idle_minutes, 0);
 
         assert!(service.update(Some("   ".into()), None).await.is_err());
-        assert!(service.update(None, Some(IDLE_MAX_MINUTES + 1)).await.is_err());
+        assert!(
+            service
+                .update(None, Some(IDLE_MAX_MINUTES + 1))
+                .await
+                .is_err()
+        );
         assert_eq!(service.get().await, updated);
 
         let reloaded = SettingsService::load(store, "MacBook".into())

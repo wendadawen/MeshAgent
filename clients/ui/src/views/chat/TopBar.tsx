@@ -21,10 +21,17 @@ export function contextText(session: Session): string {
 }
 
 export function contextPercent(session: Session): number | null {
-  return session.context_limit > 0 ? ((session.context_used ?? 0) / session.context_limit) * 100 : null;
+  return session.context_limit > 0
+    ? ((session.context_used ?? 0) / session.context_limit) * 100
+    : null;
 }
 
-export function TopBar(props: { session: Session; narrow: boolean; collapsed: boolean; onExpand: () => void }) {
+export function TopBar(props: {
+  session: Session;
+  narrow: boolean;
+  collapsed: boolean;
+  onExpand: () => void;
+}) {
   const { session } = props;
   const [infoOpen, setInfoOpen] = useState(false);
   const infoRef = useRef<HTMLDivElement>(null);
@@ -53,7 +60,12 @@ export function TopBar(props: { session: Session; narrow: boolean; collapsed: bo
           className={styles.title}
           inputClassName={styles.titleInput}
         />
-        <button type="button" className={styles.path} title={dir} onClick={() => copyText(dir, "已复制路径")}>
+        <button
+          type="button"
+          className={styles.path}
+          title={dir}
+          onClick={() => copyText(dir, "已复制路径")}
+        >
           {tailPath(dir, 3)}
         </button>
       </div>
@@ -78,7 +90,11 @@ export function TopBar(props: { session: Session; narrow: boolean; collapsed: bo
           </Popover>
         ) : null}
       </div>
-      <IconButton title="工作区" active={panelOpen && !props.narrow} onClick={() => togglePanel(session.id, props.narrow)}>
+      <IconButton
+        title="工作区"
+        active={panelOpen && !props.narrow}
+        onClick={() => togglePanel(session.id, props.narrow)}
+      >
         <Icon name="panelR" />
       </IconButton>
     </header>

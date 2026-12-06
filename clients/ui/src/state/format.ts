@@ -94,8 +94,14 @@ export function dayLabel(ts: number, now: number): string {
   const n = new Date(now);
   const y = new Date(n.getFullYear(), n.getMonth(), n.getDate() - 1);
   const same = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-  const day = same(d, n) ? "今天" : same(d, y) ? "昨天" : `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  const day = same(d, n)
+    ? "今天"
+    : same(d, y)
+      ? "昨天"
+      : `${d.getMonth() + 1} 月 ${d.getDate()} 日`;
   return `${day} ${clock(ts)}`;
 }
 
@@ -138,7 +144,12 @@ export function version(raw: string | null): string {
 }
 
 /** 「Grok 4.7 · 中 · 快速」 */
-export function modelLabel(models: ModelInfo[], id: string, effort: string | null, fast: boolean): string {
+export function modelLabel(
+  models: ModelInfo[],
+  id: string,
+  effort: string | null,
+  fast: boolean,
+): string {
   const parts = [models.find((m) => m.id === id)?.label ?? id];
   if (effort) parts.push(EFFORT_LABEL[effort] ?? effort);
   if (fast) parts.push("快速");

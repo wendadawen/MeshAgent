@@ -17,7 +17,9 @@
 }
 
 .on {
-  box-shadow: 0 0 0 1.5px var(--color-accent), 0 0 0 5px var(--color-accent-soft);
+  box-shadow:
+    0 0 0 1.5px var(--color-accent),
+    0 0 0 5px var(--color-accent-soft);
 }
 
 .vgrid {
@@ -90,7 +92,9 @@
 
 .achip.on {
   background: var(--color-surface);
-  box-shadow: 0 0 0 1.5px var(--color-accent), 0 0 0 4px var(--color-accent-soft);
+  box-shadow:
+    0 0 0 1.5px var(--color-accent),
+    0 0 0 4px var(--color-accent-soft);
 }
 
 .achip b {

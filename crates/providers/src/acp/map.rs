@@ -276,8 +276,16 @@ fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<Ac
 }
 
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
-    let call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("call").to_string();
-    let kind = update.get("kind").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("tool");
+    let call_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("call")
+        .to_string();
+    let kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool");
     // Cursor 把本机钩子执行（如 hookAdditionalContexts）也报成工具调用，并非模型行为，不上报。
     if kind.starts_with("hook") {
         return Vec::new();
@@ -288,9 +296,17 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
-        .or_else(|| update.get("rawInput").map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS)))
+        .or_else(|| {
+            update
+                .get("rawInput")
+                .map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS))
+        })
         .unwrap_or_default();
-    vec![DriverEvent::ToolStarted { call_id, name: kind.to_string(), input_summary }]
+    vec![DriverEvent::ToolStarted {
+        call_id,
+        name: kind.to_string(),
+        input_summary,
+    }]
 }
 
 fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
@@ -299,23 +315,39 @@ fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
         "failed" | "cancelled" | "error" => false,
         _ => return Vec::new(),
     };
-    let call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("call").to_string();
+    let call_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("call")
+        .to_string();
     let output_summary = update
         .get("rawOutput")
         .map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS))
-        .or_else(|| extract_tool_content_text(update).map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS)))
+        .or_else(|| {
+            extract_tool_content_text(update).map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS))
+        })
         .unwrap_or_default();
-    vec![DriverEvent::ToolFinished { call_id, ok, output_summary }]
+    vec![DriverEvent::ToolFinished {
+        call_id,
+        ok,
+        output_summary,
+    }]
 }
 
 fn map_usage_update(update: &Value) -> Option<DriverEvent> {
-    let used = update.get("used").or_else(|| update.get("usedTokens")).and_then(Value::as_u64)?;
+    let used = update
+        .get("used")
+        .or_else(|| update.get("usedTokens"))
+        .and_then(Value::as_u64)?;
     Some(DriverEvent::ContextUpdated { used })
 }
 
 fn extract_chunk_text(update: &Value) -> Option<String> {
     let content = update.get("content")?;
-    let text = content.get("text").and_then(Value::as_str).or_else(|| content.as_str())?;
+    let text = content
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| content.as_str())?;
     (!text.is_empty()).then(|| text.to_string())
 }
 
@@ -341,13 +373,24 @@ fn brief_value(value: &Value) -> String {
         let trimmed = text.trim();
         return trimmed.to_string();
     }
-    for key in ["stdout", "command", "path", "content", "message", "stderr", "error"] {
-        if let Some(text) = value.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+    for key in [
+        "stdout", "command", "path", "content", "message", "stderr", "error",
+    ] {
+        if let Some(text) = value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return text.to_string();
         }
     }
     let raw = value.to_string();
-    if raw == "null" || raw == "{}" { String::new() } else { raw }
+    if raw == "null" || raw == "{}" {
+        String::new()
+    } else {
+        raw
+    }
 }
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {
@@ -370,7 +413,15 @@ fn model_stem(model_id: &str) -> String {
 }
 
 fn strip_effort_suffix(name: &str) -> String {
-    for suffix in ["-medium", "-high", "-low", "-xhigh", "-fast", "-max", "-thinking"] {
+    for suffix in [
+        "-medium",
+        "-high",
+        "-low",
+        "-xhigh",
+        "-fast",
+        "-max",
+        "-thinking",
+    ] {
         if let Some(base) = name.strip_suffix(suffix)
             && !base.is_empty()
         {
@@ -411,7 +462,9 @@ mod tests {
         let thought = map_session_update(&json!({
             "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "思路" } }
         }));
-        assert!(matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路"));
+        assert!(
+            matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路")
+        );
 
         let hook = map_session_update(&json!({
             "update": { "sessionUpdate": "tool_call", "toolCallId": "h1", "kind": "hookAdditionalContexts", "title": "" }
@@ -426,7 +479,9 @@ mod tests {
             [DriverEvent::ToolFinished { call_id, ok: true, output_summary }] if call_id == "c1" && output_summary == "Cargo.toml"
         ));
 
-        let usage = parse_prompt_usage(&json!({ "usage": { "inputTokens": 100, "outputTokens": 25, "totalTokens": 125 } }));
+        let usage = parse_prompt_usage(
+            &json!({ "usage": { "inputTokens": 100, "outputTokens": 25, "totalTokens": 125 } }),
+        );
         assert_eq!(
             usage,
             Some(TurnUsage {

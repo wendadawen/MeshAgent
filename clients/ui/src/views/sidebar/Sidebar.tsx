@@ -34,13 +34,22 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
       </div>
 
       <div className={styles.actions}>
-        <button type="button" className={styles.newBtn} onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}>
+        <button
+          type="button"
+          className={styles.newBtn}
+          onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}
+        >
           <Icon name="compose" size={15} />
           新建会话
         </button>
         <label className={styles.search}>
           <Icon name="search" size={14} />
-          <input value={query} placeholder="搜索会话" autoComplete="off" onChange={(e) => setQuery(e.target.value)} />
+          <input
+            value={query}
+            placeholder="搜索会话"
+            autoComplete="off"
+            onChange={(e) => setQuery(e.target.value)}
+          />
         </label>
         <InboxMenu />
       </div>
@@ -75,7 +84,11 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
       ) : null}
 
       <div className={styles.foot}>
-        <button type="button" className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn} onClick={openSettings}>
+        <button
+          type="button"
+          className={settingsOpen ? `${styles.footBtn} ${styles.footOn}` : styles.footBtn}
+          onClick={openSettings}
+        >
           <Icon name="gear" size={16} />
           设置
         </button>

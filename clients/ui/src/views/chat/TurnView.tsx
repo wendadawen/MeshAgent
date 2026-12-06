@@ -12,7 +12,11 @@ import { useSmoothText } from "../hooks";
 import { TurnFooter } from "./TurnFooter";
 import styles from "./Flow.module.css";
 
-export const TurnView = memo(function TurnView(props: { sessionId: string; turn: TurnEntry; isLast: boolean }) {
+export const TurnView = memo(function TurnView(props: {
+  sessionId: string;
+  turn: TurnEntry;
+  isLast: boolean;
+}) {
   const { turn } = props;
   const live = turn.state === "live";
   const last = turn.parts.length - 1;

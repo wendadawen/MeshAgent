@@ -4,7 +4,15 @@ import { memo } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { errorLine } from "../../state/errors";
-import { clock, dayLabel, fullTime, modelLabel, sessionDir, tailPath, VENDOR_NAME } from "../../state/format";
+import {
+  clock,
+  dayLabel,
+  fullTime,
+  modelLabel,
+  sessionDir,
+  tailPath,
+  VENDOR_NAME,
+} from "../../state/format";
 import { useModels, useTimeline } from "../../state/selectors";
 import type { Entry, ModelInfo, Session } from "../../state/types";
 import { copyText, fillComposer, openLightbox } from "../../state/ui";
@@ -44,7 +52,12 @@ export function Flow(props: { session: Session }) {
   );
 }
 
-const EntryView = memo(function EntryView(props: { sessionId: string; entry: Entry; models: ModelInfo[]; isLast: boolean }) {
+const EntryView = memo(function EntryView(props: {
+  sessionId: string;
+  entry: Entry;
+  models: ModelInfo[];
+  isLast: boolean;
+}) {
   const { entry } = props;
   switch (entry.kind) {
     case "user":
@@ -55,7 +68,13 @@ const EntryView = memo(function EntryView(props: { sessionId: string; entry: Ent
               {entry.images.map((img, i) => {
                 const src = `data:${img.mime_type};base64,${img.data_base64}`;
                 return (
-                  <button key={`${img.name}${i}`} type="button" className={styles.att} title={img.name} onClick={() => openLightbox(src)}>
+                  <button
+                    key={`${img.name}${i}`}
+                    type="button"
+                    className={styles.att}
+                    title={img.name}
+                    onClick={() => openLightbox(src)}
+                  >
                     <img className={styles.attThumb} src={src} alt="" />
                     <span className={styles.attName}>{img.name}</span>
                   </button>
@@ -77,7 +96,11 @@ const EntryView = memo(function EntryView(props: { sessionId: string; entry: Ent
     case "turn":
       return <TurnView sessionId={props.sessionId} turn={entry} isLast={props.isLast} />;
     case "model":
-      return <div className={styles.note}>模型切换为 {modelLabel(props.models, entry.model, entry.effort, entry.fast)}</div>;
+      return (
+        <div className={styles.note}>
+          模型切换为 {modelLabel(props.models, entry.model, entry.effort, entry.fast)}
+        </div>
+      );
     case "note":
       return <div className={styles.note}>{entry.text}</div>;
     case "error":

@@ -3,10 +3,26 @@
 import { useEffect, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, PhaseTag, Segmented, Select, StatusDot, Switch, Tag, TextInput } from "../../components/controls";
+import {
+  Button,
+  IconButton,
+  PhaseTag,
+  Segmented,
+  Select,
+  StatusDot,
+  Switch,
+  Tag,
+  TextInput,
+} from "../../components/controls";
 import { capabilities } from "../../state/connection";
 import { relAgo } from "../../state/format";
-import { createPairingCode, revokeLink, startHub, stopHub, updateHubSettings } from "../../state/hubActions";
+import {
+  createPairingCode,
+  revokeLink,
+  startHub,
+  stopHub,
+  updateHubSettings,
+} from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { LinkLevel } from "../../state/types";
@@ -15,13 +31,21 @@ import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
-const LEVELS = [["write", "读写"], ["admin", "管理"]] as const;
+const LEVELS = [
+  ["write", "读写"],
+  ["admin", "管理"],
+] as const;
 const LEVEL_LABEL: Record<LinkLevel, string> = { write: "读写", admin: "管理" };
 
 /** 空闲休眠可选档位；当前值不在档位里时也一并列出。 */
 function idleOptions(current: number | null) {
-  const minutes = [...new Set([5, 15, 30, 60, ...(current ? [current] : [])])].sort((a, b) => a - b);
-  return [...minutes, 0].map((m) => ({ value: String(m), label: m === 0 ? "不休眠" : `${m} 分钟` }));
+  const minutes = [...new Set([5, 15, 30, 60, ...(current ? [current] : [])])].sort(
+    (a, b) => a - b,
+  );
+  return [...minutes, 0].map((m) => ({
+    value: String(m),
+    label: m === 0 ? "不休眠" : `${m} 分钟`,
+  }));
 }
 
 export function HubServicePage() {
@@ -73,7 +97,10 @@ export function HubServicePage() {
         <Row label="地址">
           <Value>{current?.lanUrls[0]?.replace(/^wss?:\/\/|\/ws$/g, "") ?? "—"}</Value>
         </Row>
-        <Row label="空闲休眠" hint="会话闲置超过该时长，就关闭它在后台的 CLI 进程以节省资源；下次发消息时自动重启并接上原对话。">
+        <Row
+          label="空闲休眠"
+          hint="会话闲置超过该时长，就关闭它在后台的 CLI 进程以节省资源；下次发消息时自动重启并接上原对话。"
+        >
           <Select
             value={String(idleMinutes ?? "")}
             disabled={!canEdit || idleMinutes === null}
@@ -102,7 +129,9 @@ export function LinksPage() {
   const links = useMesh((s) => s.links);
   const selfId = useMesh((s) => s.currentLink?.id);
   const [level, setLevel] = useState<LinkLevel>("write");
-  const [pair, setPair] = useState<{ code: string; expiresAt: number; level: LinkLevel } | null>(null);
+  const [pair, setPair] = useState<{ code: string; expiresAt: number; level: LinkLevel } | null>(
+    null,
+  );
   const now = useNow(1000);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
 
@@ -124,7 +153,8 @@ export function LinksPage() {
             <div className={styles.rowText}>
               <span className={styles.pair}>{pair.code}</span>
               <small>
-                {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} · {LEVEL_LABEL[pair.level]}
+                {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} ·{" "}
+                {LEVEL_LABEL[pair.level]}
               </small>
             </div>
             <Button size="sm" onClick={() => copyText(pair.code)}>
@@ -150,7 +180,13 @@ export function LinksPage() {
         {links.map((d) => (
           <Row
             key={d.id}
-            icon={<Icon name={/mac|pc|windows/i.test(d.name) ? "monitor" : "phone"} size={18} className={styles.rowIco} />}
+            icon={
+              <Icon
+                name={/mac|pc|windows/i.test(d.name) ? "monitor" : "phone"}
+                size={18}
+                className={styles.rowIco}
+              />
+            }
             label={
               <>
                 {d.name}
@@ -160,7 +196,11 @@ export function LinksPage() {
             sub={`${LEVEL_LABEL[d.level]} · 最近在线 ${relAgo(d.last_seen_at, now)}`}
           >
             <PhaseTag phase={2} />
-            <Select value={d.level} groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]} disabled />
+            <Select
+              value={d.level}
+              groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]}
+              disabled
+            />
             <Button size="xs" onClick={() => void revokeLink(d.id)}>
               踢下线
             </Button>
@@ -193,7 +233,18 @@ export function NetworkPage() {
         <EmptyRow>暂无代理</EmptyRow>
         <div className={styles.row}>
           <TextInput placeholder="名称" className={styles.nameInput} disabled />
-          <Select value="SOCKS5" groups={[{ options: [{ value: "SOCKS5", label: "SOCKS5" }, { value: "HTTP", label: "HTTP" }] }]} disabled />
+          <Select
+            value="SOCKS5"
+            groups={[
+              {
+                options: [
+                  { value: "SOCKS5", label: "SOCKS5" },
+                  { value: "HTTP", label: "HTTP" },
+                ],
+              },
+            ]}
+            disabled
+          />
           <TextInput grow placeholder="host:port" disabled />
           <PhaseTag phase={3} />
           <Button size="sm" disabled>

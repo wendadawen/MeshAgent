@@ -51,7 +51,9 @@ export function Row(props: {
           {props.label}
           {props.hint ? <Hint text={props.hint} /> : null}
         </b>
-        {props.sub ? <small className={props.mono ? styles.mono : undefined}>{props.sub}</small> : null}
+        {props.sub ? (
+          <small className={props.mono ? styles.mono : undefined}>{props.sub}</small>
+        ) : null}
       </div>
       {props.children}
     </>
