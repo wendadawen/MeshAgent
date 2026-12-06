@@ -2,9 +2,11 @@
 
 import { useMemo } from "react";
 import type { HubEntry } from "../bridge/interface";
-import { isOnThisMachine } from "./connection";
+import { capabilities, isOnThisMachine } from "./connection";
+import { compareSemver } from "./format";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
+import { useUpdater } from "./updater";
 import type {
   AccountProfile,
   ModelInfo,
@@ -21,6 +23,8 @@ export interface HubStatus {
   online: boolean;
   /** 当前 Hub（或还没有 Hub 时）是一台已停止的同机 Hub，可以在本机启动。 */
   localStopped: boolean;
+  /** 本机运行的 Hub 版本落后于当前桌面客户端，需要重启换新。 */
+  localOutdated: { appVersion: string; serverVersion: string } | null;
   /** 一句话状态：「局域网 · 6ms」「已停止」「重连第 2 次」「离线」。 */
   meta: string;
 }
@@ -31,10 +35,21 @@ export function useHubStatus(): HubStatus {
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
   const localHub = useMesh((s) => s.localHub);
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const appVersion = useUpdater((s) => s.state.current);
   const current = hubs.find((hub) => hub.hubId === hubId);
   const online = connection.state === "connected";
   const localStopped =
     !online && localHub.supported && !localHub.running && (!current || isOnThisMachine(current));
+  const localOutdated =
+    online &&
+    isAdmin &&
+    capabilities().canStartLocalHub &&
+    isOnThisMachine(current) &&
+    appVersion &&
+    compareSemver(appVersion, connection.server.version) > 0
+      ? { appVersion, serverVersion: connection.server.version }
+      : null;
   const viaLabel =
     connection.state === "connected" ? (connection.via === "relay" ? "中继" : "局域网") : "";
   const meta =
@@ -47,7 +62,7 @@ export function useHubStatus(): HubStatus {
         : connection.state === "reconnecting"
           ? `重连第 ${connection.attempt} 次`
           : "离线";
-  return { current, online, localStopped, meta };
+  return { current, online, localStopped, localOutdated, meta };
 }
 
 const NO_MODELS: ModelInfo[] = [];

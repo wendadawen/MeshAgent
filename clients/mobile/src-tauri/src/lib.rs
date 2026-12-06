@@ -75,6 +75,7 @@ pub fn run() {
             commands::mesh_local_hub_status,
             commands::mesh_start_local_hub,
             commands::mesh_notify,
+            commands::mesh_open_external,
             commands::mesh_update_state,
             commands::mesh_update_check,
             commands::mesh_update_install,

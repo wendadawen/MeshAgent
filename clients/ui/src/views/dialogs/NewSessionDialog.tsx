@@ -29,6 +29,7 @@ function pickModel(
 }
 
 export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) {
+  const hubId = useMesh((s) => s.hubId);
   const providers = useMesh((s) => s.providers);
   const accounts = useMesh((s) => s.accounts);
   const recentDir = useMesh(
@@ -37,7 +38,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       s.sessions.find((x) => x.cwd && !x.archived)?.cwd ??
       null,
   );
-  const last = usePrefs((s) => s.last);
+  const last = usePrefs((s) => s.lastForHub(hubId));
   const [provider, setProvider] = useState<ProviderKind>(last.provider);
   const providerAccounts = useMemo(
     () => customAccountsOf(accounts, provider),

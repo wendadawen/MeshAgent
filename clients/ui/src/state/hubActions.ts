@@ -13,6 +13,7 @@ import {
   invoke,
   pairHub,
   removeHub,
+  restartLocalHub,
   startLocalHub,
   updateHubNetwork,
 } from "./connection";
@@ -33,6 +34,16 @@ export async function startHub() {
 export async function stopHub() {
   try {
     await invoke({ type: "stop_hub" });
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+/** 重启同机 Hub 以切换到最新内嵌版本。 */
+export async function upgradeLocalHub() {
+  try {
+    await restartLocalHub();
+    toast("本机 Hub 已重启换新", "check");
   } catch (err) {
     reportError(err);
   }

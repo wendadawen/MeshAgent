@@ -241,6 +241,21 @@ pub fn mesh_notify(app: AppHandle, title: String, body: String) {
 }
 
 #[tauri::command]
+pub fn mesh_open_external(url: String) -> CommandResult<()> {
+    let clean = url.trim();
+    if !(clean.starts_with("https://") || clean.starts_with("http://")) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "仅允许打开 http:// 或 https:// 外部链接",
+        ));
+    }
+    Err(ErrorPayload::new(
+        ErrorCode::Unsupported,
+        "当前宿主未提供系统浏览器打开能力",
+    ))
+}
+
+#[tauri::command]
 pub async fn mesh_update_state() -> CommandResult<UpdateStateDto> {
     Ok(UpdateStateDto::Idle {
         current: env!("CARGO_PKG_VERSION").to_owned(),

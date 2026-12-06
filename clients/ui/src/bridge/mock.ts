@@ -439,6 +439,9 @@ export function createMockBridge(): ClientBridge {
     startLocalHub: async () => hub.startLocalHub(),
     notify: async () => undefined,
     requestCamera: async () => true,
+    openExternal: async (url) => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
     getUpdateState: async () => ({ status: "idle", current: "0.1.0" }),
     checkUpdate: async () => ({ status: "up_to_date", current: "0.1.0" }),
     installUpdate: async () => undefined,

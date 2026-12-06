@@ -2,7 +2,9 @@ package dev.meshagent.mobile
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -69,6 +71,21 @@ class AndroidHostBridge(
     @JavascriptInterface
     fun stopKeepAlive() {
         KeepAliveService.stop(activity)
+    }
+
+    @JavascriptInterface
+    fun openExternal(url: String?): Boolean {
+        val clean = url?.trim().orEmpty()
+        if (!(clean.startsWith("https://") || clean.startsWith("http://"))) return false
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray) {

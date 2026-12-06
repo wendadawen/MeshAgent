@@ -39,9 +39,15 @@ interface Prefs {
   lastHubId: string | null;
   notify: NotifyPrefs;
   last: LastChoice;
-  set: (patch: Partial<Omit<Prefs, "set" | "setNotify" | "togglePin">>) => void;
+  /** 按 Hub 隔离的「上次新建会话选择」，防止多台电脑间目录与账号串台。 */
+  lastByHub: Record<string, LastChoice>;
+  set: (
+    patch: Partial<Omit<Prefs, "set" | "setNotify" | "togglePin" | "lastForHub" | "setLastForHub">>,
+  ) => void;
   setNotify: (patch: Partial<NotifyPrefs>) => void;
   togglePin: (sessionId: string) => void;
+  lastForHub: (hubId: string | null) => LastChoice;
+  setLastForHub: (hubId: string | null, next: LastChoice) => void;
 }
 
 export const SIZE = {
@@ -52,7 +58,7 @@ export const SIZE = {
 
 export const usePrefs = create<Prefs>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       theme: "system",
       fontScale: 1,
       sendKey: "enter",
@@ -78,6 +84,7 @@ export const usePrefs = create<Prefs>()(
         permission: "auto",
         dir: null,
       },
+      lastByHub: {},
       set: (patch) => set(patch),
       setNotify: (patch) => set((s) => ({ notify: { ...s.notify, ...patch } })),
       togglePin: (sessionId) =>
@@ -85,6 +92,17 @@ export const usePrefs = create<Prefs>()(
           pinned: s.pinned.includes(sessionId)
             ? s.pinned.filter((id) => id !== sessionId)
             : [sessionId, ...s.pinned],
+        })),
+      lastForHub: (hubId) => {
+        const s = get();
+        if (hubId && s.lastByHub[hubId]) return s.lastByHub[hubId];
+        // 新切换的未记录 Hub 保留模型偏好，但绝不跨机器沿用另一台电脑的目录和账号。
+        return { ...s.last, dir: null, accountId: null };
+      },
+      setLastForHub: (hubId, next) =>
+        set((s) => ({
+          last: next,
+          lastByHub: hubId ? { ...s.lastByHub, [hubId]: next } : s.lastByHub,
         })),
     }),
     { name: "meshagent.prefs" },

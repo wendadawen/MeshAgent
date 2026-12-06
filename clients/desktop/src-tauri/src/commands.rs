@@ -208,3 +208,36 @@ pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResu
         .await
         .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }
+
+/// 使用系统默认浏览器打开外部链接，严格限定 `http://` 与 `https://` 协议。
+#[tauri::command]
+pub fn mesh_open_external(url: String) -> CommandResult<()> {
+    let clean = url.trim();
+    if !(clean.starts_with("https://") || clean.starts_with("http://")) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "仅允许打开 http:// 或 https:// 外部链接",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(clean);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", clean]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(clean);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("打开浏览器失败: {err}")))
+}

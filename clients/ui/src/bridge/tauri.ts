@@ -6,6 +6,7 @@ import type { Command, Reply } from "../protocol";
 import {
   checkAndroidUpdate,
   getAndroidUpdater,
+  openAndroidExternal,
   parseAndroidUpdateConfig,
   parseAndroidUpdateState,
   requestAndroidCamera,
@@ -93,6 +94,8 @@ export function createTauriBridge(): ClientBridge {
     startLocalHub: () => invoke("mesh_start_local_hub"),
     notify: (title, body) => invoke("mesh_notify", { title, body }),
     requestCamera: () => requestAndroidCamera(),
+    openExternal: (url: string) =>
+      openAndroidExternal(url) ? Promise.resolve() : invoke("mesh_open_external", { url }),
     getUpdateState: () =>
       androidUpdater
         ? Promise.resolve(parseAndroidUpdateState(androidUpdater.getStateJson()))

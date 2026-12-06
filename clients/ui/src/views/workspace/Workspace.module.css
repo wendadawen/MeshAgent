@@ -45,6 +45,15 @@
   white-space: nowrap;
 }
 
+.tabBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  color: inherit;
+  font: inherit;
+}
+
 .tab:hover {
   color: var(--color-text);
 }
