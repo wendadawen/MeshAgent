@@ -52,14 +52,13 @@ impl HubPool {
             name: payload.name,
             lan_urls: payload.lan_addrs.iter().map(|addr| lan_url(addr)).collect(),
             relay_url: payload.relay_url,
+            hub_pub_key: (!payload.hub_pub_key.trim().is_empty()).then_some(payload.hub_pub_key),
             token: None,
+            lan_first: true,
+            use_relay: true,
         };
         let probe_id = format!("pairing:{}", hub.hub_id);
-        self.connect(HubConfig {
-            hub_id: probe_id.clone(),
-            ..hub.clone()
-        })
-        .await?;
+        self.connect_slot(probe_id.clone(), hub.clone()).await;
         let redeem = Command::RedeemPairingCode {
             code: code.to_owned(),
             link_name: link_name.to_owned(),
@@ -74,11 +73,42 @@ impl HubPool {
             Ok(other) => Err(ConnectorError::Transport(format!(
                 "配对返回了意外结果: {other:?}"
             ))),
-            Err(ConnectorError::Disconnected(_) | ConnectorError::Timeout(_)) => Err(
-                ConnectorError::Transport(format!("无法连接 {}", hub.lan_urls.join("、"))),
-            ),
+            Err(ConnectorError::Disconnected(_) | ConnectorError::Timeout(_)) => {
+                let mut targets = hub.lan_urls.clone();
+                if let Some(r) = &hub.relay_url {
+                    targets.push(r.clone());
+                }
+                Err(ConnectorError::Transport(format!(
+                    "无法连接 {}",
+                    targets.join("、")
+                )))
+            }
             Err(err) => Err(err),
         }
+    }
+
+    async fn connect_slot(&self, slot_id: String, config: HubConfig) {
+        self.stop_hub(&slot_id).await;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (state_tx, state_rx) = watch::channel(ConnectionState::Connecting);
+        let (rpc_tx, rpc_rx) = mpsc::channel(64);
+        let args = ConnArgs {
+            slot_id: slot_id.clone(),
+            config,
+            transport: Arc::clone(&self.transport),
+            events_tx: self.events_tx.clone(),
+            timing: self.timing,
+        };
+        let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx);
+        lock(&self.hubs).insert(
+            slot_id,
+            HubSlot {
+                cancel_tx,
+                state_rx,
+                rpc_tx,
+                join: StdMutex::new(Some(join)),
+            },
+        );
     }
 
     async fn stop_hub(&self, hub_id: &str) -> bool {
@@ -150,26 +180,8 @@ fn ready_result(state: &ConnectionState, hub_id: &str) -> Option<Result<(), Conn
 #[async_trait]
 impl HubConnector for HubPool {
     async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError> {
-        self.stop_hub(&config.hub_id).await;
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (state_tx, state_rx) = watch::channel(ConnectionState::Connecting);
-        let (rpc_tx, rpc_rx) = mpsc::channel(64);
-        let args = ConnArgs {
-            config: config.clone(),
-            transport: Arc::clone(&self.transport),
-            events_tx: self.events_tx.clone(),
-            timing: self.timing,
-        };
-        let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx);
-        lock(&self.hubs).insert(
-            config.hub_id,
-            HubSlot {
-                cancel_tx,
-                state_rx,
-                rpc_tx,
-                join: StdMutex::new(Some(join)),
-            },
-        );
+        let slot_id = config.hub_id.clone();
+        self.connect_slot(slot_id, config).await;
         Ok(())
     }
 

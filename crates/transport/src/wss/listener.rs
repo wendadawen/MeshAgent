@@ -1,0 +1,179 @@
+//! Hub 侧 WSS 中继监听器。
+//!
+//! 主动维持到中继 `/hub` 的控制长连接，收到新 Link 接入通知后按需打开 `/bridge`
+//! 并完成 Noise XX 端到端加密握手，最后以标准 `Listener::accept` 交给网关层。
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+
+use crate::crypto::{NoiseKeypair, handshake_responder};
+use crate::traits::{Channel, Listener, TransportError};
+use crate::ws::WsChannel;
+
+use super::{build_relay_ws_url, sanitize_relay_url_for_pairing, validate_relay_url};
+
+const ACCEPT_QUEUE_CAPACITY: usize = 64;
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize)]
+struct RelayNotice {
+    #[serde(rename = "type")]
+    kind: String,
+    conn_id: Option<String>,
+}
+
+pub(super) struct WssListener {
+    display_addr: String,
+    incoming: Mutex<mpsc::Receiver<Box<dyn Channel>>>,
+    task: JoinHandle<()>,
+}
+
+impl WssListener {
+    pub(super) fn connect(
+        relay_url: &str,
+        node_id: String,
+        keypair: NoiseKeypair,
+    ) -> Result<Self, TransportError> {
+        let normalized = validate_relay_url(relay_url)?;
+        let display_addr = sanitize_relay_url_for_pairing(&normalized);
+        let (tx, rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
+        let task = tokio::spawn(hub_control_loop(normalized, node_id, keypair, tx));
+        Ok(Self {
+            display_addr,
+            incoming: Mutex::new(rx),
+            task,
+        })
+    }
+}
+
+impl Drop for WssListener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn hub_control_loop(
+    relay_url: String,
+    node_id: String,
+    keypair: NoiseKeypair,
+    tx: mpsc::Sender<Box<dyn Channel>>,
+) {
+    let hub_ws_url = match build_relay_ws_url(&relay_url, "hub", "node_id", &node_id, true) {
+        Ok(url) => url,
+        Err(err) => {
+            warn!(error = %err, "构造中继控制地址失败，停止监听");
+            return;
+        }
+    };
+    let mut backoff = INITIAL_BACKOFF;
+
+    loop {
+        if tx.is_closed() {
+            break;
+        }
+        match tokio_tungstenite::connect_async(&hub_ws_url).await {
+            Ok((mut ws, _)) => {
+                info!(relay = %sanitize_relay_url_for_pairing(&relay_url), "已连接 WSS 中继");
+                backoff = INITIAL_BACKOFF;
+
+                while let Some(item) = ws.next().await {
+                    if tx.is_closed() {
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                    match item {
+                        Ok(Message::Text(text)) => {
+                            if let Ok(notice) = serde_json::from_str::<RelayNotice>(&text)
+                                && notice.kind == "accept"
+                                && let Some(conn_id) = notice.conn_id
+                            {
+                                let relay = relay_url.clone();
+                                let kp = keypair.clone();
+                                let tx = tx.clone();
+                                tokio::spawn(async move {
+                                    bridge_and_enqueue(relay, conn_id, kp, tx).await;
+                                });
+                            }
+                        }
+                        Ok(Message::Ping(payload)) => {
+                            if ws.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => {}
+                        Ok(Message::Close(_)) => break,
+                        Err(err) => {
+                            debug!(error = %err, "WSS 中继控制连接断开");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                debug!(
+                    relay = %sanitize_relay_url_for_pairing(&relay_url),
+                    error = %err,
+                    retry_secs = backoff.as_secs(),
+                    "连接 WSS 中继失败，稍后重试"
+                );
+            }
+        }
+        if tx.is_closed() {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn bridge_and_enqueue(
+    relay_url: String,
+    conn_id: String,
+    keypair: NoiseKeypair,
+    tx: mpsc::Sender<Box<dyn Channel>>,
+) {
+    let bridge_url = match build_relay_ws_url(&relay_url, "bridge", "conn_id", &conn_id, true) {
+        Ok(url) => url,
+        Err(err) => {
+            debug!(%conn_id, error = %err, "构造桥接地址失败");
+            return;
+        }
+    };
+    let (socket, _) = match tokio_tungstenite::connect_async(&bridge_url).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            debug!(%conn_id, error = %err, "打开中继桥接连接失败");
+            return;
+        }
+    };
+    let raw: Box<dyn Channel> =
+        Box::new(WsChannel::from_client(socket, format!("relay:{conn_id}")));
+    match handshake_responder(raw, &keypair).await {
+        Ok(enc) => {
+            let _ = tx.send(Box::new(enc)).await;
+        }
+        Err(err) => {
+            debug!(%conn_id, error = %err, "中继通道 Noise 握手失败");
+        }
+    }
+}
+
+#[async_trait]
+impl Listener for WssListener {
+    async fn accept(&self) -> Result<Box<dyn Channel>, TransportError> {
+        let mut rx = self.incoming.lock().await;
+        rx.recv().await.ok_or(TransportError::Closed)
+    }
+
+    fn local_addr(&self) -> String {
+        self.display_addr.clone()
+    }
+}

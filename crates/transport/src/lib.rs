@@ -1,12 +1,18 @@
-//! 可插拔加密通信传输层（服务端与原生客户端共用）。
+//! MeshAgent 传输层入口。
 //!
-//! 本包仅负责“建立通道与收发字节帧”，不感知任何会话或业务逻辑。
-//! 第 1 阶段实现本机/局域网直连（`lan`），后续无痛扩展 WSS 中继（`wss`）与 P2P（`p2p`）。
+//! 统一提供抽象接口、Noise XX 端到端加密、局域网直连与远程 WSS 中继实现。
 
+pub mod crypto;
 pub mod lan;
+pub mod mesh;
 pub mod traits;
+mod ws;
+pub mod wss;
 
-pub use lan::{LanTransport, lan_url};
+pub use crypto::NoiseKeypair;
+pub use lan::{LanTransport, detect_lan_addrs, lan_url};
+pub use mesh::MeshTransport;
 pub use traits::{
     Channel, Endpoint, FrameCipher, Listener, PlainCipher, Transport, TransportError,
 };
+pub use wss::{WssTransport, sanitize_relay_url_for_pairing, validate_relay_url};

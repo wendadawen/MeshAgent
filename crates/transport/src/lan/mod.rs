@@ -1,12 +1,15 @@
-//! 本机与同局域网 WebSocket 直连传输。
+//! 本机与同局域网 WebSocket 直连传输（支持 Noise XX 端到端加密与局域网 IP 探测）。
 
-mod channel;
+pub mod addrs;
 mod listener;
 
 use async_trait::async_trait;
 
+use crate::crypto::{NoiseKeypair, handshake_initiator};
 use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
+use crate::ws::WsChannel;
 
+pub use addrs::detect_lan_addrs;
 use listener::LanListener;
 
 /// 监听地址（`host:port`）对应的直连 WebSocket 地址。
@@ -16,11 +19,26 @@ pub fn lan_url(addr: &str) -> String {
 
 /// 局域网 WebSocket 传输实现。
 #[derive(Debug, Default, Clone)]
-pub struct LanTransport;
+pub struct LanTransport {
+    encrypted: bool,
+    keypair: Option<NoiseKeypair>,
+}
 
 impl LanTransport {
+    /// 明文模式（仅限底层传输单测或回环调试使用）。
     pub fn new() -> Self {
-        Self
+        Self {
+            encrypted: false,
+            keypair: None,
+        }
+    }
+
+    /// 端到端加密模式（Noise XX）。服务端需传入持久化的 Hub 密钥对，客户端可传 `None` 使用临时密钥对。
+    pub fn encrypted(keypair: Option<NoiseKeypair>) -> Self {
+        Self {
+            encrypted: true,
+            keypair,
+        }
     }
 }
 
@@ -32,23 +50,40 @@ impl Transport for LanTransport {
 
     async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
         match endpoint {
-            Endpoint::LanWs { url } => {
+            Endpoint::LanWs {
+                url,
+                expected_pub_key,
+            } => {
                 let (socket, _) = tokio_tungstenite::connect_async(url)
                     .await
                     .map_err(|err| TransportError::Connect(format!("{url}: {err}")))?;
-                Ok(Box::new(channel::LanChannel::from_client(
-                    socket,
-                    url.clone(),
-                )))
+                let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(socket, url.clone()));
+                if !self.encrypted {
+                    return Ok(raw);
+                }
+                let kp = match &self.keypair {
+                    Some(kp) => kp.clone(),
+                    None => NoiseKeypair::generate()?,
+                };
+                let enc = handshake_initiator(raw, &kp, expected_pub_key.as_deref()).await?;
+                Ok(Box::new(enc))
             }
-            Endpoint::WssRelay { .. } => {
-                Err(TransportError::Connect("暂不支持 WSS 中继连接".into()))
-            }
+            Endpoint::WssRelay { .. } => Err(TransportError::Connect(
+                "LanTransport 不处理 WSS 中继端点".into(),
+            )),
         }
     }
 
     async fn listen(&self, bind_addr: &str) -> Result<Box<dyn Listener>, TransportError> {
-        Ok(Box::new(LanListener::bind(bind_addr).await?))
+        let kp = if self.encrypted {
+            Some(match &self.keypair {
+                Some(kp) => kp.clone(),
+                None => NoiseKeypair::generate()?,
+            })
+        } else {
+            None
+        };
+        Ok(Box::new(LanListener::bind(bind_addr, kp).await?))
     }
 }
 
@@ -72,7 +107,10 @@ mod tests {
         let connector = transport.clone();
         let client_task = tokio::spawn(async move {
             connector
-                .connect(&Endpoint::LanWs { url })
+                .connect(&Endpoint::LanWs {
+                    url,
+                    expected_pub_key: None,
+                })
                 .await
                 .expect("连接")
         });
@@ -115,54 +153,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skip_ping_and_reject_relay() {
-        let transport = LanTransport::new();
-        let listener = transport.listen("127.0.0.1:0").await.expect("监听");
-        let url = format!("ws://{}", listener.local_addr());
+    async fn encrypted_lan_verifies_hub_pub_key() {
+        let hub_kp = NoiseKeypair::generate().expect("hub kp");
+        let hub_pub = hub_kp.public_base64();
+        let server_t = LanTransport::encrypted(Some(hub_kp));
+        let client_t = LanTransport::encrypted(None);
+
+        let listener = server_t.listen("127.0.0.1:0").await.expect("监听");
+        let url = format!("ws://{}/ws", listener.local_addr());
+
+        let ct = client_t.clone();
         let client_task = tokio::spawn(async move {
-            tokio_tungstenite::connect_async(url)
-                .await
-                .expect("原始连接")
-        });
-        let server = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .expect("等待接入超时")
-            .expect("接入");
-        let (mut raw, _) = timeout(Duration::from_secs(2), client_task)
-            .await
-            .expect("原始客户端")
-            .expect("握手");
-
-        use futures_util::SinkExt;
-        use tokio_tungstenite::tungstenite::Message;
-        raw.send(Message::Ping(Default::default()))
-            .await
-            .expect("发送 Ping");
-        raw.send(Message::text("payload")).await.expect("发送文本");
-
-        let got = timeout(Duration::from_secs(2), server.recv())
-            .await
-            .expect("接收超时")
-            .expect("接收");
-        assert_eq!(got, Some(b"payload".to_vec()));
-
-        match transport
-            .connect(&Endpoint::WssRelay {
-                relay_url: "wss://relay.invalid/ws".into(),
-                node_id: "node".into(),
+            ct.connect(&Endpoint::LanWs {
+                url,
+                expected_pub_key: Some(hub_pub),
             })
             .await
-        {
-            Err(TransportError::Connect(_)) => {}
-            Ok(_) => panic!("中继连接应当失败"),
-            Err(err) => panic!("中继错误类型不符: {err}"),
-        }
+            .expect("加密连接")
+        });
+        let server = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept");
+        let client = timeout(Duration::from_secs(3), client_task)
+            .await
+            .expect("join")
+            .expect("connect");
 
-        match transport.listen("not-an-address").await {
-            Err(TransportError::Bind(_)) => {}
-            Ok(_) => panic!("非法地址应当绑定失败"),
-            Err(err) => panic!("绑定错误类型不符: {err}"),
-        }
+        let payload = vec![42u8; 96 * 1024];
+        client.send(payload.clone()).await.expect("send");
+        let got = server.recv().await.expect("recv").expect("some");
+        assert_eq!(got, payload);
     }
 
     #[tokio::test]
@@ -171,7 +192,6 @@ mod tests {
         let listener = transport.listen("127.0.0.1:0").await.expect("监听");
         let addr = listener.local_addr();
 
-        // 模拟桌面端本机探活：只做裸 TCP 建连后立刻断开，不应导致监听退出。
         for _ in 0..3 {
             let probe = tokio::net::TcpStream::connect(&addr)
                 .await
@@ -183,7 +203,10 @@ mod tests {
         let connector = transport.clone();
         let client_task = tokio::spawn(async move {
             connector
-                .connect(&Endpoint::LanWs { url })
+                .connect(&Endpoint::LanWs {
+                    url,
+                    expected_pub_key: None,
+                })
                 .await
                 .expect("探活后的正式 WebSocket 连接")
         });

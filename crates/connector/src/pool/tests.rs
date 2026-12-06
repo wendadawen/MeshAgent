@@ -267,7 +267,10 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
         name: "本机".into(),
         lan_urls: vec![dead_url, url],
         relay_url: None,
+        hub_pub_key: None,
         token: Some("tok".into()),
+        lan_first: true,
+        use_relay: true,
     })
     .await
     .expect("启动连接");
@@ -419,7 +422,10 @@ async fn auth_error_does_not_reconnect() {
         name: "远端".into(),
         lan_urls: vec![url],
         relay_url: None,
+        hub_pub_key: None,
         token: Some("nope".into()),
+        lan_first: true,
+        use_relay: true,
     })
     .await
     .expect("启动连接");
@@ -449,4 +455,88 @@ async fn auth_error_does_not_reconnect() {
     assert!(again.is_err(), "鉴权失败后不应重连");
     let err = pool.disconnect("missing").await.expect_err("未知 Hub");
     assert!(matches!(err, ConnectorError::HubNotFound(_)));
+}
+
+#[tokio::test]
+async fn lan_failure_falls_back_to_relay_and_reports_via() {
+    use mesh_transport::{Endpoint, Listener, TransportError};
+
+    struct RelayFallbackTransport {
+        lan: LanTransport,
+        relay_target_url: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for RelayFallbackTransport {
+        fn name(&self) -> &'static str {
+            "test-fallback"
+        }
+
+        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match endpoint {
+                Endpoint::LanWs { .. } => self.lan.connect(endpoint).await,
+                Endpoint::WssRelay { .. } => {
+                    self.lan
+                        .connect(&Endpoint::LanWs {
+                            url: self.relay_target_url.clone(),
+                            expected_pub_key: None,
+                        })
+                        .await
+                }
+            }
+        }
+
+        async fn listen(&self, bind_addr: &str) -> Result<Box<dyn Listener>, TransportError> {
+            self.lan.listen(bind_addr).await
+        }
+    }
+
+    let lan = LanTransport::new();
+    let listener = lan.listen("127.0.0.1:0").await.expect("监听");
+    let relay_target_url = format!("ws://{}", listener.local_addr());
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("占用端口");
+    let dead_url = format!("ws://{}", dead.local_addr().expect("地址"));
+    drop(dead);
+
+    let (hello_tx, _hello_rx) = mpsc::channel(4);
+    let list_dirs_tx = Arc::new(Mutex::new(None));
+    tokio::spawn(async move {
+        if let Ok(ch) = listener.accept().await {
+            drive_conn(ch, 1, hello_tx, None, list_dirs_tx).await;
+        }
+    });
+
+    let transport = Arc::new(RelayFallbackTransport {
+        lan,
+        relay_target_url,
+    });
+    let pool = HubPool::with_timing(transport, fast_timing());
+    pool.connect(HubConfig {
+        hub_id: "h-relay".into(),
+        name: "远程".into(),
+        lan_urls: vec![dead_url],
+        relay_url: Some("wss://relay.example.com".into()),
+        hub_pub_key: None,
+        token: Some("tok".into()),
+        lan_first: true,
+        use_relay: true,
+    })
+    .await
+    .expect("连接");
+
+    let pong = pool
+        .send_command("h-relay", Command::Ping)
+        .await
+        .expect("Ping");
+    assert_eq!(pong, Reply::Pong { server_time: 42 });
+    assert!(matches!(
+        pool.state("h-relay").await,
+        Some(ConnectionState::Connected {
+            via: crate::traits::ConnectionVia::Relay,
+            ..
+        })
+    ));
+    pool.disconnect("h-relay").await.expect("断开");
 }

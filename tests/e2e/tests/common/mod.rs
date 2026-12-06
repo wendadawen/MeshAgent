@@ -11,7 +11,7 @@ use mesh_connector::{ConnectionState, HubConfig, HubConnector, HubEvent, HubPool
 use mesh_protocol::{Command, Event, EventEnvelope, ProviderKind, Reply, Session};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::{ServerConfig, ServerHandle, start_server};
-use mesh_transport::{LanTransport, Transport};
+use mesh_transport::{MeshTransport, Transport};
 use tokio::sync::broadcast;
 use tokio::time::{Duration, Instant, timeout};
 
@@ -76,7 +76,7 @@ impl Running {
             .map_err(|err| format!("启动服务失败: {err}"))?;
         let code = std::fs::read_to_string(data_dir.join(FIRST_PAIRING_FILE))
             .map_err(|err| format!("读取首次配对码失败: {err}"))?;
-        let hub = HubPool::new(Arc::new(LanTransport::new()))
+        let hub = HubPool::new(Arc::new(MeshTransport::client()))
             .pair(&code, "e2e-mac")
             .await
             .map_err(|err| format!("首次配对失败: {err}"))?;
@@ -170,7 +170,7 @@ pub async fn connect(
     token: Option<&str>,
     hub_id: &str,
 ) -> Result<(HubPool, broadcast::Receiver<HubEvent>), String> {
-    let transport: Arc<dyn Transport> = Arc::new(LanTransport::new());
+    let transport: Arc<dyn Transport> = Arc::new(MeshTransport::client());
     let pool = HubPool::new(transport);
     let mut events = pool.subscribe();
     pool.connect(HubConfig {
@@ -178,7 +178,10 @@ pub async fn connect(
         name: hub_id.to_owned(),
         lan_urls: vec![ws_url.to_owned()],
         relay_url: None,
+        hub_pub_key: None,
         token: token.map(ToOwned::to_owned),
+        lan_first: true,
+        use_relay: true,
     })
     .await
     .map_err(|err| format!("连接 {hub_id} 失败: {err}"))?;

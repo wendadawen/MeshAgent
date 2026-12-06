@@ -16,4 +16,8 @@ idle_minutes: number,
 /**
  * 各厂商自定义启用的模型 ID 列表（未包含某个厂商键表示该厂商全部启用）。
  */
-enabled_models: { [key in ProviderKind]?: Array<string> }, };
+enabled_models: { [key in ProviderKind]?: Array<string> }, 
+/**
+ * 远程 WSS 中继服务地址（未填表示仅局域网直连）。
+ */
+relay_url: string | null, };

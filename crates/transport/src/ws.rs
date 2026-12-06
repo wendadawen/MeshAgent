@@ -1,4 +1,6 @@
-//! 一条全双工 WebSocket 通道。读写拆开后各自加锁，收发互不阻塞。
+//! 通用全双工 WebSocket 通道，供局域网直连与 WSS 中继共用。
+//!
+//! 读写拆开后各自加锁，收发互不阻塞。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,8 +15,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::traits::{Channel, TransportError};
 
-type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type ServerSocket = WebSocketStream<TcpStream>;
+pub(crate) type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type ServerSocket = WebSocketStream<TcpStream>;
 
 enum WsWriter {
     Client(SplitSink<ClientSocket, Message>),
@@ -51,20 +53,20 @@ impl WsReader {
     }
 }
 
-pub(super) struct LanChannel {
+pub(crate) struct WsChannel {
     writer: Mutex<WsWriter>,
     reader: Mutex<WsReader>,
     peer: String,
     closed: AtomicBool,
 }
 
-impl LanChannel {
-    pub(super) fn from_client(socket: ClientSocket, peer: String) -> Self {
+impl WsChannel {
+    pub(crate) fn from_client(socket: ClientSocket, peer: String) -> Self {
         let (sink, stream) = futures_util::StreamExt::split(socket);
         Self::from_halves(WsWriter::Client(sink), WsReader::Client(stream), peer)
     }
 
-    pub(super) fn from_server(socket: ServerSocket, peer: String) -> Self {
+    pub(crate) fn from_server(socket: ServerSocket, peer: String) -> Self {
         let (sink, stream) = futures_util::StreamExt::split(socket);
         Self::from_halves(WsWriter::Server(sink), WsReader::Server(stream), peer)
     }
@@ -87,7 +89,7 @@ impl LanChannel {
 }
 
 #[async_trait]
-impl Channel for LanChannel {
+impl Channel for WsChannel {
     async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Closed);

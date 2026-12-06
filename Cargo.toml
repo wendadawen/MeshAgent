@@ -4,16 +4,18 @@
 resolver = "2"
 # 纳入工作区统一编译与测试的模块
 members = [
-    "crates/protocol",   # 数据格式与通信协议
-    "crates/transport",  # 网络连接与传输层
-    "crates/providers",  # 各家编程助手接入与管理
-    "crates/server",     # Hub 后台主服务
-    "crates/connector",  # 客户端连接与重连管理
-    "tests/e2e",         # 完整流程自动化测试
+    "crates/protocol",             # 数据格式与通信协议
+    "crates/transport",            # 网络连接与传输层
+    "crates/transport/wss-relay",  # 国内自建 WSS 盲转中继服务
+    "crates/providers",            # 各家编程助手接入与管理
+    "crates/server",               # Hub 后台主服务
+    "crates/connector",            # 客户端连接与重连管理
+    "tests/e2e",                   # 完整流程自动化测试
 ]
-# 桌面端依赖系统图形库，单独管理，避免无界面的 Linux 测试环境编译失败
+# 桌面端与移动端依赖平台图形库，单独管理，避免无界面的 Linux 测试环境编译失败
 exclude = [
     "clients/desktop/src-tauri",
+    "clients/mobile/src-tauri",
 ]
 
 # 所有子模块共用的基础元信息
@@ -45,10 +47,11 @@ hex = "0.4"                  # 十六进制编解码
 serde = { version = "1", features = ["derive"] }   # 结构体序列化
 serde_json = "1"             # JSON 读写
 sha2 = "0.10"                # SHA-256 哈希计算
+snow = "0.9"                 # Noise 端到端加密协议（纯 Rust 实现）
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] } # SQLite 本地数据库
 thiserror = "2"              # 错误类型定义
 tokio = { version = "1", features = ["full"] }     # 异步运行时
-tokio-tungstenite = "0.26"   # WebSocket 通信
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] } # WebSocket 与纯 Rust TLS 通信
 tracing = "0.1"              # 结构化日志记录
 tracing-subscriber = { version = "0.3", features = ["env-filter"] } # 日志输出与过滤
 ts-rs = { version = "10", features = ["serde-compat", "no-serde-warnings"] } # 自动导出前端 TypeScript 类型

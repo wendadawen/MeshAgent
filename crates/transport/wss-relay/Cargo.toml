@@ -1,0 +1,21 @@
+# 国内自建 WSS 盲转中继服务（零内部 crate 依赖，单二进制部署）
+
+[package]
+name = "mesh-wss-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util.workspace = true       # WebSocket 双向流转发
+serde.workspace = true              # 控制信令序列化
+serde_json.workspace = true         # 控制信令 JSON 编解码
+tokio.workspace = true              # 异步网络运行时
+tokio-tungstenite.workspace = true  # WebSocket 服务端握手与通信
+tracing.workspace = true            # 结构化日志
+tracing-subscriber.workspace = true # 日志输出
+uuid.workspace = true               # 桥接通道唯一编号

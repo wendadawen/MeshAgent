@@ -43,6 +43,9 @@ pub enum Command {
         idle_minutes: Option<u32>,
         #[serde(default)]
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+        /// 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
+        #[serde(default)]
+        relay_url: Option<String>,
     },
     /// 生成一次性 Link 配对码。
     CreatePairingCode { level: LinkLevel },
@@ -56,6 +59,8 @@ pub enum Command {
     RenameCurrentLink { name: String },
     /// 撤销指定 Link 凭证（一键踢下线）。
     RevokeLink { link_id: String },
+    /// 调整指定 Link 的权限级别（仅管理级可操作，禁止降级最后一个管理级 Link）。
+    UpdateLinkLevel { link_id: String, level: LinkLevel },
     /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单。
     ListProviders,
     /// 列出 Hub 本机目录用于新建会话时选择项目路径。

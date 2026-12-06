@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mesh_protocol::{HubSettings, ProviderKind};
+use mesh_transport::validate_relay_url;
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
 use crate::gateway::AppState;
 use crate::sessions::DEFAULT_IDLE_MINUTES;
@@ -14,6 +15,7 @@ use crate::storage::{Store, StoreError};
 const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
 const ENABLED_MODELS_KEY: &str = "enabled_models";
+const RELAY_URL_KEY: &str = "hub_relay_url";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
 
@@ -28,6 +30,7 @@ pub(crate) enum SettingsError {
 pub(crate) struct SettingsService {
     store: Arc<dyn Store>,
     current: RwLock<HubSettings>,
+    relay_tx: watch::Sender<Option<String>>,
 }
 
 impl SettingsService {
@@ -48,14 +51,26 @@ impl SettingsService {
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let relay_url = store
+            .get_meta(RELAY_URL_KEY)
+            .await?
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty());
+        let (relay_tx, _) = watch::channel(relay_url.clone());
         Ok(Self {
             store,
             current: RwLock::new(HubSettings {
                 name,
                 idle_minutes,
                 enabled_models,
+                relay_url,
             }),
+            relay_tx,
         })
+    }
+
+    pub fn subscribe_relay(&self) -> watch::Receiver<Option<String>> {
+        self.relay_tx.subscribe()
     }
 
     pub async fn get(&self) -> HubSettings {
@@ -67,6 +82,7 @@ impl SettingsService {
         name: Option<String>,
         idle_minutes: Option<u32>,
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+        relay_url: Option<String>,
     ) -> Result<HubSettings, SettingsError> {
         let mut current = self.current.write().await;
         let mut next = current.clone();
@@ -88,6 +104,17 @@ impl SettingsService {
         if let Some(map) = enabled_models {
             next.enabled_models = clean_enabled_models(map);
         }
+        if let Some(raw_relay) = relay_url {
+            let trimmed = raw_relay.trim();
+            next.relay_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    validate_relay_url(trimmed)
+                        .map_err(|err| SettingsError::Invalid(err.to_string()))?,
+                )
+            };
+        }
         self.store.set_meta(NAME_KEY, &next.name).await?;
         self.store
             .set_meta(IDLE_KEY, &next.idle_minutes.to_string())
@@ -97,7 +124,14 @@ impl SettingsService {
         self.store
             .set_meta(ENABLED_MODELS_KEY, &encoded_models)
             .await?;
+        self.store
+            .set_meta(RELAY_URL_KEY, next.relay_url.as_deref().unwrap_or(""))
+            .await?;
+        let relay_changed = current.relay_url != next.relay_url;
         *current = next.clone();
+        if relay_changed {
+            let _ = self.relay_tx.send(next.relay_url.clone());
+        }
         Ok(next)
     }
 }
@@ -120,17 +154,18 @@ fn clean_enabled_models(
         .collect()
 }
 
-/// 保存修改并同步到会话层休眠阈值与服务发现文件。
+/// 保存修改并同步到会话层休眠阈值、中继监听与服务发现文件。
 pub(crate) async fn apply(
     state: &AppState,
     name: Option<String>,
     idle_minutes: Option<u32>,
     enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+    relay_url: Option<String>,
 ) -> Result<HubSettings, SettingsError> {
     let renamed = name.is_some();
     let settings = state
         .settings
-        .update(name, idle_minutes, enabled_models)
+        .update(name, idle_minutes, enabled_models, relay_url)
         .await?;
     state.sessions.set_idle_minutes(settings.idle_minutes);
     if renamed && let Err(err) = state.discovery.write(&settings.name).await {
@@ -168,11 +203,20 @@ mod tests {
             ],
         );
         let updated = service
-            .update(Some("  工作站 ".into()), Some(0), Some(models))
+            .update(
+                Some("  工作站 ".into()),
+                Some(0),
+                Some(models),
+                Some("wss://relay.example.com".into()),
+            )
             .await
             .map_err(|err| err.to_string())?;
         assert_eq!(updated.name, "工作站");
         assert_eq!(updated.idle_minutes, 0);
+        assert_eq!(
+            updated.relay_url.as_deref(),
+            Some("wss://relay.example.com")
+        );
         assert_eq!(
             updated.enabled_models.get(&ProviderKind::Cursor),
             Some(&vec!["grok-4.7".to_string(), "claude-opus-5".to_string()])
@@ -180,13 +224,19 @@ mod tests {
 
         assert!(
             service
-                .update(Some("   ".into()), None, None)
+                .update(Some("   ".into()), None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, Some(IDLE_MAX_MINUTES + 1), None)
+                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .update(None, None, None, Some("https://invalid".into()))
                 .await
                 .is_err()
         );

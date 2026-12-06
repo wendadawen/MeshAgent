@@ -45,6 +45,21 @@ impl From<ConnectorError> for ErrorPayload {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// 当前生效的网络链路类型。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionVia {
+    /// 同局域网或本机直连。
+    #[default]
+    Lan,
+    /// 经由远程 WSS 中继转发。
+    Relay,
+}
+
 /// 单台 Hub 的连接配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubConfig {
@@ -52,10 +67,19 @@ pub struct HubConfig {
     pub name: String,
     /// 本机或局域网 WebSocket 地址列表（优先尝试）。
     pub lan_urls: Vec<String>,
-    /// 远程 WSS 中继地址（第 2 阶段局域网不通时自动回退）。
+    /// 远程 WSS 中继地址（局域网不通时自动回退）。
     pub relay_url: Option<String>,
+    /// Hub 静态公钥指纹（Base64），用于 Noise XX 防中间人校验。
+    #[serde(default)]
+    pub hub_pub_key: Option<String>,
     /// 配对换来的 Link 凭证。
     pub token: Option<String>,
+    /// 同网络时优先尝试局域网直连（默认开启）。
+    #[serde(default = "default_true")]
+    pub lan_first: bool,
+    /// 局域网不可达时允许回退到 WSS 中继（默认开启）。
+    #[serde(default = "default_true")]
+    pub use_relay: bool,
 }
 
 /// Hub 当前连接状态。
@@ -71,6 +95,8 @@ pub enum ConnectionState {
         server: ServerInfo,
         latest_seq: u64,
         latency_ms: Option<u64>,
+        #[serde(default)]
+        via: ConnectionVia,
     },
     Reconnecting {
         attempt: u32,

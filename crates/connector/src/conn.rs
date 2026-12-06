@@ -49,6 +49,8 @@ pub(crate) struct PendingRpc {
 }
 
 pub(crate) struct ConnArgs {
+    /// 连接池内部键与对外事件 `hub_id`（正常连接与 `config.hub_id` 相同；配对探测为临时键）。
+    pub slot_id: String,
     pub config: HubConfig,
     pub transport: std::sync::Arc<dyn Transport>,
     pub events_tx: broadcast::Sender<HubEvent>,
@@ -135,13 +137,13 @@ impl ConnMachine {
     fn publish(&self, state: ConnectionState) {
         let _ = self.state_tx.send(state.clone());
         let _ = self.args.events_tx.send(HubEvent::StateChanged {
-            hub_id: self.args.config.hub_id.clone(),
+            hub_id: self.args.slot_id.clone(),
             state,
         });
     }
 
     fn fail_queued(&mut self) {
-        let hub_id = self.args.config.hub_id.clone();
+        let hub_id = self.args.slot_id.clone();
         while let Ok(rpc) = self.rpc_rx.try_recv() {
             let _ = rpc
                 .reply_tx
