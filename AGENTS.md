@@ -39,12 +39,10 @@
 
 1. **开发自检**：
    - `make fmt`：格式化全部前后端代码
-   - `make check`：目录规范、前后端格式与前端类型检查
    - `cargo test -p <crate> --lib`：改动包单测
 2. **提交前与 CI 检查**：
-   - `make test`：本机完整验收（规范、格式、协议同步、Clippy、全量单测与 E2E、前端构建及桌面端检查与集成测试）
-   - `make ci`：云端无界面 CI 入口（由 `.github/workflows/ci.yml` 自动调用）
-   - `make build` / `make dist`：桌面独立打包，按需或发版时执行
+   - `make test`：完整验收（规范、格式、协议同步、Clippy、全量单测与 E2E、前端构建、桌面端检查与集成测试；云端 CI 在 Linux 上安装图形依赖后同样直接运行此命令）
+   - `make build` / `make release`：本地打包 `.app` / 正式发版打包（含 `.dmg`），按需执行；多平台正式发版打包由推送 `v*` 标签触发
 3. **真机冒烟**：
    - 本地连接已认证真实 CLI 验证对话与续聊，不进 CI。
 
