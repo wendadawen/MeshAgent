@@ -4,7 +4,7 @@ import { Icon } from "../../components/Icon";
 import { Segmented, Switch } from "../../components/controls";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { setModel } from "../../state/actions";
-import { EFFORT_LABEL, modelParams, VENDOR_NAME } from "../../state/format";
+import { modelParams, VENDOR_NAME } from "../../state/format";
 import { useVisibleModels } from "../../state/selectors";
 import type { ModelInfo, Session } from "../../state/types";
 import styles from "./Composer.module.css";
@@ -41,11 +41,11 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
       {current && current.efforts.length > 1 ? (
         <>
           <MenuSep />
-          <div className={styles.mopt}>
-            推理强度
+          <div className={styles.moptCol}>
+            <span>推理强度</span>
             <Segmented
               value={session.effort ?? current.default_effort ?? ""}
-              options={current.efforts.map((e) => [e, EFFORT_LABEL[e] ?? e] as const)}
+              options={current.efforts.map((e) => [e, e] as const)}
               onChange={(e) => void setModel(session.model, e, session.fast)}
             />
           </div>

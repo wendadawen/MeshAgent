@@ -4,7 +4,27 @@ use mesh_protocol::ModelInfo;
 
 use crate::process::strip_noise;
 
-const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORTS_ORDER: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "extra-high",
+    "xhigh",
+    "max",
+];
+/// 按长度从长到短匹配后缀，避免 `-extra-high` 被误截成 `-high`。
+const EFFORT_SUFFIXES: &[&str] = &[
+    "extra-high",
+    "minimal",
+    "medium",
+    "xhigh",
+    "none",
+    "high",
+    "low",
+    "max",
+];
 
 /// 解析 `agent models` 输出，聚合成模型族并把主力模型排在前面。
 pub(crate) fn parse_models_output(raw: &str) -> Vec<ModelInfo> {
@@ -39,7 +59,7 @@ pub(crate) fn parse_models_output(raw: &str) -> Vec<ModelInfo> {
     for model in &mut families {
         model
             .efforts
-            .sort_by_key(|e| EFFORTS.iter().position(|x| x == e).unwrap_or(99));
+            .sort_by_key(|e| EFFORTS_ORDER.iter().position(|x| x == e).unwrap_or(99));
         model.default_effort = pick_default_effort(&model.efforts);
     }
     families.sort_by_key(|model| model_priority(&model.id));
@@ -66,7 +86,7 @@ fn split_variant(id: &str) -> (String, Option<String>, bool) {
         base = stripped;
         fast = true;
     }
-    for eff in EFFORTS {
+    for eff in EFFORT_SUFFIXES {
         let suffix = format!("-{eff}");
         if let Some(stripped) = base.strip_suffix(&suffix)
             && !stripped.is_empty()
@@ -78,13 +98,21 @@ fn split_variant(id: &str) -> (String, Option<String>, bool) {
 }
 
 fn clean_family_label(family: &str, raw_label: &str) -> String {
-    let trimmed = raw_label
-        .replace("(Fast)", "")
-        .replace("Fast", "")
-        .replace("Medium", "")
-        .replace("High", "")
-        .replace("Low", "")
-        .replace("XHigh", "");
+    let mut trimmed = raw_label.replace('\u{200b}', "");
+    for token in [
+        "(Fast)",
+        "Extra High",
+        "Minimal",
+        "Medium",
+        "XHigh",
+        "None",
+        "High",
+        "Fast",
+        "Low",
+        "Max",
+    ] {
+        trimmed = trimmed.replace(token, "");
+    }
     let cleaned = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {
         family.to_string()
@@ -158,5 +186,31 @@ mod tests {
         assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
         assert!(models[0].supports_fast);
         assert_eq!(pick_default_model(&models).as_deref(), Some("grok-4.7"));
+    }
+
+    #[test]
+    fn groups_none_minimal_extra_high_and_opus_variants() {
+        let raw = "gpt-5.5-none - GPT-5.5 1M None\n\
+                   gpt-5.5-extra-high-fast - GPT-5.5 1M Extra High Fast\n\
+                   gpt-5.5-medium - GPT-5.5 1M Medium\n\
+                   muse-spark-1.3-minimal - Muse Spark 1.3 1M Minimal\n\
+                   claude-opus-5-5-xhigh-fast - Claude Opus 5.5 1M Extra High Fast\u{200b}\n\
+                   claude-opus-5-5-max - Claude Opus 5.5 1M Max\n";
+        let models = parse_models_output(raw);
+        assert_eq!(models.len(), 3);
+
+        let gpt = models.iter().find(|m| m.id == "gpt-5.5").unwrap();
+        assert_eq!(gpt.label, "GPT-5.5 1M");
+        assert_eq!(gpt.efforts, vec!["none", "medium", "extra-high"]);
+        assert!(gpt.supports_fast);
+
+        let muse = models.iter().find(|m| m.id == "muse-spark-1.3").unwrap();
+        assert_eq!(muse.label, "Muse Spark 1.3 1M");
+        assert_eq!(muse.efforts, vec!["minimal"]);
+
+        let opus = models.iter().find(|m| m.id == "claude-opus-5-5").unwrap();
+        assert_eq!(opus.label, "Claude Opus 5.5 1M");
+        assert_eq!(opus.efforts, vec!["xhigh", "max"]);
+        assert!(opus.supports_fast);
     }
 }
