@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mesh_protocol::{Event, EventEnvelope, Session};
 use mesh_providers::{EgressResolver, ProviderRegistry};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 
 use crate::sessions::SessionError;
 use crate::storage::{Store, StoreError};
@@ -17,6 +17,8 @@ pub(super) struct Engine {
     pub providers: Arc<ProviderRegistry>,
     pub egress: Arc<dyn EgressResolver>,
     pub events: broadcast::Sender<EventEnvelope>,
+    /// 串行化「SQLite 分配序号 + 广播入队」，避免并发会话推流出现乱序序号被客户端误丢。
+    pub publish_lock: Arc<Mutex<()>>,
     pub data_dir: PathBuf,
 }
 
@@ -56,12 +58,13 @@ pub(super) async fn persist(engine: &Engine, session: &Session) -> Result<(), Se
     engine.store.save_session(session).await.map_err(map_store)
 }
 
-/// 落盘一条事件并广播给已连接的客户端。
+/// 落盘一条事件并按严格单调序号顺序广播给已连接的客户端。
 pub(super) async fn publish(
     engine: &Engine,
     session_id: Option<&str>,
     event: Event,
 ) -> Result<EventEnvelope, SessionError> {
+    let _guard = engine.publish_lock.lock().await;
     let envelope = engine
         .store
         .append_event(session_id, event)

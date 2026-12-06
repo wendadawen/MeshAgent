@@ -140,10 +140,15 @@ export function registerAndroidBackHandler(handler: () => boolean): () => void {
   };
 }
 
-/** 统一监听前台恢复（标准页面可见性切换 + Android Activity onResume）。 */
+/** 统一监听前台恢复（标准页面可见性切换 + Android Activity onResume），短窗口去重避免双触发。 */
 export function registerHostResume(handler: () => void): () => void {
+  let lastFired = 0;
   const onVisible = () => {
-    if (document.visibilityState !== "hidden") handler();
+    if (document.visibilityState === "hidden") return;
+    const now = Date.now();
+    if (now - lastFired < 300) return;
+    lastFired = now;
+    handler();
   };
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("mesh-host-resume", onVisible);
@@ -159,7 +164,7 @@ export function openAndroidExternal(url: string): boolean {
   return host?.openExternal ? host.openExternal(url) : false;
 }
 
-/** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true。 */
+/** 通过 Android 原生桥申请相机动态权限，非 Android 宿主直接返回 true；超时按拒绝处理并清理回调。 */
 export function requestAndroidCamera(): Promise<boolean> {
   const host = win().MeshAndroidHost;
   if (!host) return Promise.resolve(true);
@@ -169,10 +174,13 @@ export function requestAndroidCamera(): Promise<boolean> {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
+      if (win().__meshCameraPermissionResult === finish) {
+        delete win().__meshCameraPermissionResult;
+      }
       resolve(granted);
     };
     win().__meshCameraPermissionResult = finish;
-    const timer = window.setTimeout(() => finish(true), 15_000);
+    const timer = window.setTimeout(() => finish(false), 15_000);
     host.requestCameraPermission();
   });
 }

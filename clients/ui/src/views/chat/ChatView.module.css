@@ -5,6 +5,14 @@
   min-height: 0;
 }
 
+.welcomeBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: var(--top-h);
+  padding: 0 12px;
+}
+
 .welcome {
   display: flex;
   flex: 1;
@@ -12,8 +20,10 @@
   align-items: center;
   justify-content: center;
   gap: 16px;
+  padding: 0 24px;
   font-size: var(--fs-md);
   color: var(--color-text-3);
+  text-align: center;
 }
 
 .scroll {

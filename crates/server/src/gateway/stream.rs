@@ -40,6 +40,8 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         return;
     }
 
+    // 先订阅撤销广播再做鉴权，消除建连握手期间的 TOCTOU 逃逸窗口。
+    let mut revocations = Some(state.auth.subscribe_revocations());
     let principal = if let Some(token) = hello.token.as_deref() {
         match state.auth.authenticate(token).await {
             Ok(principal) => Some(principal),
@@ -49,13 +51,11 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
             }
         }
     } else {
+        revocations = None;
         None
     };
 
     let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
-    let mut revocations = principal
-        .as_ref()
-        .map(|_| state.auth.subscribe_revocations());
     let latest_seq = match state.store.latest_seq().await {
         Ok(seq) => seq,
         Err(err) => {
@@ -246,6 +246,15 @@ async fn run_loop(
                         let error = ErrorCode::Unauthorized.into();
                         let _ = send_frame(channel.as_ref().as_ref(), &ServerFrame::Rejected { error }).await;
                         break;
+                    }
+                    Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        if let Some(id) = link_id.as_deref()
+                            && state.auth.link(id).await.is_err()
+                        {
+                            let error = ErrorCode::Unauthorized.into();
+                            let _ = send_frame(channel.as_ref().as_ref(), &ServerFrame::Rejected { error }).await;
+                            break;
+                        }
                     }
                     Some(Err(broadcast::error::RecvError::Closed)) => {
                         *revocations = None;

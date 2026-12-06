@@ -1,11 +1,13 @@
 // 应用骨架：宽屏「侧栏 + 主区 + 右侧工作区」三栏，窄屏三页滑动切换；全局快捷键与拖动调宽。
 
 import { useEffect, useState } from "react";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Lightbox, Toasts } from "../components/overlays";
 import { registerBackHandler } from "../state/back";
+import { capabilities } from "../state/connection";
 import { SIZE, usePrefs } from "../state/prefs";
 import { dismissToast, useMesh } from "../state/store";
-import { openDialog, openLightbox, setNarrowView } from "../state/ui";
+import { closeDialog, openDialog, openLightbox, setNarrowView } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
@@ -19,8 +21,10 @@ import styles from "./AppShell.module.css";
 export function AppShell() {
   const narrow = useNarrow();
   const [collapsed, setCollapsed] = useState(false);
+  const hubId = useMesh((s) => s.hubId);
   const mode = useMesh((s) => s.mode);
   const view = useMesh((s) => s.narrowView);
+  const dialog = useMesh((s) => s.dialog);
   const panelOpen = useMesh((s) => (s.activeId ? (s.panels[s.activeId]?.open ?? false) : false));
   const toasts = useMesh((s) => s.toasts);
   const lightbox = useMesh((s) => s.lightbox);
@@ -56,9 +60,11 @@ export function AppShell() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
+      const mod = capabilities().platform === "macos" ? e.metaKey && !e.ctrlKey : e.ctrlKey;
+      if (!mod) return;
       const key = e.key.toLowerCase();
-      if (key === "n") {
+      const s = useMesh.getState();
+      if (key === "n" && s.hubId && !s.dialog && !s.lightbox) {
         e.preventDefault();
         openDialog({ kind: "new", dir: null, noDir: false });
       } else if (key === "b" && !narrow) {
@@ -86,9 +92,10 @@ export function AppShell() {
     },
   });
 
-  const panelShown = narrow ? view === "panel" : mode === "chat" && panelOpen;
-  const sideShown = narrow ? view === "list" : !sideCollapsed;
-  const mainShown = !narrow || view === "chat";
+  const modalOpen = dialog !== null || lightbox !== null;
+  const panelShown = !modalOpen && (narrow ? view === "panel" : mode === "chat" && panelOpen);
+  const sideShown = !modalOpen && (narrow ? view === "list" : !sideCollapsed);
+  const mainShown = !modalOpen && (!narrow || view === "chat");
 
   return (
     <div
@@ -105,7 +112,7 @@ export function AppShell() {
         <div
           className={styles.sideDrag}
           title="拖动调整宽度，双击还原"
-          onMouseDown={dragSide}
+          onPointerDown={dragSide}
           onDoubleClick={() => setPrefs({ sideWidth: SIZE.side.def })}
         />
       </aside>
@@ -113,11 +120,18 @@ export function AppShell() {
         <ConnBanner />
         <UpdateBanner />
         {mode === "settings" ? (
-          <SettingsView
-            narrow={narrow}
-            collapsed={sideCollapsed}
-            onExpand={() => setCollapsed(false)}
-          />
+          <ErrorBoundary
+            onReset={() =>
+              useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
+            }
+          >
+            <SettingsView
+              key={hubId ?? "none"}
+              narrow={narrow}
+              collapsed={sideCollapsed}
+              onExpand={() => setCollapsed(false)}
+            />
+          </ErrorBoundary>
         ) : (
           <ChatView
             narrow={narrow}
@@ -130,14 +144,18 @@ export function AppShell() {
         <div
           className={styles.panelDrag}
           title="拖动调整宽度，双击还原"
-          onMouseDown={dragPanel}
+          onPointerDown={dragPanel}
           onDoubleClick={() => setPrefs({ panelWidth: SIZE.panel.def })}
         />
         <div className={styles.panelIn}>
-          <Workspace narrow={narrow} />
+          <ErrorBoundary onReset={() => setNarrowView("chat")}>
+            <Workspace narrow={narrow} />
+          </ErrorBoundary>
         </div>
       </aside>
-      <Dialogs />
+      <ErrorBoundary onReset={closeDialog}>
+        <Dialogs />
+      </ErrorBoundary>
       <Toasts items={toasts} onClose={dismissToast} />
       {lightbox ? <Lightbox src={lightbox} onClose={() => openLightbox(null)} /> : null}
     </div>

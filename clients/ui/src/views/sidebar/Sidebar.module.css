@@ -557,7 +557,7 @@
   margin-top: 6px;
 }
 
-@media (max-width: 959px) {
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
   .row:not(.kid) .time {
     display: none;
   }

@@ -168,14 +168,25 @@ class ApkUpdater(
         }
     }
 
-    /** 用户从系统“允许安装未知应用”设置页返回时自动续跑安装。 */
+    /** 用户从系统安装器或“允许安装未知应用”设置页返回时续跑安装，取消安装则恢复为可重试状态避免永久转圈。 */
     fun onHostResume() {
-        if (!pendingInstallAfterPermission) return
-        val apk = downloadedApk ?: return
-        val ver = downloadedVersion ?: return
-        if (canInstallPackages() && apk.isFile) {
+        val manifest = pendingManifest
+        if (pendingInstallAfterPermission) {
+            val apk = downloadedApk
+            val ver = downloadedVersion
+            if (apk != null && ver != null && canInstallPackages() && apk.isFile) {
+                pendingInstallAfterPermission = false
+                launchInstaller(apk, ver)
+                return
+            }
             pendingInstallAfterPermission = false
-            launchInstaller(apk, ver)
+        }
+        if (manifest != null && !busyInstall.get() && lastStateJson.contains("\"status\":\"installing\"")) {
+            emitState(
+                makeState("available")
+                    .put("version", manifest.version)
+                    .put("notes", JSONObject.NULL),
+            )
         }
     }
 
@@ -196,7 +207,7 @@ class ApkUpdater(
                 val url = obj.optString("url", "").trim()
                 val sha256 = obj.optString("sha256", "").trim()
                 val size = obj.optLong("size", 0L)
-                if (version.isEmpty() || !isAllowedGithubUrl(url) || !SHA256_RE.matches(sha256)) {
+                if (version.isEmpty() || !isAllowedReleaseAssetUrl(url) || !SHA256_RE.matches(sha256)) {
                     throw IOException("更新清单格式无效")
                 }
                 workingMirror = prefix
@@ -210,6 +221,9 @@ class ApkUpdater(
 
     private fun downloadAndVerify(manifest: AndroidReleaseManifest): File {
         val dir = File(activity.cacheDir, "updates").apply { mkdirs() }
+        if (manifest.size > 0L && dir.usableSpace < manifest.size + 16L * 1024L * 1024L) {
+            throw IOException("设备存储空间不足，请清理空间后重试")
+        }
         val tmp = File(dir, "MeshAgent-${manifest.version}.apk.part")
         val dst = File(dir, "MeshAgent-${manifest.version}.apk")
         var lastError: Exception? = null
@@ -443,8 +457,10 @@ class ApkUpdater(
         }
     }
 
-    private fun isAllowedGithubUrl(url: String): Boolean =
-        url.startsWith("https://") && hostOf(url) in GITHUB_HOSTS
+    /** 严格锁定安装包地址必须来自本仓库 Releases 下载路径，防止镜像篡改清单指向任意第三方仓库。 */
+    private fun isAllowedReleaseAssetUrl(url: String): Boolean =
+        url.startsWith("https://github.com/$REPO/releases/download/") &&
+            hostOf(url) == "github.com"
 
     private fun hostOf(url: String): String =
         try { URI(url).host?.lowercase(Locale.US).orEmpty() } catch (_: Exception) { "" }

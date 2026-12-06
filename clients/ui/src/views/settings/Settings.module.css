@@ -141,6 +141,12 @@
   gap: 6px;
 }
 
+.switchLabel {
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+  white-space: nowrap;
+}
+
 .card {
   overflow: hidden;
   border-radius: 12px;
@@ -224,11 +230,9 @@
 .rowText small {
   display: block;
   margin-top: 1px;
-  overflow: hidden;
   font-size: var(--fs-xs);
   color: var(--color-text-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: break-word;
 }
 
 .mono {
@@ -521,5 +525,9 @@
 
   .kpis {
     grid-template-columns: 1fr;
+  }
+
+  .row {
+    flex-wrap: wrap;
   }
 }

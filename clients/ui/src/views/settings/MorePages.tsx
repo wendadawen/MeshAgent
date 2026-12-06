@@ -135,7 +135,7 @@ export function AboutPage() {
               </Button>
             )
           ) : (
-            <Value tone="off">仅桌面端支持</Value>
+            <Value tone="off">当前平台暂不支持应用内更新</Value>
           )}
         </Row>
         {supported ? (

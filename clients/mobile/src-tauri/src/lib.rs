@@ -32,7 +32,15 @@ enum BridgeEventDto {
 fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>) {
     let mut rx = pool.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(event) = rx.recv().await {
+        loop {
+            let event = match rx.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "移动端桥接事件流滞后，跳过旧帧继续转发");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let payload = match event {
                 HubEvent::StateChanged { hub_id, state } => BridgeEventDto::StateChanged {
                     hub_id,

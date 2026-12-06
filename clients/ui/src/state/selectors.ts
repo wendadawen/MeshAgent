@@ -10,7 +10,6 @@ import { useUpdater } from "./updater";
 import type {
   AccountProfile,
   ModelInfo,
-  ProviderInfo,
   ProviderKind,
   ProxyEntry,
   QueuedMessage,
@@ -74,10 +73,6 @@ export function useActiveSession(): Session | null {
 
 export function useSession(sessionId: string | null): Session | null {
   return useMesh((s) => (sessionId ? (s.sessions.find((x) => x.id === sessionId) ?? null) : null));
-}
-
-export function useProvider(kind: ProviderKind | undefined): ProviderInfo | null {
-  return useMesh((s) => s.providers.find((p) => p.kind === kind) ?? null);
 }
 
 export function useModels(kind: ProviderKind | undefined): ModelInfo[] {

@@ -59,6 +59,7 @@ impl LocalHub {
     }
 
     pub async fn status(&self) -> LocalHubStatus {
+        let _ = self.reap_exited();
         let Ok(dir) = self.data_dir() else {
             return LocalHubStatus {
                 supported: true,
@@ -99,6 +100,9 @@ impl LocalHub {
             if proc::is_ready(&dir).await {
                 return Ok(());
             }
+            if let Some(status) = self.reap_exited()? {
+                return Err(format!("同机 Hub 启动后意外退出（{status}）"));
+            }
             tokio::time::sleep(POLL_STEP).await;
         }
         if let Some(mut child) = lock_child(&self.child)?.take() {
@@ -115,16 +119,30 @@ impl LocalHub {
         }
     }
 
-    /// 已拉起的子进程若已退出（例如被某个 Link 停止）则回收，再判断是否需要重新拉起。
-    fn need_spawn(&self) -> Result<bool, String> {
+    /// 回收已经退出的子进程句柄，返回退出状态（仍在运行或无子进程时返回 None）。
+    fn reap_exited(&self) -> Result<Option<std::process::ExitStatus>, String> {
         let mut child = lock_child(&self.child)?;
-        if child
-            .as_mut()
-            .is_some_and(|proc| !matches!(proc.try_wait(), Ok(None)))
-        {
+        let exited = match child.as_mut() {
+            Some(proc) => match proc.try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => None,
+                Err(_) => {
+                    *child = None;
+                    return Ok(None);
+                }
+            },
+            None => None,
+        };
+        if exited.is_some() {
             *child = None;
         }
-        Ok(child.is_none())
+        Ok(exited)
+    }
+
+    /// 已拉起的子进程若已退出（例如被某个 Link 停止）则回收，再判断是否需要重新拉起。
+    fn need_spawn(&self) -> Result<bool, String> {
+        let _ = self.reap_exited()?;
+        Ok(lock_child(&self.child)?.is_none())
     }
 }
 

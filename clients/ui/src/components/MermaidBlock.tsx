@@ -8,6 +8,7 @@ interface MermaidApi {
   initialize(config: {
     startOnLoad: boolean;
     securityLevel: "strict";
+    suppressErrors: boolean;
     theme: "dark" | "neutral";
   }): void;
   render(id: string, text: string): Promise<{ svg: string }>;
@@ -52,6 +53,8 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
   const [status, setStatus] = useState<"idle" | "ready" | "error">("idle");
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef(0);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
 
   // 跟随应用亮暗主题自动重绘图表。
   useEffect(() => {
@@ -74,7 +77,12 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
     void loadMermaid()
       .then(async (api) => {
         if (lastTheme !== theme) {
-          api.initialize({ startOnLoad: false, securityLevel: "strict", theme });
+          api.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            suppressErrors: true,
+            theme,
+          });
           lastTheme = theme;
         }
         const { svg } = await api.render(`${renderId}-${Date.now()}`, code);
@@ -108,7 +116,8 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
     void task?.then((ok) => {
       if (!ok) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
     });
   };
 

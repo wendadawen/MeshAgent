@@ -113,6 +113,10 @@ export interface Timeline {
   /** 当前时间线已加载的最早事件序号（作为向前翻页游标）。 */
   firstSeq: number | null;
   lastSeq: number;
+  /** 是否已向 Hub 拉取过初始历史（避免离线执行 /help 阻断首次历史加载）。 */
+  loaded: boolean;
+  /** 本时间线是否已触达 `/clear` 清屏边界（触达后不再向前翻页）。 */
+  cleared: boolean;
   /** 服务端是否还有更早的历史事件可向前加载。 */
   hasMore: boolean;
   /** 是否正在向前翻页加载更早消息。 */

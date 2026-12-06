@@ -209,11 +209,14 @@ pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResu
         .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }
 
-/// 使用系统默认浏览器打开外部链接，严格限定 `http://` 与 `https://` 协议。
+/// 使用系统默认浏览器打开外部链接，严格限定 `http://` 与 `https://` 协议（忽略大小写且拒绝控制字符）。
 #[tauri::command]
 pub fn mesh_open_external(url: String) -> CommandResult<()> {
     let clean = url.trim();
-    if !(clean.starts_with("https://") || clean.starts_with("http://")) {
+    let lower = clean.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://"))
+        || clean.chars().any(char::is_control)
+    {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
             "仅允许打开 http:// 或 https:// 外部链接",
@@ -227,8 +230,9 @@ pub fn mesh_open_external(url: String) -> CommandResult<()> {
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", clean]);
+        // 使用 rundll32 直接交给系统 URL 处理器，避免经由 cmd.exe 解析 `&`/`%` 引发截断或命令注入。
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", clean]);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]

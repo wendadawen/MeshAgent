@@ -351,12 +351,14 @@
     max-width: 88%;
   }
 
+  .sugg {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
   .umeta,
   .x {
     opacity: 1;
-  }
-
-  .sugg {
-    grid-template-columns: 1fr;
   }
 }

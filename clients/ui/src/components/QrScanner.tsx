@@ -48,13 +48,22 @@ export function QrScanner(props: {
           return;
         }
         const video = videoRef.current;
-        if (!video) return;
+        if (!video) {
+          stream.getTracks().forEach((track) => track.stop());
+          stream = null;
+          return;
+        }
         video.srcObject = stream;
         await video.play();
         tick();
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setError(`无法打开摄像头：${msg}。你也可以返回粘贴 ma1- 配对码。`);
+        const raw = err instanceof Error ? err.message : String(err);
+        const hintMsg = /denied|permission/i.test(raw)
+          ? "未获得摄像头权限"
+          : /notfound|device/i.test(raw)
+            ? "未检测到可用摄像头"
+            : "摄像头启动失败";
+        setError(`${hintMsg}，你可以返回手动粘贴 ma1- 配对码。`);
       }
     }
 
@@ -78,6 +87,8 @@ export function QrScanner(props: {
             const text = found.data.trim();
             if (text.startsWith("ma1-")) {
               active = false;
+              stream?.getTracks().forEach((track) => track.stop());
+              stream = null;
               navigator.vibrate?.(30);
               onScannedRef.current(text);
               return;

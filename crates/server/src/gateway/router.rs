@@ -1,8 +1,10 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
 use mesh_protocol::{
-    Command, ErrorCode, ErrorPayload, Event, HubScope, LinkInfo, Reply, RpcResult,
+    AccountProfile, Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkInfo,
+    LinkLevel, Reply, RpcResult,
 };
+use mesh_transport::sanitize_relay_url_for_pairing;
 
 use crate::gateway::AppState;
 use crate::gateway::accounts;
@@ -35,13 +37,21 @@ pub(crate) async fn dispatch(
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
         return fail(ErrorCode::Unauthorized);
     }
+    let is_admin = principal.is_some_and(|p| p.level == LinkLevel::Admin);
     let link_id = principal.map_or("", |p| p.link_id.as_str());
     match command {
         Command::Ping => ok(Reply::Pong {
             server_time: chrono::Utc::now().timestamp_millis(),
         }),
         Command::ServerInfo => ok(Reply::ServerInfo(state.server_info().await)),
-        Command::GetHubSettings => ok(Reply::HubSettings(state.settings.get().await)),
+        Command::GetHubSettings => {
+            let settings = state.settings.get().await;
+            ok(Reply::HubSettings(if is_admin {
+                settings
+            } else {
+                sanitize_settings_for_write(settings)
+            }))
+        }
         Command::UpdateHubSettings {
             name,
             idle_minutes,
@@ -130,7 +140,16 @@ pub(crate) async fn dispatch(
             providers: state.providers.probe_all().await,
         }),
         Command::ListAccounts => match accounts::list_accounts(state).await {
-            Ok(accounts) => ok(Reply::Accounts { accounts }),
+            Ok(accounts) => ok(Reply::Accounts {
+                accounts: if is_admin {
+                    accounts
+                } else {
+                    accounts
+                        .into_iter()
+                        .map(sanitize_account_for_write)
+                        .collect()
+                },
+            }),
             Err(error) => fail(error),
         },
         Command::SaveAccount { profile, api_key } => {
@@ -398,4 +417,40 @@ async fn notify_hub(state: &AppState, scope: HubScope) {
     {
         tracing::warn!(?scope, "广播 Hub 控制面更新失败: {err}");
     }
+}
+
+/// 非管理员 Link 读取设置时剥离中继查询口令，防止窃取 Hub 中继注册密钥。
+fn sanitize_settings_for_write(mut settings: HubSettings) -> HubSettings {
+    settings.relay_url = settings
+        .relay_url
+        .as_deref()
+        .map(sanitize_relay_url_for_pairing)
+        .filter(|u| !u.is_empty());
+    settings
+}
+
+/// 非管理员 Link 读取账号列表时脱敏代理 URL 中的账密片段（userinfo）。
+fn sanitize_account_for_write(mut profile: AccountProfile) -> AccountProfile {
+    if let Some(url) = profile.proxy_url.as_deref() {
+        profile.proxy_url = Some(strip_proxy_userinfo(url));
+    }
+    profile
+}
+
+fn strip_proxy_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_idx) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+    format!(
+        "{}{}{}",
+        &url[..scheme_end + 3],
+        &authority[at_idx + 1..],
+        &rest[authority_end..]
+    )
 }

@@ -22,7 +22,6 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, payload_json TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)",
     "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq)",
     "CREATE TABLE IF NOT EXISTS links (\
         id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
@@ -183,12 +182,7 @@ impl EventRow {
 
 impl LinkRow {
     pub(super) fn into_stored(self) -> Result<StoredLink, StoreError> {
-        // 兼容历史库中旧 `read` 记录，平滑映射为 `Write`。
-        let level = if self.level == "read" {
-            LinkLevel::Write
-        } else {
-            parse_enum(&self.level)?
-        };
+        let level: LinkLevel = parse_enum(&self.level)?;
         Ok(StoredLink {
             info: LinkInfo {
                 id: self.id,

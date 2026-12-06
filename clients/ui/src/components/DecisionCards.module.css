@@ -77,9 +77,11 @@
 }
 
 .cmd {
+  max-height: 220px;
   margin: 10px 0 8px;
   padding: 9px 12px;
-  border-radius: 7px;
+  overflow: auto;
+  border-radius: var(--radius-md);
   background: var(--color-surface);
   box-shadow: 0 0 0 1px var(--color-line);
   font-size: var(--fs-code);

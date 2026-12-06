@@ -68,6 +68,7 @@ impl SessionManager {
             providers,
             egress,
             events,
+            publish_lock: Arc::new(Mutex::new(())),
             data_dir,
         };
         let lives = Arc::new(Mutex::new(HashMap::new()));
@@ -225,10 +226,17 @@ impl SessionManager {
             .list_session_events_before(&session.id, before_seq, page_limit.saturating_add(1))
             .await
             .map_err(engine::map_store)?;
-        let has_more = raw.len() > page_limit as usize;
+        let mut has_more = raw.len() > page_limit as usize;
         if has_more {
             raw.remove(0);
             align_page_to_boundary(&mut raw);
+        }
+        // `/clear` 是当前视图起点：本页已触达清屏事件时保留完整原始事件，但不再继续向前翻页。
+        if raw
+            .iter()
+            .any(|env| matches!(env.event, Event::SessionCleared))
+        {
+            has_more = false;
         }
         Ok(SessionDetail {
             session,
@@ -453,10 +461,7 @@ pub(super) fn align_page_to_boundary(events: &mut Vec<EventEnvelope>) {
 fn is_page_boundary(event: &Event) -> bool {
     matches!(
         event,
-        Event::UserMessage { .. }
-            | Event::TurnStarted { .. }
-            | Event::SessionCleared
-            | Event::AgentSwitched { .. }
+        Event::UserMessage { .. } | Event::SessionCleared | Event::AgentSwitched { .. }
     )
 }
 

@@ -221,11 +221,14 @@ export function AccountSection(props: { kind: ProviderKind; canEdit: boolean }) 
                 value={draft.homeDir}
                 onChange={(e) => setDraft((d) => ({ ...d, homeDir: e.target.value }))}
               />
-              <Switch
-                on={draft.blockCnDirect}
-                label="防国内直连"
-                onChange={(blockCnDirect) => setDraft((d) => ({ ...d, blockCnDirect }))}
-              />
+              <span className={styles.inline}>
+                <span className={styles.switchLabel}>防国内直连</span>
+                <Switch
+                  on={draft.blockCnDirect}
+                  label="防国内直连"
+                  onChange={(blockCnDirect) => setDraft((d) => ({ ...d, blockCnDirect }))}
+                />
+              </span>
               <Button
                 variant="primary"
                 size="sm"
