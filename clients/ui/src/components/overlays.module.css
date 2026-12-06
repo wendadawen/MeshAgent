@@ -1,30 +1,23 @@
+.popAnchor {
+  display: none;
+}
+
 .pop {
-  position: absolute;
+  position: fixed;
+  top: var(--pop-y, 0px);
+  left: var(--pop-x, 0px);
   z-index: var(--z-popover);
   min-width: 210px;
   max-width: calc(100vw - 16px);
+  max-height: var(--pop-max-h, calc(100vh - 24px));
   padding: 5px;
-  border-radius: 12px;
+  overflow-y: auto;
+  border-radius: var(--radius-xl);
   background: var(--color-surface);
   box-shadow:
     var(--shadow-pop),
     0 0 0 1px var(--color-line);
   animation: pop-in 0.15s var(--ease);
-}
-
-.below-start {
-  top: calc(100% + 6px);
-  left: 0;
-}
-
-.below-end {
-  top: calc(100% + 6px);
-  right: 0;
-}
-
-.above-start {
-  bottom: calc(100% + 8px);
-  left: 0;
 }
 
 @keyframes pop-in {
@@ -58,6 +51,10 @@
   text-align: left;
   white-space: nowrap;
   color: var(--color-text);
+}
+
+.mi:active:not(:disabled) {
+  background: var(--color-active);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -137,6 +134,7 @@
 
 .dlgHead {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   padding: 16px 18px 4px 22px;
@@ -164,12 +162,15 @@
 }
 
 .dlgBody {
+  flex: 1;
+  min-height: 0;
   padding: 4px 22px 8px;
   overflow-y: auto;
 }
 
 .dlgFoot {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
@@ -178,7 +179,7 @@
 
 .toasts {
   position: fixed;
-  top: 58px;
+  top: calc(58px + env(safe-area-inset-top, 0px));
   left: 50%;
   z-index: var(--z-toast);
   display: flex;
@@ -283,23 +284,24 @@
 
 .lbClose {
   position: absolute;
-  top: 14px;
-  right: 14px;
+  top: calc(14px + env(safe-area-inset-top, 0px));
+  right: calc(14px + env(safe-area-inset-right, 0px));
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
   color: var(--color-on-accent);
 }
 
 @media (max-width: 959px) {
   .ovl {
     align-items: flex-end;
-    padding: 12px;
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 12px
+      calc(12px + env(safe-area-inset-bottom, 0px));
   }
 
   .toasts {
-    top: 54px;
+    top: calc(54px + env(safe-area-inset-top, 0px));
   }
 }

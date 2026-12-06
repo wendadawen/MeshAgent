@@ -15,6 +15,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number) {
   const flow = useRef<HTMLDivElement>(null);
   const dock = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const jumping = useRef(false);
   const lastClientH = useRef(0);
   const lastScrollH = useRef(0);
   const prevFirstSeq = useRef<number | null>(firstSeq);
@@ -35,10 +36,17 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number) {
     lastScrollH.current = el.scrollHeight;
   }, [firstSeq]);
 
-  // 仅当尾部事件序号真正增长且用户不在底部时，才提示「新消息」。
+  // 仅当尾部事件序号真正增长且用户不在底部时，才提示「新消息」；清屏复位时收起胶囊。
   useEffect(() => {
     const prev = prevLastSeq.current;
     prevLastSeq.current = lastSeq;
+    if (lastSeq === 0) {
+      stick.current = true;
+      jumping.current = false;
+      setAway(false);
+      setFresh(false);
+      return;
+    }
     if (prev > 0 && lastSeq > prev && !stick.current) {
       setAway(true);
       setFresh(true);
@@ -84,6 +92,10 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number) {
       return;
     }
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (jumping.current) {
+      if (dist < NEAR_BOTTOM) jumping.current = false;
+      return;
+    }
     stick.current = dist < NEAR_BOTTOM;
     if (stick.current) {
       setAway(false);
@@ -95,6 +107,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number) {
 
   const jump = () => {
     stick.current = true;
+    jumping.current = true;
     setAway(false);
     setFresh(false);
     scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" });

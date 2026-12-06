@@ -147,6 +147,9 @@ export function HubServicePage() {
 export function LinksPage() {
   const links = useMesh((s) => s.links);
   const selfId = useMesh((s) => s.currentLink?.id);
+  const online = useMesh((s) => s.connection.state === "connected");
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const canEdit = online && isAdmin;
   const [level, setLevel] = useState<LinkLevel>("write");
   const [pair, setPair] = useState<{ code: string; expiresAt: number; level: LinkLevel } | null>(
     null,
@@ -194,7 +197,7 @@ export function LinksPage() {
         ) : (
           <Row label="权限">
             <Segmented<LinkLevel> value={level} options={LEVELS} onChange={setLevel} />
-            <Button variant="primary" size="sm" onClick={() => void issue()}>
+            <Button variant="primary" size="sm" disabled={!canEdit} onClick={() => void issue()}>
               生成配对码
             </Button>
           </Row>
@@ -223,11 +226,12 @@ export function LinksPage() {
           >
             <Select
               value={d.level}
+              disabled={!canEdit}
               groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]}
               onChange={(next) => void updateLinkLevel(d.id, next as LinkLevel)}
             />
             {d.id === selfId ? null : (
-              <Button size="xs" onClick={() => void revokeLink(d.id)}>
+              <Button size="xs" disabled={!canEdit} onClick={() => void revokeLink(d.id)}>
                 踢下线
               </Button>
             )}

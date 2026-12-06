@@ -1,6 +1,6 @@
 // 目录选择：最近项目芯片 + 以 ~ 开头的可点击面包屑 + 子目录列表 + 已选路径。
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { errorText } from "../../state/errors";
@@ -26,31 +26,58 @@ export function DirPicker(props: {
     [sessions],
   );
 
+  const reqIdRef = useRef(0);
+
   const enter = (path: string | null) => {
+    const reqId = (reqIdRef.current += 1);
     setError(null);
     listDirs(path)
       .then((next) => {
+        if (reqId !== reqIdRef.current) return;
         setListing(next);
         onChange(next.current);
       })
-      .catch((err: unknown) => setError(errorText(err)));
+      .catch((err: unknown) => {
+        if (reqId === reqIdRef.current) setError(errorText(err));
+      });
   };
 
   useEffect(() => {
+    const reqId = (reqIdRef.current += 1);
     listDirs(props.initial)
       .catch(() => listDirs(null))
       .then((next) => {
+        if (reqId !== reqIdRef.current) return;
         setListing(next);
         onChange(next.current);
       })
-      .catch((err: unknown) => setError(errorText(err)));
+      .catch((err: unknown) => {
+        if (reqId === reqIdRef.current) setError(errorText(err));
+      });
   }, [props.initial, onChange]);
 
   const crumbs = useMemo(() => {
     if (!listing) return [];
-    const home = listing.current.match(/^\/Users\/[^/]+/)?.[0] ?? "";
+    const cur = listing.current;
+    // 兼容 macOS (/Users/x)、Linux (/home/x) 与 Windows (C:\...) 路径面包屑。
+    const winRoot = cur.match(/^[A-Za-z]:[\\/]?/)?.[0];
+    if (winRoot) {
+      const sep = cur.includes("\\") ? "\\" : "/";
+      const rootPath = winRoot.endsWith(sep) ? winRoot : `${winRoot}${sep}`;
+      let acc = rootPath.replace(/[\\/]+$/, "");
+      const parts = cur
+        .slice(winRoot.length)
+        .split(/[\\/]+/)
+        .filter(Boolean)
+        .map((part) => {
+          acc = `${acc}${sep}${part}`;
+          return { label: part, path: acc };
+        });
+      return [{ label: winRoot.replace(/[\\/]+$/, ""), path: rootPath }, ...parts];
+    }
+    const home = cur.match(/^\/(?:Users|home)\/[^/]+/)?.[0] ?? "";
     let base = home;
-    const rest = listing.current
+    const rest = cur
       .slice(home.length)
       .split("/")
       .filter(Boolean)
@@ -58,7 +85,8 @@ export function DirPicker(props: {
         base = `${base}/${part}`;
         return { label: part, path: base };
       });
-    return home ? [{ label: "~", path: home }, ...rest] : rest;
+    if (home) return [{ label: "~", path: home }, ...rest];
+    return [{ label: "/", path: "/" }, ...rest];
   }, [listing]);
 
   return (

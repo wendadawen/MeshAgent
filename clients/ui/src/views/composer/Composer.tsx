@@ -23,13 +23,14 @@ import {
   showHelp,
   SLASH_COMMANDS,
 } from "../../state/actions";
+import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment, Session } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
-import { clamp, useDismiss, useDragSize, useNarrow } from "../hooks";
+import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar, readImage, SlashMenu } from "./ComposerParts";
 import { ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
@@ -46,7 +47,8 @@ export function Composer(props: { session: Session }) {
   const models = useModels(session.provider);
   const sendKey = usePrefs((s) => s.sendKey);
   const setPrefs = usePrefs((s) => s.set);
-  const narrow = useNarrow();
+  const hasKeyboard = capabilities().hasHardwareKeyboard;
+  const archived = session.archived;
   const [focused, setFocused] = useState(false);
   const [dropping, setDropping] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -66,15 +68,20 @@ export function Composer(props: { session: Session }) {
     : [];
 
   useEffect(() => {
-    if (!narrow) input.current?.focus({ preventScroll: true });
-  }, [sid, focusTick, narrow]);
+    if (hasKeyboard && !archived) input.current?.focus({ preventScroll: true });
+  }, [sid, focusTick, hasKeyboard, archived]);
 
   const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draft, ...patch });
 
   const runCommand = (name: string): boolean => {
-    if (name === "/compact") void compact();
-    else if (name === "/clear") void clear();
-    else if (name === "/model") setModelOpen(true);
+    if (name === "/compact" || name === "/clear") {
+      if (!connected || archived) {
+        toast(archived ? "已归档会话不支持操作，请先取消归档" : "当前未连接 Hub", "alert");
+        return false;
+      }
+      if (name === "/compact") void compact();
+      else void clear();
+    } else if (name === "/model") setModelOpen(true);
     else if (name === "/help") showHelp();
     else return false;
     update({ text: "" });
@@ -82,6 +89,7 @@ export function Composer(props: { session: Session }) {
   };
 
   const submit = () => {
+    if (archived) return;
     if (busy && !hasInput) {
       void interrupt();
       return;
@@ -109,9 +117,9 @@ export function Composer(props: { session: Session }) {
         return;
       }
     }
-    if (e.key !== "Enter") return;
+    if (e.key !== "Enter" || !hasKeyboard) return;
     const mod = e.metaKey || e.ctrlKey;
-    if (!(sendKey === "mod" ? mod : !e.shiftKey && !mod && !narrow)) return;
+    if (!(sendKey === "mod" ? mod : !e.shiftKey && !mod)) return;
     e.preventDefault();
     const head = queue[0];
     if (hasInput) submit();
@@ -179,7 +187,7 @@ export function Composer(props: { session: Session }) {
         <div
           className={styles.grip}
           title="拖动调整输入框高度"
-          onMouseDown={dragHeight}
+          onPointerDown={dragHeight}
           onDoubleClick={() => setPrefs({ inputMin: 0 })}
         />
         <SlashMenu
@@ -196,8 +204,13 @@ export function Composer(props: { session: Session }) {
           <textarea
             ref={input}
             rows={1}
+            disabled={archived}
             value={draft.text}
-            placeholder={`发消息给 ${VENDOR_NAME[session.provider]}`}
+            placeholder={
+              archived
+                ? "已归档会话（取消归档后可继续对话）"
+                : `发消息给 ${VENDOR_NAME[session.provider]}`
+            }
             onChange={(e) => {
               setSlashIndex(0);
               update({ text: e.target.value });
@@ -243,8 +256,14 @@ export function Composer(props: { session: Session }) {
           </div>
           <button
             type="button"
+            disabled={archived}
             className={
               session.permission === "ask" ? `${styles.chip} ${styles.chipAsk}` : styles.chip
+            }
+            aria-label={
+              session.permission === "ask"
+                ? "当前权限：需审批，点击切换全自动"
+                : "当前权限：全自动，点击切换需审批"
             }
             title={session.permission === "ask" ? "需审批" : "全自动"}
             onClick={() => void setPermission(session.permission === "ask" ? "auto" : "ask")}
@@ -258,11 +277,11 @@ export function Composer(props: { session: Session }) {
           <button
             type="button"
             className={stopMode ? `${styles.send} ${styles.stop}` : styles.send}
-            disabled={!connected || (!stopMode && !hasInput)}
+            disabled={archived || !connected || (!stopMode && !hasInput)}
             title={stopMode ? "打断" : busy ? "加入排队" : "发送"}
             onClick={() => {
               submit();
-              if (!narrow) input.current?.focus({ preventScroll: true });
+              if (hasKeyboard) input.current?.focus({ preventScroll: true });
             }}
           >
             <Icon name={stopMode ? "stop" : "up"} size={stopMode ? 14 : 16} />

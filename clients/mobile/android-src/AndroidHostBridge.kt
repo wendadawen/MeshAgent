@@ -76,9 +76,14 @@ class AndroidHostBridge(
     @JavascriptInterface
     fun openExternal(url: String?): Boolean {
         val clean = url?.trim().orEmpty()
-        if (!(clean.startsWith("https://") || clean.startsWith("http://"))) return false
+        val lower = clean.lowercase()
+        if (!(lower.startsWith("https://") || lower.startsWith("http://"))) return false
+        if (clean.any { it.isISOControl() }) return false
+        val parsed = Uri.parse(clean)
+        if (parsed.host.isNullOrBlank()) return false
         return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             activity.startActivity(intent)
@@ -97,6 +102,7 @@ class AndroidHostBridge(
     private fun notifyCameraResult(granted: Boolean) {
         val flag = if (granted) "true" else "false"
         activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             webView.evaluateJavascript(
                 "(function(){try{window.__meshCameraPermissionResult&&window.__meshCameraPermissionResult($flag)}catch(e){}})()",
                 null,

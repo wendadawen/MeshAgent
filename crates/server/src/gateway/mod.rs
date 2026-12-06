@@ -200,12 +200,12 @@ pub async fn serve(
             stop_rx,
         ));
         accept_loop(listener.as_ref(), shutdown_rx, Arc::clone(&state)).await;
-        // 先清理服务发现文件再释放监听端口，保证端口不可达时 `server.json` 一定已移除。
-        drop(_discovery);
-        drop(listener);
+        // 先收尾中继与所有会话子进程，再删 `server.json` 并立即释放监听端口，确保探活转 false 时三者均已彻底清理。
         let _ = stop_tx.send(true);
         let _ = relay_task.await;
         state.sessions.shutdown_all().await;
+        drop(_discovery);
+        drop(listener);
         let _ = done_tx.send(());
     });
     Ok(ServerHandle {

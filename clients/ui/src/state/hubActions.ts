@@ -10,7 +10,9 @@ import type {
 } from "../protocol";
 import {
   connectHub,
+  currentHubEpoch,
   invoke,
+  isHubEpoch,
   pairHub,
   removeHub,
   restartLocalHub,
@@ -81,28 +83,31 @@ export async function switchHub(hubId: string) {
 
 /** 更新当前 Hub 在本 Link 保存的网络偏好（局域网优先 / 移动网络走中继）并立即按新策略重连。 */
 export async function setHubNetwork(patch: HubNetworkPatch) {
+  const epoch = currentHubEpoch();
   const hubId = useMesh.getState().hubId;
   if (!hubId) return;
   try {
     await updateHubNetwork(hubId, patch);
+    if (!isHubEpoch(epoch)) return;
     if (patch.lanFirst !== undefined || patch.useRelay !== undefined) {
       await connectHub(hubId);
     }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 /** 修改本 Link 在当前 Hub 上显示的名称。 */
 export async function renameCurrentLink(name: string) {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "rename_current_link", name });
-    if (reply.type === "link") {
+    if (isHubEpoch(epoch) && reply.type === "link") {
       const { type: _, ...currentLink } = reply;
       useMesh.setState({ currentLink });
     }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
@@ -114,6 +119,8 @@ export async function updateHubSettings(patch: {
   relayUrl?: string;
   proxies?: ProxyEntry[];
 }) {
+  const epoch = currentHubEpoch();
+  const targetHubId = useMesh.getState().hubId;
   try {
     const reply = await invoke({
       type: "update_hub_settings",
@@ -124,6 +131,12 @@ export async function updateHubSettings(patch: {
       proxies: patch.proxies ?? null,
     });
     if (reply.type === "hub_settings") {
+      if (patch.relayUrl !== undefined && targetHubId) {
+        // 同步剥离查询口令后的中继地址到请求发起时锁定的目标 Hub，防止切 Hub 后串写到另一台机器。
+        const clean = (reply.relay_url ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
+        await updateHubNetwork(targetHubId, { relayUrl: clean });
+      }
+      if (!isHubEpoch(epoch)) return;
       useMesh.setState({
         hubName: reply.name,
         idleMinutes: reply.idle_minutes,
@@ -132,12 +145,6 @@ export async function updateHubSettings(patch: {
         proxies: reply.proxies ?? [],
       });
       if (patch.relayUrl !== undefined) {
-        const hubId = useMesh.getState().hubId;
-        if (hubId) {
-          // 同步剥离查询口令后的中继地址到本 Link 的本地配置，确保本机离网后可立即走中继。
-          const clean = (reply.relay_url ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
-          await updateHubNetwork(hubId, { relayUrl: clean });
-        }
         toast(reply.relay_url ? "中继地址已保存" : "已关闭远程中继", "check");
       }
       if (patch.proxies !== undefined) {
@@ -145,16 +152,19 @@ export async function updateHubSettings(patch: {
       }
     }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 export async function refreshAccounts() {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "list_accounts" });
-    if (reply.type === "accounts") useMesh.setState({ accounts: reply.accounts });
+    if (isHubEpoch(epoch) && reply.type === "accounts") {
+      useMesh.setState({ accounts: reply.accounts });
+    }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
@@ -163,6 +173,7 @@ export async function saveAccount(
   profile: AccountProfile,
   apiKey?: string | null,
 ): Promise<boolean> {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({
       type: "save_account",
@@ -170,34 +181,40 @@ export async function saveAccount(
       api_key: apiKey ?? null,
     });
     if (reply.type !== "account") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return false;
     await refreshAccounts();
     toast("账号设置已保存", "check");
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }
 
 export async function deleteAccount(accountId: string) {
+  const epoch = currentHubEpoch();
   try {
     await invoke({ type: "delete_account", account_id: accountId });
+    if (!isHubEpoch(epoch)) return;
     await refreshAccounts();
     toast("账号已删除", "check");
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 export async function refreshQuotas(provider?: ProviderKind) {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({
       type: "probe_account_quotas",
       provider: provider ?? null,
     });
-    if (reply.type === "quotas") useMesh.setState({ quotas: reply.quotas });
+    if (isHubEpoch(epoch) && reply.type === "quotas") {
+      useMesh.setState({ quotas: reply.quotas });
+    }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
@@ -266,32 +283,39 @@ export async function setProviderEnabledModels(provider: ProviderKind, ids: stri
 }
 
 export async function refreshProviders() {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "list_providers" });
-    if (reply.type === "providers") {
+    if (isHubEpoch(epoch) && reply.type === "providers") {
       useMesh.setState({ providers: reply.providers });
       toast("检测完成", "check");
     }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 export async function refreshLinks() {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "list_links" });
-    if (reply.type === "links") useMesh.setState({ links: reply.links });
+    if (isHubEpoch(epoch) && reply.type === "links") {
+      useMesh.setState({ links: reply.links });
+    }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 export async function refreshProcesses() {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "list_processes" });
-    if (reply.type === "processes") useMesh.setState({ processes: reply.processes });
+    if (isHubEpoch(epoch) && reply.type === "processes") {
+      useMesh.setState({ processes: reply.processes });
+    }
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
@@ -354,20 +378,27 @@ export async function revokeLink(linkId: string) {
   }
 }
 
-/** 调整指定 Link 的权限级别（管理 / 读写）。 */
+/** 调整指定 Link 的权限级别（管理 / 读写）；若将自身降级为读写则清空管理列表避免触发 Forbidden。 */
 export async function updateLinkLevel(linkId: string, level: LinkLevel) {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "update_link_level", link_id: linkId, level });
+    if (!isHubEpoch(epoch)) return;
+    let stillAdmin = useMesh.getState().currentLink?.level === "admin";
     if (reply.type === "link") {
       const { type: _, ...updated } = reply;
-      useMesh.setState((s) => ({
-        currentLink: s.currentLink?.id === updated.id ? updated : s.currentLink,
-      }));
+      if (useMesh.getState().currentLink?.id === updated.id) {
+        stillAdmin = updated.level === "admin";
+        useMesh.setState({
+          currentLink: updated,
+          links: stillAdmin ? useMesh.getState().links : [],
+        });
+      }
     }
     toast("权限已更新", "check");
-    await refreshLinks();
+    if (stillAdmin) await refreshLinks();
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
@@ -387,40 +418,49 @@ export async function listDirs(path: string | null): Promise<DirListing> {
   };
 }
 
-/** 汇总当前 Hub 所有等待处理的审批与提问（最新的在前）。 */
+/** 汇总当前 Hub 所有等待处理的审批与提问（最新的在前，单个会话失败不影响其余汇总）。 */
 export async function loadPending(): Promise<PendingItem[]> {
+  const epoch = currentHubEpoch();
   const waiting = useMesh
     .getState()
     .sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
+  const results = await Promise.allSettled(
+    waiting.map(async (session) => {
+      const reply = await invoke({
+        type: "get_session",
+        session_id: session.id,
+        before_seq: null,
+        limit: 1,
+      });
+      if (!isHubEpoch(epoch) || reply.type !== "session_detail") return [] as PendingItem[];
+      const items: PendingItem[] = [];
+      for (const a of reply.pending_approvals) {
+        items.push({
+          kind: "approval",
+          sessionId: session.id,
+          ts: a.created_at,
+          id: a.id,
+          command: a.summary,
+          reason: a.detail,
+        });
+      }
+      for (const q of reply.pending_questions) {
+        items.push({
+          kind: "question",
+          sessionId: session.id,
+          ts: q.created_at,
+          id: q.id,
+          prompt: q.prompt,
+          options: q.options,
+        });
+      }
+      return items;
+    }),
+  );
+  if (!isHubEpoch(epoch)) return [];
   const out: PendingItem[] = [];
-  for (const session of waiting) {
-    const reply = await invoke({
-      type: "get_session",
-      session_id: session.id,
-      before_seq: null,
-      limit: 1,
-    });
-    if (reply.type !== "session_detail") continue;
-    for (const a of reply.pending_approvals) {
-      out.push({
-        kind: "approval",
-        sessionId: session.id,
-        ts: a.created_at,
-        id: a.id,
-        command: a.summary,
-        reason: a.detail,
-      });
-    }
-    for (const q of reply.pending_questions) {
-      out.push({
-        kind: "question",
-        sessionId: session.id,
-        ts: q.created_at,
-        id: q.id,
-        prompt: q.prompt,
-        options: q.options,
-      });
-    }
+  for (const res of results) {
+    if (res.status === "fulfilled") out.push(...res.value);
   }
   return out.sort((a, b) => b.ts - a.ts);
 }

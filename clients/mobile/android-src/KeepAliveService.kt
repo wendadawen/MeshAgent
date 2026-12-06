@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -24,40 +26,57 @@ class KeepAliveService : Service() {
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_TEXT = "text"
 
+        private val mainHandler = Handler(Looper.getMainLooper())
+        @Volatile private var desiredRunning = false
         @Volatile private var running = false
         @Volatile private var latestTitle = "MeshAgent"
         @Volatile private var latestText = "已保持后台连接"
 
         fun startOrUpdate(context: Context, title: String, text: String) {
+            val appCtx = context.applicationContext
             val cleanTitle = title.ifBlank { "MeshAgent" }
             val cleanText = text.ifBlank { "已保持后台连接" }
-            latestTitle = cleanTitle
-            latestText = cleanText
-            if (running) {
-                updateNotification(context, cleanTitle, cleanText)
-                return
-            }
-            val intent = Intent(context, KeepAliveService::class.java).apply {
-                putExtra(EXTRA_TITLE, cleanTitle)
-                putExtra(EXTRA_TEXT, cleanText)
-            }
-            try {
-                ContextCompat.startForegroundService(context, intent)
-            } catch (_: Exception) {
-                // Android 12+ 后台冷启动受限时忽略，切回前台会再次触发
+            mainHandler.post {
+                desiredRunning = true
+                latestTitle = cleanTitle
+                latestText = cleanText
+                if (running) {
+                    updateNotification(appCtx, cleanTitle, cleanText)
+                    return@post
+                }
+                val intent = Intent(appCtx, KeepAliveService::class.java).apply {
+                    putExtra(EXTRA_TITLE, cleanTitle)
+                    putExtra(EXTRA_TEXT, cleanText)
+                }
+                try {
+                    ContextCompat.startForegroundService(appCtx, intent)
+                } catch (_: Exception) {
+                    // Android 12+ 后台冷启动受限时保留 desiredRunning，回到前台由 refreshNotification 自动补拉
+                }
             }
         }
 
         fun refreshNotification(context: Context) {
-            if (running) updateNotification(context, latestTitle, latestText)
+            val appCtx = context.applicationContext
+            mainHandler.post {
+                if (running) {
+                    updateNotification(appCtx, latestTitle, latestText)
+                } else if (desiredRunning) {
+                    startOrUpdate(appCtx, latestTitle, latestText)
+                }
+            }
         }
 
         fun stop(context: Context) {
-            running = false
-            try {
-                context.stopService(Intent(context, KeepAliveService::class.java))
-            } catch (_: Exception) {
-                // 忽略已停止异常
+            val appCtx = context.applicationContext
+            mainHandler.post {
+                desiredRunning = false
+                running = false
+                try {
+                    appCtx.stopService(Intent(appCtx, KeepAliveService::class.java))
+                } catch (_: Exception) {
+                    // 忽略已停止异常
+                }
             }
         }
 
@@ -133,6 +152,12 @@ class KeepAliveService : Service() {
         }
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(this, title, text), fgsType)
+            if (!desiredRunning) {
+                running = false
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             running = true
         } catch (_: Exception) {
             running = false

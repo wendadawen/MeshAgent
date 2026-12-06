@@ -32,7 +32,6 @@ interface Prefs {
   sendKey: SendKey;
   sideWidth: number;
   panelWidth: number;
-  treeHeight: number;
   inputMin: number;
   pinned: string[];
   /** 上次选中的 Hub 编号（重启后自动回到该 Hub）。 */
@@ -47,19 +46,97 @@ interface Prefs {
   setLastForHub: (hubId: string | null, next: LastChoice) => void;
 }
 
-/** 结合当前 Hub 历史与全局默认偏好生成新建会话初始值（纯函数，避免在 Zustand selector 中构造新引用）。 */
-export function resolveLastChoice(
-  hubChoice: LastChoice | undefined,
-  fallback: LastChoice,
-): LastChoice {
-  return hubChoice ?? { ...fallback, dir: null, accountId: null };
-}
-
 export const SIZE = {
   side: { def: 268, min: 220, max: 440 },
   panel: { def: 420, min: 320 },
-  tree: { def: 220, min: 72 },
 } as const;
+
+const DEFAULT_NOTIFY: NotifyPrefs = {
+  approval: true,
+  done: true,
+  failed: true,
+  sound: false,
+};
+
+const DEFAULT_LAST: LastChoice = {
+  provider: "cursor",
+  accountId: null,
+  model: null,
+  effort: null,
+  fast: false,
+  thinking: false,
+  permission: "auto",
+  dir: null,
+};
+
+function mergeChoice(raw: Partial<LastChoice> | undefined, base: LastChoice): LastChoice {
+  if (!raw || typeof raw !== "object") return { ...base };
+  return {
+    provider: raw.provider ?? base.provider,
+    accountId: raw.accountId ?? null,
+    model: raw.model ?? null,
+    effort: raw.effort ?? null,
+    fast: Boolean(raw.fast),
+    thinking: Boolean(raw.thinking),
+    permission: raw.permission ?? base.permission,
+    dir: raw.dir ?? null,
+  };
+}
+
+/** 结合当前 Hub 历史与全局默认偏好生成新建会话初始值（纯函数，避免在 Zustand selector 中构造新引用）。 */
+export function resolveLastChoice(
+  hubChoice: Partial<LastChoice> | undefined,
+  fallback: LastChoice,
+): LastChoice {
+  return hubChoice
+    ? mergeChoice(hubChoice, DEFAULT_LAST)
+    : { ...mergeChoice(fallback, DEFAULT_LAST), dir: null, accountId: null };
+}
+
+function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
+  if (!persisted || typeof persisted !== "object") return current;
+  const raw = persisted as Partial<Prefs>;
+  const notify: NotifyPrefs =
+    raw.notify && typeof raw.notify === "object"
+      ? { ...DEFAULT_NOTIFY, ...raw.notify }
+      : { ...DEFAULT_NOTIFY };
+  const last = mergeChoice(raw.last, DEFAULT_LAST);
+  const lastByHub: Record<string, LastChoice> = {};
+  if (raw.lastByHub && typeof raw.lastByHub === "object") {
+    for (const [id, item] of Object.entries(raw.lastByHub)) {
+      lastByHub[id] = mergeChoice(item, DEFAULT_LAST);
+    }
+  }
+  const pinned = Array.isArray(raw.pinned)
+    ? raw.pinned.filter((x): x is string => typeof x === "string")
+    : current.pinned;
+  return {
+    ...current,
+    theme: raw.theme === "light" || raw.theme === "dark" ? raw.theme : "system",
+    fontScale:
+      typeof raw.fontScale === "number" && Number.isFinite(raw.fontScale)
+        ? raw.fontScale
+        : current.fontScale,
+    sendKey: raw.sendKey === "mod" ? "mod" : "enter",
+    sideWidth:
+      typeof raw.sideWidth === "number" && Number.isFinite(raw.sideWidth)
+        ? raw.sideWidth
+        : current.sideWidth,
+    panelWidth:
+      typeof raw.panelWidth === "number" && Number.isFinite(raw.panelWidth)
+        ? raw.panelWidth
+        : current.panelWidth,
+    inputMin:
+      typeof raw.inputMin === "number" && Number.isFinite(raw.inputMin)
+        ? raw.inputMin
+        : current.inputMin,
+    lastHubId: typeof raw.lastHubId === "string" ? raw.lastHubId : null,
+    pinned,
+    notify,
+    last,
+    lastByHub,
+  };
+}
 
 export const usePrefs = create<Prefs>()(
   persist(
@@ -69,26 +146,11 @@ export const usePrefs = create<Prefs>()(
       sendKey: "enter",
       sideWidth: SIZE.side.def,
       panelWidth: SIZE.panel.def,
-      treeHeight: SIZE.tree.def,
       inputMin: 0,
       pinned: [],
       lastHubId: null,
-      notify: {
-        approval: true,
-        done: true,
-        failed: true,
-        sound: false,
-      },
-      last: {
-        provider: "cursor",
-        accountId: null,
-        model: null,
-        effort: null,
-        fast: false,
-        thinking: false,
-        permission: "auto",
-        dir: null,
-      },
+      notify: { ...DEFAULT_NOTIFY },
+      last: { ...DEFAULT_LAST },
       lastByHub: {},
       set: (patch) => set(patch),
       setNotify: (patch) => set((s) => ({ notify: { ...s.notify, ...patch } })),
@@ -104,13 +166,21 @@ export const usePrefs = create<Prefs>()(
           lastByHub: hubId ? { ...s.lastByHub, [hubId]: next } : s.lastByHub,
         })),
     }),
-    { name: "meshagent.prefs" },
+    {
+      name: "meshagent.prefs",
+      version: 2,
+      merge: mergePersistedPrefs,
+    },
   ),
 );
 
-/** 把主题、字号与可拖动尺寸同步到根元素（CSS 变量与 data-theme）。 */
+/** 把主题、字号与可拖动尺寸同步到根元素（仅订阅样式字段，避免置顶/切 Hub 触发根组件重绘）。 */
 export function useApplyPrefs() {
-  const { theme, fontScale, sideWidth, panelWidth, treeHeight, inputMin } = usePrefs();
+  const theme = usePrefs((s) => s.theme);
+  const fontScale = usePrefs((s) => s.fontScale);
+  const sideWidth = usePrefs((s) => s.sideWidth);
+  const panelWidth = usePrefs((s) => s.panelWidth);
+  const inputMin = usePrefs((s) => s.inputMin);
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -128,7 +198,6 @@ export function useApplyPrefs() {
     root.setProperty("--fz", String(fontScale));
     root.setProperty("--side-w", `${sideWidth}px`);
     root.setProperty("--panel-w", `${panelWidth}px`);
-    root.setProperty("--tree-h", `${treeHeight}px`);
     root.setProperty("--input-min", `${inputMin}px`);
-  }, [fontScale, sideWidth, panelWidth, treeHeight, inputMin]);
+  }, [fontScale, sideWidth, panelWidth, inputMin]);
 }

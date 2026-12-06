@@ -413,25 +413,37 @@ async fn on_driver_closed(
     live: &LiveSession,
     generation: u64,
 ) -> Result<(), SessionError> {
-    let (session, turn_id, duration_ms, wait_ms) = {
+    let outcome = {
         let mut state = live.inner.lock().await;
         if state.driver_gen != generation {
             return Ok(());
         }
         state.driver = None;
+        state.driver_started_at = None;
+        let was_alive = state.session.process_alive;
+        state.session.process_alive = false;
         if !is_busy(state.session.status) {
-            return Ok(());
+            if !was_alive {
+                return Ok(());
+            }
+            state.session.updated_at = now_ms();
+            (state.session.clone(), None)
+        } else {
+            state.pending.clear();
+            state.pending_questions.clear();
+            let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
+            let (duration_ms, wait_ms) = state.take_turn_timing();
+            state.session.status = SessionStatus::Error;
+            state.session.updated_at = now_ms();
+            (state.session.clone(), Some((turn_id, duration_ms, wait_ms)))
         }
-        state.pending.clear();
-        state.pending_questions.clear();
-        let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
-        let (duration_ms, wait_ms) = state.take_turn_timing();
-        state.session.status = SessionStatus::Error;
-        state.session.updated_at = now_ms();
-        (state.session.clone(), turn_id, duration_ms, wait_ms)
     };
+    let (session, active_turn) = outcome;
     engine::persist(engine, &session).await?;
     publish_session(engine, &session).await?;
+    let Some((turn_id, duration_ms, wait_ms)) = active_turn else {
+        return Ok(());
+    };
     let finished = Event::TurnFinished {
         turn_id,
         ok: false,

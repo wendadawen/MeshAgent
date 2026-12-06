@@ -4,7 +4,7 @@
   z-index: var(--z-lightbox);
   display: flex;
   flex-direction: column;
-  background: var(--color-toast-bg);
+  background: var(--color-scrim-solid);
   color: var(--color-on-accent);
 }
 
@@ -13,8 +13,8 @@
   flex: none;
   align-items: center;
   gap: 8px;
-  height: var(--top-h);
-  padding: 0 12px;
+  min-height: calc(var(--top-h) + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 12px 0;
   background: var(--color-lightbox);
 }
 
@@ -71,7 +71,7 @@
 .hintWrap {
   position: absolute;
   right: 16px;
-  bottom: 36px;
+  bottom: calc(36px + env(safe-area-inset-bottom, 0px));
   left: 16px;
   display: flex;
   justify-content: center;

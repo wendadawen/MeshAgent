@@ -9,6 +9,8 @@ export const EMPTY_TIMELINE: Timeline = {
   open: null,
   firstSeq: null,
   lastSeq: 0,
+  loaded: false,
+  cleared: false,
   hasMore: false,
   loadingMore: false,
   lastUser: null,
@@ -33,12 +35,14 @@ export function prependOlderEvents(
     older.firstSeq !== null && current.firstSeq !== null
       ? Math.min(older.firstSeq, current.firstSeq)
       : (older.firstSeq ?? current.firstSeq);
+  const cleared = current.cleared || older.cleared;
   return {
     ...current,
     entries: [...freshEntries, ...current.entries],
     open: current.open !== null ? current.open + freshEntries.length : null,
     firstSeq: nextFirstSeq,
-    hasMore,
+    cleared,
+    hasMore: cleared ? false : hasMore,
     loadingMore: false,
   };
 }
@@ -146,7 +150,13 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     case "turn_finished":
       return finishTurn(t, env, ev);
     case "session_cleared":
-      return { ...EMPTY_TIMELINE, lastSeq: env.seq, context: 0 };
+      return {
+        ...EMPTY_TIMELINE,
+        loaded: t.loaded,
+        cleared: true,
+        lastSeq: env.seq,
+        context: 0,
+      };
     case "agent_switched": {
       const c = closeOpen(t);
       const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
@@ -197,7 +207,8 @@ function newTurn(t: Timeline, env: EventEnvelope): TurnEntry {
     model: null,
     usage: null,
     retry: t.userPending ? t.lastUser : null,
-    compactFrom: t.userPending ? null : (t.context ?? 0),
+    // 仅当当前时间线已有前置上下文且非用户提问触发时视为压缩回合，绝不把分页首页误吞为压缩注记。
+    compactFrom: !t.userPending && t.entries.length > 0 && t.context !== null ? t.context : null,
   };
 }
 

@@ -22,7 +22,8 @@ function walkFiles(dir, predicate, out = []) {
       entry.name === "node_modules" ||
       entry.name === "target" ||
       entry.name === "dist" ||
-      entry.name === ".git"
+      entry.name === ".git" ||
+      (entry.name === "gen" && dir.endsWith("src-tauri"))
     ) {
       continue;
     }
@@ -41,8 +42,8 @@ function rel(file) {
 }
 
 function stripRustTestSection(content) {
-  const idx = content.indexOf("#[cfg(test)]");
-  return idx === -1 ? content : content.slice(0, idx);
+  const m = content.match(/^[ \t]*#\[cfg\(test\)\]/m);
+  return m?.index === undefined ? content : content.slice(0, m.index);
 }
 
 // 1. 检查 Rust 包级单向依赖白名单
@@ -306,7 +307,7 @@ function checkCssTouchSafety(content, relPath) {
   }
 }
 
-/** 静态核对每个 `import styles from "./X.module.css"` 引用的类名是否都在 CSS 中定义。 */
+/** 静态核对每个 `import styles from "./X.module.css"` 引用的类名是否都在 CSS 中定义（兼容点号与括号下标）。 */
 function checkCssModuleKeys(filePath, content, relPath) {
   const imports = [...content.matchAll(/import\s+(\w+)\s+from\s+["']([^"']+\.module\.css)["']/g)];
   for (const [, ident, cssSpec] of imports) {
@@ -315,10 +316,13 @@ function checkCssModuleKeys(filePath, content, relPath) {
       fail("css-module-key", `${relPath} 引用的样式文件不存在: ${cssSpec}`);
       continue;
     }
-    const cssText = fs.readFileSync(cssPath, "utf8");
+    const cssText = fs.readFileSync(cssPath, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     const defined = new Set([...cssText.matchAll(/\.([A-Za-z_][A-Za-z0-9_-]*)/g)].map((m) => m[1]));
     const dotRefs = [...content.matchAll(new RegExp(`\\b${ident}\\.([A-Za-z_][A-Za-z0-9_]*)`, "g"))];
-    for (const [, key] of dotRefs) {
+    const bracketRefs = [
+      ...content.matchAll(new RegExp(`\\b${ident}\\[["']([A-Za-z_][A-Za-z0-9_-]*)["']\\]`, "g")),
+    ];
+    for (const [, key] of [...dotRefs, ...bracketRefs]) {
       if (!defined.has(key)) {
         fail("css-module-key", `${relPath} 引用了未定义的样式类 ${ident}.${key}（${cssSpec} 中不存在 .${key}）`);
       }
@@ -326,27 +330,63 @@ function checkCssModuleKeys(filePath, content, relPath) {
   }
 }
 
-/** 拦截在 Zustand selector 内直接 .filter()/.map() 或返回新对象字面量的写法，防止 React 19 无限重渲染。 */
+/** 平衡括号提取完整 Zustand selector 表达式，拦截返回新数组/新对象引用的写法，防止 React 19 无限重渲染。 */
 function checkZustandSelectors(content, relPath) {
-  const lines = content.split("\n");
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx] ?? "";
-    if (!/\b(useMesh|usePrefs|useUpdater)\s*\(/.test(line)) continue;
-    const chunk = lines.slice(idx, Math.min(lines.length, idx + 4)).join(" ");
-    const m = chunk.match(/\b(?:useMesh|usePrefs|useUpdater)\s*\(\s*\([^)]*\)\s*=>([\s\S]*?)\)/);
-    if (!m) continue;
-    const expr = m[1] ?? "";
-    if (/\.filter\s*\([^)]*\)\s*(?!\.(?:length|some|every|find)\b)/.test(expr)) {
-      fail(
-        "zustand-stable-selector",
-        `${relPath}:${idx + 1} Zustand selector 禁止直接返回 .filter() 新数组，请改用 useMemo 派生`,
-      );
+  const callRe = /\b(?:useMesh|usePrefs|useUpdater)\s*\(/g;
+  let match;
+  while ((match = callRe.exec(content)) !== null) {
+    let i = match.index + match[0].length;
+    let depth = 1;
+    while (i < content.length && depth > 0) {
+      const ch = content[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+      i += 1;
     }
-    if (/\.map\s*\(/.test(expr)) {
+    if (depth !== 0) continue;
+    const arg = content.slice(match.index + match[0].length, i - 1).trim();
+    const arrowIdx = arg.indexOf("=>");
+    if (arrowIdx === -1) continue;
+    const body = arg.slice(arrowIdx + 2).trim();
+    const lineNo = content.slice(0, match.index).split("\n").length;
+    if (/^\(\s*\{|^\[|\?\?\s*(?:\[\s*\]|\{\s*\})/.test(body)) {
       fail(
         "zustand-stable-selector",
-        `${relPath}:${idx + 1} Zustand selector 禁止直接返回 .map() 新数组，请改用 useMemo 派生`,
+        `${relPath}:${lineNo} Zustand selector 禁止直接构造新对象或空数组字面量，请改用 useMemo 或静态常量`,
       );
+      continue;
+    }
+    const stripped = body.replace(/\.(?:length|some|every|find|findIndex|includes)\b[\s\S]*$/, "");
+    if (/\.(?:filter|map|slice|concat)\s*\(|\bObject\.(?:keys|values|entries)\s*\(/.test(stripped)) {
+      if (!/\.(?:length|some|every|find|findIndex|includes)\b/.test(body)) {
+        fail(
+          "zustand-stable-selector",
+          `${relPath}:${lineNo} Zustand selector 禁止直接返回 .filter()/.map()/.slice()/Object.* 新数组，请改用 useMemo 派生`,
+        );
+      }
+    }
+  }
+}
+
+// 5. 校验全仓各包与原生壳版本号严格一致，防止发布版本漂移引发“本机 Hub 无限重启换新”循环
+function checkVersionConsistency() {
+  const readTomlVer = (p) =>
+    fs.readFileSync(path.join(ROOT, p), "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+  const readJsonVer = (p) => JSON.parse(fs.readFileSync(path.join(ROOT, p), "utf8")).version;
+  const targets = [
+    ["Cargo.toml", readTomlVer("Cargo.toml")],
+    ["clients/desktop/src-tauri/Cargo.toml", readTomlVer("clients/desktop/src-tauri/Cargo.toml")],
+    ["clients/desktop/src-tauri/tauri.conf.json", readJsonVer("clients/desktop/src-tauri/tauri.conf.json")],
+    ["clients/desktop/package.json", readJsonVer("clients/desktop/package.json")],
+    ["clients/mobile/src-tauri/Cargo.toml", readTomlVer("clients/mobile/src-tauri/Cargo.toml")],
+    ["clients/mobile/src-tauri/tauri.conf.json", readJsonVer("clients/mobile/src-tauri/tauri.conf.json")],
+    ["clients/mobile/package.json", readJsonVer("clients/mobile/package.json")],
+    ["clients/ui/package.json", readJsonVer("clients/ui/package.json")],
+  ];
+  const base = targets[0][1];
+  for (const [file, ver] of targets) {
+    if (!ver || ver !== base) {
+      fail("version-sync", `${file} 版本号为 ${ver ?? "缺失"}，与根 Cargo.toml (${base}) 不一致`);
     }
   }
 }
@@ -370,6 +410,7 @@ checkServerLayers();
 checkFileSizes();
 checkRustHygiene();
 checkFrontendRules();
+checkVersionConsistency();
 checkTestHygiene();
 
 if (errors.length > 0) {

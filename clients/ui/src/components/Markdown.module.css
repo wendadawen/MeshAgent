@@ -135,6 +135,10 @@
 
 .md th code,
 .md td code {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: bottom;
   white-space: nowrap;
   word-break: normal;
 }

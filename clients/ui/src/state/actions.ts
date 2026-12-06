@@ -53,7 +53,7 @@ export async function ensureLoaded(sessionId: string) {
   const epoch = currentHubEpoch();
   if (
     !useMesh.getState().hubId ||
-    useMesh.getState().timelines[sessionId] ||
+    useMesh.getState().timelines[sessionId]?.loaded ||
     loadingBuffers.has(sessionId)
   ) {
     return;
@@ -69,7 +69,12 @@ export async function ensureLoaded(sessionId: string) {
     if (!isHubEpoch(epoch) || detail.type !== "session_detail") return;
     const buffered = loadingBuffers.get(sessionId) ?? [];
     const folded = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
-    const timeline = { ...folded, hasMore: detail.has_more, loadingMore: false };
+    const timeline = {
+      ...folded,
+      loaded: true,
+      hasMore: folded.cleared ? false : detail.has_more,
+      loadingMore: false,
+    };
     useMesh.setState((s) => ({
       timelines: { ...s.timelines, [sessionId]: timeline },
       queues: { ...s.queues, [sessionId]: detail.queue },
@@ -81,7 +86,7 @@ export async function ensureLoaded(sessionId: string) {
   }
 }
 
-/** 按当前最早事件序号向前翻页加载更早消息（防并发重复请求与切 Hub 串台）。 */
+/** 按当前最早事件序号向前翻页加载更早消息（防并发重复请求、/clear 边界死循环与切 Hub 串台）。 */
 export async function loadEarlier(sessionId: string) {
   const epoch = currentHubEpoch();
   const state = useMesh.getState();
@@ -90,6 +95,7 @@ export async function loadEarlier(sessionId: string) {
     !state.hubId ||
     !current ||
     !current.hasMore ||
+    current.cleared ||
     current.loadingMore ||
     current.firstSeq === null
   ) {
@@ -100,6 +106,7 @@ export async function loadEarlier(sessionId: string) {
     const tl = s.timelines[sessionId];
     return tl ? { timelines: { ...s.timelines, [sessionId]: { ...tl, loadingMore: true } } } : s;
   });
+  let applied = false;
   try {
     const detail = await invoke({
       type: "get_session",
@@ -111,6 +118,7 @@ export async function loadEarlier(sessionId: string) {
     useMesh.setState((s) => {
       const latest = s.timelines[sessionId];
       if (!latest || latest.firstSeq !== beforeSeq) return s;
+      applied = true;
       return {
         timelines: {
           ...s.timelines,
@@ -119,14 +127,15 @@ export async function loadEarlier(sessionId: string) {
       };
     });
   } catch (err) {
-    if (isHubEpoch(epoch)) {
+    if (isHubEpoch(epoch)) reportError(err);
+  } finally {
+    if (!applied && isHubEpoch(epoch)) {
       useMesh.setState((s) => {
         const latest = s.timelines[sessionId];
-        return latest
+        return latest?.loadingMore
           ? { timelines: { ...s.timelines, [sessionId]: { ...latest, loadingMore: false } } }
           : s;
       });
-      reportError(err);
     }
   }
 }
@@ -190,6 +199,7 @@ export interface SwitchAgentInput {
 
 /** 会话中途无损切换执行 Agent 或账号（仅空闲/出错态可用）。 */
 export async function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({
       type: "switch_session_agent",
@@ -202,6 +212,7 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
       thinking: input.thinking,
     });
     if (reply.type !== "session") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return false;
     const { type: _t, ...session } = reply;
     useMesh.setState((s) => ({
       sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
@@ -209,7 +220,7 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
     toast("已切换，下一轮自动延续上下文", "check");
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }
@@ -267,19 +278,22 @@ export function answer(sessionId: string, questionId: string, text: string) {
 
 export function setModel(model: string, effort: string | null, fast: boolean, thinking: boolean) {
   return run(async () => {
+    const epoch = currentHubEpoch();
+    const sessionId = requireActive();
+    const provider = useMesh.getState().sessions.find((x) => x.id === sessionId)?.provider;
     await mutate({
       type: "set_session_model",
-      session_id: requireActive(),
+      session_id: sessionId,
       model,
       effort,
       fast,
       thinking,
     });
-    const s = useMesh.getState().sessions.find((x) => x.id === useMesh.getState().activeId);
-    if (s)
+    if (provider && isHubEpoch(epoch)) {
       usePrefs.getState().set({
-        last: { ...usePrefs.getState().last, provider: s.provider, model, effort, fast, thinking },
+        last: { ...usePrefs.getState().last, provider, model, effort, fast, thinking },
       });
+    }
   });
 }
 

@@ -122,7 +122,7 @@ export function QuestionCard(props: {
             if (isPlainEnter(e)) submit();
           }}
         />
-        <Button size="sm" onClick={submit}>
+        <Button size="sm" disabled={!draft.trim()} onClick={submit}>
           回答
         </Button>
       </div>

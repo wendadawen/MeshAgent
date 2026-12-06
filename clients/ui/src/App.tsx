@@ -14,7 +14,17 @@ export function App() {
   useApplyPrefs();
   useEffect(() => startConnection(bridge), []);
   return (
-    <ErrorBoundary onReset={() => useMesh.setState({ dialog: null, mode: "chat" })}>
+    <ErrorBoundary
+      onReset={() =>
+        useMesh.setState({
+          dialog: null,
+          lightbox: null,
+          settingsPage: null,
+          mode: "chat",
+          narrowView: "list",
+        })
+      }
+    >
       <AppShell />
     </ErrorBoundary>
   );

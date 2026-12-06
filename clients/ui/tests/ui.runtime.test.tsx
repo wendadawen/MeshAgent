@@ -11,10 +11,12 @@ import type {
 } from "../src/bridge/interface";
 import { ErrorBoundary } from "../src/components/ErrorBoundary";
 import { Markdown } from "../src/components/Markdown";
+import { Popover } from "../src/components/overlays";
 import type { Command, LinkInfo, ProviderInfo, Reply } from "../src/protocol";
 import { pairHub, startConnection } from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
+import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { NewSessionDialog } from "../src/views/dialogs/NewSessionDialog";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { LinksPage } from "../src/views/settings/HubPages";
@@ -352,5 +354,55 @@ describe("核心页面与状态机运行时防回归", () => {
     expect(container.querySelector("details > summary")?.textContent).toBe("展开明细");
     expect(container.querySelector("script")).toBeNull();
     expect(screen.getByText("mermaid")).toBeTruthy();
+  });
+
+  it("分页起点为孤立 TurnStarted 时不被误吞为压缩注记，且 /clear 后停止向前翻页", () => {
+    const page = foldEvents(
+      [
+        { seq: 50, ts: 1, session_id: "s1", event: { type: "turn_started", turn_id: "t50" } },
+        { seq: 51, ts: 2, session_id: "s1", event: { type: "text_delta", text: "完整正文回答" } },
+        {
+          seq: 52,
+          ts: 3,
+          session_id: "s1",
+          event: {
+            type: "turn_finished",
+            turn_id: "t50",
+            ok: true,
+            interrupted: false,
+            error: null,
+            duration_ms: 10,
+            wait_ms: 0,
+            model: "claude-4",
+            provider: "cursor",
+            account_id: null,
+            usage: null,
+          },
+        },
+      ],
+      EMPTY_TIMELINE,
+    );
+    expect(page.entries).toHaveLength(1);
+    expect(page.entries[0]?.kind).toBe("turn");
+
+    const afterClear = prependOlderEvents(
+      [{ seq: 40, ts: 0, session_id: "s1", event: { type: "session_cleared" } }],
+      true,
+      { ...page, hasMore: true },
+    );
+    expect(afterClear.cleared).toBe(true);
+    expect(afterClear.hasMore).toBe(false);
+  });
+
+  it("Popover 通过 Portal 挂到 document.body 顶层，避免被父容器 overflow 裁切", () => {
+    const { container } = render(
+      <div className="clipped">
+        <Popover placement="below-end">
+          <div>顶层弹层内容</div>
+        </Popover>
+      </div>,
+    );
+    expect(container.textContent).not.toContain("顶层弹层内容");
+    expect(document.body.textContent).toContain("顶层弹层内容");
   });
 });

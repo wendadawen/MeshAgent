@@ -1,7 +1,16 @@
 // Markdown 正文：面向 AI 工程输出的完整富文本管线（GFM 宽表、LaTeX 公式、Mermaid 图表、受控折叠块与代码高亮）。
 
 import "katex/dist/katex.min.css";
-import { memo, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
@@ -21,6 +30,14 @@ interface HastNode {
   children?: HastNode[];
 }
 
+interface MarkdownRuntime {
+  streaming: boolean;
+  onOpenLink?: (url: string) => void;
+  onCopy?: (text: string) => Promise<boolean>;
+}
+
+const MarkdownCtx = createContext<MarkdownRuntime>({ streaming: false });
+
 function textOf(node: HastNode | undefined): string {
   if (!node) return "";
   if (node.type === "text") return node.value ?? "";
@@ -34,10 +51,10 @@ function langOf(node: HastNode | undefined): string {
   return lang ? lang.slice("language-".length) : "text";
 }
 
-/** 将非代码块内的 `\[...\]` 与 `\(...\)` 规范化为 remark-math 识别的 `$$...$$` / `$...$`。 */
-export function normalizeMathDelimiters(markdown: string): string {
+/** 将非代码块内的 `\[...\]` 与 `\(...\)` 规范化为 remark-math 识别的 `$$...$$` / `$...$`（兼容流式未闭合围栏）。 */
+function normalizeMathDelimiters(markdown: string): string {
   if (!markdown.includes("\\(") && !markdown.includes("\\[")) return markdown;
-  const segments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  const segments = markdown.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/g);
   return segments
     .map((segment, index) => {
       if (index % 2 === 1) return segment;
@@ -48,23 +65,22 @@ export function normalizeMathDelimiters(markdown: string): string {
     .join("");
 }
 
-function CodeBlock(props: {
-  node?: HastNode;
-  children?: ReactNode;
-  streaming?: boolean;
-  onCopy?: (text: string) => Promise<boolean>;
-}) {
+function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
+  const { streaming, onCopy } = useContext(MarkdownCtx);
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef(0);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+
   const lang = langOf(props.node);
   const raw = textOf(props.node).replace(/\n$/, "");
 
   if (lang.toLowerCase() === "mermaid") {
-    return <MermaidBlock code={raw} streaming={props.streaming} onCopy={props.onCopy} />;
+    return <MermaidBlock code={raw} streaming={streaming} onCopy={onCopy} />;
   }
 
   const copy = () => {
-    const task = props.onCopy
-      ? props.onCopy(raw)
+    const task = onCopy
+      ? onCopy(raw)
       : navigator.clipboard?.writeText(raw).then(
           () => true,
           () => false,
@@ -72,7 +88,8 @@ function CodeBlock(props: {
     void task?.then((ok) => {
       if (!ok) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
     });
   };
   return (
@@ -92,6 +109,44 @@ function CodeBlock(props: {
     </div>
   );
 }
+
+function SafeLink(props: { href?: string; children?: ReactNode }) {
+  const { onOpenLink } = useContext(MarkdownCtx);
+  const { href, children } = props;
+  const isHttp = Boolean(href && /^https?:\/\//i.test(href));
+  return (
+    <a
+      href={isHttp ? href : undefined}
+      target={isHttp ? "_blank" : undefined}
+      rel={isHttp ? "noreferrer" : undefined}
+      onClick={(e) => {
+        if (!isHttp || !href) {
+          e.preventDefault();
+          return;
+        }
+        if (onOpenLink) {
+          e.preventDefault();
+          onOpenLink(href);
+        }
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+/** 保持静态稳定引用，杜绝流式输出结束时 React 整棵卸载重挂载代码块、表格与 Mermaid 图表。 */
+const MARKDOWN_COMPONENTS: Components = {
+  pre: ({ node, children }) => (
+    <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>
+  ),
+  table: ({ children }) => (
+    <div className={styles.tableWrap}>
+      <table>{children}</table>
+    </div>
+  ),
+  a: ({ href, children }) => <SafeLink href={href}>{children}</SafeLink>,
+};
 
 /** 仅允许安全白名单 HTML（含 `<details>/<summary>` 折叠块）并保留数学与代码语言类名。 */
 const SANITIZE_SCHEMA = {
@@ -123,43 +178,24 @@ export const Markdown = memo(function Markdown(props: {
   onOpenLink?: (url: string) => void;
   onCopy?: (text: string) => Promise<boolean>;
 }) {
-  const { onOpenLink, onCopy, streaming } = props;
+  const { onOpenLink, onCopy, streaming = false } = props;
   const source = useMemo(() => normalizeMathDelimiters(props.text), [props.text]);
-  const components = useMemo<Components>(
-    () => ({
-      pre: ({ node, children }) => (
-        <CodeBlock node={node as HastNode | undefined} streaming={streaming} onCopy={onCopy}>
-          {children}
-        </CodeBlock>
-      ),
-      table: ({ children }) => (
-        <div className={styles.tableWrap}>
-          <table>{children}</table>
-        </div>
-      ),
-      a: ({ href, children }) => (
-        <a
-          href={href}
-          target="_blank"
-          rel="noreferrer"
-          onClick={(e) => {
-            if (!href || !onOpenLink || !/^https?:\/\//i.test(href)) return;
-            e.preventDefault();
-            onOpenLink(href);
-          }}
-        >
-          {children}
-        </a>
-      ),
-    }),
-    [onOpenLink, onCopy, streaming],
+  const runtime = useMemo<MarkdownRuntime>(
+    () => ({ streaming, onOpenLink, onCopy }),
+    [streaming, onOpenLink, onCopy],
   );
 
   return (
-    <div className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}>
-      <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={REHYPE} components={components}>
-        {source}
-      </ReactMarkdown>
-    </div>
+    <MarkdownCtx.Provider value={runtime}>
+      <div className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}>
+        <ReactMarkdown
+          remarkPlugins={REMARK}
+          rehypePlugins={REHYPE}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {source}
+        </ReactMarkdown>
+      </div>
+    </MarkdownCtx.Provider>
   );
 });

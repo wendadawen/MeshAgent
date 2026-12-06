@@ -69,6 +69,7 @@ pub struct AuthService {
     keypair: NoiseKeypair,
     first_code_path: PathBuf,
     pending: Mutex<VecDeque<PendingCode>>,
+    write_lock: Mutex<()>,
     revoked_tx: broadcast::Sender<String>,
 }
 
@@ -110,6 +111,7 @@ impl AuthService {
             keypair,
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
             pending: Mutex::new(VecDeque::new()),
+            write_lock: Mutex::new(()),
             revoked_tx,
         })
     }
@@ -284,6 +286,7 @@ impl AuthService {
         link_id: &str,
         level: LinkLevel,
     ) -> Result<LinkInfo, AuthError> {
+        let _guard = self.write_lock.lock().await;
         let links = self.list_links().await?;
         let Some(target) = links.iter().find(|link| link.id == link_id) else {
             return Err(AuthError::NotFound(link_id.to_owned()));
@@ -310,6 +313,7 @@ impl AuthService {
         if caller_link_id == link_id {
             return Err(AuthError::SelfRevoke);
         }
+        let _guard = self.write_lock.lock().await;
         let links = self.list_links().await?;
         let Some(target) = links.iter().find(|link| link.id == link_id) else {
             return Ok(false);

@@ -2,12 +2,12 @@
 
 import { useEffect } from "react";
 import { Icon } from "../../components/Icon";
-import { Button } from "../../components/controls";
+import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded } from "../../state/actions";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { openDialog } from "../../state/ui";
+import { openDialog, setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { Flow } from "./Flow";
 import { TopBar } from "./TopBar";
@@ -25,21 +25,41 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
 
   if (!session) {
     return (
-      <section className={styles.welcome}>
-        <p>选择左侧的会话，或新建一个会话开始</p>
-        <Button
-          variant="primary"
-          onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}
-        >
-          <Icon name="compose" size={15} />
-          新建会话
-        </Button>
+      <section className={styles.chat}>
+        {props.narrow || props.collapsed ? (
+          <div className={styles.welcomeBar}>
+            {props.narrow ? (
+              <IconButton title="返回会话列表" onClick={() => setNarrowView("list")}>
+                <Icon name="back" />
+              </IconButton>
+            ) : (
+              <IconButton title="展开侧栏" onClick={props.onExpand}>
+                <Icon name="sidebar" size={15} />
+              </IconButton>
+            )}
+          </div>
+        ) : null}
+        <div className={styles.welcome}>
+          <p>
+            {props.narrow
+              ? "返回列表选择会话，或新建一个会话开始"
+              : "选择左侧的会话，或新建一个会话开始"}
+          </p>
+          <Button
+            variant="primary"
+            onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}
+          >
+            <Icon name="compose" size={15} />
+            新建会话
+          </Button>
+        </div>
       </section>
     );
   }
   return (
     <section className={styles.chat}>
       <TopBar
+        key={session.id}
         session={session}
         narrow={props.narrow}
         collapsed={props.collapsed}

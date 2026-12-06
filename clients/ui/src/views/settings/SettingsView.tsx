@@ -1,6 +1,6 @@
 // 设置页：左侧导航（Link / Hub / 关于）+ 右侧内容；窄屏为导航与内容两级页面。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { registerBackHandler } from "../../state/back";
@@ -60,20 +60,23 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     useMesh.setState({ settingsPage: null });
   }, [requested]);
 
+  const navStateRef = useRef({ agent, page });
+  navStateRef.current = { agent, page };
+
   useEffect(() => {
     if (!props.narrow) return;
     return registerBackHandler(() => {
-      if (agent) {
+      if (navStateRef.current.agent) {
         setAgent(null);
         return true;
       }
-      if (page) {
+      if (navStateRef.current.page) {
         setPage(null);
         return true;
       }
       return false;
     });
-  }, [props.narrow, agent, page]);
+  }, [props.narrow]);
 
   // 按设计规范：Hub 级设置仅 admin 级 Link 可见可改；未连接时保留入口方便查看状态或启动同机 Hub。
   const hideHubPages = connection.state === "connected" && currentLink?.level === "write";
@@ -146,7 +149,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
             <Icon name="sidebar" />
           </IconButton>
         ) : null}
-        <span className={styles.topTitle}>{props.narrow && page ? TITLES[page] : "设置"}</span>
+        <span className={styles.topTitle}>{props.narrow && page ? TITLES[current] : "设置"}</span>
       </header>
       <div className={props.narrow && page ? `${styles.body} ${styles.sub}` : styles.body}>
         <nav className={styles.nav}>

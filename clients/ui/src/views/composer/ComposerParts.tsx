@@ -46,10 +46,8 @@ export function SlashMenu(props: {
           type="button"
           className={i === props.active ? `${styles.sl} ${styles.slOn}` : styles.sl}
           onMouseEnter={() => props.onHover(i)}
-          onMouseDown={(e) => {
-            e.preventDefault();
-            props.onPick(item.name);
-          }}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => props.onPick(item.name)}
         >
           <span className={styles.slName}>{item.name}</span>
           <span className={styles.slDesc}>{item.description}</span>

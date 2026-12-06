@@ -1,5 +1,6 @@
 .btn {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   vertical-align: middle;
@@ -79,7 +80,8 @@
     color 0.15s;
 }
 
-.ibOn {
+.ibOn,
+.ib:active:not(:disabled) {
   background: var(--color-hover);
   color: var(--color-text);
 }

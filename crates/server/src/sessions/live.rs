@@ -283,11 +283,18 @@ async fn resolve_launch_env(
         .map_err(engine::map_store)?;
     let default_id = default_account_id(session.provider);
     let profile = match session.account_id.as_deref() {
-        Some(id) => accounts.into_iter().find(|a| a.id == id),
-        None => accounts.into_iter().find(|a| a.id == default_id),
-    };
-    let Some(profile) = profile else {
-        return Ok(Vec::new());
+        Some(id) => match accounts.into_iter().find(|a| a.id == id) {
+            Some(found) => found,
+            None => {
+                return Err(SessionError::EgressBlocked(
+                    "该会话绑定的账号已被删除，请先切换到可用账号再继续".into(),
+                ));
+            }
+        },
+        None => match accounts.into_iter().find(|a| a.id == default_id) {
+            Some(found) => found,
+            None => return Ok(Vec::new()),
+        },
     };
 
     let secret = engine

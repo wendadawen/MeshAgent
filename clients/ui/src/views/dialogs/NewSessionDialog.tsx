@@ -1,6 +1,6 @@
 // 新建会话：Agent、账号、模型、推理强度、Thinking、Fast、项目目录、权限、子会话编组；默认沿用上一次的选择。
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, Segmented, StatusDot, Switch, Tag } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
@@ -60,10 +60,9 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const [noDir, setNoDir] = useState(props.noDir);
   const [dir, setDir] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const initialDir = useMemo(
-    () => props.dir ?? last.dir ?? recentDir,
-    [props.dir, last.dir, recentDir],
-  );
+  // 仅在弹窗打开时锁定初始目录，避免后台会话列表刷新意外重置用户已浏览到的目录。
+  const initialDirRef = useRef<string | null>(props.dir ?? last.dir ?? recentDir);
+  const initialDir = initialDirRef.current;
   const effortValue =
     model && model.efforts.length > 0
       ? effort && model.efforts.includes(effort)
@@ -118,6 +117,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
               setProvider(p.kind);
               setAccountId(null);
               setModelId(null);
+              setThinking(null);
             }}
           >
             <VendorMark kind={p.kind} size="tile" />

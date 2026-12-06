@@ -16,13 +16,15 @@ use crate::process::{kill_and_wait, spawn_piped};
 use crate::traits::ProviderError;
 
 const STDERR_CAP: usize = 8 * 1024;
+/// 单行 NDJSON 上限（16 MiB），防止恶意或异常超长输出撑爆内存。
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// 常驻双向 NDJSON 通道句柄。
 pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     pid: Option<u32>,
     stderr: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
@@ -85,10 +87,24 @@ impl NdjsonChannel {
             });
         }
 
+        let pid = child.as_ref().and_then(Child::id);
+        let child_slot = Arc::new(Mutex::new(child));
         let closed_reader = Arc::clone(&closed);
+        let child_reaper = Arc::clone(&child_slot);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut buf_reader = BufReader::new(reader);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match read_bounded_line(&mut buf_reader, &mut raw, MAX_LINE_BYTES).await {
+                    Ok(LineRead::Eof) | Err(_) => break,
+                    Ok(LineRead::Oversized) => {
+                        debug!("跳过超过上限的 NDJSON 单行输出");
+                        continue;
+                    }
+                    Ok(LineRead::Line) => {}
+                }
+                let line = String::from_utf8_lossy(&raw);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -105,12 +121,14 @@ impl NdjsonChannel {
                 }
             }
             closed_reader.store(true, Ordering::SeqCst);
+            if let Some(mut exited) = child_reaper.lock().await.take() {
+                let _ = exited.wait().await;
+            }
         });
 
-        let pid = child.as_ref().and_then(Child::id);
         let channel = Self {
             writer: Mutex::new(Some(writer)),
-            child: Mutex::new(child),
+            child: child_slot,
             pid,
             stderr,
             closed,
@@ -159,6 +177,51 @@ impl NdjsonChannel {
         *self.writer.lock().await = None;
         if let Some(mut child) = self.child.lock().await.take() {
             kill_and_wait(&mut child).await;
+        }
+    }
+}
+
+enum LineRead {
+    Line,
+    Oversized,
+    Eof,
+}
+
+/// 读取一行原始字节并施加字节上限；遇超长行丢弃该行直到换行符，保证不会 OOM 或终止读流。
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<LineRead> {
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(if out.is_empty() && !oversized {
+                LineRead::Eof
+            } else if oversized {
+                LineRead::Oversized
+            } else {
+                LineRead::Line
+            });
+        }
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(buf.len(), |idx| idx + 1);
+        if !oversized {
+            if out.len().saturating_add(take) > max_bytes {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(&buf[..take]);
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(if oversized {
+                LineRead::Oversized
+            } else {
+                LineRead::Line
+            });
         }
     }
 }

@@ -1,10 +1,10 @@
-// 视图共用的小钩子：定时刷新的当前时间、窄屏判断、点击外部关闭、平滑吐字、拖动调整尺寸。
+// 视图共用的小钩子：定时刷新的当前时间、窄屏判断、点击外部关闭、平滑吐字、指针拖动调整尺寸。
 
 import {
   useEffect,
   useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
 import { registerBackHandler } from "../state/back";
@@ -36,21 +36,25 @@ export function useNarrow(): boolean {
   return narrow;
 }
 
-/** 点击 ref 之外的区域或触发返回键时关闭（用于弹层）。 */
+/** 点击 ref 之外的区域或触发返回键时关闭（兼容鼠标与触控，同时忽略 Portal 弹层内部点击）。 */
 export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, onClose: () => void) {
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (ref.current?.contains(target)) return;
+      if (target instanceof Element && target.closest("[data-mesh-popover]")) return;
+      onClose();
     };
     const offBack = registerBackHandler(() => {
       onClose();
       return true;
     });
-    document.addEventListener("mousedown", onDown);
+    document.addEventListener("pointerdown", onDown);
     return () => {
       offBack();
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("pointerdown", onDown);
     };
   }, [ref, open, onClose]);
 }
@@ -59,7 +63,9 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
 export function useSmoothText(target: string, live: boolean): string {
   const [shown, setShown] = useState(() => (live ? 0 : target.length));
   const tracked = useRef(live);
-  if (live) tracked.current = true;
+  useEffect(() => {
+    if (live) tracked.current = true;
+  }, [live]);
   useEffect(() => {
     if (!tracked.current || shown >= target.length) return;
     const id = window.requestAnimationFrame(() => {
@@ -71,30 +77,40 @@ export function useSmoothText(target: string, live: boolean): string {
   return tracked.current && shown < target.length ? target.slice(0, shown) : target;
 }
 
-/** 按下拖动条后跟随鼠标计算新尺寸，松开时提交；返回给拖动条用的 onMouseDown。 */
+/** 按下拖动条后跟随指针计算新尺寸（兼容鼠标与触控，卸载或窗口失焦时自动清理监听）。 */
 export function useDragSize(opts: {
   axis: "x" | "y";
   get: () => number;
   apply: (value: number) => void;
-  /** 鼠标位移转换为尺寸增量的方向：1 同向，-1 反向。 */
+  /** 指针位移转换为尺寸增量的方向：1 同向，-1 反向。 */
   sign: 1 | -1;
 }) {
-  return (event: ReactMouseEvent) => {
-    if (event.button !== 0) return;
+  const stopRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopRef.current?.(), []);
+
+  return (event: ReactPointerEvent) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
     event.preventDefault();
+    stopRef.current?.();
     const start = opts.axis === "x" ? event.clientX : event.clientY;
     const base = opts.get();
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: PointerEvent) => {
       const pos = opts.axis === "x" ? e.clientX : e.clientY;
       opts.apply(base + opts.sign * (pos - start));
     };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
+    const finish = () => {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", finish);
+      document.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
       delete document.body.dataset.dragging;
+      stopRef.current = null;
     };
+    stopRef.current = finish;
     document.body.dataset.dragging = opts.axis;
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", finish);
+    document.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
   };
 }

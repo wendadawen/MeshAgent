@@ -242,8 +242,8 @@ impl ConnMachine {
                         ServerFrame::Welcome {
                             server, latest_seq, ..
                         } => {
-                            // 首次连接不拉历史，把游标对齐到 Welcome；重连则等补齐事件推进游标。
-                            if since_seq.is_none() {
+                            // 首次连接或 Hub 清库重建导致本地游标大于服务端最新序号时，对齐到 Welcome 序号。
+                            if since_seq.is_none_or(|seq| seq > latest_seq) {
                                 self.last_seq = latest_seq;
                             }
                             self.synced = true;
@@ -306,6 +306,10 @@ impl ConnMachine {
                 },
                 Wake::Rpc(None) => break SessionEnd::Cancelled,
                 Wake::Rpc(Some(rpc)) => {
+                    // 调用方已因超时放弃等待时跳过发送，避免断线积压的非幂等指令在重连后重复执行。
+                    if rpc.reply_tx.is_closed() {
+                        continue;
+                    }
                     let id = next_id;
                     next_id = next_id.saturating_add(1);
                     let frame = ClientFrame::Request {

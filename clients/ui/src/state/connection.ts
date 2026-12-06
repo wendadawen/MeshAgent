@@ -25,6 +25,10 @@ let bridge: ClientBridge | null = null;
 let generation = 0;
 /** 单调递增的 Hub 切换代际号：切 Hub 或移除 Hub 时立即递增，系统性作废所有在途旧回包。 */
 let hubEpoch = 0;
+/** 复用单个 AudioContext 实例，避免自动播放受限时反复创建泄露原生音频线程。 */
+let sharedAudioCtx: AudioContext | null = null;
+/** 切 Hub 时同步清空 16ms 事件批处理队列，杜绝旧定时器误丢新 Hub 事件。 */
+let clearPendingBatch: () => void = () => undefined;
 
 export function currentHubEpoch(): number {
   return hubEpoch;
@@ -34,8 +38,10 @@ export function isHubEpoch(epoch: number): boolean {
   return epoch === hubEpoch;
 }
 
-export function hasBridge(): boolean {
-  return bridge !== null;
+function advanceHubEpoch(): number {
+  hubEpoch += 1;
+  clearPendingBatch();
+  return hubEpoch;
 }
 
 export function capabilities() {
@@ -92,6 +98,13 @@ export function startConnection(b: ClientBridge): () => void {
   const gen = (generation += 1);
   const pending: EventEnvelope[] = [];
   let timer = 0;
+  clearPendingBatch = () => {
+    if (timer) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+    pending.length = 0;
+  };
   const off = b.subscribe((event) => {
     if (gen !== generation) return;
     if (event.kind === "update_changed") {
@@ -137,7 +150,8 @@ export function startConnection(b: ClientBridge): () => void {
     offBack();
     offResume();
     off();
-    if (timer) window.clearTimeout(timer);
+    clearPendingBatch();
+    clearPendingBatch = () => undefined;
     if (gen === generation) generation += 1;
   };
 }
@@ -166,10 +180,10 @@ async function adoptLocalHub(): Promise<HubEntry[]> {
   return requireBridge().listHubs();
 }
 
-/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据与加载缓冲）。 */
+/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据、浮层与工作区白屏）。 */
 function clearHubState() {
   loadingBuffers.clear();
-  useMesh.setState({
+  useMesh.setState((s) => ({
     idleMinutes: null,
     enabledModels: {},
     relayUrl: null,
@@ -187,17 +201,20 @@ function clearHubState() {
     runStartedAt: {},
     timelines: {},
     lastSeq: 0,
-  });
+    lightbox: null,
+    settingsPage: null,
+    dialog: s.dialog?.kind === "addHub" ? s.dialog : null,
+    narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
+  }));
 }
 
-/** 选中并连接指定 Hub（切换或重配同一 Hub 时递增代际号并清空旧缓冲，避免在途旧回包串台）。 */
+/** 选中并连接指定 Hub（在首个 await 前同步递增代际号与切换上下文，杜绝连切 Hub 竞态串台）。 */
 export async function connectHub(hubId: string) {
   const b = requireBridge();
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
-  hubEpoch += 1;
+  const epoch = advanceHubEpoch();
   if (prevHubId && prevHubId !== hubId) {
-    await b.disconnect(prevHubId).catch(() => {});
     clearHubState();
   }
   usePrefs.getState().set({ lastHubId: hubId });
@@ -206,7 +223,12 @@ export async function connectHub(hubId: string) {
     hubName: entry?.name ?? "Hub",
     connection: { state: "connecting" },
   });
+  if (prevHubId && prevHubId !== hubId) {
+    await b.disconnect(prevHubId).catch(() => {});
+    if (!isHubEpoch(epoch)) return;
+  }
   await b.connect(hubId);
+  if (!isHubEpoch(epoch)) return;
   onConnection(await b.getHubState(hubId));
 }
 
@@ -275,18 +297,23 @@ export async function pairHub(code: string): Promise<HubEntry> {
 export async function removeHub(hubId: string) {
   const b = requireBridge();
   const wasCurrent = useMesh.getState().hubId === hubId;
-  await b.removeHub(hubId);
-  const hubs = await b.listHubs();
-  useMesh.setState({ hubs });
+  const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
-    hubEpoch += 1;
     clearHubState();
     useMesh.setState({
       hubId: null,
       hubName: "Hub",
       connection: { state: "disconnected", reason: null },
     });
-    if (hubs[0]) await connectHub(hubs[0].hubId);
+  }
+  await b.removeHub(hubId);
+  const hubs = await b.listHubs();
+  useMesh.setState({ hubs });
+  if (hubs.length === 0) {
+    usePrefs.getState().set({ lastHubId: null });
+  }
+  if (wasCurrent && isHubEpoch(epoch) && hubs[0]) {
+    await connectHub(hubs[0].hubId);
   }
 }
 
@@ -312,12 +339,18 @@ function announce(alerts: Alert[]) {
   }
 }
 
-/** 用浏览器内置 Web Audio 播放轻柔提示音，无需附带音频文件。 */
+/** 用浏览器内置 Web Audio 播放轻柔提示音，复用单实例避免自动播放受限时泄漏音频线程。 */
 function playChime() {
   try {
     const AudioCtx = window.AudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => undefined);
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "sine";
@@ -328,9 +361,6 @@ function playChime() {
     gain.connect(ctx.destination);
     osc.start();
     osc.stop(ctx.currentTime + 0.18);
-    osc.onended = () => {
-      void ctx.close();
-    };
   } catch {
     // 忽略自动播放限制或无音频输出设备
   }
@@ -349,14 +379,23 @@ function onConnection(next: HubConnectionState) {
     refreshLocalHub().catch(reportError);
     return;
   }
-  useMesh.setState({ hubName: next.server.name });
   const lastSeq = useMesh.getState().lastSeq;
-  if (prev === "reconnecting" && lastSeq > 0) {
+  // Hub 重建库导致服务端序号倒退时，清空旧时间线并重置游标，防止新事件被旧 seq 拦截。
+  if (lastSeq > 0 && next.latestSeq < lastSeq) {
+    loadingBuffers.clear();
+    useMesh.setState({ timelines: {}, lastSeq: next.latestSeq });
+  } else {
+    useMesh.setState({ lastSeq: Math.max(lastSeq, next.latestSeq) });
+  }
+  if (prev === "reconnecting" && lastSeq > 0 && next.latestSeq >= lastSeq) {
     const missed = Math.max(0, next.latestSeq - lastSeq);
     toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
   }
-  useMesh.setState({ lastSeq: Math.max(lastSeq, next.latestSeq) });
-  if (prev !== "connected") void refreshHub();
+  if (prev !== "connected") {
+    // 仅在刚建立连接时用握手名初始化，避免每 10 秒心跳把已改名的 Hub 名称刷回旧值。
+    useMesh.setState({ hubName: next.server.name });
+    void refreshHub();
+  }
 }
 
 /** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号防串台。 */
@@ -373,6 +412,8 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
           if (isHubEpoch(epoch) && linksReply.type === "links") {
             useMesh.setState({ links: linksReply.links });
           }
+        } else {
+          useMesh.setState({ links: [] });
         }
       }),
     );
@@ -412,10 +453,13 @@ async function refreshHub() {
     invoke({ type: "list_sessions", include_archived: true, query: null }).then((reply) => {
       if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
       const sessions = sortSessions(reply.sessions);
-      useMesh.setState((s) => ({
-        sessions,
-        activeId: s.activeId ?? sessions.find((x) => !x.archived)?.id ?? null,
-      }));
+      useMesh.setState((s) => {
+        const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
+        return {
+          sessions,
+          activeId: keepActive ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
+        };
+      });
     }),
     invoke({ type: "list_providers" }).then((reply) => {
       if (isHubEpoch(epoch) && reply.type === "providers") {
@@ -446,6 +490,8 @@ async function refreshHub() {
         if (isHubEpoch(epoch) && linksReply.type === "links") {
           useMesh.setState({ links: linksReply.links });
         }
+      } else {
+        useMesh.setState({ links: [] });
       }
     }),
   ]);

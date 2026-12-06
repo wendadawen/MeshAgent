@@ -1,19 +1,72 @@
-// 浮层类积木：弹层与菜单项、弹窗、提示条、大图预览。
+// 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览。
 
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Icon, type IconName } from "./Icon";
 import styles from "./overlays.module.css";
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
 
-/** 弹层需放在 position: relative 的锚点容器内。 */
+const POP_MARGIN = 8;
+const POP_GAP = 6;
+
+/** 通过 Portal 挂到 body 顶层并按锚点与视口边界自动钳位，彻底避免被任意父容器 overflow 裁切或溢出窄屏。 */
 export function Popover(props: {
   placement: "below-start" | "below-end" | "above-start";
   className?: string;
   children: ReactNode;
 }) {
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const { placement } = props;
+
+  useLayoutEffect(() => {
+    const place = () => {
+      const anchor = anchorRef.current?.parentElement;
+      const pop = popRef.current;
+      if (!anchor || !pop) return;
+      const rect = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const popRect = pop.getBoundingClientRect();
+      const w = Math.min(popRect.width, vw - POP_MARGIN * 2);
+      const rawLeft = placement === "below-end" ? rect.right - w : rect.left;
+      const left = Math.max(POP_MARGIN, Math.min(rawLeft, vw - w - POP_MARGIN));
+
+      const spaceBelow = vh - rect.bottom - POP_GAP - POP_MARGIN;
+      const spaceAbove = rect.top - POP_GAP - POP_MARGIN;
+      const openAbove =
+        placement === "above-start" || (popRect.height > spaceBelow && spaceAbove > spaceBelow);
+      const maxH = Math.max(120, openAbove ? spaceAbove : spaceBelow);
+      const h = Math.min(popRect.height, maxH);
+      const top = openAbove
+        ? Math.max(POP_MARGIN, rect.top - POP_GAP - h)
+        : Math.min(vh - h - POP_MARGIN, rect.bottom + POP_GAP);
+
+      pop.style.setProperty("--pop-x", `${Math.round(left)}px`);
+      pop.style.setProperty("--pop-y", `${Math.round(top)}px`);
+      pop.style.setProperty("--pop-max-h", `${Math.round(maxH)}px`);
+    };
+
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [placement, props.children]);
+
   return (
-    <div className={cx(styles.pop, styles[props.placement], props.className)}>{props.children}</div>
+    <>
+      <span ref={anchorRef} className={styles.popAnchor} aria-hidden="true" />
+      {createPortal(
+        <div ref={popRef} data-mesh-popover="" className={cx(styles.pop, props.className)}>
+          {props.children}
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }
 
@@ -34,7 +87,13 @@ export function MenuItem(props: {
   onClick?: () => void;
 }) {
   return (
-    <button type="button" className={styles.mi} disabled={props.disabled} onClick={props.onClick}>
+    <button
+      type="button"
+      className={styles.mi}
+      disabled={props.disabled}
+      aria-checked={props.checked}
+      onClick={props.onClick}
+    >
       {props.icon ? <Icon name={props.icon} size={15} className={styles.miIco} /> : null}
       <span className={styles.miLabel}>{props.label}</span>
       {props.meta !== undefined ? <span className={styles.miMeta}>{props.meta}</span> : null}
@@ -63,7 +122,7 @@ export function Dialog(props: {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (
-    <div className={styles.ovl} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className={styles.ovl} onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
       <div
         className={cx(styles.dlg, props.narrow && styles.dlgNarrow)}
         role="dialog"
@@ -129,9 +188,15 @@ export function Lightbox(props: { src: string; onClose: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (
-    <div className={styles.lightbox} onClick={onClose}>
+    <div
+      className={styles.lightbox}
+      role="dialog"
+      aria-modal="true"
+      aria-label="图片预览"
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+    >
       <img src={props.src} alt="" />
-      <button type="button" className={styles.lbClose} aria-label="关闭">
+      <button type="button" className={styles.lbClose} aria-label="关闭" onClick={onClose}>
         <Icon name="x" size={18} />
       </button>
     </div>
