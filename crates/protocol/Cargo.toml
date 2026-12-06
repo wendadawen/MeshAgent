@@ -1,3 +1,6 @@
+# 协议模块：定义后台与客户端之间的全部消息格式、数据结构与错误码。
+# 不依赖任何内部模块，并负责生成前端使用的类型文件。
+
 [package]
 name = "mesh-protocol"
 version.workspace = true
@@ -8,8 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-base64.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-ts-rs.workspace = true
+base64.workspace = true      # 配对码编解码
+serde.workspace = true       # 结构体序列化
+serde_json.workspace = true  # JSON 编解码
+thiserror.workspace = true   # 错误定义
+ts-rs.workspace = true       # 导出前端类型定义

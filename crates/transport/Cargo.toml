@@ -1,3 +1,6 @@
+# 传输模块：负责网络监听、建立连接与收发消息帧。
+# 仅依赖协议模块。
+
 [package]
 name = "mesh-transport"
 version.workspace = true
@@ -8,12 +11,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
-futures-util.workspace = true
-mesh-protocol = { path = "../protocol" }
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-tokio-tungstenite.workspace = true
-tracing.workspace = true
+async-trait.workspace = true        # 异步接口
+futures-util.workspace = true       # 异步流读写
+mesh-protocol = { path = "../protocol" } # 共享消息与帧格式
+serde.workspace = true              # 序列化支持
+serde_json.workspace = true         # JSON 编解码
+thiserror.workspace = true          # 错误定义
+tokio.workspace = true              # 异步网络与定时
+tokio-tungstenite.workspace = true  # WebSocket 实现
+tracing.workspace = true            # 运行日志

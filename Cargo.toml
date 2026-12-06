@@ -1,26 +1,33 @@
+# Rust 根目录工作区配置，统一管理各个核心模块的版本、依赖与代码检查规则。
+
 [workspace]
 resolver = "2"
+# 纳入工作区统一编译与测试的模块
 members = [
-    "crates/protocol",
-    "crates/transport",
-    "crates/providers",
-    "crates/server",
-    "crates/connector",
-    "tests/e2e",
+    "crates/protocol",   # 数据格式与通信协议
+    "crates/transport",  # 网络连接与传输层
+    "crates/providers",  # 各家编程助手接入与管理
+    "crates/server",     # Hub 后台主服务
+    "crates/connector",  # 客户端连接与重连管理
+    "tests/e2e",         # 完整流程自动化测试
 ]
+# 桌面端依赖系统图形库，单独管理，避免无界面的 Linux 测试环境编译失败
 exclude = [
     "clients/desktop/src-tauri",
 ]
 
+# 所有子模块共用的基础元信息
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.88"
 
+# 全仓库禁止使用 unsafe 代码
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# 生产代码禁止直接触发崩溃或遗留未完成占位（测试代码允许，见 clippy.toml）
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
@@ -28,20 +35,21 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 
+# 工作区统一锁定的第三方依赖版本
 [workspace.dependencies]
-async-trait = "0.1"
-base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
-futures-util = "0.3"
-hex = "0.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.26"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ts-rs = { version = "10", features = ["serde-compat", "no-serde-warnings"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+async-trait = "0.1"          # 异步接口支持
+base64 = "0.22"              # Base64 编解码（配对码、图片数据）
+chrono = { version = "0.4", features = ["serde"] } # 时间处理
+futures-util = "0.3"         # 异步流工具
+hex = "0.4"                  # 十六进制编解码
+serde = { version = "1", features = ["derive"] }   # 结构体序列化
+serde_json = "1"             # JSON 读写
+sha2 = "0.10"                # SHA-256 哈希计算
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] } # SQLite 本地数据库
+thiserror = "2"              # 错误类型定义
+tokio = { version = "1", features = ["full"] }     # 异步运行时
+tokio-tungstenite = "0.26"   # WebSocket 通信
+tracing = "0.1"              # 结构化日志记录
+tracing-subscriber = { version = "0.3", features = ["env-filter"] } # 日志输出与过滤
+ts-rs = { version = "10", features = ["serde-compat", "no-serde-warnings"] } # 自动导出前端 TypeScript 类型
+uuid = { version = "1", features = ["v4", "serde"] } # 唯一编号生成

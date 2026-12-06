@@ -1,6 +1,6 @@
 # MeshAgent 设计文档
 
-> 本文档记录 MeshAgent 的核心目标、统一命名、设计原则、功能边界、工程目录、核心抽象接口与分阶段路线。随实测与前端原型定稿持续演进，始终守住第一性原理与极简克制底线。
+> 本文档记录 MeshAgent 的核心目标、统一命名、设计原则、功能边界、工程目录、核心抽象接口与分阶段路线。
 
 ---
 
@@ -18,25 +18,25 @@
 
 ### 1.2 核心目标
 
-MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
+MeshAgent 只围绕两件核心需求构建：
 
-1. **多端稳控 Hub 上的 Agent**：用任意 Link（Mac 桌面端、Android App 等，功能完全一致）稳定、低延迟地控制多台 Hub 上的编程 Agent（Cursor / Antigravity / Codex / Claude Code），从根上治断连、假死与漏消息。
-2. **任意会话按编组调度子会话**：不设死板的“团队模式”；任何会话只要配置了子会话编组，即可在授权范围内私下派发单层子会话并行干活、在独立 Git worktree 中隔离改代码并汇总结果，人随时可点开任意子会话围观、插话或接管。
+1. **多端稳控 Hub 上的 Agent**：用任意 Link（Mac 桌面端、Android App 等，功能完全一致）稳定、低延迟地控制多台 Hub 上的编程 Agent（Cursor / Antigravity / Codex / Claude Code），解决断连、假死与漏消息问题。
+2. **任意会话按编组调度子会话**：不设固定“团队模式”；任何会话只要配置了子会话编组，即可在授权范围内派发单层子会话并行工作、在独立 Git worktree 中隔离改代码并汇总结果，人随时可点开任意子会话查看、插话或接管。
 
 ---
 
 ## 2. 设计原则（底线）
 
-1. **第一性原理与极简克制**
+1. **克制与必要**
    - 每一个模块、目录、抽象层都必须有不可替代的理由，能砍就砍。
    - 不提前写空壳代码或伪抽象；目录归属定死，具体实现按阶段落地。
 2. **含义统一、职责单一**
    - 命名直白无歧义，每个目录和文件只负责一件事。
-3. **充分解耦、接口高度抽象**
+3. **充分解耦、接口清晰**
    - 跨层、跨模块交接**只通过 7 个核心强类型抽象接口**，严禁跨层直调内部实现。
-   - 依赖严格单向无环，利用 Rust Workspace 在编译期硬锁包边界。
-   - 厂商怪癖锁死在 `crates/providers` 内部；OS 差异锁死在原生壳内；重型外围能力（如浏览器控制）走外部 MCP，**绝不侵入主程序**。
-4. **治本不打补丁、稳定优先**
+   - 依赖严格单向无环，通过 Rust Workspace 在编译期约束包边界。
+   - 厂商差异隔离在 `crates/providers` 内部；OS 差异隔离在原生壳内；重型外围能力（如浏览器控制）走外部 MCP，**不侵入主程序**。
+4. **稳定优先**
    - 用“单条加密通道 + 递增序号 `seq` 落盘 + 断线按 `since_seq` 补齐”治断连和漏消息；
    - 工具输入/输出按原文完整落盘（仅设 64KB 防异常护栏），前端按需折叠展开，保证排障与跨 Agent 交接无信息损失；
    - 配套自动化架构守卫与真实进程 E2E 防止架构腐化。
@@ -50,7 +50,7 @@ MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 整个系统只有 **3 个运行体**：
 
 - **Hub 服务（`crates/server`）**：运行在 Hub 上的常驻无界面进程（Mac / Windows / Linux 通用）。直接管理各家 Agent 常驻热进程（空闲休眠时长可调、默认 15 分钟，归档立即回收），按递增序号持久化事件流，对外承接 Link 指令，对内按需向父会话提供总控 MCP。
-- **Link 客户端（`clients/`）**：纯客户端。桌面端与手机 App 共享 100% React 界面与同一套 Rust 连接引擎，**桌面端与手机端功能保持一致**；未来无缝扩展 Windows / iOS / 网页端。
+- **Link 客户端（`clients/`）**：纯客户端。桌面端与手机 App 共享 100% React 界面与同一套 Rust 连接引擎，**桌面端与手机端功能保持一致**，后续可扩展 Windows / iOS / 网页端。
 - **国内中转（`wss-relay`）**：部署在自建国内服务器的极简单文件程序，仅在外出 4G/5G 时盲转端到端加密帧，不存业务数据、不可见明文。
 
 ---
@@ -109,7 +109,7 @@ MeshAgent 只围绕两件本质需求构建，避免沦为大杂烩：
 
 ```text
 MeshAgent/
-├── Cargo.toml                              # [1期] Rust Workspace（编译期硬锁包依赖）
+├── Cargo.toml                              # [1期] Rust Workspace（编译期约束包依赖）
 ├── crates/
 │   ├── protocol/                           # [1期] 零内部依赖；唯一纯数据契约，自动导出 TS 类型
 │   │   └── src/
@@ -146,7 +146,7 @@ MeshAgent/
 │   ├── server/                             # [1期] Hub 服务（Mac / Windows / Linux 通用）
 │   │   └── src/
 │   │       ├── main.rs                     # 入口：参数解析、轮转日志与优雅停机
-│   │       ├── lib.rs                      # 唯一装配根
+│   │       ├── lib.rs                      # 模块装配入口
 │   │       ├── logging.rs                  # 4MB 轮转文件日志 + stderr 镜像
 │   │       ├── storage/                    # [底座] 数据持久化
 │   │       │   ├── traits.rs               # [接口 4] Store + BlobStore
@@ -186,7 +186,7 @@ MeshAgent/
 
 ---
 
-## 6. 核心抽象接口边界（7 个唯一交接点）
+## 6. 核心抽象接口边界（7 个交接点）
 
 | 序号 | 接口文件 | 核心职责 | 解耦目的 |
 | --- | --- | --- | --- |
@@ -194,7 +194,7 @@ MeshAgent/
 | 2 | `crates/transport/src/traits.rs` | `Transport` / `Listener` / `Channel` / `FrameCipher` | `lan` / `wss` / 未来 `p2p` 完全可插拔 |
 | 3 | `crates/providers/src/traits.rs` | `SessionDriver` / `AccountProvider` / `CliInstaller` / `EgressResolver` | 厂商协议怪癖锁死在内部 |
 | 4 | `crates/server/src/storage/traits.rs` | `Store` / `BlobStore` | 业务层不直接写 SQL 或磁盘路径 |
-| 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` / `TerminalHost` | 本机项目操作与对话内核彻底隔离 |
+| 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` / `TerminalHost` | 本机项目操作与对话内核隔离 |
 | 6 | `crates/connector/src/traits.rs` | `HubConnector` / `HubStore` | 连接引擎与平台安全存储解耦 |
 | 7 | `clients/ui/src/bridge/interface.ts` | `ClientBridge` | 界面层零原生 API 依赖，全端 100% 共用 |
 
@@ -202,7 +202,7 @@ MeshAgent/
 
 ## 7. 前端设计规范（以 `docs/prototype/meshagent.html` 为准）
 
-1. **精工极简中性风 + 跟随系统主题**：唯一设计变量源 `styles/tokens.css`（支持亮/暗模式，默认跟随系统并可手动覆盖），100% 局部 CSS Modules，禁止硬编码色值与内联 `style={{}}`。
+1. **极简中性风 + 跟随系统主题**：设计变量集中在 `styles/tokens.css`（支持亮/暗模式，默认跟随系统并可手动覆盖），使用局部 CSS Modules，禁止硬编码色值与内联 `style={{}}`。
 2. **静谧双栏 + 单顶栏 + 悬浮输入舱**：无双顶栏堆砌；左栏支持项目分组（含「无项目」）、子会话缩进、未读蓝点与运行计时；主区居中最大宽 `780px`，48px 极简顶栏（上下文胶囊 + 溢出菜单），底部一体化悬浮输入舱集成图片附件、模型/推理强度/快速档弹层与权限切换；支持拖动调宽调高并本地记忆。
 3. **响应式全端一体**：`< 960px` 列表 / 对话 / 右侧抽屉平滑滑切，`≥ 960px` 多栏自然展开；所有按钮带统一 1.5px 线性内联 SVG 图标。
 
@@ -210,7 +210,7 @@ MeshAgent/
 
 ## 8. 分阶段实施路线
 
-- **第 1 阶段：极简底座 + 4 家常驻 Agent + 桌面端完整闭环**
+- **第 1 阶段：核心底座 + 4 家常驻 Agent + 桌面端完整流程**
   - 完成 7 大冻结接口、SQLite WAL、本机直连与 `since_seq` 补齐、Link 平等配对（首次配对码）、4 家主力 Agent 常驻驱动、热进程休眠与后台健壮性、以及按原型重做的 `clients/ui`（含无项目会话、模型族/推理强度/快速档、原文工具记录、回合页脚、图片发送与提问卡片）。
 - **第 2 阶段：远程加密中继 + Android App**
   - 落地 `transport/{crypto,wss}` 与 `wss-relay`、开放局域网直连、多 Hub 切换、Link 降级、全局待处理、`clients/mobile`（全功能一致 + 后台轻保活与系统通知）。

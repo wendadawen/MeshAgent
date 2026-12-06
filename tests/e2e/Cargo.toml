@@ -1,3 +1,6 @@
+# 端到端集成测试模块：拉起真实后台进程并验证完整对话、重连与停机流程。
+# 仅用于测试，不发布为正式包。
+
 [package]
 name = "mesh-e2e"
 version.workspace = true
@@ -9,9 +12,9 @@ publish = false
 workspace = true
 
 [dev-dependencies]
-mesh-connector = { path = "../../crates/connector" }
-mesh-protocol = { path = "../../crates/protocol" }
-mesh-server = { path = "../../crates/server" }
-mesh-transport = { path = "../../crates/transport" }
-tokio.workspace = true
-uuid.workspace = true
+mesh-connector = { path = "../../crates/connector" } # 客户端连接层
+mesh-protocol = { path = "../../crates/protocol" }   # 协议类型
+mesh-server = { path = "../../crates/server" }       # 后台服务
+mesh-transport = { path = "../../crates/transport" } # 网络传输
+tokio.workspace = true                               # 异步测试运行
+uuid.workspace = true                                # 隔离测试数据目录

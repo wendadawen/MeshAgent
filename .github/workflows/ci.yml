@@ -1,33 +1,45 @@
+# GitHub Actions 自动化检查配置
+# 每次推送到 main 分支或提交 Pull Request 时自动运行。
+
 name: CI
 
+# 触发条件
 on:
   push:
     branches: [main]
   pull_request:
 
+# 同一个分支或 PR 有新提交时，自动取消之前还没跑完的旧任务
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   verify:
-    name: 架构守卫、Rust 门禁与前端构建
+    name: 架构检查、后端测试与前端构建
+    # 在 Linux 云端环境运行
     runs-on: ubuntu-latest
     steps:
+      # 拉取当前仓库代码
       - uses: actions/checkout@v4
 
+      # 安装 Rust 工具链，并附带代码检查工具（clippy）和格式化工具（rustfmt）
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
+      # 缓存 Rust 编译依赖，加快后续运行速度
       - uses: Swatinem/rust-cache@v2
 
+      # 安装 Node.js（用于运行前端构建和检查脚本）
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
+      # 按锁文件安装前端依赖
       - name: 安装前端依赖
         run: npm --prefix clients/ui ci
 
-      - name: 运行标准化 CI 门禁（与本机 make ci 同源）
+      # 运行完整检查：目录规范、前后端协议同步、代码检查、全部测试与前端构建
+      - name: 运行检查与测试
         run: make ci
