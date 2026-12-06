@@ -1,0 +1,38 @@
+# 移动端客户端原生壳（Android / iOS，基于 Tauri v2）。
+# 仅依赖客户端侧模块，与桌面端 100% 共享界面与连接引擎，绝不触碰后台实现。
+
+[package]
+name = "mesh-mobile"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# 与根目录保持一致的代码安全规则
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lib]
+# 同时导出静态库、动态库与 Rust 库，满足 Android JNI、iOS FFI 与本机单测需求
+name = "mesh_mobile_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] } # 构建期生成应用配置与图标资源
+
+[dependencies]
+mesh-connector = { path = "../../../crates/connector" } # 客户端连接管理与本地存储
+mesh-protocol = { path = "../../../crates/protocol" }   # 通信协议
+mesh-transport = { path = "../../../crates/transport" } # Noise 加密、局域网与 WSS 中继传输
+serde = { version = "1", features = ["derive"] }        # 序列化支持
+serde_json = "1"                                        # JSON 读写
+tauri = { version = "2", features = [] }                # 移动端 WebView 容器框架
+tauri-plugin-notification = "2"                         # 系统原生通知
+tokio = { version = "1", features = ["full"] }          # 异步任务处理
+tracing = "0.1"                                         # 运行日志

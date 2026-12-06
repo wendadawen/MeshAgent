@@ -13,8 +13,9 @@ ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 # 编译产物目录：优先使用环境变量 CARGO_TARGET_DIR，未设置时用本项目下的 target/
 TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
 
-# 桌面端 Rust 工程配置文件路径
+# 桌面端与移动端 Rust 工程配置文件路径
 DESKTOP_CARGO := $(ROOT_DIR)/clients/desktop/src-tauri/Cargo.toml
+MOBILE_CARGO := $(ROOT_DIR)/clients/mobile/src-tauri/Cargo.toml
 
 # 后端协议导出到前端类型文件的目录
 PROTOCOL_TS_DIR := $(ROOT_DIR)/clients/ui/src/protocol/generated
@@ -88,12 +89,13 @@ release:
 	@echo ""
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
 
-# 格式化全部后端（含桌面端）与前端代码
+# 格式化全部后端（含桌面端与移动端）与前端代码
 fmt:
 # 格式化工作区内所有 Rust 代码
 	cargo fmt --all
-# --manifest-path 指定桌面端的配置文件，单独格式化桌面端 Rust 代码
+# --manifest-path 指定桌面端与移动端的配置文件，单独格式化客户端原生壳代码
 	cargo fmt --manifest-path $(DESKTOP_CARGO)
+	cargo fmt --manifest-path $(MOBILE_CARGO)
 # 用 Prettier 格式化前端代码
 	npm --prefix clients/ui run fmt
 
@@ -116,10 +118,13 @@ test:
 	npm --prefix clients/ui run build
 # 7. 编译后台开发版，供桌面端集成测试拉起真实进程
 	cargo build -p mesh-server
-# 8. 检查桌面端代码格式与代码质量，并运行桌面端单元测试与真实后台联动测试
+# 8. 检查桌面端与移动端代码格式与代码质量，并运行桌面端单元测试与真实后台联动测试
 	cargo fmt --manifest-path $(DESKTOP_CARGO) -- --check
 	cargo clippy --manifest-path $(DESKTOP_CARGO) --all-targets -- -D warnings
 	cargo test --manifest-path $(DESKTOP_CARGO)
+	cargo fmt --manifest-path $(MOBILE_CARGO) -- --check
+	cargo clippy --manifest-path $(MOBILE_CARGO) --all-targets -- -D warnings
+	cargo test --manifest-path $(MOBILE_CARGO)
 
 # 清理全部编译产物与缓存
 clean:
