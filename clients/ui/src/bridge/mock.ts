@@ -413,10 +413,12 @@ export function createMockBridge(): ClientBridge {
 
   return {
     capabilities: {
+      platform: /macintosh|mac os x/i.test(navigator.userAgent) ? "macos" : "web",
       canStartLocalHub: true,
       canNativeNotify: false,
       canAutoUpdate: false,
       canScanQr: false,
+      hasHardwareKeyboard: true,
     },
     listHubs: async () => hub.listHubs(),
     pairHub: async (code) => hub.pairHub(code),
@@ -441,6 +443,14 @@ export function createMockBridge(): ClientBridge {
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    onBackRequest: () => () => undefined,
+    onHostResume(handler) {
+      const onVisible = () => {
+        if (document.visibilityState !== "hidden") handler();
+      };
+      document.addEventListener("visibilitychange", onVisible);
+      return () => document.removeEventListener("visibilitychange", onVisible);
     },
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),

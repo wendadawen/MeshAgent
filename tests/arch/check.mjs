@@ -174,7 +174,7 @@ function checkFrontendRules() {
     }
   }
 
-  // 4.2 全局 CSS 仅允许 reset.css 与 tokens.css
+  // 4.2 全局 CSS 仅允许 reset.css 与 tokens.css，且所有 :hover / ::-webkit-scrollbar 必须限定在精细指针媒体查询内
   const cssFiles = walkFiles(uiSrc, (f) => f.endsWith(".css"));
   for (const file of cssFiles) {
     const r = rel(file);
@@ -183,12 +183,11 @@ function checkFrontendRules() {
     if (!isAllowedGlobal && !r.endsWith(".module.css")) {
       fail("css-module", `${r} 必须使用局部 .module.css，禁止新增全局样式文件`);
     }
-    if (r !== "clients/ui/src/styles/tokens.css") {
-      const content = fs.readFileSync(file, "utf8");
-      if (/#[0-9a-fA-F]{3,8}\b/.test(content)) {
-        fail("css-token", `${r} 禁止硬编码十六进制色值，请使用 tokens.css 变量`);
-      }
+    const content = fs.readFileSync(file, "utf8");
+    if (r !== "clients/ui/src/styles/tokens.css" && /#[0-9a-fA-F]{3,8}\b/.test(content)) {
+      fail("css-token", `${r} 禁止硬编码十六进制色值，请使用 tokens.css 变量`);
     }
+    checkCssTouchSafety(content, r);
   }
 
   // 4.3 TS/TSX 依赖方向、类型安全与体量上限
@@ -229,6 +228,125 @@ function checkFrontendRules() {
       if (/from\s+["']@tauri-apps\//.test(content) || /\bnew\s+WebSocket\s*\(/.test(content)) {
         fail("ui-layer", `${r} 禁止直接调用 Tauri API 或原生 WebSocket，必须经由 bridge/interface.ts`);
       }
+    }
+
+    // 4.4 禁止在 bridge/ 之外触碰原生全局钩子与宿主私有事件
+    if (!r.startsWith("clients/ui/src/bridge/")) {
+      if (/\b__mesh[A-Za-z0-9_]*\b|["']mesh-host-resume["']/.test(content)) {
+        fail("ui-no-native-global", `${r} 禁止绕过 bridge/interface.ts 直接访问原生全局钩子或宿主事件`);
+      }
+    }
+
+    // 4.5 校验 CSS Modules 引用的类名全部真实存在（杜绝 undefined 类名导致排版错乱）
+    checkCssModuleKeys(file, content, r);
+
+    // 4.6 校验 Zustand selector 不构造新数组/新对象引用（杜绝 React 19 无限重渲染白屏）
+    checkZustandSelectors(content, r);
+  }
+}
+
+/** 校验 CSS 中所有 :hover 与 ::-webkit-scrollbar 均处于 @media (hover: hover) 块内，避免触屏粘滞高亮与占位滚动槽。 */
+function checkCssTouchSafety(content, relPath) {
+  let i = 0;
+  const n = content.length;
+  while (i < n) {
+    if (/\s/.test(content[i])) {
+      i += 1;
+      continue;
+    }
+    if (content[i] === "/" && content[i + 1] === "*") {
+      const end = content.indexOf("*/", i + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    const start = i;
+    let brace = -1;
+    while (i < n) {
+      if (content[i] === "/" && content[i + 1] === "*") {
+        const end = content.indexOf("*/", i + 2);
+        i = end === -1 ? n : end + 2;
+        continue;
+      }
+      if (content[i] === "{") {
+        brace = i;
+        break;
+      }
+      if (content[i] === ";") {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    if (brace === -1) continue;
+    let depth = 1;
+    i = brace + 1;
+    while (i < n && depth > 0) {
+      if (content[i] === "{") depth += 1;
+      else if (content[i] === "}") depth -= 1;
+      i += 1;
+    }
+    const header = content.slice(start, brace).trim();
+    const block = content.slice(brace, i);
+    if (header.startsWith("@media") && /\bhover\s*:\s*hover\b/.test(header)) {
+      continue;
+    }
+    if (header.startsWith("@media") && (/:hover\b|::-webkit-scrollbar/.test(block))) {
+      fail(
+        "css-touch-safe",
+        `${relPath} 的非 hover 媒体查询块内包含 :hover 或 ::-webkit-scrollbar，请放进 @media (hover: hover)`,
+      );
+      continue;
+    }
+    if (/:hover\b/.test(header)) {
+      fail("css-touch-safe", `${relPath} 存在裸 :hover 规则「${header.slice(0, 60)}」，请放进 @media (hover: hover)`);
+    }
+    if (/::-webkit-scrollbar/.test(header)) {
+      fail("css-touch-safe", `${relPath} 存在全局 ::-webkit-scrollbar，请放进 @media (hover: hover)`);
+    }
+  }
+}
+
+/** 静态核对每个 `import styles from "./X.module.css"` 引用的类名是否都在 CSS 中定义。 */
+function checkCssModuleKeys(filePath, content, relPath) {
+  const imports = [...content.matchAll(/import\s+(\w+)\s+from\s+["']([^"']+\.module\.css)["']/g)];
+  for (const [, ident, cssSpec] of imports) {
+    const cssPath = path.resolve(path.dirname(filePath), cssSpec);
+    if (!fs.existsSync(cssPath)) {
+      fail("css-module-key", `${relPath} 引用的样式文件不存在: ${cssSpec}`);
+      continue;
+    }
+    const cssText = fs.readFileSync(cssPath, "utf8");
+    const defined = new Set([...cssText.matchAll(/\.([A-Za-z_][A-Za-z0-9_-]*)/g)].map((m) => m[1]));
+    const dotRefs = [...content.matchAll(new RegExp(`\\b${ident}\\.([A-Za-z_][A-Za-z0-9_]*)`, "g"))];
+    for (const [, key] of dotRefs) {
+      if (!defined.has(key)) {
+        fail("css-module-key", `${relPath} 引用了未定义的样式类 ${ident}.${key}（${cssSpec} 中不存在 .${key}）`);
+      }
+    }
+  }
+}
+
+/** 拦截在 Zustand selector 内直接 .filter()/.map() 或返回新对象字面量的写法，防止 React 19 无限重渲染。 */
+function checkZustandSelectors(content, relPath) {
+  const lines = content.split("\n");
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx] ?? "";
+    if (!/\b(useMesh|usePrefs|useUpdater)\s*\(/.test(line)) continue;
+    const chunk = lines.slice(idx, Math.min(lines.length, idx + 4)).join(" ");
+    const m = chunk.match(/\b(?:useMesh|usePrefs|useUpdater)\s*\(\s*\([^)]*\)\s*=>([\s\S]*?)\)/);
+    if (!m) continue;
+    const expr = m[1] ?? "";
+    if (/\.filter\s*\([^)]*\)\s*(?!\.(?:length|some|every|find)\b)/.test(expr)) {
+      fail(
+        "zustand-stable-selector",
+        `${relPath}:${idx + 1} Zustand selector 禁止直接返回 .filter() 新数组，请改用 useMemo 派生`,
+      );
+    }
+    if (/\.map\s*\(/.test(expr)) {
+      fail(
+        "zustand-stable-selector",
+        `${relPath}:${idx + 1} Zustand selector 禁止直接返回 .map() 新数组，请改用 useMemo 派生`,
+      );
     }
   }
 }

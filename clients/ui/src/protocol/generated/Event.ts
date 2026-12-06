@@ -3,6 +3,7 @@ import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalRequest } from "./ApprovalRequest";
 import type { DecisionActor } from "./DecisionActor";
 import type { ErrorPayload } from "./ErrorPayload";
+import type { HubScope } from "./HubScope";
 import type { ImageAttachment } from "./ImageAttachment";
 import type { ProviderKind } from "./ProviderKind";
 import type { QuestionRequest } from "./QuestionRequest";
@@ -13,7 +14,7 @@ import type { TurnUsage } from "./TurnUsage";
 /**
  * 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
  */
-export type Event = { "type": "session_updated", session: Session, } | { "type": "user_message", text: string, images: Array<ImageAttachment>, } | { "type": "queue_updated", queue: Array<QueuedMessage>, } | { "type": "turn_started", turn_id: string, } | { "type": "text_delta", text: string, } | { "type": "thinking_delta", text: string, } | { "type": "tool_started", call_id: string, name: string, input_summary: string, } | { "type": "tool_finished", call_id: string, ok: boolean, output_summary: string, } | { "type": "approval_requested", request: ApprovalRequest, } | { "type": "approval_resolved", approval_id: string, decision: ApprovalDecision, resolved_by: DecisionActor, } | { "type": "question_requested", request: QuestionRequest, } | { "type": "question_resolved", question_id: string, answer: string, resolved_by: DecisionActor, } | { "type": "session_cleared" } | { "type": "agent_switched", from_provider: ProviderKind, from_account_id: string | null, to_provider: ProviderKind, to_account_id: string | null, to_model: string, handoff_path: string | null, } | { "type": "context_updated", used: number, 
+export type Event = { "type": "hub_invalidated", scope: HubScope, } | { "type": "session_updated", session: Session, } | { "type": "user_message", text: string, images: Array<ImageAttachment>, } | { "type": "queue_updated", queue: Array<QueuedMessage>, } | { "type": "turn_started", turn_id: string, } | { "type": "text_delta", text: string, } | { "type": "thinking_delta", text: string, } | { "type": "tool_started", call_id: string, name: string, input_summary: string, } | { "type": "tool_finished", call_id: string, ok: boolean, output_summary: string, } | { "type": "approval_requested", request: ApprovalRequest, } | { "type": "approval_resolved", approval_id: string, decision: ApprovalDecision, resolved_by: DecisionActor, } | { "type": "question_requested", request: QuestionRequest, } | { "type": "question_resolved", question_id: string, answer: string, resolved_by: DecisionActor, } | { "type": "session_cleared" } | { "type": "agent_switched", from_provider: ProviderKind, from_account_id: string | null, to_provider: ProviderKind, to_account_id: string | null, to_model: string, handoff_path: string | null, } | { "type": "context_updated", used: number, 
 /**
  * 上下文上限 token 数；0 表示尚未接入。
  */

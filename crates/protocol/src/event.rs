@@ -24,11 +24,26 @@ pub struct EventEnvelope {
     pub event: Event,
 }
 
+/// Hub 级控制面变更域：用于多端实时同步共享配置，避免客户端必须退出重进页面才看到变动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HubScope {
+    /// 已配对 Link 列表、名称、权限或在线时间发生变化。
+    Links,
+    /// Hub 名称、空闲休眠、启用模型、中继或代理池配置发生变化。
+    Settings,
+    /// 厂商多账号隔离配置发生变化。
+    Accounts,
+}
+
 /// 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
 pub enum Event {
+    /// Hub 级控制面状态已更新，在线客户端按自身权限拉取最新快照。
+    HubInvalidated { scope: HubScope },
     /// 会话元数据或状态发生变化。
     SessionUpdated { session: Box<Session> },
     /// 用户消息正式进入当前轮次开始执行（含可选图片附件）。

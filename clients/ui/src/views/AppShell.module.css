@@ -39,8 +39,10 @@
   cursor: col-resize;
 }
 
-.sideDrag:hover {
-  background: var(--color-accent-soft);
+@media (hover: hover) and (pointer: fine) {
+  .sideDrag:hover {
+    background: var(--color-accent-soft);
+  }
 }
 
 .app[data-collapsed] .sideDrag {
@@ -88,8 +90,10 @@
   cursor: col-resize;
 }
 
-.panelDrag:hover {
-  background: var(--color-accent-soft);
+@media (hover: hover) and (pointer: fine) {
+  .panelDrag:hover {
+    background: var(--color-accent-soft);
+  }
 }
 
 :global(body[data-dragging]) .side,

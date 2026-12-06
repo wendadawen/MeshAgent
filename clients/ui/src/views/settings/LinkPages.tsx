@@ -3,6 +3,7 @@
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Switch, Tag } from "../../components/controls";
+import { capabilities } from "../../state/connection";
 import { forgetHub, renameCurrentLink, switchHub } from "../../state/hubActions";
 import { usePrefs, type NotifyPrefs, type SendKey, type ThemePref } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
@@ -22,14 +23,14 @@ const FONT_SCALES = [
   ["1.07", "大"],
   ["1.15", "特大"],
 ] as const;
-const SEND_KEYS = [
-  ["enter", "Enter"],
-  ["mod", "⌘ Enter"],
-] as const;
-
 export function GeneralPage() {
   const prefs = usePrefs();
   const currentLink = useMesh((s) => s.currentLink);
+  const caps = capabilities();
+  const sendKeys: readonly (readonly [SendKey, string])[] = [
+    ["enter", "Enter"],
+    ["mod", caps.platform === "macos" ? "⌘ Enter" : "Ctrl Enter"],
+  ];
   return (
     <>
       <Group title="本 Link" />
@@ -65,16 +66,20 @@ export function GeneralPage() {
           />
         </Row>
       </Card>
-      <Group title="输入" />
-      <Card>
-        <Row label="发送消息">
-          <Segmented<SendKey>
-            value={prefs.sendKey}
-            options={SEND_KEYS}
-            onChange={(sendKey) => prefs.set({ sendKey })}
-          />
-        </Row>
-      </Card>
+      {caps.hasHardwareKeyboard ? (
+        <>
+          <Group title="输入" />
+          <Card>
+            <Row label="发送消息">
+              <Segmented<SendKey>
+                value={prefs.sendKey}
+                options={sendKeys}
+                onChange={(sendKey) => prefs.set({ sendKey })}
+              />
+            </Row>
+          </Card>
+        </>
+      ) : null}
       <Group title="语言" />
       <Card>
         <Row label="界面语言">

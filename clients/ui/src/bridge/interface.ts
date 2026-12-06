@@ -80,8 +80,13 @@ export interface LocalHubStatus {
   pairingCode: string | null;
 }
 
-/** 宿主平台能力声明（用于按能力显隐局部按钮，避免在界面层写死平台判断）。 */
+/** 客户端运行的宿主平台类型。 */
+export type HostPlatform = "macos" | "windows" | "linux" | "android" | "ios" | "web";
+
+/** 宿主平台能力声明（用于按物理能力显隐控件，避免在界面层写死平台判断）。 */
 export interface BridgeCapabilities {
+  /** 宿主平台标识（用于快捷键符号等平台约定）。 */
+  platform: HostPlatform;
   /** 能否在本机启动 Hub（这是机器能力，不是 Link 特权）。 */
   canStartLocalHub: boolean;
   canNativeNotify: boolean;
@@ -89,6 +94,8 @@ export interface BridgeCapabilities {
   canAutoUpdate: boolean;
   /** 是否支持调用摄像头扫描配对二维码。 */
   canScanQr: boolean;
+  /** 宿主是否默认配实体键盘（触屏移动端为 false，不展示桌面快捷键配置）。 */
+  hasHardwareKeyboard: boolean;
 }
 
 /** 前端唯一允许调用的通信契约。所有方法失败时一律以 `ErrorPayload` 拒绝。 */
@@ -112,6 +119,10 @@ export interface ClientBridge {
   invoke(hubId: string, command: Command): Promise<Reply>;
   /** 订阅所有 Hub 的连接状态变化与实时事件流，返回取消订阅函数。 */
   subscribe(listener: (event: BridgeEvent) => void): () => void;
+  /** 注册宿主系统级返回请求处理器（如 Android 返回手势），返回取消注册函数。 */
+  onBackRequest(handler: () => boolean): () => void;
+  /** 注册宿主从后台回到前台的恢复通知，返回取消注册函数。 */
+  onHostResume(handler: () => void): () => void;
   /** 同机 Hub 状态（不能在本机启动 Hub 的平台返回 supported: false）。 */
   localHubStatus(): Promise<LocalHubStatus>;
   /** 启动同机 Hub 并等到可连接（仅 canStartLocalHub 为真时可用）。 */

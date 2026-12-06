@@ -1,0 +1,81 @@
+.wrap {
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--color-code-bg);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 6px 0 12px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.lang {
+  flex: none;
+}
+
+.note {
+  overflow: hidden;
+  font-family: var(--font-sans);
+  color: var(--color-text-4);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.act {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .act:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
+.done {
+  color: var(--color-ok);
+}
+
+.canvas {
+  padding: 12px 14px 16px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--color-surface);
+  text-align: center;
+}
+
+.canvas svg {
+  max-width: none;
+  height: auto;
+}
+
+.source {
+  padding: 2px 14px 13px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  font-size: var(--fs-code);
+  line-height: 1.6;
+  white-space: pre;
+  color: var(--color-text);
+}

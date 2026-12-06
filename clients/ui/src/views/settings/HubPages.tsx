@@ -226,9 +226,11 @@ export function LinksPage() {
               groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]}
               onChange={(next) => void updateLinkLevel(d.id, next as LinkLevel)}
             />
-            <Button size="xs" onClick={() => void revokeLink(d.id)}>
-              踢下线
-            </Button>
+            {d.id === selfId ? null : (
+              <Button size="xs" onClick={() => void revokeLink(d.id)}>
+                踢下线
+              </Button>
+            )}
           </Row>
         ))}
       </Card>

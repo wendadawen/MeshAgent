@@ -31,8 +31,10 @@
   cursor: text;
 }
 
-.title:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .title:hover {
+    background: var(--color-hover);
+  }
 }
 
 .titleInput {
@@ -60,9 +62,11 @@
   white-space: nowrap;
 }
 
-.path:hover {
-  background: var(--color-hover);
-  color: var(--color-text-2);
+@media (hover: hover) and (pointer: fine) {
+  .path:hover {
+    background: var(--color-hover);
+    color: var(--color-text-2);
+  }
 }
 
 .anchor {
@@ -84,9 +88,14 @@
   white-space: nowrap;
 }
 
-.ctx:hover,
 .ctxOn {
   background: var(--color-active);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctx:hover {
+    background: var(--color-active);
+  }
 }
 
 .ctxBar {
@@ -159,8 +168,10 @@
   color: var(--color-text);
 }
 
-.upath:hover {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .upath:hover {
+    background: var(--color-hover);
+  }
 }
 
 .upath span {

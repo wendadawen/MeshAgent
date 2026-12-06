@@ -1,6 +1,6 @@
 // Android 原生 WebView 桥接适配：仅由 `bridge/tauri.ts` 内部使用，界面层与状态层严禁直接感知。
 
-import type { SetUpdateConfigInput, UpdateConfig, UpdateState } from "./interface";
+import type { BridgeEvent, SetUpdateConfigInput, UpdateConfig, UpdateState } from "./interface";
 
 interface AndroidNativeUpdater {
   getStateJson(): string;
@@ -22,6 +22,7 @@ interface AndroidBridgeWindow extends Window {
   MeshAndroidHost?: AndroidNativeHost;
   __meshAndroidUpdateState?: (rawJson: string) => void;
   __meshCameraPermissionResult?: (granted: boolean) => void;
+  __meshHandleBack?: () => boolean;
 }
 
 const DEFAULT_CONFIG: UpdateConfig = {
@@ -105,18 +106,51 @@ export function setAndroidUpdateConfig(
   return parseAndroidUpdateConfig(updater.setConfig(input.mode, input.customUrl, input.autoCheck));
 }
 
-/** 根据当前在线 Hub 集合同步 Android 前台保活服务，至少一个在线时保活，全部断开时停止。 */
-export function syncAndroidKeepAlive(connectedHubs: ReadonlyMap<string, string>): void {
-  const host = win().MeshAndroidHost;
-  if (!host?.startKeepAlive || !host.stopKeepAlive) return;
-  if (connectedHubs.size === 0) {
-    host.stopKeepAlive();
-    return;
-  }
-  const names = [...connectedHubs.values()];
-  const text =
-    names.length === 1 ? `已连接 ${names[0]}` : `已连接 ${names[0]} 等 ${names.length} 台 Hub`;
-  host.startKeepAlive("MeshAgent", text);
+/** 根据连接状态事件同步 Android 前台保活服务，至少一个在线时保活，全部断开时停止。 */
+export function createAndroidKeepAliveTracker(): (event: BridgeEvent) => void {
+  const connectedHubs = new Map<string, string>();
+  return (event: BridgeEvent) => {
+    if (event.kind !== "state_changed") return;
+    if (event.connection.state === "connected") {
+      connectedHubs.set(event.hubId, event.connection.server.name);
+    } else if (event.connection.state === "disconnected") {
+      connectedHubs.delete(event.hubId);
+    } else {
+      return;
+    }
+    const host = win().MeshAndroidHost;
+    if (!host?.startKeepAlive || !host.stopKeepAlive) return;
+    if (connectedHubs.size === 0) {
+      host.stopKeepAlive();
+      return;
+    }
+    const names = [...connectedHubs.values()];
+    const text =
+      names.length === 1 ? `已连接 ${names[0]}` : `已连接 ${names[0]} 等 ${names.length} 台 Hub`;
+    host.startKeepAlive("MeshAgent", text);
+  };
+}
+
+/** 对接 Android 原生返回手势/按键回调，将全局窗口桥接严格收口在 bridge 层内。 */
+export function registerAndroidBackHandler(handler: () => boolean): () => void {
+  const target = win();
+  target.__meshHandleBack = handler;
+  return () => {
+    if (target.__meshHandleBack === handler) delete target.__meshHandleBack;
+  };
+}
+
+/** 统一监听前台恢复（标准页面可见性切换 + Android Activity onResume）。 */
+export function registerHostResume(handler: () => void): () => void {
+  const onVisible = () => {
+    if (document.visibilityState !== "hidden") handler();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("mesh-host-resume", onVisible);
+  return () => {
+    document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("mesh-host-resume", onVisible);
+  };
 }
 
 /** 通过 Android 原生 Intent 打开外部 HTTP(S) 链接；非 Android 宿主返回 false。 */

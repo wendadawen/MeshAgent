@@ -2,6 +2,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  vertical-align: middle;
   gap: 6px;
   border-radius: var(--radius-md);
   font-weight: 500;
@@ -45,8 +46,10 @@
   color: var(--color-on-accent);
 }
 
-.primary:hover:not(:disabled) {
-  filter: brightness(1.07);
+@media (hover: hover) and (pointer: fine) {
+  .primary:hover:not(:disabled) {
+    filter: brightness(1.07);
+  }
 }
 
 .ghost {
@@ -55,8 +58,10 @@
   color: var(--color-text);
 }
 
-.ghost:hover:not(:disabled) {
-  background: var(--color-hover);
+@media (hover: hover) and (pointer: fine) {
+  .ghost:hover:not(:disabled) {
+    background: var(--color-hover);
+  }
 }
 
 .danger {
@@ -74,10 +79,16 @@
     color 0.15s;
 }
 
-.ib:hover:not(:disabled),
 .ibOn {
   background: var(--color-hover);
   color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ib:hover:not(:disabled) {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .ib:disabled {
@@ -102,8 +113,10 @@
   border-radius: var(--radius-sm);
 }
 
-.ib-row:hover:not(:disabled) {
-  background: var(--color-active);
+@media (hover: hover) and (pointer: fine) {
+  .ib-row:hover:not(:disabled) {
+    background: var(--color-active);
+  }
 }
 
 .sw {

@@ -1,6 +1,6 @@
 // 单个厂商的多账号隔离管理、出口代理/防国内直连策略与多桶额度统计卡片。
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Select, Switch, Tag, TextInput } from "../../components/controls";
 import { tokens } from "../../state/format";
@@ -33,7 +33,8 @@ export function AccountSection(props: { kind: ProviderKind; canEdit: boolean }) 
   const { kind, canEdit } = props;
   const accounts = useMesh((s) => s.accounts);
   const proxies = useMesh((s) => s.proxies);
-  const quotas = useMesh((s) => s.quotas.filter((q) => q.provider === kind));
+  const allQuotas = useMesh((s) => s.quotas);
+  const quotas = useMemo(() => allQuotas.filter((q) => q.provider === kind), [allQuotas, kind]);
   const online = useMesh((s) => s.connection.state === "connected");
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState<DraftAccount>(EMPTY_DRAFT);

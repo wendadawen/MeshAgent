@@ -65,8 +65,10 @@
   text-decoration: none;
 }
 
-.md a:hover {
-  text-decoration: underline;
+@media (hover: hover) and (pointer: fine) {
+  .md a:hover {
+    text-decoration: underline;
+  }
 }
 
 .md blockquote {
@@ -87,23 +89,81 @@
   max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
 }
 
+/* 重置正文根节点继承的断词规则，保证宽表格按真实内容列宽撑开并触发横向滚动，绝不压成单字竖排。 */
 .md table {
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: var(--fs-ui);
 }
 
 .md th,
 .md td {
-  padding: 5px 10px;
-  border: 1px solid var(--color-line);
+  padding: 6px 12px;
+  border-right: 1px solid var(--color-line);
+  border-bottom: 1px solid var(--color-line);
   text-align: left;
+  vertical-align: top;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.md th:last-child,
+.md td:last-child {
+  border-right: 0;
+}
+
+.md tr:last-child td {
+  border-bottom: 0;
 }
 
 .md th {
   background: var(--color-surface-sub);
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.md td {
+  max-width: 320px;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.md th code,
+.md td code {
+  white-space: nowrap;
+  word-break: normal;
+}
+
+.md details {
+  padding: 8px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+}
+
+.md summary {
+  font-weight: 500;
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.md details[open] > summary {
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.md :global(.katex-display) {
+  max-width: 100%;
+  margin: 0.6em 0;
+  padding: 4px 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .md hr {
@@ -149,9 +209,11 @@
   color: var(--color-text-3);
 }
 
-.cbCopy:hover {
-  background: var(--color-hover);
-  color: var(--color-text);
+@media (hover: hover) and (pointer: fine) {
+  .cbCopy:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }
 
 .cbDone {

@@ -12,7 +12,7 @@ pub mod wire;
 
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
-pub use event::{Event, EventEnvelope};
+pub use event::{Event, EventEnvelope, HubScope};
 pub use model::{
     AccountProfile, AccountQuota, ApprovalDecision, ApprovalRequest, DecisionActor, DirEntryInfo,
     ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
@@ -31,7 +31,7 @@ mod ts_export {
     use crate::{
         AccountProfile, AccountQuota, ApprovalDecision, ApprovalRequest, ClientFrame, Command,
         DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
+        ExternalMcpServer, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
         PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProxyEntry, QuestionOption,
         QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RpcResult, ServerFrame,
         ServerInfo, Session, SessionProcessInfo, SessionStatus, TurnUsage,
@@ -77,6 +77,7 @@ mod ts_export {
             Command::export_all_to(&out_dir),
             Reply::export_all_to(&out_dir),
             EventEnvelope::export_all_to(&out_dir),
+            HubScope::export_all_to(&out_dir),
             Event::export_all_to(&out_dir),
             ClientFrame::export_all_to(&out_dir),
             ServerFrame::export_all_to(&out_dir),
