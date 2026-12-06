@@ -2,9 +2,9 @@
 
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, PhaseTag, Segmented, Switch, Tag } from "../../components/controls";
-import { forgetHub, renameCurrentLink } from "../../state/hubActions";
-import { usePrefs, type SendKey, type ThemePref } from "../../state/prefs";
+import { Button, IconButton, Segmented, Switch, Tag } from "../../components/controls";
+import { forgetHub, renameCurrentLink, switchHub } from "../../state/hubActions";
+import { usePrefs, type NotifyPrefs, type SendKey, type ThemePref } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog } from "../../state/ui";
@@ -86,18 +86,19 @@ export function GeneralPage() {
 }
 
 export function NotifyPage() {
-  const rows: [string, boolean][] = [
-    ["审批请求", true],
-    ["任务完成", true],
-    ["异常与卡死", true],
-    ["提示音", false],
+  const notify = usePrefs((s) => s.notify);
+  const setNotify = usePrefs((s) => s.setNotify);
+  const rows: { key: keyof NotifyPrefs; label: string; hint?: string }[] = [
+    { key: "approval", label: "审批请求", hint: "需要你允许操作或回答提问时提醒" },
+    { key: "done", label: "任务完成", hint: "会话一轮回复结束时提醒" },
+    { key: "failed", label: "异常与卡死", hint: "会话执行失败或中断出错时提醒" },
+    { key: "sound", label: "提示音", hint: "弹出提醒时播放轻柔提示音" },
   ];
   return (
     <Card>
-      {rows.map(([label, on]) => (
-        <Row key={label} label={label}>
-          <PhaseTag phase={2} />
-          <Switch on={on} label={label} disabled />
+      {rows.map(({ key, label, hint }) => (
+        <Row key={key} label={label} hint={hint}>
+          <Switch on={notify[key]} label={label} onChange={(on) => setNotify({ [key]: on })} />
         </Row>
       ))}
     </Card>
@@ -140,10 +141,9 @@ export function HubsPage() {
               key={hub.hubId}
               icon={<Icon name="monitor" size={18} className={styles.rowIco} />}
               label={hub.name}
-              sub="未连接"
+              sub={hub.relayUrl ? "支持远程中继" : "仅局域网"}
             >
-              <PhaseTag phase={2} />
-              <Button size="xs" disabled>
+              <Button size="xs" onClick={() => void switchHub(hub.hubId)}>
                 切换
               </Button>
               <IconButton title="移除" onClick={() => void forgetHub(hub.hubId)}>

@@ -46,7 +46,7 @@ export function createMockBridge(): ClientBridge {
   const state = (): HubConnectionState => {
     if (!connected) return { state: "disconnected", reason: null };
     if (!hub.running()) return { state: "reconnecting", attempt: 1 };
-    return { state: "connected", server: hub.server(), latestSeq: seq, latencyMs: 6 };
+    return { state: "connected", server: hub.server(), latestSeq: seq, latencyMs: 6, via: "lan" };
   };
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -377,6 +377,7 @@ export function createMockBridge(): ClientBridge {
       connected = false;
       hub.removeHub(hubId);
     },
+    updateHubNetwork: async (hubId, patch) => hub.updateHubNetwork(hubId, patch),
     async connect() {
       connected = true;
       emit({ kind: "state_changed", hubId: HUB, connection: state() });

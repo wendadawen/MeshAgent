@@ -33,11 +33,13 @@ export function useHubStatus(): HubStatus {
   const online = connection.state === "connected";
   const localStopped =
     !online && localHub.supported && !localHub.running && (!current || isOnThisMachine(current));
+  const viaLabel =
+    connection.state === "connected" ? (connection.via === "relay" ? "中继" : "局域网") : "";
   const meta =
     connection.state === "connected"
       ? connection.latencyMs !== null
-        ? `局域网 · ${connection.latencyMs}ms`
-        : "局域网"
+        ? `${viaLabel} · ${connection.latencyMs}ms`
+        : viaLabel
       : localStopped
         ? "已停止"
         : connection.state === "reconnecting"

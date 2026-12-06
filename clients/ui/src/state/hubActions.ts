@@ -1,7 +1,15 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
+import type { HubNetworkPatch } from "../bridge/interface";
 import type { DirEntryInfo, LinkLevel, ProviderKind } from "../protocol";
-import { invoke, pairHub, removeHub, startLocalHub } from "./connection";
+import {
+  connectHub,
+  invoke,
+  pairHub,
+  removeHub,
+  startLocalHub,
+  updateHubNetwork,
+} from "./connection";
 import { alertError, reportError, unexpected } from "./errors";
 import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
@@ -45,6 +53,29 @@ export async function forgetHub(hubId: string) {
   }
 }
 
+/** 切换到已保存的另一台 Hub。 */
+export async function switchHub(hubId: string) {
+  try {
+    await connectHub(hubId);
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+/** 更新当前 Hub 在本 Link 保存的网络偏好（局域网优先 / 移动网络走中继）并立即按新策略重连。 */
+export async function setHubNetwork(patch: HubNetworkPatch) {
+  const hubId = useMesh.getState().hubId;
+  if (!hubId) return;
+  try {
+    await updateHubNetwork(hubId, patch);
+    if (patch.lanFirst !== undefined || patch.useRelay !== undefined) {
+      await connectHub(hubId);
+    }
+  } catch (err) {
+    reportError(err);
+  }
+}
+
 /** 修改本 Link 在当前 Hub 上显示的名称。 */
 export async function renameCurrentLink(name: string) {
   try {
@@ -58,11 +89,12 @@ export async function renameCurrentLink(name: string) {
   }
 }
 
-/** 修改 Hub 名称、空闲休眠时长或自定义启用模型（只传要改的字段）。 */
+/** 修改 Hub 名称、空闲休眠时长、自定义启用模型或 WSS 中继地址（只传要改的字段）。 */
 export async function updateHubSettings(patch: {
   name?: string;
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
+  relayUrl?: string;
 }) {
   try {
     const reply = await invoke({
@@ -70,13 +102,25 @@ export async function updateHubSettings(patch: {
       name: patch.name ?? null,
       idle_minutes: patch.idleMinutes ?? null,
       enabled_models: patch.enabledModels ?? null,
+      relay_url: patch.relayUrl ?? null,
     });
-    if (reply.type === "hub_settings")
+    if (reply.type === "hub_settings") {
       useMesh.setState({
         hubName: reply.name,
         idleMinutes: reply.idle_minutes,
         enabledModels: reply.enabled_models,
+        relayUrl: reply.relay_url ?? null,
       });
+      if (patch.relayUrl !== undefined) {
+        const hubId = useMesh.getState().hubId;
+        if (hubId) {
+          // 同步剥离查询口令后的中继地址到本 Link 的本地配置，确保本机离网后可立即走中继。
+          const clean = (reply.relay_url ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
+          await updateHubNetwork(hubId, { relayUrl: clean });
+        }
+        toast(reply.relay_url ? "中继地址已保存" : "已关闭远程中继", "check");
+      }
+    }
   } catch (err) {
     reportError(err);
   }
@@ -198,6 +242,23 @@ export async function revokeLink(linkId: string) {
   try {
     await invoke({ type: "revoke_link", link_id: linkId });
     toast("已踢下线", "check");
+    await refreshLinks();
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+/** 调整指定 Link 的权限级别（管理 / 读写）。 */
+export async function updateLinkLevel(linkId: string, level: LinkLevel) {
+  try {
+    const reply = await invoke({ type: "update_link_level", link_id: linkId, level });
+    if (reply.type === "link") {
+      const { type: _, ...updated } = reply;
+      useMesh.setState((s) => ({
+        currentLink: s.currentLink?.id === updated.id ? updated : s.currentLink,
+      }));
+    }
+    toast("权限已更新", "check");
     await refreshLinks();
   } catch (err) {
     reportError(err);

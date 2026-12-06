@@ -2,12 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, PhaseTag, StatusDot, type DotTone } from "../../components/controls";
+import { Button, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { reportError } from "../../state/errors";
 import { relAgo, titleOf } from "../../state/format";
-import { loadPending } from "../../state/hubActions";
+import { loadPending, switchHub } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
@@ -61,8 +61,11 @@ export function HubMenu() {
                 key={hub.hubId}
                 icon="monitor"
                 label={hub.name}
-                meta={<PhaseTag phase={2} />}
-                disabled
+                meta={hub.relayUrl ? "支持中继" : "切换"}
+                onClick={() => {
+                  close();
+                  void switchHub(hub.hubId);
+                }}
               />
             ),
           )}

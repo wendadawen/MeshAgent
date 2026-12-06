@@ -20,9 +20,11 @@ import { relAgo } from "../../state/format";
 import {
   createPairingCode,
   revokeLink,
+  setHubNetwork,
   startHub,
   stopHub,
   updateHubSettings,
+  updateLinkLevel,
 } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -205,11 +207,10 @@ export function LinksPage() {
             }
             sub={`${LEVEL_LABEL[d.level]} · 最近在线 ${relAgo(d.last_seen_at, now)}`}
           >
-            <PhaseTag phase={2} />
             <Select
               value={d.level}
               groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]}
-              disabled
+              onChange={(next) => void updateLinkLevel(d.id, next as LinkLevel)}
             />
             <Button size="xs" onClick={() => void revokeLink(d.id)}>
               踢下线
@@ -222,21 +223,71 @@ export function LinksPage() {
 }
 
 export function NetworkPage() {
+  const { current, online } = useHubStatus();
+  const relayUrl = useMesh((s) => s.relayUrl);
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const [draftRelay, setDraftRelay] = useState(relayUrl ?? "");
+
+  useEffect(() => {
+    setDraftRelay(relayUrl ?? "");
+  }, [relayUrl]);
+
+  const dirty = draftRelay.trim() !== (relayUrl ?? "");
+  const canEditRelay = online && isAdmin;
+
   return (
     <>
       <Group title="连接" />
       <Card>
-        <Row label="局域网优先">
-          <PhaseTag phase={2} />
-          <Switch on label="局域网优先" disabled />
+        <Row
+          label="局域网优先"
+          hint="同一 Wi-Fi 下优先直连 Hub，延迟最低；关闭后将优先走远程中继。"
+        >
+          <Switch
+            on={current?.lanFirst ?? true}
+            label="局域网优先"
+            disabled={!current}
+            onChange={(lanFirst) => void setHubNetwork({ lanFirst })}
+          />
         </Row>
-        <Row label="移动网络走中继">
-          <PhaseTag phase={2} />
-          <Switch on={false} label="移动网络走中继" disabled />
+        <Row label="移动网络走中继" hint="离开局域网后自动通过 WSS 中继连通 Hub，全程端到端加密。">
+          <Switch
+            on={current?.useRelay ?? true}
+            label="移动网络走中继"
+            disabled={!current}
+            onChange={(useRelay) => void setHubNetwork({ useRelay })}
+          />
         </Row>
-        <Row label="中继地址">
-          <Value tone="off">未配置</Value>
-        </Row>
+        {canEditRelay ? (
+          <>
+            <Row
+              label="中继地址"
+              hint="填写自建 WSS 中继地址（支持 ?token=口令），留空保存则关闭远程中继。"
+            >
+              <Value tone={relayUrl ? undefined : "off"}>{relayUrl ? "已启用" : "未配置"}</Value>
+            </Row>
+            <div className={styles.row}>
+              <TextInput
+                grow
+                value={draftRelay}
+                onChange={(e) => setDraftRelay(e.target.value)}
+                placeholder="wss://relay.example.com"
+              />
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!dirty}
+                onClick={() => void updateHubSettings({ relayUrl: draftRelay.trim() })}
+              >
+                保存
+              </Button>
+            </div>
+          </>
+        ) : (
+          <Row label="中继地址">
+            <Value tone={relayUrl ? undefined : "off"}>{relayUrl || "未配置"}</Value>
+          </Row>
+        )}
       </Card>
       <Group title="代理" />
       <Card>

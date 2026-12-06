@@ -11,7 +11,7 @@ import type {
   Reply,
   ServerInfo,
 } from "../protocol";
-import type { HubEntry, LocalHubStatus } from "./interface";
+import type { HubEntry, HubNetworkPatch, LocalHubStatus } from "./interface";
 
 /** 模拟桥与真实通信桥一样，失败时以错误载荷拒绝。 */
 export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
@@ -28,6 +28,7 @@ export interface MockHub {
   listHubs(): HubEntry[];
   pairHub(code: string): HubEntry;
   removeHub(hubId: string): void;
+  updateHubNetwork(hubId: string, patch: HubNetworkPatch): HubEntry;
   localHubStatus(): LocalHubStatus;
   startLocalHub(): void;
   /** Hub 侧指令；不归 Hub 侧处理的返回 null。 */
@@ -40,11 +41,19 @@ export function createMockHub(onRunningChange: () => void): MockHub {
   let links: LinkInfo[] = [];
   let selfId: string | null = null;
   let firstCodeUsed = false;
-  let settings: HubSettings = { name: "MacBook Pro", idle_minutes: 15, enabled_models: {} };
+  let settings: HubSettings = {
+    name: "MacBook Pro",
+    idle_minutes: 15,
+    enabled_models: {},
+    relay_url: null,
+  };
   const entry = (): HubEntry => ({
     hubId: MOCK_HUB_ID,
     name: settings.name,
     lanUrls: ["ws://127.0.0.1:39771/ws"],
+    relayUrl: settings.relay_url,
+    lanFirst: true,
+    useRelay: true,
   });
   const self = () => links.find((link) => link.id === selfId) ?? null;
   const setRunning = (next: boolean) => {
@@ -82,6 +91,8 @@ export function createMockHub(onRunningChange: () => void): MockHub {
           name: command.name?.trim() || settings.name,
           idle_minutes: command.idle_minutes ?? settings.idle_minutes,
           enabled_models: command.enabled_models ?? settings.enabled_models,
+          relay_url:
+            command.relay_url !== null ? command.relay_url.trim() || null : settings.relay_url,
         };
         return { type: "hub_settings", ...settings };
       case "stop_hub":
@@ -111,6 +122,17 @@ export function createMockHub(onRunningChange: () => void): MockHub {
         links = links.filter((link) => link.id !== command.link_id);
         return { type: "ok" };
       }
+      case "update_link_level": {
+        const target = links.find((link) => link.id === command.link_id);
+        if (!target) throw mockError("not_found");
+        const admins = links.filter((link) => link.level === "admin");
+        if (target.level === "admin" && command.level !== "admin" && admins.length <= 1) {
+          throw mockError("last_admin");
+        }
+        const updated: LinkInfo = { ...target, level: command.level };
+        links = links.map((link) => (link.id === command.link_id ? updated : link));
+        return { type: "link", ...updated };
+      }
       default:
         return null;
     }
@@ -128,6 +150,18 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     pairHub,
     removeHub: (hubId) => {
       saved = saved.filter((hub) => hub.hubId !== hubId);
+    },
+    updateHubNetwork: (hubId, patch) => {
+      const target = saved.find((hub) => hub.hubId === hubId);
+      if (!target) throw mockError("hub_not_found");
+      const next: HubEntry = {
+        ...target,
+        lanFirst: patch.lanFirst ?? target.lanFirst,
+        useRelay: patch.useRelay ?? target.useRelay,
+        relayUrl: patch.relayUrl !== undefined ? patch.relayUrl.trim() || null : target.relayUrl,
+      };
+      saved = saved.map((hub) => (hub.hubId === hubId ? next : hub));
+      return next;
     },
     localHubStatus: () => ({
       supported: true,

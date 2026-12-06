@@ -4,14 +4,15 @@
 
 use std::sync::Arc;
 
-use mesh_connector::{ConnectionState, HubConfig, HubConnector, HubPool, HubStore};
+use mesh_connector::{
+    ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubPool, HubStore,
+};
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::device::device_name;
-use crate::hub_store::FileHubStore;
 use crate::local_hub::{LocalHub, LocalHubStatus};
 
 pub struct DesktopState {
@@ -29,6 +30,9 @@ pub struct HubEntryDto {
     pub hub_id: String,
     pub name: String,
     pub lan_urls: Vec<String>,
+    pub relay_url: Option<String>,
+    pub lan_first: bool,
+    pub use_relay: bool,
 }
 
 impl From<&HubConfig> for HubEntryDto {
@@ -37,8 +41,21 @@ impl From<&HubConfig> for HubEntryDto {
             hub_id: hub.hub_id.clone(),
             name: hub.name.clone(),
             lan_urls: hub.lan_urls.clone(),
+            relay_url: hub.relay_url.clone(),
+            lan_first: hub.lan_first,
+            use_relay: hub.use_relay,
         }
     }
+}
+
+/// 修改单个 Hub 的本机网络偏好（未传字段保持不变）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubNetworkPatchDto {
+    pub lan_first: Option<bool>,
+    pub use_relay: Option<bool>,
+    /// 空字符串表示清空本地保存的中继地址。
+    pub relay_url: Option<String>,
 }
 
 /// 推给前端的连接状态快照。
@@ -54,6 +71,7 @@ pub enum HubConnectionStateDto {
         server: ServerInfo,
         latest_seq: u64,
         latency_ms: Option<u64>,
+        via: ConnectionVia,
     },
     Reconnecting {
         attempt: u32,
@@ -69,10 +87,12 @@ impl From<ConnectionState> for HubConnectionStateDto {
                 server,
                 latest_seq,
                 latency_ms,
+                via,
             } => Self::Connected {
                 server,
                 latest_seq,
                 latency_ms,
+                via,
             },
             ConnectionState::Reconnecting { attempt } => Self::Reconnecting { attempt },
         }
@@ -100,6 +120,33 @@ pub async fn mesh_pair_hub(
 pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
     let _ = state.pool.disconnect(&hub_id).await;
     Ok(state.hubs.remove(&hub_id)?)
+}
+
+/// 更新本机保存的单个 Hub 的局域网优先 / 中继回退与中继地址配置。
+#[tauri::command]
+pub async fn mesh_update_hub_network(
+    state: State<'_, DesktopState>,
+    hub_id: String,
+    patch: HubNetworkPatchDto,
+) -> CommandResult<HubEntryDto> {
+    let mut hub = state
+        .hubs
+        .list()?
+        .into_iter()
+        .find(|item| item.hub_id == hub_id)
+        .ok_or(ErrorCode::HubNotFound)?;
+    if let Some(lan_first) = patch.lan_first {
+        hub.lan_first = lan_first;
+    }
+    if let Some(use_relay) = patch.use_relay {
+        hub.use_relay = use_relay;
+    }
+    if let Some(relay_url) = patch.relay_url {
+        let trimmed = relay_url.trim();
+        hub.relay_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    state.hubs.save(&hub)?;
+    Ok(HubEntryDto::from(&hub))
 }
 
 #[tauri::command]
