@@ -110,7 +110,13 @@ export interface Timeline {
   entries: Entry[];
   /** 正在进行的回合在 entries 中的下标。 */
   open: number | null;
+  /** 当前时间线已加载的最早事件序号（作为向前翻页游标）。 */
+  firstSeq: number | null;
   lastSeq: number;
+  /** 服务端是否还有更早的历史事件可向前加载。 */
+  hasMore: boolean;
+  /** 是否正在向前翻页加载更早消息。 */
+  loadingMore: boolean;
   lastUser: { text: string; images: ImageAttachment[] } | null;
   userPending: boolean;
   context: number | null;

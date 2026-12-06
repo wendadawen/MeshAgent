@@ -7,7 +7,10 @@ import type { Entry, Part, Timeline, TurnEntry } from "./types";
 export const EMPTY_TIMELINE: Timeline = {
   entries: [],
   open: null,
+  firstSeq: null,
   lastSeq: 0,
+  hasMore: false,
+  loadingMore: false,
   lastUser: null,
   userPending: false,
   context: null,
@@ -17,9 +20,33 @@ export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMEL
   return events.reduce(applyEvent, base);
 }
 
+/** 将更早一页历史事件折叠并无损拼接到当前时间线头部，保留进行中的回合索引与尾部状态。 */
+export function prependOlderEvents(
+  olderEvents: EventEnvelope[],
+  hasMore: boolean,
+  current: Timeline,
+): Timeline {
+  const older = closeOpen(foldEvents(olderEvents, EMPTY_TIMELINE));
+  const existingKeys = new Set(current.entries.map((entry) => entry.key));
+  const freshEntries = older.entries.filter((entry) => !existingKeys.has(entry.key));
+  const nextFirstSeq =
+    older.firstSeq !== null && current.firstSeq !== null
+      ? Math.min(older.firstSeq, current.firstSeq)
+      : (older.firstSeq ?? current.firstSeq);
+  return {
+    ...current,
+    entries: [...freshEntries, ...current.entries],
+    open: current.open !== null ? current.open + freshEntries.length : null,
+    firstSeq: nextFirstSeq,
+    hasMore,
+    loadingMore: false,
+  };
+}
+
 export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
   if (env.seq <= tl.lastSeq) return tl;
-  const t: Timeline = { ...tl, lastSeq: env.seq };
+  const firstSeq = tl.firstSeq === null ? env.seq : Math.min(tl.firstSeq, env.seq);
+  const t: Timeline = { ...tl, firstSeq, lastSeq: env.seq };
   const ev = env.event;
   switch (ev.type) {
     case "user_message": {

@@ -24,12 +24,16 @@ use crate::storage::Store;
 /// 默认空闲休眠分钟数（回收后下次发消息按 `external_id` 自动恢复）。
 pub const DEFAULT_IDLE_MINUTES: u32 = 15;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// 会话历史单页默认拉取事件上限，保证长会话首屏秒开，支持向前翻页补齐更早历史。
+const DEFAULT_HISTORY_PAGE_LIMIT: u32 = 300;
+const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
 
-/// 会话详情：元数据、历史事件、内存队列与待处理审批/提问。
+/// 会话详情：元数据、当前页历史事件、是否还有更早历史、内存队列与待处理审批/提问。
 #[derive(Debug, Clone)]
 pub struct SessionDetail {
     pub session: Session,
     pub events: Vec<EventEnvelope>,
+    pub has_more: bool,
     pub queue: Vec<QueuedMessage>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
@@ -183,6 +187,8 @@ impl SessionManager {
     pub async fn get_session_detail(
         &self,
         session_id: &str,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
     ) -> Result<SessionDetail, SessionError> {
         let (session, queue, pending, pending_questions) =
             if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
@@ -204,15 +210,24 @@ impl SessionManager {
                 };
                 (session, Vec::new(), Vec::new(), Vec::new())
             };
-        let events = self
+        let page_limit = limit
+            .unwrap_or(DEFAULT_HISTORY_PAGE_LIMIT)
+            .clamp(1, MAX_HISTORY_PAGE_LIMIT);
+        let mut raw = self
             .engine
             .store
-            .list_session_events(&session.id, 2000)
+            .list_session_events_before(&session.id, before_seq, page_limit.saturating_add(1))
             .await
             .map_err(engine::map_store)?;
+        let has_more = raw.len() > page_limit as usize;
+        if has_more {
+            raw.remove(0);
+            align_page_to_boundary(&mut raw);
+        }
         Ok(SessionDetail {
             session,
-            events,
+            events: raw,
+            has_more,
             queue,
             pending_approvals: pending,
             pending_questions,
@@ -408,6 +423,35 @@ pub(super) async fn sweep_idle(
         }
     }
     reaped
+}
+
+/// 若分页左端正好切在某回合中间，向后对齐到首个完整消息/回合边界，避免出现半截回合。
+/// 被裁掉的前置碎事件仍小于 `events[0].seq`，会在下一次向前翻页时随所属回合完整拉回。
+pub(super) fn align_page_to_boundary(events: &mut Vec<EventEnvelope>) {
+    if events
+        .first()
+        .is_none_or(|env| is_page_boundary(&env.event))
+    {
+        return;
+    }
+    if let Some(cut) = events
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, env)| is_page_boundary(&env.event).then_some(idx))
+    {
+        events.drain(..cut);
+    }
+}
+
+fn is_page_boundary(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::UserMessage { .. }
+            | Event::TurnStarted { .. }
+            | Event::SessionCleared
+            | Event::AgentSwitched { .. }
+    )
 }
 
 #[cfg(test)]
