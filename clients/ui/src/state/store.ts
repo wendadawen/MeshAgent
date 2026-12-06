@@ -6,6 +6,8 @@ import type { EventEnvelope } from "../protocol";
 import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
 import type {
+  AccountProfile,
+  AccountQuota,
   Alert,
   LinkInfo,
   Draft,
@@ -13,6 +15,7 @@ import type {
   PanelState,
   ProviderInfo,
   ProviderKind,
+  ProxyEntry,
   QueuedMessage,
   Session,
   SessionProcessInfo,
@@ -35,6 +38,12 @@ export interface MeshState {
   enabledModels: Partial<Record<ProviderKind, string[]>>;
   /** Hub 配置的远程 WSS 中继地址（未配置为 null）。 */
   relayUrl: string | null;
+  /** Hub 维护的出口代理池。 */
+  proxies: ProxyEntry[];
+  /** Hub 配置的多账号隔离列表（含各厂商默认账号策略）。 */
+  accounts: AccountProfile[];
+  /** 各账号的登录态与多桶本地额度统计。 */
+  quotas: AccountQuota[];
   /** 同机 Hub 状态（只有能在本机启动 Hub 的平台才有意义）。 */
   localHub: LocalHubStatus;
   localHubBusy: boolean;
@@ -76,6 +85,9 @@ export const useMesh = create<MeshState>()(() => ({
   idleMinutes: null,
   enabledModels: {},
   relayUrl: null,
+  proxies: [],
+  accounts: [],
+  quotas: [],
   localHub: { supported: false, running: false, pairingCode: null },
   localHubBusy: false,
   currentLink: null,

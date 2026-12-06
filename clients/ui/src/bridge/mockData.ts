@@ -219,6 +219,8 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
     duration_ms: ms,
     wait_ms: 0,
     model,
+    provider: null,
+    account_id: null,
     usage: { input_tokens: 16_200, output_tokens: 820, total_tokens: 17_020 },
   });
   add("s-cursor", [
@@ -302,6 +304,8 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       duration_ms: 4_100,
       wait_ms: 0,
       model: "sonnet · high",
+      provider: "claude",
+      account_id: null,
       usage: null,
     },
   ]);

@@ -283,6 +283,7 @@ pub async fn create_session(pool: &HubPool, hub_id: &str, cwd: &Path) -> Result<
         hub_id,
         Command::CreateSession {
             provider: ProviderKind::Mock,
+            account_id: None,
             model: None,
             effort: None,
             fast: false,

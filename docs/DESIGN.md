@@ -214,8 +214,8 @@ MeshAgent/
   - 完成 7 大冻结接口、SQLite WAL、本机直连与 `since_seq` 补齐、Link 平等配对（首次配对码与二维码）、4 家主力 Agent 常驻驱动、热进程休眠与后台进程观测启停（侧栏指示灯、会话详情 PID/内存/闲置、Hub 全局进程列表）、动态上下文窗口上限持久化、桌面端自动更新（国内镜像加速）以及 `clients/ui`（含无项目会话、模型族/推理强度/Thinking/Fast、Hub 级启用模型管理、原文工具记录、回合页脚、图片发送与提问卡片）。
 - **第 2 阶段：远程加密中继 + 移动端原生壳（已完成）**
   - 完成 `Noise_XX_25519_ChaChaPoly_BLAKE2s` 端到端加密与大帧分片（`transport/crypto`）、Hub 静态公钥持久化与公钥钉扎防中间人、默认 `0.0.0.0:39771` 局域网直连与零发包路由探测（`transport/lan/addrs`）、零内部依赖单二进制 WSS 盲转中继（`transport/wss-relay`）及动态中继监听（`transport/wss` + `MeshTransport`）、`connector` 局域网优先与自动中继回退（`ConnectionVia`）及共享 `FileHubStore`、多 Hub 切换与记忆、Link 权限升降级（即时生效与最后管理员保护）、Link 通知开关与轻提示音，以及 `clients/mobile` Tauri v2 移动端原生壳与 `.github/workflows/android.yml` 云端 APK 打包流程。
-- **第 3 阶段：多账号隔离、中途换号与出口防护**
-  - 落地 `AccountProvider`、账号级 `egress` 防国内直连与代理桥、多桶额度查询、会话中途无损换 Agent / 账号（全量原文直传 / `handoff.md`）。
+- **第 3 阶段：多账号隔离、中途换号与出口防护（已完成）**
+  - 完成 `AccountProvider` 多账号独立配置目录与私有密钥隔离库（`~/.meshagent/secrets/accounts.json`，`0o600`，密钥不进协议与 SQLite）、`EgressResolver` 账号级代理池与防国内直连保护（启动前校验代理出口非 CN + 运行期本机 fail-closed 代理桥）、按轮次归属的多桶额度真实本地统计（近 5 小时 / 近 7 天）、会话中途无损换 Agent / 账号（≤24K 原文直传 / 超长写 `handoff.md`，兼容 Hub 重启恢复）。
 - **第 4 阶段：任意会话按编组调度子会话**
   - 落地 `workspace/git` worktree、`server/team` 编组调度与总控 MCP、父会话优先审批/提问与高风险上报、无输出自动唤醒、归档联动。
 - **第 5 阶段：工作区辅助、用量排行与全端扩展**

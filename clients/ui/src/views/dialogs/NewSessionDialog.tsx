@@ -7,7 +7,7 @@ import { Dialog } from "../../components/overlays";
 import { createSession } from "../../state/actions";
 import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
-import { useVisibleModels } from "../../state/selectors";
+import { customAccountsOf, useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, PermissionMode, ProviderKind } from "../../state/types";
 import { closeDialog } from "../../state/ui";
@@ -30,6 +30,7 @@ function pickModel(
 
 export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) {
   const providers = useMesh((s) => s.providers);
+  const accounts = useMesh((s) => s.accounts);
   const recentDir = useMesh(
     (s) =>
       s.sessions.find((x) => x.id === s.activeId)?.cwd ??
@@ -38,6 +39,13 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   );
   const last = usePrefs((s) => s.last);
   const [provider, setProvider] = useState<ProviderKind>(last.provider);
+  const providerAccounts = useMemo(
+    () => customAccountsOf(accounts, provider),
+    [accounts, provider],
+  );
+  const [accountId, setAccountId] = useState<string | null>(last.accountId ?? null);
+  const effectiveAccountId =
+    accountId && providerAccounts.some((a) => a.id === accountId) ? accountId : null;
   const info = providers.find((p) => p.kind === provider) ?? null;
   const visibleModels = useVisibleModels(provider);
   const [modelId, setModelId] = useState<string | null>(last.model);
@@ -66,6 +74,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
     setBusy(true);
     const ok = await createSession({
       provider,
+      accountId: effectiveAccountId,
       model: model.id,
       effort: effortValue,
       fast: model.supports_fast && fast,
@@ -104,6 +113,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
             className={p.kind === provider ? `${styles.vcard} ${styles.on}` : styles.vcard}
             onClick={() => {
               setProvider(p.kind);
+              setAccountId(null);
               setModelId(null);
             }}
           >
@@ -113,7 +123,10 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
               <span className={styles.vmeta} title={p.version ?? undefined}>
                 <StatusDot tone={p.available ? "online" : "offline"} />
                 {p.available ? version(p.version) : "未安装"}
-                <span className={styles.vacct}> · 1 个账号</span>
+                <span className={styles.vacct}>
+                  {" "}
+                  · {1 + customAccountsOf(accounts, p.kind).length} 个账号
+                </span>
               </span>
             </span>
             <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
@@ -123,10 +136,34 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
 
       <div className={styles.label}>账号</div>
       <div className={styles.achips}>
-        <button type="button" className={`${styles.achip} ${styles.on}`}>
+        <button
+          type="button"
+          className={effectiveAccountId === null ? `${styles.achip} ${styles.on}` : styles.achip}
+          onClick={() => setAccountId(null)}
+        >
           <b>本机登录</b>
           <small>Hub 上 {VENDOR_NAME[provider]} 的默认登录</small>
         </button>
+        {providerAccounts.map((acct) => (
+          <button
+            key={acct.id}
+            type="button"
+            className={
+              effectiveAccountId === acct.id ? `${styles.achip} ${styles.on}` : styles.achip
+            }
+            onClick={() => setAccountId(acct.id)}
+          >
+            <b>{acct.label}</b>
+            <small>
+              {[
+                acct.api_base_url ? "API 中转" : "隔离目录",
+                acct.block_cn_direct ? "防国内直连" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </small>
+          </button>
+        ))}
       </div>
 
       {info && info.models.length > 0 ? (

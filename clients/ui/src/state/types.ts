@@ -10,6 +10,8 @@ import type {
 } from "../protocol";
 
 export type {
+  AccountProfile,
+  AccountQuota,
   ApprovalDecision,
   DecisionActor,
   LinkInfo,
@@ -19,8 +21,11 @@ export type {
   PermissionMode,
   ProviderInfo,
   ProviderKind,
+  ProxyEntry,
   QuestionOption,
   QueuedMessage,
+  QuotaBucket,
+  QuotaSource,
   Session,
   SessionProcessInfo,
   SessionStatus,

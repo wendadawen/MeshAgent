@@ -317,7 +317,7 @@ async fn forward_plain_http(
                 None => (stripped, "/"),
             };
             let (host, port) =
-                split_host_port(host_port, 80).map_err(|e| ProviderError::EgressBlocked(e))?;
+                split_host_port(host_port, 80).map_err(ProviderError::EgressBlocked)?;
             let mut upstream = connect_socks5(spec, &host, port).await?;
             let text = String::from_utf8_lossy(raw_head);
             let rest = text.split_once("\r\n").map(|(_, r)| r).unwrap_or("\r\n");

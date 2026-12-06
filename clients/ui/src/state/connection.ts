@@ -120,6 +120,9 @@ function clearHubState() {
     idleMinutes: null,
     enabledModels: {},
     relayUrl: null,
+    proxies: [],
+    accounts: [],
+    quotas: [],
     currentLink: null,
     providers: [],
     links: [],
@@ -301,7 +304,11 @@ async function refreshHub() {
           idleMinutes: reply.idle_minutes,
           enabledModels: reply.enabled_models,
           relayUrl: reply.relay_url ?? null,
+          proxies: reply.proxies ?? [],
         });
+    }),
+    invoke({ type: "list_accounts" }).then((reply) => {
+      if (reply.type === "accounts") useMesh.setState({ accounts: reply.accounts });
     }),
     invoke({ type: "current_link" }).then((reply) => {
       if (reply.type !== "link") return;

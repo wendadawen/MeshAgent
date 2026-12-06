@@ -10,7 +10,7 @@ import type {
 import { invoke } from "./connection";
 import { fail, reportError, unexpected } from "./errors";
 import { usePrefs } from "./prefs";
-import { loadingBuffers, sortSessions, useMesh } from "./store";
+import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
 import { EMPTY_TIMELINE, appendLocal, foldEvents } from "./timeline";
 import type { Entry, QueuedMessage, SlashCommand } from "./types";
 
@@ -70,6 +70,7 @@ export async function ensureLoaded(sessionId: string) {
 
 export interface NewSession {
   provider: ProviderKind;
+  accountId: string | null;
   model: string | null;
   effort: string | null;
   fast: boolean;
@@ -83,6 +84,7 @@ export async function createSession(input: NewSession): Promise<boolean> {
     const reply = await invoke({
       type: "create_session",
       provider: input.provider,
+      account_id: input.accountId,
       model: input.model,
       effort: input.effort,
       fast: input.fast,
@@ -99,6 +101,42 @@ export async function createSession(input: NewSession): Promise<boolean> {
     const prev = usePrefs.getState().last;
     usePrefs.getState().set({ last: { ...input, dir: input.dir ?? prev.dir } });
     selectSession(session.id);
+    return true;
+  } catch (err) {
+    reportError(err);
+    return false;
+  }
+}
+
+export interface SwitchAgentInput {
+  sessionId: string;
+  provider: ProviderKind;
+  accountId: string | null;
+  model: string | null;
+  effort: string | null;
+  fast: boolean;
+  thinking: boolean;
+}
+
+/** 会话中途无损切换执行 Agent 或账号（仅空闲/出错态可用）。 */
+export async function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
+  try {
+    const reply = await invoke({
+      type: "switch_session_agent",
+      session_id: input.sessionId,
+      provider: input.provider,
+      account_id: input.accountId,
+      model: input.model,
+      effort: input.effort,
+      fast: input.fast,
+      thinking: input.thinking,
+    });
+    if (reply.type !== "session") throw unexpected(reply);
+    const { type: _t, ...session } = reply;
+    useMesh.setState((s) => ({
+      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+    }));
+    toast("已切换，下一轮自动延续上下文", "check");
     return true;
   } catch (err) {
     reportError(err);

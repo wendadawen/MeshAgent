@@ -17,6 +17,7 @@ export interface NotifyPrefs {
 
 export interface LastChoice {
   provider: ProviderKind;
+  accountId: string | null;
   model: string | null;
   effort: string | null;
   fast: boolean;
@@ -69,6 +70,7 @@ export const usePrefs = create<Prefs>()(
       },
       last: {
         provider: "cursor",
+        accountId: null,
         model: null,
         effort: null,
         fast: false,

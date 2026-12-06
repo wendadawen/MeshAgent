@@ -2,28 +2,31 @@
 
 import { useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton, PhaseTag, Switch, Tag, TextInput } from "../../components/controls";
+import { Button, IconButton, Tag, TextInput } from "../../components/controls";
 import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
 import {
   refreshProviders,
   setProviderEnabledModels,
   toggleProviderModel,
 } from "../../state/hubActions";
-import { filterVisibleModels } from "../../state/selectors";
+import { customAccountsOf, filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind } from "../../state/types";
+import { AccountSection } from "./AccountCard";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
+  const accounts = useMesh((s) => s.accounts);
   return (
     <Card>
       {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
       {providers.map((p) => {
         const custom = enabledModels[p.kind];
         const enabledCount = filterVisibleModels(p.models, custom).length;
+        const acctCount = 1 + customAccountsOf(accounts, p.kind).length;
         const modelSummary =
           custom === undefined
             ? `${p.models.length} 个模型`
@@ -39,7 +42,11 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
                 <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
               </>
             }
-            sub={p.available ? `${version(p.version)} · ${modelSummary}` : "未检测到 CLI"}
+            sub={
+              p.available
+                ? `${version(p.version)} · ${acctCount} 个账号 · ${modelSummary}`
+                : "未检测到 CLI"
+            }
             mono
           >
             <Value tone={p.available ? "ok" : "off"}>{p.available ? "可用" : "未安装"}</Value>
@@ -82,38 +89,7 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
         {VENDOR_NAME[provider.kind]}
         <Tag>{VENDOR_PROTOCOL[provider.kind]}</Tag>
       </div>
-      <Group
-        title="账号"
-        extra={
-          <>
-            <PhaseTag phase={3} />
-            <Button size="xs" disabled>
-              <Icon name="plus" size={13} />
-              添加账号
-            </Button>
-          </>
-        }
-      />
-      <Card>
-        <Row
-          icon={
-            <span className={styles.avatar} data-vendor={provider.kind}>
-              本
-            </span>
-          }
-          label={
-            <>
-              本机登录
-              <Tag>官方登录</Tag>
-            </>
-          }
-          sub="Hub 上的默认登录 · 直连"
-        />
-        <Row label="防国内直连">
-          <PhaseTag phase={3} />
-          <Switch on={false} label="防国内直连" disabled />
-        </Row>
-      </Card>
+      <AccountSection kind={provider.kind} canEdit={canEdit} />
       <Group
         title={`模型显示（${enabledCount}/${provider.models.length}）`}
         extra={
@@ -181,26 +157,14 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
           </>
         )}
       </Card>
-      <Group title="用量与额度" extra={<PhaseTag phase={3} />} />
-      <Card>
-        <EmptyRow>暂无额度数据</EmptyRow>
-      </Card>
       <Group title="CLI" />
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
           <Value>{provider.available ? version(provider.version) : "—"}</Value>
         </Row>
-        <Row label="自动升级">
-          <PhaseTag phase={3} />
-          <Switch on={false} label="自动升级" disabled />
-        </Row>
-        <Row label="维护">
+        <Row label="状态检测">
           <Button size="xs" onClick={() => void refreshProviders()}>
             重新检测
-          </Button>
-          <PhaseTag phase={3} />
-          <Button variant="danger" size="xs" disabled>
-            卸载
           </Button>
         </Row>
       </Card>
