@@ -162,3 +162,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   });
   return alerts;
 }
+
+// 状态仓库被热更新替换会丢掉已建立的连接与状态，开发模式下直接整页刷新重连。
+if (import.meta.hot) {
+  import.meta.hot.accept(() => window.location.reload());
+}
