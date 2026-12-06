@@ -27,7 +27,36 @@ export type HubConnectionState =
 /** 桥接层推送给状态层的统一事件。 */
 export type BridgeEvent =
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
-  | { kind: "envelope"; hubId: string; envelope: EventEnvelope };
+  | { kind: "envelope"; hubId: string; envelope: EventEnvelope }
+  | { kind: "update_changed"; update: UpdateState };
+
+/** 更新下载加速模式。 */
+export type UpdateMirrorMode = "auto" | "direct" | "custom";
+
+/** 更新配置快照。 */
+export interface UpdateConfig {
+  mode: UpdateMirrorMode;
+  customUrl: string;
+  autoCheck: boolean;
+  builtinMirrors: string[];
+}
+
+/** 修改更新配置时的入参。 */
+export interface SetUpdateConfigInput {
+  mode: UpdateMirrorMode;
+  customUrl: string;
+  autoCheck: boolean;
+}
+
+/** 客户端应用内更新状态快照。 */
+export type UpdateState =
+  | { status: "idle"; current: string }
+  | { status: "checking"; current: string }
+  | { status: "up_to_date"; current: string }
+  | { status: "available"; current: string; version: string; notes: string | null }
+  | { status: "downloading"; current: string; version: string; percent: number }
+  | { status: "installing"; current: string; version: string }
+  | { status: "error"; current: string; message: string };
 
 /** 同机 Hub 状态（`pairingCode` 仅在该 Hub 还没有任何 Link 时存在）。 */
 export interface LocalHubStatus {
@@ -41,6 +70,8 @@ export interface BridgeCapabilities {
   /** 能否在本机启动 Hub（这是机器能力，不是 Link 特权）。 */
   canStartLocalHub: boolean;
   canNativeNotify: boolean;
+  /** 是否支持应用内自动检查与安装更新。 */
+  canAutoUpdate: boolean;
 }
 
 /** 前端唯一允许调用的通信契约。所有方法失败时一律以 `ErrorPayload` 拒绝。 */
@@ -68,4 +99,14 @@ export interface ClientBridge {
   startLocalHub(): Promise<void>;
   /** 弹出系统通知（仅 canNativeNotify 为真时可用）。 */
   notify(title: string, body: string): Promise<void>;
+  /** 获取当前更新状态。 */
+  getUpdateState(): Promise<UpdateState>;
+  /** 检查是否有新版本。 */
+  checkUpdate(): Promise<UpdateState>;
+  /** 下载并安装已发现的新版本（完成后重启应用）。 */
+  installUpdate(): Promise<void>;
+  /** 读取更新加速与自动检查配置。 */
+  getUpdateConfig(): Promise<UpdateConfig>;
+  /** 保存更新加速与自动检查配置。 */
+  setUpdateConfig(input: SetUpdateConfigInput): Promise<UpdateConfig>;
 }

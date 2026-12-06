@@ -29,5 +29,6 @@ serde = { version = "1", features = ["derive"] }        # 序列化支持
 serde_json = "1"                                        # JSON 读写
 tauri = { version = "2", features = [] }                # 桌面窗口框架
 tauri-plugin-notification = "2"                         # 系统原生通知
+tauri-plugin-updater = "2"                              # 应用内自动更新与签名校验
 tokio = { version = "1", features = ["full"] }          # 异步任务处理
 tracing = "0.1"                                         # 运行日志

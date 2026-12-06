@@ -1,0 +1,111 @@
+// 应用内更新状态与操作：启动时按配置静默检查，发现新版本后提示用户确认再下载安装。
+
+import { create } from "zustand";
+import type {
+  ClientBridge,
+  SetUpdateConfigInput,
+  UpdateConfig,
+  UpdateState,
+} from "../bridge/interface";
+import { reportError } from "./errors";
+import { toast } from "./store";
+
+export interface UpdaterStore {
+  supported: boolean;
+  state: UpdateState;
+  config: UpdateConfig;
+  dismissedVersion: string | null;
+}
+
+const DEFAULT_CONFIG: UpdateConfig = {
+  mode: "auto",
+  customUrl: "",
+  autoCheck: true,
+  builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
+};
+
+let activeBridge: ClientBridge | null = null;
+let silentCheckRunning = false;
+
+export const useUpdater = create<UpdaterStore>(() => ({
+  supported: false,
+  state: { status: "idle", current: "" },
+  config: DEFAULT_CONFIG,
+  dismissedVersion: null,
+}));
+
+export function onUpdateEvent(update: UpdateState) {
+  // 静默启动检查失败时不覆盖成错误横幅，仅在用户手动检查或发现新版本时展示。
+  if (silentCheckRunning && update.status === "error") {
+    useUpdater.setState({ state: { status: "idle", current: update.current } });
+    return;
+  }
+  useUpdater.setState({ state: update });
+}
+
+export async function initUpdater(bridge: ClientBridge) {
+  activeBridge = bridge;
+  const supported = bridge.capabilities.canAutoUpdate;
+  useUpdater.setState({ supported });
+  try {
+    const [state, config] = await Promise.all([bridge.getUpdateState(), bridge.getUpdateConfig()]);
+    useUpdater.setState({ state, config });
+    if (supported && config.autoCheck) {
+      silentCheckRunning = true;
+      try {
+        const next = await bridge.checkUpdate();
+        if (next.status === "error") {
+          useUpdater.setState({ state: { status: "idle", current: next.current } });
+        } else {
+          useUpdater.setState({ state: next });
+        }
+      } finally {
+        silentCheckRunning = false;
+      }
+    }
+  } catch {
+    // 启动阶段静默忽略，不打扰正常对话。
+  }
+}
+
+export async function checkForUpdates() {
+  if (!activeBridge) return;
+  silentCheckRunning = false;
+  useUpdater.setState({ dismissedVersion: null });
+  try {
+    const next = await activeBridge.checkUpdate();
+    useUpdater.setState({ state: next });
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+export async function installUpdate() {
+  if (!activeBridge) return;
+  try {
+    await activeBridge.installUpdate();
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+export async function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>) {
+  if (!activeBridge) return;
+  const cur = useUpdater.getState().config;
+  const input: SetUpdateConfigInput = {
+    mode: patch.mode ?? cur.mode,
+    customUrl: patch.customUrl ?? cur.customUrl,
+    autoCheck: patch.autoCheck ?? cur.autoCheck,
+  };
+  try {
+    const config = await activeBridge.setUpdateConfig(input);
+    useUpdater.setState({ config });
+    toast("更新设置已保存", "check");
+  } catch (err) {
+    reportError(err);
+  }
+}
+
+export function dismissUpdateBanner(version: string) {
+  useUpdater.setState({ dismissedVersion: version });
+}

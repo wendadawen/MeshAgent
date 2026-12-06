@@ -1,11 +1,20 @@
 // 用量（第 5 期）、外部 MCP（第 4 期）与关于页。
 
+import { useEffect, useState } from "react";
+import type { UpdateMirrorMode } from "../../bridge/interface";
 import { VendorMark } from "../../components/Icon";
-import { Button, PhaseTag, Switch, TextInput } from "../../components/controls";
+import { Button, PhaseTag, Segmented, Switch, TextInput } from "../../components/controls";
 import { VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
+import { checkForUpdates, installUpdate, saveUpdateConfig, useUpdater } from "../../state/updater";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
+
+const MIRROR_MODES: readonly (readonly [UpdateMirrorMode, string])[] = [
+  ["auto", "自动（国内加速）"],
+  ["direct", "直连 GitHub"],
+  ["custom", "自定义镜像"],
+];
 
 export function UsagePage() {
   const providers = useMesh((s) => s.providers);
@@ -71,20 +80,110 @@ export function McpPage() {
 
 export function AboutPage() {
   const connection = useMesh((s) => s.connection);
-  const ver = connection.state === "connected" ? `v${connection.server.version}` : "—";
+  const supported = useUpdater((s) => s.supported);
+  const update = useUpdater((s) => s.state);
+  const config = useUpdater((s) => s.config);
+  const [customUrl, setCustomUrl] = useState(config.customUrl);
+
+  useEffect(() => {
+    setCustomUrl(config.customUrl);
+  }, [config.customUrl]);
+
+  const appVer = update.current
+    ? `v${update.current}`
+    : connection.state === "connected"
+      ? `v${connection.server.version}`
+      : "—";
+
+  const statusText = (() => {
+    switch (update.status) {
+      case "checking":
+        return "正在检查更新…";
+      case "up_to_date":
+        return `${appVer} · 已是最新版本`;
+      case "available":
+        return `${appVer} · 发现新版本 v${update.version}`;
+      case "downloading":
+        return `正在下载 v${update.version}（${update.percent}%）`;
+      case "installing":
+        return `正在安装 v${update.version} 并重启…`;
+      case "error":
+        return `${appVer} · 检查失败：${update.message}`;
+      default:
+        return appVer;
+    }
+  })();
+
+  const busy =
+    update.status === "checking" ||
+    update.status === "downloading" ||
+    update.status === "installing";
+
   return (
-    <Card>
-      <Row label="MeshAgent" sub={ver} mono>
-        <PhaseTag phase={5} />
-        <Button size="sm" disabled>
-          检查更新
-        </Button>
-      </Row>
-      <Row label="自动更新">
-        <PhaseTag phase={5} />
-        <Switch on={false} label="自动更新" disabled />
-      </Row>
-      <Row label="项目主页" sub="github.com/wendadawen/MeshAgent" mono />
-    </Card>
+    <>
+      <Group title="版本与更新" />
+      <Card>
+        <Row label="MeshAgent" sub={statusText} mono={update.status === "idle"}>
+          {supported ? (
+            update.status === "available" ? (
+              <Button size="sm" variant="primary" onClick={() => void installUpdate()}>
+                更新并重启
+              </Button>
+            ) : (
+              <Button size="sm" disabled={busy} onClick={() => void checkForUpdates()}>
+                {update.status === "checking" ? "检查中…" : "检查更新"}
+              </Button>
+            )
+          ) : (
+            <Value tone="off">仅桌面端支持</Value>
+          )}
+        </Row>
+        {supported ? (
+          <Row label="启动时自动检查更新" hint="发现新版本后在顶部提示，需要你确认才会下载安装。">
+            <Switch
+              on={config.autoCheck}
+              label="启动时自动检查更新"
+              onChange={(autoCheck) => void saveUpdateConfig({ autoCheck })}
+            />
+          </Row>
+        ) : null}
+        <Row label="项目主页" sub="github.com/wendadawen/MeshAgent" mono />
+      </Card>
+      {supported ? (
+        <>
+          <Group title="下载加速" />
+          <Card>
+            <Row
+              label="更新源"
+              sub={`内置国内镜像：${config.builtinMirrors.join("、")}`}
+              hint="安装包强制校验证书签名，走加速镜像不会影响安全性；镜像不通时自动回落直连。"
+            >
+              <Segmented<UpdateMirrorMode>
+                value={config.mode}
+                options={MIRROR_MODES}
+                onChange={(mode) => void saveUpdateConfig({ mode })}
+              />
+            </Row>
+            {config.mode === "custom" ? (
+              <div className={styles.row}>
+                <TextInput
+                  grow
+                  value={customUrl}
+                  onChange={(e) => setCustomUrl(e.target.value)}
+                  placeholder="https://你的加速镜像域名/"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => void saveUpdateConfig({ mode: "custom", customUrl })}
+                >
+                  保存
+                </Button>
+              </div>
+            ) : null}
+          </Card>
+        </>
+      ) : null}
+    </>
   );
 }

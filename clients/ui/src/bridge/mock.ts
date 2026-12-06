@@ -327,8 +327,15 @@ export function createMockBridge(): ClientBridge {
     }
   }
 
+  let mockUpdateConfig = {
+    mode: "auto" as "auto" | "direct" | "custom",
+    customUrl: "",
+    autoCheck: true,
+    builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
+  };
+
   return {
-    capabilities: { canStartLocalHub: true, canNativeNotify: false },
+    capabilities: { canStartLocalHub: true, canNativeNotify: false, canAutoUpdate: false },
     listHubs: async () => hub.listHubs(),
     pairHub: async (code) => hub.pairHub(code),
     async removeHub(hubId) {
@@ -355,5 +362,13 @@ export function createMockBridge(): ClientBridge {
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
     notify: async () => undefined,
+    getUpdateState: async () => ({ status: "idle", current: "0.1.0" }),
+    checkUpdate: async () => ({ status: "up_to_date", current: "0.1.0" }),
+    installUpdate: async () => undefined,
+    getUpdateConfig: async () => mockUpdateConfig,
+    setUpdateConfig: async (input) => {
+      mockUpdateConfig = { ...mockUpdateConfig, ...input };
+      return mockUpdateConfig;
+    },
   };
 }
