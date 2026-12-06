@@ -179,3 +179,24 @@ pub fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
         None => hubs.push(hub),
     }
 }
+
+/// 当 Hub 远端名称发生变化时，同步刷新本地 `HubStore` 中的持久化名称（无变化时不写盘）。
+pub fn sync_hub_name(
+    store: &dyn HubStore,
+    hub_id: &str,
+    name: &str,
+) -> Result<bool, ConnectorError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let Some(mut hub) = store.list()?.into_iter().find(|item| item.hub_id == hub_id) else {
+        return Ok(false);
+    };
+    if hub.name == trimmed {
+        return Ok(false);
+    }
+    hub.name = trimmed.to_owned();
+    store.save(&hub)?;
+    Ok(true)
+}

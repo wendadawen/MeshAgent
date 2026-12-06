@@ -4,15 +4,19 @@ use std::sync::Arc;
 
 use mesh_connector::{
     ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubPool, HubStore,
+    sync_hub_name,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_notification::NotificationExt;
 
+use crate::notify::{MobileNotifier, NotifyPrefs};
+
 pub struct MobileState {
     pub pool: Arc<HubPool>,
-    pub hubs: FileHubStore,
+    pub hubs: Arc<FileHubStore>,
+    pub notifier: Arc<MobileNotifier>,
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
@@ -213,7 +217,14 @@ pub async fn mesh_send_command(
     hub_id: String,
     command: Command,
 ) -> CommandResult<Reply> {
-    Ok(state.pool.send_command(&hub_id, command).await?)
+    let reply = state.pool.send_command(&hub_id, command).await?;
+    state.notifier.observe_reply(&hub_id, &reply);
+    if let Reply::HubSettings(ref settings) = reply
+        && let Err(err) = sync_hub_name(state.hubs.as_ref(), &hub_id, &settings.name)
+    {
+        tracing::warn!(hub = %hub_id, "同步移动端 Hub 设置名称失败: {err}");
+    }
+    Ok(reply)
 }
 
 #[tauri::command]
@@ -238,6 +249,21 @@ pub fn mesh_notify(app: AppHandle, title: String, body: String) {
     if let Err(err) = app.notification().builder().title(title).body(body).show() {
         tracing::warn!("移动端系统通知发送失败: {err}");
     }
+}
+
+/// 同步前端通知开关到移动端原生通知器。
+#[tauri::command]
+pub fn mesh_sync_notify_prefs(
+    state: State<'_, MobileState>,
+    done: bool,
+    failed: bool,
+    approval: bool,
+) {
+    state.notifier.set_prefs(NotifyPrefs {
+        done,
+        failed,
+        approval,
+    });
 }
 
 #[tauri::command]

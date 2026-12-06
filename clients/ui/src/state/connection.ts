@@ -50,11 +50,42 @@ export function capabilities() {
       platform: "web" as const,
       canStartLocalHub: false,
       canNativeNotify: false,
+      nativeBackgroundNotify: false,
+      canManageBatteryOptimization: false,
       canAutoUpdate: false,
       canScanQr: false,
       hasHardwareKeyboard: true,
     }
   );
+}
+
+/** 查询宿主是否已豁免系统电池优化（不支持平台默认 true）。 */
+export function isIgnoringBatteryOptimizations(): Promise<boolean> {
+  return bridge ? bridge.isIgnoringBatteryOptimizations() : Promise.resolve(true);
+}
+
+/** 引导用户跳转系统设置放行后台保活。 */
+export function requestIgnoreBatteryOptimizations(): Promise<void> {
+  return bridge ? bridge.requestIgnoreBatteryOptimizations() : Promise.resolve();
+}
+
+/** 订阅宿主切回前台事件（用于从系统设置返回后刷新权限/保活状态）。 */
+export function subscribeHostResume(handler: () => void): () => void {
+  return bridge ? bridge.onHostResume(handler) : () => undefined;
+}
+
+/** 同步当前 Hub 名称到标题与已保存 Hub 列表，避免改名后侧栏/设置列表仍残留旧名。 */
+export function applyHubName(hubId: string | null, name: string) {
+  const clean = name.trim();
+  if (!clean) return;
+  useMesh.setState((s) => ({
+    hubName: s.hubId === hubId ? clean : s.hubName,
+    hubs: hubId
+      ? s.hubs.map((item) =>
+          item.hubId === hubId && item.name !== clean ? { ...item, name: clean } : item,
+        )
+      : s.hubs,
+  }));
 }
 
 /** 申请摄像头权限（供扫码前向宿主请求动态权限）。 */
@@ -124,11 +155,23 @@ export function startConnection(b: ClientBridge): () => void {
         const batch = pending.splice(0);
         if (!isHubEpoch(epoch)) return;
         const scopes = new Set<HubScope>();
+        const prevAlive = new Map<string, boolean>();
+        if (useMesh.getState().settingsPage === "processes") {
+          for (const s of useMesh.getState().sessions) prevAlive.set(s.id, s.process_alive);
+        }
+        let processChanged = false;
         for (const env of batch) {
           if (env.event.type === "hub_invalidated") scopes.add(env.event.scope);
+          if (env.event.type === "session_updated" && prevAlive.size > 0) {
+            const wasAlive = prevAlive.get(env.event.session.id) ?? false;
+            if (wasAlive !== env.event.session.process_alive) processChanged = true;
+          }
         }
         announce(ingest(batch));
         if (scopes.size > 0) void syncHubScopes(scopes, epoch);
+        if (processChanged && useMesh.getState().settingsPage === "processes") {
+          void syncProcessesQuiet(epoch);
+        }
       }, BATCH_MS);
     }
   });
@@ -144,9 +187,18 @@ export function startConnection(b: ClientBridge): () => void {
       void b.connect(hubId).catch(() => undefined);
     }
   });
+  const pushNotifyPrefs = () => {
+    const { done, failed, approval } = usePrefs.getState().notify;
+    void b.syncNotifyPrefs({ done, failed, approval }).catch(() => undefined);
+  };
+  pushNotifyPrefs();
+  const offPrefs = usePrefs.subscribe((state, prev) => {
+    if (state.notify !== prev.notify) pushNotifyPrefs();
+  });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
+    offPrefs();
     offBack();
     offResume();
     off();
@@ -319,7 +371,11 @@ export async function removeHub(hubId: string) {
 
 /** 按本 Link 的通知开关决定是否弹系统通知、应用内提示与提示音。 */
 function announce(alerts: Alert[]) {
-  const native = bridge?.capabilities.canNativeNotify ? bridge : null;
+  // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留应用内 Toast 与提示音避免重复弹出。
+  const native =
+    bridge?.capabilities.canNativeNotify && !bridge.capabilities.nativeBackgroundNotify
+      ? bridge
+      : null;
   const prefs = usePrefs.getState().notify;
   let chimed = false;
   for (const alert of alerts) {
@@ -392,8 +448,8 @@ function onConnection(next: HubConnectionState) {
     toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
   }
   if (prev !== "connected") {
-    // 仅在刚建立连接时用握手名初始化，避免每 10 秒心跳把已改名的 Hub 名称刷回旧值。
-    useMesh.setState({ hubName: next.server.name });
+    // 仅在刚建立连接时用握手名初始化并同步本地列表，避免每轮心跳覆盖改名后的状态。
+    applyHubName(useMesh.getState().hubId, next.server.name);
     void refreshHub();
   }
 }
@@ -422,8 +478,8 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
     tasks.push(
       invoke({ type: "get_hub_settings" }).then((reply) => {
         if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
+        applyHubName(useMesh.getState().hubId, reply.name);
         useMesh.setState({
-          hubName: reply.name,
           idleMinutes: reply.idle_minutes,
           enabledModels: reply.enabled_models,
           relayUrl: reply.relay_url ?? null,
@@ -440,7 +496,26 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
       }),
     );
   }
+  if (scopes.has("providers")) {
+    tasks.push(
+      invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
+        if (!isHubEpoch(epoch) || reply.type !== "providers") return;
+        useMesh.setState({ providers: reply.providers });
+      }),
+    );
+  }
   await Promise.allSettled(tasks);
+}
+
+async function syncProcessesQuiet(epoch: number) {
+  try {
+    const reply = await invoke({ type: "list_processes" });
+    if (isHubEpoch(epoch) && reply.type === "processes") {
+      useMesh.setState({ processes: reply.processes });
+    }
+  } catch {
+    // 静默跟随刷新失败不打断界面
+  }
 }
 
 /**
@@ -461,15 +536,15 @@ async function refreshHub() {
         };
       });
     }),
-    invoke({ type: "list_providers" }).then((reply) => {
+    invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
       if (isHubEpoch(epoch) && reply.type === "providers") {
         useMesh.setState({ providers: reply.providers });
       }
     }),
     invoke({ type: "get_hub_settings" }).then((reply) => {
       if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
+      applyHubName(useMesh.getState().hubId, reply.name);
       useMesh.setState({
-        hubName: reply.name,
         idleMinutes: reply.idle_minutes,
         enabledModels: reply.enabled_models,
         relayUrl: reply.relay_url ?? null,

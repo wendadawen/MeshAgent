@@ -245,13 +245,18 @@ export function AccountSection(props: { kind: ProviderKind; canEdit: boolean }) 
       <Group
         title="用量与额度"
         extra={
-          <Button
-            size="xs"
-            disabled={!online || refreshingQuota}
-            onClick={() => void reloadQuotas()}
-          >
-            {refreshingQuota ? "刷新中…" : "刷新"}
-          </Button>
+          <span className={styles.inline}>
+            {quotas.some((q) => q.buckets.some((b) => b.source === "local_stats")) ? (
+              <Tag>本地统计</Tag>
+            ) : null}
+            <Button
+              size="xs"
+              disabled={!online || refreshingQuota}
+              onClick={() => void reloadQuotas()}
+            >
+              {refreshingQuota ? "刷新中…" : "刷新"}
+            </Button>
+          </span>
         }
       />
       <Card>
@@ -267,12 +272,19 @@ export function AccountSection(props: { kind: ProviderKind; canEdit: boolean }) 
                   {q.plan_label ? <Tag>{q.plan_label}</Tag> : null}
                 </>
               }
-              sub={q.buckets
-                .map(
-                  (b) =>
-                    `${b.label}：${b.turns} 轮 · ${tokens(b.input_tokens)} 入 / ${tokens(b.output_tokens)} 出`,
-                )
-                .join("  |  ")}
+              sub={q.buckets.map((b) => {
+                const detail =
+                  b.turns > 0 && !b.has_token_usage
+                    ? `${b.turns} 轮 · 未上报 Token`
+                    : b.cache_read_tokens > 0
+                      ? `${b.turns} 轮 · ${tokens(b.input_tokens)} 入（含 ${tokens(b.cache_read_tokens)} 缓存）/ ${tokens(b.output_tokens)} 出`
+                      : `${b.turns} 轮 · ${tokens(b.input_tokens)} 入 / ${tokens(b.output_tokens)} 出`;
+                return (
+                  <div key={b.label}>
+                    {b.label}：{detail}
+                  </div>
+                );
+              })}
             >
               <Value tone={q.logged_in ? "ok" : "off"}>{q.logged_in ? "已就绪" : "未登录"}</Value>
             </Row>

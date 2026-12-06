@@ -10,7 +10,7 @@ use mesh_transport::{Transport, lan_url};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::conn::{ConnArgs, ConnTiming, PendingRpc, spawn_conn};
+use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, spawn_conn};
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent};
 
 struct HubSlot {
@@ -30,7 +30,12 @@ pub struct HubPool {
 
 impl HubPool {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
-        Self::with_timing(transport, ConnTiming::default())
+        Self::with_profile(transport, ConnectionProfile::Desktop)
+    }
+
+    /// 按客户端运行形态（桌面端/移动端）构造连接池。
+    pub fn with_profile(transport: Arc<dyn Transport>, profile: ConnectionProfile) -> Self {
+        Self::with_timing(transport, ConnTiming::for_profile(profile))
     }
 
     pub(crate) fn with_timing(transport: Arc<dyn Transport>, timing: ConnTiming) -> Self {

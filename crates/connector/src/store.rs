@@ -116,6 +116,9 @@ mod tests {
         }
         store.remove("a")?;
         assert_eq!(store.list()?.len(), 1);
+        assert!(crate::sync_hub_name(&store, "b", "客厅主机")?);
+        assert!(!crate::sync_hub_name(&store, "b", "客厅主机")?);
+        assert_eq!(store.list()?[0].name, "客厅主机");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

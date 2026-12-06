@@ -23,7 +23,15 @@ async fn verify_baseline(pool: &HubPool, hub_id: &str) -> Result<(), String> {
         Reply::ServerInfo(info) => return Err(format!("节点信息不正确: {info:?}")),
         other => return Err(format!("ServerInfo 失败: {other:?}")),
     }
-    match rpc(pool, hub_id, Command::ListProviders).await? {
+    match rpc(
+        pool,
+        hub_id,
+        Command::ListProviders {
+            force_refresh: false,
+        },
+    )
+    .await?
+    {
         Reply::Providers { providers } => {
             let Some(mock) = providers
                 .iter()

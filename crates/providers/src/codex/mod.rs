@@ -5,43 +5,28 @@ mod map;
 mod session;
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 
 use crate::process::{find_binary, first_non_empty_line, run_short};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
 
-const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["codex"];
 
-struct CachedProbe {
-    at: Instant,
-    info: ProviderInfo,
-}
-
 /// Codex 厂商驱动。
-pub struct CodexDriver {
-    probe_cache: Mutex<Option<CachedProbe>>,
-}
+#[derive(Default)]
+pub struct CodexDriver;
 
 impl CodexDriver {
     pub fn new() -> Self {
-        Self {
-            probe_cache: Mutex::new(None),
-        }
-    }
-}
-
-impl Default for CodexDriver {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
@@ -52,19 +37,7 @@ impl SessionDriver for CodexDriver {
     }
 
     async fn probe(&self) -> ProviderInfo {
-        if let Some(cached) = self.probe_cache.lock().await.as_ref()
-            && cached.at.elapsed() < PROBE_CACHE_TTL
-        {
-            return cached.info.clone();
-        }
-        let info = probe_codex_cli().await;
-        if info.available {
-            *self.probe_cache.lock().await = Some(CachedProbe {
-                at: Instant::now(),
-                info: info.clone(),
-            });
-        }
-        info
+        probe_codex_cli().await
     }
 
     async fn open(

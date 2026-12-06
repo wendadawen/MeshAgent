@@ -35,6 +35,8 @@ pub enum HubScope {
     Settings,
     /// 厂商多账号隔离配置发生变化。
     Accounts,
+    /// 厂商 CLI 可用状态或模型清单发生变化。
+    Providers,
 }
 
 /// 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。

@@ -64,8 +64,11 @@ pub enum Command {
     RevokeLink { link_id: String },
     /// 调整指定 Link 的权限级别（仅管理级可操作，禁止降级最后一个管理级 Link）。
     UpdateLinkLevel { link_id: String, level: LinkLevel },
-    /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单。
-    ListProviders,
+    /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单（`force_refresh` 跳过短缓存强制重探）。
+    ListProviders {
+        #[serde(default)]
+        force_refresh: bool,
+    },
     /// 列出全部已配置的隔离账号与默认账号策略。
     ListAccounts,
     /// 新增或修改账号配置（`api_key` 仅写入 Hub 私有密钥库，传 `Some("")` 清空密钥）。

@@ -17,6 +17,7 @@ test("patchManifestXml 注入权限、adjustResize 与 FileProvider 且幂等", 
   assert.match(once, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
   assert.match(once, /android\.permission\.FOREGROUND_SERVICE_REMOTE_MESSAGING/);
   assert.match(once, /android\.permission\.POST_NOTIFICATIONS/);
+  assert.match(once, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
   assert.match(once, /android:windowSoftInputMode="adjustResize"/);
   assert.match(once, /android:name="\.ApkUpdateFileProvider"/);
   assert.match(once, /android:name="\.KeepAliveService"/);

@@ -260,7 +260,7 @@ pub struct QuestionRequest {
     pub created_at: i64,
 }
 
-/// 单轮推理 token 用量统计（用于回答页脚与后续花费排行）。
+/// 单轮推理 token 用量统计（用于回答页脚、会话详情与本地用量汇总）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TurnUsage {
@@ -273,6 +273,14 @@ pub struct TurnUsage {
     #[serde(default)]
     #[ts(type = "number")]
     pub total_tokens: u64,
+    /// 命中提示词缓存的输入 token 数（`input_tokens` 的子集，历史记录默认 0）。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cache_read_tokens: u64,
+    /// 新写入提示词缓存的输入 token 数（主要为 Claude 上报，`input_tokens` 的子集，默认 0）。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cache_creation_tokens: u64,
 }
 
 /// 目录选择与文件列表条目。
@@ -395,6 +403,15 @@ pub struct QuotaBucket {
     pub input_tokens: u64,
     #[ts(type = "number")]
     pub output_tokens: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cache_creation_tokens: u64,
+    /// 该时间窗口内是否存在任意一轮上报了 token 用量（区分「未上报」与「真实为 0」）。
+    #[serde(default)]
+    pub has_token_usage: bool,
     pub turns: u32,
 }
 

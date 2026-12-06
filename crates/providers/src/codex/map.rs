@@ -148,22 +148,33 @@ pub(crate) fn parse_turn_usage(params: &Value) -> Option<TurnUsage> {
         .get("last")
         .or_else(|| usage.get("total"))
         .unwrap_or(usage);
-    let input_tokens = total
-        .get("inputTokens")
+    let cache_read_tokens = total
+        .get("cachedInputTokens")
+        .or_else(|| total.get("cached_input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let input_tokens = total
+        .get("inputTokens")
+        .or_else(|| total.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .max(cache_read_tokens);
     let output_tokens = total
         .get("outputTokens")
+        .or_else(|| total.get("output_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let total_tokens = total
         .get("totalTokens")
+        .or_else(|| total.get("total_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
     (total_tokens > 0).then_some(TurnUsage {
         input_tokens,
         output_tokens,
         total_tokens,
+        cache_read_tokens,
+        cache_creation_tokens: 0,
     })
 }
 
@@ -473,5 +484,25 @@ mod tests {
                 limit: Some(258400)
             })
         ));
+        let usage = parse_turn_usage(&json!({
+            "tokenUsage": {
+                "last": {
+                    "inputTokens": 12000,
+                    "cachedInputTokens": 9600,
+                    "outputTokens": 400,
+                    "totalTokens": 12400
+                }
+            }
+        }));
+        assert_eq!(
+            usage,
+            Some(TurnUsage {
+                input_tokens: 12000,
+                output_tokens: 400,
+                total_tokens: 12400,
+                cache_read_tokens: 9600,
+                cache_creation_tokens: 0,
+            })
+        );
     }
 }
