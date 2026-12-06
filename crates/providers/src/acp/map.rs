@@ -354,7 +354,13 @@ fn map_usage_update(update: &Value) -> Option<DriverEvent> {
         .get("used")
         .or_else(|| update.get("usedTokens"))
         .and_then(Value::as_u64)?;
-    Some(DriverEvent::ContextUpdated { used })
+    let limit = update
+        .get("size")
+        .or_else(|| update.get("totalTokens"))
+        .or_else(|| update.get("contextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    Some(DriverEvent::ContextUpdated { used, limit })
 }
 
 fn extract_chunk_text(update: &Value) -> Option<String> {
@@ -536,6 +542,17 @@ mod tests {
         assert!(matches!(
             done.as_slice(),
             [DriverEvent::ToolFinished { call_id, ok: true, output_summary }] if call_id == "c1" && output_summary == "Cargo.toml"
+        ));
+
+        let ctx = map_session_update(&json!({
+            "update": { "sessionUpdate": "usage_update", "used": 15887, "size": 1048576 }
+        }));
+        assert!(matches!(
+            ctx.as_slice(),
+            [DriverEvent::ContextUpdated {
+                used: 15887,
+                limit: Some(1048576)
+            }]
         ));
 
         let usage = parse_prompt_usage(

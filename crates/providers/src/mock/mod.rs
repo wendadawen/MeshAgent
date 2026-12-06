@@ -259,7 +259,7 @@ mod tests {
         assert_sent(session.send_turn(TurnInput::text("payload")).await);
         let events = collect_turn(&mut rx).await;
         let used = events.iter().find_map(|event| match event {
-            DriverEvent::ContextUpdated { used } => Some(*used),
+            DriverEvent::ContextUpdated { used, .. } => Some(*used),
             _ => None,
         });
         let Some(used) = used else {

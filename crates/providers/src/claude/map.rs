@@ -177,11 +177,13 @@ impl ClaudeTurnParser {
     fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         let mut out = Vec::new();
         let usage = msg.get("usage").and_then(parse_usage);
+        let limit = parse_context_window(msg);
         if let Some(ref u) = usage
             && u.total_tokens > 0
         {
             out.push(DriverEvent::ContextUpdated {
                 used: u.total_tokens,
+                limit,
             });
         }
         let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
@@ -282,6 +284,12 @@ fn parse_usage(usage: &Value) -> Option<TurnUsage> {
                 .get("cache_read_input_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+        )
+        .saturating_add(
+            usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         );
     let output = usage
         .get("output_tokens")
@@ -293,6 +301,19 @@ fn parse_usage(usage: &Value) -> Option<TurnUsage> {
         output_tokens: output,
         total_tokens: total,
     })
+}
+
+fn parse_context_window(msg: &Value) -> Option<u64> {
+    msg.get("modelUsage")
+        .and_then(Value::as_object)?
+        .values()
+        .filter_map(|v| {
+            v.get("contextWindow")
+                .or_else(|| v.get("context_window"))
+                .and_then(Value::as_u64)
+        })
+        .filter(|&n| n > 0)
+        .max()
 }
 
 #[cfg(test)]
@@ -319,12 +340,20 @@ mod tests {
         }));
         assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
 
-        let (_, finish) = parser.push(&json!({
+        let (res_events, finish) = parser.push(&json!({
             "type": "result",
             "is_error": true,
             "result": "认证失败",
-            "usage": { "input_tokens": 10, "output_tokens": 5 }
+            "usage": { "input_tokens": 10, "output_tokens": 5 },
+            "modelUsage": { "claude-sonnet": { "contextWindow": 200000 } }
         }));
+        assert!(matches!(
+            res_events.as_slice(),
+            [DriverEvent::ContextUpdated {
+                used: 15,
+                limit: Some(200000)
+            }]
+        ));
         assert_eq!(
             finish,
             Some((

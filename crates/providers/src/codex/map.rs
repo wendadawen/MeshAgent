@@ -415,7 +415,11 @@ fn map_token_usage(params: &Value) -> Option<DriverEvent> {
         .get("totalTokens")
         .and_then(Value::as_u64)
         .or_else(|| current.get("inputTokens").and_then(Value::as_u64))?;
-    Some(DriverEvent::ContextUpdated { used })
+    let limit = usage
+        .get("modelContextWindow")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
+    Some(DriverEvent::ContextUpdated { used, limit })
 }
 
 fn non_empty_str(obj: &Value, key: &str) -> Option<String> {
@@ -464,7 +468,10 @@ mod tests {
         }));
         assert!(matches!(
             ctx,
-            Some(DriverEvent::ContextUpdated { used: 22254 })
+            Some(DriverEvent::ContextUpdated {
+                used: 22254,
+                limit: Some(258400)
+            })
         ));
     }
 }

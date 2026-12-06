@@ -62,7 +62,6 @@ impl SessionManager {
         } else {
             params.thinking || matched.is_some_and(|m| m.default_thinking)
         };
-        let context_limit = driver.context_limit(&model);
         let title = params
             .title
             .map(|value| value.trim().to_owned())
@@ -86,7 +85,7 @@ impl SessionManager {
             roster_row_id: None,
             archived: false,
             context_used: None,
-            context_limit,
+            context_limit: 0,
             created_at: now,
             updated_at: now,
         };
@@ -121,24 +120,13 @@ impl SessionManager {
         self.stored_session(session_id).await
     }
 
-    /// 从存储读取会话；上下文上限不落盘，统一按驱动接口补齐。
     async fn stored_session(&self, session_id: &str) -> Result<Session, SessionError> {
-        let mut session = self
-            .engine
+        self.engine
             .store
             .get_session(session_id)
             .await
             .map_err(engine::map_store)?
-            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
-        session.context_limit = self.context_limit(session.provider, &session.model);
-        Ok(session)
-    }
-
-    pub(super) fn context_limit(&self, provider: ProviderKind, model: &str) -> u64 {
-        self.engine
-            .providers
-            .get(provider)
-            .map_or(0, |driver| driver.context_limit(model))
+            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))
     }
 
     pub(super) async fn mutate<F>(
@@ -275,7 +263,7 @@ impl SessionManager {
                     None
                 }
             });
-        let next_limit = self.context_limit(current.provider, model);
+        let model_changed = current.model != model;
         if let Some(driver) = self.driver_of(session_id).await {
             driver
                 .set_model(model, next_effort.as_deref(), next_fast, next_thinking)
@@ -289,7 +277,9 @@ impl SessionManager {
             session.effort = eff_for_save;
             session.fast = next_fast;
             session.thinking = next_thinking;
-            session.context_limit = next_limit;
+            if model_changed {
+                session.context_limit = 0;
+            }
         })
         .await
     }
