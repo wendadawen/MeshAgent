@@ -57,10 +57,13 @@ function ChatScroll(props: { session: Session }) {
   const flow = useRef<HTMLDivElement>(null);
   const dock = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const lastClientH = useRef(0);
   const [away, setAway] = useState(false);
   const [fresh, setFresh] = useState(false);
 
   useEffect(() => {
+    const el = scroll.current;
+    if (el) lastClientH.current = el.clientHeight;
     const toBottom = () => {
       if (stick.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
     };
@@ -72,17 +75,31 @@ function ChatScroll(props: { session: Session }) {
       }
     });
     const onDock = new ResizeObserver(toBottom);
+    // 软键盘升降或横竖屏旋转引起滚动容器高度变化时，保留原有贴底意图而不误判为用户上翻。
+    const onViewport = new ResizeObserver(() => {
+      const box = scroll.current;
+      if (!box) return;
+      lastClientH.current = box.clientHeight;
+      if (stick.current) box.scrollTop = box.scrollHeight;
+    });
     if (flow.current) onFlow.observe(flow.current);
     if (dock.current) onDock.observe(dock.current);
+    if (el) onViewport.observe(el);
     return () => {
       onFlow.disconnect();
       onDock.disconnect();
+      onViewport.disconnect();
     };
   }, []);
 
   const onScroll = () => {
     const el = scroll.current;
     if (!el) return;
+    if (el.clientHeight !== lastClientH.current) {
+      lastClientH.current = el.clientHeight;
+      if (stick.current) el.scrollTop = el.scrollHeight;
+      return;
+    }
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     stick.current = dist < NEAR_BOTTOM;
     if (stick.current) {

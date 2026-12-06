@@ -57,6 +57,20 @@ class AndroidHostBridge(
         }
     }
 
+    @JavascriptInterface
+    fun startKeepAlive(title: String?, text: String?) {
+        KeepAliveService.startOrUpdate(
+            activity,
+            title?.trim().orEmpty(),
+            text?.trim().orEmpty(),
+        )
+    }
+
+    @JavascriptInterface
+    fun stopKeepAlive() {
+        KeepAliveService.stop(activity)
+    }
+
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray) {
         if (requestCode != REQ_CAMERA) return
         val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED

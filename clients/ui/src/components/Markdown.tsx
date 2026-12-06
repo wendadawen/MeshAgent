@@ -58,6 +58,11 @@ const COMPONENTS: Components = {
   pre: ({ node, children }) => (
     <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>
   ),
+  table: ({ children }) => (
+    <div className={styles.tableWrap}>
+      <table>{children}</table>
+    </div>
+  ),
   a: ({ href, children }) => (
     <a href={href} target="_blank" rel="noreferrer">
       {children}

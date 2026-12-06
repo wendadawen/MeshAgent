@@ -1,6 +1,6 @@
 // 设置页通用排版：分组标题、卡片、行、空状态行。
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import styles from "./Settings.module.css";
 
@@ -22,18 +22,6 @@ export function Card(props: { children: ReactNode }) {
   return <div className={styles.card}>{props.children}</div>;
 }
 
-/** 说明文字默认收起：悬停或聚焦 ⓘ 时才显示。 */
-function Hint(props: { text: string }) {
-  return (
-    <span className={styles.hint} tabIndex={0} aria-label={props.text}>
-      <Icon name="info" size={13} />
-      <span className={styles.tip} role="tooltip">
-        {props.text}
-      </span>
-    </span>
-  );
-}
-
 export function Row(props: {
   label: ReactNode;
   sub?: ReactNode;
@@ -43,17 +31,29 @@ export function Row(props: {
   onClick?: () => void;
   children?: ReactNode;
 }) {
+  const [hintOpen, setHintOpen] = useState(false);
   const body = (
     <>
       {props.icon}
       <div className={styles.rowText}>
         <b>
           {props.label}
-          {props.hint ? <Hint text={props.hint} /> : null}
+          {props.hint && !props.onClick ? (
+            <button
+              type="button"
+              className={hintOpen ? `${styles.hint} ${styles.hintOn}` : styles.hint}
+              aria-label="查看说明"
+              aria-expanded={hintOpen}
+              onClick={() => setHintOpen((v) => !v)}
+            >
+              <Icon name="info" size={13} />
+            </button>
+          ) : null}
         </b>
         {props.sub ? (
           <small className={props.mono ? styles.mono : undefined}>{props.sub}</small>
         ) : null}
+        {props.hint && hintOpen ? <p className={styles.hintNote}>{props.hint}</p> : null}
       </div>
       {props.children}
     </>
