@@ -207,11 +207,18 @@ export function createMockBridge(): ClientBridge {
       case "get_session": {
         const s = find(command.session_id);
         if (!s) return { type: "ok" };
-        const events = history.filter((e) => e.session_id === s.id);
+        const before = command.before_seq;
+        const limit = command.limit ?? 300;
+        const matched = history.filter(
+          (e) => e.session_id === s.id && (before === null || e.seq < before),
+        );
+        const hasMore = matched.length > limit;
+        const events = hasMore ? matched.slice(-limit) : matched;
         return {
           type: "session_detail",
           session: { ...s },
           events,
+          has_more: hasMore,
           queue: [...(queues.get(s.id) ?? [])],
           pending_approvals: [],
           pending_questions: [],

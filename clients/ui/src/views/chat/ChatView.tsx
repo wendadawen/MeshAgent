@@ -1,6 +1,6 @@
 // 对话页：顶栏 + 消息流 + 底部悬浮输入舱；不在底部时显示「回到底部 / 新消息」胶囊。
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { ensureLoaded } from "../../state/actions";
@@ -58,16 +58,49 @@ function ChatScroll(props: { session: Session }) {
   const dock = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const lastClientH = useRef(0);
+  const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
+  const prevFirstSeq = useRef<number | null>(firstSeq);
+  const prevScrollH = useRef(0);
+  const prepending = useRef(false);
   const [away, setAway] = useState(false);
   const [fresh, setFresh] = useState(false);
 
+  // 向前翻页插入更早消息时，按高度增量同步补偿 scrollTop，保持当前阅读位置不跳动。
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    const prev = prevFirstSeq.current;
+    prevFirstSeq.current = firstSeq;
+    if (!el) return;
+    if (firstSeq !== null && prev !== null && firstSeq < prev && prevScrollH.current > 0) {
+      const delta = el.scrollHeight - prevScrollH.current;
+      if (delta > 0) {
+        prepending.current = true;
+        el.scrollTop += delta;
+      }
+    }
+    prevScrollH.current = el.scrollHeight;
+  }, [firstSeq]);
+
   useEffect(() => {
     const el = scroll.current;
-    if (el) lastClientH.current = el.clientHeight;
+    if (el) {
+      lastClientH.current = el.clientHeight;
+      prevScrollH.current = el.scrollHeight;
+    }
     const toBottom = () => {
-      if (stick.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+      if (stick.current && scroll.current) {
+        scroll.current.scrollTop = scroll.current.scrollHeight;
+        prevScrollH.current = scroll.current.scrollHeight;
+      }
     };
     const onFlow = new ResizeObserver(() => {
+      const box = scroll.current;
+      if (prepending.current) {
+        prepending.current = false;
+        if (box) prevScrollH.current = box.scrollHeight;
+        return;
+      }
+      if (box) prevScrollH.current = box.scrollHeight;
       if (stick.current) toBottom();
       else {
         setAway(true);

@@ -289,7 +289,7 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
     );
 
     let detail = manager
-        .get_session_detail(&no_proj.id)
+        .get_session_detail(&no_proj.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(detail.session.status, SessionStatus::Idle);
@@ -406,7 +406,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         .await
         .map_err(|err| err.to_string())?;
     let detail = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert!(detail.queue.is_empty());
@@ -435,7 +435,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         vec!["block".to_owned(), "now".to_owned(), "later".to_owned()]
     );
     let detail = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert!(detail.queue.is_empty());

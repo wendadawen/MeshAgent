@@ -253,17 +253,41 @@ impl Store for SqliteStore {
         session_id: &str,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let rows: Vec<EventRow> = sqlx::query_as(
-            "SELECT seq, ts, session_id, payload_json FROM ( \
-                SELECT seq, ts, session_id, payload_json FROM events \
-                WHERE session_id = ? ORDER BY seq DESC LIMIT ? \
-             ) ORDER BY seq ASC",
-        )
-        .bind(session_id)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(query_err)?;
+        self.list_session_events_before(session_id, None, limit)
+            .await
+    }
+
+    async fn list_session_events_before(
+        &self,
+        session_id: &str,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let rows: Vec<EventRow> = match before_seq {
+            Some(cursor) => sqlx::query_as(
+                "SELECT seq, ts, session_id, payload_json FROM ( \
+                    SELECT seq, ts, session_id, payload_json FROM events \
+                    WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ? \
+                 ) ORDER BY seq ASC",
+            )
+            .bind(session_id)
+            .bind(as_i64(cursor, "before_seq")?)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(query_err)?,
+            None => sqlx::query_as(
+                "SELECT seq, ts, session_id, payload_json FROM ( \
+                    SELECT seq, ts, session_id, payload_json FROM events \
+                    WHERE session_id = ? ORDER BY seq DESC LIMIT ? \
+                 ) ORDER BY seq ASC",
+            )
+            .bind(session_id)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(query_err)?,
+        };
         rows.into_iter().map(EventRow::into_envelope).collect()
     }
 

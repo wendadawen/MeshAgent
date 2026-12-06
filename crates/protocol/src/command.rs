@@ -125,8 +125,15 @@ pub enum Command {
         #[serde(default)]
         thinking: bool,
     },
-    /// 获取单个会话完整详情（元数据、历史事件流、排队消息、待审批与待回答提问）。
-    GetSession { session_id: String },
+    /// 获取单个会话详情与分段历史事件流（`before_seq` 为空取最新一段，`limit` 控制每页事件上限）。
+    GetSession {
+        session_id: String,
+        #[serde(default)]
+        #[ts(type = "number | null")]
+        before_seq: Option<u64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// 发送消息；`steer = true` 表示若当前正在执行则中断并立刻纠偏，否则排入队列。
     SendMessage {
         session_id: String,
@@ -247,6 +254,9 @@ pub enum Reply {
     SessionDetail {
         session: Box<Session>,
         events: Vec<EventEnvelope>,
+        /// 是否还有更早的历史事件可继续向前翻页。
+        #[serde(default)]
+        has_more: bool,
         queue: Vec<QueuedMessage>,
         pending_approvals: Vec<ApprovalRequest>,
         #[serde(default)]

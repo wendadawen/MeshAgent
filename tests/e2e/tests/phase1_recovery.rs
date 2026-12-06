@@ -27,6 +27,8 @@ async fn finish_turn1(
             "e2e-admin",
             Command::GetSession {
                 session_id: session_id.clone(),
+                before_seq: None,
+                limit: None,
             },
         )
         .await?,
@@ -69,6 +71,8 @@ async fn verify_turn2(
             "e2e-resume",
             Command::GetSession {
                 session_id: session_id.to_owned(),
+                before_seq: None,
+                limit: None,
             },
         )
         .await?,
@@ -110,6 +114,8 @@ async fn verify_turn2(
             "e2e-resume",
             Command::GetSession {
                 session_id: session_id.to_owned(),
+                before_seq: None,
+                limit: None,
             },
         )
         .await?,

@@ -23,6 +23,7 @@ pub(super) const SCHEMA: &[&str] = &[
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, payload_json TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq)",
     "CREATE TABLE IF NOT EXISTS links (\
         id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \

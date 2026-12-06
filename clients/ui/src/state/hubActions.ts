@@ -394,7 +394,12 @@ export async function loadPending(): Promise<PendingItem[]> {
     .sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
   const out: PendingItem[] = [];
   for (const session of waiting) {
-    const reply = await invoke({ type: "get_session", session_id: session.id });
+    const reply = await invoke({
+      type: "get_session",
+      session_id: session.id,
+      before_seq: null,
+      limit: 1,
+    });
     if (reply.type !== "session_detail") continue;
     for (const a of reply.pending_approvals) {
       out.push({

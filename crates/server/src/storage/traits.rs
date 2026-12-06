@@ -56,10 +56,17 @@ pub trait Store: Send + Sync {
         since_seq: u64,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
-    /// 查询单个会话的历史事件流。
+    /// 查询单个会话最新的历史事件流。
     async fn list_session_events(
         &self,
         session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 按游标向前分页查询单个会话的历史事件流（`before_seq = None` 取最新，返回升序结果）。
+    async fn list_session_events_before(
+        &self,
+        session_id: &str,
+        before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 获取当前最新事件序号（空库返回 0）。

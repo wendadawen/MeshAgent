@@ -11,7 +11,7 @@ import { invoke } from "./connection";
 import { fail, reportError, unexpected } from "./errors";
 import { usePrefs } from "./prefs";
 import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
-import { EMPTY_TIMELINE, appendLocal, foldEvents } from "./timeline";
+import { EMPTY_TIMELINE, appendLocal, foldEvents, prependOlderEvents } from "./timeline";
 import type { Entry, QueuedMessage, SlashCommand } from "./types";
 
 async function run(task: () => Promise<unknown>) {
@@ -48,7 +48,7 @@ export function selectSession(sessionId: string) {
   void ensureLoaded(sessionId);
 }
 
-/** 首次打开会话时拉取历史；加载期间到达的实时事件先缓存再补上，切 Hub 后丢弃过时回包。 */
+/** 首次打开会话时拉取最新一段历史；加载期间到达的实时事件先缓存再补上，切 Hub 后丢弃过时回包。 */
 export async function ensureLoaded(sessionId: string) {
   const targetHubId = useMesh.getState().hubId;
   if (!targetHubId || useMesh.getState().timelines[sessionId] || loadingBuffers.has(sessionId)) {
@@ -56,11 +56,17 @@ export async function ensureLoaded(sessionId: string) {
   }
   loadingBuffers.set(sessionId, []);
   try {
-    const detail = await invoke({ type: "get_session", session_id: sessionId });
+    const detail = await invoke({
+      type: "get_session",
+      session_id: sessionId,
+      before_seq: null,
+      limit: null,
+    });
     if (useMesh.getState().hubId !== targetHubId) return;
     if (detail.type !== "session_detail") return;
     const buffered = loadingBuffers.get(sessionId) ?? [];
-    const timeline = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
+    const folded = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
+    const timeline = { ...folded, hasMore: detail.has_more, loadingMore: false };
     useMesh.setState((s) => ({
       timelines: { ...s.timelines, [sessionId]: timeline },
       queues: { ...s.queues, [sessionId]: detail.queue },
@@ -69,6 +75,57 @@ export async function ensureLoaded(sessionId: string) {
     if (useMesh.getState().hubId === targetHubId) reportError(err);
   } finally {
     if (useMesh.getState().hubId === targetHubId) loadingBuffers.delete(sessionId);
+  }
+}
+
+/** 按当前最早事件序号向前翻页加载更早消息（防并发重复请求与切 Hub 串台）。 */
+export async function loadEarlier(sessionId: string) {
+  const state = useMesh.getState();
+  const targetHubId = state.hubId;
+  const current = state.timelines[sessionId];
+  if (
+    !targetHubId ||
+    !current ||
+    !current.hasMore ||
+    current.loadingMore ||
+    current.firstSeq === null
+  ) {
+    return;
+  }
+  const beforeSeq = current.firstSeq;
+  useMesh.setState((s) => {
+    const tl = s.timelines[sessionId];
+    return tl ? { timelines: { ...s.timelines, [sessionId]: { ...tl, loadingMore: true } } } : s;
+  });
+  try {
+    const detail = await invoke({
+      type: "get_session",
+      session_id: sessionId,
+      before_seq: beforeSeq,
+      limit: null,
+    });
+    if (useMesh.getState().hubId !== targetHubId) return;
+    if (detail.type !== "session_detail") return;
+    useMesh.setState((s) => {
+      const latest = s.timelines[sessionId];
+      if (!latest || latest.firstSeq !== beforeSeq) return s;
+      return {
+        timelines: {
+          ...s.timelines,
+          [sessionId]: prependOlderEvents(detail.events, detail.has_more, latest),
+        },
+      };
+    });
+  } catch (err) {
+    if (useMesh.getState().hubId === targetHubId) {
+      useMesh.setState((s) => {
+        const latest = s.timelines[sessionId];
+        return latest
+          ? { timelines: { ...s.timelines, [sessionId]: { ...latest, loadingMore: false } } }
+          : s;
+      });
+      reportError(err);
+    }
   }
 }
 

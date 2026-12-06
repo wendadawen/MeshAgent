@@ -56,7 +56,7 @@ async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
     })
     .await?;
     let detail = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(detail.queue.len(), 1);
@@ -79,7 +79,7 @@ async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
     })
     .await?;
     let pending = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(pending.session.status, SessionStatus::WaitingApproval);
@@ -93,7 +93,7 @@ async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
     })
     .await?;
     let done = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(done.session.status, SessionStatus::Idle);
@@ -131,7 +131,7 @@ async fn compact_runs_lifecycle_and_rejects_busy() -> Result<(), String> {
     })
     .await?;
     let detail = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(detail.session.status, SessionStatus::Idle);
@@ -260,7 +260,7 @@ async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result
     })
     .await?;
     let before = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert!(before.session.external_id.is_some());
@@ -274,7 +274,7 @@ async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result
     assert!(manager.driver_of(&session.id).await.is_none());
 
     let after = manager
-        .get_session_detail(&session.id)
+        .get_session_detail(&session.id, None, None)
         .await
         .map_err(|err| err.to_string())?;
     assert!(
@@ -299,6 +299,74 @@ async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result
     })
     .await?;
     assert!(manager.clear_session(&session.id).await.is_err());
+
+    manager.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_session_detail_paginates_on_turn_boundaries() -> Result<(), String> {
+    let Harness { manager, dir, .. } = harness().await?;
+    let mut rx = manager.subscribe();
+    let session = manager
+        .create_session(
+            ProviderKind::Mock,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(dir.to_string_lossy().into_owned()),
+            Some("分页测试".into()),
+            Some(PermissionMode::Auto),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+
+    for prompt in ["第一轮", "第二轮", "第三轮"] {
+        manager
+            .send_message(&session.id, prompt, Vec::new(), false)
+            .await
+            .map_err(|err| err.to_string())?;
+        wait_event(&mut rx, |event| matches!(event, Event::TurnFinished { .. })).await?;
+    }
+
+    let full = manager
+        .get_session_detail(&session.id, None, Some(200))
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(!full.has_more);
+    assert!(full.events.len() >= 9);
+
+    let latest = manager
+        .get_session_detail(&session.id, None, Some(5))
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(latest.has_more);
+    assert!(matches!(
+        latest.events.first().map(|e| &e.event),
+        Some(Event::UserMessage { .. } | Event::TurnStarted { .. })
+    ));
+
+    let mut collected = latest.events.clone();
+    let mut cursor = latest.events.first().map(|e| e.seq);
+    let mut has_more = latest.has_more;
+    while has_more {
+        let page = manager
+            .get_session_detail(&session.id, cursor, Some(5))
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(!page.events.is_empty());
+        let mut next = page.events;
+        next.extend(collected);
+        collected = next;
+        cursor = collected.first().map(|e| e.seq);
+        has_more = page.has_more;
+    }
+    let collected_seqs: Vec<u64> = collected.iter().map(|e| e.seq).collect();
+    let full_seqs: Vec<u64> = full.events.iter().map(|e| e.seq).collect();
+    assert_eq!(collected_seqs, full_seqs);
 
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&dir).await;

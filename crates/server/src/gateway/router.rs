@@ -195,18 +195,25 @@ pub(crate) async fn dispatch(
             Ok(session) => ok(Reply::Session(Box::new(session))),
             Err(error) => fail(error),
         },
-        Command::GetSession { session_id } => {
-            match state.sessions.get_session_detail(&session_id).await {
-                Ok(detail) => ok(Reply::SessionDetail {
-                    session: Box::new(detail.session),
-                    events: detail.events,
-                    queue: detail.queue,
-                    pending_approvals: detail.pending_approvals,
-                    pending_questions: detail.pending_questions,
-                }),
-                Err(error) => fail(error),
-            }
-        }
+        Command::GetSession {
+            session_id,
+            before_seq,
+            limit,
+        } => match state
+            .sessions
+            .get_session_detail(&session_id, before_seq, limit)
+            .await
+        {
+            Ok(detail) => ok(Reply::SessionDetail {
+                session: Box::new(detail.session),
+                events: detail.events,
+                has_more: detail.has_more,
+                queue: detail.queue,
+                pending_approvals: detail.pending_approvals,
+                pending_questions: detail.pending_questions,
+            }),
+            Err(error) => fail(error),
+        },
         Command::SendMessage {
             session_id,
             text,
