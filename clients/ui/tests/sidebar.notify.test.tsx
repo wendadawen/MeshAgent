@@ -9,6 +9,7 @@ import { alertError, fail } from "../src/state/errors";
 import { announceAlerts } from "../src/state/notify";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
+import { TopBar } from "../src/views/chat/TopBar";
 import { AddHubDialog } from "../src/views/dialogs/RosterDialogs";
 import { SessionList } from "../src/views/sidebar/SessionList";
 
@@ -29,6 +30,7 @@ function makeSession(overrides: Partial<Session> & { id: string; title: string }
     roster_row_id: null,
     roster: { rows: [], silent_wake_minutes: 5 },
     archived: false,
+    unread: false,
     pinned_at: null,
     context_used: 0,
     context_limit: 0,
@@ -45,8 +47,8 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       sessions: [],
       activeId: null,
       mode: "chat",
-      unread: {},
       runStartedAt: {},
+      quotas: [],
       toasts: [],
     });
   });
@@ -98,10 +100,9 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
 
   it("运行中与已完成未读分别使用旋转环与绿色对勾，形态和颜色双重区隔", () => {
     const runningS = makeSession({ id: "s-run", title: "运行中任务", status: "running" });
-    const doneUnread = makeSession({ id: "s-done", title: "已完成未读" });
+    const doneUnread = makeSession({ id: "s-done", title: "已完成未读", unread: true });
     useMesh.setState({
       sessions: [runningS, doneUnread],
-      unread: { "s-done": true },
       runStartedAt: { "s-run": Date.now() - 8000 },
     });
     const statusView = render(<SessionList query="" narrow={false} />);
@@ -114,6 +115,33 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       "已完成（未读）",
     );
     statusView.unmount();
+  });
+
+  it("项目分组归档需二次确认，仅归档该分组内未置顶会话且不误伤置顶会话", async () => {
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const pinnedSameDir = makeSession({ id: "p1", title: "置顶保留", cwd: "/tmp", pinned_at: 100 });
+    const g1 = makeSession({ id: "g1", title: "临时会话 1", cwd: "/tmp" });
+    const g2 = makeSession({ id: "g2", title: "临时会话 2", cwd: "/tmp" });
+    useMesh.setState({ sessions: [pinnedSameDir, g1, g2] });
+
+    const view = render(<SessionList query="" narrow={false} />);
+    const archBtn = view.container.querySelector('button[title="归档「tmp」全部 2 个会话"]');
+    expect(archBtn).not.toBeNull();
+    // 第一次点击进入二次确认态，不立即归档
+    if (archBtn) fireEvent.click(archBtn);
+    expect(archiveSpy).not.toHaveBeenCalled();
+
+    const confirmBtn = Array.from(view.container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "确认(2)",
+    );
+    expect(confirmBtn).toBeDefined();
+    if (confirmBtn) fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(archiveSpy).toHaveBeenCalledTimes(2);
+      expect(archiveSpy).toHaveBeenCalledWith("g1", true);
+      expect(archiveSpy).toHaveBeenCalledWith("g2", true);
+      expect(archiveSpy).not.toHaveBeenCalledWith("p1", true);
+    });
   });
 
   it("T2 通知仅走系统原生通知，不再在应用内重复弹出黑底 Toast", () => {
@@ -155,5 +183,87 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(dlg.container.querySelector('[role="alert"]')?.textContent).toBe("请输入配对码");
     expect(useMesh.getState().toasts).toHaveLength(0);
     dlg.unmount();
+  });
+
+  it("TopBar 展示当前厂商最紧迫剩余额度胶囊并可原地弹出全厂商额度卡片", () => {
+    const cur = makeSession({ id: "s-top", title: "开发中", provider: "agy" });
+    const future = Date.now() + 2 * 3_600_000;
+    useMesh.setState({
+      sessions: [cur],
+      activeId: cur.id,
+      quotas: [
+        {
+          provider: "codex",
+          logged_in: true,
+          plan_label: "Plus",
+          buckets: [
+            {
+              label: "Codex · 5 小时",
+              source: "official",
+              remaining_percent: 62,
+              resets_at: future,
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              has_token_usage: false,
+              turns: 0,
+              cost_usd_micros: 0,
+            },
+          ],
+        },
+        {
+          provider: "agy",
+          logged_in: true,
+          plan_label: "Antigravity",
+          buckets: [
+            {
+              label: "Gemini · 5 小时",
+              source: "official",
+              remaining_percent: 84,
+              resets_at: future,
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              has_token_usage: false,
+              turns: 0,
+              cost_usd_micros: 0,
+            },
+            {
+              label: "Claude · 5 小时",
+              source: "official",
+              remaining_percent: 18,
+              resets_at: future,
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              has_token_usage: false,
+              turns: 0,
+              cost_usd_micros: 0,
+            },
+          ],
+        },
+      ],
+    });
+    const view = render(<TopBar session={cur} narrow={false} collapsed={false} onExpand={() => {}} />);
+    const quotaBtn = Array.from(view.container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("18%"),
+    );
+    expect(quotaBtn).toBeDefined();
+    if (quotaBtn) fireEvent.click(quotaBtn);
+    expect(document.body.textContent).toContain("实时额度");
+    expect(document.body.textContent).toContain("Codex · 5 小时");
+    expect(document.body.textContent).toContain("剩余 62%");
+
+    const fullBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("查看完整用量统计"),
+    );
+    expect(fullBtn).toBeDefined();
+    if (fullBtn) fireEvent.click(fullBtn);
+    expect(useMesh.getState().mode).toBe("settings");
+    expect(useMesh.getState().settingsPage).toBe("usage");
+    view.unmount();
   });
 });

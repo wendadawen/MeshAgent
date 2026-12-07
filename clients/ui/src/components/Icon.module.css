@@ -22,6 +22,16 @@
   }
 }
 
+.vendorGlyph {
+  display: block;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .vendor {
   display: grid;
   place-items: center;
@@ -30,24 +40,24 @@
 }
 
 .mark {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--vc) 12%, transparent);
+  background: color-mix(in srgb, var(--vc) 14%, transparent);
 }
 
 .small {
   width: 26px;
   height: 26px;
   border-radius: 7px;
-  background: color-mix(in srgb, var(--vc) 11%, transparent);
+  background: color-mix(in srgb, var(--vc) 14%, transparent);
 }
 
 .tile {
   width: 34px;
   height: 34px;
   border-radius: 9px;
-  background: color-mix(in srgb, var(--vc) 11%, transparent);
+  background: color-mix(in srgb, var(--vc) 14%, transparent);
 }
 
 .hero {

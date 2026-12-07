@@ -18,19 +18,25 @@ export function Icon(props: { name: IconName; size?: number; spin?: boolean; cla
   );
 }
 
-/** 不带底色的厂商图形，颜色跟随父元素文字色。 */
+/** 不带底色的厂商图形，按比例加粗描边以确保各尺寸均饱满清晰。 */
 export function VendorGlyph(props: { kind: ProviderKind; size?: number }) {
-  const size = props.size ?? 13;
+  const size = props.size ?? 14;
   return (
-    <svg className={styles.ico} viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+    <svg
+      className={styles.vendorGlyph}
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      aria-hidden="true"
+    >
       {VENDOR_GLYPHS[props.kind]}
     </svg>
   );
 }
 
-const MARK_GLYPH = { mark: 10, small: 13, tile: 18, hero: 24 } as const;
+const MARK_GLYPH = { mark: 13, small: 18, tile: 23, hero: 34 } as const;
 
-/** 厂商色标识：mark 16px 小标、small 26px 图块、tile 34px 图块、hero 52px 空态图块。 */
+/** 厂商色标识：mark 18px 小标、small 26px 图块、tile 34px 图块、hero 52px 空态图块。 */
 export function VendorMark(props: {
   kind: ProviderKind;
   size?: keyof typeof MARK_GLYPH;

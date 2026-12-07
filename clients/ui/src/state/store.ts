@@ -56,7 +56,6 @@ export interface MeshState {
   mode: "chat" | "settings";
   settingsPage: string | null;
   narrowView: NarrowView;
-  unread: Record<string, true>;
   queues: Record<string, QueuedMessage[]>;
   runStartedAt: Record<string, number>;
   /** 只为打开过的会话维护时间线。 */
@@ -100,7 +99,6 @@ export const useMesh = create<MeshState>()(() => ({
   mode: "chat",
   settingsPage: null,
   narrowView: "list",
-  unread: {},
   queues: {},
   runStartedAt: {},
   timelines: {},
@@ -150,12 +148,25 @@ function upsert(list: Session[], session: Session): Session[] {
 /** 正在加载历史的会话：先缓存期间到达的实时事件，历史到齐后再补上。 */
 export const loadingBuffers = new Map<string, EventEnvelope[]>();
 
+/** 判断本设备当前是否正在前台直视指定会话（窄屏处于列表页或窗口隐藏时均不算正在查看）。 */
+export function isViewingSession(
+  s: Pick<MeshState, "activeId" | "mode" | "narrowView">,
+  sid: string,
+): boolean {
+  if (s.mode !== "chat" || s.activeId !== sid) return false;
+  if (typeof document !== "undefined" && document.hidden) return false;
+  if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 959px)").matches) {
+    return s.narrowView === "chat";
+  }
+  return true;
+}
+
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
   const alerts: Alert[] = [];
   if (batch.length === 0) return alerts;
   useMesh.setState((s) => {
-    let { sessions, unread, queues, runStartedAt, timelines, lastSeq, pendingVersion } = s;
+    let { sessions, queues, runStartedAt, timelines, lastSeq, pendingVersion } = s;
     for (const env of batch) {
       lastSeq = Math.max(lastSeq, env.seq);
       const ev = env.event;
@@ -165,7 +176,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       loadingBuffers.get(sid)?.push(env);
       const tl = timelines[sid];
       if (tl) timelines = { ...timelines, [sid]: applyEvent(tl, env) };
-      const away = sid !== s.activeId || s.mode !== "chat";
+      const away = !isViewingSession(s, sid);
       const title = titleOf(sessions.find((x) => x.id === sid));
       if (ev.type === "queue_updated") {
         queues = { ...queues, [sid]: ev.queue };
@@ -180,7 +191,6 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         runStartedAt = rest;
         pendingVersion += 1;
         if (!ev.interrupted) {
-          if (away) unread = { ...unread, [sid]: true };
           alerts.push({ title, kind: ev.ok ? "done" : "failed", error: ev.error, away });
         }
       } else if (ev.type === "approval_requested") {
@@ -205,7 +215,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         });
       }
     }
-    return { sessions, unread, queues, runStartedAt, timelines, lastSeq, pendingVersion };
+    return { sessions, queues, runStartedAt, timelines, lastSeq, pendingVersion };
   });
   return alerts;
 }

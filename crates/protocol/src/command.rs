@@ -192,6 +192,8 @@ pub enum Command {
     ArchiveSession { session_id: String, archived: bool },
     /// 置顶或取消置顶顶层会话（在 Hub 持久化并实时同步至全部已连接端）。
     PinSession { session_id: String, pinned: bool },
+    /// 将会话标记为已读（在 Hub 持久化并实时广播至全部已连接端，同步消除未读完成勾）。
+    MarkSessionRead { session_id: String },
     /// 触发上下文压缩（`/compact`）。
     CompactSession { session_id: String },
     /// 清空当前会话上下文并重置底层续聊状态（`/clear`，历史记录仍在 SQLite 保留）。

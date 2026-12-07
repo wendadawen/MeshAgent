@@ -49,6 +49,10 @@ roster_row_id: string | null,
  */
 roster: SessionRoster, archived: boolean, 
 /**
+ * 会话最新完成回复是否尚未被任意已连接端阅读（在 Hub 持久化并实时同步）。
+ */
+unread: boolean, 
+/**
  * 会话置顶时间戳（毫秒）；非空表示已置顶，并按此值倒序排列实现跨端同步置顶。
  */
 pinned_at: number | null, 

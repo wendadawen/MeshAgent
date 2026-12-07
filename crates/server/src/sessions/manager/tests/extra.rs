@@ -508,6 +508,33 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
         .map_err(|err| err.to_string())?;
     assert!(unpinned.pinned_at.is_none());
 
+    // 完成一轮对话自动置 unread=true，跨端 mark_session_read 消除未读且不改 updated_at
+    manager
+        .send_message(&session.id, "测一下已读同步", Vec::new(), false)
+        .await
+        .map_err(|err| err.to_string())?;
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let after_turn = manager
+        .get_session_detail(&session.id, None, None)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(after_turn.session.unread);
+    let finished_at = after_turn.session.updated_at;
+
+    let read = manager
+        .mark_session_read(&session.id)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(!read.unread);
+    assert_eq!(read.updated_at, finished_at);
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::SessionUpdated { session: s } if s.id == session.id && !s.unread)
+    })
+    .await?;
+
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())

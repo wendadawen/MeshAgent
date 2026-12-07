@@ -38,6 +38,7 @@ function makeSession(id: string, title: string, provider: Session["provider"] = 
     roster_row_id: null,
     roster: { rows: [], silent_wake_minutes: 5 },
     archived: false,
+    unread: false,
     pinned_at: null,
     context_used: 120_000,
     context_limit: 1_048_576,

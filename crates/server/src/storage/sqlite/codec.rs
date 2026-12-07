@@ -14,7 +14,7 @@ pub(super) const SCHEMA: &[&str] = &[
         id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
         model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
         status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
-        archived INTEGER NOT NULL, pinned_at INTEGER, context_used INTEGER, \
+        archived INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, context_used INTEGER, \
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
@@ -34,13 +34,13 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, cwd, permission, \
-    status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, pinned_at, \
+    status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, unread, pinned_at, \
     context_used, context_limit, created_at, updated_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, cwd, \
     permission, status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, \
-    archived, pinned_at, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    archived, unread, pinned_at, context_used, context_limit, created_at, updated_at) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, cwd = excluded.cwd, \
@@ -49,7 +49,7 @@ pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, pr
     parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
     worktree_base_branch = excluded.worktree_base_branch, \
     roster_row_id = excluded.roster_row_id, roster_json = excluded.roster_json, archived = excluded.archived, \
-    pinned_at = excluded.pinned_at, \
+    unread = excluded.unread, pinned_at = excluded.pinned_at, \
     context_used = excluded.context_used, context_limit = excluded.context_limit, \
     created_at = excluded.created_at, updated_at = excluded.updated_at";
 
@@ -72,6 +72,7 @@ pub(super) struct SessionRow {
     roster_row_id: Option<String>,
     roster_json: Option<String>,
     archived: i64,
+    unread: i64,
     pinned_at: Option<i64>,
     context_used: Option<i64>,
     context_limit: i64,
@@ -191,6 +192,7 @@ impl SessionRow {
             roster_row_id: self.roster_row_id,
             roster,
             archived: self.archived != 0,
+            unread: self.unread != 0,
             pinned_at: self.pinned_at,
             context_used: opt_u64(self.context_used, "context_used")?,
             context_limit: as_u64(self.context_limit, "context_limit")?,

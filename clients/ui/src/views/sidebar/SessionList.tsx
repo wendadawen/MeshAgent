@@ -2,12 +2,13 @@
 
 import { useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton, StatusDot } from "../../components/controls";
+import { Button, IconButton, StatusDot } from "../../components/controls";
 import { archive, pin, selectSession } from "../../state/actions";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { openDialog } from "../../state/ui";
+import { useConfirmAction } from "../hooks";
 import { SessionRow } from "./SessionRow";
 import styles from "./Sidebar.module.css";
 
@@ -41,11 +42,15 @@ function groupByDir(list: Session[]): Group[] {
 export function SessionList(props: { query: string; narrow: boolean }) {
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
-  const unread = useMesh((s) => s.unread);
   const runStartedAt = useMesh((s) => s.runStartedAt);
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [kidsClosed, setKidsClosed] = useState<Record<string, boolean>>({});
+  const { armed, trigger } = useConfirmAction();
+
+  const archiveGroup = (group: Group) => {
+    void Promise.allSettled(group.sessions.map((s) => archive(s.id, true)));
+  };
 
   const kidsOf = (id: string) => sessions.filter((s) => s.parent_id === id && !s.archived);
   const busy = (s: Session) => s.status === "running" || s.status === "waiting_approval";
@@ -55,7 +60,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
     const open = !kidsClosed[s.id];
     const rowProps = {
       active: !props.narrow && s.id === activeId,
-      unread: Boolean(unread[s.id]),
+      unread: s.unread,
       pinned: s.pinned_at !== null,
       runStartedAt: runStartedAt[s.id] ?? null,
       onSelect: () => selectSession(s.id),
@@ -83,7 +88,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
                 kid
                 {...rowProps}
                 active={!props.narrow && k.id === activeId}
-                unread={Boolean(unread[k.id])}
+                unread={k.unread}
                 runStartedAt={runStartedAt[k.id] ?? null}
                 onSelect={() => selectSession(k.id)}
               />
@@ -142,17 +147,34 @@ export function SessionList(props: { query: string; narrow: boolean }) {
               <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
               <span className={styles.groupName}>{g.name}</span>
               {waiting ? <StatusDot tone="waiting" /> : null}
-              <IconButton
-                size="row"
-                className={styles.groupAdd}
-                title="新建会话"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openDialog({ kind: "new", dir: g.dir, noDir: g.dir === null });
-                }}
-              >
-                <Icon name="plus" size={15} />
-              </IconButton>
+              <span className={styles.groupActs} onClick={(e) => e.stopPropagation()}>
+                {armed === g.key ? (
+                  <Button
+                    size="xs"
+                    variant="danger"
+                    onClick={() => trigger(g.key, () => archiveGroup(g))}
+                  >
+                    确认({g.sessions.length})
+                  </Button>
+                ) : (
+                  <IconButton
+                    size="row"
+                    className={styles.groupAct}
+                    title={`归档「${g.name}」全部 ${g.sessions.length} 个会话`}
+                    onClick={() => trigger(g.key, () => archiveGroup(g))}
+                  >
+                    <Icon name="archive" size={14} />
+                  </IconButton>
+                )}
+                <IconButton
+                  size="row"
+                  className={styles.groupAct}
+                  title="新建会话"
+                  onClick={() => openDialog({ kind: "new", dir: g.dir, noDir: g.dir === null })}
+                >
+                  <Icon name="plus" size={15} />
+                </IconButton>
+              </span>
             </div>
             {isClosed ? null : (
               <>

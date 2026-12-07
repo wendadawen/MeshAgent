@@ -20,6 +20,7 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         roster_row_id: None,
         roster: mesh_protocol::SessionRoster::default(),
         archived,
+        unread: false,
         pinned_at: None,
         context_used: Some(12),
         context_limit: 0,
@@ -295,6 +296,7 @@ async fn migrates_legacy_sessions_table_missing_phase4_columns() -> Result<(), S
     let migrated = SqliteStore::open(&dir).await?;
     let mut s = sample_session("legacy-1", "旧库升级", "/tmp", 5, false);
     s.worktree_base_branch = Some("main".into());
+    s.unread = true;
     s.pinned_at = Some(123_456);
     migrated.save_session(&s).await?;
     let loaded = migrated
@@ -302,6 +304,7 @@ async fn migrates_legacy_sessions_table_missing_phase4_columns() -> Result<(), S
         .await?
         .ok_or_else(|| StoreError::NotFound("legacy-1".into()))?;
     assert_eq!(loaded.worktree_base_branch.as_deref(), Some("main"));
+    assert!(loaded.unread);
     assert_eq!(loaded.pinned_at, Some(123_456));
     drop(migrated);
     let _ = tokio::fs::remove_dir_all(&dir).await;

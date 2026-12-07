@@ -132,6 +132,11 @@ impl LiveState {
         } else {
             SessionStatus::Error
         };
+        if ok && !interrupted && !self.session.archived {
+            self.session.unread = true;
+        } else if !ok {
+            self.session.unread = false;
+        }
         let now = now_ms();
         self.session.updated_at = now;
         self.mark_active(now);
@@ -444,6 +449,7 @@ mod tests {
             created_at: 1_000,
             updated_at: 1_000,
             archived: false,
+            unread: false,
             pinned_at: None,
             parent_id: None,
             worktree_base_branch: None,

@@ -189,6 +189,7 @@ async fn reserve_turn(
         state.wait_started_at = None;
         state.wait_accumulated_ms = 0;
         state.session.status = SessionStatus::Running;
+        state.session.unread = false;
         state.session.updated_at = now_ms();
         (driver, turn_id, state.session.clone())
     };

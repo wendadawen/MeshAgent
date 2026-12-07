@@ -81,7 +81,7 @@ export function createMockBridge(): ClientBridge {
     runs.set(sid, run);
     const started = Date.now();
     const turnId = `t${started}`;
-    patch(sid, { status: "running" });
+    patch(sid, { status: "running", unread: false });
     push(sid, { type: "turn_started", turn_id: turnId, kind: "chat" });
     await stream(
       sid,
@@ -169,7 +169,7 @@ export function createMockBridge(): ClientBridge {
         cache_creation_tokens: 0,
       },
     });
-    patch(sid, { status: "idle", context_used: used });
+    patch(sid, { status: "idle", context_used: used, unread: !run.stopped });
     const next = queues.get(sid)?.shift();
     if (next) {
       push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
@@ -341,13 +341,21 @@ export function createMockBridge(): ClientBridge {
         if (command.archived) stop(command.session_id);
         patch(command.session_id, {
           archived: command.archived,
-          ...(command.archived ? { pinned_at: null } : {}),
+          ...(command.archived ? { pinned_at: null, unread: false } : {}),
         });
         return { type: "ok" };
       case "pin_session": {
         const s = find(command.session_id);
         if (s && !s.archived && !s.parent_id) {
           s.pinned_at = command.pinned ? (s.pinned_at ?? Date.now()) : null;
+          push(command.session_id, { type: "session_updated", session: { ...s } });
+        }
+        return { type: "ok" };
+      }
+      case "mark_session_read": {
+        const s = find(command.session_id);
+        if (s && s.unread) {
+          s.unread = false;
           push(command.session_id, { type: "session_updated", session: { ...s } });
         }
         return { type: "ok" };

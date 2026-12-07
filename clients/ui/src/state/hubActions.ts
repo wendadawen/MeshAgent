@@ -139,7 +139,7 @@ export async function updateHubSettings(patch: {
   }
 }
 
-export async function refreshQuotas(provider?: ProviderKind) {
+export async function refreshQuotas(provider?: ProviderKind, silent = false) {
   const epoch = currentHubEpoch();
   try {
     const reply = await invoke({
@@ -148,15 +148,20 @@ export async function refreshQuotas(provider?: ProviderKind) {
     });
     if (isHubEpoch(epoch) && reply.type === "quotas") {
       if (provider) {
-        useMesh.setState((s) => ({
-          quotas: [...s.quotas.filter((q) => q.provider !== provider), ...reply.quotas],
-        }));
+        useMesh.setState((s) => {
+          const next = new Map(reply.quotas.map((q) => [q.provider, q]));
+          const merged = s.quotas.map((q) => next.get(q.provider) ?? q);
+          for (const q of reply.quotas) {
+            if (!merged.some((x) => x.provider === q.provider)) merged.push(q);
+          }
+          return { quotas: merged };
+        });
       } else {
         useMesh.setState({ quotas: reply.quotas });
       }
     }
   } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
+    if (!silent && isHubEpoch(epoch)) reportError(err);
   }
 }
 

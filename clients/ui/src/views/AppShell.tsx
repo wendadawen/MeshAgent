@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Lightbox, Toasts } from "../components/overlays";
+import { markSessionRead } from "../state/actions";
 import { registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { SIZE, usePrefs } from "../state/prefs";
@@ -22,6 +23,11 @@ export function AppShell() {
   const narrow = useNarrow();
   const [collapsed, setCollapsed] = useState(false);
   const hubId = useMesh((s) => s.hubId);
+  const activeId = useMesh((s) => s.activeId);
+  const activeUnread = useMesh((s) =>
+    s.activeId ? (s.sessions.find((x) => x.id === s.activeId)?.unread ?? false) : false,
+  );
+  const connected = useMesh((s) => s.connection.state === "connected");
   const mode = useMesh((s) => s.mode);
   const view = useMesh((s) => s.narrowView);
   const dialog = useMesh((s) => s.dialog);
@@ -30,6 +36,18 @@ export function AppShell() {
   const lightbox = useMesh((s) => s.lightbox);
   const setPrefs = usePrefs((s) => s.set);
   const sideCollapsed = !narrow && collapsed;
+
+  useEffect(() => {
+    const syncRead = () => {
+      if (!connected || !activeId || !activeUnread) return;
+      if (mode !== "chat" || (narrow && view !== "chat")) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      void markSessionRead(activeId);
+    };
+    syncRead();
+    document.addEventListener("visibilitychange", syncRead);
+    return () => document.removeEventListener("visibilitychange", syncRead);
+  }, [connected, activeId, activeUnread, mode, narrow, view]);
 
   useEffect(() => {
     return registerBackHandler(() => {

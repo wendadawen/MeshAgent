@@ -218,22 +218,22 @@ export type IconName = keyof typeof ICONS;
 export const VENDOR_GLYPHS: Record<ProviderKind, ReactNode> = {
   cursor: (
     <>
-      <path d="M12 2.8l8 4.6v9.2l-8 4.6-8-4.6V7.4z" />
-      <path d="M4.4 7.6L12 12l7.6-4.4M12 12v8.9" />
+      <path d="M12 2.6l8.1 4.7v9.4L12 21.4l-8.1-4.7V7.3z" />
+      <path d="M4.2 7.4L12 12l7.8-4.6M12 12v9.1" />
     </>
   ),
   agy: (
     <>
-      <path d="M4.5 19L12 4.5 19.5 19" />
-      <path d="M8.2 13.5h7.6" />
+      <path d="M4 19.5L12 4.2l8 15.3" />
+      <path d="M7.6 14.2h8.8" />
     </>
   ),
-  codex: <path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5.5l-3 13" />,
-  claude: <path d="M12 3.5v17M4.6 7.75l14.8 8.5M4.6 16.25l14.8-8.5" />,
+  codex: <path d="M7.2 7.5L2.6 12l4.6 4.5M16.8 7.5L21.4 12l-4.6 4.5M13.6 5.2l-3.2 13.6" />,
+  claude: <path d="M12 3.2v17.6M4.4 7.6l15.2 8.8M4.4 16.4l15.2-8.8" />,
   mock: (
     <>
-      <circle cx="12" cy="12" r="7" />
-      <path d="M9 12h6M12 9v6" />
+      <circle cx="12" cy="12" r="8" />
+      <path d="M8.6 12h6.8M12 8.6v6.8" />
     </>
   ),
 };
