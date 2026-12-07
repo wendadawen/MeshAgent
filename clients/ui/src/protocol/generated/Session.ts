@@ -24,10 +24,6 @@ thinking: boolean,
  */
 cwd: string | null, permission: PermissionMode, status: SessionStatus, 
 /**
- * 绑定的账号 ID（空表示使用本机默认登录态）。
- */
-account_id: string | null, 
-/**
  * 对应底层 CLI 自带的持久化会话 ID（用于休眠唤醒与服务重启无感续聊）。
  */
 external_id: string | null, 

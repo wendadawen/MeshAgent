@@ -25,10 +25,6 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     fn kind(&self) -> ProviderKind;
     /// 探测本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
-    /// 携带指定代理/隔离环境变量探测本机 CLI。
-    async fn probe_with_env(&self, _extra_env: &[(String, String)]) -> ProviderInfo {
-        self.probe().await
-    }
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
     /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时退化为中文摘要提示词。
@@ -73,10 +69,6 @@ impl<A: AcpAdapter> SessionDriver for AcpDriver<A> {
 
     async fn probe(&self) -> ProviderInfo {
         self.adapter.probe().await
-    }
-
-    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
-        self.adapter.probe_with_env(extra_env).await
     }
 
     async fn open(

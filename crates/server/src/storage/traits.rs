@@ -3,9 +3,7 @@
 //! 上层会话与网关模块只依赖本接口读写状态，绝不直接编写 SQL 或触碰数据库文件细节。
 
 use async_trait::async_trait;
-use mesh_protocol::{
-    AccountProfile, Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session,
-};
+use mesh_protocol::{Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session};
 use thiserror::Error;
 
 /// 存储层统一错误。
@@ -99,16 +97,7 @@ pub trait Store: Send + Sync {
     async fn update_link_level(&self, link_id: &str, level: LinkLevel) -> Result<bool, StoreError>;
     async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError>;
 
-    /// 账号配置、私有密钥与外部 MCP 配置。
-    async fn list_accounts(&self) -> Result<Vec<AccountProfile>, StoreError>;
-    async fn save_account(&self, account: &AccountProfile) -> Result<(), StoreError>;
-    async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError>;
-    async fn get_account_secret(&self, account_id: &str) -> Result<Option<String>, StoreError>;
-    async fn set_account_secret(
-        &self,
-        account_id: &str,
-        secret: Option<&str>,
-    ) -> Result<(), StoreError>;
+    /// 外部 MCP 配置。
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError>;
     async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError>;
 }

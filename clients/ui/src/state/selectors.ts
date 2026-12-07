@@ -7,15 +7,7 @@ import { compareSemver } from "./format";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
 import { useUpdater } from "./updater";
-import type {
-  AccountProfile,
-  ModelInfo,
-  ProviderKind,
-  ProxyEntry,
-  QueuedMessage,
-  Session,
-  Timeline,
-} from "./types";
+import type { ModelInfo, ProviderKind, QueuedMessage, Session, Timeline } from "./types";
 
 export interface HubStatus {
   current: HubEntry | undefined;
@@ -111,46 +103,4 @@ export function useQueue(sessionId: string | null): QueuedMessage[] {
 
 export function isBusy(session: Session | null): boolean {
   return session?.status === "running" || session?.status === "waiting_approval";
-}
-
-/** 构造某厂商「本机默认登录」策略记录的约定 ID。 */
-export function defaultAccountId(provider: ProviderKind): string {
-  return `default:${provider}`;
-}
-
-/** 构造代理池条目的完整代理 URL。 */
-export function proxyEntryUrl(entry: ProxyEntry): string {
-  return `${entry.scheme.toLowerCase()}://${entry.endpoint}`;
-}
-
-/** 列出指定厂商下用户创建的自定义隔离账号（不含 default:<provider> 默认策略行）。 */
-export function customAccountsOf(
-  accounts: AccountProfile[],
-  provider: ProviderKind,
-): AccountProfile[] {
-  const defId = defaultAccountId(provider);
-  return accounts.filter((a) => a.provider === provider && a.id !== defId);
-}
-
-/** 查找会话当前绑定的账号展示名（未绑定自定义账号时显示「本机登录」）。 */
-export function useAccountLabel(provider: ProviderKind, accountId: string | null): string {
-  return useMesh((s) => {
-    if (!accountId) return "本机登录";
-    return (
-      s.accounts.find((a) => a.provider === provider && a.id === accountId)?.label ?? "本机登录"
-    );
-  });
-}
-
-/** 查找会话当前生效的代理与防国内直连摘要。 */
-export function useAccountProxySummary(provider: ProviderKind, accountId: string | null): string {
-  return useMesh((s) => {
-    const targetId = accountId ?? defaultAccountId(provider);
-    const profile = s.accounts.find((a) => a.id === targetId);
-    if (!profile) return "直连";
-    const proxyName = profile.proxy_url
-      ? (s.proxies.find((p) => proxyEntryUrl(p) === profile.proxy_url)?.name ?? profile.proxy_url)
-      : "直连";
-    return profile.block_cn_direct ? `${proxyName} · 防国内直连` : proxyName;
-  });
 }

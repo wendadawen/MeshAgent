@@ -1,11 +1,8 @@
-//! 私有文件权限工具与账号 API 密钥存储：
-//! - 落盘于 `~/.meshagent/secrets/accounts.json`（仅本机用户可读写 `0o600`），与 SQLite 隔离；
+//! 私有文件权限工具：
 //! - 所有私密文件写入均采用「唯一 `0o600` 临时文件 + `sync_all` + 原子 `rename` + 目录 fsync」。
 
-use std::collections::HashMap;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 
 use uuid::Uuid;
 
@@ -22,7 +19,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// 若文件存在则将其权限收紧为 `0o600`（用于 `mesh.db` / `-wal` / `-shm` 等敏感落盘文件）。
+/// 若文件存在则将其权限收紧为 `0o600`（用于 `mesh.db` / `-wal` / `-shm` / `noise.key` 等敏感落盘文件）。
 pub(crate) fn tighten_private_file(path: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
@@ -104,67 +101,6 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Stor
     Ok(())
 }
 
-pub(crate) struct AccountSecrets {
-    path: Option<PathBuf>,
-    cache: Mutex<HashMap<String, String>>,
-}
-
-impl AccountSecrets {
-    pub(crate) fn in_memory() -> Self {
-        Self {
-            path: None,
-            cache: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub(crate) fn open(data_dir: &Path) -> Result<Self, StoreError> {
-        let path = data_dir.join("secrets").join("accounts.json");
-        let map = match std::fs::read(&path) {
-            Ok(bytes) => {
-                tighten_private_file(&path)?;
-                serde_json::from_slice(&bytes).map_err(io_err)?
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(err) => return Err(io_err(err)),
-        };
-        Ok(Self {
-            path: Some(path),
-            cache: Mutex::new(map),
-        })
-    }
-
-    pub(crate) fn get(&self, account_id: &str) -> Result<Option<String>, StoreError> {
-        let guard = self
-            .cache
-            .lock()
-            .map_err(|_| StoreError::Query("密钥锁异常".into()))?;
-        Ok(guard.get(account_id).cloned())
-    }
-
-    /// 先原子落盘再更新内存缓存，确保磁盘写入失败时内存与磁盘状态严格一致。
-    pub(crate) fn set(&self, account_id: &str, secret: Option<&str>) -> Result<(), StoreError> {
-        let mut guard = self
-            .cache
-            .lock()
-            .map_err(|_| StoreError::Query("密钥锁异常".into()))?;
-        let mut next = guard.clone();
-        match secret.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(val) => {
-                next.insert(account_id.to_owned(), val.to_owned());
-            }
-            None => {
-                next.remove(account_id);
-            }
-        }
-        if let Some(path) = &self.path {
-            let bytes = serde_json::to_vec_pretty(&next).map_err(io_err)?;
-            write_private_atomic(path, &bytes)?;
-        }
-        *guard = next;
-        Ok(())
-    }
-}
-
 fn io_err(err: impl std::fmt::Display) -> StoreError {
-    StoreError::Query(err.to_string())
+    StoreError::Query(format!("私有文件读写失败: {err}"))
 }

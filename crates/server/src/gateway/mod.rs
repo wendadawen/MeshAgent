@@ -1,8 +1,8 @@
 //! 客户端网络入口层：承接传输连接、鉴权配对、指令分发与实时事件推送。
 
-pub(crate) mod accounts;
 pub mod auth;
 mod errors;
+pub(crate) mod quotas;
 pub mod router;
 pub(crate) mod settings;
 pub mod stream;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{Reply, ServerInfo};
-use mesh_providers::{EgressResolver, LocalEgressResolver, ProviderRegistry};
+use mesh_providers::ProviderRegistry;
 use mesh_transport::{
     LanTransport, Listener, NoiseKeypair, Transport, TransportError, WssTransport,
     detect_lan_addrs, lan_url,
@@ -78,8 +78,6 @@ pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<dyn FileSystem>,
     pub providers: Arc<ProviderRegistry>,
-    pub egress: Arc<dyn EgressResolver>,
-    pub data_dir: PathBuf,
     pub auth: Arc<AuthService>,
     pub store: Arc<dyn Store>,
     pub settings: SettingsService,
@@ -206,12 +204,10 @@ pub async fn serve(
     };
     discovery.write(&current.name).await?;
 
-    let egress: Arc<dyn EgressResolver> = Arc::new(LocalEgressResolver::new());
-    let sessions = Arc::new(SessionManager::with_egress(
+    let sessions = Arc::new(SessionManager::new(
         Arc::clone(&store),
         providers.clone(),
-        Arc::clone(&egress),
-        data_dir.clone(),
+        data_dir,
     ));
     sessions.set_idle_minutes(current.idle_minutes);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -222,8 +218,6 @@ pub async fn serve(
         sessions,
         fs,
         providers,
-        egress,
-        data_dir,
         auth: Arc::new(auth),
         store,
         settings,
@@ -250,12 +244,11 @@ pub async fn serve(
             stop_rx,
         ));
         accept_loop(listener.as_ref(), shutdown_rx, Arc::clone(&state)).await;
-        // 先广播停机取消在途连接并封锁新子进程，再释放监听端口与全部会话/代理桥，最后删 `server.json`。
+        // 先广播停机取消在途连接并封锁新子进程，再释放监听端口与全部会话，最后删 `server.json`。
         let _ = stop_tx.send(true);
         drop(listener);
         let _ = relay_task.await;
         state.sessions.shutdown_all().await;
-        state.egress.shutdown().await;
         drop(_discovery);
         let _ = done_tx.send(());
     });

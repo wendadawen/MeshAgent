@@ -11,7 +11,7 @@ use mesh_protocol::{
     PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStats,
     SessionStatus,
 };
-use mesh_providers::{EgressResolver, LocalEgressResolver, ProviderRegistry};
+use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::sessions::SessionError;
@@ -51,25 +51,10 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(store: Arc<dyn Store>, providers: Arc<ProviderRegistry>, data_dir: PathBuf) -> Self {
-        Self::with_egress(
-            store,
-            providers,
-            Arc::new(LocalEgressResolver::new()),
-            data_dir,
-        )
-    }
-
-    pub fn with_egress(
-        store: Arc<dyn Store>,
-        providers: Arc<ProviderRegistry>,
-        egress: Arc<dyn EgressResolver>,
-        data_dir: PathBuf,
-    ) -> Self {
         let (events, _) = broadcast::channel(2048);
         let engine = Engine {
             store,
             providers,
-            egress,
             events,
             publish_lock: Arc::new(Mutex::new(())),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -113,37 +98,6 @@ impl SessionManager {
         .await;
     }
 
-    /// 账号配置变更或删除后，立即停掉绑定该账号的活跃/空闲热进程，防止旧密钥或旧出口策略继续生效。
-    pub async fn stop_sessions_for_account(&self, provider: ProviderKind, account_id: &str) {
-        let is_default = mesh_providers::is_default_account_id(account_id);
-        let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
-        let mut matched = Vec::new();
-        for live in snapshot {
-            let state = live.inner.lock().await;
-            if state.session.provider != provider {
-                continue;
-            }
-            let hit = if is_default {
-                state.session.account_id.is_none()
-                    || state.session.account_id.as_deref() == Some(account_id)
-            } else {
-                state.session.account_id.as_deref() == Some(account_id)
-            };
-            if hit && state.driver.is_some() {
-                matched.push(Arc::clone(&live));
-            }
-        }
-        for live in matched {
-            live.force_stop().await;
-            let session = {
-                let mut state = live.inner.lock().await;
-                state.session.process_alive = false;
-                state.session.clone()
-            };
-            let _ = self.emit_session(&session).await;
-        }
-    }
-
     /// 订阅全局带序号实时事件流。
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
         self.engine.events.subscribe()
@@ -164,7 +118,6 @@ impl SessionManager {
     pub async fn create_session(
         &self,
         provider: ProviderKind,
-        account_id: Option<String>,
         model: Option<String>,
         effort: Option<String>,
         fast: bool,
@@ -175,7 +128,6 @@ impl SessionManager {
     ) -> Result<Session, SessionError> {
         self.insert_session(CreateParams {
             provider,
-            account_id,
             model,
             effort,
             fast,
@@ -187,7 +139,7 @@ impl SessionManager {
         .await
     }
 
-    /// 会话中途无损切换执行 Agent 或账号（仅空闲/出错态允许）。
+    /// 会话中途无损切换执行 Agent（仅空闲/出错态允许）。
     pub async fn switch_session_agent(
         &self,
         params: SwitchAgentParams,

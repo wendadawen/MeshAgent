@@ -1,6 +1,4 @@
 // 协议类型统一导出入口（仅重新导出 crates/protocol 自动生成文件，禁止在此手写协议结构）。
-export type { AccountProfile } from "./generated/AccountProfile";
-export type { AccountQuota } from "./generated/AccountQuota";
 export type { ApprovalDecision } from "./generated/ApprovalDecision";
 export type { ApprovalRequest } from "./generated/ApprovalRequest";
 export type { ClientFrame } from "./generated/ClientFrame";
@@ -22,7 +20,7 @@ export type { PairingPayload } from "./generated/PairingPayload";
 export type { PermissionMode } from "./generated/PermissionMode";
 export type { ProviderInfo } from "./generated/ProviderInfo";
 export type { ProviderKind } from "./generated/ProviderKind";
-export type { ProxyEntry } from "./generated/ProxyEntry";
+export type { ProviderQuota } from "./generated/ProviderQuota";
 export type { QuestionOption } from "./generated/QuestionOption";
 export type { QuestionRequest } from "./generated/QuestionRequest";
 export type { QueuedMessage } from "./generated/QueuedMessage";

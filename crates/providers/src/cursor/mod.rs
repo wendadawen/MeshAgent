@@ -47,10 +47,6 @@ impl SessionDriver for CursorDriver {
         self.0.probe().await
     }
 
-    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
-        self.0.probe_with_env(extra_env).await
-    }
-
     async fn open(
         &self,
         spec: SessionLaunchSpec,
@@ -66,11 +62,7 @@ impl AcpAdapter for CursorAdapter {
     }
 
     async fn probe(&self) -> ProviderInfo {
-        self.probe_with_env(&[]).await
-    }
-
-    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
-        let (info, raw) = probe_cursor_cli(extra_env).await;
+        let (info, raw) = probe_cursor_cli().await;
         if !raw.is_empty() {
             *self.raw_models.lock().await = raw;
         }
@@ -90,7 +82,7 @@ impl AcpAdapter for CursorAdapter {
     }
 }
 
-async fn probe_cursor_cli(extra_env: &[(String, String)]) -> (ProviderInfo, Vec<AcpModel>) {
+async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
     let Some(bin) = find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES) else {
         return (
             ProviderInfo {
@@ -104,13 +96,13 @@ async fn probe_cursor_cli(extra_env: &[(String, String)]) -> (ProviderInfo, Vec<
             Vec::new(),
         );
     };
-    let version = match run_short(&bin, &["--version"], None, extra_env, PROBE_CMD_TIMEOUT).await {
+    let version = match run_short(&bin, &["--version"], None, &[], PROBE_CMD_TIMEOUT).await {
         Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
             .or_else(|| first_non_empty_line(&out.stderr, 120)),
         _ => None,
     };
     let (found_models, raw_models) =
-        match run_short(&bin, &["models"], None, extra_env, PROBE_CMD_TIMEOUT).await {
+        match run_short(&bin, &["models"], None, &[], PROBE_CMD_TIMEOUT).await {
             Ok(out) if out.success => (
                 models::parse_models_output(&out.stdout),
                 parse_raw_cursor_models(&out.stdout),

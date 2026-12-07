@@ -191,7 +191,6 @@ mod tests {
                 wait_ms: 0,
                 model: Some("gemini-4-neon".into()),
                 provider: None,
-                account_id: None,
                 usage: Some(TurnUsage {
                     input_tokens: input,
                     output_tokens: output,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use mesh_protocol::{Event, EventEnvelope, Session};
-use mesh_providers::{EgressResolver, ProviderRegistry};
+use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::sessions::SessionError;
@@ -16,7 +16,6 @@ use crate::storage::{Store, StoreError};
 pub(super) struct Engine {
     pub store: Arc<dyn Store>,
     pub providers: Arc<ProviderRegistry>,
-    pub egress: Arc<dyn EgressResolver>,
     pub events: broadcast::Sender<EventEnvelope>,
     /// 串行化「SQLite 分配序号 + 广播入队」，避免并发会话推流出现乱序序号被客户端误丢。
     pub publish_lock: Arc<Mutex<()>>,

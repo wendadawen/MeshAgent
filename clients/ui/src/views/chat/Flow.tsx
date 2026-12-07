@@ -13,7 +13,7 @@ import {
   tailPath,
   VENDOR_NAME,
 } from "../../state/format";
-import { useAccountLabel, useModels, useTimeline } from "../../state/selectors";
+import { useModels, useTimeline } from "../../state/selectors";
 import type { Entry, ModelInfo, Session, SwitchNoteMeta } from "../../state/types";
 import { copyText, fillComposer, openLightbox } from "../../state/ui";
 import { useNow } from "../hooks";
@@ -129,7 +129,6 @@ function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
 
 function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
   const { session } = props;
-  const accountLabel = useAccountLabel(session.provider, session.account_id);
   const dir = sessionDir(session);
   return (
     <div className={styles.empty}>
@@ -137,7 +136,6 @@ function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
       <h2>{VENDOR_NAME[session.provider]}</h2>
       <div className={styles.emptyMeta}>
         <span title={dir}>{tailPath(dir)}</span>
-        <span>{accountLabel}</span>
         <span>
           {modelLabel(props.models, session.model, session.effort, session.fast, session.thinking)}
         </span>

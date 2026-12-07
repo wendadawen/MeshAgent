@@ -17,7 +17,6 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         } else {
             SessionStatus::Idle
         },
-        account_id: None,
         external_id: None,
         parent_id: None,
         worktree_branch: None,
@@ -153,26 +152,6 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         .await?;
     assert_eq!(store.get_meta("node_id").await?.as_deref(), Some("node-1"));
     assert_eq!(store.get_meta("k2").await?.as_deref(), Some("v2"));
-
-    let account = AccountProfile {
-        id: "acc-1".into(),
-        provider: ProviderKind::Mock,
-        label: "测试账号".into(),
-        home_dir: None,
-        api_base_url: None,
-        has_api_key: false,
-        proxy_url: None,
-        block_cn_direct: true,
-    };
-    store.save_account(&account).await?;
-    assert_eq!(store.list_accounts().await?, vec![account]);
-    store.set_account_secret("acc-1", Some("sk-test")).await?;
-    assert_eq!(
-        store.get_account_secret("acc-1").await?.as_deref(),
-        Some("sk-test")
-    );
-    assert!(store.delete_account("acc-1").await?);
-    assert!(store.get_account_secret("acc-1").await?.is_none());
 
     let mcp = ExternalMcpServer {
         name: "browser".into(),

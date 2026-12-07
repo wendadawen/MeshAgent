@@ -184,7 +184,6 @@ export async function loadEarlier(sessionId: string) {
 
 export interface NewSession {
   provider: ProviderKind;
-  accountId: string | null;
   model: string | null;
   effort: string | null;
   fast: boolean;
@@ -200,7 +199,6 @@ export async function createSession(input: NewSession): Promise<boolean> {
     const reply = await invoke({
       type: "create_session",
       provider: input.provider,
-      account_id: input.accountId,
       model: input.model,
       effort: input.effort,
       fast: input.fast,
@@ -233,14 +231,13 @@ export async function createSession(input: NewSession): Promise<boolean> {
 export interface SwitchAgentInput {
   sessionId: string;
   provider: ProviderKind;
-  accountId: string | null;
   model: string | null;
   effort: string | null;
   fast: boolean;
   thinking: boolean;
 }
 
-/** 会话中途无损切换执行 Agent 或账号（仅空闲/出错态可用）。 */
+/** 会话中途无损切换执行 Agent（仅空闲/出错态可用）。 */
 export async function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
   const epoch = currentHubEpoch();
   try {
@@ -248,7 +245,6 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
       type: "switch_session_agent",
       session_id: input.sessionId,
       provider: input.provider,
-      account_id: input.accountId,
       model: input.model,
       effort: input.effort,
       fast: input.fast,

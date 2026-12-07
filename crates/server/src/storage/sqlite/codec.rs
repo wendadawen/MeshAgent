@@ -17,7 +17,7 @@ pub(super) const SCHEMA: &[&str] = &[
         archived INTEGER NOT NULL, context_used INTEGER, \
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
-        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, account_id TEXT, \
+        effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
         worktree_branch TEXT, roster_row_id TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
@@ -27,26 +27,23 @@ pub(super) const SCHEMA: &[&str] = &[
         id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
         last_seen_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS accounts (\
-        id TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL, \
-        payload_json TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS external_mcps (\
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
 ];
 
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, cwd, permission, \
-    status, account_id, external_id, parent_id, worktree_branch, roster_row_id, archived, \
+    status, external_id, parent_id, worktree_branch, roster_row_id, archived, \
     context_used, context_limit, created_at, updated_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, cwd, \
-    permission, status, account_id, external_id, parent_id, worktree_branch, roster_row_id, \
+    permission, status, external_id, parent_id, worktree_branch, roster_row_id, \
     archived, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, cwd = excluded.cwd, \
     permission = excluded.permission, status = excluded.status, \
-    account_id = excluded.account_id, external_id = excluded.external_id, \
+    external_id = excluded.external_id, \
     parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
     roster_row_id = excluded.roster_row_id, archived = excluded.archived, \
     context_used = excluded.context_used, context_limit = excluded.context_limit, \
@@ -64,7 +61,6 @@ pub(super) struct SessionRow {
     cwd: String,
     permission: String,
     status: String,
-    account_id: Option<String>,
     external_id: Option<String>,
     parent_id: Option<String>,
     worktree_branch: Option<String>,
@@ -154,7 +150,6 @@ impl SessionRow {
             cwd,
             permission: parse_enum(&self.permission)?,
             status: parse_enum(&self.status)?,
-            account_id: self.account_id,
             external_id: self.external_id,
             parent_id: self.parent_id,
             worktree_branch: self.worktree_branch,

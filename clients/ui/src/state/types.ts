@@ -12,8 +12,6 @@ import type {
 } from "../protocol";
 
 export type {
-  AccountProfile,
-  AccountQuota,
   ApprovalDecision,
   ApprovalRequest,
   ContextResetKind,
@@ -26,7 +24,7 @@ export type {
   PermissionMode,
   ProviderInfo,
   ProviderKind,
-  ProxyEntry,
+  ProviderQuota,
   QuestionOption,
   QueuedMessage,
   QuotaBucket,

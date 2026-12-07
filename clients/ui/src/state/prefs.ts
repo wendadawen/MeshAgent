@@ -17,7 +17,6 @@ export interface NotifyPrefs {
 
 export interface LastChoice {
   provider: ProviderKind;
-  accountId: string | null;
   model: string | null;
   effort: string | null;
   fast: boolean;
@@ -60,7 +59,6 @@ const DEFAULT_NOTIFY: NotifyPrefs = {
 
 const DEFAULT_LAST: LastChoice = {
   provider: "cursor",
-  accountId: null,
   model: null,
   effort: null,
   fast: false,
@@ -73,7 +71,6 @@ function mergeChoice(raw: Partial<LastChoice> | undefined, base: LastChoice): La
   if (!raw || typeof raw !== "object") return { ...base };
   return {
     provider: raw.provider ?? base.provider,
-    accountId: raw.accountId ?? null,
     model: raw.model ?? null,
     effort: raw.effort ?? null,
     fast: Boolean(raw.fast),
@@ -90,7 +87,7 @@ export function resolveLastChoice(
 ): LastChoice {
   return hubChoice
     ? mergeChoice(hubChoice, DEFAULT_LAST)
-    : { ...mergeChoice(fallback, DEFAULT_LAST), dir: null, accountId: null };
+    : { ...mergeChoice(fallback, DEFAULT_LAST), dir: null };
 }
 
 function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {

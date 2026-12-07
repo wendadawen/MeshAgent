@@ -2,7 +2,6 @@
 // 初始状态模拟全新安装：本 Link 还没有 Hub，同机 Hub 正在等待首次配对。
 
 import type {
-  AccountProfile,
   Command,
   ErrorCode,
   ErrorPayload,
@@ -42,13 +41,11 @@ export function createMockHub(onRunningChange: () => void): MockHub {
   let links: LinkInfo[] = [];
   let selfId: string | null = null;
   let firstCodeUsed = false;
-  let accounts: AccountProfile[] = [];
   let settings: HubSettings = {
     name: "MacBook Pro",
     idle_minutes: 15,
     enabled_models: {},
     relay_url: null,
-    proxies: [],
     auto_compact: {},
   };
   const entry = (): HubEntry => ({
@@ -97,38 +94,17 @@ export function createMockHub(onRunningChange: () => void): MockHub {
           enabled_models: command.enabled_models ?? settings.enabled_models,
           relay_url:
             command.relay_url !== null ? command.relay_url.trim() || null : settings.relay_url,
-          proxies: command.proxies ?? settings.proxies,
           auto_compact: command.auto_compact ?? settings.auto_compact,
         };
         return { type: "hub_settings", ...settings };
-      case "list_accounts":
-        return { type: "accounts", accounts: [...accounts] };
-      case "save_account": {
-        const id = command.profile.id.trim() || crypto.randomUUID();
-        const savedAcct: AccountProfile = {
-          ...command.profile,
-          id,
-          has_api_key:
-            command.api_key !== null
-              ? command.api_key.trim().length > 0
-              : command.profile.has_api_key,
-        };
-        accounts = [...accounts.filter((a) => a.id !== id), savedAcct];
-        return { type: "account", ...savedAcct };
-      }
-      case "delete_account":
-        accounts = accounts.filter((a) => a.id !== command.account_id);
-        return { type: "ok" };
-      case "probe_account_quotas":
+      case "probe_provider_quotas":
         return {
           type: "quotas",
           quotas: [
             {
-              account_id: null,
               provider: command.provider ?? "claude",
-              label: "本机登录",
               logged_in: true,
-              plan_label: "官方本机登录",
+              plan_label: "Pro",
               buckets: [
                 {
                   label: "近 5 小时",
@@ -157,14 +133,6 @@ export function createMockHub(onRunningChange: () => void): MockHub {
               ],
             },
           ],
-        };
-      case "test_proxy":
-        return {
-          type: "proxy_check",
-          ok: true,
-          exit_country: "US",
-          latency_ms: 42,
-          detail: "",
         };
       case "stop_hub":
         setRunning(false);

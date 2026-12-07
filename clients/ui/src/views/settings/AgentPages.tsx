@@ -1,4 +1,4 @@
-// 「Agents」设置：厂商列表与单个厂商的账号、模型显示控制、用量与额度、CLI 维护。
+// 「Agents」设置：厂商列表与单个厂商的模型显示控制、自动压缩策略与 CLI 维护。
 
 import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
@@ -10,24 +10,21 @@ import {
   setProviderEnabledModels,
   toggleProviderModel,
 } from "../../state/hubActions";
-import { customAccountsOf, filterVisibleModels } from "../../state/selectors";
+import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind } from "../../state/types";
-import { AccountSection } from "./AccountCard";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
-  const accounts = useMesh((s) => s.accounts);
   return (
     <Card>
       {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
       {providers.map((p) => {
         const custom = enabledModels[p.kind];
         const enabledCount = filterVisibleModels(p.models, custom).length;
-        const acctCount = 1 + customAccountsOf(accounts, p.kind).length;
         const modelSummary =
           custom === undefined
             ? `${p.models.length} 个模型`
@@ -43,11 +40,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
                 <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
               </>
             }
-            sub={
-              p.available
-                ? `${version(p.version)} · ${acctCount} 个账号 · ${modelSummary}`
-                : "未检测到 CLI"
-            }
+            sub={p.available ? `${version(p.version)} · ${modelSummary}` : "未检测到 CLI"}
             mono
           >
             <Value tone={p.available ? "ok" : "off"}>{p.available ? "可用" : "未安装"}</Value>
@@ -90,7 +83,6 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
         {VENDOR_NAME[provider.kind]}
         <Tag>{VENDOR_PROTOCOL[provider.kind]}</Tag>
       </div>
-      <AccountSection kind={provider.kind} canEdit={canEdit} />
       <Group
         title={`模型显示（${enabledCount}/${provider.models.length}）`}
         extra={

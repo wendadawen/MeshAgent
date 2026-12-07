@@ -46,10 +46,6 @@ impl SessionDriver for AgyDriver {
         self.0.probe().await
     }
 
-    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
-        self.0.probe_with_env(extra_env).await
-    }
-
     async fn open(
         &self,
         mut spec: SessionLaunchSpec,
@@ -74,11 +70,7 @@ impl AcpAdapter for AgyAdapter {
     }
 
     async fn probe(&self) -> ProviderInfo {
-        self.probe_with_env(&[]).await
-    }
-
-    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
-        let (info, raw) = probe_agy_cli(extra_env).await;
+        let (info, raw) = probe_agy_cli().await;
         if !raw.is_empty() {
             *self.raw_models.lock().await = raw;
         }
@@ -100,7 +92,7 @@ impl AcpAdapter for AgyAdapter {
     }
 }
 
-async fn probe_agy_cli(extra_env: &[(String, String)]) -> (ProviderInfo, Vec<AcpModel>) {
+async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
     let Some(bin) = find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES) else {
         return (
             ProviderInfo {
@@ -114,13 +106,13 @@ async fn probe_agy_cli(extra_env: &[(String, String)]) -> (ProviderInfo, Vec<Acp
             Vec::new(),
         );
     };
-    let version = match run_short(&bin, &["--version"], None, extra_env, PROBE_CMD_TIMEOUT).await {
+    let version = match run_short(&bin, &["--version"], None, &[], PROBE_CMD_TIMEOUT).await {
         Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
             .or_else(|| first_non_empty_line(&out.stderr, 120)),
         _ => None,
     };
     let (models, raw_models) =
-        match run_short(&bin, &["models"], None, extra_env, PROBE_CMD_TIMEOUT).await {
+        match run_short(&bin, &["models"], None, &[], PROBE_CMD_TIMEOUT).await {
             Ok(out) if out.success => (
                 parse_agy_models(&out.stdout),
                 parse_raw_agy_models(&out.stdout),

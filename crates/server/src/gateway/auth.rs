@@ -383,9 +383,6 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::UpdateLinkLevel { .. }
         | Command::StopHub
         | Command::UpdateHubSettings { .. }
-        | Command::SaveAccount { .. }
-        | Command::DeleteAccount { .. }
-        | Command::TestProxy { .. }
         | Command::SleepIdleSessions => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SwitchSessionAgent { .. }
@@ -411,8 +408,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::CurrentLink
         | Command::RenameCurrentLink { .. }
         | Command::ListProviders { .. }
-        | Command::ListAccounts
-        | Command::ProbeAccountQuotas { .. }
+        | Command::ProbeProviderQuotas { .. }
         | Command::ListDirs { .. }
         | Command::ListSessions { .. }
         | Command::GetSession { .. }

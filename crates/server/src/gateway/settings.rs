@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mesh_protocol::{HubSettings, ProviderKind, ProxyEntry};
+use mesh_protocol::{HubSettings, ProviderKind};
 use mesh_providers::normalize_auto_compact;
 use mesh_transport::validate_relay_url;
 use thiserror::Error;
@@ -17,7 +17,6 @@ const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
 const ENABLED_MODELS_KEY: &str = "enabled_models";
 const RELAY_URL_KEY: &str = "hub_relay_url";
-const PROXIES_KEY: &str = "hub_proxies";
 const AUTO_COMPACT_KEY: &str = "hub_auto_compact";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
@@ -60,11 +59,6 @@ impl SettingsService {
             .await?
             .map(|raw| raw.trim().to_owned())
             .filter(|raw| !raw.is_empty());
-        let proxies = store
-            .get_meta(PROXIES_KEY)
-            .await?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
         let auto_compact = store
             .get_meta(AUTO_COMPACT_KEY)
             .await?
@@ -78,7 +72,6 @@ impl SettingsService {
                 idle_minutes,
                 enabled_models,
                 relay_url,
-                proxies,
                 auto_compact,
             }),
             update_lock: Mutex::new(()),
@@ -100,7 +93,6 @@ impl SettingsService {
         idle_minutes: Option<u32>,
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         relay_url: Option<String>,
-        proxies: Option<Vec<ProxyEntry>>,
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
     ) -> Result<(HubSettings, Vec<ProviderKind>), SettingsError> {
         // 写互斥锁串行化更新，绝不持 RwLock::write 跨越 SQLite I/O 阻塞读请求。
@@ -136,9 +128,6 @@ impl SettingsService {
                 )
             };
         }
-        if let Some(list) = proxies {
-            next.proxies = clean_proxies(list)?;
-        }
         if let Some(map) = auto_compact {
             next.auto_compact = clean_auto_compact(map)?;
         }
@@ -146,8 +135,6 @@ impl SettingsService {
         let idle_str = next.idle_minutes.to_string();
         let encoded_models = serde_json::to_string(&next.enabled_models)
             .map_err(|err| SettingsError::Invalid(format!("模型列表序列化失败: {err}")))?;
-        let encoded_proxies = serde_json::to_string(&next.proxies)
-            .map_err(|err| SettingsError::Invalid(format!("代理池序列化失败: {err}")))?;
         let encoded_auto_compact = serde_json::to_string(&next.auto_compact)
             .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))?;
         let relay_str = next.relay_url.as_deref().unwrap_or("");
@@ -157,7 +144,6 @@ impl SettingsService {
                 (IDLE_KEY, &idle_str),
                 (ENABLED_MODELS_KEY, &encoded_models),
                 (RELAY_URL_KEY, relay_str),
-                (PROXIES_KEY, &encoded_proxies),
                 (AUTO_COMPACT_KEY, &encoded_auto_compact),
             ])
             .await?;
@@ -192,35 +178,6 @@ fn clean_enabled_models(
         .collect()
 }
 
-fn clean_proxies(raw: Vec<ProxyEntry>) -> Result<Vec<ProxyEntry>, SettingsError> {
-    let mut out = Vec::with_capacity(raw.len());
-    for entry in raw {
-        let name = entry.name.trim().to_owned();
-        let endpoint = entry.endpoint.trim().to_owned();
-        let scheme = entry.scheme.trim().to_ascii_lowercase();
-        if name.is_empty() || endpoint.is_empty() {
-            return Err(SettingsError::Invalid("代理名称与地址不能为空".into()));
-        }
-        if scheme != "socks5" && scheme != "http" {
-            return Err(SettingsError::Invalid(
-                "代理协议仅支持 socks5 或 http".into(),
-            ));
-        }
-        let id = if entry.id.trim().is_empty() {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            entry.id.trim().to_owned()
-        };
-        out.push(ProxyEntry {
-            id,
-            name,
-            scheme,
-            endpoint,
-        });
-    }
-    Ok(out)
-}
-
 /// 保存修改并同步到会话层休眠阈值、空闲驱动重载、中继监听与服务发现文件。
 pub(crate) async fn apply(
     state: &AppState,
@@ -228,20 +185,12 @@ pub(crate) async fn apply(
     idle_minutes: Option<u32>,
     enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     relay_url: Option<String>,
-    proxies: Option<Vec<ProxyEntry>>,
     auto_compact: Option<BTreeMap<ProviderKind, String>>,
 ) -> Result<HubSettings, SettingsError> {
     let renamed = name.is_some();
     let (settings, changed_providers) = state
         .settings
-        .update(
-            name,
-            idle_minutes,
-            enabled_models,
-            relay_url,
-            proxies,
-            auto_compact,
-        )
+        .update(name, idle_minutes, enabled_models, relay_url, auto_compact)
         .await?;
     state.sessions.set_idle_minutes(settings.idle_minutes);
     for provider in changed_providers {
@@ -325,20 +274,12 @@ mod tests {
                 Some(0),
                 Some(models),
                 Some("wss://relay.example.com".into()),
-                Some(vec![ProxyEntry {
-                    id: "p1".into(),
-                    name: "日本节点".into(),
-                    scheme: "SOCKS5".into(),
-                    endpoint: "127.0.0.1:7890".into(),
-                }]),
                 Some(auto_compact),
             )
             .await
             .map_err(|err| err.to_string())?;
         assert_eq!(updated.name, "工作站");
         assert_eq!(updated.idle_minutes, 0);
-        assert_eq!(updated.proxies.len(), 1);
-        assert_eq!(updated.proxies[0].scheme, "socks5");
         assert_eq!(
             updated.relay_url.as_deref(),
             Some("wss://relay.example.com")
@@ -372,26 +313,25 @@ mod tests {
 
         assert!(
             service
-                .update(Some("   ".into()), None, None, None, None, None)
+                .update(Some("   ".into()), None, None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None, None, None)
+                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, None, None, Some("https://invalid".into()), None, None)
+                .update(None, None, None, Some("https://invalid".into()), None)
                 .await
                 .is_err()
         );
         assert!(
             service
                 .update(
-                    None,
                     None,
                     None,
                     None,
@@ -404,7 +344,6 @@ mod tests {
         assert!(
             service
                 .update(
-                    None,
                     None,
                     None,
                     None,

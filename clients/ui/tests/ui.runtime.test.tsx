@@ -109,10 +109,8 @@ function makeFakeBridge(
           idle_minutes: 15,
           enabled_models: {},
           relay_url: null,
-          proxies: [],
+          auto_compact: {},
         };
-      case "list_accounts":
-        return { type: "accounts", accounts: [] };
       case "list_links":
         return { type: "links", links: SAMPLE_LINKS };
       case "current_link":
@@ -200,12 +198,11 @@ beforeEach(() => {
     currentLink: SAMPLE_LINKS[0] ?? null,
     links: SAMPLE_LINKS,
     providers: SAMPLE_PROVIDERS,
-    accounts: [],
     quotas: [],
     processes: [],
     sessions: [],
     enabledModels: {},
-    proxies: [],
+    autoCompact: {},
   });
   usePrefs.setState({ lastByHub: {} });
 });
@@ -274,10 +271,9 @@ describe("核心页面与状态机运行时防回归", () => {
           idle_minutes: 15,
           enabled_models: {},
           relay_url: null,
-          proxies: [],
+          auto_compact: {},
         };
       }
-      if (command.type === "list_accounts") return { type: "accounts", accounts: [] };
       return { type: "ok" };
     });
     const stop = startConnection(bridge);
@@ -382,7 +378,6 @@ describe("核心页面与状态机运行时防回归", () => {
             wait_ms: 0,
             model: "claude-4",
             provider: "cursor",
-            account_id: null,
             usage: null,
           },
         },
@@ -434,14 +429,13 @@ describe("核心页面与状态机运行时防回归", () => {
           idle_minutes: 15,
           enabled_models: {},
           relay_url: null,
-          proxies: [],
+          auto_compact: {},
         };
       }
       if (command.type === "list_providers") {
         return { type: "providers", providers: nextProviders };
       }
       if (command.type === "list_sessions") return { type: "sessions", sessions: [] };
-      if (command.type === "list_accounts") return { type: "accounts", accounts: [] };
       if (command.type === "list_links") return { type: "links", links: SAMPLE_LINKS };
       if (command.type === "current_link") return { type: "link", ...SAMPLE_LINKS[0]! };
       return { type: "ok" };
@@ -556,7 +550,6 @@ describe("核心页面与状态机运行时防回归", () => {
           wait_ms: 0,
           model: "claude-4",
           provider: "cursor",
-          account_id: null,
           usage: {
             input_tokens: 100,
             output_tokens: 50,

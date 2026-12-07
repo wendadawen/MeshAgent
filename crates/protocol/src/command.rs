@@ -8,9 +8,9 @@ use ts_rs::TS;
 use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::{
-    AccountProfile, AccountQuota, ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings,
-    ImageAttachment, LinkInfo, LinkLevel, PermissionMode, ProviderInfo, ProviderKind, ProxyEntry,
-    QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo, SessionStats,
+    ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings, ImageAttachment, LinkInfo,
+    LinkLevel, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionRequest,
+    QueuedMessage, ServerInfo, Session, SessionProcessInfo, SessionStats,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -46,9 +46,6 @@ pub enum Command {
         /// 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
         #[serde(default)]
         relay_url: Option<String>,
-        /// 更新出口代理池列表。
-        #[serde(default)]
-        proxies: Option<Vec<ProxyEntry>>,
         /// 更新各厂商自动压缩策略（空字符串表示恢复该厂商 CLI 默认值）。
         #[serde(default)]
         #[ts(optional)]
@@ -73,26 +70,10 @@ pub enum Command {
         #[serde(default)]
         force_refresh: bool,
     },
-    /// 列出全部已配置的隔离账号与默认账号策略。
-    ListAccounts,
-    /// 新增或修改账号配置（`api_key` 仅写入 Hub 私有密钥库，传 `Some("")` 清空密钥）。
-    SaveAccount {
-        profile: AccountProfile,
-        #[serde(default)]
-        api_key: Option<String>,
-    },
-    /// 删除指定账号配置并清理其私有密钥。
-    DeleteAccount { account_id: String },
-    /// 查询账号登录态与多桶额度统计（可按厂商过滤）。
-    ProbeAccountQuotas {
+    /// 查询各厂商本机登录态、官方剩余额度与本地用量统计（可按厂商过滤）。
+    ProbeProviderQuotas {
         #[serde(default)]
         provider: Option<ProviderKind>,
-    },
-    /// 测试指定代理连通性、延迟与出口地区（可选校验防国内直连）。
-    TestProxy {
-        proxy_url: String,
-        #[serde(default)]
-        block_cn_direct: bool,
     },
     /// 列出 Hub 本机目录用于新建会话时选择项目路径。
     ListDirs { path: Option<String> },
@@ -104,8 +85,6 @@ pub enum Command {
     /// 新建会话（`cwd` 为空表示无项目，后台自动分配独立沙箱目录）。
     CreateSession {
         provider: ProviderKind,
-        #[serde(default)]
-        account_id: Option<String>,
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
@@ -121,12 +100,10 @@ pub enum Command {
         #[ts(optional)]
         idempotency_key: Option<String>,
     },
-    /// 会话中途无损切换执行 Agent 或账号（仅空闲/出错态允许）。
+    /// 会话中途无损切换执行 Agent（仅空闲/出错态允许）。
     SwitchSessionAgent {
         session_id: String,
         provider: ProviderKind,
-        #[serde(default)]
-        account_id: Option<String>,
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
@@ -247,18 +224,8 @@ pub enum Reply {
     Providers {
         providers: Vec<ProviderInfo>,
     },
-    Accounts {
-        accounts: Vec<AccountProfile>,
-    },
-    Account(AccountProfile),
     Quotas {
-        quotas: Vec<AccountQuota>,
-    },
-    ProxyCheck {
-        ok: bool,
-        exit_country: Option<String>,
-        latency_ms: Option<u32>,
-        detail: String,
+        quotas: Vec<ProviderQuota>,
     },
     Dirs {
         current: String,

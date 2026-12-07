@@ -158,7 +158,6 @@ export function createMockBridge(): ClientBridge {
       wait_ms: 0,
       model: s ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ") : null,
       provider: s?.provider ?? null,
-      account_id: s?.account_id ?? null,
       usage: {
         input_tokens: 3200,
         output_tokens: 420,
@@ -237,7 +236,6 @@ export function createMockBridge(): ClientBridge {
           id: `s${Date.now()}`,
           title: "",
           provider: command.provider,
-          account_id: command.account_id,
           model,
           effort: command.effort,
           fast: command.fast,
@@ -257,10 +255,8 @@ export function createMockBridge(): ClientBridge {
         const info = PROVIDERS.find((p) => p.kind === command.provider);
         const model = command.model ?? info?.default_model ?? "default";
         const fromProvider = s.provider;
-        const fromAccount = s.account_id;
         patch(s.id, {
           provider: command.provider,
-          account_id: command.account_id,
           model,
           effort: command.effort,
           fast: command.fast,
@@ -273,9 +269,7 @@ export function createMockBridge(): ClientBridge {
         push(s.id, {
           type: "agent_switched",
           from_provider: fromProvider,
-          from_account_id: fromAccount,
           to_provider: command.provider,
-          to_account_id: command.account_id,
           to_model: model,
           handoff_path: null,
         });
@@ -361,7 +355,6 @@ export function createMockBridge(): ClientBridge {
           wait_ms: 0,
           model: null,
           provider: find(sid)?.provider ?? null,
-          account_id: find(sid)?.account_id ?? null,
           usage: null,
         });
         patch(sid, { context_used: used });

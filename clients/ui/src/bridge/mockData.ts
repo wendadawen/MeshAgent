@@ -126,7 +126,6 @@ export function makeSession(
     cwd: PROJECT,
     permission: "auto",
     status: "idle",
-    account_id: null,
     external_id: null,
     parent_id: null,
     worktree_branch: null,
@@ -220,7 +219,6 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
     wait_ms: 0,
     model,
     provider: null,
-    account_id: null,
     usage: {
       input_tokens: 16_200,
       output_tokens: 820,
@@ -311,7 +309,6 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       wait_ms: 0,
       model: "sonnet · high",
       provider: "claude",
-      account_id: null,
       usage: null,
     },
   ]);

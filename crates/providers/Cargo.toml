@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true        # 异步接口
-base64.workspace = true             # 代理 Basic 鉴权编码
 chrono.workspace = true             # 时间戳处理
 mesh-protocol = { path = "../protocol" } # 共享会话与事件结构
 serde.workspace = true              # 序列化支持

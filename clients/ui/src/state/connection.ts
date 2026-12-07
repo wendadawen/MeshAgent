@@ -238,8 +238,6 @@ function clearHubState() {
     enabledModels: {},
     autoCompact: {},
     relayUrl: null,
-    proxies: [],
-    accounts: [],
     quotas: [],
     currentLink: null,
     providers: [],
@@ -447,16 +445,7 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
           enabledModels: reply.enabled_models,
           autoCompact: reply.auto_compact ?? {},
           relayUrl: reply.relay_url ?? null,
-          proxies: reply.proxies ?? [],
         });
-      }),
-    );
-  }
-  if (scopes.has("accounts")) {
-    tasks.push(
-      invoke({ type: "list_accounts" }).then((reply) => {
-        if (!isHubEpoch(epoch) || reply.type !== "accounts") return;
-        useMesh.setState({ accounts: reply.accounts });
       }),
     );
   }
@@ -513,13 +502,7 @@ async function refreshHub() {
         enabledModels: reply.enabled_models,
         autoCompact: reply.auto_compact ?? {},
         relayUrl: reply.relay_url ?? null,
-        proxies: reply.proxies ?? [],
       });
-    }),
-    invoke({ type: "list_accounts" }).then((reply) => {
-      if (isHubEpoch(epoch) && reply.type === "accounts") {
-        useMesh.setState({ accounts: reply.accounts });
-      }
     }),
     invoke({ type: "current_link" }).then(async (reply) => {
       if (!isHubEpoch(epoch) || reply.type !== "link") return;
