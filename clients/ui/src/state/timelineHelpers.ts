@@ -197,3 +197,95 @@ export function reconcilePending(
   };
   return { ...tl, entries: [...tl.entries, synthetic], open: tl.entries.length };
 }
+
+type TimeRange = [number, number];
+
+function mergeRanges(ranges: TimeRange[]): TimeRange[] {
+  const valid = ranges.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+  const out: TimeRange[] = [];
+  for (const [start, end] of valid) {
+    const prev = out[out.length - 1];
+    if (prev && start <= prev[1]) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      out.push([start, end]);
+    }
+  }
+  return out;
+}
+
+function overlapMs(a: TimeRange[], b: TimeRange[]): number {
+  let total = 0;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ra = a[i];
+    const rb = b[j];
+    if (!ra || !rb) break;
+    const lo = Math.max(ra[0], rb[0]);
+    const hi = Math.min(ra[1], rb[1]);
+    if (hi > lo) total += hi - lo;
+    if (ra[1] < rb[1]) i += 1;
+    else j += 1;
+  }
+  return total;
+}
+
+/** 计算本轮模型推理/生成耗时：从已扣人工等待的 `durationMs` 中再扣除并发合并后的工具执行时间（不重复扣审批等待）。 */
+export function calcTurnLlmMs(turn: TurnEntry): number {
+  if (turn.durationMs < 300) return 0;
+  const toolRanges: TimeRange[] = [];
+  const waitRanges: TimeRange[] = [];
+  for (const p of turn.parts) {
+    if (p.kind === "tool" && p.durationMs !== null && p.durationMs > 0) {
+      toolRanges.push([p.startedAt, p.startedAt + p.durationMs]);
+    } else if (
+      (p.kind === "approval" || p.kind === "question") &&
+      p.resolvedAt !== null &&
+      p.resolvedAt > p.ts
+    ) {
+      waitRanges.push([p.ts, p.resolvedAt]);
+    }
+  }
+  const mergedTools = mergeRanges(toolRanges);
+  const mergedWaits = mergeRanges(waitRanges);
+  const rawToolMs = mergedTools.reduce((acc, [a, b]) => acc + (b - a), 0);
+  const toolExecMs = Math.max(0, rawToolMs - overlapMs(mergedTools, mergedWaits));
+  const llmMs = turn.durationMs - toolExecMs;
+  // 防止系统休眠或子代理并行工具耗时超出单调 `durationMs` 导致分母失真。
+  return llmMs >= 300 ? llmMs : turn.durationMs;
+}
+
+/** 已完成回合生成速率：有驱动真实 `output_tokens` 时按模型耗时 `llmMs` 同口径计算，无 `usage` 时再退回流式估算。 */
+export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated: boolean } | null {
+  if (turn.usage && turn.usage.output_tokens > 0) {
+    const activeMs = calcTurnLlmMs(turn);
+    if (activeMs < 300) return null;
+    const rate = turn.usage.output_tokens / (activeMs / 1000);
+    return rate > 0.2 ? { rate, estimated: false } : null;
+  }
+  if (turn.genEstTokens >= 4 && turn.genMs >= 400) {
+    const rate = turn.genEstTokens / (turn.genMs / 1000);
+    return rate > 0.2 ? { rate, estimated: true } : null;
+  }
+  return null;
+}
+
+/** 进行中实时吐字速率：剔除窗口起点首块未计时突推，仅以区间内增量 token 除以真实时间跨度。 */
+export function calcLiveTokRate(turn: TurnEntry, now: number): number | null {
+  const samples = turn.streamSamples;
+  if (samples.length < 2) return null;
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  if (!first || !last || now - last.ts > 3000) return null;
+  const sampleSpanMs = last.ts - first.ts;
+  if (sampleSpanMs < 400) return null;
+  let sum = 0;
+  for (let i = 1; i < samples.length; i += 1) {
+    sum += samples[i]?.tokens ?? 0;
+  }
+  if (sum < 2) return null;
+  const spanMs = Math.max(sampleSpanMs, now - first.ts);
+  const rate = sum / (spanMs / 1000);
+  return rate > 0.2 ? rate : null;
+}

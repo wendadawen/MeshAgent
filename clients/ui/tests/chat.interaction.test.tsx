@@ -94,6 +94,18 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(container.querySelector(".katex")).not.toBeNull();
   });
 
+  it("Markdown 不把中文范围表达中的单波浪线误判为删除线，且保留双波浪线删除线与加粗配对", () => {
+    const sample =
+      "等最后只花 1~3 秒总结时，拿着「**整轮几万~十几万 `output_tokens`** ÷ **最后这几秒的 `genMs`**」，以及 ~~真实删除~~。";
+    const { container } = render(<Markdown text={sample} />);
+    const dels = [...container.querySelectorAll("del")].map((el) => el.textContent);
+    const strongs = [...container.querySelectorAll("strong")].map((el) => el.textContent);
+    expect(dels).toEqual(["真实删除"]);
+    expect(strongs).toEqual(["整轮几万~十几万 output_tokens", "最后这几秒的 genMs"]);
+    expect(container.textContent).toContain("1~3 秒");
+    expect(container.textContent).not.toContain("**");
+  });
+
   it("Agent 设置详情页按厂商能力展示自动压缩预设或只读说明", () => {
     useMesh.setState({
       providers: [

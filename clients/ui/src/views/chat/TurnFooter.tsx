@@ -14,35 +14,20 @@ import {
   tokens,
 } from "../../state/format";
 import { useModels, useSession } from "../../state/selectors";
+import { calcFinishedTokRate, calcLiveTokRate } from "../../state/timelineHelpers";
 import type { TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import styles from "./Flow.module.css";
 
 function liveTokRate(turn: TurnEntry, now: number): string | null {
-  const samples = turn.streamSamples;
-  const last = samples[samples.length - 1];
-  const first = samples[0];
-  if (!first || !last || now - last.ts > 3000) return null;
-  const sum = samples.reduce((acc, s) => acc + s.tokens, 0);
-  if (sum < 2) return null;
-  const spanMs = Math.max(400, last.ts - first.ts, now - first.ts);
-  const rate = sum / (spanMs / 1000);
-  return rate > 0.2 ? formatTokRate(rate, true) : null;
+  const rate = calcLiveTokRate(turn, now);
+  return rate !== null ? formatTokRate(rate, true) : null;
 }
 
 function finishedTokRate(turn: TurnEntry): string | null {
-  if (turn.usage && turn.usage.output_tokens > 0) {
-    const activeMs = turn.genMs >= 300 ? turn.genMs : turn.durationMs >= 300 ? turn.durationMs : 0;
-    if (activeMs <= 0) return null;
-    const rate = turn.usage.output_tokens / (activeMs / 1000);
-    return rate > 0.2 ? formatTokRate(rate, false) : null;
-  }
-  if (turn.genEstTokens >= 4 && turn.genMs >= 400) {
-    const rate = turn.genEstTokens / (turn.genMs / 1000);
-    return rate > 0.2 ? formatTokRate(rate, true) : null;
-  }
-  return null;
+  const result = calcFinishedTokRate(turn);
+  return result ? formatTokRate(result.rate, result.estimated) : null;
 }
 
 export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: boolean }) {
