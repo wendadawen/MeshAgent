@@ -76,7 +76,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     };
 
     let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
-    let (server_info, latest_seq) = if principal.is_some() {
+    let (server_info, latest_seq, link) = if let Some(ref auth_principal) = principal {
         let seq = match state.store.latest_seq().await {
             Ok(seq) => seq,
             Err(err) => {
@@ -84,27 +84,30 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
                 return;
             }
         };
-        (state.server_info().await, seq)
+        let link = state.auth.link(&auth_principal.link_id).await.ok();
+        (state.server_info().await, seq, link)
     } else {
-        // 未认证连接最小化暴露，不泄漏 node_id、主机名与真实事件活动序号。
+        // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
         (
             ServerInfo {
                 node_id: String::new(),
                 name: String::new(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 platform: String::new(),
+                data_dir: String::new(),
+                log_path: String::new(),
             },
             0,
+            None,
         )
     };
-    let link_id = principal.as_ref().map(|item| item.link_id.clone());
     if !send_frame(
         channel.as_ref().as_ref(),
         &ServerFrame::Welcome {
             protocol_version: PROTOCOL_VERSION,
             server: server_info,
             latest_seq,
-            link_id,
+            link,
         },
     )
     .await

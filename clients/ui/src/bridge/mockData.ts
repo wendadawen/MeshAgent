@@ -9,9 +9,11 @@ export const PROVIDERS: ProviderInfo[] = [
   {
     kind: "cursor",
     label: "Cursor CLI",
+    protocol: "ACP",
     available: true,
     version: "2026.12.04-3564be9",
     default_model: "grok-4.7",
+    auto_compact: { mode: "cloud_managed" },
     models: [
       {
         id: "grok-4.7",
@@ -38,9 +40,11 @@ export const PROVIDERS: ProviderInfo[] = [
   {
     kind: "agy",
     label: "Antigravity CLI",
+    protocol: "ACP",
     available: true,
     version: "1.5.25",
     default_model: "gemini-4-neon",
+    auto_compact: { mode: "fixed_default", default_label: "~512K" },
     models: [
       {
         id: "gemini-4-neon",
@@ -57,9 +61,17 @@ export const PROVIDERS: ProviderInfo[] = [
   {
     kind: "codex",
     label: "Codex CLI",
+    protocol: "JSON-RPC",
     available: true,
     version: "codex-cli 0.172.0",
     default_model: "gpt-5.6-sol",
+    auto_compact: {
+      mode: "configurable",
+      supports_off: true,
+      supports_percent: false,
+      min_tokens: 1000,
+      presets: ["off", "900000"],
+    },
     models: [
       {
         id: "gpt-5.6-sol",
@@ -86,9 +98,17 @@ export const PROVIDERS: ProviderInfo[] = [
   {
     kind: "claude",
     label: "Claude Code",
+    protocol: "Stream",
     available: true,
     version: "2.1.332 (Claude Code)",
     default_model: "sonnet",
+    auto_compact: {
+      mode: "configurable",
+      supports_off: true,
+      supports_percent: true,
+      min_tokens: 100_000,
+      presets: ["off", "85%", "95%"],
+    },
     models: [
       {
         id: "sonnet",
@@ -106,12 +126,12 @@ export const PROVIDERS: ProviderInfo[] = [
 
 export const DIRS: Record<string, DirEntryInfo[]> = {
   [HOME]: [
-    { name: "code", path: `${HOME}/code`, is_dir: true },
-    { name: "Documents", path: `${HOME}/Documents`, is_dir: true },
+    { name: "code", path: `${HOME}/code` },
+    { name: "Documents", path: `${HOME}/Documents` },
   ],
   [`${HOME}/code`]: [
-    { name: "MeshAgent", path: PROJECT, is_dir: true },
-    { name: "api-gateway", path: `${HOME}/code/api-gateway`, is_dir: true },
+    { name: "MeshAgent", path: PROJECT },
+    { name: "api-gateway", path: `${HOME}/code/api-gateway` },
   ],
 };
 
@@ -183,7 +203,7 @@ export function initialSessions(): Session[] {
       provider: "codex",
       model: "gpt-5.6-mini",
       archived: true,
-      status: "archived",
+      status: "idle",
       updated_at: ago(20_000),
     }),
   ];
@@ -229,7 +249,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
   });
   add("s-cursor", [
     { type: "user_message", text: "cli 的权限配置在哪里？", images: [] },
-    { type: "turn_started", turn_id: "c1" },
+    { type: "turn_started", turn_id: "c1", kind: "chat" },
     { type: "thinking_delta", text: "先读取 Cursor CLI 的配置文件，确认权限字段的位置。" },
     {
       type: "tool_started",
@@ -248,7 +268,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
   ]);
   const appr: Event[] = [
     { type: "user_message", text: "连续发起 3 次权限审批", images: [] },
-    { type: "turn_started", turn_id: "x1" },
+    { type: "turn_started", turn_id: "x1", kind: "chat" },
   ];
   ["uname -m", "sw_vers -productVersion", "date +%Y-%m-%d"].forEach((cmd, i) => {
     const id = `ap${i}`;
@@ -284,7 +304,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
   add("s-codex", appr);
   add("s-claude", [
     { type: "user_message", text: "把 storage 的 schema 迁移到 v7。", images: [] },
-    { type: "turn_started", turn_id: "e1" },
+    { type: "turn_started", turn_id: "e1", kind: "chat" },
     {
       type: "tool_started",
       call_id: "e1-sh",
@@ -314,7 +334,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
   ]);
   add("s-loose", [
     { type: "user_message", text: "什么时候必须显式写生命周期标注？", images: [] },
-    { type: "turn_started", turn_id: "l1" },
+    { type: "turn_started", turn_id: "l1", kind: "chat" },
     {
       type: "text_delta",
       text: "当函数返回引用、且编译器无法推断它借用自哪个参数时，必须显式标注：\n\n```rust\nfn longest<'a>(a: &'a str, b: &'a str) -> &'a str {\n    // 返回值与两个参数活得一样久\n    if a.len() > b.len() { a } else { b }\n}\n```",

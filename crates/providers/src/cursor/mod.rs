@@ -96,10 +96,12 @@ async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
             ProviderInfo {
                 kind: ProviderKind::Cursor,
                 label: "Cursor CLI".into(),
+                protocol: "ACP".into(),
                 available: false,
                 version: None,
                 default_model: None,
                 models: Vec::new(),
+                auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Cursor),
             },
             Vec::new(),
         );
@@ -121,11 +123,13 @@ async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
         ProviderInfo {
             kind: ProviderKind::Cursor,
             label: "Cursor CLI".into(),
+            protocol: "ACP".into(),
             available: true,
             version,
             default_model: models::pick_default_model(&found_models)
                 .or_else(|| Some("grok-4.7".into())),
             models: found_models,
+            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Cursor),
         },
         raw_models,
     )

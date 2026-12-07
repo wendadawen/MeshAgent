@@ -100,23 +100,38 @@ describe("ChatView & Sidebar core interactions", () => {
         {
           kind: "claude",
           label: "Claude Code",
+          protocol: "Stream",
           available: true,
           version: "2.1.332",
           models: [],
+          default_model: "sonnet",
+          auto_compact: {
+            mode: "configurable",
+            supports_off: true,
+            supports_percent: true,
+            min_tokens: 100_000,
+            presets: ["off", "85%", "95%"],
+          },
         },
         {
           kind: "agy",
           label: "Antigravity",
+          protocol: "ACP",
           available: true,
           version: "1.5.25",
           models: [],
+          default_model: null,
+          auto_compact: { mode: "fixed_default", default_label: "~512K" },
         },
         {
           kind: "cursor",
           label: "Cursor",
+          protocol: "ACP",
           available: true,
           version: "2.0.0",
           models: [],
+          default_model: null,
+          auto_compact: { mode: "cloud_managed" },
         },
       ],
       autoCompact: { claude: "85%" },
@@ -130,12 +145,12 @@ describe("ChatView & Sidebar core interactions", () => {
 
     const agyView = render(<AgentDetail kind="agy" onBack={() => {}} />);
     expect(agyView.container.textContent).toContain("默认 (~512K)");
-    expect(agyView.container.textContent).toContain("agy acp 协议暂不支持覆盖自动压缩阈值");
+    expect(agyView.container.textContent).toContain("当前协议暂不支持覆盖自动压缩阈值");
     agyView.unmount();
 
     const cursorView = render(<AgentDetail kind="cursor" onBack={() => {}} />);
     expect(cursorView.container.textContent).toContain("云端托管");
-    expect(cursorView.container.textContent).toContain("Cursor 由云端管理上下文");
+    expect(cursorView.container.textContent).toContain("该厂商由云端托管上下文");
     cursorView.unmount();
   });
 
@@ -162,8 +177,9 @@ describe("ChatView & Sidebar core interactions", () => {
               cost_usd_micros: 0,
             },
             {
-              label: "近 7 天",
+              label: "",
               source: "local_stats",
+              window: "days7",
               remaining_percent: null,
               resets_at: null,
               input_tokens: 200_000,

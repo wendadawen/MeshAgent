@@ -12,13 +12,13 @@ pub mod wire;
 
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
-pub use event::{Event, EventEnvelope, HubScope};
+pub use event::{Event, EventEnvelope, HubScope, TurnKind};
 pub use model::{
-    ApprovalDecision, ApprovalRequest, ContextResetKind, ContextSample, DecisionActor,
-    DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
-    PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionOption, QuestionRequest,
-    QueuedMessage, QuotaBucket, QuotaSource, ServerInfo, Session, SessionProcessInfo, SessionStats,
-    SessionStatus, TurnUsage,
+    ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
+    DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo,
+    LinkLevel, ModelInfo, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
+    QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow,
+    ServerInfo, Session, SessionProcessInfo, SessionStats, SessionStatus, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -29,12 +29,13 @@ mod ts_export {
     use ts_rs::TS;
 
     use crate::{
-        ApprovalDecision, ApprovalRequest, ClientFrame, Command, ContextResetKind, ContextSample,
-        DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
+        ApprovalDecision, ApprovalRequest, AutoCompactSpec, ClientFrame, Command, ContextResetKind,
+        ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
         ExternalMcpServer, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
         PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionOption,
-        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RpcResult, ServerFrame,
-        ServerInfo, Session, SessionProcessInfo, SessionStats, SessionStatus, TurnUsage,
+        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RpcResult,
+        ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionStats, SessionStatus,
+        TurnKind, TurnUsage,
     };
 
     #[test]
@@ -48,6 +49,7 @@ mod ts_export {
             PermissionMode::export_all_to(&out_dir),
             SessionStatus::export_all_to(&out_dir),
             ModelInfo::export_all_to(&out_dir),
+            AutoCompactSpec::export_all_to(&out_dir),
             ProviderInfo::export_all_to(&out_dir),
             Session::export_all_to(&out_dir),
             SessionProcessInfo::export_all_to(&out_dir),
@@ -68,6 +70,7 @@ mod ts_export {
             ServerInfo::export_all_to(&out_dir),
             HubSettings::export_all_to(&out_dir),
             QuotaSource::export_all_to(&out_dir),
+            QuotaWindow::export_all_to(&out_dir),
             QuotaBucket::export_all_to(&out_dir),
             ProviderQuota::export_all_to(&out_dir),
             ExternalMcpServer::export_all_to(&out_dir),
@@ -79,6 +82,7 @@ mod ts_export {
             Reply::export_all_to(&out_dir),
             EventEnvelope::export_all_to(&out_dir),
             HubScope::export_all_to(&out_dir),
+            TurnKind::export_all_to(&out_dir),
             Event::export_all_to(&out_dir),
             ClientFrame::export_all_to(&out_dir),
             ServerFrame::export_all_to(&out_dir),

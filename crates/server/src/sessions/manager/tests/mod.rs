@@ -141,6 +141,7 @@ impl SessionDriver for FakeDriver {
         ProviderInfo {
             kind: ProviderKind::Mock,
             label: "Fake".into(),
+            protocol: "Mock".into(),
             available: true,
             version: Some("0".into()),
             models: vec![ModelInfo {
@@ -154,6 +155,7 @@ impl SessionDriver for FakeDriver {
                 supports_image: true,
             }],
             default_model: Some("fake-model".into()),
+            auto_compact: mesh_providers::auto_compact::auto_compact_spec(ProviderKind::Mock),
         }
     }
 

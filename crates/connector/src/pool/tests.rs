@@ -32,6 +32,8 @@ fn server_info() -> ServerInfo {
         name: "dev".into(),
         version: "0.1.0".into(),
         platform: "test".into(),
+        data_dir: "/tmp/.meshagent".into(),
+        log_path: "/tmp/.meshagent/server.log".into(),
     }
 }
 
@@ -110,7 +112,7 @@ async fn drive_conn(
             protocol_version: PROTOCOL_VERSION,
             server: server_info(),
             latest_seq: latest,
-            link_id: None,
+            link: None,
         },
     )
     .await;

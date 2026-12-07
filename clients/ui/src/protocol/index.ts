@@ -1,6 +1,7 @@
 // 协议类型统一导出入口（仅重新导出 crates/protocol 自动生成文件，禁止在此手写协议结构）。
 export type { ApprovalDecision } from "./generated/ApprovalDecision";
 export type { ApprovalRequest } from "./generated/ApprovalRequest";
+export type { AutoCompactSpec } from "./generated/AutoCompactSpec";
 export type { ClientFrame } from "./generated/ClientFrame";
 export type { Command } from "./generated/Command";
 export type { ContextResetKind } from "./generated/ContextResetKind";
@@ -26,6 +27,7 @@ export type { QuestionRequest } from "./generated/QuestionRequest";
 export type { QueuedMessage } from "./generated/QueuedMessage";
 export type { QuotaBucket } from "./generated/QuotaBucket";
 export type { QuotaSource } from "./generated/QuotaSource";
+export type { QuotaWindow } from "./generated/QuotaWindow";
 export type { Reply } from "./generated/Reply";
 export type { RpcResult } from "./generated/RpcResult";
 export type { ServerFrame } from "./generated/ServerFrame";
@@ -36,4 +38,5 @@ export type { Session } from "./generated/Session";
 export type { SessionProcessInfo } from "./generated/SessionProcessInfo";
 export type { SessionStats } from "./generated/SessionStats";
 export type { SessionStatus } from "./generated/SessionStatus";
+export type { TurnKind } from "./generated/TurnKind";
 export type { TurnUsage } from "./generated/TurnUsage";

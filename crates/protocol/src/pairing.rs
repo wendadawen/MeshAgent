@@ -11,14 +11,13 @@ pub const PAIRING_PREFIX: &str = "ma1-";
 
 /// 一次性配对码载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
 pub struct PairingPayload {
     pub version: u8,
     pub node_id: String,
     pub name: String,
     /// 同 Wi-Fi 优先尝试的局域网地址列表（如 `192.168.1.10:39771`）。
     pub lan_addrs: Vec<String>,
-    /// 出门走加密中继时的服务地址（第 2 阶段启用）。
+    /// 出门走加密中继时的服务地址。
     pub relay_url: Option<String>,
     /// Hub 的 Noise 静态公钥（Base64 编码的 32 字节 Curve25519 公钥），用于端到端防中间人校验。
     #[serde(default)]

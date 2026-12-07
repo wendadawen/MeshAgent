@@ -14,6 +14,7 @@ import {
   VENDOR_NAME,
 } from "../../state/format";
 import { useModels, useTimeline } from "../../state/selectors";
+import { useMesh } from "../../state/store";
 import type { Entry, ModelInfo, Session, SwitchNoteMeta } from "../../state/types";
 import { copyText, fillComposer, openLightbox } from "../../state/ui";
 import { useNow } from "../hooks";
@@ -129,7 +130,10 @@ function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
 
 function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
   const { session } = props;
-  const dir = sessionDir(session);
+  const dataDir = useMesh((s) =>
+    s.connection.state === "connected" ? s.connection.server.data_dir : null,
+  );
+  const dir = sessionDir(session, dataDir);
   return (
     <div className={styles.empty}>
       <VendorMark kind={session.provider} size="hero" />

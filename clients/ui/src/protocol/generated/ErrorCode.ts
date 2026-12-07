@@ -3,4 +3,4 @@
 /**
  * 稳定错误码。新增错误码须同步补齐前端文案表。
  */
-export type ErrorCode = "unauthorized" | "forbidden" | "protocol_mismatch" | "unsupported" | "pairing_code_invalid" | "pairing_code_expired" | "pairing_code_limit" | "last_admin" | "not_found" | "session_archived" | "session_busy" | "session_idle" | "path_not_found" | "provider_unavailable" | "turn_failed" | "agent_exited" | "invalid_input" | "storage" | "workspace" | "hub_not_found" | "disconnected" | "timeout" | "transport" | "hub_store" | "local_hub_start_failed" | "unknown";
+export type ErrorCode = "unauthorized" | "forbidden" | "protocol_mismatch" | "unsupported" | "pairing_code_invalid" | "pairing_code_expired" | "pairing_code_limit" | "last_admin" | "not_found" | "session_archived" | "session_busy" | "session_idle" | "path_not_found" | "provider_unavailable" | "turn_failed" | "agent_exited" | "invalid_input" | "storage" | "workspace" | "hub_not_found" | "disconnected" | "timeout" | "transport" | "hub_key_mismatch" | "hub_store" | "local_hub_start_failed" | "unknown";

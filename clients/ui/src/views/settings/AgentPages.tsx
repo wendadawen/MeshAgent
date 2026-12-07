@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
-import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
+import { tokens, version, VENDOR_NAME } from "../../state/format";
 import {
   refreshProviders,
   setProviderAutoCompact,
@@ -12,7 +12,7 @@ import {
 } from "../../state/hubActions";
 import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { ProviderKind } from "../../state/types";
+import type { AutoCompactSpec, ProviderKind } from "../../state/types";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
@@ -37,7 +37,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
             label={
               <>
                 {VENDOR_NAME[p.kind]}
-                <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
+                {p.protocol ? <Tag>{p.protocol}</Tag> : null}
               </>
             }
             sub={p.available ? `${version(p.version)} · ${modelSummary}` : "未检测到 CLI"}
@@ -81,7 +81,7 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
         </IconButton>
         <VendorMark kind={provider.kind} size="tile" />
         {VENDOR_NAME[provider.kind]}
-        <Tag>{VENDOR_PROTOCOL[provider.kind]}</Tag>
+        {provider.protocol ? <Tag>{provider.protocol}</Tag> : null}
       </div>
       <Group
         title={`模型显示（${enabledCount}/${provider.models.length}）`}
@@ -150,7 +150,7 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
           </>
         )}
       </Card>
-      <AutoCompactSection kind={provider.kind} canEdit={canEdit} />
+      <AutoCompactSection kind={provider.kind} spec={provider.auto_compact} canEdit={canEdit} />
       <Group title="CLI" />
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
@@ -170,51 +170,18 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
   );
 }
 
-interface AutoCompactPreset {
-  label: string;
-  value: string;
+function presetLabel(value: string): string {
+  if (value === "off") return "关闭（仅手动）";
+  if (value.endsWith("%")) return value;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? tokens(n).toUpperCase() : value;
 }
 
-interface AutoCompactMeta {
-  presets: AutoCompactPreset[];
-  placeholder: string;
-  hint: string;
-}
-
-const AUTO_COMPACT_META: Partial<Record<ProviderKind, AutoCompactMeta>> = {
-  claude: {
-    presets: [
-      { label: "默认", value: "" },
-      { label: "关闭（仅手动）", value: "off" },
-      { label: "85%", value: "85%" },
-      { label: "95%", value: "95%" },
-    ],
-    placeholder: "如 off / 85% / 800K",
-    hint: "支持关闭自动压缩（off）、百分比或 ≥ 100K 的 token 上限；空闲会话自动生效，运行中会话休眠再唤醒后生效。",
-  },
-  codex: {
-    presets: [
-      { label: "默认", value: "" },
-      { label: "关闭（仅手动）", value: "off" },
-      { label: "900K", value: "900000" },
-    ],
-    placeholder: "如 off / 900K / 900000",
-    hint: "Codex 支持关闭自动压缩（off）或具体 token 上限（不支持百分比）；空闲会话自动生效。",
-  },
-};
-
-const AUTO_COMPACT_READONLY: Partial<Record<ProviderKind, { value: string; sub: string }>> = {
-  agy: {
-    value: "默认 (~512K)",
-    sub: "agy acp 协议暂不支持覆盖自动压缩阈值（仅交互式终端生效），需手动整理时可在对话发送 /compact",
-  },
-  cursor: {
-    value: "云端托管",
-    sub: "Cursor 由云端管理上下文，不支持自定义自动压缩阈值",
-  },
-};
-
-function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
+function AutoCompactSection(props: {
+  kind: ProviderKind;
+  spec: AutoCompactSpec;
+  canEdit: boolean;
+}) {
   const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
@@ -223,22 +190,52 @@ function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
     setDraft(saved);
   }, [saved]);
 
-  const readonlyInfo = AUTO_COMPACT_READONLY[props.kind];
-  if (readonlyInfo) {
+  if (props.spec.mode === "cloud_managed") {
     return (
       <>
         <Group title="上下文自动压缩" />
         <Card>
-          <Row label="触发阈值" sub={readonlyInfo.sub}>
-            <Value tone="off">{readonlyInfo.value}</Value>
+          <Row label="触发阈值" sub="该厂商由云端托管上下文，不支持自定义自动压缩阈值">
+            <Value tone="off">云端托管</Value>
           </Row>
         </Card>
       </>
     );
   }
 
-  const meta = AUTO_COMPACT_META[props.kind];
-  if (!meta) return null;
+  if (props.spec.mode === "fixed_default") {
+    return (
+      <>
+        <Group title="上下文自动压缩" />
+        <Card>
+          <Row
+            label="触发阈值"
+            sub="当前协议暂不支持覆盖自动压缩阈值（仅交互式终端生效），需手动整理时可在对话发送 /compact"
+          >
+            <Value tone="off">默认 ({props.spec.default_label})</Value>
+          </Row>
+        </Card>
+      </>
+    );
+  }
+
+  const { supports_off, supports_percent, min_tokens, presets } = props.spec;
+  const chips = [
+    { label: "默认", value: "" },
+    ...presets.map((value) => ({ label: presetLabel(value), value })),
+  ];
+  const minText = tokens(min_tokens).toUpperCase();
+  const caps = [
+    supports_off ? "关闭（off）" : null,
+    supports_percent ? "百分比" : null,
+    min_tokens > 1000 ? `≥ ${minText} 的 token 上限` : "具体 token 上限",
+  ]
+    .filter(Boolean)
+    .join("、");
+  const placeholder = supports_percent
+    ? `如 ${supports_off ? "off / " : ""}85% / 800K`
+    : `如 ${supports_off ? "off / " : ""}900K / 900000`;
+  const hint = `支持${caps}${supports_percent ? "" : "（不支持百分比）"}；空闲会话自动生效，运行中会话休眠再唤醒后生效。`;
 
   const commit = async (value: string) => {
     if (!props.canEdit || saving) return;
@@ -258,7 +255,7 @@ function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
       <Card>
         <div className={styles.compactBody}>
           <div className={styles.compactChips}>
-            {meta.presets.map((preset) => {
+            {chips.map((preset) => {
               const active = saved === preset.value;
               return (
                 <button
@@ -280,10 +277,10 @@ function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
               grow
               value={draft}
               disabled={!props.canEdit || saving}
-              placeholder={meta.placeholder}
+              placeholder={placeholder}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && dirty) void commit(draft);
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && dirty) void commit(draft);
               }}
             />
             <Button
@@ -295,7 +292,7 @@ function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
               保存
             </Button>
           </div>
-          <p className={styles.compactHint}>{meta.hint}</p>
+          <p className={styles.compactHint}>{hint}</p>
         </div>
       </Card>
     </>

@@ -357,7 +357,7 @@ export async function listDirs(path: string | null): Promise<DirListing> {
   return {
     current: reply.current,
     parent: reply.parent,
-    entries: reply.entries.filter((e) => e.is_dir),
+    entries: reply.entries,
   };
 }
 

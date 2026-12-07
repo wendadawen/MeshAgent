@@ -186,6 +186,8 @@ export function createMockHub(onRunningChange: () => void): MockHub {
       name: settings.name,
       version: "0.1.0",
       platform: "macos",
+      data_dir: "/Users/me/.meshagent",
+      log_path: "/Users/me/.meshagent/server.log",
     }),
     listHubs: () => [...saved],
     pairHub,

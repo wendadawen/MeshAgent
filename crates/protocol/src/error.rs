@@ -10,7 +10,6 @@ use ts_rs::TS;
 /// 稳定错误码。新增错误码须同步补齐前端文案表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum ErrorCode {
     /// Link 凭证无效或已被撤销。
     Unauthorized,
@@ -58,6 +57,8 @@ pub enum ErrorCode {
     Timeout,
     /// 网络连接失败或收到无法识别的数据（连接层）。
     Transport,
+    /// Hub 公钥指纹与配对记录不匹配（可能重装或遭遇中间人攻击，需重新配对）。
+    HubKeyMismatch,
     /// 本 Link 的 Hub 列表读写失败（原生壳）。
     HubStore,
     /// 同机 Hub 启动失败（原生壳）。
@@ -69,7 +70,6 @@ pub enum ErrorCode {
 
 /// 统一结构化错误载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
 pub struct ErrorPayload {
     pub code: ErrorCode,
     /// 原始技术说明（CLI 输出、IO 错误等），仅供展开排查；错误码已能说清时为空。

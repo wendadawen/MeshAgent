@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use mesh_protocol::{
-    ErrorPayload, Event, ProviderKind, ProviderQuota, QuotaBucket, QuotaSource, TurnUsage,
+    ErrorPayload, Event, ProviderKind, ProviderQuota, QuotaBucket, QuotaSource, QuotaWindow,
+    TurnUsage,
 };
 
 use crate::gateway::AppState;
@@ -86,8 +87,8 @@ pub(crate) async fn probe_quotas(
     let mut out = Vec::with_capacity(official_list.len());
     for (kind, snap) in official_list {
         let mut buckets = snap.buckets;
-        buckets.push(build_local_bucket("近 5 小时", acc_5h.get(&kind)));
-        buckets.push(build_local_bucket("近 7 天", acc_7d.get(&kind)));
+        buckets.push(build_local_bucket(QuotaWindow::Hours5, acc_5h.get(&kind)));
+        buckets.push(build_local_bucket(QuotaWindow::Days7, acc_7d.get(&kind)));
         out.push(ProviderQuota {
             provider: kind,
             logged_in: snap.logged_in,
@@ -98,10 +99,11 @@ pub(crate) async fn probe_quotas(
     Ok(out)
 }
 
-fn build_local_bucket(label: &str, acc: Option<&BucketAcc>) -> QuotaBucket {
+fn build_local_bucket(window: QuotaWindow, acc: Option<&BucketAcc>) -> QuotaBucket {
     QuotaBucket {
-        label: label.to_owned(),
+        label: String::new(),
         source: QuotaSource::LocalStats,
+        window: Some(window),
         remaining_percent: None,
         resets_at: None,
         detail: None,
@@ -123,7 +125,7 @@ mod tests {
     fn bucket_tracks_cache_tokens_cost_and_distinguishes_missing_usage() {
         let mut without = BucketAcc::default();
         without.record(None);
-        let b0 = build_local_bucket("近 5 小时", Some(&without));
+        let b0 = build_local_bucket(QuotaWindow::Hours5, Some(&without));
         assert_eq!(b0.turns, 1);
         assert!(!b0.has_token_usage);
         assert_eq!(b0.cost_usd_micros, 0);
@@ -137,7 +139,7 @@ mod tests {
             cache_creation_tokens: 50,
             cost_usd_micros: Some(12_500),
         }));
-        let b1 = build_local_bucket("近 5 小时", Some(&with));
+        let b1 = build_local_bucket(QuotaWindow::Hours5, Some(&with));
         assert!(b1.has_token_usage);
         assert_eq!(b1.cache_read_tokens, 800);
         assert_eq!(b1.cache_creation_tokens, 50);

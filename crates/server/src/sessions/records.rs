@@ -362,13 +362,6 @@ impl SessionManager {
         let session = self
             .mutate(session_id, move |session| {
                 session.archived = archived;
-                if archived {
-                    if matches!(session.status, SessionStatus::Idle | SessionStatus::Error) {
-                        session.status = SessionStatus::Archived;
-                    }
-                } else if session.status == SessionStatus::Archived {
-                    session.status = SessionStatus::Idle;
-                }
             })
             .await?;
         let live = if archived {

@@ -6,7 +6,7 @@ use ts_rs::TS;
 use crate::command::{Command, RpcResult};
 use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
-use crate::model::ServerInfo;
+use crate::model::{LinkInfo, ServerInfo};
 
 /// 当前通信协议版本号。
 pub const PROTOCOL_VERSION: u16 = 3;
@@ -14,7 +14,6 @@ pub const PROTOCOL_VERSION: u16 = 3;
 /// 客户端发往服务端的帧。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "frame", rename_all = "snake_case")]
-#[ts(export)]
 pub enum ClientFrame {
     /// 建连后首帧握手：携带 Link 凭证与上次收到的最新序号。
     Hello {
@@ -41,15 +40,15 @@ pub enum ClientFrame {
 /// 服务端发往客户端的帧。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "frame", rename_all = "snake_case")]
-#[ts(export)]
 pub enum ServerFrame {
-    /// 握手成功确认，返回节点信息与当前最新事件序号。
+    /// 握手成功确认，返回节点信息、当前 Link 信息与当前最新事件序号。
     Welcome {
         protocol_version: u16,
         server: ServerInfo,
         #[ts(type = "number")]
         latest_seq: u64,
-        link_id: Option<String>,
+        #[serde(default)]
+        link: Option<LinkInfo>,
     },
     /// Hub 拒绝或终止本连接（凭证失效、协议版本不一致等），随后关闭连接。
     Rejected { error: ErrorPayload },

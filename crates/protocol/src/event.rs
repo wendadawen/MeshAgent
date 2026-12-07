@@ -11,7 +11,6 @@ use crate::model::{
 
 /// 带全局单调递增序号的事件信封（客户端断线重连后凭 `seq` 精确补齐不漏消息）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
 pub struct EventEnvelope {
     /// 服务端全局严格递增序号（从 1 开始）。
     #[ts(type = "number")]
@@ -27,7 +26,6 @@ pub struct EventEnvelope {
 /// Hub 级控制面变更域：用于多端实时同步共享配置，避免客户端必须退出重进页面才看到变动。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
-#[ts(export)]
 pub enum HubScope {
     /// 已配对 Link 列表、名称、权限或在线时间发生变化。
     Links,
@@ -37,10 +35,20 @@ pub enum HubScope {
     Providers,
 }
 
+/// 回合类型：明确区分普通对话与手动上下文压缩，前端不再用启发式猜测。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnKind {
+    /// 普通用户对话回合。
+    #[default]
+    Chat,
+    /// 上下文压缩回合（`/compact`）。
+    Compact,
+}
+
 /// 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export)]
 pub enum Event {
     /// Hub 级控制面状态已更新，在线客户端按自身权限拉取最新快照。
     HubInvalidated { scope: HubScope },
@@ -55,7 +63,11 @@ pub enum Event {
     /// 排队等待发送的消息队列发生变化。
     QueueUpdated { queue: Vec<QueuedMessage> },
     /// 新一轮模型执行开始。
-    TurnStarted { turn_id: String },
+    TurnStarted {
+        turn_id: String,
+        #[serde(default)]
+        kind: TurnKind,
+    },
     /// 助手正文流式增量。
     TextDelta { text: String },
     /// 模型思考过程流式增量。

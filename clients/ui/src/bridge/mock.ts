@@ -81,7 +81,7 @@ export function createMockBridge(): ClientBridge {
     const started = Date.now();
     const turnId = `t${started}`;
     patch(sid, { status: "running" });
-    push(sid, { type: "turn_started", turn_id: turnId });
+    push(sid, { type: "turn_started", turn_id: turnId, kind: "chat" });
     await stream(
       sid,
       run,
@@ -337,17 +337,17 @@ export function createMockBridge(): ClientBridge {
         if (command.archived) stop(command.session_id);
         patch(command.session_id, {
           archived: command.archived,
-          status: command.archived ? "archived" : "idle",
         });
         return { type: "ok" };
       case "compact_session": {
         const sid = command.session_id;
+        const turnId = `k${Date.now()}`;
         const used = Math.round((find(sid)?.context_used ?? 0) * 0.2);
-        push(sid, { type: "turn_started", turn_id: `k${Date.now()}` });
+        push(sid, { type: "turn_started", turn_id: turnId, kind: "compact" });
         push(sid, { type: "context_updated", used, limit: find(sid)?.context_limit ?? 0 });
         push(sid, {
           type: "turn_finished",
-          turn_id: "k",
+          turn_id: turnId,
           ok: true,
           interrupted: false,
           error: null,

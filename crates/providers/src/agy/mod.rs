@@ -98,10 +98,12 @@ async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
             ProviderInfo {
                 kind: ProviderKind::Agy,
                 label: "Antigravity CLI".into(),
+                protocol: "ACP".into(),
                 available: false,
                 version: None,
                 default_model: None,
                 models: Vec::new(),
+                auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Agy),
             },
             Vec::new(),
         );
@@ -124,10 +126,12 @@ async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
         ProviderInfo {
             kind: ProviderKind::Agy,
             label: "Antigravity CLI".into(),
+            protocol: "ACP".into(),
             available: true,
             version,
             default_model,
             models,
+            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Agy),
         },
         raw_models,
     )

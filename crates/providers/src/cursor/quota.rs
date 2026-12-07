@@ -281,6 +281,7 @@ fn make_official_bucket(
     QuotaBucket {
         label: label.to_owned(),
         source: QuotaSource::Official,
+        window: None,
         remaining_percent,
         resets_at,
         detail,

@@ -38,7 +38,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
   it("跨页翻页时无缝缝合被切分的同一回合与上下文曲线接缝", () => {
     const olderPage: EventEnvelope[] = [
       env(1, { type: "user_message", text: "帮我重构", images: [] }),
-      env(2, { type: "turn_started", turn_id: "t1" }),
+      env(2, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(3, { type: "text_delta", text: "前半段" }),
       env(4, { type: "tool_started", call_id: "c1", name: "Read", input_summary: "a.rs" }),
       env(5, { type: "context_updated", used: 240_000, limit: 1_000_000 }),
@@ -103,7 +103,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
   it("Hub 权威 SessionStats 初始化后，向上翻页不重复计数，仅对后续新事件增量叠加", () => {
     const page2: EventEnvelope[] = [
       env(10, { type: "user_message", text: "最新一轮", images: [] }),
-      env(11, { type: "turn_started", turn_id: "t5" }),
+      env(11, { type: "turn_started", turn_id: "t5", kind: "chat" }),
       env(12, { type: "context_updated", used: 366_000, limit: 1_048_576 }),
       env(13, {
         type: "turn_finished",
@@ -148,7 +148,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
     // 向上翻页补回旧回合，不应把总轮数或总 tokens 重复叠加
     const olderPage: EventEnvelope[] = [
       env(1, { type: "user_message", text: "早期一轮", images: [] }),
-      env(2, { type: "turn_started", turn_id: "t1" }),
+      env(2, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(3, {
         type: "turn_finished",
         turn_id: "t1",

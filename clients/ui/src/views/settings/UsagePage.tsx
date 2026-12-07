@@ -3,7 +3,13 @@
 import { useEffect, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { Button, ProgressBar, Tag } from "../../components/controls";
-import { formatResetIn, formatUsd, tokens, VENDOR_NAME } from "../../state/format";
+import {
+  formatResetIn,
+  formatUsd,
+  quotaWindowLabel,
+  tokens,
+  VENDOR_NAME,
+} from "../../state/format";
 import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import type { ProviderQuota, QuotaBucket } from "../../state/types";
@@ -65,7 +71,7 @@ export function UsagePage() {
   let totalTokens7d = 0;
   let totalTurns7d = 0;
   for (const q of list) {
-    const b7 = q.buckets.find((b) => b.source === "local_stats" && b.label === "近 7 天");
+    const b7 = q.buckets.find((b) => b.source === "local_stats" && b.window === "days7");
     if (!b7) continue;
     totalCostMicros += b7.cost_usd_micros;
     totalTokens7d += b7.input_tokens + b7.output_tokens;
@@ -175,11 +181,14 @@ export function UsagePage() {
                 label={VENDOR_NAME[q.provider]}
                 sub={
                   locals.length > 0
-                    ? locals.map((b) => (
-                        <div key={b.label} className={styles.localLine}>
-                          {b.label}：{localDetail(b)}
-                        </div>
-                      ))
+                    ? locals.map((b) => {
+                        const title = b.window ? quotaWindowLabel(b.window) : b.label;
+                        return (
+                          <div key={b.window ?? b.label} className={styles.localLine}>
+                            {title}：{localDetail(b)}
+                          </div>
+                        );
+                      })
                     : "暂无统计"
                 }
               />

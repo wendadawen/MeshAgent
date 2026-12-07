@@ -144,6 +144,7 @@ fn parse_window(label: &str, win: &Value) -> Option<QuotaBucket> {
     Some(QuotaBucket {
         label: label.to_owned(),
         source: QuotaSource::Official,
+        window: None,
         remaining_percent,
         resets_at,
         detail: None,

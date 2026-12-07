@@ -68,10 +68,12 @@ async fn probe_codex_cli() -> ProviderInfo {
         return ProviderInfo {
             kind: ProviderKind::Codex,
             label: "Codex CLI".into(),
+            protocol: "JSON-RPC".into(),
             available: false,
             version: None,
             default_model: None,
             models: Vec::new(),
+            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
         };
     };
     let version = match run_short(&bin, &["--version"], None, &[], PROBE_TIMEOUT).await {
@@ -84,10 +86,12 @@ async fn probe_codex_cli() -> ProviderInfo {
     ProviderInfo {
         kind: ProviderKind::Codex,
         label: "Codex CLI".into(),
+        protocol: "JSON-RPC".into(),
         available: true,
         version,
         default_model,
         models,
+        auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
     }
 }
 

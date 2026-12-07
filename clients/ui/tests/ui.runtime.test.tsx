@@ -38,9 +38,11 @@ const SAMPLE_PROVIDERS: ProviderInfo[] = [
   {
     kind: "cursor",
     label: "Cursor",
+    protocol: "ACP",
     available: true,
     version: "1.0.0",
     default_model: "claude-4",
+    auto_compact: { mode: "cloud_managed" },
     models: [
       {
         id: "claude-4",
@@ -88,7 +90,14 @@ function makeFakeBridge(
   const connect = vi.fn(async () => {
     state = {
       state: "connected",
-      server: { node_id: "hub-1", name: "主力 Mac", version: "0.3.5", platform: "macos" },
+      server: {
+        node_id: "hub-1",
+        name: "主力 Mac",
+        version: "0.3.5",
+        platform: "macos",
+        data_dir: "/Users/me/.meshagent",
+        log_path: "/Users/me/.meshagent/server.log",
+      },
       latestSeq: 2,
       latencyMs: 4,
       via: "lan",
@@ -190,7 +199,14 @@ beforeEach(() => {
     hubName: "主力 Mac",
     connection: {
       state: "connected",
-      server: { node_id: "hub-1", name: "主力 Mac", version: "0.3.5", platform: "macos" },
+      server: {
+        node_id: "hub-1",
+        name: "主力 Mac",
+        version: "0.3.5",
+        platform: "macos",
+        data_dir: "/Users/me/.meshagent",
+        log_path: "/Users/me/.meshagent/server.log",
+      },
       latestSeq: 1,
       latencyMs: 5,
       via: "lan",
@@ -362,7 +378,7 @@ describe("核心页面与状态机运行时防回归", () => {
   it("分页起点为孤立 TurnStarted 时不被误吞为压缩注记，且 /clear 后停止向前翻页", () => {
     const page = foldEvents(
       [
-        { seq: 50, ts: 1, session_id: "s1", event: { type: "turn_started", turn_id: "t50" } },
+        { seq: 50, ts: 1, session_id: "s1", event: { type: "turn_started", turn_id: "t50", kind: "chat" } },
         { seq: 51, ts: 2, session_id: "s1", event: { type: "text_delta", text: "完整正文回答" } },
         {
           seq: 52,
@@ -508,7 +524,7 @@ describe("核心页面与状态机运行时防回归", () => {
 
   it("连续工具调用自动聚合折叠（有失败则展开），流式生成按活跃耗时计算 tok/s", () => {
     const tl = foldEvents([
-      { seq: 1, ts: 1000, session_id: "s1", event: { type: "turn_started", turn_id: "t1" } },
+      { seq: 1, ts: 1000, session_id: "s1", event: { type: "turn_started", turn_id: "t1", kind: "chat" } },
       { seq: 2, ts: 1200, session_id: "s1", event: { type: "thinking_delta", text: "分析代码" } },
       {
         seq: 3,

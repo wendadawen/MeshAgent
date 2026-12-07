@@ -226,10 +226,12 @@ mod tests {
             ProviderInfo {
                 kind: self.kind,
                 label: "Test".into(),
+                protocol: "Mock".into(),
                 available: true,
                 version: Some(format!("v{n}")),
                 default_model: models.first().map(|m| m.id.clone()),
                 models,
+                auto_compact: crate::auto_compact::auto_compact_spec(self.kind),
             }
         }
 

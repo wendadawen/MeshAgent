@@ -1,6 +1,6 @@
 // 界面统一的时间、时长、token、路径与模型名格式（纯函数，格式见 UI_SPEC）。
 
-import type { ModelInfo, ProviderKind, Session } from "./types";
+import type { ModelInfo, ProviderKind, QuotaWindow, Session } from "./types";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -17,13 +17,10 @@ export const VENDOR_NAME: Record<ProviderKind, string> = {
   mock: "Mock",
 };
 
-export const VENDOR_PROTOCOL: Record<ProviderKind, string> = {
-  cursor: "ACP",
-  agy: "ACP",
-  codex: "JSON-RPC",
-  claude: "Stream",
-  mock: "Mock",
-};
+/** 本地用量统计窗口枚举到中文标签的唯一映射。 */
+export function quotaWindowLabel(window: QuotaWindow): string {
+  return window === "hours5" ? "近 5 小时" : "近 7 天";
+}
 
 export function clock(ts: number): string {
   const d = new Date(ts);
@@ -160,9 +157,11 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-/** 会话实际工作目录：无项目会话为 Hub 分配的沙箱目录。 */
-export function sessionDir(session: Session): string {
-  return session.cwd ?? `~/.meshagent/sessions/${session.id}/workspace`;
+/** 会话实际工作目录：无项目会话按 Hub 下发的数据目录拼出沙箱路径。 */
+export function sessionDir(session: Session, dataDir?: string | null): string {
+  if (session.cwd) return session.cwd;
+  const base = (dataDir?.trim() || "~/.meshagent").replace(/[/\\]+$/, "");
+  return `${base}/sessions/${session.id}/workspace`;
 }
 
 /** 「v2.4.1」：只取版本号部分。 */
