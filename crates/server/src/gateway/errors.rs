@@ -60,6 +60,7 @@ impl From<WorkspaceError> for ErrorPayload {
             WorkspaceError::NotFound(path) => Self::new(ErrorCode::PathNotFound, path),
             WorkspaceError::InvalidPath(detail) => Self::new(ErrorCode::InvalidInput, detail),
             WorkspaceError::Io(detail) => Self::new(ErrorCode::Workspace, detail),
+            WorkspaceError::Git(detail) => Self::new(ErrorCode::Workspace, detail),
         }
     }
 }
