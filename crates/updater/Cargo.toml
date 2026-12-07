@@ -1,0 +1,27 @@
+# 客户端统一更新引擎：桌面端与移动端共享镜像路由、配置读写、minisign 验签与 Android 安全下载。
+
+[package]
+name = "mesh-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+minisign-verify = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2"
+webpki-roots = "1"

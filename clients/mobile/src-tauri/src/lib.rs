@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod notify;
+pub mod updater;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,8 +18,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::commands::{HubConnectionStateDto, MobileState};
 use crate::notify::MobileNotifier;
+use crate::updater::{UpdaterState, spawn_startup_cleanup};
 
-const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
+pub(crate) const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -140,6 +142,8 @@ pub fn run() {
                 hubs: Arc::clone(&hubs),
                 notifier: Arc::clone(&notifier),
             });
+            app.manage(UpdaterState::default());
+            spawn_startup_cleanup(app.handle().clone());
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs);
             spawn_notifier_listener(app.handle().clone(), Arc::clone(&pool), notifier);
             Ok(())
@@ -157,11 +161,11 @@ pub fn run() {
             commands::mesh_start_local_hub,
             commands::mesh_sync_notify_prefs,
             commands::mesh_open_external,
-            commands::mesh_update_state,
-            commands::mesh_update_check,
-            commands::mesh_update_install,
-            commands::mesh_update_config,
-            commands::mesh_set_update_config,
+            updater::mesh_update_state,
+            updater::mesh_update_check,
+            updater::mesh_update_install,
+            updater::mesh_update_config,
+            updater::mesh_set_update_config,
         ])
         .build(tauri::generate_context!());
 

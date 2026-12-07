@@ -1,24 +1,20 @@
-// Tauri 原生通信桥（Mac / Windows / Android / iOS 共用，通过强类型 IPC 委托给 crates/connector）。
+// Tauri 原生通信桥（Mac / Windows / Android / iOS 共用，通过强类型 IPC 委托给 crates/connector 与 crates/updater）。
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Command, Reply } from "../protocol";
 import {
-  checkAndroidUpdate,
   createAndroidKeepAliveTracker,
   getAndroidDeviceModel,
-  getAndroidUpdater,
+  hasAndroidApkInstaller,
   hasAndroidBatteryOptControl,
+  installAndroidLocalApk,
   isAndroidIgnoringBatteryOptimizations,
   openAndroidExternal,
-  parseAndroidUpdateConfig,
-  parseAndroidUpdateState,
   registerAndroidBackHandler,
   registerHostResume,
   requestAndroidCamera,
   requestAndroidIgnoreBatteryOptimizations,
-  setAndroidUpdateConfig,
-  subscribeAndroidUpdater,
 } from "./androidNative";
 import type {
   BridgeEvent,
@@ -48,7 +44,6 @@ function detectHostPlatform(): HostPlatform {
 
 export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
-  const androidUpdater = getAndroidUpdater();
   const platform = detectHostPlatform();
   const isMobile = platform === "android" || platform === "ios";
   const trackKeepAlive = createAndroidKeepAliveTracker();
@@ -60,7 +55,7 @@ export function createTauriBridge(): ClientBridge {
       canNativeNotify: true,
       nativeBackgroundNotify: isMobile,
       canManageBatteryOptimization: hasAndroidBatteryOptControl(),
-      canAutoUpdate: !isMobile || androidUpdater !== null,
+      canAutoUpdate: !isMobile || hasAndroidApkInstaller(),
       canScanQr: isMobile,
       hasHardwareKeyboard: !isMobile,
     },
@@ -82,26 +77,26 @@ export function createTauriBridge(): ClientBridge {
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let active = true;
       let unlisten: (() => void) | null = null;
-      const offAndroidUpdate = androidUpdater
-        ? subscribeAndroidUpdater((update) => {
-            if (active) listener({ kind: "update_changed", update });
-          })
-        : null;
       const ready = listen<BridgeEvent>(BRIDGE_EVENT_NAME, (event) => {
         if (!active) return;
         trackKeepAlive(event.payload);
         listener(event.payload);
-      }).then((fn) => {
-        if (active) {
-          unlisten = fn;
-        } else {
-          fn();
-        }
-      });
+      })
+        .then((fn) => {
+          if (active) {
+            unlisten = fn;
+          } else {
+            fn();
+          }
+        })
+        .catch((err) => {
+          // 监听注册失败后复位 Promise，避免后续 connect() 永远卡在已拒绝的 listenerReady 上。
+          if (listenerReady === ready) listenerReady = Promise.resolve();
+          throw err;
+        });
       listenerReady = ready;
       return () => {
         active = false;
-        offAndroidUpdate?.();
         if (unlisten) {
           unlisten();
         }
@@ -126,28 +121,16 @@ export function createTauriBridge(): ClientBridge {
     requestCamera: () => requestAndroidCamera(),
     openExternal: (url: string) =>
       openAndroidExternal(url) ? Promise.resolve() : invoke("mesh_open_external", { url }),
-    getUpdateState: () =>
-      androidUpdater
-        ? Promise.resolve(parseAndroidUpdateState(androidUpdater.getStateJson()))
-        : invoke<UpdateState>("mesh_update_state"),
-    checkUpdate: () =>
-      androidUpdater
-        ? checkAndroidUpdate(androidUpdater)
-        : invoke<UpdateState>("mesh_update_check"),
-    installUpdate: () => {
-      if (androidUpdater) {
-        androidUpdater.install();
-        return Promise.resolve();
+    getUpdateState: () => invoke<UpdateState>("mesh_update_state"),
+    checkUpdate: () => invoke<UpdateState>("mesh_update_check"),
+    async installUpdate(): Promise<void> {
+      const localApk = await invoke<string | null>("mesh_update_install");
+      if (typeof localApk === "string" && localApk.trim()) {
+        installAndroidLocalApk(localApk);
       }
-      return invoke("mesh_update_install");
     },
-    getUpdateConfig: () =>
-      androidUpdater
-        ? Promise.resolve(parseAndroidUpdateConfig(androidUpdater.getConfigJson()))
-        : invoke<UpdateConfig>("mesh_update_config"),
+    getUpdateConfig: () => invoke<UpdateConfig>("mesh_update_config"),
     setUpdateConfig: (input: SetUpdateConfigInput) =>
-      androidUpdater
-        ? Promise.resolve(setAndroidUpdateConfig(androidUpdater, input))
-        : invoke<UpdateConfig>("mesh_set_update_config", { input }),
+      invoke<UpdateConfig>("mesh_set_update_config", { input }),
   };
 }

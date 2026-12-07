@@ -1,67 +1,26 @@
-//! 桌面端应用内自动更新：支持国内加速镜像、进度上报、验签安装与重启。
+//! 桌面端应用内自动更新：复用 `mesh-updater` 统一镜像路由与配置，支持进度上报、验签安装与停机重启。
 //!
 //! 采用「发现后提示，用户确认再下载安装」模式，不在后台静默重启打断对话。
 
-pub mod mirror;
-
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, ErrorPayload};
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State, Url};
+use mesh_updater::{
+    SetUpdateConfigInput, UpdateStateDto, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix,
+    build_check_attempts, build_download_attempts, load_config, normalize_mirror_prefix,
+    save_config, system_proxy_url,
+};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::BRIDGE_EVENT_NAME;
-use crate::updater::mirror::{
-    MirrorMode, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix, build_check_attempts,
-    build_download_urls, load_config, normalize_mirror_prefix, save_config, system_proxy_url,
-};
+use crate::commands::DesktopState;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
-
-/// 推给前端的更新状态快照。
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum UpdateStateDto {
-    Idle {
-        current: String,
-    },
-    Checking {
-        current: String,
-    },
-    UpToDate {
-        current: String,
-    },
-    Available {
-        current: String,
-        version: String,
-        notes: Option<String>,
-    },
-    Downloading {
-        current: String,
-        version: String,
-        percent: u64,
-    },
-    Installing {
-        current: String,
-        version: String,
-    },
-    Error {
-        current: String,
-        message: String,
-    },
-}
-
-/// 前端修改更新配置时的入参。
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetUpdateConfigInput {
-    pub mode: MirrorMode,
-    pub custom_url: String,
-    pub auto_check: bool,
-}
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -105,6 +64,20 @@ impl UpdaterState {
     }
 }
 
+fn config_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("updater.json"))
+}
+
+async fn load_app_config(app: &AppHandle) -> UpdaterConfig {
+    match config_path(app) {
+        Some(path) => load_config(&path).await,
+        None => UpdaterConfig::default(),
+    }
+}
+
 fn friendly_check_error(raw: &str) -> String {
     if raw.contains("Could not fetch a valid release JSON") {
         return "未获取到更新清单（仓库尚未发布正式版本，或网络不可达）".into();
@@ -145,7 +118,7 @@ pub fn mesh_update_state(app: AppHandle, state: State<'_, UpdaterState>) -> Upda
 
 #[tauri::command]
 pub async fn mesh_update_config(app: AppHandle) -> UpdaterConfigDto {
-    let cfg = load_config(&app).await;
+    let cfg = load_app_config(&app).await;
     UpdaterConfigDto::from_config(&cfg)
 }
 
@@ -169,7 +142,9 @@ pub async fn mesh_set_update_config(
         custom_url,
         auto_check: input.auto_check,
     };
-    save_config(&app, &cfg)
+    let path = config_path(&app)
+        .ok_or_else(|| ErrorPayload::new(ErrorCode::Storage, "无法定位应用配置目录"))?;
+    save_config(&path, &cfg)
         .await
         .map_err(|err| ErrorPayload::new(ErrorCode::Storage, err))?;
     Ok(UpdaterConfigDto::from_config(&cfg))
@@ -200,7 +175,7 @@ pub async fn mesh_update_check(
         },
     );
 
-    let cfg = load_config(&app).await;
+    let cfg = load_app_config(&app).await;
     let proxy = system_proxy_url();
     let base_endpoints = configured_endpoints(&app);
     let attempts = build_check_attempts(&cfg, proxy.is_some());
@@ -212,8 +187,8 @@ pub async fn mesh_update_check(
         let mut builder = app.updater_builder().timeout(DOWNLOAD_TIMEOUT);
         if *use_proxy && let Some(proxy_url) = proxy.as_ref() {
             builder = builder.proxy(proxy_url.clone());
-        } else if prefix.is_some() {
-            // 国内加速镜像走直连，避免被缓慢的系统代理拖慢。
+        } else {
+            // 无论镜像还是直连回落，均显式关闭代理，确保故障系统代理能真正被绕过。
             builder = builder.no_proxy();
         }
         let mapped: Vec<Url> = base_endpoints
@@ -284,7 +259,8 @@ pub async fn mesh_update_check(
 pub async fn mesh_update_install(
     app: AppHandle,
     state: State<'_, UpdaterState>,
-) -> Result<(), ErrorPayload> {
+    desktop: State<'_, DesktopState>,
+) -> Result<Option<String>, ErrorPayload> {
     let _guard = state.operation.lock().await;
     let current = app.package_info().version.to_string();
     let pending = state.pending.lock().ok().and_then(|mut guard| guard.take());
@@ -300,15 +276,28 @@ pub async fn mesh_update_install(
     };
 
     let version = update.version.clone();
-    let cfg = load_config(&app).await;
+    let cfg = load_app_config(&app).await;
+    let proxy = system_proxy_url();
     let original_url = update.download_url.clone();
-    let candidates = build_download_urls(winning_prefix.as_deref(), &cfg, &original_url);
+    let candidates = build_download_attempts(
+        winning_prefix.as_deref(),
+        &cfg,
+        proxy.is_some(),
+        &original_url,
+    );
 
     let mut downloaded_bytes: Option<Vec<u8>> = None;
     let mut last_error: Option<String> = None;
 
-    for url in candidates {
+    for (url, _prefix, use_proxy) in candidates {
         update.download_url = url;
+        if use_proxy && let Some(proxy_url) = proxy.as_ref() {
+            update.proxy = Some(proxy_url.clone());
+            update.no_proxy = false;
+        } else {
+            update.proxy = None;
+            update.no_proxy = true;
+        }
         state.publish(
             &app,
             UpdateStateDto::Downloading {
@@ -354,14 +343,7 @@ pub async fn mesh_update_install(
     }
 
     let Some(bytes) = downloaded_bytes else {
-        // 放回待安装句柄，方便用户重试而不用重新检查。
-        update.download_url = original_url;
-        if let Ok(mut slot) = state.pending.lock() {
-            *slot = Some(PendingUpdate {
-                update,
-                winning_prefix,
-            });
-        }
+        restore_pending(&state, update, original_url, winning_prefix);
         let message = last_error.unwrap_or_else(|| "下载更新包失败".into());
         state.publish(
             &app,
@@ -381,6 +363,8 @@ pub async fn mesh_update_install(
         },
     );
     if let Err(err) = update.install(&bytes) {
+        // 安装失败同样恢复待安装句柄，允许用户解决权限或磁盘问题后直接重试。
+        restore_pending(&state, update, original_url, winning_prefix);
         let message = format!("安装更新失败: {err}");
         state.publish(
             &app,
@@ -391,5 +375,22 @@ pub async fn mesh_update_install(
         );
         return Err(ErrorPayload::new(ErrorCode::Storage, message));
     }
+    // 重启前先回收由本桌面端托管的同机 Hub 进程，避免升级后遗留旧版常驻进程。
+    desktop.local_hub.stop_managed();
     app.restart();
+}
+
+fn restore_pending(
+    state: &UpdaterState,
+    mut update: Update,
+    original_url: Url,
+    winning_prefix: Option<String>,
+) {
+    update.download_url = original_url;
+    if let Ok(mut slot) = state.pending.lock() {
+        *slot = Some(PendingUpdate {
+            update,
+            winning_prefix,
+        });
+    }
 }
