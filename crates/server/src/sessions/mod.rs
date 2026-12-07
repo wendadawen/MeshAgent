@@ -5,13 +5,16 @@ mod error;
 mod handoff;
 mod live;
 pub mod manager;
+mod orchestration;
 mod processes;
 mod pump;
 mod records;
 mod telemetry;
 mod turn;
 
+pub use engine::ExtraMcpProvider;
 pub use error::SessionError;
 pub use handoff::SwitchAgentParams;
 pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager};
+pub use orchestration::CreateChildParams;
 pub use records::CreateParams as CreateSessionParams;

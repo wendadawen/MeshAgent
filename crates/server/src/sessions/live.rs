@@ -51,6 +51,8 @@ pub(super) struct LiveState {
     pub in_flight_handoff: Option<String>,
     /// 启动/重启后是否已校验过持久化事件流中的未完成交接（避免依赖 `external_id.is_none()` 误跳过）。
     pub handoff_checked: bool,
+    /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
+    pub mcp_dirty: bool,
 }
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
@@ -188,6 +190,7 @@ impl LiveSession {
                 pending_handoff: None,
                 in_flight_handoff: None,
                 handoff_checked: false,
+                mcp_dirty: false,
             }),
             action: Mutex::new(()),
         }
@@ -207,8 +210,22 @@ impl LiveSession {
                     "Hub 正在停机，已拒绝启动新进程".into(),
                 ));
             }
-            if self.inner.lock().await.driver.is_some() {
-                return Ok(());
+            let stale_driver = {
+                let mut state = self.inner.lock().await;
+                if state.driver.is_some() && !state.mcp_dirty {
+                    return Ok(());
+                }
+                state.mcp_dirty = false;
+                if state.driver.is_some() {
+                    state.session.process_alive = false;
+                    state.driver_started_at = None;
+                    state.driver.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(old_driver) = stale_driver {
+                stop_driver(old_driver).await;
             }
             let session = self.inner.lock().await.session.clone();
             let provider = engine.providers.get(session.provider).ok_or_else(|| {
@@ -222,11 +239,14 @@ impl LiveSession {
                 .get(&session.provider)
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty());
-            let mcp_servers = engine
+            let mut mcp_servers = engine
                 .store
                 .list_external_mcps()
                 .await
                 .map_err(|err| SessionError::Storage(err.to_string()))?;
+            if let Some(provider) = engine.extra_mcps.read().await.as_ref() {
+                mcp_servers.extend(provider(&session));
+            }
             let spec = SessionLaunchSpec {
                 cwd,
                 model: session.model.clone(),

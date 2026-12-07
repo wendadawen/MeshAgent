@@ -96,6 +96,11 @@ function checkServerLayers() {
       forbid: [/crate::team\b/, /\bsqlx::/],
       desc: "gateway 入口禁止直接依赖 team 或绕过 Store 调用 sqlx",
     },
+    {
+      dir: "crates/server/src/team",
+      forbid: [/crate::gateway\b/, /\bsqlx::/],
+      desc: "team 编排层禁止反向依赖 gateway 或绕过 Store 调用 sqlx",
+    },
   ];
 
   for (const rule of rules) {

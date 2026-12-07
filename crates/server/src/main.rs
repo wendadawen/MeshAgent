@@ -6,12 +6,21 @@ use mesh_server::{ServerConfig, logging, start_server};
 
 #[tokio::main]
 async fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("mcp-bridge") {
+        if let Err(err) = run_mcp_bridge_cli(&raw_args[1..]).await {
+            eprintln!("mesh-server mcp-bridge 失败: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mut bind_addr = "0.0.0.0:39771".to_owned();
     let mut data_dir = default_data_dir();
     let mut node_name = default_node_name();
     let mut enable_mock_provider = false;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bind" => {
@@ -130,4 +139,28 @@ async fn wait_shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
+    let mut addr = String::new();
+    let mut session_id = String::new();
+    let mut idx = 0;
+    while idx < raw.len() {
+        match raw[idx].as_str() {
+            "--addr" if idx + 1 < raw.len() => {
+                addr = raw[idx + 1].clone();
+                idx += 2;
+            }
+            "--session" if idx + 1 < raw.len() => {
+                session_id = raw[idx + 1].clone();
+                idx += 2;
+            }
+            _ => idx += 1,
+        }
+    }
+    let token = std::env::var("MESHAGENT_TEAM_TOKEN").unwrap_or_default();
+    if addr.is_empty() || session_id.is_empty() || token.is_empty() {
+        return Err("缺少 --addr / --session 参数或 MESHAGENT_TEAM_TOKEN 环境变量".into());
+    }
+    mesh_server::team::mcp_bridge::run_mcp_bridge(&addr, &session_id, &token).await
 }

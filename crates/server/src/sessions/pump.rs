@@ -302,15 +302,26 @@ async fn on_approval(
     summary: String,
     detail: Option<String>,
 ) -> Result<(), SessionError> {
+    // 内置总控 MCP 工具（`mesh_team_*`）由 Hub 自身掌控权限与配额，直接自动放行以免打扰用户。
+    if tool_name.contains("mesh_team") {
+        let driver = live.inner.lock().await.driver.clone();
+        if let Some(driver) = driver {
+            let _ = driver
+                .respond_approval(&approval_id, mesh_protocol::ApprovalDecision::Allow)
+                .await;
+        }
+        return Ok(());
+    }
     let (session, request) = {
         let mut state = live.inner.lock().await;
+        let awaiting_parent = state.session.parent_id.is_some();
         let request = ApprovalRequest {
             id: approval_id,
             session_id: state.session.id.clone(),
             tool_name,
             summary,
             detail,
-            awaiting_parent: false,
+            awaiting_parent,
             created_at: now_ms(),
         };
         state.pending.push(request.clone());
@@ -339,12 +350,13 @@ async fn on_question(
 ) -> Result<(), SessionError> {
     let (session, request) = {
         let mut state = live.inner.lock().await;
+        let awaiting_parent = state.session.parent_id.is_some();
         let request = QuestionRequest {
             id: question_id,
             session_id: state.session.id.clone(),
             prompt,
             options,
-            awaiting_parent: false,
+            awaiting_parent,
             created_at: now_ms(),
         };
         state.pending_questions.push(request.clone());

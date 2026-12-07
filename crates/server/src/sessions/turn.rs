@@ -36,6 +36,25 @@ pub(super) async fn begin_turn(
     text: &str,
     images: Vec<ImageAttachment>,
 ) -> Result<(), SessionError> {
+    begin_turn_with_kind(engine, live, TurnKind::Chat, text, images).await
+}
+
+/// 启动一轮 Hub 系统唤醒回合（不覆盖未命名会话标题）。
+pub(super) async fn begin_system_turn(
+    engine: &Engine,
+    live: &LiveSession,
+    text: &str,
+) -> Result<(), SessionError> {
+    begin_turn_with_kind(engine, live, TurnKind::System, text, Vec::new()).await
+}
+
+async fn begin_turn_with_kind(
+    engine: &Engine,
+    live: &LiveSession,
+    kind: TurnKind,
+    text: &str,
+    images: Vec<ImageAttachment>,
+) -> Result<(), SessionError> {
     let handoff = {
         let mut state = live.inner.lock().await;
         let pending = state.pending_handoff.take();
@@ -60,16 +79,15 @@ pub(super) async fn begin_turn(
         text: driver_text,
         images: images.clone(),
     };
-    let (driver, session_id) =
-        match reserve_turn(engine, live, TurnKind::Chat, Some((text, images))).await {
-            Ok(reserved) => reserved,
-            Err(err) => {
-                if let Some(ctx) = handoff {
-                    live.inner.lock().await.pending_handoff = Some(ctx);
-                }
-                return Err(err);
+    let (driver, session_id) = match reserve_turn(engine, live, kind, Some((text, images))).await {
+        Ok(reserved) => reserved,
+        Err(err) => {
+            if let Some(ctx) = handoff {
+                live.inner.lock().await.pending_handoff = Some(ctx);
             }
-        };
+            return Err(err);
+        }
+    };
     // 交接文本挂入 in_flight_handoff，仅在本轮 TurnFinished(ok=true) 时结清；失败或打断时自动回滚。
     if let Some(ctx) = handoff {
         live.inner.lock().await.in_flight_handoff = Some(ctx);
@@ -155,7 +173,8 @@ async fn reserve_turn(
             .driver
             .clone()
             .ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
-        if let Some((text, images)) = &user_payload
+        if kind == TurnKind::Chat
+            && let Some((text, images)) = &user_payload
             && state.session.title.is_empty()
             && let Some(title) = title_from_message(text, images)
         {
