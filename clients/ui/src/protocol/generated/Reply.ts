@@ -12,6 +12,7 @@ import type { QueuedMessage } from "./QueuedMessage";
 import type { ServerInfo } from "./ServerInfo";
 import type { Session } from "./Session";
 import type { SessionProcessInfo } from "./SessionProcessInfo";
+import type { SessionStats } from "./SessionStats";
 
 /**
  * 对应指令的强类型返回载荷。
@@ -20,4 +21,8 @@ export type Reply = { "type": "ok" } | { "type": "pong", server_time: number, } 
 /**
  * 是否还有更早的历史事件可继续向前翻页。
  */
-has_more: boolean, queue: Array<QueuedMessage>, pending_approvals: Array<ApprovalRequest>, pending_questions: Array<QuestionRequest>, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "slept", count: number, };
+has_more: boolean, queue: Array<QueuedMessage>, pending_approvals: Array<ApprovalRequest>, pending_questions: Array<QuestionRequest>, 
+/**
+ * 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
+ */
+stats?: SessionStats, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "slept", count: number, };

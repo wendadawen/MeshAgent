@@ -8,6 +8,7 @@ pub mod manager;
 mod processes;
 mod pump;
 mod records;
+mod telemetry;
 mod turn;
 
 pub use error::SessionError;

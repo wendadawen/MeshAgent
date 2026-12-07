@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, Event, EventEnvelope, ImageAttachment,
-    PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus,
+    PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStats,
+    SessionStatus,
 };
 use mesh_providers::{EgressResolver, LocalEgressResolver, ProviderRegistry};
 use tokio::sync::{Mutex, broadcast};
@@ -18,6 +19,7 @@ use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::handoff::{self, SwitchAgentParams};
 use crate::sessions::live::{self, LiveSession, is_busy, normalize_restarted, provider_err};
 use crate::sessions::records::CreateParams;
+use crate::sessions::telemetry;
 use crate::sessions::turn::{begin_turn, enqueue};
 use crate::storage::Store;
 
@@ -37,6 +39,7 @@ pub struct SessionDetail {
     pub queue: Vec<QueuedMessage>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
+    pub stats: Option<SessionStats>,
 }
 
 /// 统一会话管理器。
@@ -303,6 +306,21 @@ impl SessionManager {
         {
             has_more = false;
         }
+        let stats = if before_seq.is_none() {
+            let page_last_seq = raw.last().map_or(0, |e| e.seq);
+            let telemetry_events = self
+                .engine
+                .store
+                .list_session_telemetry_events(&session.id)
+                .await
+                .map_err(engine::map_store)?;
+            Some(telemetry::build_session_stats(
+                &telemetry_events,
+                page_last_seq,
+            ))
+        } else {
+            None
+        };
         Ok(SessionDetail {
             session,
             events: raw,
@@ -310,6 +328,7 @@ impl SessionManager {
             queue,
             pending_approvals: pending,
             pending_questions,
+            stats,
         })
     }
 

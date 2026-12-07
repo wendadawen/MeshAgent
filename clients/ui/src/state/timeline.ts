@@ -1,17 +1,20 @@
 // 把 Hub 事件增量折叠为对话条目：每个事件只替换受影响的那一条，已完成的回合保持引用不变。
 
-import type { Event, EventEnvelope } from "../protocol";
+import type { Event, EventEnvelope, SessionStats } from "../protocol";
 import { estimateTokens, tokens, VENDOR_NAME } from "./format";
-import type { ContextPoint, Entry, Part, Timeline, TurnEntry } from "./types";
+import {
+  EMPTY_USAGE,
+  addUsage,
+  mergeContextHistory,
+  mergeSplitTurn,
+  pushContextPoint,
+} from "./timelineHelpers";
+import type { Entry, Part, Timeline, TurnEntry } from "./types";
 
 /** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
 const STREAM_GAP_MAX_MS = 2000;
 /** 流式实时速度滑动窗口长度（毫秒）。 */
 const SPEED_WINDOW_MS = 2500;
-/** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
-const MAX_CONTEXT_POINTS = 200;
-/** 触发压缩回落标记的下降比例阈值（低于前值的 85% 视为压缩回落）。 */
-const COMPACT_DROP_RATIO = 0.85;
 
 export const EMPTY_TIMELINE: Timeline = {
   entries: [],
@@ -26,7 +29,26 @@ export const EMPTY_TIMELINE: Timeline = {
   userPending: false,
   context: null,
   contextHistory: [],
+  turnCount: 0,
+  totalUsage: EMPTY_USAGE,
+  hasUsage: false,
+  statsSeq: 0,
+  statsAuthoritative: false,
 };
+
+/** 用 Hub 下发的全量权威统计初始化时间线基线，保证各端首屏统计与曲线 100% 一致。 */
+export function seedSessionStats(tl: Timeline, stats: SessionStats | undefined): Timeline {
+  if (!stats) return tl;
+  return {
+    ...tl,
+    turnCount: stats.turn_count,
+    totalUsage: stats.total_usage,
+    hasUsage: stats.has_usage,
+    contextHistory: stats.context_history,
+    statsSeq: Math.max(tl.statsSeq, stats.as_of_seq),
+    statsAuthoritative: true,
+  };
+}
 
 export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
   return events.reduce(applyEvent, base);
@@ -65,7 +87,18 @@ export function prependOlderEvents(
       ? Math.min(foldedOlder.firstSeq, current.firstSeq)
       : (foldedOlder.firstSeq ?? current.firstSeq);
   const cleared = current.cleared || foldedOlder.cleared;
-  const contextHistory = mergeContextHistory(foldedOlder.contextHistory, current.contextHistory);
+  const contextHistory = current.statsAuthoritative
+    ? current.contextHistory
+    : mergeContextHistory(foldedOlder.contextHistory, current.contextHistory);
+  const turnCount = current.statsAuthoritative
+    ? current.turnCount
+    : current.turnCount + foldedOlder.turnCount;
+  const totalUsage = current.statsAuthoritative
+    ? current.totalUsage
+    : addUsage(current.totalUsage, foldedOlder.totalUsage);
+  const hasUsage = current.statsAuthoritative
+    ? current.hasUsage
+    : current.hasUsage || foldedOlder.hasUsage;
   return {
     ...current,
     entries: [...olderEntries, ...currentEntries],
@@ -75,6 +108,9 @@ export function prependOlderEvents(
     hasMore: cleared ? false : hasMore,
     loadingMore: false,
     contextHistory,
+    turnCount,
+    totalUsage,
+    hasUsage,
   };
 }
 
@@ -208,12 +244,16 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return {
         ...t,
         context: ev.used,
-        contextHistory: pushContextPoint(t.contextHistory, {
-          seq: env.seq,
-          ts: env.ts,
-          used: ev.used,
-          limit: ev.limit,
-        }),
+        statsSeq: Math.max(t.statsSeq, env.seq),
+        contextHistory:
+          env.seq > t.statsSeq
+            ? pushContextPoint(t.contextHistory, {
+                seq: env.seq,
+                ts: env.ts,
+                used: ev.used,
+                limit: ev.limit,
+              })
+            : t.contextHistory,
       };
     case "turn_finished":
       return finishTurn(t, env, ev);
@@ -223,6 +263,8 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         loaded: t.loaded,
         cleared: true,
         lastSeq: env.seq,
+        statsSeq: env.seq,
+        statsAuthoritative: t.statsAuthoritative,
         context: 0,
         contextHistory: [{ seq: env.seq, ts: env.ts, used: 0, limit: 0, reset: "clear" }],
       };
@@ -238,7 +280,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           : "";
       const prevPoint = c.contextHistory[c.contextHistory.length - 1];
       const nextHistory =
-        prevPoint && prevPoint.used > 0
+        env.seq > c.statsSeq && prevPoint && prevPoint.used > 0
           ? pushContextPoint(c.contextHistory, {
               seq: env.seq,
               ts: env.ts,
@@ -261,6 +303,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           },
         }),
         context: null,
+        statsSeq: Math.max(c.statsSeq, env.seq),
         contextHistory: nextHistory,
       };
     }
@@ -409,11 +452,26 @@ function finishTurn(
   env: EventEnvelope,
   ev: Extract<Event, { type: "turn_finished" }>,
 ): Timeline {
+  const counted = env.seq > t.statsSeq;
+  const nextStats: Pick<Timeline, "turnCount" | "totalUsage" | "hasUsage" | "statsSeq"> = counted
+    ? {
+        turnCount: t.turnCount + 1,
+        totalUsage: ev.usage ? addUsage(t.totalUsage, ev.usage) : t.totalUsage,
+        hasUsage: t.hasUsage || ev.usage !== null,
+        statsSeq: Math.max(t.statsSeq, env.seq),
+      }
+    : {
+        turnCount: t.turnCount,
+        totalUsage: t.totalUsage,
+        hasUsage: t.hasUsage,
+        statsSeq: t.statsSeq,
+      };
   const turn = openTurn(t);
   if (!turn || t.open === null) {
+    const base = { ...t, ...nextStats };
     return ev.error
-      ? push(t, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error })
-      : t;
+      ? push(base, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error })
+      : base;
   }
   const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   if (turn.compactFrom !== null && state === "done") {
@@ -423,6 +481,7 @@ function finishTurn(
         : `上下文已压缩 · ${tokens(turn.compactFrom)} → ${tokens(t.context)}`;
     return {
       ...replaceAt(t, t.open, { kind: "note", key: turn.key, ts: env.ts, text }),
+      ...nextStats,
       open: null,
     };
   }
@@ -440,92 +499,5 @@ function finishTurn(
     lastStreamAt: null,
     streamSamples: [],
   };
-  return { ...replaceAt(t, t.open, finished), open: null };
-}
-
-/** 追加上下文采样点：自动去重连续平稳点，并识别显著回落为压缩节点。 */
-function pushContextPoint(history: ContextPoint[], raw: ContextPoint): ContextPoint[] {
-  const prev = history[history.length - 1];
-  if (prev && !raw.reset && prev.used === raw.used && prev.limit === raw.limit) {
-    return history;
-  }
-  const reset =
-    raw.reset ??
-    (prev && !prev.reset && prev.used > 0 && raw.used < prev.used * COMPACT_DROP_RATIO
-      ? "compact"
-      : undefined);
-  const point: ContextPoint = reset ? { ...raw, reset } : raw;
-  const next = [...history, point];
-  return next.length > MAX_CONTEXT_POINTS ? next.slice(next.length - MAX_CONTEXT_POINTS) : next;
-}
-
-/** 合并前后两页上下文曲线采样点，按 seq 去重升序并补齐接缝处的压缩标记。 */
-function mergeContextHistory(older: ContextPoint[], current: ContextPoint[]): ContextPoint[] {
-  if (older.length === 0) return current;
-  if (current.length === 0) return older;
-  const seen = new Set<number>();
-  const combined: ContextPoint[] = [];
-  for (const pt of [...older, ...current].sort((a, b) => a.seq - b.seq)) {
-    if (seen.has(pt.seq)) continue;
-    seen.add(pt.seq);
-    combined.push(pt);
-  }
-  let out: ContextPoint[] = [];
-  for (const pt of combined) {
-    out = pushContextPoint(out, pt);
-  }
-  return out;
-}
-
-/** 缝合跨页切分的同一回合：保留较早页前置片段，并用较新页终态覆盖同名工具/审批/提问。 */
-function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
-  const newerById = new Map<string, Part>();
-  for (const part of newer.parts) {
-    if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
-      newerById.set(part.id, part);
-    }
-  }
-  const merged: Part[] = [];
-  const consumed = new Set<string>();
-  for (const part of older.parts) {
-    if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
-      const replacement = newerById.get(part.id);
-      if (replacement) {
-        if (part.kind === "tool" && replacement.kind === "tool" && !replacement.name) {
-          merged.push({
-            ...part,
-            ok: replacement.ok,
-            output: replacement.output,
-            durationMs: Math.max(0, replacement.startedAt - part.startedAt),
-          });
-        } else {
-          merged.push(replacement);
-        }
-        consumed.add(part.id);
-        continue;
-      }
-    }
-    merged.push(part);
-  }
-  for (const part of newer.parts) {
-    if (
-      (part.kind === "tool" || part.kind === "approval" || part.kind === "question") &&
-      consumed.has(part.id)
-    ) {
-      continue;
-    }
-    const last = merged[merged.length - 1];
-    if (last && (part.kind === "think" || part.kind === "text") && last.kind === part.kind) {
-      merged[merged.length - 1] = { ...last, text: last.text + part.text };
-    } else {
-      merged.push(part);
-    }
-  }
-  return {
-    ...newer,
-    ts: older.ts,
-    parts: merged,
-    genMs: older.genMs + newer.genMs,
-    genEstTokens: older.genEstTokens + newer.genEstTokens,
-  };
+  return { ...replaceAt(t, t.open, finished), ...nextStats, open: null };
 }

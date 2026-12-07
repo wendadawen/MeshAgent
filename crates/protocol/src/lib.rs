@@ -14,11 +14,11 @@ pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope};
 pub use model::{
-    AccountProfile, AccountQuota, ApprovalDecision, ApprovalRequest, DecisionActor, DirEntryInfo,
-    ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
-    PermissionMode, ProviderInfo, ProviderKind, ProxyEntry, QuestionOption, QuestionRequest,
-    QueuedMessage, QuotaBucket, QuotaSource, ServerInfo, Session, SessionProcessInfo,
-    SessionStatus, TurnUsage,
+    AccountProfile, AccountQuota, ApprovalDecision, ApprovalRequest, ContextResetKind,
+    ContextSample, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment,
+    LinkInfo, LinkLevel, ModelInfo, PermissionMode, ProviderInfo, ProviderKind, ProxyEntry,
+    QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, ServerInfo, Session,
+    SessionProcessInfo, SessionStats, SessionStatus, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -30,11 +30,12 @@ mod ts_export {
 
     use crate::{
         AccountProfile, AccountQuota, ApprovalDecision, ApprovalRequest, ClientFrame, Command,
-        DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
-        PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProxyEntry, QuestionOption,
-        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RpcResult, ServerFrame,
-        ServerInfo, Session, SessionProcessInfo, SessionStatus, TurnUsage,
+        ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
+        Event, EventEnvelope, ExternalMcpServer, HubScope, HubSettings, ImageAttachment, LinkInfo,
+        LinkLevel, ModelInfo, PairingPayload, PermissionMode, ProviderInfo, ProviderKind,
+        ProxyEntry, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource,
+        Reply, RpcResult, ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionStats,
+        SessionStatus, TurnUsage,
     };
 
     #[test]
@@ -51,6 +52,9 @@ mod ts_export {
             ProviderInfo::export_all_to(&out_dir),
             Session::export_all_to(&out_dir),
             SessionProcessInfo::export_all_to(&out_dir),
+            ContextResetKind::export_all_to(&out_dir),
+            ContextSample::export_all_to(&out_dir),
+            SessionStats::export_all_to(&out_dir),
             ImageAttachment::export_all_to(&out_dir),
             QueuedMessage::export_all_to(&out_dir),
             DecisionActor::export_all_to(&out_dir),

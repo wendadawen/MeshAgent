@@ -322,6 +322,26 @@ impl Store for SqliteStore {
         as_u64(row.0, "seq")
     }
 
+    async fn list_session_telemetry_events(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let rows: Vec<EventRow> = sqlx::query_as(
+            "SELECT seq, ts, session_id, payload_json FROM events \
+             WHERE session_id = ? \
+               AND (payload_json LIKE '%\"turn_finished\"%' \
+                 OR payload_json LIKE '%\"context_updated\"%' \
+                 OR payload_json LIKE '%\"session_cleared\"%' \
+                 OR payload_json LIKE '%\"agent_switched\"%') \
+             ORDER BY seq ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_err)?;
+        rows.into_iter().map(EventRow::into_envelope).collect()
+    }
+
     async fn list_turn_events_since(
         &self,
         since_ts: i64,

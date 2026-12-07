@@ -11,7 +11,13 @@ import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, unexpected } from "./errors";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
-import { EMPTY_TIMELINE, appendLocal, foldEvents, prependOlderEvents } from "./timeline";
+import {
+  EMPTY_TIMELINE,
+  appendLocal,
+  foldEvents,
+  prependOlderEvents,
+  seedSessionStats,
+} from "./timeline";
 import type { Entry, QueuedMessage, SlashCommand } from "./types";
 
 const MAX_CACHED_TIMELINES = 24;
@@ -94,7 +100,8 @@ export async function ensureLoaded(sessionId: string) {
     });
     if (!isHubEpoch(epoch) || detail.type !== "session_detail") return;
     const buffered = loadingBuffers.get(sessionId) ?? [];
-    const folded = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
+    const base = seedSessionStats(foldEvents(detail.events, EMPTY_TIMELINE), detail.stats);
+    const folded = foldEvents(buffered, base);
     let latestQueue = detail.queue;
     for (const env of buffered) {
       if (env.event.type === "queue_updated") latestQueue = env.event.queue;
