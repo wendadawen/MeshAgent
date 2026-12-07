@@ -9,8 +9,15 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const NEAR_BOTTOM = 90;
 const SHOW_JUMP = 400;
+const TOP_LOAD_THRESHOLD = 180;
 
-export function useChatScroll(firstSeq: number | null, lastSeq: number) {
+export interface TopLoadOptions {
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadEarlier: () => void;
+}
+
+export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?: TopLoadOptions) {
   const scroll = useRef<HTMLDivElement>(null);
   const flow = useRef<HTMLDivElement>(null);
   const dock = useRef<HTMLDivElement>(null);
@@ -20,6 +27,8 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number) {
   const lastScrollH = useRef(0);
   const prevFirstSeq = useRef<number | null>(firstSeq);
   const prevLastSeq = useRef(lastSeq);
+  const topLoadRef = useRef<TopLoadOptions | undefined>(topLoad);
+  topLoadRef.current = topLoad;
   const [away, setAway] = useState(false);
   const [fresh, setFresh] = useState(false);
 
@@ -35,6 +44,15 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number) {
     }
     lastScrollH.current = el.scrollHeight;
   }, [firstSeq]);
+
+  // 若当前已加载内容不足一屏且仍有更早历史（无法触发上滑滚动），自动补拉一页铺满视口。
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el || firstSeq === null || !topLoad?.hasMore || topLoad.loadingMore) return;
+    if (el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + 40) {
+      topLoad.onLoadEarlier();
+    }
+  }, [firstSeq, topLoad?.hasMore, topLoad?.loadingMore, topLoad?.onLoadEarlier]);
 
   // 仅当尾部事件序号真正增长且用户不在底部时，才提示「新消息」；清屏复位时收起胶囊。
   useEffect(() => {
@@ -102,6 +120,15 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number) {
       setFresh(false);
     } else if (dist > SHOW_JUMP) {
       setAway(true);
+    }
+    const loader = topLoadRef.current;
+    if (
+      loader?.hasMore &&
+      !loader.loadingMore &&
+      !stick.current &&
+      el.scrollTop <= TOP_LOAD_THRESHOLD
+    ) {
+      loader.onLoadEarlier();
     }
   };
 

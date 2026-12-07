@@ -1,27 +1,15 @@
 .moreWrap {
   display: flex;
   justify-content: center;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 
-.moreBtn {
-  height: 30px;
-  padding: 0 14px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .moreBtn:hover:not(:disabled) {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
-.moreBtn:disabled {
-  opacity: 0.6;
+.moreHint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
 }
 
 .divider {

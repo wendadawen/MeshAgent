@@ -3,7 +3,6 @@
 import { memo } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { loadEarlier } from "../../state/actions";
 import { errorLine } from "../../state/errors";
 import {
   clock,
@@ -39,16 +38,12 @@ export function Flow(props: { session: Session }) {
   const last = entries.length - 1;
   return (
     <>
-      {timeline.hasMore ? (
+      {timeline.loadingMore ? (
         <div className={styles.moreWrap}>
-          <button
-            type="button"
-            className={styles.moreBtn}
-            disabled={timeline.loadingMore}
-            onClick={() => void loadEarlier(session.id)}
-          >
-            {timeline.loadingMore ? "加载中…" : "加载更早消息"}
-          </button>
+          <span className={styles.moreHint}>
+            <Icon name="spin" size={12} spin />
+            正在加载更早消息…
+          </span>
         </div>
       ) : null}
       {entries.map((entry, i) => {
