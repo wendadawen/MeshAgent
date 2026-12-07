@@ -155,12 +155,12 @@ MeshAgent/
 │   │       │   ├── traits.rs               # [接口 4] Store
 │   │       │   └── sqlite.rs               # [1期] SQLite WAL 实现
 │   │       ├── workspace/                  # [底座] 本机项目操作（与对话零耦合）
-│   │       │   ├── traits.rs               # [接口 5] FileSystem
+│   │       │   ├── traits.rs               # [接口 5] FileSystem / GitOps
 │   │       │   ├── files.rs                # [1期选目录 · 5期浏览预览]
 │   │       │   ├── git.rs                  # [4期 worktree · 5期提交图]
 │   │       │   └── terminal.rs             # [5期] 远程 PTY 与后台进程
 │   │       ├── sessions/                   # [核心] 统一会话引擎（含 15 分钟休眠与归档回收）
-│   │       ├── team/                       # [上层·4期] 子会话编组调度、总控 MCP 与审批路由
+│   │       ├── team/                       # [上层·4期] 子会话编组调度、总控 MCP 桥接、审批路由与看门狗
 │   │       └── gateway/                    # [上层·1期] 并发 RPC、配对鉴权、实时踢下线与 seq 推流
 │   │
 │   ├── connector/                          # [1期] 仅依赖 protocol + transport；Link 共享连接引擎
@@ -202,7 +202,7 @@ MeshAgent/
 | 2 | `crates/transport/src/traits.rs` | `Transport` / `Listener` / `Channel` | `lan` / `wss` / 未来 `p2p` 完全可插拔 |
 | 3 | `crates/providers/src/traits.rs` | `SessionDriver`（含 `probe_quota`） | 厂商协议怪癖与额度探测锁死在各自目录内部 |
 | 4 | `crates/server/src/storage/traits.rs` | `Store` | 业务层不直接写 SQL 或磁盘路径 |
-| 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` | 本机项目操作与对话内核隔离 |
+| 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` | 本机项目操作与对话内核隔离 |
 | 6 | `crates/connector/src/traits.rs` | `HubConnector` / `HubStore` | 连接引擎与平台安全存储解耦 |
 | 7 | `clients/ui/src/bridge/interface.ts` | `ClientBridge` | 界面层零原生 API 依赖，全端 100% 共用 |
 
@@ -224,7 +224,7 @@ MeshAgent/
   - 完成 `Noise_XX_25519_ChaChaPoly_BLAKE2s` 端到端加密与大帧分片（`transport/crypto`）、Hub 静态公钥持久化与公钥钉扎防中间人、默认 `0.0.0.0:39771` 局域网直连与零发包路由探测（`transport/lan/addrs`）、零内部依赖单二进制 WSS 盲转中继（`transport/wss-relay`）及动态中继监听（`transport/wss` + `MeshTransport`）、`connector` 局域网优先与自动中继回退（`ConnectionVia`）及共享 `FileHubStore`、多 Hub 切换与记忆、Link 权限升降级（即时生效与最后管理员保护）、Link 通知开关与轻提示音，以及 `clients/mobile` Tauri v2 移动端原生壳与 `.github/workflows/android.yml` 云端 APK 打包流程。
 - **第 3 阶段：会话中途无损换 Agent、统一官方额度与自动压缩策略（已完成）**
   - 完成会话中途无损切换 Agent（≤24K 原文直传 / 超长写 `handoff.md`，兼容 Hub 重启恢复）、统一 `SessionDriver::probe_quota()` 与四家独立隔离 `quota.rs`（Agy / Codex / Claude / Cursor 官方额度 + Hub 近 5h / 7d 本地统计与费用采集）、做活「设置 → 用量」主页面、Hub 权威会话统计与上下文变化曲线，以及按厂商解耦的自动压缩策略配置（代理与多账号职责明确剥离交由专业外部工具管理）。
-- **第 4 阶段：任意会话按编组调度子会话**
-  - 落地 `workspace/git` worktree、`server/team` 编组调度与总控 MCP、父会话优先审批/提问与高风险上报、无输出自动唤醒、归档联动。
+- **第 4 阶段：任意会话按编组调度子会话与通用外部 MCP（已完成）**
+  - 完成 `workspace/git` 隔离 worktree（创建、改动摘要、安全合并与归档保分支清理）、`server/team` 并发模板槽位调度（单层子会话、1–8 并发排队、`send_to_child` 原上下文续聊）、`mesh-server mcp-bridge` 全 4 家统一 stdio 总控 MCP（含 Codex 裸键与合规注解修复）、`ask` 模式先路由父会话裁决与 90 秒自动升级、事件唤醒与无输出看门狗、父会话归档级联清理，以及前端子会话编组编辑器与外部 stdio MCP 管理页。
 - **第 5 阶段：工作区辅助、用量排行与全端扩展**
   - 落地远程终端 PTY、后台进程管理、Git 提交图、文件树与源码预览、外部浏览器 MCP 实时网页标签（CDP `screencast` 转发桥）、会话花费排行与更多平台（桌面端应用内自动更新与国内镜像加速已提前在第 1 阶段落地）。
