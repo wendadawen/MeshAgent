@@ -324,7 +324,7 @@
 .roster {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .rosterEmpty {
@@ -335,10 +335,56 @@
   color: var(--color-text-3);
 }
 
+.rosterRow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-soft);
+  background: var(--color-surface-sub);
+}
+
+.rosterLine {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rosterStepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.rosterCount {
+  min-width: 18px;
+  text-align: center;
+  font-family: var(--font-mono);
+  color: var(--color-text);
+}
+
 .rosterFoot {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rosterWake {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.rosterWakeInput {
+  width: 58px;
 }
 
 @media (max-width: 959px) {

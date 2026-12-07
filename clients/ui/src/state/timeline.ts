@@ -210,6 +210,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
             reason: ev.request.detail,
             decision: null,
             by: "human",
+            awaitingParent: ev.request.awaiting_parent,
             resolvedAt: null,
             cancelled: false,
           },
@@ -218,7 +219,13 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     case "approval_resolved":
       return resolvePart(t, ev.approval_id, (p) =>
         p.kind === "approval"
-          ? { ...p, decision: ev.decision, by: ev.resolved_by ?? "human", resolvedAt: env.ts }
+          ? {
+              ...p,
+              decision: ev.decision,
+              by: ev.resolved_by ?? "human",
+              awaitingParent: false,
+              resolvedAt: env.ts,
+            }
           : p,
       );
     case "question_requested":
@@ -235,6 +242,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
             options: ev.request.options,
             answer: null,
             by: "human",
+            awaitingParent: ev.request.awaiting_parent,
             resolvedAt: null,
             cancelled: false,
           },
@@ -243,8 +251,18 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     case "question_resolved":
       return resolvePart(t, ev.question_id, (p) =>
         p.kind === "question"
-          ? { ...p, answer: ev.answer, by: ev.resolved_by ?? "human", resolvedAt: env.ts }
+          ? {
+              ...p,
+              answer: ev.answer,
+              by: ev.resolved_by ?? "human",
+              awaitingParent: false,
+              resolvedAt: env.ts,
+            }
           : p,
+      );
+    case "request_escalated":
+      return resolvePart(t, ev.request_id, (p) =>
+        p.kind === "approval" || p.kind === "question" ? { ...p, awaitingParent: false } : p,
       );
     case "context_updated":
       return {

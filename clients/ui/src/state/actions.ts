@@ -6,6 +6,7 @@ import type {
   ImageAttachment,
   PermissionMode,
   ProviderKind,
+  SessionRoster,
 } from "../protocol";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, unexpected } from "./errors";
@@ -192,6 +193,7 @@ export interface NewSession {
   thinking: boolean;
   dir: string | null;
   permission: PermissionMode;
+  roster?: SessionRoster;
 }
 
 export async function createSession(input: NewSession): Promise<boolean> {
@@ -208,6 +210,7 @@ export async function createSession(input: NewSession): Promise<boolean> {
       cwd: input.dir,
       title: null,
       permission: input.permission,
+      ...(input.roster && input.roster.rows.length > 0 ? { roster: input.roster } : {}),
       idempotency_key: makeIdempotencyKey(),
     });
     if (reply.type !== "session") throw unexpected(reply);
@@ -223,6 +226,22 @@ export async function createSession(input: NewSession): Promise<boolean> {
     );
     prefs.setLastForHub(targetHubId, { ...input, dir: input.dir ?? prev.dir });
     selectSession(session.id);
+    return true;
+  } catch (err) {
+    reportError(err);
+    return false;
+  }
+}
+
+export async function setSessionRoster(sessionId: string, roster: SessionRoster): Promise<boolean> {
+  try {
+    const reply = await invoke({ type: "set_session_roster", session_id: sessionId, roster });
+    if (reply.type !== "session") throw unexpected(reply);
+    const { type: _t, ...session } = reply;
+    useMesh.setState((s) => ({
+      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+    }));
+    toast(roster.rows.length > 0 ? "子会话编组已保存" : "已清空子会话编组");
     return true;
   } catch (err) {
     reportError(err);

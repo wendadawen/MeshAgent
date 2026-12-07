@@ -21,6 +21,7 @@ interface Run {
 export function createMockBridge(): ClientBridge {
   const listeners = new Set<(event: BridgeEvent) => void>();
   const sessions = initialSessions();
+  let externalMcps: import("../protocol").ExternalMcpServer[] = [];
   const history: EventEnvelope[] = [];
   const queues = new Map<string, QueuedMessage[]>();
   const runs = new Map<string, Run>();
@@ -409,6 +410,25 @@ export function createMockBridge(): ClientBridge {
         const current = command.path || HOME;
         const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
         return { type: "dirs", current, parent, entries: DIRS[current] ?? [] };
+      }
+      case "set_session_roster": {
+        const s = find(command.session_id);
+        if (!s) return { type: "ok" };
+        patch(s.id, { roster: command.roster });
+        return { type: "session", ...s };
+      }
+      case "list_external_mcps":
+        return { type: "external_mcps", servers: externalMcps };
+      case "save_external_mcp": {
+        externalMcps = [
+          ...externalMcps.filter((m) => m.name !== command.server.name),
+          command.server,
+        ].sort((a, b) => a.name.localeCompare(b.name));
+        return { type: "external_mcps", servers: externalMcps };
+      }
+      case "delete_external_mcp": {
+        externalMcps = externalMcps.filter((m) => m.name !== command.name);
+        return { type: "external_mcps", servers: externalMcps };
       }
       default:
         return { type: "ok" };

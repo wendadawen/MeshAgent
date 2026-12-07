@@ -167,16 +167,36 @@ export function SessionInfo(props: { session: Session }) {
               <Icon name="chevR" size={12} />
             </button>
           </div>
+          {session.worktree_branch ? <Row label="隔离分支">{session.worktree_branch}</Row> : null}
         </>
       ) : (
         <>
           <div className={styles.uh}>
             子会话编组
             <Button size="xs" onClick={() => openDialog({ kind: "roster", sessionId: session.id })}>
-              配置
+              {session.roster.rows.length > 0 ? "编辑" : "配置"}
             </Button>
           </div>
-          <div className={styles.unote}>未配置，不会拉起子会话</div>
+          {session.roster.rows.length === 0 ? (
+            <div className={styles.unote}>未配置，不会拉起子会话</div>
+          ) : (
+            <>
+              <Row label="模板 / 并发">
+                {session.roster.rows.length} 行 · 上限{" "}
+                {session.roster.rows.reduce((sum, r) => sum + r.count, 0)}
+              </Row>
+              <Row label="无输出唤醒">
+                {session.roster.silent_wake_minutes > 0
+                  ? `${session.roster.silent_wake_minutes} 分钟`
+                  : "已关闭"}
+              </Row>
+              {session.roster.rows.map((row) => (
+                <Row key={row.id} label={VENDOR_NAME[row.provider]}>
+                  {row.model} ×{row.count}
+                </Row>
+              ))}
+            </>
+          )}
         </>
       )}
     </>

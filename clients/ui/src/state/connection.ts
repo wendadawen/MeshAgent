@@ -228,6 +228,7 @@ function clearHubState() {
     relayUrl: null,
     quotas: [],
     currentLink: null,
+    externalMcps: [],
     providers: [],
     links: [],
     processes: [],
@@ -437,12 +438,18 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
         const { type: _, ...currentLink } = reply;
         useMesh.setState({ currentLink });
         if (currentLink.level === "admin") {
-          const linksReply = await invoke({ type: "list_links" });
-          if (isHubEpoch(epoch) && linksReply.type === "links") {
-            useMesh.setState({ links: linksReply.links });
+          const [linksReply, mcpsReply] = await Promise.all([
+            invoke({ type: "list_links" }),
+            invoke({ type: "list_external_mcps" }),
+          ]);
+          if (isHubEpoch(epoch)) {
+            useMesh.setState({
+              ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
+              ...(mcpsReply.type === "external_mcps" ? { externalMcps: mcpsReply.servers } : {}),
+            });
           }
         } else {
-          useMesh.setState({ links: [] });
+          useMesh.setState({ links: [], externalMcps: [] });
         }
       }),
     );
@@ -460,6 +467,14 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
       invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
         if (!isHubEpoch(epoch) || reply.type !== "providers") return;
         useMesh.setState({ providers: reply.providers });
+      }),
+    );
+  }
+  if (scopes.has("mcps") && useMesh.getState().currentLink?.level === "admin") {
+    tasks.push(
+      invoke({ type: "list_external_mcps" }).then((reply) => {
+        if (!isHubEpoch(epoch) || reply.type !== "external_mcps") return;
+        useMesh.setState({ externalMcps: reply.servers });
       }),
     );
   }
@@ -498,12 +513,18 @@ async function refreshHub() {
       const { type: _, ...currentLink } = reply;
       useMesh.setState({ currentLink });
       if (currentLink.level === "admin") {
-        const linksReply = await invoke({ type: "list_links" });
-        if (isHubEpoch(epoch) && linksReply.type === "links") {
-          useMesh.setState({ links: linksReply.links });
+        const [linksReply, mcpsReply] = await Promise.all([
+          invoke({ type: "list_links" }),
+          invoke({ type: "list_external_mcps" }),
+        ]);
+        if (isHubEpoch(epoch)) {
+          useMesh.setState({
+            ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
+            ...(mcpsReply.type === "external_mcps" ? { externalMcps: mcpsReply.servers } : {}),
+          });
         }
       } else {
-        useMesh.setState({ links: [] });
+        useMesh.setState({ links: [], externalMcps: [] });
       }
     }),
   ]);

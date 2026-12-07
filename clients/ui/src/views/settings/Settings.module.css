@@ -379,7 +379,23 @@
 }
 
 .shortInput {
-  width: 110px;
+  width: 140px;
+}
+
+.mcpEnv {
+  width: 100%;
+  resize: vertical;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.spacer {
+  flex: 1;
 }
 
 .procLink {

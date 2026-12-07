@@ -13,6 +13,7 @@ export function ApprovalCard(props: {
   reason: string | null;
   decision: ApprovalDecision | null;
   by: DecisionActor;
+  awaitingParent?: boolean;
   cancelled: boolean;
   onDecide: (decision: ApprovalDecision) => void;
 }) {
@@ -22,8 +23,11 @@ export function ApprovalCard(props: {
     <div className={pending ? `${styles.card} ${styles.warn}` : `${styles.card} ${styles.settled}`}>
       <div className={styles.head}>
         <Icon name="alert" size={15} className={pending ? styles.icoWarn : styles.icoMuted} />
-        <b>{pending ? "需要审批" : "审批"}</b>
+        <b>{pending ? (props.awaitingParent ? "等待父会话审批" : "需要审批") : "审批"}</b>
         <span className={styles.chip}>{props.tool}</span>
+        {pending && props.awaitingParent ? (
+          <span className={styles.state}>也可直接人工处理</span>
+        ) : null}
         {pending ? null : props.cancelled ? (
           <span className={styles.state}>已取消</span>
         ) : props.decision === "allow" ? (
@@ -60,6 +64,7 @@ export function QuestionCard(props: {
   options: QuestionOption[];
   answer: string | null;
   by: DecisionActor;
+  awaitingParent?: boolean;
   cancelled: boolean;
   onAnswer: (answer: string) => void;
 }) {
@@ -95,7 +100,8 @@ export function QuestionCard(props: {
     <div className={`${styles.card} ${styles.ask}`}>
       <div className={styles.head}>
         <Icon name="help" size={15} className={styles.icoAccent} />
-        <b>需要你回答</b>
+        <b>{props.awaitingParent ? "等待父会话回答" : "需要你回答"}</b>
+        {props.awaitingParent ? <span className={styles.state}>也可直接人工回答</span> : null}
       </div>
       <div className={styles.question}>{props.prompt}</div>
       {props.options.length > 0 ? (

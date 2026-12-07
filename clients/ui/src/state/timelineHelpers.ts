@@ -149,6 +149,7 @@ export function reconcilePending(
       reason: req.detail,
       decision: null,
       by: "human",
+      awaitingParent: req.awaiting_parent,
       resolvedAt: null,
       cancelled: false,
     });
@@ -163,6 +164,7 @@ export function reconcilePending(
       options: req.options,
       answer: null,
       by: "human",
+      awaitingParent: req.awaiting_parent,
       resolvedAt: null,
       cancelled: false,
     });
