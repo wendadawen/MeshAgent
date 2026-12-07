@@ -15,6 +15,7 @@ interface AndroidNativeHost {
   startKeepAlive?(title: string, text: string): void;
   stopKeepAlive?(): void;
   openExternal?(url: string): boolean;
+  deviceModel?(): string;
   isIgnoringBatteryOptimizations?(): boolean;
   requestIgnoreBatteryOptimizations?(): boolean;
 }
@@ -108,9 +109,10 @@ export function setAndroidUpdateConfig(
   return parseAndroidUpdateConfig(updater.setConfig(input.mode, input.customUrl, input.autoCheck));
 }
 
-/** 根据连接状态事件同步 Android 前台保活服务，至少一个在线时保活，全部断开时停止。 */
+/** 根据连接状态事件同步 Android 前台保活服务；仅当在线集合或展示文案真正变化时调用，避免每 20s 心跳重复拉起前台服务。 */
 export function createAndroidKeepAliveTracker(): (event: BridgeEvent) => void {
   const connectedHubs = new Map<string, string>();
+  let lastNotice: string | null = null;
   return (event: BridgeEvent) => {
     if (event.kind !== "state_changed") return;
     if (event.connection.state === "connected") {
@@ -123,14 +125,25 @@ export function createAndroidKeepAliveTracker(): (event: BridgeEvent) => void {
     const host = win().MeshAndroidHost;
     if (!host?.startKeepAlive || !host.stopKeepAlive) return;
     if (connectedHubs.size === 0) {
-      host.stopKeepAlive();
+      if (lastNotice !== null) {
+        lastNotice = null;
+        host.stopKeepAlive();
+      }
       return;
     }
     const names = [...connectedHubs.values()];
     const text =
       names.length === 1 ? `已连接 ${names[0]}` : `已连接 ${names[0]} 等 ${names.length} 台 Hub`;
+    if (text === lastNotice) return;
+    lastNotice = text;
     host.startKeepAlive("MeshAgent", text);
   };
+}
+
+/** 读取 Android 设备型号作为配对默认 Link 名称，非 Android 宿主返回 null。 */
+export function getAndroidDeviceModel(): string | null {
+  const raw = win().MeshAndroidHost?.deviceModel?.()?.trim();
+  return raw ? raw : null;
 }
 
 /** 对接 Android 原生返回手势/按键回调，将全局窗口桥接严格收口在 bridge 层内。 */

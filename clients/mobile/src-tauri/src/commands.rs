@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubPool, HubStore,
-    sync_hub_name,
+    ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubEntry,
+    HubNetworkPatch, HubPool, HubStore, sync_hub_name,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
-use tauri_plugin_notification::NotificationExt;
+use tauri::State;
 
 use crate::notify::{MobileNotifier, NotifyPrefs};
 
@@ -20,40 +19,6 @@ pub struct MobileState {
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
-
-/// 前端看到的已保存 Hub（凭证只留在原生层）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubEntryDto {
-    pub hub_id: String,
-    pub name: String,
-    pub lan_urls: Vec<String>,
-    pub relay_url: Option<String>,
-    pub lan_first: bool,
-    pub use_relay: bool,
-}
-
-impl From<&HubConfig> for HubEntryDto {
-    fn from(hub: &HubConfig) -> Self {
-        Self {
-            hub_id: hub.hub_id.clone(),
-            name: hub.name.clone(),
-            lan_urls: hub.lan_urls.clone(),
-            relay_url: hub.relay_url.clone(),
-            lan_first: hub.lan_first,
-            use_relay: hub.use_relay,
-        }
-    }
-}
-
-/// 修改单个 Hub 的本机网络偏好（未传字段保持不变）。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubNetworkPatchDto {
-    pub lan_first: Option<bool>,
-    pub use_relay: Option<bool>,
-    pub relay_url: Option<String>,
-}
 
 /// 推给前端的连接状态快照。
 #[derive(Debug, Clone, Serialize)]
@@ -137,19 +102,26 @@ fn default_mobile_name() -> String {
 }
 
 #[tauri::command]
-pub async fn mesh_list_hubs(state: State<'_, MobileState>) -> CommandResult<Vec<HubEntryDto>> {
+pub async fn mesh_list_hubs(state: State<'_, MobileState>) -> CommandResult<Vec<HubEntry>> {
     let hubs = state.hubs.list()?;
-    Ok(hubs.iter().map(HubEntryDto::from).collect())
+    Ok(hubs.iter().map(HubEntry::from).collect())
 }
 
 #[tauri::command]
 pub async fn mesh_pair_hub(
     state: State<'_, MobileState>,
     code: String,
-) -> CommandResult<HubEntryDto> {
-    let hub = state.pool.pair(&code, &default_mobile_name()).await?;
+    device_name: Option<String>,
+) -> CommandResult<HubEntry> {
+    let link_name = device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(default_mobile_name);
+    let hub = state.pool.pair(&code, &link_name).await?;
     state.hubs.save(&hub)?;
-    Ok(HubEntryDto::from(&hub))
+    Ok(HubEntry::from(&hub))
 }
 
 #[tauri::command]
@@ -163,8 +135,8 @@ pub async fn mesh_remove_hub(state: State<'_, MobileState>, hub_id: String) -> C
 pub async fn mesh_update_hub_network(
     state: State<'_, MobileState>,
     hub_id: String,
-    patch: HubNetworkPatchDto,
-) -> CommandResult<HubEntryDto> {
+    patch: HubNetworkPatch,
+) -> CommandResult<HubEntry> {
     let hub = state
         .hubs
         .mutate_hub(
@@ -184,7 +156,7 @@ pub async fn mesh_update_hub_network(
             }),
         )?
         .ok_or(ErrorCode::HubNotFound)?;
-    Ok(HubEntryDto::from(&hub))
+    Ok(HubEntry::from(&hub))
 }
 
 #[tauri::command]
@@ -245,13 +217,6 @@ pub async fn mesh_start_local_hub() -> CommandResult<()> {
         ErrorCode::Unsupported,
         "移动端不支持启动本机 Hub",
     ))
-}
-
-#[tauri::command]
-pub fn mesh_notify(app: AppHandle, title: String, body: String) {
-    if let Err(err) = app.notification().builder().title(title).body(body).show() {
-        tracing::warn!("移动端系统通知发送失败: {err}");
-    }
 }
 
 /// 同步前端通知开关到移动端原生通知器。

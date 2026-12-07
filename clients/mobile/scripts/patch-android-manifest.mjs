@@ -4,7 +4,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const BRIDGE_MARKER = "// MESHAGENT_ANDROID_BRIDGES";
+const BRIDGE_START = "// MESHAGENT_ANDROID_BRIDGES";
+const BRIDGE_END = "// MESHAGENT_ANDROID_BRIDGES_END";
 const DEFAULT_REPO = "wendadawen/MeshAgent";
 
 const REQUIRED_PERMISSIONS = [
@@ -34,7 +35,7 @@ const FILE_PROVIDER_XML = `        <provider
                 android:resource="@xml/apk_update_paths" />
         </provider>`;
 
-const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_MARKER}
+const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
     private var meshUpdater: ApkUpdater? = null
     private var meshHost: AndroidHostBridge? = null
     private var meshWebView: WebView? = null
@@ -100,7 +101,8 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_MARKER}
         meshHost = null
         meshWebView = null
         super.onDestroy()
-    }`;
+    }
+    ${BRIDGE_END}`;
 
 export function patchManifestXml(rawXml) {
   let xml = rawXml;
@@ -135,7 +137,15 @@ export function patchManifestXml(rawXml) {
 
 export function patchMainActivityKt(rawSource) {
   let source = rawSource;
-  if (source.includes(BRIDGE_MARKER)) {
+  // 若已注入块标记，就地替换以支持升级后重新执行脚本刷新桥接代码。
+  const startIdx = source.indexOf(`    ${BRIDGE_START}`);
+  const endIdx = source.indexOf(BRIDGE_END);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    source =
+      source.slice(0, startIdx) +
+      MAIN_ACTIVITY_BRIDGES +
+      source.slice(endIdx + BRIDGE_END.length);
+  } else if (source.includes(BRIDGE_START)) {
     return source;
   }
   for (const importLine of [
@@ -153,6 +163,9 @@ export function patchMainActivityKt(rawSource) {
       const insertAt = pkgMatch.index + pkgMatch[0].length;
       source = `${source.slice(0, insertAt)}\n${importLine}${source.slice(insertAt)}`;
     }
+  }
+  if (source.includes(BRIDGE_START)) {
+    return source;
   }
   const classMatch = source.match(/class\s+MainActivity\s*:\s*TauriActivity\(\s*\)/);
   if (!classMatch) {

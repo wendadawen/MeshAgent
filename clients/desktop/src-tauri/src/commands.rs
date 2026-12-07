@@ -5,15 +5,15 @@
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubPool, HubStore,
-    sync_hub_name,
+    ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubEntry,
+    HubNetworkPatch, HubPool, HubStore, sync_hub_name,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_notification::NotificationExt;
+use url::Url;
 
-use crate::device::device_name;
 use crate::local_hub::{LocalHub, LocalHubStatus};
 
 pub struct DesktopState {
@@ -23,41 +23,6 @@ pub struct DesktopState {
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
-
-/// 前端看到的已保存 Hub（凭证只留在原生层）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubEntryDto {
-    pub hub_id: String,
-    pub name: String,
-    pub lan_urls: Vec<String>,
-    pub relay_url: Option<String>,
-    pub lan_first: bool,
-    pub use_relay: bool,
-}
-
-impl From<&HubConfig> for HubEntryDto {
-    fn from(hub: &HubConfig) -> Self {
-        Self {
-            hub_id: hub.hub_id.clone(),
-            name: hub.name.clone(),
-            lan_urls: hub.lan_urls.clone(),
-            relay_url: hub.relay_url.clone(),
-            lan_first: hub.lan_first,
-            use_relay: hub.use_relay,
-        }
-    }
-}
-
-/// 修改单个 Hub 的本机网络偏好（未传字段保持不变）。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubNetworkPatchDto {
-    pub lan_first: Option<bool>,
-    pub use_relay: Option<bool>,
-    /// 空字符串表示清空本地保存的中继地址。
-    pub relay_url: Option<String>,
-}
 
 /// 推给前端的连接状态快照。
 #[derive(Debug, Clone, Serialize)]
@@ -101,9 +66,9 @@ impl From<ConnectionState> for HubConnectionStateDto {
 }
 
 #[tauri::command]
-pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> CommandResult<Vec<HubEntryDto>> {
+pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> CommandResult<Vec<HubEntry>> {
     let hubs = state.hubs.list()?;
-    Ok(hubs.iter().map(HubEntryDto::from).collect())
+    Ok(hubs.iter().map(HubEntry::from).collect())
 }
 
 /// 用配对码添加 Hub：换取凭证后保存，Link 名称默认取本机设备名。
@@ -111,10 +76,17 @@ pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> CommandResult<Vec
 pub async fn mesh_pair_hub(
     state: State<'_, DesktopState>,
     code: String,
-) -> CommandResult<HubEntryDto> {
-    let hub = state.pool.pair(&code, &device_name()).await?;
+    device_name: Option<String>,
+) -> CommandResult<HubEntry> {
+    let link_name = device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(crate::device::device_name);
+    let hub = state.pool.pair(&code, &link_name).await?;
     state.hubs.save(&hub)?;
-    Ok(HubEntryDto::from(&hub))
+    Ok(HubEntry::from(&hub))
 }
 
 #[tauri::command]
@@ -128,8 +100,8 @@ pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> 
 pub async fn mesh_update_hub_network(
     state: State<'_, DesktopState>,
     hub_id: String,
-    patch: HubNetworkPatchDto,
-) -> CommandResult<HubEntryDto> {
+    patch: HubNetworkPatch,
+) -> CommandResult<HubEntry> {
     let hub = state
         .hubs
         .mutate_hub(
@@ -149,7 +121,7 @@ pub async fn mesh_update_hub_network(
             }),
         )?
         .ok_or(ErrorCode::HubNotFound)?;
-    Ok(HubEntryDto::from(&hub))
+    Ok(HubEntry::from(&hub))
 }
 
 #[tauri::command]
@@ -222,36 +194,48 @@ pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResu
         .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }
 
-/// 使用系统默认浏览器打开外部链接，严格限定 `http://` 与 `https://` 协议（忽略大小写且拒绝控制字符）。
+/// 使用系统默认浏览器打开外部链接，通过标准 URL 解析严格限定有效主机名的 `http://` 与 `https://` 链接。
 #[tauri::command]
 pub fn mesh_open_external(url: String) -> CommandResult<()> {
     let clean = url.trim();
-    let lower = clean.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://"))
-        || clean.chars().any(char::is_control)
+    if clean.chars().any(char::is_control) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "仅允许打开 http:// 或 https:// 外部链接",
+        ));
+    }
+    let parsed = Url::parse(clean).map_err(|_| {
+        ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "仅允许打开 http:// 或 https:// 外部链接",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(|h| h.trim().is_empty())
     {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
             "仅允许打开 http:// 或 https:// 外部链接",
         ));
     }
+    let safe_url = parsed.as_str();
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("open");
-        c.arg(clean);
+        c.arg(safe_url);
         c
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
         // 使用 rundll32 直接交给系统 URL 处理器，避免经由 cmd.exe 解析 `&`/`%` 引发截断或命令注入。
         let mut c = std::process::Command::new("rundll32.exe");
-        c.args(["url.dll,FileProtocolHandler", clean]);
+        c.args(["url.dll,FileProtocolHandler", safe_url]);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut cmd = {
         let mut c = std::process::Command::new("xdg-open");
-        c.arg(clean);
+        c.arg(safe_url);
         c
     };
     let mut child = cmd

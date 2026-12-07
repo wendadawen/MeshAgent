@@ -84,7 +84,7 @@ impl LocalHub {
         }
         std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建数据目录: {err}"))?;
 
-        // 若上次拉起的 Hub 正在收尾退出（如刚收到 StopHub），先等待其彻底退出再决定拉起新进程，避免误判 exit status: 0。
+        // 若上次拉起的 Hub 正在收尾退出（如刚收到 StopHub），先等待其彻底退出；超时仍未就绪则强制终止再重启。
         if !self.need_spawn()? {
             let wait_exit_until = tokio::time::Instant::now() + Duration::from_secs(2);
             while tokio::time::Instant::now() < wait_exit_until {
@@ -95,6 +95,12 @@ impl LocalHub {
                     break;
                 }
                 tokio::time::sleep(POLL_STEP).await;
+            }
+            if !self.need_spawn()? {
+                if proc::is_ready(&dir).await {
+                    return Ok(());
+                }
+                self.stop_managed();
             }
         }
 
@@ -127,6 +133,16 @@ impl LocalHub {
             let _ = child.wait();
         }
         Err("同机 Hub 未在 5 秒内就绪".into())
+    }
+
+    /// 停止由本桌面端拉起的托管 `mesh-server` 子进程（用于升级重启前避免遗留旧版本进程）。
+    pub fn stop_managed(&self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     fn data_dir(&self) -> Result<PathBuf, String> {

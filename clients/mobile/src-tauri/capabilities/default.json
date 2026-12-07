@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "MeshAgent 移动端主窗口最小权限配置",
   "windows": ["main"],
-  "permissions": ["core:default", "notification:default"]
+  "permissions": ["core:default"]
 }

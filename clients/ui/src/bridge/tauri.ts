@@ -6,6 +6,7 @@ import type { Command, Reply } from "../protocol";
 import {
   checkAndroidUpdate,
   createAndroidKeepAliveTracker,
+  getAndroidDeviceModel,
   getAndroidUpdater,
   hasAndroidBatteryOptControl,
   isAndroidIgnoringBatteryOptimizations,
@@ -64,7 +65,10 @@ export function createTauriBridge(): ClientBridge {
       hasHardwareKeyboard: !isMobile,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
-    pairHub: (code) => invoke<HubEntry>("mesh_pair_hub", { code }),
+    pairHub: (code) => {
+      const deviceName = getAndroidDeviceModel();
+      return invoke<HubEntry>("mesh_pair_hub", deviceName ? { code, deviceName } : { code });
+    },
     removeHub: (hubId) => invoke("mesh_remove_hub", { hubId }),
     updateHubNetwork: (hubId, patch: HubNetworkPatch) =>
       invoke<HubEntry>("mesh_update_hub_network", { hubId, patch }),
@@ -107,7 +111,7 @@ export function createTauriBridge(): ClientBridge {
     onHostResume: (handler) => registerHostResume(handler),
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
-    notify: (title, body) => invoke("mesh_notify", { title, body }),
+    notify: (title, body) => (isMobile ? Promise.resolve() : invoke("mesh_notify", { title, body })),
     syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
       invoke("mesh_sync_notify_prefs", {
         done: prefs.done,
