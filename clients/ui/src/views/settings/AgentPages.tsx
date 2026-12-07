@@ -134,7 +134,9 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
                       type="button"
                       disabled={!canEdit}
                       className={
-                        on ? agentStyles.modelRow : `${agentStyles.modelRow} ${agentStyles.modelOff}`
+                        on
+                          ? agentStyles.modelRow
+                          : `${agentStyles.modelRow} ${agentStyles.modelOff}`
                       }
                       onClick={() => void toggleProviderModel(provider.kind, m.id, allIds)}
                     >
