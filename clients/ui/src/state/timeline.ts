@@ -2,12 +2,16 @@
 
 import type { Event, EventEnvelope } from "../protocol";
 import { estimateTokens, tokens, VENDOR_NAME } from "./format";
-import type { Entry, Part, Timeline, TurnEntry } from "./types";
+import type { ContextPoint, Entry, Part, Timeline, TurnEntry } from "./types";
 
 /** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
 const STREAM_GAP_MAX_MS = 2000;
 /** 流式实时速度滑动窗口长度（毫秒）。 */
 const SPEED_WINDOW_MS = 2500;
+/** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
+const MAX_CONTEXT_POINTS = 200;
+/** 触发压缩回落标记的下降比例阈值（低于前值的 85% 视为压缩回落）。 */
+const COMPACT_DROP_RATIO = 0.85;
 
 export const EMPTY_TIMELINE: Timeline = {
   entries: [],
@@ -21,34 +25,56 @@ export const EMPTY_TIMELINE: Timeline = {
   lastUser: null,
   userPending: false,
   context: null,
+  contextHistory: [],
 };
 
 export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
   return events.reduce(applyEvent, base);
 }
 
-/** 将更早一页历史事件折叠并无损拼接到当前时间线头部，保留进行中的回合索引与尾部状态。 */
+/** 将更早一页历史事件折叠并无损拼接到当前时间线头部，无缝缝合跨页腰斩回合与上下文曲线。 */
 export function prependOlderEvents(
   olderEvents: EventEnvelope[],
   hasMore: boolean,
   current: Timeline,
 ): Timeline {
-  const older = closeOpen(foldEvents(olderEvents, EMPTY_TIMELINE));
-  const existingKeys = new Set(current.entries.map((entry) => entry.key));
-  const freshEntries = older.entries.filter((entry) => !existingKeys.has(entry.key));
+  const foldedOlder = foldEvents(olderEvents, EMPTY_TIMELINE);
+  const olderOpen = openTurn(foldedOlder);
+  const currentFirst = current.entries[0];
+  let olderEntries: Entry[];
+  let currentEntries = current.entries;
+  let openOffset: number;
+
+  if (olderOpen && foldedOlder.open !== null && currentFirst?.kind === "turn") {
+    // 较早页末尾未收口回合与当前页头部孤立回合属于同一回合的跨页切分，合并而非误判失败。
+    const mergedTurn = mergeSplitTurn(olderOpen, currentFirst);
+    olderEntries = foldedOlder.entries.slice(0, foldedOlder.open);
+    const existingKeys = new Set(currentEntries.slice(1).map((entry) => entry.key));
+    olderEntries = olderEntries.filter((entry) => !existingKeys.has(entry.key));
+    currentEntries = [mergedTurn, ...currentEntries.slice(1)];
+    openOffset = olderEntries.length;
+  } else {
+    const older = closeOpen(foldedOlder);
+    const existingKeys = new Set(currentEntries.map((entry) => entry.key));
+    olderEntries = older.entries.filter((entry) => !existingKeys.has(entry.key));
+    openOffset = olderEntries.length;
+  }
+
   const nextFirstSeq =
-    older.firstSeq !== null && current.firstSeq !== null
-      ? Math.min(older.firstSeq, current.firstSeq)
-      : (older.firstSeq ?? current.firstSeq);
-  const cleared = current.cleared || older.cleared;
+    foldedOlder.firstSeq !== null && current.firstSeq !== null
+      ? Math.min(foldedOlder.firstSeq, current.firstSeq)
+      : (foldedOlder.firstSeq ?? current.firstSeq);
+  const cleared = current.cleared || foldedOlder.cleared;
+  const contextHistory = mergeContextHistory(foldedOlder.contextHistory, current.contextHistory);
   return {
     ...current,
-    entries: [...freshEntries, ...current.entries],
-    open: current.open !== null ? current.open + freshEntries.length : null,
+    entries: [...olderEntries, ...currentEntries],
+    open: current.open !== null ? current.open + openOffset : null,
     firstSeq: nextFirstSeq,
     cleared,
     hasMore: cleared ? false : hasMore,
     loadingMore: false,
+    contextHistory,
   };
 }
 
@@ -99,18 +125,34 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         ],
       }));
     case "tool_finished":
-      return withOpen(t, env, (parts) =>
-        parts.map((p) =>
-          p.kind === "tool" && p.id === ev.call_id
-            ? {
-                ...p,
-                ok: ev.ok,
-                output: ev.output_summary,
-                durationMs: Math.max(0, env.ts - p.startedAt),
-              }
-            : p,
-        ),
-      );
+      return withOpen(t, env, (parts) => {
+        let matched = false;
+        const next = parts.map((p) => {
+          if (p.kind !== "tool" || p.id !== ev.call_id) return p;
+          matched = true;
+          return {
+            ...p,
+            ok: ev.ok,
+            output: ev.output_summary,
+            durationMs: Math.max(0, env.ts - p.startedAt),
+          };
+        });
+        if (matched) return next;
+        // 跨页切分在 tool_started 与 tool_finished 之间时暂存终态，等待向上翻页缝合。
+        return [
+          ...next,
+          {
+            kind: "tool",
+            id: ev.call_id,
+            name: "",
+            input: "",
+            output: ev.output_summary,
+            ok: ev.ok,
+            startedAt: env.ts,
+            durationMs: null,
+          },
+        ];
+      });
     case "approval_requested":
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
@@ -163,7 +205,16 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           : p,
       );
     case "context_updated":
-      return { ...t, context: ev.used };
+      return {
+        ...t,
+        context: ev.used,
+        contextHistory: pushContextPoint(t.contextHistory, {
+          seq: env.seq,
+          ts: env.ts,
+          used: ev.used,
+          limit: ev.limit,
+        }),
+      };
     case "turn_finished":
       return finishTurn(t, env, ev);
     case "session_cleared":
@@ -173,6 +224,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         cleared: true,
         lastSeq: env.seq,
         context: 0,
+        contextHistory: [{ seq: env.seq, ts: env.ts, used: 0, limit: 0, reset: "clear" }],
       };
     case "agent_switched": {
       const c = closeOpen(t);
@@ -184,6 +236,17 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         : hasContext
           ? "（已延续上下文）"
           : "";
+      const prevPoint = c.contextHistory[c.contextHistory.length - 1];
+      const nextHistory =
+        prevPoint && prevPoint.used > 0
+          ? pushContextPoint(c.contextHistory, {
+              seq: env.seq,
+              ts: env.ts,
+              used: 0,
+              limit: 0,
+              reset: "switch",
+            })
+          : c.contextHistory;
       return {
         ...push(c, {
           kind: "note",
@@ -198,6 +261,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           },
         }),
         context: null,
+        contextHistory: nextHistory,
       };
     }
     default:
@@ -377,4 +441,91 @@ function finishTurn(
     streamSamples: [],
   };
   return { ...replaceAt(t, t.open, finished), open: null };
+}
+
+/** 追加上下文采样点：自动去重连续平稳点，并识别显著回落为压缩节点。 */
+function pushContextPoint(history: ContextPoint[], raw: ContextPoint): ContextPoint[] {
+  const prev = history[history.length - 1];
+  if (prev && !raw.reset && prev.used === raw.used && prev.limit === raw.limit) {
+    return history;
+  }
+  const reset =
+    raw.reset ??
+    (prev && !prev.reset && prev.used > 0 && raw.used < prev.used * COMPACT_DROP_RATIO
+      ? "compact"
+      : undefined);
+  const point: ContextPoint = reset ? { ...raw, reset } : raw;
+  const next = [...history, point];
+  return next.length > MAX_CONTEXT_POINTS ? next.slice(next.length - MAX_CONTEXT_POINTS) : next;
+}
+
+/** 合并前后两页上下文曲线采样点，按 seq 去重升序并补齐接缝处的压缩标记。 */
+function mergeContextHistory(older: ContextPoint[], current: ContextPoint[]): ContextPoint[] {
+  if (older.length === 0) return current;
+  if (current.length === 0) return older;
+  const seen = new Set<number>();
+  const combined: ContextPoint[] = [];
+  for (const pt of [...older, ...current].sort((a, b) => a.seq - b.seq)) {
+    if (seen.has(pt.seq)) continue;
+    seen.add(pt.seq);
+    combined.push(pt);
+  }
+  let out: ContextPoint[] = [];
+  for (const pt of combined) {
+    out = pushContextPoint(out, pt);
+  }
+  return out;
+}
+
+/** 缝合跨页切分的同一回合：保留较早页前置片段，并用较新页终态覆盖同名工具/审批/提问。 */
+function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
+  const newerById = new Map<string, Part>();
+  for (const part of newer.parts) {
+    if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
+      newerById.set(part.id, part);
+    }
+  }
+  const merged: Part[] = [];
+  const consumed = new Set<string>();
+  for (const part of older.parts) {
+    if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
+      const replacement = newerById.get(part.id);
+      if (replacement) {
+        if (part.kind === "tool" && replacement.kind === "tool" && !replacement.name) {
+          merged.push({
+            ...part,
+            ok: replacement.ok,
+            output: replacement.output,
+            durationMs: Math.max(0, replacement.startedAt - part.startedAt),
+          });
+        } else {
+          merged.push(replacement);
+        }
+        consumed.add(part.id);
+        continue;
+      }
+    }
+    merged.push(part);
+  }
+  for (const part of newer.parts) {
+    if (
+      (part.kind === "tool" || part.kind === "approval" || part.kind === "question") &&
+      consumed.has(part.id)
+    ) {
+      continue;
+    }
+    const last = merged[merged.length - 1];
+    if (last && (part.kind === "think" || part.kind === "text") && last.kind === part.kind) {
+      merged[merged.length - 1] = { ...last, text: last.text + part.text };
+    } else {
+      merged.push(part);
+    }
+  }
+  return {
+    ...newer,
+    ts: older.ts,
+    parts: merged,
+    genMs: older.genMs + newer.genMs,
+    genEstTokens: older.genEstTokens + newer.genEstTokens,
+  };
 }

@@ -137,7 +137,7 @@ pub(super) async fn switch_agent(
         if state.session.archived {
             return Err(SessionError::Archived);
         }
-        if is_busy(state.session.status) {
+        if is_busy(state.session.status) || !state.queue.is_empty() {
             return Err(SessionError::Busy);
         }
         state.session.clone()
@@ -150,6 +150,12 @@ pub(super) async fn switch_agent(
         .ok_or_else(|| {
             SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
         })?;
+    if !probe.available {
+        return Err(SessionError::Provider(format!(
+            "{} CLI 当前不可用，请先确认已安装",
+            probe.label
+        )));
+    }
     let account_id = validate_account_binding(engine, params.provider, params.account_id).await?;
     let model_explicit = params
         .model
@@ -157,38 +163,40 @@ pub(super) async fn switch_agent(
         .is_some_and(|value| !value.trim().is_empty());
     let model = match params.model {
         Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
-        _ => probe.default_model.unwrap_or_else(|| "default".to_owned()),
+        _ => probe
+            .default_model
+            .clone()
+            .unwrap_or_else(|| "default".to_owned()),
     };
-    let matched = probe.models.iter().find(|m| m.id == model);
-    let effort = params
-        .effort
-        .filter(|e| !e.trim().is_empty())
-        .or_else(|| matched.and_then(|m| m.default_effort.clone()));
-    let thinking = if model_explicit {
-        params.thinking
-    } else {
-        params.thinking || matched.is_some_and(|m| m.default_thinking)
-    };
+    let (effort, fast, thinking) = crate::sessions::records::normalize_model_params(
+        &probe,
+        &model,
+        params.effort,
+        params.fast,
+        params.thinking,
+        model_explicit,
+    );
 
     // 幂等保护：目标厂商/账号/模型参数与当前一致时直接返回，防止连点重复杀进程与刷屏注记。
     if prev.provider == params.provider
         && prev.account_id == account_id
         && prev.model == model
         && prev.effort == effort
-        && prev.fast == params.fast
+        && prev.fast == fast
         && prev.thinking == thinking
     {
         return Ok(prev);
     }
 
-    // 停掉旧常驻驱动，准备切到新厂商/账号
-    live.force_stop().await;
-
+    // 先生成交接上下文再停旧驱动，避免交接失败时残留未广播的 process_alive=true 假状态。
     let handoff = build_handoff_context(engine, &prev.id).await?;
     let (pending_prompt, handoff_path) = match handoff {
         Some((prompt, path)) => (Some(prompt), path),
         None => (None, None),
     };
+
+    // 停掉旧常驻驱动，准备切到新厂商/账号
+    live.force_stop().await;
 
     let updated = {
         let mut state = live.inner.lock().await;
@@ -199,7 +207,7 @@ pub(super) async fn switch_agent(
         state.session.account_id = account_id.clone();
         state.session.model = model.clone();
         state.session.effort = effort;
-        state.session.fast = params.fast;
+        state.session.fast = fast;
         state.session.thinking = thinking;
         state.session.external_id = None;
         state.session.context_used = None;
@@ -300,12 +308,17 @@ fn render_transcript(events: &[EventEnvelope]) -> String {
                 if images.is_empty() {
                     let _ = writeln!(out, "### 用户\n{}\n", text.trim());
                 } else {
-                    let _ = writeln!(
-                        out,
-                        "### 用户\n{}\n（附带 {} 张图片）\n",
-                        text.trim(),
-                        images.len()
-                    );
+                    let names: Vec<&str> = images
+                        .iter()
+                        .map(|img| img.name.trim())
+                        .filter(|n| !n.is_empty())
+                        .collect();
+                    let note = if names.is_empty() {
+                        format!("（附带 {} 张图片）", images.len())
+                    } else {
+                        format!("（附带 {} 张图片：{}）", images.len(), names.join("、"))
+                    };
+                    let _ = writeln!(out, "### 用户\n{}\n{note}\n", text.trim());
                 }
             }
             Event::TextDelta { text } => assistant_buf.push_str(text),
@@ -324,6 +337,23 @@ fn render_transcript(events: &[EventEnvelope]) -> String {
                 let status = if *ok { "成功" } else { "失败" };
                 let brief: String = output_summary.chars().take(240).collect();
                 let _ = writeln!(out, "- 工具结果（{status}）: {brief}\n");
+            }
+            Event::ApprovalResolved { decision, .. } => {
+                flush_assistant(&mut assistant_buf, &mut out);
+                let label = match decision {
+                    mesh_protocol::ApprovalDecision::Allow => "已批准",
+                    mesh_protocol::ApprovalDecision::Deny => "已拒绝",
+                };
+                let _ = writeln!(out, "- 工具审批决策：{label}\n");
+            }
+            Event::QuestionRequested { request } => {
+                flush_assistant(&mut assistant_buf, &mut out);
+                let brief: String = request.prompt.chars().take(240).collect();
+                let _ = writeln!(out, "- 助手提问：{brief}");
+            }
+            Event::QuestionResolved { answer, .. } => {
+                let brief: String = answer.chars().take(240).collect();
+                let _ = writeln!(out, "- 用户回答：{brief}\n");
             }
             Event::TurnFinished { .. } => flush_assistant(&mut assistant_buf, &mut out),
             _ => {}

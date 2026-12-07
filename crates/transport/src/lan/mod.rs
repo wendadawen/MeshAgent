@@ -5,9 +5,9 @@ mod listener;
 
 use async_trait::async_trait;
 
-use crate::crypto::{NoiseKeypair, handshake_initiator};
+use crate::crypto::{NoiseKeypair, decode_public_key, handshake_initiator};
 use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
-use crate::ws::WsChannel;
+use crate::ws::{WsChannel, ws_config};
 
 pub use addrs::detect_lan_addrs;
 use listener::LanListener;
@@ -54,9 +54,25 @@ impl Transport for LanTransport {
                 url,
                 expected_pub_key,
             } => {
-                let (socket, _) = tokio_tungstenite::connect_async(url)
-                    .await
-                    .map_err(|err| TransportError::Connect(format!("{url}: {err}")))?;
+                let pinned = if self.encrypted {
+                    let key = expected_pub_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .ok_or_else(|| {
+                            TransportError::Codec(
+                                "缺少 Hub 公钥指纹，拒绝建立未钉扎的加密通道".into(),
+                            )
+                        })?;
+                    decode_public_key(key)?;
+                    Some(key)
+                } else {
+                    None
+                };
+                let (socket, _) =
+                    tokio_tungstenite::connect_async_with_config(url, Some(ws_config()), false)
+                        .await
+                        .map_err(|err| TransportError::Connect(format!("{url}: {err}")))?;
                 let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(socket, url.clone()));
                 if !self.encrypted {
                     return Ok(raw);
@@ -65,7 +81,7 @@ impl Transport for LanTransport {
                     Some(kp) => kp.clone(),
                     None => NoiseKeypair::generate()?,
                 };
-                let enc = handshake_initiator(raw, &kp, expected_pub_key.as_deref()).await?;
+                let enc = handshake_initiator(raw, &kp, pinned).await?;
                 Ok(Box::new(enc))
             }
             Endpoint::WssRelay { .. } => Err(TransportError::Connect(

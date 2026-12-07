@@ -130,23 +130,25 @@ pub async fn mesh_update_hub_network(
     hub_id: String,
     patch: HubNetworkPatchDto,
 ) -> CommandResult<HubEntryDto> {
-    let mut hub = state
+    let hub = state
         .hubs
-        .list()?
-        .into_iter()
-        .find(|item| item.hub_id == hub_id)
+        .mutate_hub(
+            &hub_id,
+            Box::new(move |hub: &mut HubConfig| {
+                if let Some(lan_first) = patch.lan_first {
+                    hub.lan_first = lan_first;
+                }
+                if let Some(use_relay) = patch.use_relay {
+                    hub.use_relay = use_relay;
+                }
+                if let Some(ref relay_url) = patch.relay_url {
+                    let trimmed = relay_url.trim();
+                    hub.relay_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                true
+            }),
+        )?
         .ok_or(ErrorCode::HubNotFound)?;
-    if let Some(lan_first) = patch.lan_first {
-        hub.lan_first = lan_first;
-    }
-    if let Some(use_relay) = patch.use_relay {
-        hub.use_relay = use_relay;
-    }
-    if let Some(relay_url) = patch.relay_url {
-        let trimmed = relay_url.trim();
-        hub.relay_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    state.hubs.save(&hub)?;
     Ok(HubEntryDto::from(&hub))
 }
 
@@ -252,7 +254,12 @@ pub fn mesh_open_external(url: String) -> CommandResult<()> {
         c.arg(clean);
         c
     };
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("打开浏览器失败: {err}")))
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("打开浏览器失败: {err}")))?;
+    // 在独立线程回收短命子进程，避免长时间运行桌面端后累积 <defunct> 僵尸进程。
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }

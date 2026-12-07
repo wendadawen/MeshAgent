@@ -1,0 +1,69 @@
+// 前端系统通知、应用内提示与提示音分发：仅负责把状态层产出的 Alert 按偏好投递。
+
+import type { ClientBridge } from "../bridge/interface";
+import { errorText, fail, reportError } from "./errors";
+import { usePrefs } from "./prefs";
+import { toast } from "./store";
+import type { Alert } from "./types";
+
+const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
+  done: "已完成",
+  approval: "等待审批",
+  question: "等待回答",
+};
+
+/** 复用单个 AudioContext 实例，避免自动播放受限时反复创建泄露原生音频线程。 */
+let sharedAudioCtx: AudioContext | null = null;
+
+/** 按本 Link 的通知开关决定是否弹系统通知、应用内提示与提示音。 */
+export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
+  // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留应用内 Toast 与提示音避免重复弹出。
+  const native =
+    bridge?.capabilities.canNativeNotify && !bridge.capabilities.nativeBackgroundNotify
+      ? bridge
+      : null;
+  const prefs = usePrefs.getState().notify;
+  let chimed = false;
+  for (const alert of alerts) {
+    const enabled =
+      alert.kind === "done" ? prefs.done : alert.kind === "failed" ? prefs.failed : prefs.approval;
+    if (!enabled) continue;
+    const text =
+      alert.kind === "failed"
+        ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
+        : ALERT_TEXT[alert.kind];
+    if (native) void native.notify(alert.title, text).catch(reportError);
+    if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
+    if (prefs.sound && !chimed) {
+      chimed = true;
+      playChime();
+    }
+  }
+}
+
+/** 用浏览器内置 Web Audio 播放轻柔提示音，复用单实例避免自动播放受限时泄漏音频线程。 */
+function playChime() {
+  try {
+    const AudioCtx = window.AudioContext;
+    if (!AudioCtx) return;
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => undefined);
+    }
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(784, ctx.currentTime);
+    gain.gain.setValueAtTime(0.06, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.18);
+  } catch {
+    // 忽略自动播放限制或无音频输出设备
+  }
+}

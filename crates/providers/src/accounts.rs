@@ -18,7 +18,10 @@ pub fn default_account_id(provider: ProviderKind) -> String {
 
 /// 判断账号 ID 是否对应厂商的「本机默认登录」策略记录。
 pub fn is_default_account_id(account_id: &str) -> bool {
-    account_id.starts_with("default:")
+    matches!(
+        account_id,
+        "default:claude" | "default:codex" | "default:cursor" | "default:agy" | "default:mock"
+    )
 }
 
 /// 通用厂商账号隔离实现。
@@ -75,7 +78,33 @@ pub fn build_account_env(
         .filter(|s| !s.is_empty());
 
     if let Some(dir) = home {
-        ensure_private_dir(Path::new(dir))?;
+        let base = Path::new(dir);
+        ensure_private_dir(base)?;
+        if !is_default_account_id(&profile.id) {
+            let xdg_config = base.join("xdg-config");
+            let xdg_data = base.join("xdg-data");
+            let xdg_cache = base.join("xdg-cache");
+            let xdg_state = base.join("xdg-state");
+            for sub in [&xdg_config, &xdg_data, &xdg_cache, &xdg_state] {
+                ensure_private_dir(sub)?;
+            }
+            env.push((
+                "XDG_CONFIG_HOME".into(),
+                xdg_config.to_string_lossy().into_owned(),
+            ));
+            env.push((
+                "XDG_DATA_HOME".into(),
+                xdg_data.to_string_lossy().into_owned(),
+            ));
+            env.push((
+                "XDG_CACHE_HOME".into(),
+                xdg_cache.to_string_lossy().into_owned(),
+            ));
+            env.push((
+                "XDG_STATE_HOME".into(),
+                xdg_state.to_string_lossy().into_owned(),
+            ));
+        }
     }
 
     let base_url = profile
@@ -111,7 +140,6 @@ pub fn build_account_env(
         ProviderKind::Cursor => {
             if let Some(dir) = home {
                 env.push(("CURSOR_CONFIG_DIR".into(), dir.to_owned()));
-                env.push(("XDG_CONFIG_HOME".into(), dir.to_owned()));
             }
             if let Some(key) = secret {
                 env.push(("CURSOR_API_KEY".into(), key.to_owned()));
@@ -119,7 +147,8 @@ pub fn build_account_env(
         }
         ProviderKind::Agy => {
             if let Some(dir) = home {
-                env.push(("XDG_CONFIG_HOME".into(), dir.to_owned()));
+                env.push(("AGY_CONFIG_DIR".into(), dir.to_owned()));
+                env.push(("GEMINI_CLI_HOME".into(), dir.to_owned()));
             }
             if let Some(key) = secret {
                 env.push(("GEMINI_API_KEY".into(), key.to_owned()));
@@ -142,15 +171,18 @@ pub fn build_account_env(
     Ok(env)
 }
 
-/// 生成指向本机安全代理桥的完整环境变量集合（大小写双写以兼容各类 Node/Python/Go/Rust CLI）。
+/// 生成指向本机安全代理桥的完整环境变量集合（大小写双写并启用 Node/gRPC 代理兼容）。
 pub fn proxy_env_vars(local_http_url: &str) -> Vec<(String, String)> {
     vec![
         ("HTTP_PROXY".into(), local_http_url.to_owned()),
         ("HTTPS_PROXY".into(), local_http_url.to_owned()),
         ("ALL_PROXY".into(), local_http_url.to_owned()),
+        ("GRPC_PROXY".into(), local_http_url.to_owned()),
         ("http_proxy".into(), local_http_url.to_owned()),
         ("https_proxy".into(), local_http_url.to_owned()),
         ("all_proxy".into(), local_http_url.to_owned()),
+        ("grpc_proxy".into(), local_http_url.to_owned()),
+        ("NODE_USE_ENV_PROXY".into(), "1".into()),
         ("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()),
         ("no_proxy".into(), "127.0.0.1,localhost,::1".into()),
     ]
@@ -174,14 +206,16 @@ pub fn check_account_logged_in(profile: &AccountProfile) -> bool {
 
     match profile.provider {
         ProviderKind::Claude => {
+            let is_isolated = home.is_some();
             let dir = home.or_else(|| user_home.as_ref().map(|h| h.join(".claude")));
             dir.is_some_and(|d| {
                 d.join(".credentials.json").exists()
                     || d.join("credentials.json").exists()
                     || d.join("settings.json").exists()
-            }) || user_home
-                .as_ref()
-                .is_some_and(|h| h.join(".claude.json").exists())
+            }) || (!is_isolated
+                && user_home
+                    .as_ref()
+                    .is_some_and(|h| h.join(".claude.json").exists()))
         }
         ProviderKind::Codex => {
             let dir = home.or_else(|| user_home.as_ref().map(|h| h.join(".codex")));
@@ -206,7 +240,12 @@ fn ensure_private_dir(path: &Path) -> Result<(), ProviderError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            ProviderError::Process(format!(
+                "设置账号隔离目录 {} 权限为 0o700 失败: {err}",
+                path.display()
+            ))
+        })?;
     }
     Ok(())
 }

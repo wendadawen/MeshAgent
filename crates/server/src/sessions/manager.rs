@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -69,6 +69,7 @@ impl SessionManager {
             egress,
             events,
             publish_lock: Arc::new(Mutex::new(())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             data_dir,
         };
         let lives = Arc::new(Mutex::new(HashMap::new()));
@@ -90,8 +91,9 @@ impl SessionManager {
         self.idle_minutes.store(minutes, Ordering::Relaxed);
     }
 
-    /// 优雅关闭全部活跃会话的常驻子进程（带上限超时，避免单个卡死子进程阻塞停机）。
+    /// 优雅关闭全部活跃会话的常驻子进程（先立停机屏障封锁新启动，再带上限超时回收全部已有子进程）。
     pub async fn shutdown_all(&self) {
+        self.engine.shutting_down.store(true, Ordering::SeqCst);
         let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
         if snapshot.is_empty() {
             return;
@@ -106,6 +108,37 @@ impl SessionManager {
             while tasks.join_next().await.is_some() {}
         })
         .await;
+    }
+
+    /// 账号配置变更或删除后，立即停掉绑定该账号的活跃/空闲热进程，防止旧密钥或旧出口策略继续生效。
+    pub async fn stop_sessions_for_account(&self, provider: ProviderKind, account_id: &str) {
+        let is_default = mesh_providers::is_default_account_id(account_id);
+        let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
+        let mut matched = Vec::new();
+        for live in snapshot {
+            let state = live.inner.lock().await;
+            if state.session.provider != provider {
+                continue;
+            }
+            let hit = if is_default {
+                state.session.account_id.is_none()
+                    || state.session.account_id.as_deref() == Some(account_id)
+            } else {
+                state.session.account_id.as_deref() == Some(account_id)
+            };
+            if hit && state.driver.is_some() {
+                matched.push(Arc::clone(&live));
+            }
+        }
+        for live in matched {
+            live.force_stop().await;
+            let session = {
+                let mut state = live.inner.lock().await;
+                state.session.process_alive = false;
+                state.session.clone()
+            };
+            let _ = self.emit_session(&session).await;
+        }
     }
 
     /// 订阅全局带序号实时事件流。
@@ -229,7 +262,39 @@ impl SessionManager {
         let mut has_more = raw.len() > page_limit as usize;
         if has_more {
             raw.remove(0);
-            align_page_to_boundary(&mut raw);
+            // 若 300 条页内完全落在单条超长回合中间（无任何边界），受控向前补查至首个边界（上限 2000 条），避免翻页腰斩。
+            while has_more
+                && raw.len() < MAX_HISTORY_PAGE_LIMIT as usize
+                && !raw.iter().any(|env| is_page_boundary(&env.event))
+                && let Some(oldest_seq) = raw.first().map(|e| e.seq)
+            {
+                let step = (MAX_HISTORY_PAGE_LIMIT as usize)
+                    .saturating_sub(raw.len())
+                    .min(page_limit as usize) as u32;
+                let mut older = self
+                    .engine
+                    .store
+                    .list_session_events_before(
+                        &session.id,
+                        Some(oldest_seq),
+                        step.saturating_add(1),
+                    )
+                    .await
+                    .map_err(engine::map_store)?;
+                has_more = older.len() > step as usize;
+                if has_more {
+                    older.remove(0);
+                }
+                if older.is_empty() {
+                    has_more = false;
+                    break;
+                }
+                older.append(&mut raw);
+                raw = older;
+            }
+            if has_more {
+                align_page_to_boundary(&mut raw);
+            }
         }
         // `/clear` 是当前视图起点：本页已触达清屏事件时保留完整原始事件，但不再继续向前翻页。
         if raw
@@ -281,6 +346,47 @@ impl SessionManager {
         }
         live.ensure_driver(&self.engine).await?;
         begin_turn(&self.engine, &live, text, images).await?;
+        Ok((false, None))
+    }
+
+    /// 原子将排队中的消息提为立即插话/发送（单次锁内完成移队与发送，断线不丢消息）。
+    pub async fn promote_queued_message(
+        &self,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<(bool, Option<String>), SessionError> {
+        let live = self.live_for(session_id).await?;
+        live.touch().await;
+        let _action = live.action.lock().await;
+        let (removed, sid, queue, busy) = {
+            let mut state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            };
+            let Some(item) = state.queue.remove(pos) else {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            };
+            (
+                item,
+                state.session.id.clone(),
+                live::queue_snapshot(&state.queue),
+                is_busy(state.session.status),
+            )
+        };
+        engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
+        if busy {
+            let new_id = enqueue(&self.engine, &live, removed.text, removed.images, true).await?;
+            let driver = live.inner.lock().await.driver.clone();
+            if let Some(driver) = driver {
+                driver.interrupt().await.map_err(provider_err)?;
+            }
+            return Ok((true, Some(new_id)));
+        }
+        live.ensure_driver(&self.engine).await?;
+        begin_turn(&self.engine, &live, &removed.text, removed.images).await?;
         Ok((false, None))
     }
 

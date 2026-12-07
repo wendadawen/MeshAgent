@@ -26,6 +26,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 每片明文上限（留足 1 字节分片标记与 16 字节 AEAD 认证标签，严守 Noise 65535 上限）。
 const CHUNK_PLAIN_MAX: usize = 60 * 1024;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// 正常大帧所需最大分片数（预留 1 片余量），防止攻击者塞入数百万个空分片饿死工作线程。
+const MAX_CHUNKS: usize = MAX_FRAME_BYTES.div_ceil(CHUNK_PLAIN_MAX) + 1;
+const CHUNK_OVERHEAD: usize = 2 + 1 + NOISE_TAG_LEN;
+const MAX_CIPHER_FRAME_BYTES: usize = MAX_FRAME_BYTES + MAX_CHUNKS * CHUNK_OVERHEAD;
 const FLAG_MORE: u8 = 0x00;
 const FLAG_FINAL: u8 = 0x01;
 
@@ -162,7 +166,11 @@ impl FrameCipher for NoiseCipher {
     }
 
     fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
+        if ciphertext.len() > MAX_CIPHER_FRAME_BYTES {
+            return Err(TransportError::Codec("密文帧超出大小上限".into()));
+        }
         let mut cursor = 0usize;
+        let mut chunks = 0usize;
         let mut out = Vec::new();
         let mut plain_buf = vec![0u8; CHUNK_PLAIN_MAX + 1 + NOISE_TAG_LEN];
         let mut finished = false;
@@ -171,13 +179,20 @@ impl FrameCipher for NoiseCipher {
             if finished {
                 return Err(TransportError::Codec("密文帧末尾存在多余字节".into()));
             }
+            chunks += 1;
+            if chunks > MAX_CHUNKS {
+                return Err(TransportError::Codec("密文分片数量超出上限".into()));
+            }
             if cursor + 2 > ciphertext.len() {
                 return Err(TransportError::Codec("密文分片长度头不完整".into()));
             }
             let chunk_len =
                 u16::from_be_bytes([ciphertext[cursor], ciphertext[cursor + 1]]) as usize;
             cursor += 2;
-            if chunk_len == 0 || cursor + chunk_len > ciphertext.len() {
+            if chunk_len == 0
+                || chunk_len > CHUNK_PLAIN_MAX + 1 + NOISE_TAG_LEN
+                || cursor + chunk_len > ciphertext.len()
+            {
                 return Err(TransportError::Codec("密文分片体不完整".into()));
             }
             let nonce = self.recv_nonce.fetch_add(1, Ordering::Relaxed);
@@ -194,7 +209,11 @@ impl FrameCipher for NoiseCipher {
                 return Err(TransportError::Codec("解密分片缺少标记位".into()));
             }
             match plain_buf[0] {
-                FLAG_MORE => {}
+                FLAG_MORE => {
+                    if plain_len <= 1 {
+                        return Err(TransportError::Codec("非终结密文分片不允许为空".into()));
+                    }
+                }
                 FLAG_FINAL => finished = true,
                 other => {
                     return Err(TransportError::Codec(format!("未知密文分片标记: {other}")));
@@ -293,6 +312,9 @@ async fn run_initiator(
         .recv()
         .await?
         .ok_or_else(|| TransportError::Connect("Noise 握手期间对端断开".into()))?;
+    if msg2.len() > HANDSHAKE_BUF_LEN {
+        return Err(TransportError::Codec("Noise 握手第 2 步帧超出上限".into()));
+    }
     state
         .read_message(&msg2, &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 2 步失败: {e}")))?;
@@ -353,6 +375,9 @@ async fn run_responder(
         .recv()
         .await?
         .ok_or_else(|| TransportError::Connect("Noise 握手第 1 步前断开".into()))?;
+    if msg1.len() > HANDSHAKE_BUF_LEN {
+        return Err(TransportError::Codec("Noise 握手第 1 步帧超出上限".into()));
+    }
     state
         .read_message(&msg1, &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 1 步读取失败: {e}")))?;
@@ -368,6 +393,9 @@ async fn run_responder(
         .recv()
         .await?
         .ok_or_else(|| TransportError::Connect("Noise 握手第 3 步前断开".into()))?;
+    if msg3.len() > HANDSHAKE_BUF_LEN {
+        return Err(TransportError::Codec("Noise 握手第 3 步帧超出上限".into()));
+    }
     state
         .read_message(&msg3, &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 3 步读取失败: {e}")))?;

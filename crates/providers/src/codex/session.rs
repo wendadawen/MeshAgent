@@ -45,12 +45,14 @@ impl CodexSession {
             bin,
             cwd: spec.cwd,
             env: spec.env,
+            mcp_servers: spec.mcp_servers,
             events,
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),
             effort: Mutex::new(spec.effort),
             permission: Mutex::new(spec.permission),
             conn: Mutex::new(None),
+            ready_gate: Mutex::new(()),
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             active_turn_id: Mutex::new(None),
@@ -235,8 +237,13 @@ impl DriverSession for CodexSession {
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.stopped.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
-        self.state.cancel_pending_requests().await;
-        if let Some(live) = self.state.conn.lock().await.take() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            self.state.cancel_pending_requests(),
+        )
+        .await;
+        let live = self.state.conn.lock().await.take();
+        if let Some(live) = live {
             live.rpc.shutdown().await;
         }
         Ok(())

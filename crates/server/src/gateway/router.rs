@@ -2,7 +2,7 @@
 
 use mesh_protocol::{
     AccountProfile, Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkInfo,
-    LinkLevel, Reply, RpcResult,
+    LinkLevel, PermissionMode, Reply, RpcResult,
 };
 use mesh_transport::sanitize_relay_url_for_pairing;
 
@@ -19,26 +19,28 @@ pub(crate) async fn dispatch(
     principal: Option<&Principal>,
     command: Command,
 ) -> RpcResult {
-    if let Some(principal) = principal {
-        let effective = if auth::requires_admin(&command) {
-            match state.auth.link(&principal.link_id).await {
-                Ok(info) => Principal {
-                    link_id: info.id,
-                    level: info.level,
-                },
-                Err(err) => return fail(err),
-            }
-        } else {
-            principal.clone()
+    let effective = if let Some(principal) = principal {
+        // 每次指令均以存储层权威权限为准，确保降级/撤销在已有长连接上立刻生效。
+        let fresh = match state.auth.link(&principal.link_id).await {
+            Ok(info) => Principal {
+                link_id: info.id,
+                level: info.level,
+            },
+            Err(err) => return fail(err),
         };
-        if let Err(payload) = auth::authorize(&effective, &command) {
+        if let Err(payload) = auth::authorize(&fresh, &command) {
             return RpcResult::Err(payload);
         }
+        Some(fresh)
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
         return fail(ErrorCode::Unauthorized);
-    }
-    let is_admin = principal.is_some_and(|p| p.level == LinkLevel::Admin);
-    let link_id = principal.map_or("", |p| p.link_id.as_str());
+    } else {
+        None
+    };
+    let is_admin = effective
+        .as_ref()
+        .is_some_and(|p| p.level == LinkLevel::Admin);
+    let link_id = effective.as_ref().map_or("", |p| p.link_id.as_str());
     match command {
         Command::Ping => ok(Reply::Pong {
             server_time: chrono::Utc::now().timestamp_millis(),
@@ -113,7 +115,12 @@ pub(crate) async fn dispatch(
             Err(error) => fail(error),
         },
         Command::StopHub => {
-            state.stop_request.notify_one();
+            // 延后一个极短窗口再触发优雅停机，确保 Reply::Ok 先刷回请求方连接再断开监听。
+            let notify = std::sync::Arc::clone(&state.stop_request);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                notify.notify_one();
+            });
             ok(Reply::Ok)
         }
         Command::RevokeLink { link_id: target } => {
@@ -137,15 +144,14 @@ pub(crate) async fn dispatch(
             Err(error) => fail(error),
         },
         Command::ListProviders { force_refresh } => {
-            let providers = if force_refresh {
-                let (list, changed) = state.providers.refresh_all().await;
-                if changed {
-                    notify_hub(state, HubScope::Providers).await;
-                }
-                list
-            } else {
-                state.providers.probe_all().await
-            };
+            let (probe_env, blocked) = accounts::resolve_probe_egress(state).await;
+            let (providers, changed) = state
+                .providers
+                .probe_all_with_env(force_refresh, &probe_env, &blocked)
+                .await;
+            if force_refresh && changed {
+                notify_hub(state, HubScope::Providers).await;
+            }
             ok(Reply::Providers { providers })
         }
         Command::ListAccounts => match accounts::list_accounts(state).await {
@@ -219,16 +225,46 @@ pub(crate) async fn dispatch(
             cwd,
             title,
             permission,
-        } => match state
-            .sessions
-            .create_session(
-                provider, account_id, model, effort, fast, thinking, cwd, title, permission,
-            )
-            .await
-        {
-            Ok(session) => ok(Reply::Session(Box::new(session))),
-            Err(error) => fail(error),
-        },
+            idempotency_key,
+        } => {
+            let idem_key = idempotency_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(|k| format!("create:{link_id}:{k}"));
+            if let Some(ref key) = idem_key
+                && let Some(cached) = state.idempotency.get(key).await
+            {
+                return ok(cached);
+            }
+            let permission = if !is_admin {
+                if permission == Some(PermissionMode::Auto) {
+                    return fail(ErrorPayload::new(
+                        ErrorCode::Forbidden,
+                        "读写权限 Link 不能创建自动放行（Auto）会话，请使用需审批（Ask）模式",
+                    ));
+                }
+                Some(PermissionMode::Ask)
+            } else {
+                permission
+            };
+            match state
+                .sessions
+                .create_session(
+                    provider, account_id, model, effort, fast, thinking, cwd, title, permission,
+                )
+                .await
+            {
+                Ok(session) => {
+                    let reply = Reply::Session(Box::new(session));
+                    if let Some(key) = idem_key {
+                        state.idempotency.put(key, reply.clone()).await;
+                    }
+                    ok(reply)
+                }
+                Err(error) => fail(error),
+            }
+        }
         Command::SwitchSessionAgent {
             session_id,
             provider,
@@ -277,9 +313,39 @@ pub(crate) async fn dispatch(
             text,
             images,
             steer,
+            idempotency_key,
+        } => {
+            let idem_key = idempotency_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(|k| format!("send:{link_id}:{session_id}:{k}"));
+            if let Some(ref key) = idem_key
+                && let Some(cached) = state.idempotency.get(key).await
+            {
+                return ok(cached);
+            }
+            match state
+                .sessions
+                .send_message(&session_id, &text, images, steer)
+                .await
+            {
+                Ok((queued, queue_id)) => {
+                    let reply = Reply::MessageAccepted { queued, queue_id };
+                    if let Some(key) = idem_key {
+                        state.idempotency.put(key, reply.clone()).await;
+                    }
+                    ok(reply)
+                }
+                Err(error) => fail(error),
+            }
+        }
+        Command::PromoteQueuedMessage {
+            session_id,
+            queue_id,
         } => match state
             .sessions
-            .send_message(&session_id, &text, images, steer)
+            .promote_queued_message(&session_id, &queue_id)
             .await
         {
             Ok((queued, queue_id)) => ok(Reply::MessageAccepted { queued, queue_id }),
@@ -343,10 +409,18 @@ pub(crate) async fn dispatch(
         Command::SetSessionPermission {
             session_id,
             permission,
-        } => match state.sessions.set_permission(&session_id, permission).await {
-            Ok(session) => ok(Reply::Session(Box::new(session))),
-            Err(error) => fail(error),
-        },
+        } => {
+            if !is_admin && permission == PermissionMode::Auto {
+                return fail(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "读写权限 Link 不能将会话切换为自动放行（Auto）模式",
+                ));
+            }
+            match state.sessions.set_permission(&session_id, permission).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
         Command::RenameSession { session_id, title } => {
             match state.sessions.rename_session(&session_id, &title).await {
                 Ok(session) => ok(Reply::Session(Box::new(session))),
@@ -428,38 +502,51 @@ async fn notify_hub(state: &AppState, scope: HubScope) {
     }
 }
 
-/// 非管理员 Link 读取设置时剥离中继查询口令，防止窃取 Hub 中继注册密钥。
+/// 非管理员 Link 读取设置时剥离中继查询口令与代理池账密，防止窃取 Hub 机密凭据。
 fn sanitize_settings_for_write(mut settings: HubSettings) -> HubSettings {
     settings.relay_url = settings
         .relay_url
         .as_deref()
         .map(sanitize_relay_url_for_pairing)
         .filter(|u| !u.is_empty());
+    for entry in &mut settings.proxies {
+        entry.endpoint = strip_authority_userinfo(&entry.endpoint);
+    }
     settings
 }
 
-/// 非管理员 Link 读取账号列表时脱敏代理 URL 中的账密片段（userinfo）。
+/// 非管理员 Link 读取账号列表时脱敏代理 URL 与 API 中转地址中的账密及查询参数。
 fn sanitize_account_for_write(mut profile: AccountProfile) -> AccountProfile {
     if let Some(url) = profile.proxy_url.as_deref() {
-        profile.proxy_url = Some(strip_proxy_userinfo(url));
+        profile.proxy_url = Some(strip_url_secrets(url));
+    }
+    if let Some(url) = profile.api_base_url.as_deref() {
+        profile.api_base_url = Some(strip_url_secrets(url));
     }
     profile
 }
 
-fn strip_proxy_userinfo(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_owned();
+fn strip_authority_userinfo(endpoint: &str) -> String {
+    let base = endpoint.trim().split(['?', '#']).next().unwrap_or("");
+    let auth_end = base.find('/').unwrap_or(base.len());
+    let authority = &base[..auth_end];
+    let clean_auth = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    format!("{clean_auth}{}", &base[auth_end..])
+}
+
+fn strip_url_secrets(url: &str) -> String {
+    let base = url.trim().split(['?', '#']).next().unwrap_or("");
+    let Some(scheme_end) = base.find("://") else {
+        return strip_authority_userinfo(base);
     };
-    let rest = &url[scheme_end + 3..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let Some(at_idx) = authority.rfind('@') else {
-        return url.to_owned();
-    };
+    let rest = &base[scheme_end + 3..];
+    let auth_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let clean_auth = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     format!(
         "{}{}{}",
-        &url[..scheme_end + 3],
-        &authority[at_idx + 1..],
-        &rest[authority_end..]
+        &base[..scheme_end + 3],
+        clean_auth,
+        &rest[auth_end..]
     )
 }

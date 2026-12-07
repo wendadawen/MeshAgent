@@ -158,6 +158,8 @@ async fn reserve_turn(
         }
         let turn_id = Uuid::new_v4().to_string();
         state.turn_id = Some(turn_id.clone());
+        state.turn_model_label = Some(format_model_label(&state.session));
+        state.turn_provider = Some(state.session.provider);
         state.turn_started_at = Some(Instant::now());
         state.wait_started_at = None;
         state.wait_accumulated_ms = 0;

@@ -4,14 +4,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use mesh_protocol::{
     ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::warn;
 use uuid::Uuid;
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 use crate::claude::control::{
     build_control_error, build_control_request, build_permission_response, claude_permission_mode,
@@ -47,8 +50,11 @@ pub(super) struct ClaudeState {
     pub applied_effort: Mutex<Option<String>>,
     pub permission: Mutex<PermissionMode>,
     pub channel: Mutex<Option<Arc<NdjsonChannel>>>,
+    /// 串行化进程启动与握手，绝不持 `channel` 锁跨越子进程初始化，确保 `stop()`/`process_status()` 零阻塞。
+    pub ready_gate: Mutex<()>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub questions: Mutex<HashMap<String, PendingQuestion>>,
+    pub control_waiters: Mutex<HashMap<String, oneshot::Sender<Result<Value, ProviderError>>>>,
     pub parser: Mutex<ClaudeTurnParser>,
     pub turn_active: AtomicBool,
     pub cancelled: AtomicBool,
@@ -59,20 +65,26 @@ impl ClaudeState {
     pub(super) async fn ensure_channel(
         self: &Arc<Self>,
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
-        let mut guard = self.channel.lock().await;
+        let _ready = self.ready_gate.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
         let desired_effort = self.effort.lock().await.clone();
-        if let Some(existing) = guard.as_ref()
-            && !existing.is_closed()
-        {
-            if *self.applied_effort.lock().await == desired_effort {
-                return Ok(Arc::clone(existing));
+        let old_to_stop = {
+            let mut guard = self.channel.lock().await;
+            if let Some(existing) = guard.as_ref()
+                && !existing.is_closed()
+            {
+                if *self.applied_effort.lock().await == desired_effort {
+                    return Ok(Arc::clone(existing));
+                }
+                guard.take()
+            } else {
+                None
             }
-            if let Some(old) = guard.take() {
-                old.shutdown().await;
-            }
+        };
+        if let Some(old) = old_to_stop {
+            old.shutdown().await;
         }
 
         let saved_id = self.external_id.lock().await.clone();
@@ -87,27 +99,60 @@ impl ClaudeState {
         );
         let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
         let channel = Arc::new(channel);
-
-        let init_frame = build_control_request(
-            &Uuid::new_v4().to_string(),
-            json!({ "subtype": "initialize" }),
-        );
-        if let Err(err) = channel.send(&init_frame).await {
-            channel.shutdown().await;
-            return Err(err);
-        }
-
-        *self.applied_effort.lock().await = desired_effort;
-        *guard = Some(Arc::clone(&channel));
-        let _ = self
-            .events
-            .send(DriverEvent::ProcessStateChanged { alive: true });
         let state_loop = Arc::clone(self);
         let ch_loop = Arc::clone(&channel);
         tokio::spawn(async move {
             pump_claude(state_loop, ch_loop, rx).await;
         });
+
+        if let Err(err) = self
+            .send_control(&channel, json!({ "subtype": "initialize" }))
+            .await
+        {
+            channel.shutdown().await;
+            return Err(err);
+        }
+
+        {
+            let mut guard = self.channel.lock().await;
+            if self.stopped.load(Ordering::SeqCst) {
+                drop(guard);
+                channel.shutdown().await;
+                return Err(ProviderError::Process("会话已停止".into()));
+            }
+            *self.applied_effort.lock().await = desired_effort;
+            *guard = Some(Arc::clone(&channel));
+        }
+        let _ = self
+            .events
+            .send(DriverEvent::ProcessStateChanged { alive: true });
         Ok(channel)
+    }
+
+    /// 发送控制请求并等待匹配 `request_id` 的 `control_response`，绝不静默吞错。
+    pub(super) async fn send_control(
+        &self,
+        channel: &Arc<NdjsonChannel>,
+        request: Value,
+    ) -> Result<Value, ProviderError> {
+        let req_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.control_waiters.lock().await.insert(req_id.clone(), tx);
+        let frame = build_control_request(&req_id, request);
+        if let Err(err) = channel.send(&frame).await {
+            self.control_waiters.lock().await.remove(&req_id);
+            return Err(err);
+        }
+        match tokio::time::timeout(CONTROL_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ProviderError::Process(
+                "等待 Claude 控制回包时通道断开".into(),
+            )),
+            Err(_) => {
+                self.control_waiters.lock().await.remove(&req_id);
+                Err(ProviderError::Process("等待 Claude 控制回包超时".into()))
+            }
+        }
     }
 
     pub(super) async fn finish_turn(
@@ -202,12 +247,19 @@ fn build_claude_args(
 async fn pump_claude(
     state: Arc<ClaudeState>,
     channel: Arc<NdjsonChannel>,
-    mut rx: mpsc::UnboundedReceiver<Value>,
+    mut rx: mpsc::Receiver<Value>,
 ) {
     while let Some(msg) = rx.recv().await {
-        if msg.get("type").and_then(Value::as_str) == Some("control_request") {
-            handle_control_request(&state, &channel, &msg).await;
-            continue;
+        match msg.get("type").and_then(Value::as_str) {
+            Some("control_request") => {
+                handle_control_request(&state, &channel, &msg).await;
+                continue;
+            }
+            Some("control_response") => {
+                resolve_control_response(&state, &msg).await;
+                continue;
+            }
+            _ => {}
         }
         let (events, finish) = state.parser.lock().await.push(&msg);
         for event in events {
@@ -229,7 +281,27 @@ async fn pump_claude(
         }
     }
 
+    // 校验当前退出通道是否仍是活跃通道：旧进程因修改 effort 主动替换后退出，绝不能误杀新轮次或覆写 process_alive。
+    let is_current = {
+        let mut guard = state.channel.lock().await;
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &channel)) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    };
+    if !is_current {
+        return;
+    }
+
     let stderr = channel.stderr_snapshot().await;
+    {
+        let mut waiters = state.control_waiters.lock().await;
+        for (_, waiter) in waiters.drain() {
+            let _ = waiter.send(Err(ProviderError::Process("Claude 常驻进程已退出".into())));
+        }
+    }
     if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
         warn!("Claude 常驻进程退出，stderr: {stderr}");
     }
@@ -241,6 +313,31 @@ async fn pump_claude(
     let _ = state
         .events
         .send(DriverEvent::ProcessStateChanged { alive: false });
+}
+
+async fn resolve_control_response(state: &ClaudeState, msg: &Value) {
+    let Some(resp) = msg.get("response") else {
+        return;
+    };
+    let Some(req_id) = resp
+        .get("request_id")
+        .or_else(|| msg.get("request_id"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Some(waiter) = state.control_waiters.lock().await.remove(req_id) else {
+        return;
+    };
+    if resp.get("subtype").and_then(Value::as_str) == Some("error") {
+        let detail = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Claude 控制指令被拒绝");
+        let _ = waiter.send(Err(ProviderError::Process(detail.to_owned())));
+    } else {
+        let _ = waiter.send(Ok(resp.clone()));
+    }
 }
 
 async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel>, msg: &Value) {

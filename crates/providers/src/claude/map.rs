@@ -13,15 +13,15 @@ pub(crate) type TurnOutcome = (bool, Option<String>, Option<TurnUsage>);
 
 #[derive(Default)]
 pub(crate) struct ClaudeTurnParser {
-    session_emitted: bool,
+    last_session_id: Option<String>,
     streamed_text: bool,
     started_tools: HashSet<String>,
 }
 
 impl ClaudeTurnParser {
-    pub(crate) fn new(has_external_id: bool) -> Self {
+    pub(crate) fn new(existing_external_id: Option<String>) -> Self {
         Self {
-            session_emitted: has_external_id,
+            last_session_id: existing_external_id,
             streamed_text: false,
             started_tools: HashSet::new(),
         }
@@ -45,7 +45,7 @@ impl ClaudeTurnParser {
     }
 
     fn on_system(&mut self, msg: &Value) -> Vec<DriverEvent> {
-        if msg.get("subtype").and_then(Value::as_str) != Some("init") || self.session_emitted {
+        if msg.get("subtype").and_then(Value::as_str) != Some("init") {
             return Vec::new();
         }
         let Some(sid) = msg
@@ -55,7 +55,10 @@ impl ClaudeTurnParser {
         else {
             return Vec::new();
         };
-        self.session_emitted = true;
+        if self.last_session_id.as_deref() == Some(sid) {
+            return Vec::new();
+        }
+        self.last_session_id = Some(sid.to_string());
         vec![DriverEvent::ExternalId {
             external_id: sid.to_string(),
         }]
@@ -325,7 +328,7 @@ mod tests {
 
     #[test]
     fn parses_claude_streaming_deltas_tools_and_error_results() {
-        let mut parser = ClaudeTurnParser::new(false);
+        let mut parser = ClaudeTurnParser::new(None);
         let (init, _) = parser.push(&json!({
             "type": "system",
             "subtype": "init",

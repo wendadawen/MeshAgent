@@ -35,6 +35,7 @@ enum BridgeEventDto {
         hub_id: String,
         envelope: EventEnvelope,
     },
+    StreamLagged,
 }
 
 /// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端，并在 Hub 名称变化时同步持久化到本地列表。
@@ -45,7 +46,8 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubSt
             let event = match rx.recv().await {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "桌面端桥接事件流滞后，跳过旧帧继续转发");
+                    tracing::warn!(skipped, "桌面端桥接事件流滞后，通知前端重载活跃会话");
+                    let _ = app.emit(BRIDGE_EVENT_NAME, BridgeEventDto::StreamLagged);
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

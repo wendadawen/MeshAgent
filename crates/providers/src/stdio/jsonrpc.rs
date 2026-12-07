@@ -14,6 +14,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::ProviderError;
 
+const INBOUND_CHANNEL_CAP: usize = 512;
+
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, ProviderError>>>>>;
 
 /// 从远端收到的非响应入站消息。
@@ -27,6 +29,8 @@ pub(crate) enum RpcInbound {
         method: String,
         params: Value,
     },
+    /// 同步栅栏：确保在此之前入队的所有通知均已被消费者处理完毕。
+    Barrier(oneshot::Sender<()>),
     /// 底层管道断开。
     Closed { stderr: String },
 }
@@ -36,6 +40,7 @@ pub(crate) struct JsonRpcClient {
     channel: Arc<NdjsonChannel>,
     next_id: AtomicU64,
     pending: PendingMap,
+    inbound_tx: mpsc::Sender<RpcInbound>,
     closed: Arc<AtomicBool>,
 }
 
@@ -43,20 +48,21 @@ impl JsonRpcClient {
     /// 包装一个已建立的 `NdjsonChannel`，启动后台分派循环。
     pub(crate) fn new(
         channel: NdjsonChannel,
-        mut incoming: mpsc::UnboundedReceiver<Value>,
-    ) -> (Self, mpsc::UnboundedReceiver<RpcInbound>) {
+        mut incoming: mpsc::Receiver<Value>,
+    ) -> (Self, mpsc::Receiver<RpcInbound>) {
         let channel = Arc::new(channel);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CHANNEL_CAP);
 
         let pending_loop = Arc::clone(&pending);
         let closed_loop = Arc::clone(&closed);
         let channel_loop = Arc::clone(&channel);
+        let inbound_loop = inbound_tx.clone();
 
         tokio::spawn(async move {
             while let Some(msg) = incoming.recv().await {
-                dispatch_frame(msg, &pending_loop, &inbound_tx).await;
+                dispatch_frame(msg, &pending_loop, &inbound_loop).await;
             }
             closed_loop.store(true, Ordering::SeqCst);
             let stderr = channel_loop.stderr_snapshot().await;
@@ -69,16 +75,25 @@ impl JsonRpcClient {
             for (_, waiter) in map.drain() {
                 let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
             }
-            let _ = inbound_tx.send(RpcInbound::Closed { stderr });
+            let _ = inbound_loop.send(RpcInbound::Closed { stderr }).await;
         });
 
         let client = Self {
             channel,
             next_id: AtomicU64::new(1),
             pending,
+            inbound_tx,
             closed,
         };
         (client, inbound_rx)
+    }
+
+    /// 投递并等待入站同步栅栏，保证此前全部 `Notification` 已由 `pump_inbound` 消费完毕。
+    pub(crate) async fn flush_inbound(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.inbound_tx.send(RpcInbound::Barrier(tx)).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        }
     }
 
     /// 发送 JSON-RPC 请求并等待匹配响应（可选超时）。
@@ -174,11 +189,7 @@ impl JsonRpcClient {
     }
 }
 
-async fn dispatch_frame(
-    msg: Value,
-    pending: &PendingMap,
-    inbound_tx: &mpsc::UnboundedSender<RpcInbound>,
-) {
+async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sender<RpcInbound>) {
     let has_method = msg.get("method").and_then(Value::as_str).is_some();
     let id = msg.get("id").filter(|val| !val.is_null()).cloned();
 
@@ -197,7 +208,7 @@ async fn dispatch_frame(
             },
             None => RpcInbound::Notification { method, params },
         };
-        let _ = inbound_tx.send(event);
+        let _ = inbound_tx.send(event).await;
         return;
     }
 

@@ -25,8 +25,16 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     fn kind(&self) -> ProviderKind;
     /// 探测本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
+    /// 携带指定代理/隔离环境变量探测本机 CLI。
+    async fn probe_with_env(&self, _extra_env: &[(String, String)]) -> ProviderInfo {
+        self.probe().await
+    }
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
+    /// 返回最近一次 CLI 探测缓存的原始模型变体清单，供 `session/load` 冷恢复未返 `availableModels` 时回退解析。
+    async fn cached_models(&self) -> Vec<AcpModel> {
+        Vec::new()
+    }
     /// 将「模型族 + 推理强度 + 快速档 + 思考模式」映射到 ACP 服务端声明的真实 `modelId`。
     fn resolve_model(
         &self,
@@ -61,6 +69,10 @@ impl<A: AcpAdapter> SessionDriver for AcpDriver<A> {
 
     async fn probe(&self) -> ProviderInfo {
         self.adapter.probe().await
+    }
+
+    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
+        self.adapter.probe_with_env(extra_env).await
     }
 
     async fn open(

@@ -64,7 +64,13 @@ async fn verify_turn2(
     external_id: &str,
     seq_after_turn1: u64,
 ) -> Result<(), String> {
-    let (pool, mut events) = connect(running.ws_url(), Some(running.token()), "e2e-resume").await?;
+    let (pool, mut events) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-resume",
+    )
+    .await?;
     let session = session_from(
         rpc(
             &pool,
@@ -127,8 +133,13 @@ async fn verify_turn2(
         .await
         .map_err(|err| format!("断开续聊连接失败: {err}"))?;
 
-    let (catchup, _events) =
-        connect(running.ws_url(), Some(running.token()), "e2e-catchup").await?;
+    let (catchup, _events) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-catchup",
+    )
+    .await?;
     let incremental = expect_events(
         rpc(
             &catchup,
@@ -159,7 +170,13 @@ async fn verify_turn2(
 async fn admin_link_can_stop_hub() -> Result<(), String> {
     let temp = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
-    let (pool, _events) = connect(running.ws_url(), Some(running.token()), "e2e-stop").await?;
+    let (pool, _events) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-stop",
+    )
+    .await?;
     let reply = rpc(&pool, "e2e-stop", Command::StopHub).await?;
     let stopped = timeout(EVENT_TIMEOUT, running.stop_requested()).await;
     running.shutdown();
@@ -173,11 +190,17 @@ async fn admin_link_can_stop_hub() -> Result<(), String> {
 #[tokio::test]
 async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
     let temp = TempDir::create()?;
+    let work = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
     let turn1 = {
-        let (pool, mut events) =
-            connect(running.ws_url(), Some(running.token()), "e2e-admin").await?;
-        let result = finish_turn1(&pool, &mut events, temp.path()).await;
+        let (pool, mut events) = connect(
+            running.ws_url(),
+            running.pub_key(),
+            Some(running.token()),
+            "e2e-admin",
+        )
+        .await?;
+        let result = finish_turn1(&pool, &mut events, work.path()).await;
         let disconnected = pool
             .disconnect("e2e-admin")
             .await

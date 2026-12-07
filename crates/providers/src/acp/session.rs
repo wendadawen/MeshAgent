@@ -58,11 +58,13 @@ impl<A: AcpAdapter> AcpSession<A> {
             known_models: Mutex::new(Vec::new()),
             permission: Mutex::new(spec.permission),
             conn: Mutex::new(None),
+            ready_gate: Mutex::new(()),
             approvals: Mutex::new(HashMap::new()),
             turn_active: AtomicBool::new(false),
             forward_updates: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            used_allow_always: AtomicBool::new(false),
         });
 
         let warm = Arc::clone(&state);
@@ -153,13 +155,21 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
             && let Some(live) = self.state.conn.lock().await.clone()
             && !live.rpc.is_closed()
         {
-            self.state.sync_model(&live).await;
+            self.state.sync_model(&live).await?;
         }
         Ok(())
     }
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
         *self.state.permission.lock().await = permission;
+        // 若此前 Auto 模式下曾发过 allow_always，切回 Ask 时立即重启连接清除服务端永久放行缓存。
+        if permission == PermissionMode::Ask
+            && self.state.used_allow_always.swap(false, Ordering::SeqCst)
+            && !self.state.turn_active.load(Ordering::SeqCst)
+            && let Some(live) = self.state.conn.lock().await.take()
+        {
+            live.rpc.shutdown().await;
+        }
         Ok(())
     }
 
@@ -190,8 +200,13 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
         self.state.stopped.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
         self.state.forward_updates.store(false, Ordering::SeqCst);
-        self.state.cancel_pending_approvals().await;
-        if let Some(live) = self.state.conn.lock().await.take() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            self.state.cancel_pending_approvals(),
+        )
+        .await;
+        let live = self.state.conn.lock().await.take();
+        if let Some(live) = live {
             live.rpc.shutdown().await;
         }
         Ok(())
@@ -235,7 +250,7 @@ async fn execute_turn<A: AcpAdapter>(
     if state.cancelled.load(Ordering::SeqCst) {
         return Ok(("cancelled".into(), None));
     }
-    state.sync_model(&live).await;
+    state.sync_model(&live).await?;
     state.forward_updates.store(true, Ordering::SeqCst);
 
     let res = live
@@ -249,6 +264,8 @@ async fn execute_turn<A: AcpAdapter>(
             None,
         )
         .await?;
+    // 通过入站栅栏确保 session/prompt 回包前排队的尾帧 session/update 全部转发完毕，再关闭转发开关。
+    live.rpc.flush_inbound().await;
     let reason = res
         .get("stopReason")
         .and_then(Value::as_str)

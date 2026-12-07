@@ -3,23 +3,26 @@
 //! 主动维持到中继 `/hub` 的控制长连接，收到新 Link 接入通知后按需打开 `/bridge`
 //! 并完成 Noise XX 端到端加密握手，最后以标准 `Listener::accept` 交给网关层。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
 use crate::traits::{Channel, Listener, TransportError};
-use crate::ws::WsChannel;
+use crate::ws::{WsChannel, ws_config};
 
-use super::{build_relay_ws_url, sanitize_relay_url_for_pairing, validate_relay_url};
+use super::{build_relay_request, sanitize_relay_url_for_pairing, validate_relay_url};
 
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
+const MAX_INFLIGHT_BRIDGES: usize = 32;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 
@@ -66,21 +69,27 @@ async fn hub_control_loop(
     keypair: NoiseKeypair,
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
-    let hub_ws_url = match build_relay_ws_url(&relay_url, "hub", "node_id", &node_id, true) {
-        Ok(url) => url,
-        Err(err) => {
-            warn!(error = %err, "构造中继控制地址失败，停止监听");
-            return;
-        }
-    };
+    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_BRIDGES));
     let mut backoff = INITIAL_BACKOFF;
 
     loop {
         if tx.is_closed() {
             break;
         }
-        match tokio_tungstenite::connect_async(&hub_ws_url).await {
-            Ok((mut ws, _)) => {
+        let hub_req = match build_relay_request(&relay_url, "hub", "node_id", &node_id) {
+            Ok(req) => req,
+            Err(err) => {
+                warn!(error = %err, "构造中继控制请求失败，停止监听");
+                return;
+            }
+        };
+        let connected = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(hub_req, Some(ws_config()), false),
+        )
+        .await;
+        match connected {
+            Ok(Ok((mut ws, _))) => {
                 info!(relay = %sanitize_relay_url_for_pairing(&relay_url), "已连接 WSS 中继");
                 backoff = INITIAL_BACKOFF;
 
@@ -95,10 +104,15 @@ async fn hub_control_loop(
                                 && notice.kind == "accept"
                                 && let Some(conn_id) = notice.conn_id
                             {
+                                let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
+                                    warn!(%conn_id, "中继并发建桥已达上限，已忽略过载请求");
+                                    continue;
+                                };
                                 let relay = relay_url.clone();
                                 let kp = keypair.clone();
                                 let tx = tx.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     bridge_and_enqueue(relay, conn_id, kp, tx).await;
                                 });
                             }
@@ -117,12 +131,19 @@ async fn hub_control_loop(
                     }
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 debug!(
                     relay = %sanitize_relay_url_for_pairing(&relay_url),
                     error = %err,
                     retry_secs = backoff.as_secs(),
                     "连接 WSS 中继失败，稍后重试"
+                );
+            }
+            Err(_) => {
+                debug!(
+                    relay = %sanitize_relay_url_for_pairing(&relay_url),
+                    retry_secs = backoff.as_secs(),
+                    "连接 WSS 中继超时，稍后重试"
                 );
             }
         }
@@ -140,17 +161,26 @@ async fn bridge_and_enqueue(
     keypair: NoiseKeypair,
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
-    let bridge_url = match build_relay_ws_url(&relay_url, "bridge", "conn_id", &conn_id, true) {
-        Ok(url) => url,
+    let bridge_req = match build_relay_request(&relay_url, "bridge", "conn_id", &conn_id) {
+        Ok(req) => req,
         Err(err) => {
-            debug!(%conn_id, error = %err, "构造桥接地址失败");
+            debug!(%conn_id, error = %err, "构造桥接请求失败");
             return;
         }
     };
-    let (socket, _) = match tokio_tungstenite::connect_async(&bridge_url).await {
-        Ok(pair) => pair,
-        Err(err) => {
+    let connected = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(bridge_req, Some(ws_config()), false),
+    )
+    .await;
+    let (socket, _) = match connected {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             debug!(%conn_id, error = %err, "打开中继桥接连接失败");
+            return;
+        }
+        Err(_) => {
+            debug!(%conn_id, "打开中继桥接连接超时");
             return;
         }
     };
@@ -158,7 +188,9 @@ async fn bridge_and_enqueue(
         Box::new(WsChannel::from_client(socket, format!("relay:{conn_id}")));
     match handshake_responder(raw, &keypair).await {
         Ok(enc) => {
-            let _ = tx.send(Box::new(enc)).await;
+            if tx.try_send(Box::new(enc)).is_err() {
+                warn!(%conn_id, "中继接入队列已满，已丢弃连接");
+            }
         }
         Err(err) => {
             debug!(%conn_id, error = %err, "中继通道 Noise 握手失败");

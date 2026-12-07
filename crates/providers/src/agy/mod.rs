@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
-use crate::acp::{AcpAdapter, AcpDriver};
+use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
 use crate::process::{find_binary, first_non_empty_line, run_short, strip_noise};
 use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
 
@@ -18,11 +18,15 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。
 pub struct AgyDriver(AcpDriver<AgyAdapter>);
 
-struct AgyAdapter;
+struct AgyAdapter {
+    raw_models: Mutex<Vec<AcpModel>>,
+}
 
 impl AgyDriver {
     pub fn new() -> Self {
-        Self(AcpDriver::from_adapter(AgyAdapter))
+        Self(AcpDriver::from_adapter(AgyAdapter {
+            raw_models: Mutex::new(Vec::new()),
+        }))
     }
 }
 
@@ -42,6 +46,10 @@ impl SessionDriver for AgyDriver {
         self.0.probe().await
     }
 
+    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
+        self.0.probe_with_env(extra_env).await
+    }
+
     async fn open(
         &self,
         spec: SessionLaunchSpec,
@@ -57,7 +65,19 @@ impl AcpAdapter for AgyAdapter {
     }
 
     async fn probe(&self) -> ProviderInfo {
-        probe_agy_cli().await
+        self.probe_with_env(&[]).await
+    }
+
+    async fn probe_with_env(&self, extra_env: &[(String, String)]) -> ProviderInfo {
+        let (info, raw) = probe_agy_cli(extra_env).await;
+        if !raw.is_empty() {
+            *self.raw_models.lock().await = raw;
+        }
+        info
+    }
+
+    async fn cached_models(&self) -> Vec<AcpModel> {
+        self.raw_models.lock().await.clone()
     }
 
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
@@ -67,35 +87,66 @@ impl AcpAdapter for AgyAdapter {
     }
 }
 
-async fn probe_agy_cli() -> ProviderInfo {
+async fn probe_agy_cli(extra_env: &[(String, String)]) -> (ProviderInfo, Vec<AcpModel>) {
     let Some(bin) = find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES) else {
-        return ProviderInfo {
-            kind: ProviderKind::Agy,
-            label: "Antigravity CLI".into(),
-            available: false,
-            version: None,
-            default_model: None,
-            models: Vec::new(),
-        };
+        return (
+            ProviderInfo {
+                kind: ProviderKind::Agy,
+                label: "Antigravity CLI".into(),
+                available: false,
+                version: None,
+                default_model: None,
+                models: Vec::new(),
+            },
+            Vec::new(),
+        );
     };
-    let version = match run_short(&bin, &["--version"], None, &[], PROBE_CMD_TIMEOUT).await {
+    let version = match run_short(&bin, &["--version"], None, extra_env, PROBE_CMD_TIMEOUT).await {
         Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
             .or_else(|| first_non_empty_line(&out.stderr, 120)),
         _ => None,
     };
-    let models = match run_short(&bin, &["models"], None, &[], PROBE_CMD_TIMEOUT).await {
-        Ok(out) if out.success => parse_agy_models(&out.stdout),
-        _ => Vec::new(),
-    };
+    let (models, raw_models) =
+        match run_short(&bin, &["models"], None, extra_env, PROBE_CMD_TIMEOUT).await {
+            Ok(out) if out.success => (
+                parse_agy_models(&out.stdout),
+                parse_raw_agy_models(&out.stdout),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        };
     let default_model = models.first().map(|m| m.id.clone());
-    ProviderInfo {
-        kind: ProviderKind::Agy,
-        label: "Antigravity CLI".into(),
-        available: true,
-        version,
-        default_model,
-        models,
-    }
+    (
+        ProviderInfo {
+            kind: ProviderKind::Agy,
+            label: "Antigravity CLI".into(),
+            available: true,
+            version,
+            default_model,
+            models,
+        },
+        raw_models,
+    )
+}
+
+fn parse_raw_agy_models(raw: &str) -> Vec<AcpModel> {
+    strip_noise(raw)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("Fetching") {
+                return None;
+            }
+            let (id, label) = trimmed.split_once('\t')?;
+            let id = id.trim();
+            if id.is_empty() || id.chars().any(char::is_whitespace) {
+                return None;
+            }
+            Some(AcpModel {
+                id: id.to_owned(),
+                name: label.trim().to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// 将 `agy models` 的制表符输出聚合为模型族 + 推理强度列表。

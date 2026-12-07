@@ -9,7 +9,7 @@ pub mod traits;
 mod ws;
 pub mod wss;
 
-pub use crypto::NoiseKeypair;
+pub use crypto::{NoiseKeypair, decode_public_key};
 pub use lan::{LanTransport, detect_lan_addrs, lan_url};
 pub use mesh::MeshTransport;
 pub use traits::{

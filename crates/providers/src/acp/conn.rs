@@ -59,21 +59,25 @@ pub(super) struct AcpState<A: AcpAdapter> {
     pub known_models: Mutex<Vec<AcpModel>>,
     pub permission: Mutex<PermissionMode>,
     pub conn: Mutex<Option<Arc<LiveConn>>>,
+    /// 串行化初始化握手，绝不持 `conn` 锁跨越启动，确保 `stop()`/`interrupt()`/`process_status()` 即时响应。
+    pub ready_gate: Mutex<()>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub turn_active: AtomicBool,
     pub forward_updates: AtomicBool,
     pub cancelled: AtomicBool,
     pub stopped: AtomicBool,
+    /// 记录本连接在 `Auto` 模式下是否曾回复过 `allow_always`；切回 `Ask` 时重启连接防永久放行残留。
+    pub used_allow_always: AtomicBool,
 }
 
 impl<A: AcpAdapter> AcpState<A> {
     /// 确保常驻 ACP 子进程存活且会话已就绪；若意外退出则自动拉起并 `session/load` 恢复。
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveConn>, ProviderError> {
-        let mut guard = self.conn.lock().await;
+        let _ready = self.ready_gate.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
-        if let Some(existing) = guard.as_ref()
+        if let Some(existing) = self.conn.lock().await.as_ref()
             && !existing.rpc.is_closed()
         {
             return Ok(Arc::clone(existing));
@@ -106,48 +110,66 @@ impl<A: AcpAdapter> AcpState<A> {
         let mcp_json = map_mcp_servers(&self.mcp_servers);
         let saved_id = self.external_id.lock().await.clone();
         let opened = open_or_load_session(&rpc, saved_id, &cwd_text, &mcp_json).await;
-        let (session_id, session_res) = match opened {
-            Ok(pair) => pair,
+        let (session_id, session_res, reset_reason) = match opened {
+            Ok(triple) => triple,
             Err(err) => {
                 rpc.shutdown().await;
                 return Err(err);
             }
         };
 
+        let parsed_models = parse_available_models(&session_res);
+        let available_models = if !parsed_models.is_empty() {
+            *self.known_models.lock().await = parsed_models.clone();
+            parsed_models
+        } else {
+            let known = self.known_models.lock().await.clone();
+            if !known.is_empty() {
+                known
+            } else {
+                self.adapter.cached_models().await
+            }
+        };
+        let live = Arc::new(LiveConn {
+            rpc: Arc::clone(&rpc),
+            session_id: session_id.clone(),
+            available_models,
+            applied_model: Mutex::new(None),
+        });
+        if let Err(err) = self.sync_model(&live).await {
+            rpc.shutdown().await;
+            return Err(err);
+        }
+        {
+            let mut guard = self.conn.lock().await;
+            if self.stopped.load(Ordering::SeqCst) {
+                drop(guard);
+                rpc.shutdown().await;
+                return Err(ProviderError::Process("会话已停止".into()));
+            }
+            *guard = Some(Arc::clone(&live));
+        }
+
+        if let Some(reason) = reset_reason {
+            let _ = self.events.send(DriverEvent::SessionReset { reason });
+        }
         let mut ext_guard = self.external_id.lock().await;
         let changed = ext_guard.as_deref() != Some(session_id.as_str());
         *ext_guard = Some(session_id.clone());
         drop(ext_guard);
         if changed {
             let _ = self.events.send(DriverEvent::ExternalId {
-                external_id: session_id.clone(),
+                external_id: session_id,
             });
         }
 
-        let parsed_models = parse_available_models(&session_res);
-        let available_models = if !parsed_models.is_empty() {
-            *self.known_models.lock().await = parsed_models.clone();
-            parsed_models
-        } else {
-            self.known_models.lock().await.clone()
-        };
-        // 不盲信 `session/new` 自报的 `currentModelId`（如 Cursor ACP 建连自报具体模型但实际走 Auto 路由），
-        // `applied_model` 仅记录本连接已由客户端显式 `session/set_model` 确认落地的模型，确保首次必下发。
-        let live = Arc::new(LiveConn {
-            rpc,
-            session_id,
-            available_models,
-            applied_model: Mutex::new(None),
-        });
-        self.sync_model(&live).await;
-        *guard = Some(Arc::clone(&live));
         let _ = self
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
         Ok(live)
     }
 
-    pub(super) async fn sync_model(&self, live: &LiveConn) {
+    pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<(), ProviderError> {
         let (requested, effort, fast, thinking) = {
             let guard = self.desired_model.lock().await;
             (
@@ -157,42 +179,45 @@ impl<A: AcpAdapter> AcpState<A> {
                 guard.thinking,
             )
         };
-        if requested.trim().is_empty() {
-            return;
+        let req_trimmed = requested.trim();
+        if req_trimmed.is_empty() || req_trimmed == "default" {
+            return Ok(());
         }
         let resolved = self
             .adapter
             .resolve_model(
-                &requested,
+                req_trimmed,
                 effort.as_deref(),
                 fast,
                 thinking,
                 &live.available_models,
             )
             .or_else(|| {
-                // `session/load` 冷恢复未携带 `availableModels` 时，对显式指定的非 default 模型兜底尝试一次下发。
-                (live.available_models.is_empty() && requested.trim() != "default")
-                    .then(|| requested.trim().to_owned())
+                live.available_models
+                    .is_empty()
+                    .then(|| req_trimmed.to_owned())
             });
         let Some(resolved) = resolved else {
-            return;
+            return Err(ProviderError::InvalidInput(format!(
+                "ACP 服务端未提供匹配的模型变体: {req_trimmed}"
+            )));
         };
         let mut applied = live.applied_model.lock().await;
         if applied.as_deref() == Some(resolved.as_str()) {
-            return;
+            return Ok(());
         }
-        match live
-            .rpc
+        live.rpc
             .call(
                 "session/set_model",
                 json!({ "sessionId": live.session_id, "modelId": resolved }),
                 Some(CONTROL_TIMEOUT),
             )
             .await
-        {
-            Ok(_) => *applied = Some(resolved),
-            Err(err) => warn!("ACP 切换模型 `{requested}` 失败，沿用默认模型: {err}"),
-        }
+            .map_err(|err| {
+                ProviderError::Process(format!("ACP 切换模型 `{resolved}` 失败: {err}"))
+            })?;
+        *applied = Some(resolved);
+        Ok(())
     }
 
     pub(super) async fn cancel_pending_approvals(&self) {
@@ -211,7 +236,8 @@ async fn open_or_load_session(
     saved_id: Option<String>,
     cwd: &str,
     mcp_json: &Value,
-) -> Result<(String, Value), ProviderError> {
+) -> Result<(String, Value, Option<String>), ProviderError> {
+    let mut reset_reason = None;
     if let Some(existing_id) = saved_id {
         match rpc
             .call(
@@ -221,8 +247,11 @@ async fn open_or_load_session(
             )
             .await
         {
-            Ok(res) => return Ok((existing_id, res)),
-            Err(err) => warn!("ACP session/load 失败，回退新建会话: {err}"),
+            Ok(res) => return Ok((existing_id, res, None)),
+            Err(err) => {
+                warn!("ACP session/load 失败，回退新建会话: {err}");
+                reset_reason = Some(format!("ACP 续聊失败已重建会话: {err}"));
+            }
         }
     }
     let res = rpc
@@ -238,13 +267,13 @@ async fn open_or_load_session(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
         .to_string();
-    Ok((sid, res))
+    Ok((sid, res, reset_reason))
 }
 
 async fn pump_inbound<A: AcpAdapter>(
     state: Arc<AcpState<A>>,
     rpc: Arc<JsonRpcClient>,
-    mut rx: mpsc::UnboundedReceiver<RpcInbound>,
+    mut rx: mpsc::Receiver<RpcInbound>,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -267,7 +296,25 @@ async fn pump_inbound<A: AcpAdapter>(
                     .reply_error(id, -32601, &format!("客户端未实现方法: {method}"))
                     .await;
             }
+            RpcInbound::Barrier(ack) => {
+                let _ = ack.send(());
+            }
             RpcInbound::Closed { stderr } => {
+                let is_current = {
+                    let mut guard = state.conn.lock().await;
+                    if guard
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(&cur.rpc, &rpc))
+                    {
+                        *guard = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !is_current {
+                    break;
+                }
                 if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
                     warn!("ACP 常驻进程退出，stderr: {stderr}");
                 }
@@ -289,7 +336,10 @@ async fn handle_permission<A: AcpAdapter>(
     params: &Value,
 ) {
     let parsed = parse_permission_request(params);
-    if *state.permission.lock().await == PermissionMode::Auto {
+    if *state.permission.lock().await == PermissionMode::Auto && parsed.allow_option_id.is_some() {
+        if parsed.allow_is_always {
+            state.used_allow_always.store(true, Ordering::SeqCst);
+        }
         let outcome = permission_outcome(
             ApprovalDecision::Allow,
             parsed.allow_option_id.as_deref(),

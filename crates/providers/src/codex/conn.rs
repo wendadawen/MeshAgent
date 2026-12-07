@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode, TurnUsage};
+use mesh_protocol::{
+    ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
@@ -46,12 +48,15 @@ pub(super) struct CodexState {
     pub bin: PathBuf,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    pub mcp_servers: Vec<ExternalMcpServer>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
     pub effort: Mutex<Option<String>>,
     pub permission: Mutex<PermissionMode>,
     pub conn: Mutex<Option<Arc<LiveCodex>>>,
+    /// 串行化初始化握手，绝不持 `conn` 锁跨越 20-50 秒启动，确保 `stop()`/`process_status()` 即时响应。
+    pub ready_gate: Mutex<()>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub questions: Mutex<HashMap<String, PendingQuestion>>,
     pub active_turn_id: Mutex<Option<String>>,
@@ -63,17 +68,17 @@ pub(super) struct CodexState {
 
 impl CodexState {
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveCodex>, ProviderError> {
-        let mut guard = self.conn.lock().await;
+        let _ready = self.ready_gate.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("会话已停止".into()));
         }
-        if let Some(existing) = guard.as_ref()
+        if let Some(existing) = self.conn.lock().await.as_ref()
             && !existing.rpc.is_closed()
         {
             return Ok(Arc::clone(existing));
         }
 
-        let args = vec!["app-server".to_string(), "--stdio".to_string()];
+        let args = build_codex_args(&self.mcp_servers);
         let cwd_text = utf8_path(&self.cwd)?;
         let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
@@ -104,27 +109,42 @@ impl CodexState {
         let model = self.model.lock().await.clone();
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
-        let thread_id = match open_or_resume_thread(&rpc, saved_id, &cwd_text, &model, policy).await
-        {
-            Ok(id) => id,
-            Err(err) => {
-                rpc.shutdown().await;
-                return Err(err);
-            }
-        };
+        let (thread_id, reset_reason) =
+            match open_or_resume_thread(&rpc, saved_id, &cwd_text, &model, policy).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    rpc.shutdown().await;
+                    return Err(err);
+                }
+            };
 
+        let live = Arc::new(LiveCodex {
+            rpc: Arc::clone(&rpc),
+            thread_id: thread_id.clone(),
+        });
+        {
+            let mut guard = self.conn.lock().await;
+            if self.stopped.load(Ordering::SeqCst) {
+                drop(guard);
+                rpc.shutdown().await;
+                return Err(ProviderError::Process("会话已停止".into()));
+            }
+            *guard = Some(Arc::clone(&live));
+        }
+
+        if let Some(reason) = reset_reason {
+            let _ = self.events.send(DriverEvent::SessionReset { reason });
+        }
         let mut ext = self.external_id.lock().await;
         let changed = ext.as_deref() != Some(thread_id.as_str());
         *ext = Some(thread_id.clone());
         drop(ext);
         if changed {
             let _ = self.events.send(DriverEvent::ExternalId {
-                external_id: thread_id.clone(),
+                external_id: thread_id,
             });
         }
 
-        let live = Arc::new(LiveCodex { rpc, thread_id });
-        *guard = Some(Arc::clone(&live));
         let _ = self
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
@@ -172,13 +192,53 @@ impl CodexState {
     }
 }
 
+/// 为 `codex app-server --stdio` 注入外部 MCP 配置（通过 `-c mcp_servers."<name>".*` TOML 覆盖参数）。
+fn build_codex_args(mcp_servers: &[ExternalMcpServer]) -> Vec<String> {
+    let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
+    for server in mcp_servers {
+        let name = server.name.trim();
+        let command = server.command.trim();
+        if name.is_empty() || command.is_empty() {
+            continue;
+        }
+        let Ok(quoted_name) = serde_json::to_string(name) else {
+            continue;
+        };
+        let prefix = format!("mcp_servers.{quoted_name}");
+        if let Ok(cmd_val) = serde_json::to_string(command) {
+            args.push("-c".to_string());
+            args.push(format!("{prefix}.command={cmd_val}"));
+        }
+        if !server.args.is_empty()
+            && let Ok(args_val) = serde_json::to_string(&server.args)
+        {
+            args.push("-c".to_string());
+            args.push(format!("{prefix}.args={args_val}"));
+        }
+        if !server.env.is_empty() {
+            let mut pairs = Vec::with_capacity(server.env.len());
+            for (k, v) in &server.env {
+                if let (Ok(qk), Ok(qv)) = (serde_json::to_string(k), serde_json::to_string(v)) {
+                    pairs.push(format!("{qk} = {qv}"));
+                }
+            }
+            if !pairs.is_empty() {
+                args.push("-c".to_string());
+                args.push(format!("{prefix}.env={{{}}}", pairs.join(", ")));
+            }
+        }
+    }
+    args
+}
+
 async fn open_or_resume_thread(
     rpc: &JsonRpcClient,
     saved_id: Option<String>,
     cwd: &str,
     model: &str,
     policy: &str,
-) -> Result<String, ProviderError> {
+) -> Result<(String, Option<String>), ProviderError> {
+    let mut reset_reason = None;
     if let Some(existing_id) = saved_id {
         let mut params = json!({
             "threadId": existing_id,
@@ -193,8 +253,11 @@ async fn open_or_resume_thread(
             .call("thread/resume", params, Some(THREAD_TIMEOUT))
             .await
         {
-            Ok(_) => return Ok(existing_id),
-            Err(err) => warn!("Codex thread/resume 失败，回退新建会话: {err}"),
+            Ok(_) => return Ok((existing_id, None)),
+            Err(err) => {
+                warn!("Codex thread/resume 失败，回退新建会话: {err}");
+                reset_reason = Some(format!("Codex 续聊失败已重建会话: {err}"));
+            }
         }
     }
     let mut params = json!({ "cwd": cwd, "approvalPolicy": policy, "sandbox": SANDBOX_MODE });
@@ -204,18 +267,20 @@ async fn open_or_resume_thread(
     let res = rpc
         .call("thread/start", params, Some(THREAD_TIMEOUT))
         .await?;
-    res.get("thread")
+    let tid = res
+        .get("thread")
         .and_then(|t| t.get("id"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| ProviderError::Process("Codex thread/start 未返回 thread.id".into()))
+        .ok_or_else(|| ProviderError::Process("Codex thread/start 未返回 thread.id".into()))?;
+    Ok((tid, reset_reason))
 }
 
 async fn pump_inbound(
     state: Arc<CodexState>,
     rpc: Arc<JsonRpcClient>,
-    mut rx: mpsc::UnboundedReceiver<RpcInbound>,
+    mut rx: mpsc::Receiver<RpcInbound>,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -248,7 +313,25 @@ async fn pump_inbound(
             RpcInbound::Request { id, method, params } => {
                 handle_server_request(&state, &rpc, id, &method, &params).await;
             }
+            RpcInbound::Barrier(ack) => {
+                let _ = ack.send(());
+            }
             RpcInbound::Closed { stderr } => {
+                let is_current = {
+                    let mut guard = state.conn.lock().await;
+                    if guard
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(&cur.rpc, &rpc))
+                    {
+                        *guard = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !is_current {
+                    break;
+                }
                 if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
                     warn!("Codex 常驻进程退出，stderr: {stderr}");
                 }

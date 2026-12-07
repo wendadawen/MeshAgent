@@ -1,17 +1,19 @@
 //! 局域网 WebSocket 接入监听器（支持可选 Noise XX 端到端加密握手）。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
 use crate::traits::{Channel, Listener, TransportError};
-use crate::ws::WsChannel;
+use crate::ws::{WsChannel, ws_config};
 
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
+const MAX_INFLIGHT_HANDSHAKES: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -54,6 +56,7 @@ async fn accept_tcp_loop(
     keypair: Option<NoiseKeypair>,
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
+    let handshakes = Arc::new(Semaphore::new(MAX_INFLIGHT_HANDSHAKES));
     loop {
         if tx.is_closed() {
             break;
@@ -66,9 +69,14 @@ async fn accept_tcp_loop(
                 continue;
             }
         };
+        let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
+            tracing::warn!(%peer, "局域网并发握手已达上限，已拒绝新连接");
+            continue;
+        };
         let tx = tx.clone();
         let keypair = keypair.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             upgrade_and_enqueue(stream, peer.to_string(), keypair, tx).await;
         });
     }
@@ -82,8 +90,11 @@ async fn upgrade_and_enqueue(
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
     let _ = stream.set_nodelay(true);
-    let upgraded =
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_async(stream)).await;
+    let upgraded = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tokio_tungstenite::accept_async_with_config(stream, Some(ws_config())),
+    )
+    .await;
     let socket = match upgraded {
         Ok(Ok(socket)) => socket,
         Ok(Err(err)) => {
@@ -107,7 +118,9 @@ async fn upgrade_and_enqueue(
         },
         None => raw,
     };
-    let _ = tx.send(channel).await;
+    if tx.try_send(channel).is_err() {
+        tracing::warn!(%peer, "局域网接入队列已满，已丢弃连接");
+    }
 }
 
 #[async_trait]

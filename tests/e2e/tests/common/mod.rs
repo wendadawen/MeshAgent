@@ -64,6 +64,7 @@ impl Drop for ServerGuard {
 
 pub struct Running {
     ws_url: String,
+    pub_key: String,
     token: String,
     server: ServerGuard,
 }
@@ -101,6 +102,7 @@ impl Running {
     pub fn new(handle: ServerHandle, token: String) -> Self {
         Self {
             ws_url: handle.ws_url.clone(),
+            pub_key: handle.pub_key.clone(),
             token,
             server: ServerGuard::new(handle),
         }
@@ -118,6 +120,10 @@ impl Running {
 
     pub fn ws_url(&self) -> &str {
         &self.ws_url
+    }
+
+    pub fn pub_key(&self) -> &str {
+        &self.pub_key
     }
 
     pub fn token(&self) -> &str {
@@ -167,6 +173,7 @@ where
 
 pub async fn connect(
     ws_url: &str,
+    pub_key: &str,
     token: Option<&str>,
     hub_id: &str,
 ) -> Result<(HubPool, broadcast::Receiver<HubEvent>), String> {
@@ -178,7 +185,7 @@ pub async fn connect(
         name: hub_id.to_owned(),
         lan_urls: vec![ws_url.to_owned()],
         relay_url: None,
-        hub_pub_key: None,
+        hub_pub_key: Some(pub_key.to_owned()),
         token: token.map(ToOwned::to_owned),
         lan_first: true,
         use_relay: true,
@@ -222,9 +229,11 @@ pub async fn wait_connected(
 }
 
 pub async fn rpc(pool: &HubPool, hub_id: &str, command: Command) -> Result<Reply, String> {
+    let tag = format!("{command:?}");
+    let label = tag.split([' ', '{', '(']).next().unwrap_or("Command");
     pool.send_command(hub_id, command)
         .await
-        .map_err(|err| format!("指令失败: {err}"))
+        .map_err(|err| format!("指令 {label} 失败: {err}"))
 }
 
 pub fn session_from(reply: Reply) -> Result<Session, String> {
@@ -271,6 +280,7 @@ pub async fn send_text(
             text: text.to_owned(),
             images: Vec::new(),
             steer,
+            idempotency_key: None,
         },
     )
     .await?;
@@ -291,6 +301,7 @@ pub async fn create_session(pool: &HubPool, hub_id: &str, cwd: &Path) -> Result<
             cwd: Some(cwd.display().to_string()),
             title: Some("e2e-seed".into()),
             permission: None,
+            idempotency_key: None,
         },
     )
     .await?;

@@ -14,34 +14,66 @@ const CAPTURE_LIMIT: usize = 256 * 1024;
 /// 工具输入/输出原文入库护栏（64K 字符）：完整保留 CLI 原文输出，仅兜底极端异常。
 pub(crate) const TOOL_PAYLOAD_GUARD_CHARS: usize = 64 * 1024;
 
-/// 需要从宿主机继承环境中剔除的敏感或冲突变量。
+/// 需要从宿主机继承环境中剔除的敏感或冲突变量（覆盖四家 CLI 及主流云厂商凭据/路由覆盖）。
 const STRIPPED_ENV_KEYS: &[&str] = &[
     "CURSOR_API_KEY",
+    "CURSOR_AUTH_TOKEN",
+    "CURSOR_BASE_URL",
     "OPENAI_API_KEY",
+    "OPENAI_ORG_ID",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+    "OPENAI_API_BASE",
+    "CODEX_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_BEARER_TOKEN_BEDROCK",
     "GEMINI_API_KEY",
+    "GEMINI_API_BASE_URL",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
 ];
 
-/// 当账号注入自定义代理或隔离目录时，需要同步清理的宿主机覆盖变量。
+/// 当账号注入自定义代理时，需要同步清理的宿主机代理覆盖变量。
 const PROXY_ENV_KEYS: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    "GRPC_PROXY",
     "NO_PROXY",
+    "NODE_USE_ENV_PROXY",
     "http_proxy",
     "https_proxy",
     "all_proxy",
+    "grpc_proxy",
     "no_proxy",
 ];
 
+/// 统一清理宿主机中转地址与配置目录覆盖，避免默认账号或隔离账号意外继承宿主机 shell 环境变量。
 const ISOLATED_BASE_KEYS: &[&str] = &[
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "CURSOR_CONFIG_DIR",
+    "AGY_CONFIG_DIR",
+    "GEMINI_CLI_HOME",
 ];
 
 /// 禁止受管 CLI 子进程在后台静默自更新或发出非必要遥测流量（避免拖慢首字或绕过代理）。
@@ -94,25 +126,24 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
     for key in STRIPPED_ENV_KEYS {
         cmd.env_remove(key);
     }
+    for key in ISOLATED_BASE_KEYS {
+        cmd.env_remove(key);
+    }
     let has_proxy_override = extra_env.iter().any(|(k, _)| {
         matches!(
             k.as_str(),
-            "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "http_proxy" | "https_proxy"
+            "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "GRPC_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "all_proxy"
+                | "grpc_proxy"
         )
     });
     if has_proxy_override {
         for key in PROXY_ENV_KEYS {
-            cmd.env_remove(key);
-        }
-    }
-    let has_isolated_home = extra_env.iter().any(|(k, _)| {
-        matches!(
-            k.as_str(),
-            "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "CURSOR_CONFIG_DIR" | "XDG_CONFIG_HOME"
-        )
-    });
-    if has_isolated_home {
-        for key in ISOLATED_BASE_KEYS {
             cmd.env_remove(key);
         }
     }
@@ -127,7 +158,7 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
     }
 }
 
-/// 执行带超时的短命令（如 `--version` / `models` 探测）。
+/// 执行带超时的短命令（如 `--version` / `models` 探测），独立进程组隔离且整体受超时约束。
 pub(crate) async fn run_short(
     bin: &Path,
     args: &[&str],
@@ -141,6 +172,8 @@ pub(crate) async fn run_short(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -152,12 +185,16 @@ pub(crate) async fn run_short(
     let stderr = child.stderr.take();
     let out_task = tokio::spawn(read_optional(stdout, CAPTURE_LIMIT));
     let err_task = tokio::spawn(read_optional(stderr, CAPTURE_LIMIT));
-    let status = match tokio::time::timeout(time_limit, child.wait()).await {
-        Ok(Ok(status)) => status,
+    let wait_all = async {
+        let status = child.wait().await?;
+        let out = out_task.await.unwrap_or_default();
+        let err = err_task.await.unwrap_or_default();
+        Ok::<_, std::io::Error>((status, out, err))
+    };
+    let (status, stdout, stderr) = match tokio::time::timeout(time_limit, wait_all).await {
+        Ok(Ok(triple)) => triple,
         Ok(Err(err)) => {
             kill_and_wait(&mut child).await;
-            out_task.abort();
-            err_task.abort();
             return Err(ProviderError::Process(format!(
                 "等待 {} 失败: {err}",
                 bin.display()
@@ -165,16 +202,12 @@ pub(crate) async fn run_short(
         }
         Err(_) => {
             kill_and_wait(&mut child).await;
-            out_task.abort();
-            err_task.abort();
             return Err(ProviderError::Process(format!(
                 "执行 {} 超时",
                 bin.display()
             )));
         }
     };
-    let stdout = out_task.await.unwrap_or_default();
-    let stderr = err_task.await.unwrap_or_default();
     Ok(CommandOutput {
         success: status.success(),
         stdout,
@@ -182,7 +215,7 @@ pub(crate) async fn run_short(
     })
 }
 
-/// 启动带完整标准输入/输出/错误管道的常驻子进程。
+/// 启动带完整标准输入/输出/错误管道的常驻子进程（Unix 独立进程组，便于回收整棵孙进程树）。
 pub(crate) fn spawn_piped(
     bin: &Path,
     args: &[String],
@@ -196,21 +229,68 @@ pub(crate) fn spawn_piped(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     configure_command(&mut cmd, extra_env);
     cmd.spawn()
         .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))
 }
 
-/// 强制终止并回收子进程，避免残留孤儿或僵尸进程。
+/// 进程组级优雅转强杀（`SIGTERM` 宽限 → `SIGKILL` 兜底清空整棵子孙进程树），杜绝孤儿与僵尸进程。
 pub(crate) async fn kill_and_wait(child: &mut Child) {
+    #[cfg(unix)]
+    let pgid = child.id();
+
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        signal_process_group(pgid, "TERM").await;
+        if tokio::time::timeout(Duration::from_millis(400), child.wait())
+            .await
+            .is_ok()
+        {
+            // 即便直接子进程已优雅退出，仍补发 SIGKILL 清理同进程组残留的孤儿孙进程。
+            signal_process_group(pgid, "KILL").await;
+            return;
+        }
+        signal_process_group(pgid, "KILL").await;
+    }
+
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
-/// 有界读取异步字节流并转为 UTF-8 字符串，防止异常输出撑爆内存。
-pub(crate) async fn read_limited<R: AsyncRead + Unpin>(reader: R, limit: usize) -> String {
+#[cfg(unix)]
+async fn signal_process_group(pgid: u32, signal: &str) {
+    if pgid == 0 {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        Command::new("/bin/kill")
+            .args(["-s", signal, &format!("-{pgid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+}
+
+/// 有界捕获异步字节流并在超限后继续排空到 sink，防止提前关闭管道向健康 CLI 触发 SIGPIPE。
+pub(crate) async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> String {
     let mut buf = Vec::new();
-    let _ = reader.take(limit as u64).read_to_end(&mut buf).await;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = n.min(limit - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
     String::from_utf8_lossy(&buf).into_owned()
 }
 

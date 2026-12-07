@@ -1,0 +1,134 @@
+use super::*;
+use crate::storage::SqliteStore;
+
+async fn setup() -> Result<(AuthService, PathBuf), String> {
+    let dir = std::env::temp_dir().join(format!("mesh-auth-{}", Uuid::new_v4()));
+    let store: Arc<dyn Store> = Arc::new(
+        SqliteStore::open_in_memory()
+            .await
+            .map_err(|err| err.to_string())?,
+    );
+    let auth = AuthService::open(store, &dir)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok((auth, dir))
+}
+
+#[tokio::test]
+async fn first_code_pairs_an_ordinary_admin_link_once() -> Result<(), String> {
+    let (auth, dir) = setup().await?;
+    let addrs = vec!["127.0.0.1:1".to_owned()];
+    auth.issue_first_code("测试 Hub", &addrs, None)
+        .await
+        .map_err(|err| err.to_string())?;
+    let file = dir.join(FIRST_PAIRING_FILE);
+    let code = std::fs::read_to_string(&file).map_err(|err| err.to_string())?;
+    let decoded = PairingPayload::decode(&code).map_err(|err| err.to_string())?;
+    assert_eq!(decoded.hub_pub_key, auth.pub_key_base64());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&file).map_err(|err| err.to_string())?;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let key_meta =
+            std::fs::metadata(dir.join(NOISE_KEY_REL_PATH)).map_err(|err| err.to_string())?;
+        assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+        let dir_meta = std::fs::metadata(&dir).map_err(|err| err.to_string())?;
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+    }
+
+    let (admin, token) = auth
+        .redeem_pairing_code(&code, "MacBook")
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(admin.level, LinkLevel::Admin);
+    assert!(!file.exists());
+    assert!(auth.redeem_pairing_code(&code, "再来一次").await.is_err());
+    let principal = auth
+        .authenticate(&token)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(principal.link_id, admin.id);
+
+    auth.issue_first_code("测试 Hub", &addrs, None)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
+    let (auth, dir) = setup().await?;
+    let addrs = vec!["127.0.0.1:1".to_owned()];
+    let pair = |level| {
+        let auth = &auth;
+        let addrs = &addrs;
+        async move {
+            let (code, _) = auth
+                .create_pairing_code(level, "测试 Hub", addrs, None)
+                .await?;
+            auth.redeem_pairing_code(&code, " 手机 ").await
+        }
+    };
+    let (admin, _) = pair(LinkLevel::Admin)
+        .await
+        .map_err(|err| err.to_string())?;
+    let (phone, phone_token) = pair(LinkLevel::Write)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(phone.name, "手机");
+
+    let principal = auth
+        .authenticate(&phone_token)
+        .await
+        .map_err(|err| err.to_string())?;
+    let revoke = Command::RevokeLink {
+        link_id: admin.id.clone(),
+    };
+    assert!(authorize(&principal, &revoke).is_err());
+    assert!(authorize(&principal, &Command::CurrentLink).is_ok());
+
+    let renamed = auth
+        .rename_link(&phone.id, "工作手机")
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(renamed.name, "工作手机");
+    assert!(auth.rename_link(&phone.id, "  ").await.is_err());
+
+    assert!(matches!(
+        auth.revoke_link(&admin.id, &admin.id).await,
+        Err(AuthError::SelfRevoke)
+    ));
+    assert!(matches!(
+        auth.revoke_link(&phone.id, &admin.id).await,
+        Err(AuthError::LastAdmin)
+    ));
+    assert!(matches!(
+        auth.update_link_level(&admin.id, LinkLevel::Write).await,
+        Err(AuthError::LastAdmin)
+    ));
+    let promoted = auth
+        .update_link_level(&phone.id, LinkLevel::Admin)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(promoted.level, LinkLevel::Admin);
+    let demoted = auth
+        .update_link_level(&admin.id, LinkLevel::Write)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(demoted.level, LinkLevel::Write);
+    let _ = auth
+        .update_link_level(&admin.id, LinkLevel::Admin)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(
+        auth.revoke_link(&admin.id, &phone.id)
+            .await
+            .map_err(|err| err.to_string())?
+    );
+    assert!(auth.authenticate(&phone_token).await.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

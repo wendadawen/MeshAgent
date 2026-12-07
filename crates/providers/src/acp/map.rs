@@ -20,6 +20,7 @@ pub(crate) struct ParsedPermission {
     pub summary: String,
     pub detail: Option<String>,
     pub allow_option_id: Option<String>,
+    pub allow_is_always: bool,
     pub deny_option_id: Option<String>,
 }
 
@@ -100,11 +101,16 @@ pub(crate) fn default_resolve_model(
             .iter()
             .find(|m| m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
         {
-            return Some(found.id.clone());
+            return Some(rewrite_bracket_params(
+                &found.id,
+                effort_lower.as_deref(),
+                fast,
+                thinking,
+            ));
         }
     }
 
-    // 2) 参数化模型 ID（如 Cursor ACP 的 `grok-4.7[context=256k,reasoning_effort=high,fast=true]`）：按基础名匹配并按需重写括号参数。
+    // 2) 参数化模型 ID（如 Cursor ACP 的 `grok-4.7[context=256k,reasoning_effort=high,fast=true]`）：按基础名匹配并按键重写括号参数。
     let base = strip_effort_suffix(&req_lower);
     if let Some(found) = available.iter().find(|m| {
         let stem = model_stem(&m.id);
@@ -113,16 +119,88 @@ pub(crate) fn default_resolve_model(
             || m.name.eq_ignore_ascii_case(&base)
             || (req_lower == "auto" && stem.starts_with("auto"))
     }) {
-        return Some(found.id.clone());
+        return Some(rewrite_bracket_params(
+            &found.id,
+            effort_lower.as_deref(),
+            fast,
+            thinking,
+        ));
     }
 
+    // 3) 受控边界正向后缀匹配（禁止反向包含匹配，防止下线型号静默错路由到其他代际模型）。
+    let boundary_prefix = format!("{base}-");
     available
         .iter()
         .find(|m| {
             let stem = model_stem(&m.id);
-            stem.starts_with(&base) || base.starts_with(&stem)
+            stem == base || stem.starts_with(&boundary_prefix)
         })
-        .map(|m| m.id.clone())
+        .map(|m| rewrite_bracket_params(&m.id, effort_lower.as_deref(), fast, thinking))
+}
+
+/// 按用户指定的 `effort`/`fast`/`thinking` 重写参数化模型 ID 中的 `[k=v,...]` 片段。
+fn rewrite_bracket_params(
+    template: &str,
+    effort: Option<&str>,
+    fast: bool,
+    thinking: bool,
+) -> String {
+    let Some(open) = template.find('[') else {
+        return template.to_owned();
+    };
+    let Some(close_rel) = template[open + 1..].find(']') else {
+        return template.to_owned();
+    };
+    let close = open + 1 + close_rel;
+    let inner = &template[open + 1..close];
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_effort = false;
+    let mut has_fast = false;
+    let mut has_thinking = false;
+    for raw in inner.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = item.split_once('=') {
+            let key = k.trim();
+            if key == "reasoning_effort" || key == "effort" {
+                has_effort = true;
+                if let Some(eff) = effort {
+                    parts.push(format!("{key}={eff}"));
+                } else {
+                    parts.push(item.to_owned());
+                }
+                continue;
+            }
+            if key == "fast" {
+                has_fast = true;
+                parts.push(format!("fast={fast}"));
+                continue;
+            }
+            if key == "thinking" {
+                has_thinking = true;
+                parts.push(format!("thinking={thinking}"));
+                continue;
+            }
+        }
+        parts.push(item.to_owned());
+    }
+    if !has_effort && let Some(eff) = effort {
+        parts.push(format!("reasoning_effort={eff}"));
+    }
+    if !has_fast && fast {
+        parts.push("fast=true".into());
+    }
+    if !has_thinking && thinking {
+        parts.push("thinking=true".into());
+    }
+    format!(
+        "{}[{}]{}",
+        &template[..open],
+        parts.join(","),
+        &template[close + 1..]
+    )
 }
 
 /// 构造 ACP `session/prompt` 内容块（支持文本与图片附件）。
@@ -252,11 +330,19 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    let allow_once = pick_option_id(options, &["allow_once"]);
+    let allow_always = pick_option_id(options, &["allow_always"]);
+    let (allow_option_id, allow_is_always) = match allow_once {
+        Some(id) => (Some(id), false),
+        None => (allow_always.clone(), allow_always.is_some()),
+    };
+
     ParsedPermission {
         tool_name: kind.to_string(),
         summary,
         detail,
-        allow_option_id: pick_option_id(options, &["allow_once", "allow_always"]),
+        allow_option_id,
+        allow_is_always,
         deny_option_id: pick_option_id(options, &["reject_once", "reject_always"]),
     }
 }
@@ -468,117 +554,5 @@ fn strip_effort_suffix(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_family_plus_effort_to_acp_model_id() {
-        let models = vec![
-            AcpModel {
-                id: "gemini-4-neon-high".into(),
-                name: "Gemini 4 Neon (High)".into(),
-            },
-            AcpModel {
-                id: "grok-4.7[context=256k,reasoning_effort=high,fast=true]".into(),
-                name: "grok-4.7".into(),
-            },
-        ];
-        assert_eq!(
-            default_resolve_model("gemini-4-neon", Some("high"), false, false, &models).as_deref(),
-            Some("gemini-4-neon-high")
-        );
-        assert_eq!(
-            default_resolve_model("grok-4.7", Some("medium"), false, false, &models).as_deref(),
-            Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
-        );
-        let thinking_models = vec![
-            AcpModel {
-                id: "claude-opus-5-high".into(),
-                name: "Claude Opus 5 1M".into(),
-            },
-            AcpModel {
-                id: "claude-opus-5-thinking-high-fast".into(),
-                name: "Claude Opus 5 1M Thinking Fast".into(),
-            },
-            AcpModel {
-                id: "claude-4.6-opus-max-thinking".into(),
-                name: "Claude Opus 4.6 1M Max Thinking".into(),
-            },
-        ];
-        assert_eq!(
-            default_resolve_model("claude-opus-5", Some("high"), true, true, &thinking_models)
-                .as_deref(),
-            Some("claude-opus-5-thinking-high-fast")
-        );
-        assert_eq!(
-            default_resolve_model(
-                "claude-opus-5",
-                Some("high"),
-                false,
-                false,
-                &thinking_models
-            )
-            .as_deref(),
-            Some("claude-opus-5-high")
-        );
-        assert_eq!(
-            default_resolve_model(
-                "claude-4.6-opus",
-                Some("max"),
-                false,
-                true,
-                &thinking_models
-            )
-            .as_deref(),
-            Some("claude-4.6-opus-max-thinking")
-        );
-    }
-
-    #[test]
-    fn maps_acp_session_updates_and_permission_requests() {
-        let thought = map_session_update(&json!({
-            "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "思路" } }
-        }));
-        assert!(
-            matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路")
-        );
-
-        let hook = map_session_update(&json!({
-            "update": { "sessionUpdate": "tool_call", "toolCallId": "h1", "kind": "hookAdditionalContexts", "title": "" }
-        }));
-        assert!(hook.is_empty());
-
-        let done = map_session_update(&json!({
-            "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": { "stdout": "Cargo.toml\n" } }
-        }));
-        assert!(matches!(
-            done.as_slice(),
-            [DriverEvent::ToolFinished { call_id, ok: true, output_summary }] if call_id == "c1" && output_summary == "Cargo.toml"
-        ));
-
-        let ctx = map_session_update(&json!({
-            "update": { "sessionUpdate": "usage_update", "used": 15887, "size": 1048576 }
-        }));
-        assert!(matches!(
-            ctx.as_slice(),
-            [DriverEvent::ContextUpdated {
-                used: 15887,
-                limit: Some(1048576)
-            }]
-        ));
-
-        let usage = parse_prompt_usage(
-            &json!({ "usage": { "inputTokens": 100, "cacheReadTokens": 80, "outputTokens": 25, "totalTokens": 125 } }),
-        );
-        assert_eq!(
-            usage,
-            Some(TurnUsage {
-                input_tokens: 100,
-                output_tokens: 25,
-                total_tokens: 125,
-                cache_read_tokens: 80,
-                cache_creation_tokens: 0,
-            })
-        );
-    }
-}
+#[path = "map_tests.rs"]
+mod tests;
