@@ -329,9 +329,13 @@ export function setModel(model: string, effort: string | null, fast: boolean, th
       thinking,
     });
     if (provider && isHubEpoch(epoch)) {
-      usePrefs.getState().set({
-        last: { ...usePrefs.getState().last, provider, model, effort, fast, thinking },
-      });
+      const targetHubId = useMesh.getState().hubId;
+      const prefs = usePrefs.getState();
+      const prev = resolveLastChoice(
+        targetHubId ? prefs.lastByHub[targetHubId] : undefined,
+        prefs.last,
+      );
+      prefs.setLastForHub(targetHubId, { ...prev, provider, model, effort, fast, thinking });
     }
   });
 }

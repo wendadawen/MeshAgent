@@ -27,7 +27,9 @@ export function HubMenu() {
 
   const tone: DotTone =
     connection.state === "connected"
-      ? "online"
+      ? connection.via === "relay"
+        ? "relay"
+        : "online"
       : localStopped || connection.state === "disconnected"
         ? "offline"
         : "warn";

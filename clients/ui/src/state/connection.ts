@@ -439,7 +439,9 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
     tasks.push(
       invoke({ type: "get_hub_settings" }).then((reply) => {
         if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
-        applyHubName(useMesh.getState().hubId, reply.name);
+        const hubId = useMesh.getState().hubId;
+        applyHubName(hubId, reply.name);
+        syncHubRelay(hubId, reply.relay_url ?? null);
         useMesh.setState({
           idleMinutes: reply.idle_minutes,
           enabledModels: reply.enabled_models,
@@ -496,7 +498,9 @@ async function refreshHub() {
     }),
     invoke({ type: "get_hub_settings" }).then((reply) => {
       if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
-      applyHubName(useMesh.getState().hubId, reply.name);
+      const hubId = useMesh.getState().hubId;
+      applyHubName(hubId, reply.name);
+      syncHubRelay(hubId, reply.relay_url ?? null);
       useMesh.setState({
         idleMinutes: reply.idle_minutes,
         enabledModels: reply.enabled_models,
@@ -526,4 +530,13 @@ async function refreshHub() {
 // 连接模块持有通信桥单例，热更新替换会清空通信桥导致界面卡在假离线，开发模式下直接整页刷新。
 if (import.meta.hot) {
   import.meta.hot.accept(() => window.location.reload());
+}
+
+/** 将 Hub 广播/拉取到的脱敏中继地址自动落盘到本 Link 的本地 Hub 列表，确保已配对手机出局域网后可直接走中继。 */
+function syncHubRelay(hubId: string | null, rawRelay: string | null) {
+  if (!hubId) return;
+  const clean = (rawRelay ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
+  const saved = useMesh.getState().hubs.find((h) => h.hubId === hubId)?.relayUrl ?? "";
+  if (clean === saved) return;
+  void updateHubNetwork(hubId, { relayUrl: clean }).catch(() => undefined);
 }

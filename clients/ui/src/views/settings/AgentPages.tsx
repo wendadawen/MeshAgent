@@ -157,7 +157,11 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
           <Value>{provider.available ? version(provider.version) : "—"}</Value>
         </Row>
         <Row label="状态检测">
-          <Button size="xs" onClick={() => void refreshProviders()}>
+          <Button
+            size="xs"
+            disabled={connection.state !== "connected"}
+            onClick={() => void refreshProviders()}
+          >
             重新检测
           </Button>
         </Row>

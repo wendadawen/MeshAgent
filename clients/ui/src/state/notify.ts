@@ -32,7 +32,10 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       alert.kind === "failed"
         ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
         : ALERT_TEXT[alert.kind];
-    if (native) void native.notify(alert.title, text).catch(reportError);
+    // 仅在窗口后台或处于其他会话时弹出桌面系统通知，避免正盯着当前对话时重复打扰。
+    if (native && (alert.away || (typeof document !== "undefined" && document.hidden))) {
+      void native.notify(alert.title, text).catch(reportError);
+    }
     if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
     if (prefs.sound && !chimed) {
       chimed = true;

@@ -65,7 +65,16 @@ export function HubServicePage() {
     <>
       <Card>
         <div className={styles.hstat}>
-          <StatusDot tone={online ? "online" : "offline"} large />
+          <StatusDot
+            tone={
+              connection.state === "connected"
+                ? connection.via === "relay"
+                  ? "relay"
+                  : "online"
+                : "offline"
+            }
+            large
+          />
           <div className={styles.rowText}>
             <b>
               <EditableText
@@ -79,7 +88,7 @@ export function HubServicePage() {
             </b>
             <small>
               {connection.state === "connected"
-                ? `运行中 · ${connection.server.platform} · v${connection.server.version}`
+                ? `${meta} · ${connection.server.platform} · v${connection.server.version}`
                 : meta}
             </small>
           </div>
@@ -182,7 +191,7 @@ export function LinksPage() {
                   <Icon name="copy" size={13} />
                   复制
                 </Button>
-                <IconButton size="sm" title="作废" onClick={() => setPair(null)}>
+                <IconButton size="sm" title="关闭" onClick={() => setPair(null)}>
                   <Icon name="x" size={14} />
                 </IconButton>
               </div>

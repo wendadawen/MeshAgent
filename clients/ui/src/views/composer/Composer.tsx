@@ -142,6 +142,7 @@ export function Composer(props: { session: Session }) {
   };
 
   const onPaste = (e: ClipboardEvent) => {
+    if (archived) return;
     const files = Array.from(e.clipboardData.files);
     if (files.some((f) => f.type.startsWith("image/"))) {
       e.preventDefault();
@@ -151,6 +152,7 @@ export function Composer(props: { session: Session }) {
   const onDrop = (e: DragEvent) => {
     e.preventDefault();
     setDropping(false);
+    if (archived) return;
     void addImages(Array.from(e.dataTransfer.files));
   };
   const dragHeight = useDragSize({
@@ -223,8 +225,14 @@ export function Composer(props: { session: Session }) {
         </div>
         <div className={styles.ctl}>
           <IconButton
-            disabled={!imagesOk}
-            title={imagesOk ? "添加图片" : `${model?.label ?? session.model} 不支持图片`}
+            disabled={archived || !imagesOk}
+            title={
+              archived
+                ? "已归档会话"
+                : imagesOk
+                  ? "添加图片"
+                  : `${model?.label ?? session.model} 不支持图片`
+            }
             onClick={() => file.current?.click()}
           >
             <Icon name="image" size={16} />
@@ -243,6 +251,7 @@ export function Composer(props: { session: Session }) {
           <div className={styles.modelAnchor} ref={modelRef}>
             <button
               type="button"
+              disabled={archived}
               className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
               onClick={() => setModelOpen((v) => !v)}
             >
@@ -252,7 +261,7 @@ export function Composer(props: { session: Session }) {
               </span>
               <Icon name="chevD" size={12} />
             </button>
-            {modelOpen ? <ModelMenu session={session} busy={busy} /> : null}
+            {modelOpen && !archived ? <ModelMenu session={session} busy={busy} /> : null}
           </div>
           <button
             type="button"

@@ -194,7 +194,11 @@ export function HubsPage() {
                 </>
               }
               sub={`${meta} · ${count} 个会话`}
-            />
+            >
+              <IconButton title="移除" onClick={() => void forgetHub(hub.hubId)}>
+                <Icon name="trash" size={14} />
+              </IconButton>
+            </Row>
           ) : (
             <Row
               key={hub.hubId}
