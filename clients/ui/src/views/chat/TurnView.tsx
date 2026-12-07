@@ -128,6 +128,7 @@ function PartView(props: { sessionId: string; part: Part; live: boolean }) {
           reason={part.reason}
           decision={part.decision}
           by={part.by}
+          awaitingParent={part.awaitingParent}
           cancelled={part.cancelled}
           onDecide={(d) => void decide(sessionId, part.id, d)}
         />
@@ -139,6 +140,7 @@ function PartView(props: { sessionId: string; part: Part; live: boolean }) {
           options={part.options}
           answer={part.answer}
           by={part.by}
+          awaitingParent={part.awaitingParent}
           cancelled={part.cancelled}
           onAnswer={(text) => void answer(sessionId, part.id, text)}
         />

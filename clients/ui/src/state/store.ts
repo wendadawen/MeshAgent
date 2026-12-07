@@ -7,6 +7,7 @@ import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
 import type {
   Alert,
+  ExternalMcpServer,
   LinkInfo,
   Draft,
   NarrowView,
@@ -47,6 +48,7 @@ export interface MeshState {
   currentLink: LinkInfo | null;
   providers: ProviderInfo[];
   links: LinkInfo[];
+  externalMcps: ExternalMcpServer[];
   processes: SessionProcessInfo[];
   sessions: Session[];
   activeId: string | null;
@@ -88,6 +90,7 @@ export const useMesh = create<MeshState>()(() => ({
   currentLink: null,
   providers: [],
   links: [],
+  externalMcps: [],
   processes: [],
   sessions: [],
   activeId: null,
@@ -168,9 +171,15 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
           alerts.push({ title, kind: ev.ok ? "done" : "failed", error: ev.error, away });
         }
       } else if (ev.type === "approval_requested") {
-        alerts.push({ title, kind: "approval", error: null, away });
+        if (!ev.request.awaiting_parent) {
+          alerts.push({ title, kind: "approval", error: null, away });
+        }
       } else if (ev.type === "question_requested") {
-        alerts.push({ title, kind: "question", error: null, away });
+        if (!ev.request.awaiting_parent) {
+          alerts.push({ title, kind: "question", error: null, away });
+        }
+      } else if (ev.type === "request_escalated") {
+        alerts.push({ title, kind: "approval", error: null, away });
       }
     }
     return { sessions, unread, queues, runStartedAt, timelines, lastSeq };

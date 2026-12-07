@@ -1,7 +1,7 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
 import type { HubNetworkPatch } from "../bridge/interface";
-import type { DirEntryInfo, LinkLevel, ProviderKind } from "../protocol";
+import type { DirEntryInfo, ExternalMcpServer, LinkLevel, ProviderKind } from "../protocol";
 import {
   applyHubSettingsReply,
   connectHub,
@@ -382,6 +382,7 @@ export async function loadPending(): Promise<PendingItem[]> {
       if (!isHubEpoch(epoch) || reply.type !== "session_detail") return [] as PendingItem[];
       const items: PendingItem[] = [];
       for (const a of reply.pending_approvals) {
+        if (a.awaiting_parent) continue;
         items.push({
           kind: "approval",
           sessionId: session.id,
@@ -392,6 +393,7 @@ export async function loadPending(): Promise<PendingItem[]> {
         });
       }
       for (const q of reply.pending_questions) {
+        if (q.awaiting_parent) continue;
         items.push({
           kind: "question",
           sessionId: session.id,
@@ -410,4 +412,47 @@ export async function loadPending(): Promise<PendingItem[]> {
     if (res.status === "fulfilled") out.push(...res.value);
   }
   return out.sort((a, b) => b.ts - a.ts);
+}
+
+/** 刷新 Hub 通用外部 MCP 清单（仅管理级 Link）。 */
+export async function loadExternalMcps() {
+  const epoch = currentHubEpoch();
+  try {
+    const reply = await invoke({ type: "list_external_mcps" });
+    if (isHubEpoch(epoch) && reply.type === "external_mcps") {
+      useMesh.setState({ externalMcps: reply.servers });
+    }
+  } catch (err) {
+    if (isHubEpoch(epoch)) reportError(err);
+  }
+}
+
+/** 新增或更新一条 Hub 通用外部 MCP 配置。 */
+export async function saveExternalMcp(server: ExternalMcpServer): Promise<boolean> {
+  const epoch = currentHubEpoch();
+  try {
+    const reply = await invoke({ type: "save_external_mcp", server });
+    if (reply.type !== "external_mcps") throw unexpected(reply);
+    if (isHubEpoch(epoch)) useMesh.setState({ externalMcps: reply.servers });
+    toast(`已保存外部 MCP「${server.name}」`);
+    return true;
+  } catch (err) {
+    reportError(err);
+    return false;
+  }
+}
+
+/** 删除一条 Hub 通用外部 MCP 配置。 */
+export async function deleteExternalMcp(name: string): Promise<boolean> {
+  const epoch = currentHubEpoch();
+  try {
+    const reply = await invoke({ type: "delete_external_mcp", name });
+    if (reply.type !== "external_mcps") throw unexpected(reply);
+    if (isHubEpoch(epoch)) useMesh.setState({ externalMcps: reply.servers });
+    toast(`已删除外部 MCP「${name}」`);
+    return true;
+  } catch (err) {
+    reportError(err);
+    return false;
+  }
 }

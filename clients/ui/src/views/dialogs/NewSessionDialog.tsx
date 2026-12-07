@@ -9,7 +9,7 @@ import { version, VENDOR_NAME } from "../../state/format";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { ModelInfo, PermissionMode, ProviderKind } from "../../state/types";
+import type { ModelInfo, PermissionMode, ProviderKind, SessionRoster } from "../../state/types";
 import { closeDialog } from "../../state/ui";
 import { DirPicker } from "./DirPicker";
 import { RosterEditor } from "./RosterDialogs";
@@ -69,6 +69,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const [permission, setPermission] = useState<PermissionMode>(last.permission);
   const [noDir, setNoDir] = useState(props.noDir);
   const [dir, setDir] = useState<string | null>(null);
+  const [roster, setRoster] = useState<SessionRoster>({ rows: [], silent_wake_minutes: 5 });
   const [busy, setBusy] = useState(false);
   // 仅在弹窗打开时锁定初始目录，避免后台会话列表刷新意外重置用户已浏览到的目录。
   const initialDirRef = useRef<string | null>(props.dir ?? last.dir ?? recentDir);
@@ -92,6 +93,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       thinking: thinkingValue,
       dir: noDir ? null : dir,
       permission,
+      roster,
     });
     setBusy(false);
     if (ok) closeDialog();
@@ -229,7 +231,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       </div>
 
       <div className={styles.label}>子会话编组</div>
-      <RosterEditor />
+      <RosterEditor value={roster} onChange={setRoster} parentPermission={permission} />
     </Dialog>
   );
 }

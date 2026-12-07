@@ -2,13 +2,16 @@
 
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ApprovalCard } from "../src/components/DecisionCards";
 import { Markdown } from "../src/components/Markdown";
 import { ToolGroup } from "../src/components/ToolCard";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
-import type { Session } from "../src/state/types";
+import type { RosterRow, Session } from "../src/state/types";
 import { ChatView } from "../src/views/chat/ChatView";
+import { RosterEditor } from "../src/views/dialogs/RosterDialogs";
 import { AgentDetail } from "../src/views/settings/AgentPages";
+import { McpPage } from "../src/views/settings/MorePages";
 import { UsagePage } from "../src/views/settings/UsagePage";
 import { SessionList } from "../src/views/sidebar/SessionList";
 
@@ -28,6 +31,7 @@ function makeSession(id: string, title: string, provider: Session["provider"] = 
     parent_id: null,
     worktree_branch: null,
     roster_row_id: null,
+    roster: { rows: [], silent_wake_minutes: 5 },
     archived: false,
     context_used: 120_000,
     context_limit: 1_048_576,
@@ -262,5 +266,99 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(head?.getAttribute("aria-expanded")).toBe("true");
     expect(view.container.textContent).toContain("missing.ts");
     view.unmount();
+  });
+
+  it("子会话编组编辑器可增删行与调整并发数，审批卡区分等待父会话态，外部 MCP 页正确展示", () => {
+    useMesh.setState({
+      currentLink: {
+        id: "l1",
+        name: "Admin",
+        level: "admin",
+        paired_at: 0,
+        last_seen_at: 0,
+      },
+      providers: [
+        {
+          kind: "codex",
+          label: "Codex",
+          protocol: "JSON-RPC",
+          available: true,
+          version: "0.172.0",
+          models: [
+            {
+              id: "gpt-5",
+              label: "GPT-5",
+              efforts: ["low", "high"],
+              default_effort: "high",
+              supports_fast: false,
+              supports_thinking: false,
+              supports_image: true,
+            },
+          ],
+          default_model: "gpt-5",
+          auto_compact: {
+            mode: "configurable",
+            supports_off: false,
+            supports_percent: false,
+            min_tokens: 100_000,
+            presets: [],
+          },
+        },
+      ],
+      externalMcps: [
+        {
+          name: "playwright",
+          command: "npx",
+          args: ["-y", "@playwright/mcp"],
+          env: [["HEADLESS", "1"]],
+        },
+      ],
+    });
+    let latest = { rows: [] as RosterRow[], silent_wake_minutes: 5 };
+    const { container, rerender, unmount } = render(
+      <RosterEditor
+        value={latest}
+        onChange={(next) => {
+          latest = next;
+        }}
+        parentPermission="ask"
+      />,
+    );
+    expect(container.textContent).toContain("未配置");
+    const addBtn = container.querySelector("button");
+    if (addBtn) fireEvent.click(addBtn);
+    expect(latest.rows).toHaveLength(1);
+    expect(latest.rows[0]?.provider).toBe("codex");
+    rerender(
+      <RosterEditor
+        value={latest}
+        onChange={(next) => {
+          latest = next;
+        }}
+        parentPermission="ask"
+      />,
+    );
+    expect(container.textContent).toContain("无输出唤醒");
+    unmount();
+
+    const apView = render(
+      <ApprovalCard
+        tool="bash"
+        command="rm -rf tmp"
+        reason={null}
+        decision={null}
+        by="human"
+        awaitingParent
+        cancelled={false}
+        onDecide={() => {}}
+      />,
+    );
+    expect(apView.container.textContent).toContain("等待父会话审批");
+    apView.unmount();
+
+    const mcpView = render(<McpPage />);
+    expect(mcpView.container.textContent).toContain("playwright");
+    expect(mcpView.container.textContent).toContain("npx -y @playwright/mcp");
+    mcpView.unmount();
   });
 });

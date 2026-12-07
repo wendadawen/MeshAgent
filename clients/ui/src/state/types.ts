@@ -18,6 +18,7 @@ export type {
   ContextResetKind,
   ContextSample,
   DecisionActor,
+  ExternalMcpServer,
   LinkInfo,
   LinkLevel,
   ImageAttachment,
@@ -31,8 +32,10 @@ export type {
   QuotaBucket,
   QuotaSource,
   QuotaWindow,
+  RosterRow,
   Session,
   SessionProcessInfo,
+  SessionRoster,
   SessionStats,
   SessionStatus,
   TurnUsage,
@@ -64,6 +67,7 @@ export interface ApprovalPart {
   reason: string | null;
   decision: ApprovalDecision | null;
   by: DecisionActor;
+  awaitingParent?: boolean;
   resolvedAt: number | null;
   cancelled: boolean;
 }
@@ -76,6 +80,7 @@ export interface QuestionPart {
   options: QuestionOption[];
   answer: string | null;
   by: DecisionActor;
+  awaitingParent?: boolean;
   resolvedAt: number | null;
   cancelled: boolean;
 }

@@ -1,30 +1,246 @@
-// 子会话编组编辑器与弹窗（第 4 期上线前显示空状态），以及用配对码/扫码添加 Hub 的弹窗。
+// 子会话编组编辑器与弹窗，以及用配对码/扫码添加 Hub 的弹窗。
 
 import { useEffect, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { QrScanner } from "../../components/QrScanner";
-import { Button, PhaseTag, TextInput } from "../../components/controls";
+import { Button, IconButton, Select, Switch, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
+import { setSessionRoster } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { capabilities, requestCamera } from "../../state/connection";
-import { titleOf } from "../../state/format";
+import { VENDOR_NAME, titleOf } from "../../state/format";
 import { addHub } from "../../state/hubActions";
-import { useSession } from "../../state/selectors";
-import { toast } from "../../state/store";
+import { filterVisibleModels, useSession } from "../../state/selectors";
+import { toast, useMesh } from "../../state/store";
+import type { PermissionMode, ProviderKind, RosterRow, SessionRoster } from "../../state/types";
 import { closeDialog } from "../../state/ui";
 import styles from "./Dialogs.module.css";
 
-export function RosterEditor() {
+const DEFAULT_ROSTER: SessionRoster = { rows: [], silent_wake_minutes: 5 };
+
+function nextRowId(): string {
+  return `row-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function RosterEditor(props: {
+  value: SessionRoster;
+  onChange: (next: SessionRoster) => void;
+  parentPermission: PermissionMode;
+}) {
+  const providers = useMesh((s) => s.providers);
+  const enabledModels = useMesh((s) => s.enabledModels);
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const available = providers.filter((p) => p.available);
+
+  const modelsOf = (kind: ProviderKind, keepId?: string) => {
+    const info = providers.find((p) => p.kind === kind);
+    return filterVisibleModels(info?.models ?? [], enabledModels[kind], keepId);
+  };
+
+  const makeRow = (kind: ProviderKind): RosterRow => {
+    const info = providers.find((p) => p.kind === kind);
+    const models = modelsOf(kind);
+    const chosen = models.find((m) => m.id === info?.default_model) ?? models[0];
+    return {
+      id: nextRowId(),
+      provider: kind,
+      model: chosen?.id ?? info?.default_model ?? "default",
+      effort: chosen?.default_effort ?? null,
+      fast: false,
+      thinking: chosen?.default_thinking ?? false,
+      permission: null,
+      count: 1,
+    };
+  };
+
+  const addRow = () => {
+    const first = available[0]?.kind ?? providers[0]?.kind;
+    if (!first) return;
+    props.onChange({
+      ...props.value,
+      rows: [...props.value.rows, makeRow(first)],
+    });
+  };
+
+  const updateRow = (idx: number, patch: Partial<RosterRow>) => {
+    const rows = props.value.rows.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    props.onChange({ ...props.value, rows });
+  };
+
+  const changeProvider = (idx: number, kind: ProviderKind) => {
+    const prev = props.value.rows[idx];
+    if (!prev) return;
+    const fresh = makeRow(kind);
+    updateRow(idx, {
+      provider: kind,
+      model: fresh.model,
+      effort: fresh.effort,
+      fast: fresh.fast,
+      thinking: fresh.thinking,
+    });
+  };
+
+  const changeModel = (idx: number, kind: ProviderKind, modelId: string) => {
+    const models = modelsOf(kind, modelId);
+    const m = models.find((item) => item.id === modelId);
+    updateRow(idx, {
+      model: modelId,
+      effort: m?.default_effort ?? null,
+      fast: m?.supports_fast ? (props.value.rows[idx]?.fast ?? false) : false,
+      thinking: m?.supports_thinking ? m.default_thinking : false,
+    });
+  };
+
+  const removeRow = (idx: number) => {
+    props.onChange({
+      ...props.value,
+      rows: props.value.rows.filter((_, i) => i !== idx),
+    });
+  };
+
+  const inheritLabel = props.parentPermission === "auto" ? "继承（全自动）" : "继承（需审批）";
+
   return (
     <div className={styles.roster}>
-      <div className={styles.rosterEmpty}>未配置，这个会话不会拉起子会话</div>
+      {props.value.rows.length === 0 ? (
+        <div className={styles.rosterEmpty}>未配置，这个会话不会拉起子会话</div>
+      ) : (
+        props.value.rows.map((row, idx) => {
+          const models = modelsOf(row.provider, row.model);
+          const curModel = models.find((m) => m.id === row.model) ?? models[0];
+          const permOptions = isAdmin
+            ? [
+                { value: "inherit", label: inheritLabel },
+                { value: "ask", label: "需审批" },
+                { value: "auto", label: "全自动" },
+              ]
+            : [
+                { value: "inherit", label: inheritLabel },
+                { value: "ask", label: "需审批" },
+              ];
+          return (
+            <div key={row.id} className={styles.rosterRow}>
+              <div className={styles.rosterLine}>
+                <Select
+                  value={row.provider}
+                  title="Agent"
+                  groups={[
+                    {
+                      options: (available.length > 0 ? available : providers).map((p) => ({
+                        value: p.kind,
+                        label: VENDOR_NAME[p.kind],
+                      })),
+                    },
+                  ]}
+                  onChange={(v) => changeProvider(idx, v as ProviderKind)}
+                />
+                {models.length > 0 ? (
+                  <Select
+                    value={curModel?.id ?? row.model}
+                    title="模型"
+                    groups={[{ options: models.map((m) => ({ value: m.id, label: m.label })) }]}
+                    onChange={(v) => changeModel(idx, row.provider, v)}
+                  />
+                ) : null}
+                {curModel && curModel.efforts.length > 1 ? (
+                  <Select
+                    value={row.effort ?? curModel.default_effort ?? ""}
+                    title="推理强度"
+                    groups={[{ options: curModel.efforts.map((e) => ({ value: e, label: e })) }]}
+                    onChange={(v) => updateRow(idx, { effort: v })}
+                  />
+                ) : null}
+                <span className={styles.spacer} />
+                <IconButton size="sm" title="删除此行" onClick={() => removeRow(idx)}>
+                  <Icon name="x" size={13} />
+                </IconButton>
+              </div>
+              <div className={styles.rosterLine}>
+                <Select
+                  value={row.permission ?? "inherit"}
+                  title="子会话权限"
+                  groups={[{ options: permOptions }]}
+                  onChange={(v) =>
+                    updateRow(idx, {
+                      permission: v === "inherit" ? null : (v as PermissionMode),
+                    })
+                  }
+                />
+                {curModel?.supports_thinking ? (
+                  <label className={styles.rosterStepper}>
+                    Thinking
+                    <Switch
+                      on={row.thinking}
+                      label="Thinking"
+                      onChange={(on) => updateRow(idx, { thinking: on })}
+                    />
+                  </label>
+                ) : null}
+                {curModel?.supports_fast ? (
+                  <label className={styles.rosterStepper}>
+                    Fast
+                    <Switch
+                      on={row.fast}
+                      label="Fast"
+                      onChange={(on) => updateRow(idx, { fast: on })}
+                    />
+                  </label>
+                ) : null}
+                <span className={styles.spacer} />
+                <div className={styles.rosterStepper}>
+                  <span>并发</span>
+                  <Button
+                    size="xs"
+                    disabled={row.count <= 1}
+                    onClick={() => updateRow(idx, { count: Math.max(1, row.count - 1) })}
+                  >
+                    −
+                  </Button>
+                  <span className={styles.rosterCount}>{row.count}</span>
+                  <Button
+                    size="xs"
+                    disabled={row.count >= 8}
+                    onClick={() => updateRow(idx, { count: Math.min(8, row.count + 1) })}
+                  >
+                    +
+                  </Button>
+                </div>
+              </div>
+            </div>
+          );
+        })
+      )}
       <div className={styles.rosterFoot}>
-        <PhaseTag phase={4} />
-        <Button size="xs" disabled>
+        <Button
+          size="xs"
+          disabled={available.length === 0 || props.value.rows.length >= 16}
+          onClick={addRow}
+        >
           <Icon name="plus" size={13} />
           添加
         </Button>
+        {props.value.rows.length > 0 ? (
+          <label className={styles.rosterWake}>
+            无输出唤醒（分）
+            <TextInput
+              type="number"
+              min={0}
+              max={180}
+              className={styles.rosterWakeInput}
+              value={String(props.value.silent_wake_minutes)}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                props.onChange({
+                  ...props.value,
+                  silent_wake_minutes: Number.isFinite(n)
+                    ? Math.max(0, Math.min(180, Math.round(n)))
+                    : 0,
+                });
+              }}
+            />
+          </label>
+        ) : null}
       </div>
     </div>
   );
@@ -32,6 +248,21 @@ export function RosterEditor() {
 
 export function RosterDialog(props: { sessionId: string }) {
   const session = useSession(props.sessionId);
+  const [draft, setDraft] = useState<SessionRoster>(() => session?.roster ?? DEFAULT_ROSTER);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (session) setDraft(session.roster);
+  }, [session?.id]);
+
+  const save = async () => {
+    if (!session) return;
+    setBusy(true);
+    const ok = await setSessionRoster(session.id, draft);
+    setBusy(false);
+    if (ok) closeDialog();
+  };
+
   return (
     <Dialog
       title="子会话编组"
@@ -39,14 +270,18 @@ export function RosterDialog(props: { sessionId: string }) {
       footer={
         <>
           <Button onClick={closeDialog}>取消</Button>
-          <Button variant="primary" disabled>
-            保存
+          <Button variant="primary" disabled={busy || !session} onClick={() => void save()}>
+            {busy ? "保存中…" : "保存"}
           </Button>
         </>
       }
     >
       <div className={styles.label}>{titleOf(session)}</div>
-      <RosterEditor />
+      <RosterEditor
+        value={draft}
+        onChange={setDraft}
+        parentPermission={session?.permission ?? "ask"}
+      />
     </Dialog>
   );
 }
