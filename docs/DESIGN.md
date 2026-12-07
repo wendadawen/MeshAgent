@@ -60,13 +60,13 @@ MeshAgent 只围绕两件核心需求构建：
 ### 4.1 核心对话、模型与会话身份
 - **4 家主力 Agent（全部热常驻）**：Cursor（`agent acp`）、Antigravity（`agy acp`）、Codex（`codex app-server --stdio`）、Claude Code（双向 `stream-json` + SDK 控制协议）。
 - **无感续聊**：Hub 服务重启、空闲休眠或子进程异常退出后，通过落盘的 `external_id` 自动恢复续聊（不提供“复制终端续聊命令”功能）。
-- **模型选择（解耦参数）**：人只选「账号 → 模型族 → 推理强度（→ 快速档）」，由各厂商驱动负责映射为真实 CLI 参数；可用模型随账号套餐变化，上下文上限按模型计算。会话中途修改模型/强度/快速档在运行中于下一轮生效，空闲时在消息流留一条切换注记。
+- **模型选择（解耦参数）**：人只选「Agent → 模型族 → 推理强度（→ 快速档 / Thinking）」，由各厂商驱动负责映射为真实 CLI 参数；上下文上限由驱动动态上报持久化。会话中途修改模型/强度/快速档在运行中于下一轮生效。
 - **可选项目目录**：新建会话可不选目录（`cwd = None`，侧栏归入「无项目」，后台自动在 `~/.meshagent/sessions/<id>/workspace/` 分配沙箱目录）。不提供物理删除会话，统一使用归档。
 - **权限模式与提问**：
   - 两档权限：**全自动（`auto`）** / **需审批（`ask`）**；
   - 支持 **提问卡片**（Agent 向人发起结构化选项或自由输入提问），与审批一并汇入全局「待处理」。
 - **日常体验**：交错式流式时间线（思考 / 正文 / 工具卡片严格按发生顺序渲染）、60/120fps 平滑吐字、回合页脚（完成于 / 实际用时 / 单独列出的等待人处理耗时 / tokens / 所用模型 / 一键复制 / 报错一键重试）、排队与插话、原生不杀进程打断、仅图片附件（粘贴/拖拽/按钮，仅 Codex 不支持图片的模型置灰）、4 个通用斜杠命令（`/compact` `/clear` `/model` `/help`）、新建会话自动沿用上次选择。
-- **会话中途切换 Agent / 账号（第 3 期）**：仅空闲/出错态可切；通过全量原文直传（超长附 `~/.meshagent/sessions/<id>/handoff.md`）无损延续上下文，用量按轮次归属实际执行账号。
+- **会话中途切换 Agent（第 3 期）**：仅空闲/出错态可切；通过全量原文直传（超长附 `~/.meshagent/sessions/<id>/handoff.md`）无损延续上下文。
 
 ### 4.2 任意会话调度子会话（第 4 期）
 - **无“团队模式”**：任何会话均可拉起单层子会话（子会话不能再拉起子会话），界面与普通会话一致，侧栏以父子缩进展示。
@@ -80,7 +80,7 @@ MeshAgent 只围绕两件核心需求构建：
 
 ### 4.3 Hub / Link 连接、权限与多端体验
 - **Link 完全平等**：与 Hub 同机的桌面端和手机等其它 Link 没有任何区别——都凭配对换来的凭证连接，都出现在 Hub 的 Link 列表里，都可被降级与踢下线；Hub 不存在「本机管理员」之类的特殊身份。
-- **Link 两级权限**：仅保留 **读写（`write`）** 与 **管理（`admin`）**（去掉只读）。Hub 级设置（Hub 服务、Link 授权、网络与代理、Agents 与账号、用量、外部 MCP）仅 `admin` 级 Link 可见可改。最后一个管理员 Link 不能被踢下线或降级，避免 Hub 失去管理者。
+- **Link 两级权限**：仅保留 **读写（`write`）** 与 **管理（`admin`）**（去掉只读）。Hub 级管理页面（Hub 服务、Link 授权、外部 MCP）仅 `admin` 级 Link 可见可改；网络页（含本 Link 自己的局域网/中继开关）、Agents（只读）与用量页对 `write` 级 Link 开放。最后一个管理员 Link 不能被踢下线或降级，避免 Hub 失去管理者。
 - **首次配对**：Hub 还没有任何 Link 时，自动生成一次性管理员配对码，写入数据目录 `pairing.code`（仅本机用户可读）并打印到日志；同机桌面端读到后自动完成配对，配对成功即作废。这是「能接触到这台机器」带来的一次性信任起点，配对出的 Link 与其它 Link 完全相同。
 - **添加 Hub**：所有 Link 统一用配对码添加 Hub（码内含 Hub 编号、名称、地址与一次性密钥），Link 在本地保存 Hub 列表与凭证；配对码由任意管理员 Link 生成。
 - **Hub 启停**：任何管理员 Link 都能停止 Hub。Hub 停止后网络上无人监听，只能在 Hub 所在机器上启动（桌面端「启动」按钮、终端或系统服务）——这是机器层面的能力，不是 Link 特权；打开客户端不会自动启动 Hub。
@@ -91,9 +91,13 @@ MeshAgent 只围绕两件核心需求构建：
 - **Link 本地状态**：未读蓝点、各会话输入草稿/待发图片、左右栏与输入框拖动尺寸均存在 Link 本地，不占 Hub 存储。
 - **多端能力一致**：手机 App 与桌面端功能完全对等，含右侧工作区（终端、网页、文件、提交图、后台进程）与 Hub 设置。
 
-### 4.4 账号、出口防护与用量（第 3 / 5 期）
-- **账号管理**：设置页集中管理账号登录态、隔离配置目录、代理与多条套餐额度（`Vec<QuotaBucket>`，无官方接口时明确标注本地统计，不编造百分比）；用量页含会话花费排行。
-- **出口防护**：「防国内直连」按账号单独配置（启动前验代理出口非 CN + 运行期本机回环代理桥 fail-closed，代理断开直接报错绝不回落直连）；**密钥隔离与清理宿主机敏感环境变量为始终开启的默认行为，不设开关**。
+### 4.4 官方额度与本机用量（第 3 期，账号与代理能力剥离外置）
+- **职责剥离**：账号多切、API 中转与出口代理全部交由本机 CLI 及专业工具（如 ccSwitch、系统代理）管理，MeshAgent 主程序保持核心纯净，全部沿用本机 CLI 登录态（仍始终清理宿主机敏感环境变量）。
+- **统一额度探测与用量页**：每家驱动在各自独立的 `quota.rs` 内实现 `SessionDriver::probe_quota()`，集中渲染在「设置 → 用量」页：
+  - **Agy**：官方 `agy usage --json`（各模型组 5h / 7d 剩余 % 与重置倒计时）；
+  - **Codex**：官方 `codex app-server` `account/rateLimits/read`（5h / 7d 剩余 % 与重置倒计时）；
+  - **Claude**：官方 `claude auth status --json`（登录态）+ 对话流原生上报的 `rate_limits` 与 `total_cost_usd` 真实费用；
+  - **Cursor**：单文件隔离模块（`cursor/quota.rs`）：先走 `agent about --format json` 拿套餐，再只读读取本机 Cursor IDE `state.vscdb` 查询账期用量，严格 fail-soft 降级，上游改接口只需单点替换。
 
 ### 4.5 会话级右侧工作区（与对话内核解耦，第 5 期）
 - 按 `session_id` 隔离（同一项目的多会话互不共享工具状态）：
@@ -117,7 +121,7 @@ MeshAgent/
 │   │       ├── command.rs                  # Command 与 Reply
 │   │       ├── error.rs                    # ErrorCode 与 ErrorPayload（只有错误码与原始说明，文案归前端）
 │   │       ├── event.rs                    # EventEnvelope { seq, ts, event }
-│   │       ├── model.rs                    # 领域模型（Session/ModelInfo/ProviderInfo/Account/Link/Question/Image）
+│   │       ├── model.rs                    # 领域模型（Session/ModelInfo/ProviderInfo/ProviderQuota/Link/Question/Image）
 │   │       └── pairing.rs                  # 一次性配对码编解码
 │   │
 │   ├── transport/                          # [1期] 仅依赖 protocol；Hub 与 Link 共用传输层
@@ -131,17 +135,16 @@ MeshAgent/
 │   │
 │   ├── providers/                          # [1期] 仅依赖 protocol；四层清晰抽象
 │   │   └── src/
-│   │       ├── traits.rs                   # [接口 3] SessionDriver / AccountProvider / CliInstaller / EgressResolver
-│   │       ├── registry.rs                 # 并发厂商探测与注册表
+│   │       ├── traits.rs                   # [接口 3] SessionDriver（含 probe_quota）/ CliInstaller
+│   │       ├── registry.rs                 # 并发厂商与额度探测注册表
 │   │       ├── process.rs                  # OS 子进程探测、敏感环境清理与回收
 │   │       ├── stdio/                      # 双向 NDJSON 与 JSON-RPC 2.0 通道
 │   │       ├── acp/                        # 标准 ACP 常驻引擎（Cursor / Antigravity 共用）
-│   │       ├── cursor/                     # [1期] Cursor CLI（agent acp）
-│   │       ├── agy/                        # [1期] Antigravity CLI（agy acp）
-│   │       ├── codex/                      # [1期] Codex CLI（codex app-server --stdio）
-│   │       ├── claude/                     # [1期] Claude Code（双向 stream-json + SDK 控制协议）
-│   │       ├── mock/                       # [1期] 确定性模拟驱动
-│   │       └── egress/                     # [3期] 账号级出口检测与本机 fail-closed 代理桥
+│   │       ├── cursor/                     # [1期] Cursor CLI（agent acp）+ 隔离 quota.rs
+│   │       ├── agy/                        # [1期] Antigravity CLI（agy acp）+ quota.rs
+│   │       ├── codex/                      # [1期] Codex CLI（codex app-server --stdio）+ quota.rs
+│   │       ├── claude/                     # [1期] Claude Code（双向 stream-json + SDK 控制协议）+ quota.rs
+│   │       └── mock/                       # [1期] 确定性模拟驱动
 │   │
 │   ├── server/                             # [1期] Hub 服务（Mac / Windows / Linux 通用）
 │   │   └── src/
@@ -192,7 +195,7 @@ MeshAgent/
 | --- | --- | --- | --- |
 | 1 | `crates/protocol/src/lib.rs` | `Command → Reply` 与带序号 `EventEnvelope` | 前后端唯一契约源，自动生成 TS 类型 |
 | 2 | `crates/transport/src/traits.rs` | `Transport` / `Listener` / `Channel` / `FrameCipher` | `lan` / `wss` / 未来 `p2p` 完全可插拔 |
-| 3 | `crates/providers/src/traits.rs` | `SessionDriver` / `AccountProvider` / `CliInstaller` / `EgressResolver` | 厂商协议怪癖锁死在内部 |
+| 3 | `crates/providers/src/traits.rs` | `SessionDriver`（含 `probe_quota`）/ `CliInstaller` | 厂商协议怪癖与额度探测锁死在各自目录内部 |
 | 4 | `crates/server/src/storage/traits.rs` | `Store` / `BlobStore` | 业务层不直接写 SQL 或磁盘路径 |
 | 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` / `TerminalHost` | 本机项目操作与对话内核隔离 |
 | 6 | `crates/connector/src/traits.rs` | `HubConnector` / `HubStore` | 连接引擎与平台安全存储解耦 |
@@ -214,8 +217,8 @@ MeshAgent/
   - 完成 7 大冻结接口、SQLite WAL、本机直连与 `since_seq` 补齐、Link 平等配对（首次配对码与二维码）、4 家主力 Agent 常驻驱动、热进程休眠与后台进程观测启停（侧栏指示灯、会话详情 PID/内存/闲置、Hub 全局进程列表）、动态上下文窗口上限持久化、桌面端自动更新（国内镜像加速）以及 `clients/ui`（含无项目会话、模型族/推理强度/Thinking/Fast、Hub 级启用模型管理、原文工具记录、回合页脚、图片发送与提问卡片）。
 - **第 2 阶段：远程加密中继 + 移动端原生壳（已完成）**
   - 完成 `Noise_XX_25519_ChaChaPoly_BLAKE2s` 端到端加密与大帧分片（`transport/crypto`）、Hub 静态公钥持久化与公钥钉扎防中间人、默认 `0.0.0.0:39771` 局域网直连与零发包路由探测（`transport/lan/addrs`）、零内部依赖单二进制 WSS 盲转中继（`transport/wss-relay`）及动态中继监听（`transport/wss` + `MeshTransport`）、`connector` 局域网优先与自动中继回退（`ConnectionVia`）及共享 `FileHubStore`、多 Hub 切换与记忆、Link 权限升降级（即时生效与最后管理员保护）、Link 通知开关与轻提示音，以及 `clients/mobile` Tauri v2 移动端原生壳与 `.github/workflows/android.yml` 云端 APK 打包流程。
-- **第 3 阶段：多账号隔离、中途换号与出口防护（已完成）**
-  - 完成 `AccountProvider` 多账号独立配置目录与私有密钥隔离库（`~/.meshagent/secrets/accounts.json`，`0o600`，密钥不进协议与 SQLite）、`EgressResolver` 账号级代理池与防国内直连保护（启动前校验代理出口非 CN + 运行期本机 fail-closed 代理桥）、按轮次归属的多桶额度真实本地统计（近 5 小时 / 近 7 天）、会话中途无损换 Agent / 账号（≤24K 原文直传 / 超长写 `handoff.md`，兼容 Hub 重启恢复）。
+- **第 3 阶段：会话中途无损换 Agent、统一官方额度与自动压缩策略（已完成）**
+  - 完成会话中途无损切换 Agent（≤24K 原文直传 / 超长写 `handoff.md`，兼容 Hub 重启恢复）、统一 `SessionDriver::probe_quota()` 与四家独立隔离 `quota.rs`（Agy / Codex / Claude / Cursor 官方额度 + Hub 近 5h / 7d 本地统计与费用采集）、做活「设置 → 用量」主页面、Hub 权威会话统计与上下文变化曲线，以及按厂商解耦的自动压缩策略配置（代理与多账号职责明确剥离交由专业外部工具管理）。
 - **第 4 阶段：任意会话按编组调度子会话**
   - 落地 `workspace/git` worktree、`server/team` 编组调度与总控 MCP、父会话优先审批/提问与高风险上报、无输出自动唤醒、归档联动。
 - **第 5 阶段：工作区辅助、用量排行与全端扩展**
