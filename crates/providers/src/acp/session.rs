@@ -162,10 +162,11 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
         *self.state.permission.lock().await = permission;
-        // 若此前 Auto 模式下曾发过 allow_always，切回 Ask 时立即重启连接清除服务端永久放行缓存。
+        // 若此前 Auto 模式下曾发过 allow_always，切回 Ask 且当前空闲时立即重启连接清除服务端永久放行缓存；
+        // 注意必须先判空闲再 swap，避免运行中切换把标志提前清零。
         if permission == PermissionMode::Ask
-            && self.state.used_allow_always.swap(false, Ordering::SeqCst)
             && !self.state.turn_active.load(Ordering::SeqCst)
+            && self.state.used_allow_always.swap(false, Ordering::SeqCst)
             && let Some(live) = self.state.conn.lock().await.take()
         {
             live.rpc.shutdown().await;

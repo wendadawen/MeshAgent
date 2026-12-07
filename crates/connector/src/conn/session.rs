@@ -119,41 +119,41 @@ impl ConnMachine {
         let mut relay_codec_rejected: Option<String> = None;
         let mut lan_codec_rejected: Option<String> = None;
         let mut relay_transient_failed = false;
-        let total = candidates.len();
 
-        for (idx, (endpoint, via)) in candidates.into_iter().enumerate() {
-            let has_more = idx + 1 < total;
+        // 按连续的通道类型分组：同批局域网多网卡/VPN IP 并发竞速，避免 4G/5G 下串行超时拖爆中继回退。
+        let mut groups: Vec<(ConnectionVia, Vec<Endpoint>)> = Vec::new();
+        for (endpoint, via) in candidates {
+            if let Some(last) = groups.last_mut()
+                && last.0 == via
+            {
+                last.1.push(endpoint);
+            } else {
+                groups.push((via, vec![endpoint]));
+            }
+        }
+        let group_count = groups.len();
+        for (idx, (via, endpoints)) in groups.into_iter().enumerate() {
+            let has_more = idx + 1 < group_count;
             let dial_limit = if matches!(via, ConnectionVia::Lan) && has_more {
                 self.args.timing.handshake_timeout.min(LAN_FALLBACK_PROBE)
             } else {
                 self.args.timing.handshake_timeout
             };
-            let mut cancel_rx = self.cancel_rx.clone();
-            let attempt = tokio::select! {
-                biased;
-                _ = until_cancelled(&mut cancel_rx) => return Err(SessionEnd::Cancelled),
-                res = tokio::time::timeout(dial_limit, self.args.transport.connect(&endpoint)) => res,
-            };
-            match attempt {
-                Ok(Ok(channel)) => return Ok((channel, via)),
-                Ok(Err(TransportError::Codec(detail))) => {
+            match self.race_endpoints(endpoints, dial_limit).await {
+                Ok(channel) => return Ok((channel, via)),
+                Err(RaceError::Cancelled) => return Err(SessionEnd::Cancelled),
+                Err(RaceError::Codec(detail)) => {
                     match via {
                         ConnectionVia::Relay => relay_codec_rejected = Some(detail.clone()),
                         ConnectionVia::Lan => lan_codec_rejected = Some(detail.clone()),
                     }
                     last_error = detail;
                 }
-                Ok(Err(err)) => {
+                Err(RaceError::Transient(msg)) => {
                     if matches!(via, ConnectionVia::Relay) {
                         relay_transient_failed = true;
                     }
-                    last_error = err.to_string();
-                }
-                Err(_) => {
-                    if matches!(via, ConnectionVia::Relay) {
-                        relay_transient_failed = true;
-                    }
-                    last_error = "建立通道超时".into();
+                    last_error = msg;
                 }
             }
         }
@@ -172,6 +172,62 @@ impl ConnMachine {
             )));
         }
         Err(SessionEnd::Lost(last_error))
+    }
+
+    /// 并发竞速同一组候选端点：任一成功立即胜出并中止其余在途探测，整体受同一上限超时约束。
+    async fn race_endpoints(
+        &self,
+        endpoints: Vec<Endpoint>,
+        dial_limit: Duration,
+    ) -> Result<Box<dyn Channel>, RaceError> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for endpoint in endpoints {
+            let transport = Arc::clone(&self.args.transport);
+            tasks.spawn(async move { transport.connect(&endpoint).await });
+        }
+        let deadline = tokio::time::sleep(dial_limit);
+        tokio::pin!(deadline);
+        let mut cancel_rx = self.cancel_rx.clone();
+        let mut codec_err: Option<String> = None;
+        let mut last_err = String::from("建立通道超时");
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = until_cancelled(&mut cancel_rx) => {
+                    tasks.abort_all();
+                    return Err(RaceError::Cancelled);
+                }
+                _ = &mut deadline => {
+                    tasks.abort_all();
+                    break;
+                }
+                next = tasks.join_next() => {
+                    let Some(joined) = next else {
+                        break;
+                    };
+                    match joined {
+                        Ok(Ok(channel)) => {
+                            tasks.abort_all();
+                            return Ok(channel);
+                        }
+                        Ok(Err(TransportError::Codec(detail))) => {
+                            codec_err = Some(detail.clone());
+                            last_err = detail;
+                        }
+                        Ok(Err(err)) => {
+                            last_err = err.to_string();
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(detail) = codec_err {
+            Err(RaceError::Codec(detail))
+        } else {
+            Err(RaceError::Transient(last_err))
+        }
     }
 
     fn build_candidates(&self) -> Vec<(Endpoint, ConnectionVia)> {
@@ -501,6 +557,12 @@ async fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<
     tx.send(bytes)
         .await
         .map_err(|_| SessionEnd::Lost("发送通道已关闭".into()))
+}
+
+enum RaceError {
+    Cancelled,
+    Codec(String),
+    Transient(String),
 }
 
 fn decode_server(bytes: &[u8]) -> Result<ServerFrame, SessionEnd> {
