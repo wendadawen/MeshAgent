@@ -56,7 +56,6 @@ impl CodexSession {
         let state = Arc::new(CodexState {
             bin,
             cwd: spec.cwd,
-            env: spec.env,
             mcp_servers: spec.mcp_servers,
             auto_compact_tokens,
             events,

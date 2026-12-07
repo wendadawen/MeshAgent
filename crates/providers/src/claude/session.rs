@@ -42,7 +42,7 @@ impl ClaudeSession {
                 external_id: id.clone(),
             });
         }
-        let mut env = spec.env;
+        let mut env = Vec::new();
         let mut auto_compact_tokens = None;
         if let Some(policy) = spec
             .auto_compact

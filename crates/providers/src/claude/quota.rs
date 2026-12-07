@@ -39,18 +39,11 @@ pub(super) async fn probe_claude_quota() -> ProviderQuotaSnapshot {
     let Ok(bin) = find_claude_bin() else {
         return ProviderQuotaSnapshot::default();
     };
-    let (logged_in, plan_label) = match run_short(
-        &bin,
-        &["auth", "status", "--json"],
-        None,
-        &[],
-        STATUS_TIMEOUT,
-    )
-    .await
-    {
-        Ok(out) if out.success => parse_auth_status(&out.stdout),
-        _ => (false, None),
-    };
+    let (logged_in, plan_label) =
+        match run_short(&bin, &["auth", "status", "--json"], None, STATUS_TIMEOUT).await {
+            Ok(out) if out.success => parse_auth_status(&out.stdout),
+            _ => (false, None),
+        };
     let buckets = live_cache()
         .lock()
         .ok()

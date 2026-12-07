@@ -5,7 +5,6 @@
 //!    未来 Cursor CLI 新增官方 `usage` 命令或上游接口调整时，仅需修改本文件。
 
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -13,10 +12,8 @@ use mesh_protocol::{QuotaBucket, QuotaSource};
 use serde_json::Value;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
-use crate::process::{find_binary, run_short};
+use crate::process::{find_binary, run_short, run_short_with_stdin};
 use crate::traits::ProviderQuotaSnapshot;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
@@ -46,8 +43,7 @@ async fn probe_agent_about() -> (bool, Option<String>) {
     let Some(bin) = find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES) else {
         return (false, None);
     };
-    let Ok(out) = run_short(&bin, &["about", "--format", "json"], None, &[], CLI_TIMEOUT).await
-    else {
+    let Ok(out) = run_short(&bin, &["about", "--format", "json"], None, CLI_TIMEOUT).await else {
         return (false, None);
     };
     if !out.success {
@@ -91,13 +87,14 @@ async fn read_cursor_ide_token() -> Option<String> {
         .connect_with(options)
         .await
         .ok()?;
-    let row: Option<(String,)> =
+    let res: Result<Option<(String,)>, _> =
         sqlx::query_as("SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken' LIMIT 1")
             .fetch_optional(&pool)
-            .await
-            .ok()?;
+            .await;
     pool.close().await;
-    row.map(|(v,)| v.trim().trim_matches('"').to_owned())
+    res.ok()
+        .flatten()
+        .map(|(v,)| v.trim().trim_matches('"').to_owned())
         .filter(|v| !v.is_empty())
 }
 
@@ -140,48 +137,38 @@ fn cursor_state_db_path() -> Option<PathBuf> {
     }
 }
 
-/// 第 2 层请求：通过 `curl -K -` 经 stdin 传入 Bearer 头（令牌绝不出现在进程命令行参数中）。
+/// 第 2 层请求：经 `process::run_short_with_stdin` 调用 `curl -K -`（令牌仅经 stdin 传入，进程组与输出上限受控）。
 async fn fetch_cursor_period_usage(token: &str) -> Option<String> {
     if token.contains(['\r', '\n', '"']) {
         return None;
     }
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--fail",
-        "--max-time",
-        &HTTP_TIMEOUT_SECS.to_string(),
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        "{}",
-        "-K",
-        "-",
-        USAGE_ENDPOINT,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let cfg = format!("header = \"Authorization: Bearer {token}\"\n");
-        let _ = stdin.write_all(cfg.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-    let output = tokio::time::timeout(
+    let curl = find_binary(None, &["curl"])?;
+    let max_time = HTTP_TIMEOUT_SECS.to_string();
+    let cfg = format!("header = \"Authorization: Bearer {token}\"\n");
+    let out = run_short_with_stdin(
+        &curl,
+        &[
+            "-sS",
+            "--fail",
+            "--max-time",
+            &max_time,
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            "{}",
+            "-K",
+            "-",
+            USAGE_ENDPOINT,
+        ],
+        None,
+        Some(cfg.as_bytes()),
         Duration::from_secs(HTTP_TIMEOUT_SECS + 2),
-        child.wait_with_output(),
     )
     .await
-    .ok()?
     .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+    out.success.then_some(out.stdout)
 }
 
 /// 第 2 层解析：将 Cursor `GetCurrentPeriodUsage` 响应映射为标准 `QuotaBucket`。

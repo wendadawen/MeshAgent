@@ -50,22 +50,7 @@ const STRIPPED_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_ENTRYPOINT",
 ];
 
-/// 当账号注入自定义代理时，需要同步清理的宿主机代理覆盖变量。
-const PROXY_ENV_KEYS: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "GRPC_PROXY",
-    "NO_PROXY",
-    "NODE_USE_ENV_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "grpc_proxy",
-    "no_proxy",
-];
-
-/// 统一清理宿主机中转地址与配置目录覆盖，避免默认账号或隔离账号意外继承宿主机 shell 环境变量。
+/// 统一清理宿主机中转地址与配置目录覆盖，避免意外继承宿主机 shell 环境变量。
 const ISOLATED_BASE_KEYS: &[&str] = &[
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
@@ -76,7 +61,7 @@ const ISOLATED_BASE_KEYS: &[&str] = &[
     "GEMINI_CLI_HOME",
 ];
 
-/// 禁止受管 CLI 子进程在后台静默自更新或发出非必要遥测流量（避免拖慢首字或绕过代理）。
+/// 禁止受管 CLI 子进程在后台静默自更新或发出非必要遥测流量（避免拖慢首字）。
 const QUIET_CLI_ENV: &[(&str, &str)] = &[
     ("DISABLE_AUTOUPDATER", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
@@ -90,7 +75,7 @@ pub(crate) struct CommandOutput {
     pub stderr: String,
 }
 
-/// 按“显式环境变量覆盖 → `~/.local/bin` → 扩展后的 `PATH`”顺序定位可执行文件。
+/// 按“显式环境变量覆盖 → 扩展后的 `PATH`（以 `~/.local/bin` 居首）”顺序定位可执行文件。
 pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Option<PathBuf> {
     if let Some(key) = env_override
         && let Some(raw) = std::env::var_os(key)
@@ -98,15 +83,6 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
         let path = PathBuf::from(raw);
         if is_executable(&path) {
             return Some(path);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin");
-        for name in candidates {
-            let candidate = local_bin.join(name);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
         }
     }
     let path_var = extended_path()?;
@@ -121,31 +97,13 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
     None
 }
 
-/// 清理宿主机敏感环境变量，补充 `~/.local/bin` 到 `PATH`，再注入隔离环境。
+/// 清理宿主机敏感环境变量，补充 `~/.local/bin` 到 `PATH`，再注入额外环境变量。
 pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)]) {
     for key in STRIPPED_ENV_KEYS {
         cmd.env_remove(key);
     }
     for key in ISOLATED_BASE_KEYS {
         cmd.env_remove(key);
-    }
-    let has_proxy_override = extra_env.iter().any(|(k, _)| {
-        matches!(
-            k.as_str(),
-            "HTTP_PROXY"
-                | "HTTPS_PROXY"
-                | "ALL_PROXY"
-                | "GRPC_PROXY"
-                | "http_proxy"
-                | "https_proxy"
-                | "all_proxy"
-                | "grpc_proxy"
-        )
-    });
-    if has_proxy_override {
-        for key in PROXY_ENV_KEYS {
-            cmd.env_remove(key);
-        }
     }
     if let Some(path) = extended_path() {
         cmd.env("PATH", path);
@@ -158,17 +116,42 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
     }
 }
 
+/// 探测 CLI 版本号（四家厂商共用）。
+pub(crate) async fn probe_cli_version(bin: &Path, time_limit: Duration) -> Option<String> {
+    match run_short(bin, &["--version"], None, time_limit).await {
+        Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
+            .or_else(|| first_non_empty_line(&out.stderr, 120)),
+        _ => None,
+    }
+}
+
 /// 执行带超时的短命令（如 `--version` / `models` 探测），独立进程组隔离且整体受超时约束。
 pub(crate) async fn run_short(
     bin: &Path,
     args: &[&str],
     cwd: Option<&Path>,
-    extra_env: &[(String, String)],
     time_limit: Duration,
 ) -> Result<CommandOutput, ProviderError> {
+    run_short_with_stdin(bin, args, cwd, None, time_limit).await
+}
+
+/// 执行带超时与可选有界 stdin 投喂的短命令（独立进程组、`kill_on_drop`、`CAPTURE_LIMIT` 上限）。
+pub(crate) async fn run_short_with_stdin(
+    bin: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_payload: Option<&[u8]>,
+    time_limit: Duration,
+) -> Result<CommandOutput, ProviderError> {
+    use tokio::io::AsyncWriteExt;
+
     let mut cmd = Command::new(bin);
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -177,15 +160,20 @@ pub(crate) async fn run_short(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    configure_command(&mut cmd, extra_env);
+    configure_command(&mut cmd, &[]);
     let mut child = cmd
         .spawn()
         .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))?;
+    let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_task = tokio::spawn(read_optional(stdout, CAPTURE_LIMIT));
     let err_task = tokio::spawn(read_optional(stderr, CAPTURE_LIMIT));
     let wait_all = async {
+        if let (Some(bytes), Some(mut pipe)) = (stdin_payload, stdin.take()) {
+            let _ = pipe.write_all(bytes).await;
+            let _ = pipe.shutdown().await;
+        }
         let status = child.wait().await?;
         let out = out_task.await.unwrap_or_default();
         let err = err_task.await.unwrap_or_default();
@@ -399,9 +387,9 @@ fn extended_path() -> Option<OsString> {
     std::env::join_paths(parts).ok()
 }
 
-/// 收集桌面端图形启动时常缺失的 CLI 安装目录（`~/.local/bin`、nvm、npm、volta、fnm、cargo 等）。
+/// 收集桌面端图形启动时常缺失的 CLI 安装目录（nvm、npm、volta、fnm、cargo 等）。
 fn collect_extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![home.join(".local/bin")];
+    let mut dirs = Vec::new();
     for rel in [
         ".cargo/bin",
         ".bun/bin",
@@ -495,7 +483,6 @@ mod tests {
         assert!(std::fs::create_dir_all(&cargo_bin).is_ok());
 
         let found = collect_extra_bin_dirs(&dir);
-        assert_eq!(found[0], dir.join(".local/bin"));
         assert!(found.contains(&cargo_bin));
         assert!(found.contains(&new_bin));
         assert!(!found.contains(&old_bin));

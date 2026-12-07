@@ -46,11 +46,6 @@ impl ProviderRegistry {
         self.drivers.get(&kind).cloned()
     }
 
-    /// 返回按注册顺序排列的全部已注册厂商标识（纯内存，不触发外部 CLI 探测）。
-    pub fn registered_kinds(&self) -> Vec<ProviderKind> {
-        self.order.clone()
-    }
-
     /// 并发探测指定或全部已注册厂商的官方登录态、套餐与实时额度（单厂商带超时保护，互不拖累）。
     pub async fn probe_quotas(
         &self,

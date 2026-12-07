@@ -47,7 +47,6 @@ pub(super) struct LiveCodex {
 pub(super) struct CodexState {
     pub bin: PathBuf,
     pub cwd: PathBuf,
-    pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub auto_compact_tokens: Option<u64>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
@@ -81,7 +80,7 @@ impl CodexState {
 
         let args = build_codex_args(&self.mcp_servers, self.auto_compact_tokens);
         let cwd_text = utf8_path(&self.cwd)?;
-        let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
+        let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &[])?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
         let rpc = Arc::new(rpc);
 

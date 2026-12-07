@@ -33,8 +33,22 @@ pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
     child: Arc<Mutex<Option<Child>>>,
     pid: Option<u32>,
-    stderr: Arc<Mutex<String>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
     closed: Arc<AtomicBool>,
+}
+
+impl Drop for NdjsonChannel {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.writer.try_lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.child.try_lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.start_kill();
+        }
+    }
 }
 
 impl NdjsonChannel {
@@ -85,7 +99,7 @@ impl NdjsonChannel {
     {
         let (tx, rx) = mpsc::channel(INBOUND_CHANNEL_CAP);
         let closed = Arc::new(AtomicBool::new(false));
-        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
 
         if let Some(err_pipe) = stderr_pipe {
             let stderr_buf = Arc::clone(&stderr);
@@ -168,13 +182,23 @@ impl NdjsonChannel {
         let Some(writer) = guard.as_mut() else {
             return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
         };
-        tokio::time::timeout(WRITE_TIMEOUT, async {
+        let result = tokio::time::timeout(WRITE_TIMEOUT, async {
             writer.write_all(line.as_bytes()).await?;
             writer.flush().await
         })
-        .await
-        .map_err(|_| ProviderError::Process("写入子进程输入管道超时".into()))?
-        .map_err(|err| ProviderError::Process(format!("写入子进程失败: {err}")))
+        .await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.closed.store(true, Ordering::SeqCst);
+                Err(ProviderError::Process(format!("写入子进程失败: {err}")))
+            }
+            Err(_) => {
+                // 写超时可能留下半截残帧，立即熔断通道防止污染后续 JSON 行。
+                self.closed.store(true, Ordering::SeqCst);
+                Err(ProviderError::Process("写入子进程输入管道超时".into()))
+            }
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -186,8 +210,14 @@ impl NdjsonChannel {
         (!self.is_closed()).then_some(self.pid).flatten()
     }
 
+    /// 供 `JsonRpcClient` 后台分派任务仅持有 stderr 句柄而不持有整条 `NdjsonChannel`，打破引用闭环。
+    pub(crate) fn stderr_handle(&self) -> Arc<Mutex<Vec<u8>>> {
+        Arc::clone(&self.stderr)
+    }
+
     pub(crate) async fn stderr_snapshot(&self) -> String {
-        self.stderr.lock().await.trim().to_string()
+        let guard = self.stderr.lock().await;
+        String::from_utf8_lossy(&guard).trim().to_string()
     }
 
     /// 先强杀整棵子进程组（打破可能阻塞在满管道上的 send），再清理 writer，彻底消除与 send 的循环死锁。
@@ -249,20 +279,16 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
     }
 }
 
-async fn collect_stderr<R: AsyncRead + Unpin>(mut reader: R, target: Arc<Mutex<String>>) {
+async fn collect_stderr<R: AsyncRead + Unpin>(mut reader: R, target: Arc<Mutex<Vec<u8>>>) {
     let mut chunk = [0u8; 1024];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let text = String::from_utf8_lossy(&chunk[..read]);
                 let mut guard = target.lock().await;
-                guard.push_str(&text);
+                guard.extend_from_slice(&chunk[..read]);
                 if guard.len() > STDERR_CAP {
-                    let mut drop_bytes = guard.len() - STDERR_CAP;
-                    while drop_bytes < guard.len() && !guard.is_char_boundary(drop_bytes) {
-                        drop_bytes += 1;
-                    }
+                    let drop_bytes = guard.len() - STDERR_CAP;
                     guard.drain(..drop_bytes);
                 }
             }

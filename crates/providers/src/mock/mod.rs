@@ -99,7 +99,6 @@ mod tests {
         permission: PermissionMode,
     ) -> SessionLaunchSpec {
         SessionLaunchSpec {
-            session_id: "sess-1".into(),
             cwd: PathBuf::from("/tmp/work"),
             model: model.into(),
             effort: Some("medium".into()),
@@ -107,7 +106,6 @@ mod tests {
             thinking: false,
             permission,
             external_id: external_id.map(str::to_string),
-            env: Vec::new(),
             mcp_servers: Vec::new(),
             auto_compact: None,
         }

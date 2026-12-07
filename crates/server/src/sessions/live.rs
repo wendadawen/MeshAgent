@@ -175,7 +175,6 @@ impl LiveSession {
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
         let spec = SessionLaunchSpec {
-            session_id: session.id.clone(),
             cwd,
             model: session.model.clone(),
             effort: session.effort.clone(),
@@ -183,7 +182,6 @@ impl LiveSession {
             thinking: session.thinking,
             permission: session.permission,
             external_id: session.external_id.clone(),
-            env: Vec::new(),
             mcp_servers,
             auto_compact,
         };

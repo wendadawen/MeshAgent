@@ -13,7 +13,7 @@ use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::process::{find_binary, first_non_empty_line, run_short};
+use crate::process::{find_binary, probe_cli_version};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
@@ -76,11 +76,7 @@ async fn probe_codex_cli() -> ProviderInfo {
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
         };
     };
-    let version = match run_short(&bin, &["--version"], None, &[], PROBE_TIMEOUT).await {
-        Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
-            .or_else(|| first_non_empty_line(&out.stderr, 120)),
-        _ => None,
-    };
+    let version = probe_cli_version(&bin, PROBE_TIMEOUT).await;
     let models = probe_codex_models(&bin).await;
     let default_model = models.first().map(|m| m.id.clone());
     ProviderInfo {
@@ -101,12 +97,13 @@ async fn probe_codex_models(bin: &Path) -> Vec<ModelInfo> {
     let Ok((ch, rx)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
         return Vec::new();
     };
-    let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
+    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
+    drop(inbound);
     let init = rpc
         .call(
             "initialize",
             json!({
-                "clientInfo": { "name": "meshagent", "version": "0.1.0" },
+                "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": {}
             }),
             Some(PROBE_TIMEOUT),
