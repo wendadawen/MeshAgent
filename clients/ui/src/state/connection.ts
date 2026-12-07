@@ -152,23 +152,11 @@ export function startConnection(b: ClientBridge): () => void {
         const batch = pending.splice(0);
         if (!isHubEpoch(epoch)) return;
         const scopes = new Set<HubScope>();
-        const prevAlive = new Map<string, boolean>();
-        if (useMesh.getState().settingsPage === "processes") {
-          for (const s of useMesh.getState().sessions) prevAlive.set(s.id, s.process_alive);
-        }
-        let processChanged = false;
         for (const env of batch) {
           if (env.event.type === "hub_invalidated") scopes.add(env.event.scope);
-          if (env.event.type === "session_updated" && prevAlive.size > 0) {
-            const wasAlive = prevAlive.get(env.event.session.id) ?? false;
-            if (wasAlive !== env.event.session.process_alive) processChanged = true;
-          }
         }
         announceAlerts(bridge, ingest(batch));
         if (scopes.size > 0) void syncHubScopes(scopes, epoch);
-        if (processChanged && useMesh.getState().settingsPage === "processes") {
-          void syncProcessesQuiet(epoch);
-        }
       }, BATCH_MS);
     }
   });
@@ -250,6 +238,7 @@ function clearHubState() {
     runStartedAt: {},
     timelines: {},
     drafts: {},
+    panels: {},
     lastSeq: 0,
     lightbox: null,
     settingsPage: null,
@@ -277,7 +266,14 @@ export async function connectHub(hubId: string) {
     await b.disconnect(prevHubId).catch(() => {});
     if (!isHubEpoch(epoch)) return;
   }
-  await b.connect(hubId);
+  try {
+    await b.connect(hubId);
+  } catch (err) {
+    if (isHubEpoch(epoch)) {
+      useMesh.setState({ connection: { state: "disconnected", reason: null } });
+    }
+    throw err;
+  }
   if (!isHubEpoch(epoch)) return;
   onConnection(await b.getHubState(hubId));
 }
@@ -415,6 +411,22 @@ function onStreamLagged() {
   void refreshHub();
 }
 
+/** 将 `hub_settings` 回包统一写入状态并按需同步本地中继地址。 */
+export function applyHubSettingsReply(
+  hubId: string | null,
+  reply: Extract<Reply, { type: "hub_settings" }>,
+  syncRelay = true,
+) {
+  applyHubName(hubId, reply.name);
+  if (syncRelay) syncHubRelay(hubId, reply.relay_url ?? null);
+  useMesh.setState({
+    idleMinutes: reply.idle_minutes,
+    enabledModels: reply.enabled_models,
+    autoCompact: reply.auto_compact ?? {},
+    relayUrl: reply.relay_url ?? null,
+  });
+}
+
 /** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号防串台。 */
 async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
   const tasks: Promise<unknown>[] = [];
@@ -439,15 +451,7 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
     tasks.push(
       invoke({ type: "get_hub_settings" }).then((reply) => {
         if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
-        const hubId = useMesh.getState().hubId;
-        applyHubName(hubId, reply.name);
-        syncHubRelay(hubId, reply.relay_url ?? null);
-        useMesh.setState({
-          idleMinutes: reply.idle_minutes,
-          enabledModels: reply.enabled_models,
-          autoCompact: reply.auto_compact ?? {},
-          relayUrl: reply.relay_url ?? null,
-        });
+        applyHubSettingsReply(useMesh.getState().hubId, reply);
       }),
     );
   }
@@ -460,17 +464,6 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
     );
   }
   await Promise.allSettled(tasks);
-}
-
-async function syncProcessesQuiet(epoch: number) {
-  try {
-    const reply = await invoke({ type: "list_processes" });
-    if (isHubEpoch(epoch) && reply.type === "processes") {
-      useMesh.setState({ processes: reply.processes });
-    }
-  } catch {
-    // 静默跟随刷新失败不打断界面
-  }
 }
 
 /**
@@ -498,15 +491,7 @@ async function refreshHub() {
     }),
     invoke({ type: "get_hub_settings" }).then((reply) => {
       if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
-      const hubId = useMesh.getState().hubId;
-      applyHubName(hubId, reply.name);
-      syncHubRelay(hubId, reply.relay_url ?? null);
-      useMesh.setState({
-        idleMinutes: reply.idle_minutes,
-        enabledModels: reply.enabled_models,
-        autoCompact: reply.auto_compact ?? {},
-        relayUrl: reply.relay_url ?? null,
-      });
+      applyHubSettingsReply(useMesh.getState().hubId, reply);
     }),
     invoke({ type: "current_link" }).then(async (reply) => {
       if (!isHubEpoch(epoch) || reply.type !== "link") return;

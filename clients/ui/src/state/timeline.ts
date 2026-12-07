@@ -8,7 +8,9 @@ import {
   mergeContextHistory,
   mergeSplitTurn,
   pushContextPoint,
+  reconcilePending,
 } from "./timelineHelpers";
+export { reconcilePending };
 import type { Entry, Part, Timeline, TurnEntry } from "./types";
 
 /** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */

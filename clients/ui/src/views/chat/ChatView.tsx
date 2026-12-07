@@ -18,10 +18,12 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   const session = useActiveSession();
   const connected = useMesh((s) => s.connection.state === "connected");
   const sessionId = session?.id ?? null;
+  const loaded = useMesh((s) => (sessionId ? Boolean(s.timelines[sessionId]?.loaded) : false));
 
+  // 同时监听 `loaded`：当 `onStreamLagged` 清空过期时间线后自动触发当前会话重拉，避免永久白屏。
   useEffect(() => {
-    if (sessionId && connected) void ensureLoaded(sessionId);
-  }, [sessionId, connected]);
+    if (sessionId && connected && !loaded) void ensureLoaded(sessionId);
+  }, [sessionId, connected, loaded]);
 
   if (!session) {
     return (

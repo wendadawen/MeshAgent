@@ -1,7 +1,7 @@
 // 时间线纯算法辅助：token 累加、上下文采样点压缩识别与跨页腰斩回合缝合。
 
-import type { TurnUsage } from "../protocol";
-import type { ContextPoint, Part, TurnEntry } from "./types";
+import type { ApprovalRequest, QuestionRequest, TurnUsage } from "../protocol";
+import type { ContextPoint, Part, Timeline, TurnEntry } from "./types";
 
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
 const MAX_CONTEXT_POINTS = 200;
@@ -119,4 +119,81 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
     genMs: older.genMs + newer.genMs,
     genEstTokens: older.genEstTokens + newer.genEstTokens,
   };
+}
+
+/** 将会话详情返回的实时待审批/待提问与已折叠时间线对齐，避免超长回合中被翻页窗口截断而漏显。 */
+export function reconcilePending(
+  tl: Timeline,
+  approvals: ApprovalRequest[],
+  questions: QuestionRequest[],
+): Timeline {
+  if (approvals.length === 0 && questions.length === 0) return tl;
+  const existingApprovals = new Set<string>();
+  const existingQuestions = new Set<string>();
+  for (const entry of tl.entries) {
+    if (entry.kind !== "turn") continue;
+    for (const part of entry.parts) {
+      if (part.kind === "approval") existingApprovals.add(part.id);
+      else if (part.kind === "question") existingQuestions.add(part.id);
+    }
+  }
+  const extraParts: Part[] = [];
+  for (const req of approvals) {
+    if (existingApprovals.has(req.id)) continue;
+    extraParts.push({
+      kind: "approval",
+      id: req.id,
+      ts: req.created_at,
+      tool: req.tool_name,
+      command: req.summary,
+      reason: req.detail,
+      decision: null,
+      by: "human",
+      resolvedAt: null,
+      cancelled: false,
+    });
+  }
+  for (const req of questions) {
+    if (existingQuestions.has(req.id)) continue;
+    extraParts.push({
+      kind: "question",
+      id: req.id,
+      ts: req.created_at,
+      prompt: req.prompt,
+      options: req.options,
+      answer: null,
+      by: "human",
+      resolvedAt: null,
+      cancelled: false,
+    });
+  }
+  if (extraParts.length === 0) return tl;
+  const openEntry = tl.open !== null ? tl.entries[tl.open] : undefined;
+  if (openEntry?.kind === "turn" && tl.open !== null) {
+    const entries = tl.entries.slice();
+    entries[tl.open] = { ...openEntry, parts: [...openEntry.parts, ...extraParts] };
+    return { ...tl, entries };
+  }
+  const ts = approvals[0]?.created_at ?? questions[0]?.created_at ?? Date.now();
+  const synthetic: TurnEntry = {
+    kind: "turn",
+    key: `pending-${ts}`,
+    ts,
+    parts: extraParts,
+    state: "live",
+    error: null,
+    finishedAt: null,
+    durationMs: 0,
+    waitMs: 0,
+    provider: null,
+    model: null,
+    usage: null,
+    retry: null,
+    compactFrom: null,
+    genMs: 0,
+    genEstTokens: 0,
+    lastStreamAt: null,
+    streamSamples: [],
+  };
+  return { ...tl, entries: [...tl.entries, synthetic], open: tl.entries.length };
 }
