@@ -493,6 +493,60 @@
   text-align: left;
 }
 
+.compactBody {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.compactChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.compactChip {
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+  transition:
+    background 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.compactChipOn {
+  background: var(--color-accent-soft);
+  font-weight: 500;
+  color: var(--color-accent);
+}
+
+.compactChip:disabled {
+  opacity: 0.5;
+}
+
+.compactForm {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.compactHint {
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .compactChip:not(:disabled):not(.compactChipOn):hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
 @media (hover: hover) and (pointer: fine) {
   .procLink:hover {
     color: var(--color-accent);

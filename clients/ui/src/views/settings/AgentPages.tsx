@@ -1,11 +1,12 @@
 // 「Agents」设置：厂商列表与单个厂商的账号、模型显示控制、用量与额度、CLI 维护。
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
 import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
 import {
   refreshProviders,
+  setProviderAutoCompact,
   setProviderEnabledModels,
   toggleProviderModel,
 } from "../../state/hubActions";
@@ -157,6 +158,7 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
           </>
         )}
       </Card>
+      <AutoCompactSection kind={provider.kind} canEdit={canEdit} />
       <Group title="CLI" />
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
@@ -167,6 +169,136 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
             重新检测
           </Button>
         </Row>
+      </Card>
+    </>
+  );
+}
+
+interface AutoCompactPreset {
+  label: string;
+  value: string;
+}
+
+interface AutoCompactMeta {
+  presets: AutoCompactPreset[];
+  placeholder: string;
+  hint: string;
+}
+
+const AUTO_COMPACT_META: Partial<Record<ProviderKind, AutoCompactMeta>> = {
+  agy: {
+    presets: [
+      { label: "默认 (~512K)", value: "" },
+      { label: "80%", value: "80%" },
+      { label: "90%", value: "90%" },
+      { label: "95%", value: "95%" },
+    ],
+    placeholder: "如 85% / 900K / 900000",
+    hint: "Agy 最高可调高至接近模型窗口上限，不支持彻底关闭；空闲会话自动生效，运行中会话休眠再唤醒后生效。",
+  },
+  claude: {
+    presets: [
+      { label: "默认", value: "" },
+      { label: "关闭（仅手动）", value: "off" },
+      { label: "85%", value: "85%" },
+      { label: "95%", value: "95%" },
+    ],
+    placeholder: "如 off / 85% / 800K",
+    hint: "支持关闭自动压缩（off）、百分比或具体 token 上限；空闲会话自动生效，运行中会话休眠再唤醒后生效。",
+  },
+  codex: {
+    presets: [
+      { label: "默认", value: "" },
+      { label: "关闭（仅手动）", value: "off" },
+      { label: "900K", value: "900000" },
+    ],
+    placeholder: "如 off / 900K / 900000",
+    hint: "Codex 支持关闭自动压缩（off）或具体 token 上限（不支持百分比）；空闲会话自动生效。",
+  },
+};
+
+function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
+  const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
+  const [draft, setDraft] = useState(saved);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(saved);
+  }, [saved]);
+
+  if (props.kind === "cursor") {
+    return (
+      <>
+        <Group title="上下文自动压缩" />
+        <Card>
+          <Row label="触发阈值" sub="Cursor 由云端管理上下文，不支持自定义自动压缩阈值">
+            <Value tone="off">云端托管</Value>
+          </Row>
+        </Card>
+      </>
+    );
+  }
+
+  const meta = AUTO_COMPACT_META[props.kind];
+  if (!meta) return null;
+
+  const commit = async (value: string) => {
+    if (!props.canEdit || saving) return;
+    setSaving(true);
+    try {
+      await setProviderAutoCompact(props.kind, value);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const dirty = draft.trim() !== saved;
+
+  return (
+    <>
+      <Group title="上下文自动压缩" />
+      <Card>
+        <div className={styles.compactBody}>
+          <div className={styles.compactChips}>
+            {meta.presets.map((preset) => {
+              const active = saved === preset.value;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={!props.canEdit || saving}
+                  className={
+                    active ? `${styles.compactChip} ${styles.compactChipOn}` : styles.compactChip
+                  }
+                  onClick={() => void commit(preset.value)}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className={styles.compactForm}>
+            <TextInput
+              grow
+              value={draft}
+              disabled={!props.canEdit || saving}
+              placeholder={meta.placeholder}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && dirty) void commit(draft);
+              }}
+            />
+            <Button
+              size="xs"
+              variant={dirty ? "primary" : undefined}
+              disabled={!props.canEdit || saving || !dirty}
+              onClick={() => void commit(draft)}
+            >
+              保存
+            </Button>
+          </div>
+          <p className={styles.compactHint}>{meta.hint}</p>
+        </div>
       </Card>
     </>
   );
