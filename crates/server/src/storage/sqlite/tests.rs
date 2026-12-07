@@ -12,11 +12,7 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         thinking: false,
         cwd: Some(cwd.to_owned()),
         permission: PermissionMode::Ask,
-        status: if archived {
-            SessionStatus::Archived
-        } else {
-            SessionStatus::Idle
-        },
+        status: SessionStatus::Idle,
         external_id: None,
         parent_id: None,
         worktree_branch: None,

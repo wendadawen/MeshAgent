@@ -9,7 +9,7 @@ export type PairingPayload = { version: number, node_id: string, name: string,
  */
 lan_addrs: Array<string>, 
 /**
- * 出门走加密中继时的服务地址（第 2 阶段启用）。
+ * 出门走加密中继时的服务地址。
  */
 relay_url: string | null, 
 /**

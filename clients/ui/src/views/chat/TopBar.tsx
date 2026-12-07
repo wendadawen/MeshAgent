@@ -38,7 +38,10 @@ export function TopBar(props: {
   const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
   const closeInfo = useCallback(() => setInfoOpen(false), []);
   useDismiss(infoRef, infoOpen, closeInfo);
-  const dir = sessionDir(session);
+  const dataDir = useMesh((s) =>
+    s.connection.state === "connected" ? s.connection.server.data_dir : null,
+  );
+  const dir = sessionDir(session, dataDir);
   const pct = contextPercent(session);
 
   return (

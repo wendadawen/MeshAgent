@@ -82,7 +82,10 @@ export function SessionInfo(props: { session: Session }) {
   const totalOut = timeline.totalUsage.output_tokens;
   const totalCacheRead = timeline.totalUsage.cache_read_tokens;
   const totalCacheWrite = timeline.totalUsage.cache_creation_tokens;
-  const dir = sessionDir(session);
+  const dataDir = useMesh((s) =>
+    s.connection.state === "connected" ? s.connection.server.data_dir : null,
+  );
+  const dir = sessionDir(session, dataDir);
   const pct = contextPercent(session);
 
   return (

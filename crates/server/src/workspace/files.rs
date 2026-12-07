@@ -81,7 +81,6 @@ impl FileSystem for LocalFileSystem {
             entries.push(DirEntryInfo {
                 name,
                 path: display_path(&child),
-                is_dir: true,
             });
         }
         entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -154,7 +153,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a", "b"]
         );
-        assert!(listing.entries.iter().all(|entry| entry.is_dir));
         assert!(listing.parent.is_some());
 
         let note = root.join("note.txt");

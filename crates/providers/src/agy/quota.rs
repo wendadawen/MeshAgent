@@ -70,6 +70,7 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
             buckets.push(QuotaBucket {
                 label,
                 source: QuotaSource::Official,
+                window: None,
                 remaining_percent,
                 resets_at,
                 detail,

@@ -16,7 +16,7 @@ import {
   TextInput,
 } from "../../components/controls";
 import { capabilities } from "../../state/connection";
-import { relAgo } from "../../state/format";
+import { homePath, relAgo } from "../../state/format";
 import {
   createPairingCode,
   revokeLink,
@@ -61,6 +61,9 @@ export function HubServicePage() {
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
   const canEdit = online && isAdmin;
+  const server = connection.state === "connected" ? connection.server : null;
+  const dataDirText = server?.data_dir ? homePath(server.data_dir) : "—";
+  const logPathText = server?.log_path ? homePath(server.log_path) : "—";
   return (
     <>
       <Card>
@@ -133,13 +136,13 @@ export function HubServicePage() {
             onChange={(v) => void updateHubSettings({ idleMinutes: Number(v) })}
           />
         </Row>
-        <Row label="数据目录" sub="~/.meshagent" mono>
+        <Row label="数据目录" sub={dataDirText} mono>
           <PhaseTag phase={5} />
           <Button size="xs" disabled>
             打开
           </Button>
         </Row>
-        <Row label="日志" sub="~/.meshagent/server.log" mono>
+        <Row label="日志" sub={logPathText} mono>
           <PhaseTag phase={5} />
           <Button size="xs" disabled>
             打开

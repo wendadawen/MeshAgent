@@ -16,7 +16,6 @@ use crate::model::{
 /// RPC 调用结果（前后端统一判别联合体）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
-#[ts(export)]
 pub enum RpcResult {
     Ok(Box<Reply>),
     Err(ErrorPayload),
@@ -25,7 +24,6 @@ pub enum RpcResult {
 /// Link 向 Hub 发起的所有操作指令。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export)]
 pub enum Command {
     /// 心跳连通性探测。
     Ping,
@@ -199,7 +197,6 @@ pub enum Command {
 /// 对应指令的强类型返回载荷。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export)]
 pub enum Reply {
     Ok,
     Pong {

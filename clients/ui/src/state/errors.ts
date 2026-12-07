@@ -27,6 +27,7 @@ const TEXT: Record<ErrorCode, string> = {
   disconnected: "Hub 未连接",
   timeout: "请求超时",
   transport: "无法连接 Hub",
+  hub_key_mismatch: "Hub 公钥指纹与配对记录不匹配，请确认安全后重新配对",
   hub_store: "Hub 列表读写失败",
   local_hub_start_failed: "Hub 启动失败",
   unknown: "操作失败",

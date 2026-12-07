@@ -3,4 +3,4 @@
 /**
  * 目录选择与文件列表条目。
  */
-export type DirEntryInfo = { name: string, path: string, is_dir: boolean, };
+export type DirEntryInfo = { name: string, path: string, };

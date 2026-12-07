@@ -181,6 +181,8 @@ pub async fn serve(
         name: current.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         platform: std::env::consts::OS.to_owned(),
+        data_dir: data_dir.display().to_string(),
+        log_path: data_dir.join("server.log").display().to_string(),
     };
     let transport: Arc<dyn Transport> = Arc::new(LanTransport::encrypted(Some(keypair.clone())));
     let listener = transport

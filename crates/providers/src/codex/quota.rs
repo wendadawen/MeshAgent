@@ -127,6 +127,7 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
         buckets.push(QuotaBucket {
             label,
             source: QuotaSource::Official,
+            window: None,
             remaining_percent,
             resets_at,
             detail: None,

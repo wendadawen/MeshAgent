@@ -28,8 +28,10 @@ impl SessionDriver for MockDriver {
         ProviderInfo {
             kind: ProviderKind::Mock,
             label: "Mock (测试)".into(),
+            protocol: "Mock".into(),
             available: true,
             version: Some("0.1.0".into()),
+            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Mock),
             models: vec![
                 ModelInfo {
                     id: "mock-fast".into(),

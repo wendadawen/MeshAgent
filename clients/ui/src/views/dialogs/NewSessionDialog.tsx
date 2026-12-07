@@ -5,7 +5,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { Button, Segmented, StatusDot, Switch, Tag } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { createSession } from "../../state/actions";
-import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
+import { version, VENDOR_NAME } from "../../state/format";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -122,7 +122,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
                 {p.available ? version(p.version) : "未安装"}
               </span>
             </span>
-            <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
+            {p.protocol ? <Tag>{p.protocol}</Tag> : null}
           </button>
         ))}
       </div>

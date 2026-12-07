@@ -3,4 +3,12 @@
 /**
  * Hub 节点基础信息。
  */
-export type ServerInfo = { node_id: string, name: string, version: string, platform: string, };
+export type ServerInfo = { node_id: string, name: string, version: string, platform: string, 
+/**
+ * Hub 实际数据目录绝对路径（由 Hub 下发，前端不再硬编码 `~/.meshagent`）。
+ */
+data_dir: string, 
+/**
+ * Hub 实际运行日志文件路径。
+ */
+log_path: string, };

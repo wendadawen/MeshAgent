@@ -66,10 +66,12 @@ async fn probe_claude_cli() -> ProviderInfo {
         return ProviderInfo {
             kind: ProviderKind::Claude,
             label: "Claude Code".into(),
+            protocol: "Stream".into(),
             available: false,
             version: None,
             default_model: None,
             models: Vec::new(),
+            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
         };
     };
     let version = match run_short(&bin, &["--version"], None, &[], PROBE_TIMEOUT).await {
@@ -119,9 +121,11 @@ async fn probe_claude_cli() -> ProviderInfo {
     ProviderInfo {
         kind: ProviderKind::Claude,
         label: "Claude Code".into(),
+        protocol: "Stream".into(),
         available: true,
         version,
         default_model: Some("sonnet".into()),
         models,
+        auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
     }
 }

@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use mesh_protocol::{
     ErrorCode, ErrorPayload, Event, ImageAttachment, QueuedMessage, Session, SessionStatus,
+    TurnKind,
 };
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use uuid::Uuid;
@@ -60,7 +61,7 @@ pub(super) async fn begin_turn(
         images: images.clone(),
     };
     let (driver, turn_id, session_id, model_label) =
-        match reserve_turn(engine, live, Some((text, images))).await {
+        match reserve_turn(engine, live, TurnKind::Chat, Some((text, images))).await {
             Ok(reserved) => reserved,
             Err(err) => {
                 if let Some(ctx) = handoff {
@@ -85,7 +86,8 @@ pub(super) async fn begin_turn(
 
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(engine: &Engine, live: &LiveSession) -> Result<(), SessionError> {
-    let (driver, turn_id, session_id, model_label) = reserve_turn(engine, live, None).await?;
+    let (driver, turn_id, session_id, model_label) =
+        reserve_turn(engine, live, TurnKind::Compact, None).await?;
     let outcome = driver.compact().await;
     finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
 }
@@ -136,6 +138,7 @@ pub(super) async fn reset_context(
 async fn reserve_turn(
     engine: &Engine,
     live: &LiveSession,
+    kind: TurnKind,
     user_payload: Option<(&str, Vec<ImageAttachment>)>,
 ) -> Result<(Arc<dyn DriverSession>, String, String, String), SessionError> {
     let (driver, turn_id, session) = {
@@ -188,6 +191,7 @@ async fn reserve_turn(
         Some(&session_id),
         Event::TurnStarted {
             turn_id: turn_id.clone(),
+            kind,
         },
     )
     .await?;

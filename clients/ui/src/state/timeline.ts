@@ -136,7 +136,11 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     }
     case "turn_started": {
       const c = closeOpen(t);
-      return { ...push(c, newTurn(c, env)), open: c.entries.length, userPending: false };
+      return {
+        ...push(c, newTurn(c, env, ev.kind === "compact")),
+        open: c.entries.length,
+        userPending: false,
+      };
     }
     case "thinking_delta":
       return withOpenStream(t, env, "think", ev.text);
@@ -332,7 +336,7 @@ function openTurn(t: Timeline): TurnEntry | null {
   return e?.kind === "turn" ? e : null;
 }
 
-function newTurn(t: Timeline, env: EventEnvelope): TurnEntry {
+function newTurn(t: Timeline, env: EventEnvelope, isCompact: boolean): TurnEntry {
   return {
     kind: "turn",
     key: `t${env.seq}`,
@@ -347,8 +351,8 @@ function newTurn(t: Timeline, env: EventEnvelope): TurnEntry {
     model: null,
     usage: null,
     retry: t.userPending ? t.lastUser : null,
-    // 仅当当前时间线已有前置上下文且非用户提问触发时视为压缩回合，绝不把分页首页误吞为压缩注记。
-    compactFrom: !t.userPending && t.entries.length > 0 && t.context !== null ? t.context : null,
+    // 仅由协议显式标注 `kind === "compact"` 的回合才记为压缩回合，绝不靠启发式误吞正文。
+    compactFrom: isCompact ? (t.context ?? 0) : null,
     genMs: 0,
     genEstTokens: 0,
     lastStreamAt: null,
@@ -365,7 +369,7 @@ function withOpenTurn(
   let base = t;
   let turn = openTurn(base);
   if (!turn) {
-    turn = { ...newTurn(base, env), compactFrom: null };
+    turn = newTurn(base, env, false);
     base = { ...push(base, turn), open: base.entries.length, userPending: false };
   }
   return replaceAt(base, base.open ?? 0, update(turn));
@@ -474,9 +478,9 @@ function finishTurn(
       : base;
   }
   const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
-  if (turn.compactFrom !== null && state === "done") {
+  if (turn.compactFrom !== null && state === "done" && turn.parts.length === 0) {
     const text =
-      t.context === null
+      t.context === null || turn.compactFrom === 0
         ? "上下文已压缩"
         : `上下文已压缩 · ${tokens(turn.compactFrom)} → ${tokens(t.context)}`;
     return {

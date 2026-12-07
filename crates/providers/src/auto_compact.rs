@@ -1,10 +1,38 @@
 //! 各厂商自动压缩策略的单一校验与规范化真源。
 
-use mesh_protocol::ProviderKind;
+use mesh_protocol::{AutoCompactSpec, ProviderKind};
 
 const MIN_AUTO_COMPACT_TOKENS: u64 = 1_000;
 const MIN_CLAUDE_AUTO_COMPACT_TOKENS: u64 = 100_000;
 const MAX_AUTO_COMPACT_TOKENS: u64 = 100_000_000;
+
+/// 返回各厂商的自动压缩能力规格（驱动探测、服务端校验与前端界面共享同一事实源）。
+pub fn auto_compact_spec(provider: ProviderKind) -> AutoCompactSpec {
+    match provider {
+        ProviderKind::Cursor => AutoCompactSpec::CloudManaged,
+        ProviderKind::Agy => AutoCompactSpec::FixedDefault {
+            default_label: "~512K".into(),
+        },
+        ProviderKind::Claude => AutoCompactSpec::Configurable {
+            supports_off: true,
+            supports_percent: true,
+            min_tokens: MIN_CLAUDE_AUTO_COMPACT_TOKENS,
+            presets: vec!["off".into(), "85%".into(), "95%".into()],
+        },
+        ProviderKind::Codex => AutoCompactSpec::Configurable {
+            supports_off: true,
+            supports_percent: false,
+            min_tokens: MIN_AUTO_COMPACT_TOKENS,
+            presets: vec!["off".into(), "900000".into()],
+        },
+        ProviderKind::Mock => AutoCompactSpec::Configurable {
+            supports_off: true,
+            supports_percent: true,
+            min_tokens: MIN_AUTO_COMPACT_TOKENS,
+            presets: Vec::new(),
+        },
+    }
+}
 
 /// 校验并规范化单厂商自动压缩策略：
 /// - 空字符串返回 `Ok(None)`（恢复该厂商 CLI 默认值）；

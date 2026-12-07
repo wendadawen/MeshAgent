@@ -14,6 +14,7 @@ import type {
 export type {
   ApprovalDecision,
   ApprovalRequest,
+  AutoCompactSpec,
   ContextResetKind,
   ContextSample,
   DecisionActor,
@@ -29,6 +30,7 @@ export type {
   QueuedMessage,
   QuotaBucket,
   QuotaSource,
+  QuotaWindow,
   Session,
   SessionProcessInfo,
   SessionStats,

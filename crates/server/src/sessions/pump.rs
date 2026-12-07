@@ -413,9 +413,7 @@ async fn on_turn_finished(
         let (duration_ms, wait_ms) = state.take_turn_timing();
         let hold = state.hold_queue;
         state.hold_queue = false;
-        state.session.status = if state.session.archived {
-            SessionStatus::Archived
-        } else if ok || interrupted {
+        state.session.status = if ok || interrupted {
             SessionStatus::Idle
         } else {
             SessionStatus::Error
