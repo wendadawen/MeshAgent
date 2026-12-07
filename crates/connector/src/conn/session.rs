@@ -12,12 +12,14 @@ use mesh_transport::{Channel, Endpoint, TransportError};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::traits::{ConnectionState, ConnectionVia, ConnectorError};
+use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, HubConfig};
 
 use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
 
 /// 存在中继回退时单条局域网地址的快速探测上限，避免离开局域网后被 TCP SYN 超时拖慢。
-const LAN_FALLBACK_PROBE: Duration = Duration::from_secs(2);
+pub(super) const LAN_FALLBACK_PROBE: Duration = Duration::from_secs(2);
+/// 单连接最大同时在途 RPC 数量上限，防超时后堆积泄漏。
+const MAX_PENDING_RPCS: usize = 256;
 
 struct LiveView {
     server: mesh_protocol::ServerInfo,
@@ -27,8 +29,17 @@ struct LiveView {
 }
 
 enum Beat {
-    Idle { next: Instant },
-    WaitAck { deadline: Instant },
+    Idle {
+        next: Instant,
+    },
+    WaitAck {
+        deadline: Instant,
+    },
+    /// 前后台切换等主动探活：仅接受时间戳 `>= token_ts` 的真实 `HeartbeatAck`，避免被旧缓冲帧误判成功。
+    Probe {
+        deadline: Instant,
+        token_ts: i64,
+    },
 }
 
 enum Wake {
@@ -111,18 +122,18 @@ impl ConnMachine {
     }
 
     async fn open_channel(&self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
-        let candidates = self.build_candidates();
+        let candidates = build_endpoints(&self.args.config);
         if candidates.is_empty() {
             return Err(SessionEnd::Lost("没有可用的局域网或中继地址".into()));
         }
         let mut last_error = String::from("连接失败");
-        let mut relay_codec_rejected: Option<String> = None;
-        let mut lan_codec_rejected: Option<String> = None;
+        let mut relay_key_rejected: Option<String> = None;
+        let mut lan_key_rejected: Option<String> = None;
         let mut relay_transient_failed = false;
 
         // 按连续的通道类型分组：同批局域网多网卡/VPN IP 并发竞速，避免 4G/5G 下串行超时拖爆中继回退。
         let mut groups: Vec<(ConnectionVia, Vec<Endpoint>)> = Vec::new();
-        for (endpoint, via) in candidates {
+        for (via, endpoint) in candidates {
             if let Some(last) = groups.last_mut()
                 && last.0 == via
             {
@@ -142,10 +153,10 @@ impl ConnMachine {
             match self.race_endpoints(endpoints, dial_limit).await {
                 Ok(channel) => return Ok((channel, via)),
                 Err(RaceError::Cancelled) => return Err(SessionEnd::Cancelled),
-                Err(RaceError::Codec(detail)) => {
+                Err(RaceError::KeyMismatch(detail)) => {
                     match via {
-                        ConnectionVia::Relay => relay_codec_rejected = Some(detail.clone()),
-                        ConnectionVia::Lan => lan_codec_rejected = Some(detail.clone()),
+                        ConnectionVia::Relay => relay_key_rejected = Some(detail.clone()),
+                        ConnectionVia::Lan => lan_key_rejected = Some(detail.clone()),
                     }
                     last_error = detail;
                 }
@@ -159,15 +170,15 @@ impl ConnMachine {
         }
         // 中继按 hub_id 精准路由，公钥失配必为中间人或 Hub 重置，立即 Rejected；
         // 若仅局域网旧 IP 遇公钥失配且中继遭遇临时断网抖动，则继续退避重连等待中继恢复。
-        if let Some(detail) = relay_codec_rejected {
+        if let Some(detail) = relay_key_rejected {
             return Err(SessionEnd::Rejected(ErrorPayload::new(
-                ErrorCode::Transport,
+                ErrorCode::HubKeyMismatch,
                 detail,
             )));
         }
-        if !relay_transient_failed && let Some(detail) = lan_codec_rejected {
+        if !relay_transient_failed && let Some(detail) = lan_key_rejected {
             return Err(SessionEnd::Rejected(ErrorPayload::new(
-                ErrorCode::Transport,
+                ErrorCode::HubKeyMismatch,
                 detail,
             )));
         }
@@ -188,7 +199,7 @@ impl ConnMachine {
         let deadline = tokio::time::sleep(dial_limit);
         tokio::pin!(deadline);
         let mut cancel_rx = self.cancel_rx.clone();
-        let mut codec_err: Option<String> = None;
+        let mut key_err: Option<String> = None;
         let mut last_err = String::from("建立通道超时");
 
         loop {
@@ -211,8 +222,8 @@ impl ConnMachine {
                             tasks.abort_all();
                             return Ok(channel);
                         }
-                        Ok(Err(TransportError::Codec(detail))) => {
-                            codec_err = Some(detail.clone());
+                        Ok(Err(TransportError::PublicKeyMismatch(detail))) => {
+                            key_err = Some(detail.clone());
                             last_err = detail;
                         }
                         Ok(Err(err)) => {
@@ -223,59 +234,11 @@ impl ConnMachine {
                 }
             }
         }
-        if let Some(detail) = codec_err {
-            Err(RaceError::Codec(detail))
+        if let Some(detail) = key_err {
+            Err(RaceError::KeyMismatch(detail))
         } else {
             Err(RaceError::Transient(last_err))
         }
-    }
-
-    fn build_candidates(&self) -> Vec<(Endpoint, ConnectionVia)> {
-        let cfg = &self.args.config;
-        let pub_key = cfg.hub_pub_key.clone();
-        let lan: Vec<(Endpoint, ConnectionVia)> = cfg
-            .lan_urls
-            .iter()
-            .map(|url| {
-                (
-                    Endpoint::LanWs {
-                        url: url.clone(),
-                        expected_pub_key: pub_key.clone(),
-                    },
-                    ConnectionVia::Lan,
-                )
-            })
-            .collect();
-        let relay = cfg
-            .use_relay
-            .then_some(cfg.relay_url.as_deref())
-            .flatten()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .map(|relay_url| {
-                (
-                    Endpoint::WssRelay {
-                        relay_url: relay_url.to_string(),
-                        node_id: cfg.hub_id.clone(),
-                        expected_pub_key: pub_key,
-                    },
-                    ConnectionVia::Relay,
-                )
-            });
-
-        let mut list = Vec::with_capacity(lan.len() + usize::from(relay.is_some()));
-        if cfg.lan_first {
-            list.extend(lan);
-            if let Some(r) = relay {
-                list.push(r);
-            }
-        } else {
-            if let Some(r) = relay {
-                list.push(r);
-            }
-            list.extend(lan);
-        }
-        list
     }
 
     async fn drive(&mut self, io: &mut ConnIo, via: ConnectionVia) -> SessionEnd {
@@ -302,7 +265,7 @@ impl ConnMachine {
             token: self.args.config.token.clone(),
             since_seq,
         };
-        send_client(&io.outgoing, &hello).await?;
+        send_client(&io.outgoing, &hello)?;
         let deadline = Instant::now() + self.args.timing.handshake_timeout;
         let mut cancel_rx = self.cancel_rx.clone();
         loop {
@@ -376,7 +339,7 @@ impl ConnMachine {
 
             let deadline = match beat {
                 Beat::Idle { next } => next,
-                Beat::WaitAck { deadline } => deadline,
+                Beat::WaitAck { deadline } | Beat::Probe { deadline, .. } => deadline,
             };
             let wake = tokio::select! {
                 biased;
@@ -389,10 +352,9 @@ impl ConnMachine {
             match wake {
                 Wake::Cancel => break SessionEnd::Cancelled,
                 Wake::ProbeNow => {
-                    let frame = ClientFrame::Heartbeat {
-                        ts: chrono::Utc::now().timestamp_millis(),
-                    };
-                    if let Err(end) = send_client(&io.outgoing, &frame).await {
+                    let token_ts = chrono::Utc::now().timestamp_millis();
+                    let frame = ClientFrame::Heartbeat { ts: token_ts };
+                    if let Err(end) = send_client(&io.outgoing, &frame) {
                         break end;
                     }
                     let probe_limit = self
@@ -400,8 +362,9 @@ impl ConnMachine {
                         .timing
                         .heartbeat_timeout
                         .min(Duration::from_secs(5));
-                    beat = Beat::WaitAck {
+                    beat = Beat::Probe {
                         deadline: Instant::now() + probe_limit,
+                        token_ts,
                     };
                 }
                 Wake::Incoming(item) => match item {
@@ -421,13 +384,20 @@ impl ConnMachine {
                     if rpc.reply_tx.is_closed() {
                         continue;
                     }
+                    pending.retain(|_, tx| !tx.is_closed());
+                    if pending.len() >= MAX_PENDING_RPCS {
+                        let _ = rpc
+                            .reply_tx
+                            .send(Err(ConnectorError::Timeout("并发在途请求已达上限".into())));
+                        continue;
+                    }
                     let id = next_id;
                     next_id = next_id.saturating_add(1);
                     let frame = ClientFrame::Request {
                         id,
                         command: rpc.command,
                     };
-                    if let Err(end) = send_client(&io.outgoing, &frame).await {
+                    if let Err(end) = send_client(&io.outgoing, &frame) {
                         let _ = rpc
                             .reply_tx
                             .send(Err(ConnectorError::Disconnected(hub_id.clone())));
@@ -436,12 +406,15 @@ impl ConnMachine {
                     pending.insert(id, rpc.reply_tx);
                 }
                 Wake::Timer => match beat {
-                    Beat::WaitAck { .. } => break SessionEnd::Lost("心跳超时".into()),
+                    Beat::WaitAck { .. } | Beat::Probe { .. } => {
+                        break SessionEnd::Lost("心跳超时".into());
+                    }
                     Beat::Idle { .. } => {
+                        pending.retain(|_, tx| !tx.is_closed());
                         let frame = ClientFrame::Heartbeat {
                             ts: chrono::Utc::now().timestamp_millis(),
                         };
-                        if let Err(end) = send_client(&io.outgoing, &frame).await {
+                        if let Err(end) = send_client(&io.outgoing, &frame) {
                             break end;
                         }
                         beat = Beat::WaitAck {
@@ -469,7 +442,12 @@ impl ConnMachine {
             ServerFrame::HeartbeatAck { ts } => {
                 let now = chrono::Utc::now().timestamp_millis();
                 view.latency_ms = Some(u64::try_from(now.saturating_sub(ts)).unwrap_or(0));
-                if matches!(beat, Beat::WaitAck { .. }) {
+                let ack_ok = match beat {
+                    Beat::WaitAck { .. } => true,
+                    Beat::Probe { token_ts, .. } => ts >= *token_ts,
+                    Beat::Idle { .. } => false,
+                };
+                if ack_ok {
                     *beat = Beat::Idle {
                         next: Instant::now() + self.args.timing.heartbeat_interval,
                     };
@@ -551,17 +529,64 @@ fn fail_pending(
     }
 }
 
-async fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<(), SessionEnd> {
+fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<(), SessionEnd> {
     let bytes =
         serde_json::to_vec(frame).map_err(|err| SessionEnd::Lost(format!("编码失败: {err}")))?;
-    tx.send(bytes)
-        .await
-        .map_err(|_| SessionEnd::Lost("发送通道已关闭".into()))
+    tx.try_send(bytes).map_err(|err| match err {
+        mpsc::error::TrySendError::Full(_) => SessionEnd::Lost("发送队列已满，链路疑似失活".into()),
+        mpsc::error::TrySendError::Closed(_) => SessionEnd::Lost("发送通道已关闭".into()),
+    })
+}
+
+pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Endpoint)> {
+    let pub_key = cfg.hub_pub_key.clone();
+    let lan: Vec<(ConnectionVia, Endpoint)> = cfg
+        .lan_urls
+        .iter()
+        .map(|url| {
+            (
+                ConnectionVia::Lan,
+                Endpoint::LanWs {
+                    url: url.clone(),
+                    expected_pub_key: pub_key.clone(),
+                },
+            )
+        })
+        .collect();
+    let relay = cfg
+        .use_relay
+        .then_some(cfg.relay_url.as_deref())
+        .flatten()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|relay_url| {
+            (
+                ConnectionVia::Relay,
+                Endpoint::WssRelay {
+                    relay_url: relay_url.to_string(),
+                    node_id: cfg.hub_id.clone(),
+                    expected_pub_key: pub_key,
+                },
+            )
+        });
+    let mut list = Vec::with_capacity(lan.len() + usize::from(relay.is_some()));
+    if cfg.lan_first {
+        list.extend(lan);
+        if let Some(r) = relay {
+            list.push(r);
+        }
+    } else {
+        if let Some(r) = relay {
+            list.push(r);
+        }
+        list.extend(lan);
+    }
+    list
 }
 
 enum RaceError {
     Cancelled,
-    Codec(String),
+    KeyMismatch(String),
     Transient(String),
 }
 

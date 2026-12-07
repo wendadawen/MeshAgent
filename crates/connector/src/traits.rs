@@ -82,6 +82,40 @@ pub struct HubConfig {
     pub use_relay: bool,
 }
 
+/// 面向前端与原生壳的脱敏 Hub 视图（绝不暴露 `token` 与内部私钥）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubEntry {
+    pub hub_id: String,
+    pub name: String,
+    pub lan_urls: Vec<String>,
+    pub relay_url: Option<String>,
+    pub lan_first: bool,
+    pub use_relay: bool,
+}
+
+impl From<&HubConfig> for HubEntry {
+    fn from(hub: &HubConfig) -> Self {
+        Self {
+            hub_id: hub.hub_id.clone(),
+            name: hub.name.clone(),
+            lan_urls: hub.lan_urls.clone(),
+            relay_url: hub.relay_url.clone(),
+            lan_first: hub.lan_first,
+            use_relay: hub.use_relay,
+        }
+    }
+}
+
+/// 修改本端保存的 Hub 连接偏好补丁（桌面与移动端共用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubNetworkPatch {
+    pub lan_first: Option<bool>,
+    pub use_relay: Option<bool>,
+    pub relay_url: Option<String>,
+}
+
 /// Hub 当前连接状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
