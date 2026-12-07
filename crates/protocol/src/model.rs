@@ -386,6 +386,9 @@ pub struct HubSettings {
     /// Hub 维护的出口代理池（供各账号按需绑定）。
     #[serde(default)]
     pub proxies: Vec<ProxyEntry>,
+    /// 各厂商自定义自动压缩策略（未包含或空串表示走 CLI 默认；支持 `"off"` / `"85%"` / `"900K"` / 精确 token 数，按厂商能力校验）。
+    #[serde(default)]
+    pub auto_compact: BTreeMap<ProviderKind, String>,
 }
 
 /// 代理池中的单条出口代理配置。

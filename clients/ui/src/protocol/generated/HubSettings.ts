@@ -25,4 +25,8 @@ relay_url: string | null,
 /**
  * Hub 维护的出口代理池（供各账号按需绑定）。
  */
-proxies: Array<ProxyEntry>, };
+proxies: Array<ProxyEntry>, 
+/**
+ * 各厂商自定义自动压缩策略（未包含或空串表示走 CLI 默认；支持 `"off"` / `"85%"` / `"900K"` / 精确 token 数，按厂商能力校验）。
+ */
+auto_compact: { [key in ProviderKind]?: string }, };

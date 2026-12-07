@@ -66,6 +66,7 @@ async fn multi_account_egress_guard_handoff_and_quota_attribution() -> Result<()
                     scheme: "http".into(),
                     endpoint: us_endpoint,
                 }]),
+                auto_compact: None,
             },
         )
         .await

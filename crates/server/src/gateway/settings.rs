@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mesh_protocol::{HubSettings, ProviderKind, ProxyEntry};
+use mesh_providers::normalize_auto_compact;
 use mesh_transport::validate_relay_url;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -17,6 +18,7 @@ const IDLE_KEY: &str = "idle_minutes";
 const ENABLED_MODELS_KEY: &str = "enabled_models";
 const RELAY_URL_KEY: &str = "hub_relay_url";
 const PROXIES_KEY: &str = "hub_proxies";
+const AUTO_COMPACT_KEY: &str = "hub_auto_compact";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
 
@@ -63,6 +65,11 @@ impl SettingsService {
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let auto_compact = store
+            .get_meta(AUTO_COMPACT_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         let (relay_tx, _) = watch::channel(relay_url.clone());
         Ok(Self {
             store,
@@ -72,6 +79,7 @@ impl SettingsService {
                 enabled_models,
                 relay_url,
                 proxies,
+                auto_compact,
             }),
             update_lock: Mutex::new(()),
             relay_tx,
@@ -93,10 +101,12 @@ impl SettingsService {
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         relay_url: Option<String>,
         proxies: Option<Vec<ProxyEntry>>,
-    ) -> Result<HubSettings, SettingsError> {
+        auto_compact: Option<BTreeMap<ProviderKind, String>>,
+    ) -> Result<(HubSettings, Vec<ProviderKind>), SettingsError> {
         // 写互斥锁串行化更新，绝不持 RwLock::write 跨越 SQLite I/O 阻塞读请求。
         let _write_guard = self.update_lock.lock().await;
-        let mut next = self.current.read().await.clone();
+        let prev = self.current.read().await.clone();
+        let mut next = prev.clone();
         if let Some(name) = name {
             let name = name.trim();
             if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
@@ -129,11 +139,17 @@ impl SettingsService {
         if let Some(list) = proxies {
             next.proxies = clean_proxies(list)?;
         }
+        if let Some(map) = auto_compact {
+            next.auto_compact = clean_auto_compact(map)?;
+        }
+        let changed_auto_compact = diff_auto_compact(&prev.auto_compact, &next.auto_compact);
         let idle_str = next.idle_minutes.to_string();
         let encoded_models = serde_json::to_string(&next.enabled_models)
             .map_err(|err| SettingsError::Invalid(format!("模型列表序列化失败: {err}")))?;
         let encoded_proxies = serde_json::to_string(&next.proxies)
             .map_err(|err| SettingsError::Invalid(format!("代理池序列化失败: {err}")))?;
+        let encoded_auto_compact = serde_json::to_string(&next.auto_compact)
+            .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))?;
         let relay_str = next.relay_url.as_deref().unwrap_or("");
         self.store
             .set_meta_batch(&[
@@ -142,6 +158,7 @@ impl SettingsService {
                 (ENABLED_MODELS_KEY, &encoded_models),
                 (RELAY_URL_KEY, relay_str),
                 (PROXIES_KEY, &encoded_proxies),
+                (AUTO_COMPACT_KEY, &encoded_auto_compact),
             ])
             .await?;
         let relay_changed = {
@@ -153,7 +170,7 @@ impl SettingsService {
         if relay_changed {
             let _ = self.relay_tx.send(next.relay_url.clone());
         }
-        Ok(next)
+        Ok((next, changed_auto_compact))
     }
 }
 
@@ -204,7 +221,7 @@ fn clean_proxies(raw: Vec<ProxyEntry>) -> Result<Vec<ProxyEntry>, SettingsError>
     Ok(out)
 }
 
-/// 保存修改并同步到会话层休眠阈值、中继监听与服务发现文件。
+/// 保存修改并同步到会话层休眠阈值、空闲驱动重载、中继监听与服务发现文件。
 pub(crate) async fn apply(
     state: &AppState,
     name: Option<String>,
@@ -212,17 +229,62 @@ pub(crate) async fn apply(
     enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     relay_url: Option<String>,
     proxies: Option<Vec<ProxyEntry>>,
+    auto_compact: Option<BTreeMap<ProviderKind, String>>,
 ) -> Result<HubSettings, SettingsError> {
     let renamed = name.is_some();
-    let settings = state
+    let (settings, changed_providers) = state
         .settings
-        .update(name, idle_minutes, enabled_models, relay_url, proxies)
+        .update(
+            name,
+            idle_minutes,
+            enabled_models,
+            relay_url,
+            proxies,
+            auto_compact,
+        )
         .await?;
     state.sessions.set_idle_minutes(settings.idle_minutes);
+    for provider in changed_providers {
+        let reaped = state.sessions.reap_idle_provider(provider).await;
+        if reaped > 0 {
+            tracing::info!(
+                provider = provider.as_str(),
+                reaped,
+                "自动压缩策略变更，已休眠空闲会话以便下轮热重载生效"
+            );
+        }
+    }
     if renamed && let Err(err) = state.discovery.write(&settings.name).await {
         tracing::warn!("改名后更新服务发现文件失败: {err}");
     }
     Ok(settings)
+}
+
+fn clean_auto_compact(
+    raw: BTreeMap<ProviderKind, String>,
+) -> Result<BTreeMap<ProviderKind, String>, SettingsError> {
+    let mut out = BTreeMap::new();
+    for (provider, value) in raw {
+        if let Some(normalized) =
+            normalize_auto_compact(provider, &value).map_err(SettingsError::Invalid)?
+        {
+            out.insert(provider, normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn diff_auto_compact(
+    prev: &BTreeMap<ProviderKind, String>,
+    next: &BTreeMap<ProviderKind, String>,
+) -> Vec<ProviderKind> {
+    let mut changed = Vec::new();
+    for provider in prev.keys().chain(next.keys()) {
+        if prev.get(provider) != next.get(provider) && !changed.contains(provider) {
+            changed.push(*provider);
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -253,7 +315,11 @@ mod tests {
                 "claude-opus-5".into(),
             ],
         );
-        let updated = service
+        let mut auto_compact = BTreeMap::new();
+        auto_compact.insert(ProviderKind::Agy, " 90% ".into());
+        auto_compact.insert(ProviderKind::Claude, "off".into());
+        auto_compact.insert(ProviderKind::Codex, "900K".into());
+        let (updated, changed) = service
             .update(
                 Some("  工作站 ".into()),
                 Some(0),
@@ -265,6 +331,7 @@ mod tests {
                     scheme: "SOCKS5".into(),
                     endpoint: "127.0.0.1:7890".into(),
                 }]),
+                Some(auto_compact),
             )
             .await
             .map_err(|err| err.to_string())?;
@@ -280,22 +347,70 @@ mod tests {
             updated.enabled_models.get(&ProviderKind::Cursor),
             Some(&vec!["grok-4.7".to_string(), "claude-opus-5".to_string()])
         );
+        assert_eq!(
+            updated
+                .auto_compact
+                .get(&ProviderKind::Agy)
+                .map(String::as_str),
+            Some("90%")
+        );
+        assert_eq!(
+            updated
+                .auto_compact
+                .get(&ProviderKind::Claude)
+                .map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            updated
+                .auto_compact
+                .get(&ProviderKind::Codex)
+                .map(String::as_str),
+            Some("900000")
+        );
+        assert_eq!(changed.len(), 3);
 
         assert!(
             service
-                .update(Some("   ".into()), None, None, None, None)
+                .update(Some("   ".into()), None, None, None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None, None)
+                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, None, None, Some("https://invalid".into()), None)
+                .update(None, None, None, Some("https://invalid".into()), None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .update(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(BTreeMap::from([(ProviderKind::Agy, "off".into())]))
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .update(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(BTreeMap::from([(ProviderKind::Cursor, "85%".into())]))
+                )
                 .await
                 .is_err()
         );

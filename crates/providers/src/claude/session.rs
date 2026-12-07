@@ -42,12 +42,29 @@ impl ClaudeSession {
                 external_id: id.clone(),
             });
         }
+        let mut env = spec.env;
+        let mut auto_compact_tokens = None;
+        if let Some(policy) = spec
+            .auto_compact
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if policy.eq_ignore_ascii_case("off") {
+                env.push(("DISABLE_AUTO_COMPACT".into(), "1".into()));
+            } else if let Some(pct) = policy.strip_suffix('%') {
+                env.push(("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), pct.to_owned()));
+            } else {
+                auto_compact_tokens = Some(policy.to_owned());
+            }
+        }
         let parser_ext_id = external_id.clone();
         let state = Arc::new(ClaudeState {
             bin,
             cwd: spec.cwd,
-            env: spec.env,
+            env,
             mcp_servers: spec.mcp_servers,
+            auto_compact_tokens,
             events,
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),

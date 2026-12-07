@@ -60,6 +60,7 @@ pub(crate) async fn dispatch(
             enabled_models,
             relay_url,
             proxies,
+            auto_compact,
         } => match settings::apply(
             state,
             name,
@@ -67,6 +68,7 @@ pub(crate) async fn dispatch(
             enabled_models,
             relay_url,
             proxies,
+            auto_compact,
         )
         .await
         {

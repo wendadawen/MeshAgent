@@ -421,6 +421,23 @@ impl SessionManager {
         let _action = live.action.lock().await;
         reset_context(&self.engine, &live).await
     }
+
+    /// 卸掉指定厂商当前处于空闲态的常驻驱动，使新修改的厂商级策略在下轮自动热重载生效。
+    pub async fn reap_idle_provider(&self, provider: ProviderKind) -> usize {
+        let lives: Vec<std::sync::Arc<LiveSession>> =
+            self.lives.lock().await.values().cloned().collect();
+        let mut count = 0;
+        for live in lives {
+            let matched = {
+                let st = live.inner.lock().await;
+                st.session.provider == provider && st.driver.is_some()
+            };
+            if matched && live.detach_if_idle(&self.engine, None).await {
+                count += 1;
+            }
+        }
+        count
+    }
 }
 
 /// 按目标模型的真实能力清单裁剪 `effort`/`fast`/`thinking`，杜绝跨模型泄漏或落盘驱动不支持的参数。
