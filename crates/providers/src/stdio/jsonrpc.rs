@@ -1,7 +1,7 @@
 //! 双向 JSON-RPC 2.0 客户端（架在 `NdjsonChannel` 之上）。
 //!
 //! 同时支持：客户端请求/响应、服务端单向通知、以及服务端反向请求（如权限审批）回包，
-//! 供 ACP（Cursor / Gemini）与 Codex `app-server` 共同复用。
+//! 供 ACP（Cursor / Antigravity）与 Codex `app-server` 共同复用。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,7 +57,8 @@ impl JsonRpcClient {
 
         let pending_loop = Arc::clone(&pending);
         let closed_loop = Arc::clone(&closed);
-        let channel_loop = Arc::clone(&channel);
+        // 仅持有 stderr 句柄而非整条 `Arc<NdjsonChannel>`，避免超时取消丢弃客户端时永久泄漏子进程。
+        let stderr_loop = channel.stderr_handle();
         let inbound_loop = inbound_tx.clone();
 
         tokio::spawn(async move {
@@ -65,7 +66,10 @@ impl JsonRpcClient {
                 dispatch_frame(msg, &pending_loop, &inbound_loop).await;
             }
             closed_loop.store(true, Ordering::SeqCst);
-            let stderr = channel_loop.stderr_snapshot().await;
+            let stderr = {
+                let guard = stderr_loop.lock().await;
+                String::from_utf8_lossy(&guard).trim().to_string()
+            };
             let reason = if stderr.is_empty() {
                 "底层常驻进程意外退出".to_string()
             } else {

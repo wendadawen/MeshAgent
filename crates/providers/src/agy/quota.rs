@@ -16,7 +16,7 @@ pub(super) async fn probe_agy_quota() -> ProviderQuotaSnapshot {
     let Some(bin) = find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES) else {
         return ProviderQuotaSnapshot::default();
     };
-    let Ok(out) = run_short(&bin, &["usage", "--json"], None, &[], QUOTA_TIMEOUT).await else {
+    let Ok(out) = run_short(&bin, &["usage", "--json"], None, QUOTA_TIMEOUT).await else {
         return ProviderQuotaSnapshot::default();
     };
     if !out.success {

@@ -1,8 +1,6 @@
 //! 厂商驱动层核心抽象接口（7 大交接点之一）。
 //!
-//! 职责拆分为两个互不耦合的小接口：
-//! 1. `SessionDriver`：会话执行、标准化事件流与本机官方额度探测（Cursor / Antigravity / Codex / Claude / Mock）；
-//! 2. `CliInstaller`：CLI 探测、安装、升级与卸载（后续按需实现）。
+//! 定义 `SessionDriver`（会话执行、标准化事件流与本机官方额度探测）与 `DriverSession` 会话控制句柄。
 
 use std::path::PathBuf;
 
@@ -46,8 +44,6 @@ impl TurnInput {
 /// 启动或恢复底层 CLI 会话所需的完整上下文。
 #[derive(Debug, Clone)]
 pub struct SessionLaunchSpec {
-    /// MeshAgent 侧会话 ID。
-    pub session_id: String,
     /// 实际运行工作目录（无项目会话由服务端分配独立沙箱目录）。
     pub cwd: PathBuf,
     /// 使用的模型族 ID。
@@ -62,8 +58,6 @@ pub struct SessionLaunchSpec {
     pub permission: PermissionMode,
     /// 若恢复既有会话，携带底层 CLI 的会话 ID。
     pub external_id: Option<String>,
-    /// 注入给子进程的隔离环境变量（已完成宿主机敏感变量清理）。
-    pub env: Vec<(String, String)>,
     /// 透传给该会话的外部 MCP 服务清单。
     pub mcp_servers: Vec<ExternalMcpServer>,
     /// Hub 为该厂商配置的自动压缩策略（空表示遵循 CLI 默认行为，由各驱动自行翻译为原生参数或环境变量）。
@@ -201,22 +195,4 @@ pub trait SessionDriver: Send + Sync {
         &self,
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>;
-}
-
-/// CLI 安装状态探测结果。
-#[derive(Debug, Clone)]
-pub struct CliProbe {
-    pub installed: bool,
-    pub binary_path: Option<PathBuf>,
-    pub version: Option<String>,
-}
-
-/// CLI 探测、主动安装、升级与卸载（后续按需实现）。
-#[async_trait]
-pub trait CliInstaller: Send + Sync {
-    fn kind(&self) -> ProviderKind;
-    async fn probe_cli(&self) -> CliProbe;
-    async fn install(&self) -> Result<CliProbe, ProviderError>;
-    async fn upgrade(&self) -> Result<CliProbe, ProviderError>;
-    async fn uninstall(&self) -> Result<(), ProviderError>;
 }

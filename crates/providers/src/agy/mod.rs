@@ -10,7 +10,7 @@ use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
-use crate::process::{find_binary, first_non_empty_line, run_short, strip_noise};
+use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
     SessionLaunchSpec,
@@ -108,19 +108,14 @@ async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
             Vec::new(),
         );
     };
-    let version = match run_short(&bin, &["--version"], None, &[], PROBE_CMD_TIMEOUT).await {
-        Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
-            .or_else(|| first_non_empty_line(&out.stderr, 120)),
-        _ => None,
+    let version = probe_cli_version(&bin, PROBE_CMD_TIMEOUT).await;
+    let (models, raw_models) = match run_short(&bin, &["models"], None, PROBE_CMD_TIMEOUT).await {
+        Ok(out) if out.success => (
+            parse_agy_models(&out.stdout),
+            parse_raw_agy_models(&out.stdout),
+        ),
+        _ => (Vec::new(), Vec::new()),
     };
-    let (models, raw_models) =
-        match run_short(&bin, &["models"], None, &[], PROBE_CMD_TIMEOUT).await {
-            Ok(out) if out.success => (
-                parse_agy_models(&out.stdout),
-                parse_raw_agy_models(&out.stdout),
-            ),
-            _ => (Vec::new(), Vec::new()),
-        };
     let default_model = models.first().map(|m| m.id.clone());
     (
         ProviderInfo {

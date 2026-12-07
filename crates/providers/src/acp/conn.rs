@@ -50,7 +50,6 @@ pub(super) struct DesiredModel {
 pub(super) struct AcpState<A: AcpAdapter> {
     pub adapter: Arc<A>,
     pub cwd: PathBuf,
-    pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
@@ -85,7 +84,7 @@ impl<A: AcpAdapter> AcpState<A> {
 
         let (bin, args) = self.adapter.launch_command()?;
         let cwd_text = utf8_path(&self.cwd)?;
-        let (channel, raw_rx) = NdjsonChannel::spawn(&bin, &args, &self.cwd, &self.env)?;
+        let (channel, raw_rx) = NdjsonChannel::spawn(&bin, &args, &self.cwd, &[])?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
         let rpc = Arc::new(rpc);
 

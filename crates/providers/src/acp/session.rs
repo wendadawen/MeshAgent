@@ -45,7 +45,6 @@ impl<A: AcpAdapter> AcpSession<A> {
         let state = Arc::new(AcpState {
             adapter,
             cwd: spec.cwd,
-            env: spec.env,
             mcp_servers: spec.mcp_servers,
             events,
             external_id: Mutex::new(external_id),

@@ -12,14 +12,14 @@ use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::ProviderQuotaSnapshot;
 
-const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-const RPC_TIMEOUT: Duration = Duration::from_secs(6);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Ok(bin) = find_codex_bin() else {
         return ProviderQuotaSnapshot::default();
     };
-    let logged_in = match run_short(&bin, &["login", "status"], None, &[], STATUS_TIMEOUT).await {
+    let logged_in = match run_short(&bin, &["login", "status"], None, STATUS_TIMEOUT).await {
         Ok(out) => {
             let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
             out.success && !combined.contains("not logged in")
@@ -43,12 +43,13 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             buckets: Vec::new(),
         };
     };
-    let (rpc, _inbound) = JsonRpcClient::new(ch, rx);
+    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
+    drop(inbound);
     let init = rpc
         .call(
             "initialize",
             json!({
-                "clientInfo": { "name": "meshagent", "version": "0.1.0" },
+                "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": {}
             }),
             Some(RPC_TIMEOUT),

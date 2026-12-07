@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use tokio::sync::mpsc;
 
-use crate::process::{find_binary, first_non_empty_line, run_short};
+use crate::process::{find_binary, probe_cli_version};
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
     SessionLaunchSpec,
@@ -74,11 +74,7 @@ async fn probe_claude_cli() -> ProviderInfo {
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
         };
     };
-    let version = match run_short(&bin, &["--version"], None, &[], PROBE_TIMEOUT).await {
-        Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
-            .or_else(|| first_non_empty_line(&out.stderr, 120)),
-        _ => None,
-    };
+    let version = probe_cli_version(&bin, PROBE_TIMEOUT).await;
     let efforts = vec![
         "low".into(),
         "medium".into(),
