@@ -13,10 +13,16 @@ on:
         required: false
         type: string
         default: ""
-  # 推送版本号标签时随桌面端一同产出并发布 Android APK
+  # 推送版本号标签时随桌面端一同产出并发布 Android APK；
+  # 改动移动端或工作流并合入 main 时跑一次预热构建（不发 Release），把 Gradle 缓存写入 main 供后续所有 v* 标签共享。
   push:
     tags:
       - "v*"
+    branches:
+      - main
+    paths:
+      - "clients/mobile/**"
+      - ".github/workflows/android.yml"
 
 permissions:
   contents: write
@@ -58,16 +64,16 @@ jobs:
             . -> target
             clients/mobile/src-tauri -> target
 
-      # 缓存 Gradle 依赖与 Wrapper（不绑含版本号的 Cargo.toml，避免每次发版缓存失效）
+      # 缓存 Gradle 依赖与 Wrapper（由 main 分支预热写入，供所有后续 v* 发版标签共享命中）
       - uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-android-gradle-v2-${{ hashFiles('clients/mobile/package-lock.json', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
+          key: ${{ runner.os }}-android-gradle-v3-${{ hashFiles('clients/mobile/package-lock.json', 'clients/mobile/scripts/patch-android-manifest.mjs') }}
           restore-keys: |
+            ${{ runner.os }}-android-gradle-v3-
             ${{ runner.os }}-android-gradle-v2-
-            ${{ runner.os }}-android-gradle-
 
       # 安装 Node.js 与前端依赖
       - uses: actions/setup-node@v4
@@ -88,53 +94,69 @@ jobs:
           org.gradle.internal.http.socketTimeout=60000
           org.gradle.internal.repository.max.retries=5
           org.gradle.internal.repository.initial.backoff=2000
+          org.gradle.workers.max=4
           EOF
           cat <<'EOF' > "$HOME/.gradle/init.d/maven-mirrors.gradle"
           import java.net.URI
           import org.gradle.api.artifacts.repositories.MavenArtifactRepository
           def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2"
           def mirrorUri = new URI(mirrorUrl)
-          def patchRepos = { repos ->
+          def rewriteCentral = { repos ->
             if (repos == null) return
             def snapshot = new ArrayList(repos)
-            def hasPluginPortal = false
-            def existingMirror = null
             for (def r : snapshot) {
               if (r instanceof MavenArtifactRepository) {
                 def u = r.url?.toString() ?: ""
                 if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
                   r.setUrl(mirrorUri)
-                  existingMirror = r
-                } else if (u.startsWith(mirrorUrl)) {
+                }
+              }
+            }
+          }
+          def prependMirror = { repos, boolean ensurePluginPortal ->
+            if (repos == null) return
+            rewriteCentral(repos)
+            def snapshot = new ArrayList(repos)
+            def existingMirror = null
+            def hasPluginPortal = false
+            for (def r : snapshot) {
+              if (r instanceof MavenArtifactRepository) {
+                def u = r.url?.toString() ?: ""
+                if (u.startsWith(mirrorUrl)) {
                   existingMirror = r
                 } else if (u.startsWith("https://plugins.gradle.org")) {
                   hasPluginPortal = true
                 }
               }
             }
-            // 将 Google Maven Central 镜像置于首位，确保 kotlin-* 等公共构件先命中镜像，不再经 plugins.gradle.org 303 跳转回 repo.maven.apache.org
-            if (hasPluginPortal) {
-              if (existingMirror != null) {
-                repos.remove(existingMirror)
-                repos.addFirst(existingMirror)
-              } else {
-                def created = repos.maven { url = mirrorUri }
-                repos.remove(created)
-                repos.addFirst(created)
-              }
+            // 关键：:buildSrc 的 pluginManagement.repositories 在 settingsEvaluated 时为空，
+            // 必须主动排成 [Google 镜像, google(), gradlePluginPortal()]，否则 Gradle 之后自动补上孤立的
+            // gradlePluginPortal() 再经 303 重定向回 repo.maven.apache.org 触发 429 限流。
+            if (existingMirror != null) {
+              repos.remove(existingMirror)
+              repos.addFirst(existingMirror)
+            } else if (ensurePluginPortal || hasPluginPortal || snapshot.isEmpty()) {
+              def created = repos.maven { url = mirrorUri }
+              repos.remove(created)
+              repos.addFirst(created)
+            }
+            if (ensurePluginPortal && !hasPluginPortal) {
+              repos.google()
+              repos.gradlePluginPortal()
             }
           }
           gradle.settingsEvaluated { settings ->
-            try { patchRepos(settings.pluginManagement.repositories) } catch (ignored) {}
-            try { patchRepos(settings.dependencyResolutionManagement.repositories) } catch (ignored) {}
-          }
-          gradle.projectsEvaluated {
-            gradle.allprojects { p ->
-              try { patchRepos(p.buildscript.repositories) } catch (ignored) {}
-              try { patchRepos(p.repositories) } catch (ignored) {}
-            }
+            try {
+              prependMirror(settings.pluginManagement.repositories, true)
+              def urls = settings.pluginManagement.repositories.collect {
+                it instanceof MavenArtifactRepository ? it.url.toString() : it.name
+              }
+              println("[maven-mirrors] pluginManagement(${settings.rootProject.name}): ${urls}")
+            } catch (ignored) {}
+            try { rewriteCentral(settings.dependencyResolutionManagement.repositories) } catch (ignored) {}
           }
           gradle.beforeProject { p ->
+            try { prependMirror(p.buildscript.repositories, false) } catch (ignored) {}
             p.buildscript.repositories.all { r ->
               if (r instanceof MavenArtifactRepository) {
                 def u = r.url?.toString() ?: ""
@@ -142,6 +164,12 @@ jobs:
                   r.setUrl(mirrorUri)
                 }
               }
+            }
+          }
+          gradle.projectsEvaluated {
+            gradle.allprojects { p ->
+              try { prependMirror(p.buildscript.repositories, false) } catch (ignored) {}
+              try { prependMirror(p.repositories, false) } catch (ignored) {}
             }
           }
           EOF
