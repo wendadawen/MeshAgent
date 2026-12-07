@@ -185,77 +185,72 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     dlg.unmount();
   });
 
-  it("TopBar 展示当前厂商最紧迫剩余额度胶囊并可原地弹出全厂商额度卡片", () => {
-    const cur = makeSession({ id: "s-top", title: "开发中", provider: "agy" });
+  it("TopBar 按当前模型精准匹配所属额度池，不拿无关池子 0% 误报，并可原地弹出全厂商额度卡片", () => {
+    const geminiSession = makeSession({
+      id: "s-top",
+      title: "开发中",
+      provider: "agy",
+      model: "gemini-4-neon",
+    });
+    const claudeSession = makeSession({
+      id: "s-claude",
+      title: "Claude 调试",
+      provider: "agy",
+      model: "claude-opus-5-5",
+    });
     const future = Date.now() + 2 * 3_600_000;
+    const mkBucket = (label: string, remaining_percent: number) => ({
+      label,
+      source: "official" as const,
+      remaining_percent,
+      resets_at: future,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      has_token_usage: false,
+      turns: 0,
+      cost_usd_micros: 0,
+    });
     useMesh.setState({
-      sessions: [cur],
-      activeId: cur.id,
+      sessions: [geminiSession, claudeSession],
+      activeId: geminiSession.id,
       quotas: [
         {
           provider: "codex",
           logged_in: true,
           plan_label: "Plus",
-          buckets: [
-            {
-              label: "Codex · 5 小时",
-              source: "official",
-              remaining_percent: 62,
-              resets_at: future,
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              has_token_usage: false,
-              turns: 0,
-              cost_usd_micros: 0,
-            },
-          ],
+          buckets: [mkBucket("5 小时", 78), mkBucket("7 天", 36)],
+        },
+        {
+          provider: "cursor",
+          logged_in: true,
+          plan_label: "Pro",
+          buckets: [mkBucket("本账期套餐", 0), mkBucket("按量上限", 75)],
         },
         {
           provider: "agy",
           logged_in: true,
           plan_label: "Antigravity",
-          buckets: [
-            {
-              label: "Gemini · 5 小时",
-              source: "official",
-              remaining_percent: 84,
-              resets_at: future,
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              has_token_usage: false,
-              turns: 0,
-              cost_usd_micros: 0,
-            },
-            {
-              label: "Claude · 5 小时",
-              source: "official",
-              remaining_percent: 18,
-              resets_at: future,
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              has_token_usage: false,
-              turns: 0,
-              cost_usd_micros: 0,
-            },
-          ],
+          buckets: [mkBucket("Gemini · 5 小时", 84), mkBucket("Claude / GPT · 5 小时", 0)],
         },
       ],
     });
-    const view = render(<TopBar session={cur} narrow={false} collapsed={false} onExpand={() => {}} />);
+
+    // 1. Gemini 模型会话必须展示 Gemini 池的 84%，不能被 Claude 池的 0% 拖成 0%
+    const view = render(
+      <TopBar session={geminiSession} narrow={false} collapsed={false} onExpand={() => {}} />,
+    );
     const quotaBtn = Array.from(view.container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("18%"),
+      b.textContent?.includes("Gemini84%"),
     );
     expect(quotaBtn).toBeDefined();
+    // 进度条按「剩余电量」同向渲染：84% 对应 width=84
+    const barRects = quotaBtn?.querySelectorAll("rect");
+    expect(barRects?.[1]?.getAttribute("width")).toBe("84");
     if (quotaBtn) fireEvent.click(quotaBtn);
     expect(document.body.textContent).toContain("实时额度");
-    expect(document.body.textContent).toContain("Codex · 5 小时");
-    expect(document.body.textContent).toContain("剩余 62%");
+    expect(document.body.textContent).toContain("剩余 36%");
 
     const fullBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("查看完整用量统计"),
@@ -265,5 +260,30 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(useMesh.getState().mode).toBe("settings");
     expect(useMesh.getState().settingsPage).toBe("usage");
     view.unmount();
+
+    // 2. Claude 模型会话池子归零但 Gemini/其他厂商有余量时，提示「当前 0%」而非裸 0%
+    const view2 = render(
+      <TopBar session={claudeSession} narrow={false} collapsed={false} onExpand={() => {}} />,
+    );
+    const zeroBtn = Array.from(view2.container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("当前0%"),
+    );
+    expect(zeroBtn).toBeDefined();
+    expect(zeroBtn?.getAttribute("title")).toContain("其他模型或厂商仍有可用额度");
+    expect(zeroBtn?.querySelectorAll("rect")?.[1]?.getAttribute("width")).toBe("0");
+    view2.unmount();
+
+    // 3. Cursor 套餐归零但按量上限有 75% 时，展示按量 75%
+    const cursorSession = makeSession({
+      id: "s-cur",
+      title: "Cursor",
+      provider: "cursor",
+      model: "grok-4.7",
+    });
+    const view3 = render(
+      <TopBar session={cursorSession} narrow={false} collapsed={false} onExpand={() => {}} />,
+    );
+    expect(view3.container.textContent).toContain("按量75%");
+    view3.unmount();
   });
 });

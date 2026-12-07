@@ -1,4 +1,4 @@
-// 对话顶栏「实时额度」原地弹层：不离开当前对话即可横向对比各厂商官方剩余百分比与重置倒计时。
+// 对话顶栏「实时额度」原地弹层：按当前模型精准匹配所属额度池，点击不离页即可对比全部厂商。
 
 import { useEffect, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
@@ -6,26 +6,110 @@ import { Button, ProgressBar, Tag } from "../../components/controls";
 import { formatResetIn, tokens, VENDOR_NAME } from "../../state/format";
 import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
-import type { ProviderKind, ProviderQuota } from "../../state/types";
+import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
 import { openSettings } from "../../state/ui";
 import { useNow } from "../hooks";
 import styles from "./QuotaPopover.module.css";
 
-/** 提取指定厂商最紧迫窗口（剩余百分比最低）的官方额度快照，供顶栏胶囊展示。 */
-export function primaryQuotaRemaining(
-  quotas: ProviderQuota[],
-  provider: ProviderKind,
-): { remaining: number; label: string; resetsAt: number | null } | null {
-  const item = quotas.find((q) => q.provider === provider);
-  if (!item) return null;
-  let best: { remaining: number; label: string; resetsAt: number | null } | null = null;
-  for (const b of item.buckets) {
-    if (b.source !== "official" || b.remaining_percent === null) continue;
-    if (!best || b.remaining_percent < best.remaining) {
-      best = { remaining: b.remaining_percent, label: b.label, resetsAt: b.resets_at };
+export interface SessionQuotaSummary {
+  remaining: number;
+  label: string;
+  shortTag: string;
+  resetsAt: number | null;
+  /** 当前模型池归零但同厂商其他模型池或其他厂商仍有余量，避免误报「全站没额度」。 */
+  hasOtherAvailable: boolean;
+}
+
+function isClaudeOrGptModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes("claude") || lower.includes("gpt") || /\bo[134]\b/.test(lower);
+}
+
+function matchesAgyModelPool(model: string, label: string): boolean {
+  const lower = label.toLowerCase();
+  if (isClaudeOrGptModel(model)) {
+    return lower.includes("claude") || lower.includes("gpt");
+  }
+  return lower.includes("gemini");
+}
+
+function shortQuotaTag(label: string): string {
+  const lower = label.toLowerCase();
+  if (lower.includes("gemini")) return "Gemini";
+  if (lower.includes("claude")) return "Claude";
+  if (lower.includes("gpt")) return "GPT";
+  if (label.includes("按量")) return "按量";
+  if (label.includes("套餐") || label.includes("账期")) return "套餐";
+  if (lower.includes("auto")) return "Auto";
+  if (lower.includes("api")) return "API";
+  if (label.includes("5 小时")) return "5h";
+  if (label.includes("7 天")) return "7d";
+  return label.split("·")[0]?.trim() || label;
+}
+
+function pickMinRemaining(buckets: QuotaBucket[]): QuotaBucket | null {
+  let best: QuotaBucket | null = null;
+  for (const b of buckets) {
+    if (b.remaining_percent === null) continue;
+    if (!best || b.remaining_percent < (best.remaining_percent ?? 101)) {
+      best = b;
     }
   }
   return best;
+}
+
+function pickProviderPrimaryBucket(
+  provider: ProviderKind,
+  model: string,
+  official: QuotaBucket[],
+): QuotaBucket | null {
+  if (official.length === 0) return null;
+  if (provider === "agy") {
+    const matched = official.filter((b) => matchesAgyModelPool(model, b.label));
+    if (matched.length > 0) return pickMinRemaining(matched);
+  }
+  if (provider === "cursor") {
+    const plan = official.find((b) => b.label.includes("套餐") || b.label.includes("账期"));
+    const onDemand = official.find((b) => b.label.includes("按量"));
+    if (plan) {
+      if ((plan.remaining_percent ?? 0) > 0) return plan;
+      if (onDemand && (onDemand.remaining_percent ?? 0) > 0) return onDemand;
+      return plan;
+    }
+  }
+  return pickMinRemaining(official);
+}
+
+/** 解析当前会话（厂商 + 模型）真正受约束的剩余额度快照；不拿无关模型池的 0% 误报。 */
+export function resolveSessionQuota(
+  quotas: ProviderQuota[],
+  provider: ProviderKind,
+  model: string,
+): SessionQuotaSummary | null {
+  const item = quotas.find((q) => q.provider === provider);
+  if (!item) return null;
+  const official = item.buckets.filter(
+    (b) => b.source === "official" && b.remaining_percent !== null,
+  );
+  const picked = pickProviderPrimaryBucket(provider, model, official);
+  if (!picked || picked.remaining_percent === null) return null;
+
+  const hasOtherAvailable = quotas.some((q) =>
+    q.buckets.some(
+      (b) =>
+        b.source === "official" &&
+        b.remaining_percent !== null &&
+        b.remaining_percent > 0 &&
+        !(q.provider === provider && b.label === picked.label),
+    ),
+  );
+  return {
+    remaining: picked.remaining_percent,
+    label: picked.label,
+    shortTag: shortQuotaTag(picked.label),
+    resetsAt: picked.resets_at,
+    hasOtherAvailable,
+  };
 }
 
 function pctTone(rem: number): string | undefined {
@@ -44,7 +128,11 @@ function fallbackSummary(q: ProviderQuota): string {
   return q.provider === "claude" ? "发送一轮对话后自动捕获限额" : "暂无官方百分比额度";
 }
 
-export function QuotaPopover(props: { currentProvider: ProviderKind; onClose: () => void }) {
+export function QuotaPopover(props: {
+  currentProvider: ProviderKind;
+  currentModel: string;
+  onClose: () => void;
+}) {
   const quotas = useMesh((s) => s.quotas);
   const online = useMesh((s) => s.connection.state === "connected");
   const [loading, setLoading] = useState(false);
@@ -87,10 +175,18 @@ export function QuotaPopover(props: { currentProvider: ProviderKind; onClose: ()
       ) : (
         <div className={styles.list}>
           {list.map((q) => {
-            const official = q.buckets.filter(
+            const rawOfficial = q.buckets.filter(
               (b) => b.source === "official" && b.remaining_percent !== null,
             );
             const active = q.provider === props.currentProvider;
+            const official =
+              active && q.provider === "agy"
+                ? [...rawOfficial].sort((a, b) => {
+                    const am = matchesAgyModelPool(props.currentModel, a.label) ? 0 : 1;
+                    const bm = matchesAgyModelPool(props.currentModel, b.label) ? 0 : 1;
+                    return am - bm;
+                  })
+                : rawOfficial;
             return (
               <div
                 key={q.provider}
@@ -116,11 +212,7 @@ export function QuotaPopover(props: { currentProvider: ProviderKind; onClose: ()
                               {reset ? <span className={styles.reset}>{reset}</span> : null}
                             </span>
                           </div>
-                          <ProgressBar
-                            percent={Math.max(0, 100 - rem)}
-                            variant="meter"
-                            warnAt={80}
-                          />
+                          <ProgressBar percent={rem} variant="meter" tone="remaining" warnAt={20} />
                         </div>
                       );
                     })}

@@ -111,10 +111,6 @@ export function UsagePage() {
                   <div className={styles.buckets}>
                     {official.map((b) => {
                       const reset = formatResetIn(b.resets_at, now);
-                      const usedPct =
-                        b.remaining_percent !== null
-                          ? Math.max(0, 100 - b.remaining_percent)
-                          : null;
                       return (
                         <div key={b.label} className={styles.bucket}>
                           <div className={styles.bucketTop}>
@@ -130,8 +126,13 @@ export function UsagePage() {
                               {reset ? <span className={styles.reset}>{reset}</span> : null}
                             </span>
                           </div>
-                          {usedPct !== null ? (
-                            <ProgressBar percent={usedPct} variant="meter" warnAt={80} />
+                          {b.remaining_percent !== null ? (
+                            <ProgressBar
+                              percent={b.remaining_percent}
+                              variant="meter"
+                              tone="remaining"
+                              warnAt={20}
+                            />
                           ) : null}
                           {b.detail ? <div className={styles.detail}>{b.detail}</div> : null}
                         </div>

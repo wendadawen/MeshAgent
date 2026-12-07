@@ -19,7 +19,7 @@ import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
-import { primaryQuotaRemaining, QuotaPopover } from "./QuotaPopover";
+import { QuotaPopover, resolveSessionQuota } from "./QuotaPopover";
 import { SessionInfo } from "./SessionInfo";
 import styles from "./TopBar.module.css";
 
@@ -58,10 +58,13 @@ export function TopBar(props: {
   );
   const dir = sessionDir(session, dataDir);
   const pct = contextPercent(session);
-  const quota = primaryQuotaRemaining(quotas, session.provider);
+  const quota = resolveSessionQuota(quotas, session.provider, session.model);
   const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : "";
+  const quotaDepletedWithAlt = Boolean(quota && quota.remaining === 0 && quota.hasOtherAvailable);
   const quotaTitle = quota
-    ? `${VENDOR_NAME[session.provider]} · ${quota.label} 剩余 ${quota.remaining}%${quotaReset ? `（${quotaReset}）` : ""}`
+    ? quotaDepletedWithAlt
+      ? `${VENDOR_NAME[session.provider]} · ${quota.label} 已用尽（其他模型或厂商仍有可用额度，点击查看）`
+      : `${VENDOR_NAME[session.provider]} · ${quota.label} 剩余 ${quota.remaining}%${quotaReset ? `（${quotaReset}）` : ""}`
     : `${VENDOR_NAME[session.provider]} 实时额度（点击查看全部厂商）`;
   const quotaTone = quota
     ? quota.remaining <= 5
@@ -116,12 +119,18 @@ export function TopBar(props: {
             <>
               <span className={styles.ctxBar}>
                 <ProgressBar
-                  percent={Math.max(0, 100 - quota.remaining)}
+                  percent={quota.remaining}
                   variant="thin"
-                  warnAt={80}
+                  tone="remaining"
+                  warnAt={20}
                 />
               </span>
-              <span>{quota.remaining}%</span>
+              <span className={styles.quotaText}>
+                <span className={styles.quotaLabel}>
+                  {quotaDepletedWithAlt ? "当前" : quota.shortTag}
+                </span>
+                <span>{quota.remaining}%</span>
+              </span>
             </>
           ) : (
             <>
@@ -132,7 +141,11 @@ export function TopBar(props: {
         </button>
         {quotaOpen ? (
           <Popover placement="below-end">
-            <QuotaPopover currentProvider={session.provider} onClose={closeQuota} />
+            <QuotaPopover
+              currentProvider={session.provider}
+              currentModel={session.model}
+              onClose={closeQuota}
+            />
           </Popover>
         ) : null}
       </div>
