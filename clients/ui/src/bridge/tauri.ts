@@ -106,7 +106,8 @@ export function createTauriBridge(): ClientBridge {
     onHostResume: (handler) => registerHostResume(handler),
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
-    notify: (title, body) => (isMobile ? Promise.resolve() : invoke("mesh_notify", { title, body })),
+    notify: (title, body) =>
+      isMobile ? Promise.resolve() : invoke("mesh_notify", { title, body }),
     syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
       invoke("mesh_sync_notify_prefs", {
         done: prefs.done,
