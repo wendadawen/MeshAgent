@@ -3,7 +3,7 @@
 import type { HubNetworkPatch } from "../bridge/interface";
 import type { DirEntryInfo, LinkLevel, ProviderKind } from "../protocol";
 import {
-  applyHubName,
+  applyHubSettingsReply,
   connectHub,
   currentHubEpoch,
   invoke,
@@ -132,13 +132,7 @@ export async function updateHubSettings(patch: {
         await updateHubNetwork(targetHubId, { relayUrl: clean });
       }
       if (!isHubEpoch(epoch)) return true;
-      applyHubName(targetHubId, reply.name);
-      useMesh.setState({
-        idleMinutes: reply.idle_minutes,
-        enabledModels: reply.enabled_models,
-        autoCompact: reply.auto_compact ?? {},
-        relayUrl: reply.relay_url ?? null,
-      });
+      applyHubSettingsReply(targetHubId, reply, false);
       if (patch.relayUrl !== undefined) {
         toast(reply.relay_url ? "中继地址已保存" : "已关闭远程中继", "check");
       }
@@ -264,60 +258,70 @@ export async function refreshProcesses() {
 
 /** 手动启动单个会话的后台 CLI 常驻进程。 */
 export async function wakeSession(sessionId: string) {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "wake_session", session_id: sessionId });
     if (reply.type !== "session") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return;
     toast("后台进程已启动", "check");
     await refreshProcesses();
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 /** 手动休眠单个会话的空闲后台 CLI 常驻进程。 */
 export async function sleepSession(sessionId: string) {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "sleep_session", session_id: sessionId });
     if (reply.type !== "session") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return;
     toast("后台进程已休眠", "check");
     await refreshProcesses();
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 /** 一键休眠当前 Hub 下全部空闲的常驻 CLI 子进程。 */
 export async function sleepIdleSessions() {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "sleep_idle_sessions" });
     if (reply.type !== "slept") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return;
     toast(reply.count > 0 ? `已休眠 ${reply.count} 个空闲进程` : "没有可休眠的空闲进程", "check");
     await refreshProcesses();
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
 export async function createPairingCode(
   level: LinkLevel,
 ): Promise<{ code: string; expiresAt: number } | null> {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "create_pairing_code", level });
     if (reply.type !== "pairing_code") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return null;
     return { code: reply.code, expiresAt: reply.expires_at * 1000 };
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return null;
   }
 }
 
 export async function revokeLink(linkId: string) {
+  const epoch = currentHubEpoch();
   try {
     await invoke({ type: "revoke_link", link_id: linkId });
+    if (!isHubEpoch(epoch)) return;
     toast("已踢下线", "check");
     await refreshLinks();
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 

@@ -19,7 +19,12 @@ let lastTheme: "dark" | "neutral" | null = null;
 
 function loadMermaid(): Promise<MermaidApi> {
   if (!mermaidLoader) {
-    mermaidLoader = import("mermaid").then((mod) => mod.default as unknown as MermaidApi);
+    mermaidLoader = import("mermaid")
+      .then((mod) => mod.default as unknown as MermaidApi)
+      .catch((err) => {
+        mermaidLoader = null;
+        throw err;
+      });
   }
   return mermaidLoader;
 }

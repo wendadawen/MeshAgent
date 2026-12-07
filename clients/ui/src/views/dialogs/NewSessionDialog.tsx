@@ -1,6 +1,6 @@
 // 新建会话：Agent、模型、推理强度、Thinking、Fast、项目目录、权限、子会话编组；默认沿用上一次的选择。
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, Segmented, StatusDot, Switch, Tag } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
@@ -45,6 +45,20 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
     providers.find((p) => p.available)?.kind ??
     last.provider;
   const [provider, setProvider] = useState<ProviderKind>(initialProvider);
+  // 异步拉取 providers 完成后，若当前选中的厂商不可用则自动切到首个可用厂商。
+  useEffect(() => {
+    if (providers.length === 0) return;
+    const cur = providers.find((p) => p.kind === provider);
+    if (cur?.available) return;
+    const fallback =
+      providers.find((p) => p.kind === last.provider && p.available)?.kind ??
+      providers.find((p) => p.available)?.kind;
+    if (fallback && fallback !== provider) {
+      setProvider(fallback);
+      setModelId(null);
+      setThinking(null);
+    }
+  }, [providers, provider, last.provider]);
   const info = providers.find((p) => p.kind === provider) ?? null;
   const visibleModels = useVisibleModels(provider);
   const [modelId, setModelId] = useState<string | null>(last.model);

@@ -23,6 +23,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   const dock = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const jumping = useRef(false);
+  const jumpTimer = useRef(0);
   const lastClientH = useRef(0);
   const lastScrollH = useRef(0);
   const prevFirstSeq = useRef<number | null>(firstSeq);
@@ -95,7 +96,18 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     if (flow.current) onContent.observe(flow.current);
     if (dock.current) onContent.observe(dock.current);
     if (el) onViewport.observe(el);
+    const cancelJump = () => {
+      if (!jumping.current) return;
+      jumping.current = false;
+      window.clearTimeout(jumpTimer.current);
+      jumpTimer.current = 0;
+    };
+    el?.addEventListener("wheel", cancelJump, { passive: true });
+    el?.addEventListener("touchstart", cancelJump, { passive: true });
     return () => {
+      window.clearTimeout(jumpTimer.current);
+      el?.removeEventListener("wheel", cancelJump);
+      el?.removeEventListener("touchstart", cancelJump);
       onContent.disconnect();
       onViewport.disconnect();
     };
@@ -135,6 +147,11 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   const jump = () => {
     stick.current = true;
     jumping.current = true;
+    window.clearTimeout(jumpTimer.current);
+    jumpTimer.current = window.setTimeout(() => {
+      jumping.current = false;
+      jumpTimer.current = 0;
+    }, 900);
     setAway(false);
     setFresh(false);
     scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" });

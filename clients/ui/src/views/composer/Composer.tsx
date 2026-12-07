@@ -36,6 +36,7 @@ import { ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
 
 const MAX_IMAGES = 6;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export function Composer(props: { session: Session }) {
   const { session } = props;
@@ -53,6 +54,8 @@ export function Composer(props: { session: Session }) {
   const [dropping, setDropping] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const modelRef = useRef<HTMLDivElement>(null);
@@ -88,8 +91,8 @@ export function Composer(props: { session: Session }) {
     return true;
   };
 
-  const submit = () => {
-    if (archived) return;
+  const submit = async () => {
+    if (archived || sendingRef.current) return;
     if (busy && !hasInput) {
       void interrupt();
       return;
@@ -97,8 +100,16 @@ export function Composer(props: { session: Session }) {
     if (!hasInput || !connected) return;
     const text = draft.text.trim();
     if (draft.images.length === 0 && runCommand(text)) return;
-    void send(text, draft.images);
-    setDraft(sid, { text: "", images: [] });
+    const images = draft.images;
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      const ok = await send(text, images);
+      if (ok) setDraft(sid, { text: "", images: [] });
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -122,7 +133,7 @@ export function Composer(props: { session: Session }) {
     if (!(sendKey === "mod" ? mod : !e.shiftKey && !mod)) return;
     e.preventDefault();
     const head = queue[0];
-    if (hasInput) submit();
+    if (hasInput) void submit();
     else if (head) void sendQueuedNow(head);
   };
 
@@ -133,12 +144,20 @@ export function Composer(props: { session: Session }) {
       toast(`${model?.label ?? session.model} 不支持图片`, "alert");
       return;
     }
-    if (draft.images.length + images.length > MAX_IMAGES) toast("一次最多 6 张图片", "alert");
+    const valid = images.filter((f) => f.size <= MAX_IMAGE_BYTES);
+    if (valid.length < images.length) {
+      toast("单张图片不能超过 10 MB", "alert");
+    }
+    if (valid.length === 0) return;
+    const currentCount = draftOf(sid).images.length;
+    if (currentCount + valid.length > MAX_IMAGES) toast("一次最多 6 张图片", "alert");
     const read = await Promise.all(
-      images.slice(0, Math.max(0, MAX_IMAGES - draft.images.length)).map(readImage),
+      valid.slice(0, Math.max(0, MAX_IMAGES - currentCount)).map(readImage),
     );
     const added = read.filter((x): x is ImageAttachment => x !== null);
-    setDraft(sid, { ...draftOf(sid), images: [...draftOf(sid).images, ...added] });
+    if (added.length === 0) return;
+    const latest = draftOf(sid);
+    setDraft(sid, { ...latest, images: [...latest.images, ...added].slice(0, MAX_IMAGES) });
   };
 
   const onPaste = (e: ClipboardEvent) => {
@@ -286,10 +305,10 @@ export function Composer(props: { session: Session }) {
           <button
             type="button"
             className={stopMode ? `${styles.send} ${styles.stop}` : styles.send}
-            disabled={archived || !connected || (!stopMode && !hasInput)}
+            disabled={archived || !connected || sending || (!stopMode && !hasInput)}
             title={stopMode ? "打断" : busy ? "加入排队" : "发送"}
             onClick={() => {
-              submit();
+              void submit();
               if (hasKeyboard) input.current?.focus({ preventScroll: true });
             }}
           >

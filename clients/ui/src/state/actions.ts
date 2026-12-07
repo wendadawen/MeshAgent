@@ -16,6 +16,7 @@ import {
   appendLocal,
   foldEvents,
   prependOlderEvents,
+  reconcilePending,
   seedSessionStats,
 } from "./timeline";
 import type { Entry, QueuedMessage, SlashCommand } from "./types";
@@ -101,7 +102,8 @@ export async function ensureLoaded(sessionId: string) {
     if (!isHubEpoch(epoch) || detail.type !== "session_detail") return;
     const buffered = loadingBuffers.get(sessionId) ?? [];
     const base = seedSessionStats(foldEvents(detail.events, EMPTY_TIMELINE), detail.stats);
-    const folded = foldEvents(buffered, base);
+    const reconciled = reconcilePending(base, detail.pending_approvals, detail.pending_questions);
+    const folded = foldEvents(buffered, reconciled);
     let latestQueue = detail.queue;
     for (const env of buffered) {
       if (env.event.type === "queue_updated") latestQueue = env.event.queue;
@@ -264,10 +266,14 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
   }
 }
 
-export function send(text: string, images: ImageAttachment[], steer = false) {
-  return run(async () => {
-    const body = text.trim();
-    if (!body && images.length === 0) return;
+export async function send(
+  text: string,
+  images: ImageAttachment[],
+  steer = false,
+): Promise<boolean> {
+  const body = text.trim();
+  if (!body && images.length === 0) return false;
+  try {
     const sessionId = requireActive();
     await mutate({
       type: "send_message",
@@ -277,7 +283,11 @@ export function send(text: string, images: ImageAttachment[], steer = false) {
       steer,
       idempotency_key: makeIdempotencyKey(),
     });
-  });
+    return true;
+  } catch (err) {
+    reportError(err);
+    return false;
+  }
 }
 
 /** 立即发送一条排队消息：原子从队列移除并作为插话/立即发送，避免双 RPC 断线丢消息。 */
