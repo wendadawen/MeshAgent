@@ -491,8 +491,8 @@ describe("核心页面与状态机运行时防回归", () => {
             kind: "turn",
             id: "t1",
             ts: 1000,
-            finishedAt: 2000,
-            durationMs: 1000,
+            finishedAt: 3000,
+            durationMs: 2000,
             waitMs: 0,
             state: "done",
             error: null,
@@ -522,7 +522,7 @@ describe("核心页面与状态机运行时防回归", () => {
     }
   });
 
-  it("连续工具调用自动聚合折叠（有失败则展开），流式生成按活跃耗时计算 tok/s", () => {
+  it("连续工具调用自动聚合折叠，生成速率按扣除工具耗时后的真实模型耗时计算", () => {
     const tl = foldEvents([
       { seq: 1, ts: 1000, session_id: "s1", event: { type: "turn_started", turn_id: "t1", kind: "chat" } },
       { seq: 2, ts: 1200, session_id: "s1", event: { type: "thinking_delta", text: "分析代码" } },
@@ -579,12 +579,12 @@ describe("核心页面与状态机运行时防回归", () => {
     const turn = tl.entries[0];
     expect(turn?.kind).toBe("turn");
     if (turn?.kind === "turn") {
-      // 工具执行耗时（5s）未计入活跃生成耗时 genMs（1000ms）
+      // 整轮 7100ms 扣除 5200ms 工具执行耗时 => 1900ms 真实模型耗时，50 / 1.9s ≈ 26 tok/s
       expect(turn.genMs).toBe(1000);
       const { container } = render(<TurnView sessionId="s1" turn={turn} isLast />);
       expect(container.textContent).toContain("已执行 2 项操作");
       expect(container.textContent).toContain("读取 ×1 · 终端 ×1");
-      expect(container.textContent).toContain("50 tok/s");
+      expect(container.textContent).toContain("26 tok/s");
       // 默认折叠，点击展开全部工具
       expect(container.textContent).not.toContain("a.ts");
       fireEvent.click(screen.getByRole("button", { name: /已执行 2 项操作/ }));

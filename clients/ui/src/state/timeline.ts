@@ -400,7 +400,8 @@ function withOpenStream(
       ...turn,
       parts: appendText(turn.parts, kind, text, env.seq),
       genMs: turn.genMs + addMs,
-      genEstTokens: turn.genEstTokens + est,
+      // 仅累计与活跃时间间隔对应的估算 token，避免首块/长停顿后的整块突推导致 `genEstTokens / genMs` 虚高。
+      genEstTokens: turn.genEstTokens + (addMs > 0 ? est : 0),
       lastStreamAt: env.ts,
       streamSamples: samples,
     };

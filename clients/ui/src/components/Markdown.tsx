@@ -152,7 +152,13 @@ const SANITIZE_SCHEMA = {
   },
 };
 
-const REMARK: Options["remarkPlugins"] = [remarkCjkEmphasis, remarkGfm, remarkMath, remarkSafeMath];
+// 禁用单波浪线 `~` 删除线，避免中文范围表达（如 `1~3 秒`、`几万~十几万`）被误判为 `<del>` 并破坏加粗配对。
+const REMARK: Options["remarkPlugins"] = [
+  remarkCjkEmphasis,
+  [remarkGfm, { singleTilde: false }],
+  remarkMath,
+  remarkSafeMath,
+];
 const REHYPE: Options["rehypePlugins"] = [
   rehypeRaw,
   [rehypeSanitize, SANITIZE_SCHEMA],

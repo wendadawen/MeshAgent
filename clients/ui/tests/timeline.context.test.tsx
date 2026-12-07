@@ -10,6 +10,12 @@ import {
   prependOlderEvents,
   seedSessionStats,
 } from "../src/state/timeline";
+import {
+  calcFinishedTokRate,
+  calcLiveTokRate,
+  calcTurnLlmMs,
+} from "../src/state/timelineHelpers";
+import type { TurnEntry } from "../src/state/types";
 
 function env(seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000): EventEnvelope {
   return { seq, ts, session_id: "s1", event };
@@ -201,5 +207,94 @@ describe("timeline contextHistory & cross-page stitching", () => {
     expect(afterLive.turnCount).toBe(33);
     expect(afterLive.totalUsage.input_tokens).toBe(3_650_000);
     expect(afterLive.contextHistory).toHaveLength(4);
+  });
+
+  it("tok/s 速率按扣除工具执行后的真实模型耗时同口径计算，不因 genMs 偏短或单块突推虚高", () => {
+    const baseTurn: TurnEntry = {
+      kind: "turn",
+      key: "t1",
+      ts: 1_000_000,
+      parts: [
+        // 工具 1 含 30s 人工审批等待（服务端 durationMs 已扣除该等待，不能二次扣除）
+        {
+          kind: "tool",
+          id: "tool-1",
+          name: "run",
+          input: "cargo test",
+          output: "ok",
+          ok: true,
+          startedAt: 1_010_000,
+          durationMs: 35_000,
+        },
+        {
+          kind: "approval",
+          id: "ap-1",
+          ts: 1_011_000,
+          tool: "run",
+          command: "cargo test",
+          reason: null,
+          decision: "allow_once",
+          by: "local",
+          resolvedAt: 1_041_000,
+          cancelled: false,
+        },
+        // 并行工具 2 与工具 1 重叠 2s，只额外贡献 5s 执行时间
+        {
+          kind: "tool",
+          id: "tool-2",
+          name: "read",
+          input: "a.rs",
+          output: "ok",
+          ok: true,
+          startedAt: 1_043_000,
+          durationMs: 7_000,
+        },
+      ],
+      state: "done",
+      error: null,
+      finishedAt: 1_140_000,
+      durationMs: 110_000,
+      waitMs: 30_000,
+      provider: "agy",
+      model: "gemini-4-neon",
+      usage: {
+        input_tokens: 50_000,
+        output_tokens: 7_000,
+        total_tokens: 57_000,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+      },
+      retry: null,
+      compactFrom: null,
+      // 模拟最后只流式吐了 0.5s 正文：旧算法会算出 7000/0.5 = 14000 tok/s
+      genMs: 500,
+      genEstTokens: 50,
+      lastStreamAt: null,
+      streamSamples: [],
+    };
+    // 工具总区间 [1010s, 1050s]=40s，减与审批重叠的 30s => 纯工具执行 10s => 模型耗时 100s => 70 tok/s
+    expect(calcTurnLlmMs(baseTurn)).toBe(100_000);
+    const finished = calcFinishedTokRate(baseTurn);
+    expect(finished?.estimated).toBe(false);
+    expect(finished?.rate).toBeCloseTo(70, 1);
+
+    // 实时流式速率：仅单块大段推送不显示虚高速率；多块流式剔除起点突推后准确计算
+    const burstOnly: TurnEntry = {
+      ...baseTurn,
+      state: "live",
+      streamSamples: [{ ts: 2_000_000, tokens: 1500 }],
+    };
+    expect(calcLiveTokRate(burstOnly, 2_000_100)).toBeNull();
+
+    const steadyStream: TurnEntry = {
+      ...baseTurn,
+      state: "live",
+      streamSamples: [
+        { ts: 2_000_000, tokens: 800 },
+        { ts: 2_000_500, tokens: 40 },
+        { ts: 2_001_000, tokens: 40 },
+      ],
+    };
+    expect(calcLiveTokRate(steadyStream, 2_001_000)).toBeCloseTo(80, 1);
   });
 });
