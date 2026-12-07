@@ -1,10 +1,12 @@
 // 侧栏会话行：外层纯布局容器，展开按钮、主选择按钮与右侧操作按钮彼此平行无嵌套。
 
+import { useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
+import { MenuItem, Popover } from "../../components/overlays";
 import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../state/format";
 import type { Session } from "../../state/types";
-import { useNow } from "../hooks";
+import { useDismiss, useNow } from "../hooks";
 import styles from "./Sidebar.module.css";
 
 /** 左侧状态点仅反映会话对话状态，不再混入后台热进程存活呼吸灯以免产生“仍在运行”的误解。 */
@@ -22,6 +24,13 @@ export function toneOf(session: Session, unread: boolean): DotTone {
   }
 }
 
+const TONE_TITLE: Partial<Record<DotTone, string>> = {
+  running: "执行中",
+  unread: "已完成（未读）",
+  waiting: "等待审批或回答",
+  error: "执行失败",
+};
+
 export function SessionRow(props: {
   session: Session;
   active: boolean;
@@ -35,6 +44,10 @@ export function SessionRow(props: {
   onArchive: () => void;
 }) {
   const { session, kids } = props;
+  const tone = toneOf(session, props.unread);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const moreRef = useRef<HTMLSpanElement>(null);
+  useDismiss(moreRef, menuOpen, () => setMenuOpen(false));
   const running = session.status === "running" && props.runStartedAt !== null;
   const now = useNow(running ? 1000 : 30_000);
   const time = running ? (
@@ -63,7 +76,7 @@ export function SessionRow(props: {
         </button>
       ) : null}
       <button type="button" className={styles.rowMain} onClick={props.onSelect}>
-        <StatusDot tone={toneOf(session, props.unread)} />
+        <StatusDot tone={tone} title={TONE_TITLE[tone]} />
         <span className={styles.title}>{titleOf(session)}</span>
         <span className={styles.meta}>
           {kids && kids.total > 0 ? (
@@ -92,26 +105,60 @@ export function SessionRow(props: {
         </span>
       </button>
       {props.kid ? null : (
-        <span className={styles.acts}>
-          {session.archived ? null : (
+        <>
+          <span className={styles.acts}>
+            {session.archived ? null : (
+              <IconButton
+                size="row"
+                active={props.pinned}
+                className={props.pinned ? styles.pinOn : undefined}
+                title={props.pinned ? "取消置顶" : "置顶"}
+                onClick={props.onPin}
+              >
+                <Icon name="pin" size={14} />
+              </IconButton>
+            )}
             <IconButton
               size="row"
-              active={props.pinned}
-              className={props.pinned ? styles.pinOn : undefined}
-              title={props.pinned ? "取消置顶" : "置顶"}
-              onClick={props.onPin}
+              title={session.archived ? "恢复" : "归档"}
+              onClick={props.onArchive}
             >
-              <Icon name="pin" size={14} />
+              <Icon name={session.archived ? "restore" : "archive"} size={14} />
             </IconButton>
-          )}
-          <IconButton
-            size="row"
-            title={session.archived ? "恢复" : "归档"}
-            onClick={props.onArchive}
-          >
-            <Icon name={session.archived ? "restore" : "archive"} size={14} />
-          </IconButton>
-        </span>
+          </span>
+          <span ref={moreRef} className={styles.moreWrap}>
+            <IconButton
+              size="row"
+              active={menuOpen}
+              title="更多操作"
+              onClick={() => setMenuOpen((v) => !v)}
+            >
+              <Icon name="more" size={14} />
+            </IconButton>
+            {menuOpen ? (
+              <Popover placement="below-end">
+                {session.archived ? null : (
+                  <MenuItem
+                    icon="pin"
+                    label={props.pinned ? "取消置顶" : "置顶"}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      props.onPin();
+                    }}
+                  />
+                )}
+                <MenuItem
+                  icon={session.archived ? "restore" : "archive"}
+                  label={session.archived ? "恢复" : "归档"}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    props.onArchive();
+                  }}
+                />
+              </Popover>
+            ) : null}
+          </span>
+        </>
       )}
     </div>
   );

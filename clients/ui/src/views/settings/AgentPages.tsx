@@ -58,8 +58,20 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
   const enabledMap = useMesh((s) => s.enabledModels);
   const currentLink = useMesh((s) => s.currentLink);
   const connection = useMesh((s) => s.connection);
-  const canEdit = connection.state === "connected" && currentLink?.level === "admin";
+  const online = connection.state === "connected";
+  const canEdit = online && currentLink?.level === "admin";
   const [query, setQuery] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+
+  const handleRefresh = async () => {
+    if (!online || refreshing) return;
+    setRefreshing(true);
+    try {
+      await refreshProviders();
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const allIds = useMemo(() => provider?.models.map((m) => m.id) ?? [], [provider]);
   if (!provider) return null;
@@ -87,24 +99,30 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
       <Group
         title={`模型显示（${enabledCount}/${provider.models.length}）`}
         extra={
-          provider.models.length > 0 ? (
-            <>
-              <Button
-                size="xs"
-                disabled={!canEdit || custom === undefined}
-                onClick={() => void setProviderEnabledModels(provider.kind, null)}
-              >
-                全选
-              </Button>
-              <Button
-                size="xs"
-                disabled={!canEdit || enabledCount === 0}
-                onClick={() => void setProviderEnabledModels(provider.kind, [])}
-              >
-                清空
-              </Button>
-            </>
-          ) : null
+          <>
+            <Button size="xs" disabled={!online || refreshing} onClick={() => void handleRefresh()}>
+              <Icon name="refresh" size={12} />
+              {refreshing ? "刷新中…" : "刷新"}
+            </Button>
+            {provider.models.length > 0 ? (
+              <>
+                <Button
+                  size="xs"
+                  disabled={!canEdit || custom === undefined}
+                  onClick={() => void setProviderEnabledModels(provider.kind, null)}
+                >
+                  全选
+                </Button>
+                <Button
+                  size="xs"
+                  disabled={!canEdit || enabledCount === 0}
+                  onClick={() => void setProviderEnabledModels(provider.kind, [])}
+                >
+                  清空
+                </Button>
+              </>
+            ) : null}
+          </>
         }
       />
       <Card>
@@ -166,12 +184,8 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
           <Value>{provider.available ? version(provider.version) : "—"}</Value>
         </Row>
         <Row label="状态检测">
-          <Button
-            size="xs"
-            disabled={connection.state !== "connected"}
-            onClick={() => void refreshProviders()}
-          >
-            重新检测
+          <Button size="xs" disabled={!online || refreshing} onClick={() => void handleRefresh()}>
+            {refreshing ? "检测中…" : "重新检测"}
           </Button>
         </Row>
       </Card>

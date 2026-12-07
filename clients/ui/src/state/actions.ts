@@ -243,7 +243,6 @@ export async function setSessionRoster(sessionId: string, roster: SessionRoster)
     useMesh.setState((s) => ({
       sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
     }));
-    toast(roster.rows.length > 0 ? "子会话编组已保存" : "已清空子会话编组");
     return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -387,6 +386,10 @@ export function rename(sessionId: string, title: string) {
 
 export function archive(sessionId: string, archived: boolean) {
   return run(() => mutate({ type: "archive_session", session_id: sessionId, archived }));
+}
+
+export function pin(sessionId: string, pinned: boolean) {
+  return run(() => mutate({ type: "pin_session", session_id: sessionId, pinned }));
 }
 
 export function compact() {

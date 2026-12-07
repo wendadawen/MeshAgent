@@ -6,6 +6,7 @@ import {
   type InputHTMLAttributes,
   type ReactNode,
 } from "react";
+import { Icon } from "./Icon";
 import styles from "./controls.module.css";
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
@@ -139,12 +140,40 @@ export function PhaseTag(props: { phase: number }) {
 export type DotTone =
   "idle" | "running" | "waiting" | "unread" | "error" | "online" | "relay" | "warn" | "offline";
 
+/** 会话与连接状态指示器：运行中用蓝色旋转环、已完成未读用绿色对勾，与静态圆点彻底区隔。 */
 export function StatusDot(props: { tone: DotTone; large?: boolean; title?: string }) {
+  if (props.tone === "running") {
+    return (
+      <span
+        data-tone="running"
+        className={cx(styles.dotSlot, styles.dotRunning, props.large && styles.dotSlotLarge)}
+        title={props.title}
+      >
+        <Icon name="spin" size={props.large ? 14 : 12} spin />
+      </span>
+    );
+  }
+  if (props.tone === "unread") {
+    return (
+      <span
+        data-tone="unread"
+        className={cx(styles.dotSlot, styles.dotUnread, props.large && styles.dotSlotLarge)}
+        title={props.title}
+      >
+        <Icon name="check" size={props.large ? 14 : 12} />
+      </span>
+    );
+  }
   return (
     <span
-      className={cx(styles.dot, styles[`dot-${props.tone}`], props.large && styles.dotLarge)}
+      data-tone={props.tone}
+      className={cx(styles.dotSlot, props.large && styles.dotSlotLarge)}
       title={props.title}
-    />
+    >
+      <span
+        className={cx(styles.dot, styles[`dot-${props.tone}`], props.large && styles.dotLarge)}
+      />
+    </span>
   );
 }
 

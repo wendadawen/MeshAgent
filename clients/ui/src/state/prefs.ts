@@ -1,4 +1,4 @@
-// 只存在本 Link 的偏好（持久化到本地）：主题、字号、发送键、可拖动尺寸、置顶与上次新建会话的选择。
+// 只存在本 Link 的偏好（持久化到本地）：主题、字号、发送键、可拖动尺寸与上次新建会话的选择。
 
 import { useEffect } from "react";
 import { create } from "zustand";
@@ -32,16 +32,14 @@ interface Prefs {
   sideWidth: number;
   panelWidth: number;
   inputMin: number;
-  pinned: string[];
   /** 上次选中的 Hub 编号（重启后自动回到该 Hub）。 */
   lastHubId: string | null;
   notify: NotifyPrefs;
   last: LastChoice;
   /** 按 Hub 隔离的「上次新建会话选择」，防止多台电脑间目录与账号串台。 */
   lastByHub: Record<string, LastChoice>;
-  set: (patch: Partial<Omit<Prefs, "set" | "setNotify" | "togglePin" | "setLastForHub">>) => void;
+  set: (patch: Partial<Omit<Prefs, "set" | "setNotify" | "setLastForHub">>) => void;
   setNotify: (patch: Partial<NotifyPrefs>) => void;
-  togglePin: (sessionId: string) => void;
   setLastForHub: (hubId: string | null, next: LastChoice) => void;
 }
 
@@ -104,9 +102,6 @@ function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
       lastByHub[id] = mergeChoice(item, DEFAULT_LAST);
     }
   }
-  const pinned = Array.isArray(raw.pinned)
-    ? raw.pinned.filter((x): x is string => typeof x === "string")
-    : current.pinned;
   return {
     ...current,
     theme: raw.theme === "light" || raw.theme === "dark" ? raw.theme : "system",
@@ -128,7 +123,6 @@ function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
         ? raw.inputMin
         : current.inputMin,
     lastHubId: typeof raw.lastHubId === "string" ? raw.lastHubId : null,
-    pinned,
     notify,
     last,
     lastByHub,
@@ -144,19 +138,12 @@ export const usePrefs = create<Prefs>()(
       sideWidth: SIZE.side.def,
       panelWidth: SIZE.panel.def,
       inputMin: 0,
-      pinned: [],
       lastHubId: null,
       notify: { ...DEFAULT_NOTIFY },
       last: { ...DEFAULT_LAST },
       lastByHub: {},
       set: (patch) => set(patch),
       setNotify: (patch) => set((s) => ({ notify: { ...s.notify, ...patch } })),
-      togglePin: (sessionId) =>
-        set((s) => ({
-          pinned: s.pinned.includes(sessionId)
-            ? s.pinned.filter((id) => id !== sessionId)
-            : [sessionId, ...s.pinned],
-        })),
       setLastForHub: (hubId, next) =>
         set((s) => ({
           last: next,

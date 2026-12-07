@@ -378,13 +378,17 @@
   gap: 1px;
 }
 
-@media (hover: hover) and (pointer: fine) {
+.moreWrap {
+  position: relative;
+  display: none;
+  flex: none;
+}
+
+@media (min-width: 960px) and (hover: hover) and (pointer: fine) {
   .row:not(.kid):hover .meta {
     display: none;
   }
-}
 
-@media (hover: hover) and (pointer: fine) {
   .row:not(.kid):hover .acts {
     display: flex;
   }
@@ -488,12 +492,8 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .row:not(.kid) .time {
-    display: none;
-  }
-
-  .row:not(.kid) .acts {
-    display: flex;
+  .row:not(.kid) .moreWrap {
+    display: inline-flex;
   }
 
   .groupAdd {

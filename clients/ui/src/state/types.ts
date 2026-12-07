@@ -186,8 +186,9 @@ export interface Draft {
 }
 
 export type ToastIcon = "check" | "copy" | "alert" | "monitor";
+export type ToastTone = "info" | "error";
 
-/** 值得提醒用户的会话动静；由连接层弹系统通知与应用内提示。 */
+/** 值得提醒用户的会话动静；由连接层按偏好经系统通知与提示音分发。 */
 export interface Alert {
   title: string;
   kind: "done" | "failed" | "approval" | "question";
@@ -200,6 +201,7 @@ export interface Toast {
   id: number;
   text: string;
   icon: ToastIcon;
+  tone: ToastTone;
   /** 原始说明（错误提示可展开查看），没有时为空。 */
   detail: string;
 }

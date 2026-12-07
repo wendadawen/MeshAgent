@@ -190,6 +190,8 @@ pub enum Command {
     RenameSession { session_id: String, title: String },
     /// 归档或取消归档会话。
     ArchiveSession { session_id: String, archived: bool },
+    /// 置顶或取消置顶顶层会话（在 Hub 持久化并实时同步至全部已连接端）。
+    PinSession { session_id: String, pinned: bool },
     /// 触发上下文压缩（`/compact`）。
     CompactSession { session_id: String },
     /// 清空当前会话上下文并重置底层续聊状态（`/clear`，历史记录仍在 SQLite 保留）。

@@ -447,3 +447,68 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() -> Result<(), String>
+{
+    let Harness { manager, dir, .. } = harness().await?;
+    let mut rx = manager.subscribe();
+    let session = manager
+        .create_session(mock_params(
+            Some(dir.to_string_lossy().into_owned()),
+            Some("置顶测试".into()),
+            Some(PermissionMode::Auto),
+        ))
+        .await
+        .map_err(|err| err.to_string())?;
+    let initial_updated_at = session.updated_at;
+
+    let pinned = manager
+        .pin_session(&session.id, true)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(pinned.pinned_at.is_some());
+    assert_eq!(pinned.updated_at, initial_updated_at);
+    wait_event(&mut rx, |event| {
+        matches!(event, Event::SessionUpdated { session: s } if s.id == session.id && s.pinned_at.is_some())
+    })
+    .await?;
+
+    // 幂等重复置顶保留原时间戳，不修改 updated_at
+    let pinned_again = manager
+        .pin_session(&session.id, true)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(pinned_again.pinned_at, pinned.pinned_at);
+    assert_eq!(pinned_again.updated_at, initial_updated_at);
+
+    // 归档自动取消置顶，且归档会话禁止置顶
+    let archived = manager
+        .archive_session(&session.id, true)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(archived.archived);
+    assert!(archived.pinned_at.is_none());
+    assert!(manager.pin_session(&session.id, true).await.is_err());
+
+    // 恢复归档后可再次置顶并取消置顶
+    let restored = manager
+        .archive_session(&session.id, false)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(!restored.archived);
+    let repinned = manager
+        .pin_session(&session.id, true)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(repinned.pinned_at.is_some());
+    let unpinned = manager
+        .pin_session(&session.id, false)
+        .await
+        .map_err(|err| err.to_string())?;
+    assert!(unpinned.pinned_at.is_none());
+
+    manager.shutdown_all().await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

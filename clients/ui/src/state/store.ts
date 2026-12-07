@@ -21,6 +21,7 @@ import type {
   Timeline,
   Toast,
   ToastIcon,
+  ToastTone,
 } from "./types";
 
 export interface MeshState {
@@ -114,16 +115,24 @@ export const useMesh = create<MeshState>()(() => ({
 }));
 
 const TOAST_MS = 2000;
+const ERROR_TOAST_MS = 4000;
 const TOAST_MAX = 3;
 let toastSeq = 0;
 
-/** 弹出提示；带原始说明的提示可展开查看，且不自动消失，需手动关闭。 */
-export function toast(text: string, icon: ToastIcon = "check", detail = "") {
+/** 弹出提示；错误与轻回执在语义和视觉上分离，带原始说明的错误不自动消失需手动关闭。 */
+export function toast(
+  text: string,
+  icon: ToastIcon = "check",
+  detail = "",
+  tone: ToastTone = "info",
+) {
   const id = (toastSeq += 1);
   useMesh.setState((s) => ({
-    toasts: [...s.toasts, { id, text, icon, detail }].slice(-TOAST_MAX),
+    toasts: [...s.toasts, { id, text, icon, tone, detail }].slice(-TOAST_MAX),
   }));
-  if (!detail) window.setTimeout(() => dismissToast(id), TOAST_MS);
+  if (!detail) {
+    window.setTimeout(() => dismissToast(id), tone === "error" ? ERROR_TOAST_MS : TOAST_MS);
+  }
 }
 
 export function dismissToast(id: number) {

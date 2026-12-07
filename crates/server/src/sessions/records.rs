@@ -95,6 +95,7 @@ impl SessionManager {
             roster_row_id: None,
             roster,
             archived: false,
+            pinned_at: None,
             context_used: None,
             context_limit: 0,
             process_alive: false,
@@ -300,13 +301,21 @@ impl SessionManager {
         let live = self.lives.lock().await.get(session_id).cloned();
         let Some(live) = live else {
             return self
-                .mutate(session_id, move |session| session.archived = archived)
+                .mutate(session_id, move |session| {
+                    session.archived = archived;
+                    if archived {
+                        session.pinned_at = None;
+                    }
+                })
                 .await;
         };
         let _action = live.action.lock().await;
         let session = {
             let mut state = live.inner.lock().await;
             state.session.archived = archived;
+            if archived {
+                state.session.pinned_at = None;
+            }
             state.session.updated_at = now_ms();
             state.session.clone()
         };
@@ -328,6 +337,43 @@ impl SessionManager {
             }
             return Ok(snapshot.1);
         }
+        Ok(session)
+    }
+
+    /// 置顶或取消置顶顶层未归档会话；不修改 `updated_at`，保持相对活跃时间真实准确。
+    pub async fn pin_session(
+        &self,
+        session_id: &str,
+        pinned: bool,
+    ) -> Result<Session, SessionError> {
+        let apply = |session: &mut Session| -> Result<(), SessionError> {
+            if session.parent_id.is_some() {
+                return Err(SessionError::InvalidInput("子会话不支持置顶".into()));
+            }
+            if session.archived {
+                return Err(SessionError::Archived);
+            }
+            session.pinned_at = pinned.then(|| session.pinned_at.unwrap_or_else(now_ms));
+            Ok(())
+        };
+        let live = self.lives.lock().await.get(session_id).cloned();
+        let session = if let Some(live) = live {
+            let _action = live.action.lock().await;
+            let session = {
+                let mut state = live.inner.lock().await;
+                apply(&mut state.session)?;
+                state.session.clone()
+            };
+            engine::persist(&self.engine, &session).await?;
+            engine::publish_session(&self.engine, &session).await?;
+            session
+        } else {
+            let mut session = self.stored_session(session_id).await?;
+            apply(&mut session)?;
+            engine::persist(&self.engine, &session).await?;
+            engine::publish_session(&self.engine, &session).await?;
+            session
+        };
         Ok(session)
     }
 

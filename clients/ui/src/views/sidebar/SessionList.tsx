@@ -3,9 +3,8 @@
 import { useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
-import { archive, selectSession } from "../../state/actions";
+import { archive, pin, selectSession } from "../../state/actions";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
-import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { openDialog } from "../../state/ui";
@@ -44,8 +43,6 @@ export function SessionList(props: { query: string; narrow: boolean }) {
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const unread = useMesh((s) => s.unread);
   const runStartedAt = useMesh((s) => s.runStartedAt);
-  const pinned = usePrefs((s) => s.pinned);
-  const togglePin = usePrefs((s) => s.togglePin);
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [kidsClosed, setKidsClosed] = useState<Record<string, boolean>>({});
@@ -59,10 +56,10 @@ export function SessionList(props: { query: string; narrow: boolean }) {
     const rowProps = {
       active: !props.narrow && s.id === activeId,
       unread: Boolean(unread[s.id]),
-      pinned: pinned.includes(s.id),
+      pinned: s.pinned_at !== null,
       runStartedAt: runStartedAt[s.id] ?? null,
       onSelect: () => selectSession(s.id),
-      onPin: () => togglePin(s.id),
+      onPin: () => void pin(s.id, s.pinned_at === null),
       onArchive: () => void archive(s.id, !s.archived),
     };
     return (
@@ -114,8 +111,10 @@ export function SessionList(props: { query: string; narrow: boolean }) {
   }
 
   const top = sessions.filter((s) => !s.parent_id && !s.archived);
-  const pins = top.filter((s) => pinned.includes(s.id));
-  const groups = groupByDir(top.filter((s) => !pinned.includes(s.id)));
+  const pins = top
+    .filter((s) => s.pinned_at !== null)
+    .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));
+  const groups = groupByDir(top.filter((s) => s.pinned_at === null));
   if (top.length === 0) return <div className={styles.empty}>暂无会话</div>;
 
   return (

@@ -403,6 +403,12 @@ pub(crate) async fn dispatch(
             Ok(session) => ok(Reply::Session(Box::new(session))),
             Err(error) => fail(error),
         },
+        Command::PinSession { session_id, pinned } => {
+            match state.sessions.pin_session(&session_id, pinned).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
         Command::CompactSession { session_id } => {
             match state.sessions.compact_session(&session_id).await {
                 Ok(()) => ok(Reply::Ok),

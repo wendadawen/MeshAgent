@@ -168,6 +168,10 @@ pub struct Session {
     #[serde(default)]
     pub roster: SessionRoster,
     pub archived: bool,
+    /// 会话置顶时间戳（毫秒）；非空表示已置顶，并按此值倒序排列实现跨端同步置顶。
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub pinned_at: Option<i64>,
     /// 当前上下文已使用 token 数（若厂商上报）。
     #[ts(type = "number | null")]
     pub context_used: Option<u64>,

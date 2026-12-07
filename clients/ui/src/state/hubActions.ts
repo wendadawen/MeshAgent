@@ -40,7 +40,6 @@ export async function stopHub() {
 export async function upgradeLocalHub() {
   try {
     await restartLocalHub();
-    toast("本机 Hub 已重启换新", "check");
   } catch (err) {
     reportError(err);
   }
@@ -49,8 +48,7 @@ export async function upgradeLocalHub() {
 /** 用配对码添加 Hub，成功返回 true。连不上新 Hub 时横幅不会体现，所以连接类错误也要提示。 */
 export async function addHub(code: string): Promise<boolean> {
   try {
-    const hub = await pairHub(code.trim());
-    toast(`已添加 ${hub.name}`, "check");
+    await pairHub(code.trim());
     return true;
   } catch (err) {
     alertError(err);
@@ -61,7 +59,6 @@ export async function addHub(code: string): Promise<boolean> {
 export async function forgetHub(hubId: string) {
   try {
     await removeHub(hubId);
-    toast("已移除", "check");
   } catch (err) {
     reportError(err);
   }
@@ -133,12 +130,6 @@ export async function updateHubSettings(patch: {
       }
       if (!isHubEpoch(epoch)) return true;
       applyHubSettingsReply(targetHubId, reply, false);
-      if (patch.relayUrl !== undefined) {
-        toast(reply.relay_url ? "中继地址已保存" : "已关闭远程中继", "check");
-      }
-      if (patch.autoCompact !== undefined) {
-        toast("自动压缩策略已保存，空闲会话自动生效", "check");
-      }
       return true;
     }
     return false;
@@ -225,7 +216,6 @@ export async function refreshProviders() {
     const reply = await invoke({ type: "list_providers", force_refresh: true });
     if (isHubEpoch(epoch) && reply.type === "providers") {
       useMesh.setState({ providers: reply.providers });
-      toast("检测完成", "check");
     }
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -263,7 +253,6 @@ export async function wakeSession(sessionId: string) {
     const reply = await invoke({ type: "wake_session", session_id: sessionId });
     if (reply.type !== "session") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return;
-    toast("后台进程已启动", "check");
     await refreshProcesses();
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -277,7 +266,6 @@ export async function sleepSession(sessionId: string) {
     const reply = await invoke({ type: "sleep_session", session_id: sessionId });
     if (reply.type !== "session") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return;
-    toast("后台进程已休眠", "check");
     await refreshProcesses();
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -318,7 +306,6 @@ export async function revokeLink(linkId: string) {
   try {
     await invoke({ type: "revoke_link", link_id: linkId });
     if (!isHubEpoch(epoch)) return;
-    toast("已踢下线", "check");
     await refreshLinks();
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -343,7 +330,6 @@ export async function updateLinkLevel(linkId: string, level: LinkLevel) {
         });
       }
     }
-    toast("权限已更新", "check");
     if (stillAdmin) await refreshLinks();
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -436,7 +422,6 @@ export async function saveExternalMcp(server: ExternalMcpServer): Promise<boolea
     if (reply.type !== "external_mcps") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return false;
     useMesh.setState({ externalMcps: reply.servers });
-    toast(`已保存外部 MCP「${server.name}」`);
     return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -452,7 +437,6 @@ export async function deleteExternalMcp(name: string): Promise<boolean> {
     if (reply.type !== "external_mcps") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return false;
     useMesh.setState({ externalMcps: reply.servers });
-    toast(`已删除外部 MCP「${name}」`);
     return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
