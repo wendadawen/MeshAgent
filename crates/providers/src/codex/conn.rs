@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mesh_protocol::{
-    ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage,
-};
+use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
@@ -16,9 +14,9 @@ use uuid::Uuid;
 
 use crate::codex::map::{
     ApprovalStyle, SANDBOX_MODE, approval_cancel_reply, approval_policy, approval_reply,
-    map_notification, parse_approval_request, parse_turn_completed, parse_turn_usage,
-    parse_user_question,
+    map_notification, parse_approval_request, parse_turn_completed, parse_user_question,
 };
+use crate::codex::usage::CodexUsageTracker;
 use crate::process::utf8_path;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::NdjsonChannel;
@@ -60,7 +58,7 @@ pub(super) struct CodexState {
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub questions: Mutex<HashMap<String, PendingQuestion>>,
     pub active_turn_id: Mutex<Option<String>>,
-    pub last_usage: Mutex<Option<TurnUsage>>,
+    pub usage_tracker: Mutex<CodexUsageTracker>,
     pub turn_active: AtomicBool,
     /// 是否正在执行显式手动压缩（`/compact`），防止正常轮次中的自动压缩 `thread/compacted` 误截断对话。
     pub compacting: AtomicBool,
@@ -133,6 +131,7 @@ impl CodexState {
             }
             *guard = Some(Arc::clone(&live));
         }
+        self.usage_tracker.lock().await.reset_thread();
 
         if let Some(reason) = reset_reason {
             let _ = self.events.send(DriverEvent::SessionReset { reason });
@@ -164,7 +163,7 @@ impl CodexState {
         }
         self.compacting.store(false, Ordering::SeqCst);
         *self.active_turn_id.lock().await = None;
-        let usage = self.last_usage.lock().await.take();
+        let usage = self.usage_tracker.lock().await.finish_turn();
         self.cancel_pending_requests().await;
         let _ = self.events.send(DriverEvent::TurnFinished {
             ok,
@@ -296,12 +295,13 @@ async fn pump_inbound(
         match msg {
             RpcInbound::Notification { method, params } => {
                 if !state.turn_active.load(Ordering::SeqCst) {
+                    if method == "thread/tokenUsage/updated" {
+                        state.usage_tracker.lock().await.observe_idle(&params);
+                    }
                     continue;
                 }
-                if method == "thread/tokenUsage/updated"
-                    && let Some(usage) = parse_turn_usage(&params)
-                {
-                    *state.last_usage.lock().await = Some(usage);
+                if method == "thread/tokenUsage/updated" {
+                    state.usage_tracker.lock().await.observe_turn(&params);
                 }
                 if method == "turn/completed" {
                     let (ok, interrupted, err) = parse_turn_completed(&params);
