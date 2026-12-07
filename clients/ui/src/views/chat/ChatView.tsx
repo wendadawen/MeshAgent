@@ -57,15 +57,14 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     );
   }
   return (
-    <section className={styles.chat}>
+    <section key={session.id} className={styles.chat}>
       <TopBar
-        key={session.id}
         session={session}
         narrow={props.narrow}
         collapsed={props.collapsed}
         onExpand={props.onExpand}
       />
-      <ChatScroll key={session.id} session={session} />
+      <ChatScroll session={session} />
     </section>
   );
 }

@@ -72,7 +72,7 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
       </div>
 
       <div className={styles.list}>
-        <SessionList query={query} />
+        <SessionList query={query} narrow={props.narrow} />
       </div>
 
       {archived.length > 0 && !query.trim() ? (
@@ -87,7 +87,7 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
                 <SessionRow
                   key={s.id}
                   session={s}
-                  active={s.id === activeId}
+                  active={!props.narrow && s.id === activeId}
                   unread={false}
                   pinned={false}
                   runStartedAt={null}
