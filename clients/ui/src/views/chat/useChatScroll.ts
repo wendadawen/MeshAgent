@@ -1,13 +1,15 @@
-// 对话滚动控制器：统一管理贴底锚点、软键盘视口缩放、向前翻页位置补偿与新消息胶囊提示。
+// 对话滚动控制器：统一管理贴底锚点、软键盘视口缩放、向前翻页 DOM 节点锚点补偿与新消息胶囊提示。
 //
 // 核心不变量：
-// 1. 贴底状态仅由用户真实滚动改变，软键盘升降或旋转导致的视口高度变化绝不改写贴底意图；
-// 2. 顶部插入更早历史只改变 firstSeq，同步按高度增量补偿 scrollTop，绝不误触发「新消息」；
-// 3. 只有尾部 lastSeq 增长且用户不在底部时，才点亮「新消息」胶囊。
+// 1. `.scroll` 关闭 `overflow-anchor: none`，`.flow` 建立 `position: relative` 独立坐标系，避免原生锚点双倍回弹与 offsetParent 逃逸；
+// 2. 向前翻页前记录可视锚点节点的 `offsetTop`（单条目跨页缝合时同时记录底边），精确区分「命中锚点位移为 0」与「锚点缺失」；
+// 3. 自动补拉阈值严格大于 `NEAR_BOTTOM`，彻底消除 `(clientHeight + 40, clientHeight + 90)` 永久翻页死区；
+// 4. 仅当尾部 `lastSeq` 增长且用户不在底部时点亮「新消息」胶囊。
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const NEAR_BOTTOM = 90;
+const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
 const SHOW_JUMP = 400;
 const TOP_LOAD_THRESHOLD = 180;
 
@@ -15,6 +17,23 @@ export interface TopLoadOptions {
   hasMore: boolean;
   loadingMore: boolean;
   onLoadEarlier: () => void;
+}
+
+interface PrependAnchor {
+  key: string | null;
+  offsetTop: number;
+  offsetBottom: number;
+  singleEntry: boolean;
+  scrollHeight: number;
+}
+
+function findAnchorNode(flowEl: HTMLDivElement, key: string): HTMLElement | null {
+  for (const child of Array.from(flowEl.children)) {
+    if (child instanceof HTMLElement && child.dataset.entryKey === key) {
+      return child;
+    }
+  }
+  return null;
 }
 
 export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?: TopLoadOptions) {
@@ -26,33 +45,114 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   const jumpTimer = useRef(0);
   const lastClientH = useRef(0);
   const lastScrollH = useRef(0);
+  const lastScrollTop = useRef(0);
+  const suppressTopLoad = useRef(false);
+  const pendingAnchor = useRef<PrependAnchor | null>(null);
   const prevFirstSeq = useRef<number | null>(firstSeq);
   const prevLastSeq = useRef(lastSeq);
+  const prevLoadingMore = useRef(Boolean(topLoad?.loadingMore));
   const topLoadRef = useRef<TopLoadOptions | undefined>(topLoad);
   topLoadRef.current = topLoad;
   const [away, setAway] = useState(false);
   const [fresh, setFresh] = useState(false);
 
-  // 向前翻页插入更早历史时，按 scrollHeight 增量同步补偿 scrollTop，保持当前阅读位置纹丝不动。
+  const captureAnchor = () => {
+    const el = scroll.current;
+    const flowEl = flow.current;
+    if (!el) return;
+    let key: string | null = null;
+    let offsetTop = 0;
+    let offsetBottom = 0;
+    let singleEntry = false;
+    if (flowEl) {
+      const items = Array.from(flowEl.children).filter(
+        (c): c is HTMLElement => c instanceof HTMLElement && Boolean(c.dataset.entryKey),
+      );
+      singleEntry = items.length === 1;
+      const scrollTop = el.scrollTop;
+      // 优先选择当前视口内首个可见且非首条（避免首条跨页缝合换 key）的条目作为稳定 DOM 锚点。
+      const picked =
+        items.find((node, idx) => idx > 0 && node.offsetTop + node.offsetHeight > scrollTop) ??
+        items.find((node) => node.offsetTop + node.offsetHeight > scrollTop) ??
+        items[0];
+      if (picked) {
+        key = picked.dataset.entryKey ?? null;
+        offsetTop = picked.offsetTop;
+        offsetBottom = picked.offsetTop + picked.offsetHeight;
+      }
+    }
+    pendingAnchor.current = {
+      key,
+      offsetTop,
+      offsetBottom,
+      singleEntry,
+      scrollHeight: el.scrollHeight,
+    };
+  };
+
+  const triggerLoadEarlier = () => {
+    const loader = topLoadRef.current;
+    if (!loader || !loader.hasMore || loader.loadingMore) return;
+    captureAnchor();
+    loader.onLoadEarlier();
+  };
+
+  // 加载态从 true 切回 false 时兜底清理过期锚点（防止请求失败或被丢弃时残留脏锚点）。
+  useEffect(() => {
+    const cur = Boolean(topLoad?.loadingMore);
+    if (prevLoadingMore.current && !cur) {
+      pendingAnchor.current = null;
+    }
+    prevLoadingMore.current = cur;
+  }, [topLoad?.loadingMore]);
+
+  // 向前翻页插入更早历史时，按真实 DOM 锚点位移同步补偿 scrollTop，保持当前阅读位置纹丝不动。
   useLayoutEffect(() => {
     const el = scroll.current;
+    const flowEl = flow.current;
     const prev = prevFirstSeq.current;
     prevFirstSeq.current = firstSeq;
     if (!el) return;
-    if (firstSeq !== null && prev !== null && firstSeq < prev && lastScrollH.current > 0) {
-      const delta = el.scrollHeight - lastScrollH.current;
-      if (delta > 0) el.scrollTop += delta;
+    if (firstSeq !== null && prev !== null && firstSeq < prev) {
+      const anchor = pendingAnchor.current;
+      pendingAnchor.current = null;
+      let delta = 0;
+      let foundAnchor = false;
+      if (anchor?.key && flowEl) {
+        const node = findAnchorNode(flowEl, anchor.key);
+        if (node) {
+          foundAnchor = true;
+          // 若翻页前仅 1 条跨页回合，新页可能在其内部前置大段内容，按底边位移可同时覆盖外部与内部增高。
+          delta = anchor.singleEntry
+            ? node.offsetTop + node.offsetHeight - anchor.offsetBottom
+            : node.offsetTop - anchor.offsetTop;
+        }
+      }
+      // 仅在真正未找到锚点时才回退到全高差，绝不把「锚点命中且位移为 0」误走全高回退吞进尾部流式增高。
+      if (!foundAnchor) {
+        const baseH = anchor?.scrollHeight ?? lastScrollH.current;
+        if (baseH > 0) delta = el.scrollHeight - baseH;
+      }
+      if (delta > 0) {
+        suppressTopLoad.current = true;
+        el.scrollTop += delta;
+        lastScrollTop.current = el.scrollTop;
+        window.requestAnimationFrame(() => {
+          suppressTopLoad.current = false;
+        });
+      }
     }
     lastScrollH.current = el.scrollHeight;
   }, [firstSeq]);
 
-  // 若当前已加载内容不足一屏且仍有更早历史（无法触发上滑滚动），自动补拉一页铺满视口。
+  // 若当前已加载内容不足以脱离贴底阈值且仍有更早历史，自动补拉一页铺满视口（消除 41~89px 翻页死区）。
   useEffect(() => {
     const el = scroll.current;
     if (!el || firstSeq === null || !topLoad?.hasMore || topLoad.loadingMore) return;
-    if (el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + 40) {
-      topLoad.onLoadEarlier();
+    if (el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + AUTO_FILL_MARGIN) {
+      triggerLoadEarlier();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [firstSeq, topLoad?.hasMore, topLoad?.loadingMore, topLoad?.onLoadEarlier]);
 
   // 仅当尾部事件序号真正增长且用户不在底部时，才提示「新消息」；清屏复位时收起胶囊。
@@ -62,6 +162,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     if (lastSeq === 0) {
       stick.current = true;
       jumping.current = false;
+      pendingAnchor.current = null;
       setAway(false);
       setFresh(false);
       return;
@@ -77,6 +178,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     if (el) {
       lastClientH.current = el.clientHeight;
       lastScrollH.current = el.scrollHeight;
+      lastScrollTop.current = el.scrollTop;
     }
     if (typeof ResizeObserver === "undefined") return;
     const pinIfSticky = () => {
@@ -119,8 +221,11 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     if (el.clientHeight !== lastClientH.current) {
       lastClientH.current = el.clientHeight;
       if (stick.current) el.scrollTop = el.scrollHeight;
+      lastScrollTop.current = el.scrollTop;
       return;
     }
+    const prevTop = lastScrollTop.current;
+    lastScrollTop.current = el.scrollTop;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (jumping.current) {
       if (dist < NEAR_BOTTOM) jumping.current = false;
@@ -133,14 +238,17 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     } else if (dist > SHOW_JUMP) {
       setAway(true);
     }
+    const movingUp = el.scrollTop < prevTop || el.scrollTop === 0;
     const loader = topLoadRef.current;
     if (
+      !suppressTopLoad.current &&
+      movingUp &&
       loader?.hasMore &&
       !loader.loadingMore &&
       !stick.current &&
       el.scrollTop <= TOP_LOAD_THRESHOLD
     ) {
-      loader.onLoadEarlier();
+      triggerLoadEarlier();
     }
   };
 
@@ -150,7 +258,6 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     window.clearTimeout(jumpTimer.current);
     jumpTimer.current = window.setTimeout(() => {
       jumping.current = false;
-      jumpTimer.current = 0;
     }, 900);
     setAway(false);
     setFresh(false);

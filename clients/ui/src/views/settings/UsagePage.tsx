@@ -1,6 +1,6 @@
 // 「用量与额度」主页面：实时官方剩余额度（进度条 + 重置倒计时）与 Hub 本机近 5 小时 / 近 7 天真实用量汇总。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { Button, ProgressBar, Tag } from "../../components/controls";
 import { selectSession } from "../../state/actions";
@@ -49,16 +49,18 @@ export function UsagePage() {
   const online = useMesh((s) => s.connection.state === "connected");
   const [loading, setLoading] = useState(false);
   const [ranking, setRanking] = useState<SessionUsageRank[]>([]);
+  const reqSeqRef = useRef(0);
   const now = useNow(30_000);
 
   const reload = async () => {
     if (!online) return;
+    const seq = (reqSeqRef.current += 1);
     setLoading(true);
     try {
       const [, rankItems] = await Promise.all([refreshQuotas(), loadSessionUsageRanking(7, 15)]);
-      setRanking(rankItems);
+      if (reqSeqRef.current === seq) setRanking(rankItems);
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === seq) setLoading(false);
     }
   };
 
@@ -165,7 +167,7 @@ export function UsagePage() {
         </div>
         <div className={styles.kpi}>
           <small>会话</small>
-          <b>{sessions.length}</b>
+          <b>{sessions.filter((x) => !x.side_of).length}</b>
           <span>当前 Hub</span>
         </div>
       </div>

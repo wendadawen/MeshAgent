@@ -143,9 +143,9 @@ impl SessionManager {
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if state.session.parent_id.is_some() {
+            if state.session.parent_id.is_some() || state.session.side_of.is_some() {
                 return Err(SessionError::InvalidInput(
-                    "子会话不能再配置编组或拉起孙会话".into(),
+                    "子会话或旁路对话不能配置编组或拉起子会话".into(),
                 ));
             }
             let was_empty = state.session.roster.is_empty();
@@ -176,9 +176,9 @@ impl SessionManager {
         if parent.archived {
             return Err(SessionError::Archived);
         }
-        if parent.parent_id.is_some() {
+        if parent.parent_id.is_some() || parent.side_of.is_some() {
             return Err(SessionError::InvalidInput(
-                "仅顶层会话允许创建单层子会话".into(),
+                "仅顶层主会话允许创建单层子会话".into(),
             ));
         }
         let now = now_ms();
@@ -449,6 +449,8 @@ impl SessionManager {
             state.system_queue.clear();
             state.pending.clear();
             state.pending_questions.clear();
+            state.pending_handoff = None;
+            state.in_flight_handoff = None;
             state.hold_queue = false;
             state.session.archived = true;
             state.session.unread = false;
@@ -468,6 +470,7 @@ impl SessionManager {
             )
             .await;
         }
+        self.lives.lock().await.remove(session_id);
         Ok(updated)
     }
 }

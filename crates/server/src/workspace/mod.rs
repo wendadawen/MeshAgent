@@ -7,6 +7,7 @@ pub mod git_graph;
 pub mod terminal;
 pub mod traits;
 pub mod web;
+mod web_http;
 
 pub use bg_tasks::BgTaskManager;
 pub use files::LocalFileSystem;

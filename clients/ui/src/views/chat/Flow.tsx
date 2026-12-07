@@ -51,7 +51,7 @@ export function Flow(props: { session: Session }) {
         const prev = entries[i - 1];
         const divider = !prev || entry.ts - prev.ts >= DIVIDER_GAP;
         return (
-          <div key={entry.key}>
+          <div key={entry.key} data-entry-key={entry.key}>
             {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
             <EntryView sessionId={session.id} entry={entry} isLast={i === last} />
           </div>

@@ -212,6 +212,25 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
             roster: Some(auto_roster),
             idempotency_key: None,
         },
+        Command::TerminalCreate {
+            session_id: "s1".into(),
+            cols: 80,
+            rows: 24,
+        },
+        Command::BgTaskStart {
+            session_id: "s1".into(),
+            command: "id".into(),
+        },
+        Command::WebProxyFetch {
+            url: "http://127.0.0.1:5173/".into(),
+        },
+        Command::WebCdpAttach {
+            session_id: "s1".into(),
+            tab_id: "t1".into(),
+            ws_url: "ws://127.0.0.1:9222/devtools/page/1".into(),
+            max_width: 1024,
+            max_height: 640,
+        },
     ] {
         assert!(authorize(&writer, &cmd).is_err(), "write link 应被拒绝");
         assert!(authorize(&admin, &cmd).is_ok(), "admin link 应允许");

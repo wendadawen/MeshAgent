@@ -17,6 +17,8 @@ use crate::workspace::traits::WorkspaceError;
 
 const MAX_SCROLLBACK_BYTES: usize = 128 * 1024;
 const MAX_TERMINALS_PER_SESSION: usize = 8;
+const MAX_TERMINALS_GLOBAL: usize = 32;
+const MAX_WRITE_BYTES: usize = 64 * 1024;
 
 struct PtyEntry {
     info: TerminalInfo,
@@ -41,13 +43,16 @@ impl TerminalManager {
         }
     }
 
-    /// 列出指定会话下的全部终端。
+    /// 列出指定会话下的全部终端（先释放外层注册表锁再读各终端元信息，避免嵌套锁死锁）。
     pub fn list(&self, session_id: &str) -> Vec<TerminalInfo> {
-        let Ok(map) = self.entries.lock() else {
-            return Vec::new();
+        let items: Vec<Arc<StdMutex<PtyEntry>>> = {
+            let Ok(map) = self.entries.lock() else {
+                return Vec::new();
+            };
+            map.values().cloned().collect()
         };
-        let mut out: Vec<TerminalInfo> = map
-            .values()
+        let mut out: Vec<TerminalInfo> = items
+            .into_iter()
             .filter_map(|entry| {
                 let guard = entry.lock().ok()?;
                 (guard.info.session_id == session_id).then(|| guard.info.clone())
@@ -127,16 +132,48 @@ impl TerminalManager {
                 .entries
                 .lock()
                 .map_err(|_| WorkspaceError::Io("终端注册表锁已损坏".into()))?;
+            if map.len() >= MAX_TERMINALS_GLOBAL {
+                if let Ok(mut g) = entry.lock() {
+                    let _ = g.child.kill();
+                }
+                return Err(WorkspaceError::Io(format!(
+                    "Hub 最多同时打开 {MAX_TERMINALS_GLOBAL} 个终端"
+                )));
+            }
+            let per_sess = map
+                .values()
+                .filter(|e| {
+                    e.lock()
+                        .ok()
+                        .is_some_and(|g| g.info.session_id == session_id)
+                })
+                .count();
+            if per_sess >= MAX_TERMINALS_PER_SESSION {
+                if let Ok(mut g) = entry.lock() {
+                    let _ = g.child.kill();
+                }
+                return Err(WorkspaceError::Io(format!(
+                    "单个会话最多同时打开 {MAX_TERMINALS_PER_SESSION} 个终端"
+                )));
+            }
             map.insert(terminal_id.clone(), Arc::clone(&entry));
         }
 
         let tx = self.ephemeral_tx.clone();
         let sid = session_id.to_owned();
-        let tid = terminal_id;
-        std::thread::Builder::new()
+        let tid = terminal_id.clone();
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("mesh-pty-{}", &tid[..tid.len().min(12)]))
             .spawn(move || pump_pty_reader(reader, entry, tx, sid, tid))
-            .map_err(|err| WorkspaceError::Io(format!("启动 PTY 读取线程失败: {err}")))?;
+        {
+            if let Ok(mut map) = self.entries.lock()
+                && let Some(removed) = map.remove(&terminal_id)
+                && let Ok(mut g) = removed.lock()
+            {
+                let _ = g.child.kill();
+            }
+            return Err(WorkspaceError::Io(format!("启动 PTY 读取线程失败: {err}")));
+        }
 
         Ok(info)
     }
@@ -146,6 +183,11 @@ impl TerminalManager {
         let bytes = BASE64
             .decode(data_base64)
             .map_err(|err| WorkspaceError::InvalidPath(format!("终端输入 Base64 无效: {err}")))?;
+        if bytes.len() > MAX_WRITE_BYTES {
+            return Err(WorkspaceError::InvalidPath(
+                "单次终端写入超过 64 KB 上限".into(),
+            ));
+        }
         let entry = self.get(terminal_id)?;
         let mut guard = entry
             .lock()

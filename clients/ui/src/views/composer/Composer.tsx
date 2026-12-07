@@ -27,7 +27,12 @@ import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
-import { latestSideReply, openSideSession, sendToSession } from "../../state/side";
+import {
+  clearComposerInsert,
+  latestSideReply,
+  openSideSession,
+  sendToSession,
+} from "../../state/side";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment, QueuedMessage, Session } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
@@ -73,14 +78,12 @@ export function Composer(props: { session: Session }) {
     ? SLASH_COMMANDS.filter((c) => c.name.startsWith(draft.text))
     : [];
 
-  const lastInsertTickRef = useRef(0);
   useEffect(() => {
     if (!composerInsert || composerInsert.sessionId !== sid) return;
-    if (composerInsert.tick <= lastInsertTickRef.current) return;
-    lastInsertTickRef.current = composerInsert.tick;
     const latest = draftOf(sid);
     const sep = latest.text && !/\s$/.test(latest.text) ? " " : "";
     setDraft(sid, { ...latest, text: `${latest.text}${sep}${composerInsert.text}` });
+    clearComposerInsert(composerInsert.tick);
   }, [composerInsert, sid]);
 
   useEffect(() => {
@@ -141,16 +144,19 @@ export function Composer(props: { session: Session }) {
     if (draft.images.length === 0 && runCommand(text)) return;
     if (/(^|\s)@side(\s|$)/.test(text)) {
       const sideReply = latestSideReply(sid);
-      if (sideReply) {
-        const quoted = sideReply
-          .slice(0, 1200)
-          .split(/\r?\n/)
-          .map((l) => `> ${l}`)
-          .join("\n");
-        text = text.replace(/(^|\s)@side(\s|$)/g, `$1\n> **[旁路对话结论]**\n${quoted}\n$2`);
-      } else {
-        toast("当前会话还没有旁路对话回复可引用", "alert");
+      if (!sideReply) {
+        toast("当前会话还没有已加载的旁路对话回复可引用，请先打开旁路抽屉", "alert");
+        return;
       }
+      const quoted = sideReply
+        .slice(0, 1200)
+        .split(/\r?\n/)
+        .map((l) => `> ${l}`)
+        .join("\n");
+      text = text.replace(
+        /(^|\s)@side(\s|$)/g,
+        (_m, lead: string, trail: string) => `${lead}\n> **[旁路对话结论]**\n${quoted}\n${trail}`,
+      );
     }
     const images = draft.images;
     sendingRef.current = true;

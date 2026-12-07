@@ -27,7 +27,10 @@ import styles from "./Workspace.module.css";
 export function Workspace(props: { narrow: boolean }) {
   const session = useActiveSession();
   const panel = useMesh((s) => (session ? s.panels[session.id] : undefined)) ?? DEFAULT_PANEL;
-  if (!session) return null;
+  const visible = useMesh((s) =>
+    props.narrow ? s.narrowView === "panel" : s.mode === "chat" && panel.open,
+  );
+  if (!session || !visible) return null;
   return <Panel session={session} panel={panel} narrow={props.narrow} />;
 }
 
@@ -126,16 +129,21 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
       <div className={styles.body}>
         {dynamic ? (
           dynamic.type === "term" ? (
-            <TerminalTab key={`${session.id}:${dynamic.id}`} session={session} tab={dynamic} />
+            <TerminalTab
+              key={`${session.id}:${dynamic.id}`}
+              session={session}
+              tab={dynamic}
+              siblingTabs={panel.tabs}
+            />
           ) : (
             <WebTab key={`${session.id}:${dynamic.id}`} session={session} />
           )
         ) : tab === "git" ? (
-          <GitTab session={session} />
+          <GitTab key={session.id} session={session} />
         ) : tab === "bg" ? (
-          <BgTasksTab session={session} />
+          <BgTasksTab key={session.id} session={session} />
         ) : (
-          <FilesTab session={session} />
+          <FilesTab key={session.id} session={session} />
         )}
       </div>
     </div>

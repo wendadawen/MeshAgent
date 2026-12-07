@@ -2,7 +2,7 @@
 
 import type { ImageAttachment, Session } from "../protocol";
 import { ensureLoaded, selectSession } from "./actions";
-import { invoke } from "./connection";
+import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { reportError, unexpected } from "./errors";
 import { toast, useMesh } from "./store";
 
@@ -17,12 +17,14 @@ export async function openSideSession(
   mainSessionId: string,
   reset = false,
 ): Promise<Session | null> {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({
       type: "open_side_session",
       main_session_id: mainSessionId,
       reset,
     });
+    if (!isHubEpoch(epoch)) return null;
     if (reply.type !== "session") throw unexpected(reply);
     const { type: _, ...side } = reply;
     useMesh.setState((s) => ({
@@ -34,7 +36,7 @@ export async function openSideSession(
     void ensureLoaded(side.id);
     return side;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return null;
   }
 }
@@ -60,8 +62,10 @@ export async function promoteSideSession(
   mainSessionId: string,
   sideSessionId: string,
 ): Promise<boolean> {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "promote_side_session", session_id: sideSessionId });
+    if (!isHubEpoch(epoch)) return false;
     if (reply.type !== "session") throw unexpected(reply);
     const { type: _, ...promoted } = reply;
     useMesh.setState((s) => ({
@@ -74,7 +78,7 @@ export async function promoteSideSession(
     toast("已转正为独立会话");
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }
@@ -148,6 +152,11 @@ export function insertToComposer(sessionId: string, text: string) {
     },
     focusTick: s.focusTick + 1,
   }));
+}
+
+/** 消费完毕后立即清空脉冲，避免切换会话再切回时反复重插旧引用。 */
+export function clearComposerInsert(tick: number) {
+  useMesh.setState((s) => (s.composerInsert?.tick === tick ? { composerInsert: null } : s));
 }
 
 /** 提取某主会话旁路对话中最新一条完整助手回复（供 `@side` 快速引用）。 */

@@ -1,6 +1,6 @@
 // 工作区「后台」标签页：展示当前会话 Agent 进程状态 + 启动/停止/实时查看会话级后台常驻任务日志。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { reportError } from "../../state/errors";
@@ -23,14 +23,25 @@ export function BgTasksTab(props: { session: Session }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [log, setLog] = useState("");
   const [truncated, setTruncated] = useState(false);
+  const mountedRef = useRef(true);
+  const listReqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const reload = useCallback(async () => {
+    const seq = (listReqRef.current += 1);
     try {
       const list = await listBgTasks(session.id);
+      if (!mountedRef.current || listReqRef.current !== seq) return;
       setTasks(list);
       setSelectedId((cur) => (cur && list.some((t) => t.id === cur) ? cur : (list[0]?.id ?? null)));
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && listReqRef.current === seq) reportError(err);
     }
   }, [session.id]);
 
@@ -54,7 +65,9 @@ export function BgTasksTab(props: { session: Session }) {
         setLog(res.output);
         setTruncated(res.truncated);
       })
-      .catch(reportError);
+      .catch((err) => {
+        if (!cancelled) reportError(err);
+      });
     return () => {
       cancelled = true;
     };
@@ -82,13 +95,14 @@ export function BgTasksTab(props: { session: Session }) {
     setStarting(true);
     try {
       const created = await startBgTask(session.id, cmd);
+      if (!mountedRef.current) return;
       setCommand("");
       setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
       setSelectedId(created.id);
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current) reportError(err);
     } finally {
-      setStarting(false);
+      if (mountedRef.current) setStarting(false);
     }
   };
 

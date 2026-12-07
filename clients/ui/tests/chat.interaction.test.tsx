@@ -96,14 +96,28 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(wideView.container.querySelectorAll('[class*="rowOn"]')).toHaveLength(1);
   });
 
-  it("Markdown 不把代码模板与金额里的 $ 误判为报错红字公式，且保留合法数学公式", () => {
-    const sample =
-      "代码 top-${session.id} 和 scroll-${session.id}，以及 $10 到 $20，时间复杂度 $O(n \\log n)$。";
+  it("Markdown 正确处理代码模板/金额消歧、纯数字与含中文公式、单行块公式、boxed 与模型引用令牌", () => {
+    const sample = [
+      "代码 top-${session.id} 和 scroll-${session.id}，以及 $10 到 $20 与 $10-$20。",
+      "权重尺度为 \\(0.25\\)，含中文显式公式 \\(\\underbrace{96}_{整数}\\)，复杂度 $O(n \\log n)$。",
+      "$$\\text{width}(\\text{ASCII}) = \\text{width}(\\text{制表符 }\\text{U+2500..257F})$$",
+      "\\[1.25 = 80 \\times \\frac{1}{64} = \\boxed{20 \\times \\frac{1}{16}}\\]",
+      'GSM8K 全量精度为 95.5%。\uE200cite\uE202turn719831view0\uE201 由 \uE200entity\uE202["software","MeshAgent",0]\uE201 验证。',
+    ].join("\n\n");
     const { container } = render(<Markdown text={sample} />);
     expect(container.querySelector(".katex-error")).toBeNull();
     expect(container.textContent).toContain("top-${session.id}");
     expect(container.textContent).toContain("$10 到 $20");
-    expect(container.querySelector(".katex")).not.toBeNull();
+    expect(container.textContent).toContain("$10-$20");
+    expect(container.textContent).not.toContain("$0.25$");
+    // 确认单行 $$...$$ 渲染为块级公式而非降级成原始 `$\\text{width}...$`
+    expect(container.textContent).not.toContain("$\\text{width}");
+    expect(container.textContent).not.toContain("turn719831view0");
+    expect(container.textContent).toContain("MeshAgent");
+    expect(container.querySelectorAll(".katex-display").length).toBeGreaterThanOrEqual(2);
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(5);
+    // 确认 rehype-katex 与 katex CSS 版本一致，\boxed 输出 .stretchy.fbox（而非被 0.19 CSS 漏配）
+    expect(container.querySelector(".katex .stretchy.fbox")).not.toBeNull();
   });
 
   it("Markdown 不把中文范围表达中的单波浪线误判为删除线，且保留双波浪线删除线与加粗配对", () => {

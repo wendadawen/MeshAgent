@@ -1,7 +1,12 @@
 .moreWrap {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  z-index: 2;
   display: flex;
   justify-content: center;
-  margin-bottom: 14px;
+  transform: translateX(-50%);
+  pointer-events: none;
 }
 
 .moreHint {

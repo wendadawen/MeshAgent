@@ -47,7 +47,11 @@ impl Engine {
         if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
             return Ok(PathBuf::from(cwd));
         }
-        let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
+        let owner_id = session
+            .side_of
+            .as_deref()
+            .or(session.parent_id.as_deref())
+            .unwrap_or(&session.id);
         let sandbox = self
             .data_dir
             .join("sessions")

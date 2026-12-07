@@ -34,7 +34,7 @@ export function VendorGlyph(props: { kind: ProviderKind; size?: number }) {
   );
 }
 
-const MARK_GLYPH = { mark: 13, small: 18, tile: 23, hero: 34 } as const;
+const MARK_GLYPH = { mark: 14, small: 19, tile: 25, hero: 38 } as const;
 
 /** 厂商色标识：mark 18px 小标、small 26px 图块、tile 34px 图块、hero 52px 空态图块。 */
 export function VendorMark(props: {

@@ -53,7 +53,12 @@ export function AppShell() {
   useEffect(() => {
     return registerBackHandler(() => {
       const s = useMesh.getState();
-      if (s.activeId && s.sideOpen[s.activeId]) {
+      if (
+        s.mode === "chat" &&
+        (!narrow || s.narrowView === "chat") &&
+        s.activeId &&
+        s.sideOpen[s.activeId]
+      ) {
         closeSideDrawer(s.activeId);
         return true;
       }

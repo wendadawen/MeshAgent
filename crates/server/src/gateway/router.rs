@@ -400,17 +400,26 @@ pub(crate) async fn dispatch(
         Command::ArchiveSession {
             session_id,
             archived,
-        } => match state.sessions.archive_session(&session_id, archived).await {
-            Ok(session) => {
-                if archived {
-                    state.terminals.close_for_session(&session_id);
-                    state.bg_tasks.stop_for_session(&session_id).await;
-                    state.web_preview.detach_for_session(&session_id).await;
+        } => {
+            let side_ids = if archived {
+                state.sessions.active_side_ids_of(&session_id).await
+            } else {
+                Vec::new()
+            };
+            match state.sessions.archive_session(&session_id, archived).await {
+                Ok(session) => {
+                    if archived {
+                        for sid in std::iter::once(session_id.as_str())
+                            .chain(side_ids.iter().map(String::as_str))
+                        {
+                            workspace::cleanup_session_resources(state, sid).await;
+                        }
+                    }
+                    ok(Reply::Session(Box::new(session)))
                 }
-                ok(Reply::Session(Box::new(session)))
+                Err(error) => fail(error),
             }
-            Err(error) => fail(error),
-        },
+        }
         Command::PinSession { session_id, pinned } => {
             match state.sessions.pin_session(&session_id, pinned).await {
                 Ok(session) => ok(Reply::Session(Box::new(session))),
@@ -517,8 +526,8 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
-        Command::SessionUsageRanking { days, limit } => {
-            match quotas::session_usage_ranking(state, days, limit).await {
+        Command::SessionUsageRanking { limit, days } => {
+            match quotas::session_usage_ranking(state, limit, days).await {
                 Ok(items) => ok(Reply::SessionUsageRanking { items }),
                 Err(error) => fail(error),
             }
@@ -527,12 +536,24 @@ pub(crate) async fn dispatch(
             main_session_id,
             reset,
         } => {
+            let prev_sides = if reset {
+                state.sessions.active_side_ids_of(&main_session_id).await
+            } else {
+                Vec::new()
+            };
             match state
                 .sessions
-                .open_side_session(&main_session_id, reset)
+                .open_side_session(&main_session_id, reset, !is_admin)
                 .await
             {
-                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Ok(session) => {
+                    for sid in prev_sides {
+                        if sid != session.id {
+                            workspace::cleanup_session_resources(state, &sid).await;
+                        }
+                    }
+                    ok(Reply::Session(Box::new(session)))
+                }
                 Err(error) => fail(error),
             }
         }

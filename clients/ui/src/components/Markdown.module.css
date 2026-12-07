@@ -229,6 +229,7 @@
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   font-size: var(--fs-code);
+  font-variant-ligatures: none;
   line-height: 1.6;
   white-space: pre;
   color: var(--color-text);

@@ -34,23 +34,32 @@ export function WebTab(props: { session: Session }) {
   const [loadingTargets, setLoadingTargets] = useState(false);
   const [attachedTabId, setAttachedTabId] = useState<string | null>(null);
   const attachedTabRef = useRef<string | null>(null);
+  const attachSeqRef = useRef(0);
+  const proxySeqRef = useRef(0);
+  const scanSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [frameSize, setFrameSize] = useState({ width: 1024, height: 640 });
   const [cdpNavUrl, setCdpNavUrl] = useState("");
   const [cdpText, setCdpText] = useState("");
 
   const detachCurrent = useCallback(async () => {
+    attachSeqRef.current += 1;
     const id = attachedTabRef.current;
     attachedTabRef.current = null;
-    setAttachedTabId(null);
-    setFrameSrc(null);
+    if (mountedRef.current) {
+      setAttachedTabId(null);
+      setFrameSrc(null);
+    }
     if (id) {
       await detachCdp(id).catch(() => undefined);
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       void detachCurrent();
     };
   }, [detachCurrent]);
@@ -73,16 +82,18 @@ export function WebTab(props: { session: Session }) {
   const loadProxyUrl = async (targetUrl: string, pushHist = true) => {
     const clean = targetUrl.trim();
     if (!clean) return;
+    const seq = (proxySeqRef.current += 1);
     setLoadingProxy(true);
     try {
       const resp = await fetchWebProxy(clean);
+      if (!mountedRef.current || proxySeqRef.current !== seq) return;
       setProxyResp(resp);
       setUrlInput(resp.final_url);
       if (pushHist) setHistory((prev) => [...prev.slice(-19), resp.final_url]);
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && proxySeqRef.current === seq) reportError(err);
     } finally {
-      setLoadingProxy(false);
+      if (mountedRef.current && proxySeqRef.current === seq) setLoadingProxy(false);
     }
   };
 
@@ -95,28 +106,43 @@ export function WebTab(props: { session: Session }) {
 
   const scanCdp = async () => {
     const port = Number.parseInt(cdpPort, 10) || 9222;
+    const seq = (scanSeqRef.current += 1);
     setLoadingTargets(true);
     try {
       const list = await listCdpTargets(port);
-      setTargets(list);
+      if (mountedRef.current && scanSeqRef.current === seq) setTargets(list);
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && scanSeqRef.current === seq) reportError(err);
     } finally {
-      setLoadingTargets(false);
+      if (mountedRef.current && scanSeqRef.current === seq) setLoadingTargets(false);
     }
   };
 
   const connectTarget = async (target: CdpTargetInfo) => {
     await detachCurrent();
-    const tabId = `cdp-${session.id}-${Date.now().toString(36)}`;
+    const seq = (attachSeqRef.current += 1);
+    const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
+    attachedTabRef.current = tabId;
     try {
       await attachCdp(session.id, tabId, target.ws_url, 1024, 640);
-      attachedTabRef.current = tabId;
+      if (!mountedRef.current || attachSeqRef.current !== seq) {
+        // 附着在途期间已切走或触发了新附着，立即断开防止 Hub 永久孤儿推流。
+        void detachCdp(tabId).catch(() => undefined);
+        return;
+      }
       setAttachedTabId(tabId);
       setCdpNavUrl(target.url);
     } catch (err) {
-      reportError(err);
+      if (attachedTabRef.current === tabId) attachedTabRef.current = null;
+      if (mountedRef.current && attachSeqRef.current === seq) reportError(err);
     }
+  };
+
+  const switchMode = (next: WebMode) => {
+    if (next === "proxy" && attachedTabRef.current) {
+      void detachCurrent();
+    }
+    setMode(next);
   };
 
   const handleStageClick = (e: React.MouseEvent<HTMLImageElement>) => {
@@ -157,7 +183,11 @@ export function WebTab(props: { session: Session }) {
     }
   };
 
-  const isHtml = proxyResp?.content_type.toLowerCase().includes("html") ?? false;
+  const contentTypeLower = proxyResp?.content_type.toLowerCase() ?? "";
+  const isHtml = Boolean(proxyResp && !proxyResp.is_base64 && contentTypeLower.includes("html"));
+  const isImage = Boolean(
+    proxyResp && proxyResp.is_base64 && contentTypeLower.startsWith("image/"),
+  );
 
   return (
     <div className={styles.root}>
@@ -165,14 +195,14 @@ export function WebTab(props: { session: Session }) {
         <button
           type="button"
           className={mode === "proxy" ? `${styles.modeBtn} ${styles.modeOn}` : styles.modeBtn}
-          onClick={() => setMode("proxy")}
+          onClick={() => switchMode("proxy")}
         >
           本机预览
         </button>
         <button
           type="button"
           className={mode === "cdp" ? `${styles.modeBtn} ${styles.modeOn}` : styles.modeBtn}
-          onClick={() => setMode("cdp")}
+          onClick={() => switchMode("cdp")}
         >
           浏览器实况 (CDP)
         </button>
@@ -216,9 +246,23 @@ export function WebTab(props: { session: Session }) {
                 <iframe
                   className={styles.iframe}
                   title={proxyResp.final_url}
-                  sandbox="allow-scripts allow-forms"
+                  sandbox="allow-scripts"
+                  referrerPolicy="no-referrer"
                   srcDoc={proxyResp.body}
                 />
+              ) : isImage ? (
+                <img
+                  className={styles.frame}
+                  src={`data:${proxyResp.content_type};base64,${proxyResp.body}`}
+                  alt={proxyResp.final_url}
+                />
+              ) : proxyResp.is_base64 ? (
+                <div className={styles.empty}>
+                  <span>
+                    二进制响应（{proxyResp.content_type}，HTTP {proxyResp.status}
+                    ），不支持直接文本预览
+                  </span>
+                </div>
               ) : (
                 <pre className={styles.textBody}>{proxyResp.body}</pre>
               )}
