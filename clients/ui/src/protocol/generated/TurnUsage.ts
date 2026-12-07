@@ -11,4 +11,8 @@ cache_read_tokens: number,
 /**
  * 新写入提示词缓存的输入 token 数（主要为 Claude 上报，`input_tokens` 的子集，默认 0）。
  */
-cache_creation_tokens: number, };
+cache_creation_tokens: number, 
+/**
+ * 本轮真实费用（微美元，1_000_000 = $1.00；厂商未上报时为空）。
+ */
+cost_usd_micros?: number, };

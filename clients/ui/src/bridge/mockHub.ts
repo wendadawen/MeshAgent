@@ -117,6 +117,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
                   cache_creation_tokens: 1_200,
                   has_token_usage: true,
                   turns: 4,
+                  cost_usd_micros: 12_500,
                 },
                 {
                   label: "近 7 天",
@@ -129,6 +130,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
                   cache_creation_tokens: 4_800,
                   has_token_usage: true,
                   turns: 22,
+                  cost_usd_micros: 84_000,
                 },
               ],
             },

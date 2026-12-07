@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use mesh_protocol::{
     ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionOption, TurnUsage,
+    ProviderInfo, ProviderKind, QuestionOption, QuotaBucket, TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -177,6 +177,14 @@ pub trait DriverSession: Send + Sync {
     async fn stop(&self) -> Result<(), ProviderError>;
 }
 
+/// 单厂商官方登录态、套餐与实时剩余额度快照（仅含上游权威视角，不含 Hub 本地统计）。
+#[derive(Debug, Clone, Default)]
+pub struct ProviderQuotaSnapshot {
+    pub logged_in: bool,
+    pub plan_label: Option<String>,
+    pub buckets: Vec<QuotaBucket>,
+}
+
 /// 会话驱动抽象，每个 Agent 厂商实现此接口接入对话流程。
 #[async_trait]
 pub trait SessionDriver: Send + Sync {
@@ -184,6 +192,10 @@ pub trait SessionDriver: Send + Sync {
     fn kind(&self) -> ProviderKind;
     /// 探测 Hub 本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
+    /// 探测本机该厂商的登录态、套餐与官方剩余额度（各厂商独立封装在各自的 `quota.rs` 中，失败时安全降级）。
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+        ProviderQuotaSnapshot::default()
+    }
     /// 打开或恢复一个会话，返回控制句柄与标准事件流接收端。
     async fn open(
         &self,

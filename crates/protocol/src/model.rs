@@ -278,6 +278,10 @@ pub struct TurnUsage {
     #[serde(default)]
     #[ts(type = "number")]
     pub cache_creation_tokens: u64,
+    /// 本轮真实费用（微美元，1_000_000 = $1.00；厂商未上报时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub cost_usd_micros: Option<u64>,
 }
 
 /// 会话上下文曲线上的回落/重置类型。
@@ -421,6 +425,10 @@ pub struct QuotaBucket {
     #[serde(default)]
     pub has_token_usage: bool,
     pub turns: u32,
+    /// 该时间窗口内厂商上报的累计费用（微美元，1_000_000 = $1.00；无上报时为 0）。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cost_usd_micros: u64,
 }
 
 /// 单个厂商的本机登录态、套餐与多桶额度快照。

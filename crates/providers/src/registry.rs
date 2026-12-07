@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use mesh_protocol::{ProviderInfo, ProviderKind};
 use tokio::sync::Mutex;
 
-use crate::traits::SessionDriver;
+use crate::traits::{ProviderQuotaSnapshot, SessionDriver};
 
 /// 单厂商成功探测（可用且模型非空）的短缓存时长，避免多端连入频繁重复拉起 CLI。
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+const QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
 struct CachedProbe {
     at: Instant,
@@ -48,6 +49,39 @@ impl ProviderRegistry {
     /// 返回按注册顺序排列的全部已注册厂商标识（纯内存，不触发外部 CLI 探测）。
     pub fn registered_kinds(&self) -> Vec<ProviderKind> {
         self.order.clone()
+    }
+
+    /// 并发探测指定或全部已注册厂商的官方登录态、套餐与实时额度（单厂商带超时保护，互不拖累）。
+    pub async fn probe_quotas(
+        &self,
+        filter: Option<ProviderKind>,
+    ) -> Vec<(ProviderKind, ProviderQuotaSnapshot)> {
+        let targets: Vec<ProviderKind> = match filter {
+            Some(kind) => vec![kind],
+            None => self.order.clone(),
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, kind) in targets.into_iter().enumerate() {
+            if let Some(driver) = self.drivers.get(&kind).cloned() {
+                tasks.spawn(async move {
+                    let snap = tokio::time::timeout(QUOTA_PROBE_TIMEOUT, driver.probe_quota())
+                        .await
+                        .unwrap_or_default();
+                    (idx, kind, snap)
+                });
+            }
+        }
+        let mut collected = Vec::new();
+        while let Some(res) = tasks.join_next().await {
+            if let Ok(item) = res {
+                collected.push(item);
+            }
+        }
+        collected.sort_by_key(|(idx, _, _)| *idx);
+        collected
+            .into_iter()
+            .map(|(_, kind, snap)| (kind, snap))
+            .collect()
     }
 
     /// 探测单个已注册厂商的可用性与模型列表（优先复用 60 秒有效缓存，避免建会话/切 Agent 每次阻塞起 CLI）。

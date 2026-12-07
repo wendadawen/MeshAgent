@@ -2,6 +2,7 @@
 
 mod conn;
 mod map;
+mod quota;
 mod session;
 
 use std::path::{Path, PathBuf};
@@ -15,7 +16,10 @@ use tokio::sync::mpsc;
 use crate::process::{find_binary, first_non_empty_line, run_short};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::stdio::ndjson::NdjsonChannel;
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
+use crate::traits::{
+    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
+    SessionLaunchSpec,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["codex"];
@@ -38,6 +42,10 @@ impl SessionDriver for CodexDriver {
 
     async fn probe(&self) -> ProviderInfo {
         probe_codex_cli().await
+    }
+
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+        quota::probe_codex_quota().await
     }
 
     async fn open(

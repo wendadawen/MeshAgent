@@ -61,6 +61,14 @@ pub(crate) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) 
                     total_usage.cache_creation_tokens = total_usage
                         .cache_creation_tokens
                         .saturating_add(u.cache_creation_tokens);
+                    if let Some(cost) = u.cost_usd_micros {
+                        total_usage.cost_usd_micros = Some(
+                            total_usage
+                                .cost_usd_micros
+                                .unwrap_or(0)
+                                .saturating_add(cost),
+                        );
+                    }
                 }
             }
             Event::ContextUpdated { used, limit } => {
@@ -197,6 +205,7 @@ mod tests {
                     total_tokens: input + output,
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
+                    cost_usd_micros: None,
                 }),
             },
         )

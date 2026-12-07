@@ -118,6 +118,7 @@ fn maps_acp_session_updates_and_permission_requests() {
             total_tokens: 125,
             cache_read_tokens: 80,
             cache_creation_tokens: 0,
+            cost_usd_micros: None,
         })
     );
 }

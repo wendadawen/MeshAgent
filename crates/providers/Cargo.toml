@@ -16,6 +16,7 @@ chrono.workspace = true             # 时间戳处理
 mesh-protocol = { path = "../protocol" } # 共享会话与事件结构
 serde.workspace = true              # 序列化支持
 serde_json.workspace = true         # 助手子进程 JSON 通信
+sqlx.workspace = true               # 只读查询 Cursor 本地状态库（隔离在 cursor/quota.rs）
 thiserror.workspace = true          # 错误定义
 tokio.workspace = true              # 异步子进程管理
 tracing.workspace = true            # 运行日志

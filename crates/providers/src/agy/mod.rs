@@ -1,5 +1,7 @@
 //! Antigravity (`agy`) CLI 驱动适配：直接复用标准 ACP 常驻会话引擎（`agy acp`）。
 
+mod quota;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,7 +11,10 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
 use crate::process::{find_binary, first_non_empty_line, run_short, strip_noise};
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
+use crate::traits::{
+    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
+    SessionLaunchSpec,
+};
 
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["agy"];
@@ -44,6 +49,10 @@ impl SessionDriver for AgyDriver {
 
     async fn probe(&self) -> ProviderInfo {
         self.0.probe().await
+    }
+
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+        quota::probe_agy_quota().await
     }
 
     async fn open(

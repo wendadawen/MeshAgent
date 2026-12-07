@@ -17,12 +17,17 @@ export const EMPTY_USAGE: TurnUsage = {
 };
 
 export function addUsage(a: TurnUsage, b: TurnUsage): TurnUsage {
+  const cost =
+    a.cost_usd_micros !== undefined || b.cost_usd_micros !== undefined
+      ? (a.cost_usd_micros ?? 0) + (b.cost_usd_micros ?? 0)
+      : undefined;
   return {
     input_tokens: a.input_tokens + b.input_tokens,
     output_tokens: a.output_tokens + b.output_tokens,
     total_tokens: a.total_tokens + b.total_tokens,
     cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
     cache_creation_tokens: a.cache_creation_tokens + b.cache_creation_tokens,
+    ...(cost !== undefined ? { cost_usd_micros: cost } : {}),
   };
 }
 

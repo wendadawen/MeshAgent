@@ -29,5 +29,5 @@ pub use mock::MockDriver;
 pub use registry::ProviderRegistry;
 pub use traits::{
     CliInstaller, CliProbe, DriverEvent, DriverProcessStatus, DriverSession, ProviderError,
-    SessionDriver, SessionLaunchSpec, TurnInput,
+    ProviderQuotaSnapshot, SessionDriver, SessionLaunchSpec, TurnInput,
 };
