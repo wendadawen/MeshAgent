@@ -36,13 +36,13 @@ impl ClaudeSession {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        let has_id = external_id.is_some();
         let (events, rx) = mpsc::unbounded_channel();
         if let Some(id) = &external_id {
             let _ = events.send(DriverEvent::ExternalId {
                 external_id: id.clone(),
             });
         }
+        let parser_ext_id = external_id.clone();
         let state = Arc::new(ClaudeState {
             bin,
             cwd: spec.cwd,
@@ -55,9 +55,11 @@ impl ClaudeSession {
             applied_effort: Mutex::new(None),
             permission: Mutex::new(spec.permission),
             channel: Mutex::new(None),
+            ready_gate: Mutex::new(()),
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
-            parser: Mutex::new(ClaudeTurnParser::new(has_id)),
+            control_waiters: Mutex::new(HashMap::new()),
+            parser: Mutex::new(ClaudeTurnParser::new(parser_ext_id)),
             turn_active: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -139,7 +141,8 @@ impl DriverSession for ClaudeSession {
         }
         self.state.cancelled.store(true, Ordering::SeqCst);
         self.state.cancel_pending_requests(true).await;
-        if let Some(ch) = self.state.channel.lock().await.clone()
+        let ch = self.state.channel.lock().await.clone();
+        if let Some(ch) = ch
             && !ch.is_closed()
         {
             let frame = build_control_request(
@@ -162,38 +165,43 @@ impl DriverSession for ClaudeSession {
         *self.state.model.lock().await = model.to_string();
         *self.state.effort.lock().await = effort.map(str::to_string);
         if effort_changed && !self.state.turn_active.load(Ordering::SeqCst) {
-            if let Some(ch) = self.state.channel.lock().await.take() {
+            let old = self.state.channel.lock().await.take();
+            if let Some(ch) = old {
                 ch.shutdown().await;
             }
             return Ok(());
         }
-        if let Some(ch) = self.state.channel.lock().await.clone()
+        let ch = self.state.channel.lock().await.clone();
+        if let Some(ch) = ch
             && !ch.is_closed()
             && !model.trim().is_empty()
             && model != "default"
         {
-            let frame = build_control_request(
-                &Uuid::new_v4().to_string(),
-                json!({ "subtype": "set_model", "model": model.trim() }),
-            );
-            let _ = ch.send(&frame).await;
+            self.state
+                .send_control(
+                    &ch,
+                    json!({ "subtype": "set_model", "model": model.trim() }),
+                )
+                .await?;
         }
         Ok(())
     }
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
         *self.state.permission.lock().await = permission;
-        if let Some(ch) = self.state.channel.lock().await.clone()
+        let ch = self.state.channel.lock().await.clone();
+        if let Some(ch) = ch
             && !ch.is_closed()
         {
-            let frame = build_control_request(
-                &Uuid::new_v4().to_string(),
-                json!({
-                    "subtype": "set_permission_mode",
-                    "mode": claude_permission_mode(permission),
-                }),
-            );
-            let _ = ch.send(&frame).await;
+            self.state
+                .send_control(
+                    &ch,
+                    json!({
+                        "subtype": "set_permission_mode",
+                        "mode": claude_permission_mode(permission),
+                    }),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -224,8 +232,13 @@ impl DriverSession for ClaudeSession {
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.stopped.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
-        self.state.cancel_pending_requests(true).await;
-        if let Some(ch) = self.state.channel.lock().await.take() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            self.state.cancel_pending_requests(true),
+        )
+        .await;
+        let ch = self.state.channel.lock().await.take();
+        if let Some(ch) = ch {
             ch.shutdown().await;
         }
         Ok(())

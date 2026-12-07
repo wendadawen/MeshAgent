@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::net::TcpStream;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// 与 Hub 约定的首次配对码文件名（Hub 还没有任何 Link 时写入）。
 const PAIRING_FILE: &str = "pairing.code";
 
@@ -65,21 +65,12 @@ pub(super) fn launch(
     data_dir: &Path,
     bind_addr: Option<&str>,
 ) -> Result<Child, String> {
-    let (stdout, stderr) = match open_server_log(data_dir) {
-        Some(file) => {
-            let err = file
-                .try_clone()
-                .map(Stdio::from)
-                .unwrap_or_else(|_| Stdio::null());
-            (Stdio::from(file), err)
-        }
-        None => (Stdio::null(), Stdio::null()),
-    };
+    // mesh-server 自身负责写入并按上限轮转 server.log，父进程不重复打开重定向，避免双写与轮转后 inode 泄漏。
     let mut cmd = Command::new(binary);
     cmd.env("MESHAGENT_HOME", data_dir)
         .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr);
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(addr) = bind_addr {
         cmd.args(["--bind", addr]);
     }
@@ -161,14 +152,6 @@ fn server_file_name() -> &'static str {
     } else {
         "mesh-server"
     }
-}
-
-fn open_server_log(data_dir: &Path) -> Option<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join("server.log"))
-        .ok()
 }
 
 #[cfg(test)]

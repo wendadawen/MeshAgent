@@ -50,27 +50,74 @@ impl HubStore for FileHubStore {
     fn remove(&self, hub_id: &str) -> Result<(), ConnectorError> {
         self.update(|hubs| hubs.retain(|hub| hub.hub_id != hub_id))
     }
+
+    fn mutate_hub(
+        &self,
+        hub_id: &str,
+        change: Box<dyn FnOnce(&mut HubConfig) -> bool + Send>,
+    ) -> Result<Option<HubConfig>, ConnectorError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
+        let mut hubs = self.list()?;
+        let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
+            return Ok(None);
+        };
+        let dirty = change(target);
+        let updated = target.clone();
+        if dirty {
+            write_private(&self.path, &hubs)?;
+        }
+        Ok(Some(updated))
+    }
 }
 
-/// 先写同目录临时文件（创建时即为仅本机用户可读写）再原子替换，避免中途崩溃留下半份列表。
+/// 先写唯一 `0o600` 临时文件 + `sync_all` 再原子替换并 fsync 目录，避免异常掉电损坏本地凭证表。
 fn write_private(path: &Path, hubs: &[HubConfig]) -> Result<(), ConnectorError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(store_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let bytes = serde_json::to_vec_pretty(hubs).map_err(store_err)?;
-    let tmp = path.with_extension("json.tmp");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options
-        .open(&tmp)
-        .and_then(|mut file| file.write_all(&bytes))
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(store_err)
+    let write_res = options.open(&tmp).and_then(|mut file| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()
+    });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(store_err(err));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(store_err(err));
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 fn store_err(err: impl std::fmt::Display) -> ConnectorError {

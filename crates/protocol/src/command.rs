@@ -113,6 +113,9 @@ pub enum Command {
         cwd: Option<String>,
         title: Option<String>,
         permission: Option<PermissionMode>,
+        #[serde(default)]
+        #[ts(optional)]
+        idempotency_key: Option<String>,
     },
     /// 会话中途无损切换执行 Agent 或账号（仅空闲/出错态允许）。
     SwitchSessionAgent {
@@ -144,6 +147,14 @@ pub enum Command {
         #[serde(default)]
         images: Vec<ImageAttachment>,
         steer: bool,
+        #[serde(default)]
+        #[ts(optional)]
+        idempotency_key: Option<String>,
+    },
+    /// 原子操作：将排队中的一条消息移出队列并立即插话/发送，避免两步 RPC 遇抖动丢消息。
+    PromoteQueuedMessage {
+        session_id: String,
+        queue_id: String,
     },
     /// 取消队列中尚未发送的消息。
     CancelQueuedMessage {

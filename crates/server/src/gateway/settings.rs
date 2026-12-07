@@ -6,7 +6,7 @@ use std::sync::Arc;
 use mesh_protocol::{HubSettings, ProviderKind, ProxyEntry};
 use mesh_transport::validate_relay_url;
 use thiserror::Error;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::gateway::AppState;
 use crate::sessions::DEFAULT_IDLE_MINUTES;
@@ -31,6 +31,7 @@ pub(crate) enum SettingsError {
 pub(crate) struct SettingsService {
     store: Arc<dyn Store>,
     current: RwLock<HubSettings>,
+    update_lock: Mutex<()>,
     relay_tx: watch::Sender<Option<String>>,
 }
 
@@ -72,6 +73,7 @@ impl SettingsService {
                 relay_url,
                 proxies,
             }),
+            update_lock: Mutex::new(()),
             relay_tx,
         })
     }
@@ -92,8 +94,9 @@ impl SettingsService {
         relay_url: Option<String>,
         proxies: Option<Vec<ProxyEntry>>,
     ) -> Result<HubSettings, SettingsError> {
-        let mut current = self.current.write().await;
-        let mut next = current.clone();
+        // 写互斥锁串行化更新，绝不持 RwLock::write 跨越 SQLite I/O 阻塞读请求。
+        let _write_guard = self.update_lock.lock().await;
+        let mut next = self.current.read().await.clone();
         if let Some(name) = name {
             let name = name.trim();
             if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
@@ -126,23 +129,27 @@ impl SettingsService {
         if let Some(list) = proxies {
             next.proxies = clean_proxies(list)?;
         }
-        self.store.set_meta(NAME_KEY, &next.name).await?;
-        self.store
-            .set_meta(IDLE_KEY, &next.idle_minutes.to_string())
-            .await?;
+        let idle_str = next.idle_minutes.to_string();
         let encoded_models = serde_json::to_string(&next.enabled_models)
             .map_err(|err| SettingsError::Invalid(format!("模型列表序列化失败: {err}")))?;
-        self.store
-            .set_meta(ENABLED_MODELS_KEY, &encoded_models)
-            .await?;
-        self.store
-            .set_meta(RELAY_URL_KEY, next.relay_url.as_deref().unwrap_or(""))
-            .await?;
         let encoded_proxies = serde_json::to_string(&next.proxies)
             .map_err(|err| SettingsError::Invalid(format!("代理池序列化失败: {err}")))?;
-        self.store.set_meta(PROXIES_KEY, &encoded_proxies).await?;
-        let relay_changed = current.relay_url != next.relay_url;
-        *current = next.clone();
+        let relay_str = next.relay_url.as_deref().unwrap_or("");
+        self.store
+            .set_meta_batch(&[
+                (NAME_KEY, &next.name),
+                (IDLE_KEY, &idle_str),
+                (ENABLED_MODELS_KEY, &encoded_models),
+                (RELAY_URL_KEY, relay_str),
+                (PROXIES_KEY, &encoded_proxies),
+            ])
+            .await?;
+        let relay_changed = {
+            let mut current = self.current.write().await;
+            let changed = current.relay_url != next.relay_url;
+            *current = next.clone();
+            changed
+        };
         if relay_changed {
             let _ = self.relay_tx.send(next.relay_url.clone());
         }

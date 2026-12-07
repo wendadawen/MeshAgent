@@ -4,7 +4,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{ApprovalRequest, QuestionRequest, QueuedMessage, Session, SessionStatus};
+use mesh_protocol::{
+    ApprovalRequest, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus,
+};
 use mesh_providers::{
     DriverSession, EgressPolicy, ProviderError, SessionLaunchSpec, build_account_env,
     default_account_id, proxy_env_vars,
@@ -30,6 +32,9 @@ pub(super) struct LiveState {
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
+    /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
+    pub turn_model_label: Option<String>,
+    pub turn_provider: Option<ProviderKind>,
     pub turn_started_at: Option<Instant>,
     pub wait_started_at: Option<Instant>,
     pub wait_accumulated_ms: u64,
@@ -112,6 +117,8 @@ impl LiveSession {
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
                 turn_id: None,
+                turn_model_label: None,
+                turn_provider: None,
                 turn_started_at: None,
                 wait_started_at: None,
                 wait_accumulated_ms: 0,
@@ -135,6 +142,14 @@ impl LiveSession {
         engine: &Engine,
     ) -> Result<(), SessionError> {
         let _gate = self.open_gate.lock().await;
+        if engine
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(SessionError::Provider(
+                "Hub 正在停机，已拒绝启动新进程".into(),
+            ));
+        }
         if self.inner.lock().await.driver.is_some() {
             return Ok(());
         }
@@ -161,12 +176,42 @@ impl LiveSession {
             env,
             mcp_servers,
         };
-        let (boxed, rx) = provider.open(spec).await.map_err(provider_err)?;
+        let (boxed, rx) = provider.open(spec.clone()).await.map_err(provider_err)?;
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
+        // 打开期间若并发修改了模型或权限，挂入驱动前补同步，杜绝 UI 与底层热进程参数失配。
+        let drift = {
+            let state = self.inner.lock().await;
+            let s = &state.session;
+            let model_drift = (s.model != spec.model
+                || s.effort != spec.effort
+                || s.fast != spec.fast
+                || s.thinking != spec.thinking)
+                .then(|| (s.model.clone(), s.effort.clone(), s.fast, s.thinking));
+            let perm_drift = (s.permission != spec.permission).then_some(s.permission);
+            (model_drift, perm_drift)
+        };
+        if let Some((model, effort, fast, thinking)) = drift.0 {
+            let _ = driver
+                .set_model(&model, effort.as_deref(), fast, thinking)
+                .await;
+        }
+        if let Some(perm) = drift.1 {
+            let _ = driver.set_permission(perm).await;
+        }
         let alive_now = driver.process_status().await.alive;
         let now = now_ms();
         let (generation, session_to_emit) = {
             let mut state = self.inner.lock().await;
+            if engine
+                .shutting_down
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                drop(state);
+                stop_driver(driver).await;
+                return Err(SessionError::Provider(
+                    "Hub 正在停机，已取消启动新进程".into(),
+                ));
+            }
             if state.driver.is_some() {
                 drop(state);
                 stop_driver(driver).await;
@@ -211,6 +256,15 @@ impl LiveSession {
             },
             None => self.action.lock().await,
         };
+        self.detach_if_idle_locked(engine, min_idle).await
+    }
+
+    /// 在调用方已持有 `self.action` 锁的前提下，空闲时卸载并停止底层驱动（避免事件泵自死锁）。
+    pub(super) async fn detach_if_idle_locked(
+        &self,
+        engine: &Engine,
+        min_idle: Option<Duration>,
+    ) -> bool {
         let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
             if state.driver.is_none()

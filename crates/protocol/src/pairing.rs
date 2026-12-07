@@ -39,6 +39,10 @@ pub enum PairingError {
     InvalidBase64(String),
     #[error("配对码内容格式损坏: {0}")]
     InvalidJson(String),
+    #[error("不支持的配对码版本: {0}")]
+    UnsupportedVersion(u8),
+    #[error("配对码缺少 Hub 公钥指纹，请重新生成配对码")]
+    MissingHubPubKey,
 }
 
 impl PairingPayload {
@@ -49,7 +53,7 @@ impl PairingPayload {
         Ok(format!("{PAIRING_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
     }
 
-    /// 解析配对码字符串（自动忽略空白与换行）。
+    /// 解析配对码字符串（自动忽略空白与换行），并强制校验版本号与 Hub 公钥指纹非空。
     pub fn decode(raw: &str) -> Result<Self, PairingError> {
         let cleaned: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
         let Some(body) = cleaned.strip_prefix(PAIRING_PREFIX) else {
@@ -58,7 +62,15 @@ impl PairingPayload {
         let bytes = URL_SAFE_NO_PAD
             .decode(body)
             .map_err(|err| PairingError::InvalidBase64(err.to_string()))?;
-        serde_json::from_slice(&bytes).map_err(|err| PairingError::InvalidJson(err.to_string()))
+        let payload: Self = serde_json::from_slice(&bytes)
+            .map_err(|err| PairingError::InvalidJson(err.to_string()))?;
+        if payload.version != 1 {
+            return Err(PairingError::UnsupportedVersion(payload.version));
+        }
+        if payload.hub_pub_key.trim().is_empty() {
+            return Err(PairingError::MissingHubPubKey);
+        }
+        Ok(payload)
     }
 }
 

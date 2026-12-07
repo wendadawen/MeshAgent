@@ -3,6 +3,7 @@
 //! 读写拆开后各自加锁，收发互不阻塞。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -11,9 +12,22 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::traits::{Channel, TransportError};
+
+/// 单帧最大字节数（覆盖 32 MiB 明文与 Noise 分片开销，防默认 64 MiB 内存放大）。
+const MAX_WS_MESSAGE_BYTES: usize = 36 * 1024 * 1024;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) fn ws_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg
+}
 
 pub(crate) type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(crate) type ServerSocket = WebSocketStream<TcpStream>;
@@ -95,11 +109,19 @@ impl Channel for WsChannel {
             return Err(TransportError::Closed);
         }
         let message = Self::encode(payload);
-        let mut writer = self.writer.lock().await;
+        let mut writer = tokio::time::timeout(WS_WRITE_TIMEOUT, self.writer.lock())
+            .await
+            .map_err(|_| TransportError::Io("等待 WebSocket 写锁超时".into()))?;
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }
-        writer.send(message).await.map_err(map_ws)
+        tokio::time::timeout(WS_WRITE_TIMEOUT, writer.send(message))
+            .await
+            .map_err(|_| {
+                self.closed.store(true, Ordering::Release);
+                TransportError::Io("WebSocket 发送超时".into())
+            })?
+            .map_err(map_ws)
     }
 
     async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
@@ -116,9 +138,12 @@ impl Channel for WsChannel {
                 Some(Err(WsError::ConnectionClosed)) => return Ok(None),
                 Some(Err(err)) => return Err(map_ws(err)),
                 Some(Ok(Message::Ping(_))) => {
-                    // 库已把 Pong 放进写缓冲，这里刷出去，避免拆分读写后应答滞留。
-                    let mut writer = self.writer.lock().await;
-                    let _ = writer.flush().await;
+                    // 库已把 Pong 放进写缓冲，限时刷出，避免慢消费者卡死读循环。
+                    if let Ok(mut writer) =
+                        tokio::time::timeout(WS_CLOSE_TIMEOUT, self.writer.lock()).await
+                    {
+                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, writer.flush()).await;
+                    }
                 }
                 Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                 Some(Ok(Message::Close(_))) => return Ok(None),
@@ -132,11 +157,14 @@ impl Channel for WsChannel {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let mut writer = self.writer.lock().await;
-        match writer.send(Message::Close(None)).await {
-            Ok(()) => Ok(()),
-            Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => Ok(()),
-            Err(err) => Err(map_ws(err)),
+        let Ok(mut writer) = tokio::time::timeout(WS_CLOSE_TIMEOUT, self.writer.lock()).await
+        else {
+            return Ok(());
+        };
+        match tokio::time::timeout(WS_CLOSE_TIMEOUT, writer.send(Message::Close(None))).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) | Err(_) => Ok(()),
+            Ok(Err(err)) => Err(map_ws(err)),
         }
     }
 

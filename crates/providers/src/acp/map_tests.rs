@@ -1,0 +1,123 @@
+use super::*;
+
+#[test]
+fn resolves_family_plus_effort_to_acp_model_id() {
+    let models = vec![
+        AcpModel {
+            id: "gemini-4-neon-high".into(),
+            name: "Gemini 4 Neon (High)".into(),
+        },
+        AcpModel {
+            id: "grok-4.7[context=256k,reasoning_effort=high,fast=true]".into(),
+            name: "grok-4.7".into(),
+        },
+    ];
+    assert_eq!(
+        default_resolve_model("gemini-4-neon", Some("high"), false, false, &models).as_deref(),
+        Some("gemini-4-neon-high")
+    );
+    assert_eq!(
+        default_resolve_model("grok-4.7", Some("medium"), false, false, &models).as_deref(),
+        Some("grok-4.7[context=256k,reasoning_effort=medium,fast=false]")
+    );
+    assert_eq!(
+        default_resolve_model("grok-4.7", Some("high"), true, false, &models).as_deref(),
+        Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+    );
+    // 禁止反向包含跨型号错路由：缺失 neon 变体不得静默落到不含 neon 的模型
+    let carbon = vec![AcpModel {
+        id: "gemini-pro-orchestrator".into(),
+        name: "Gemini Pro Orchestrator".into(),
+    }];
+    assert_eq!(
+        default_resolve_model("gemini-pro-orchestrator-neon", None, false, false, &carbon),
+        None
+    );
+    let thinking_models = vec![
+        AcpModel {
+            id: "claude-opus-5-high".into(),
+            name: "Claude Opus 5 1M".into(),
+        },
+        AcpModel {
+            id: "claude-opus-5-thinking-high-fast".into(),
+            name: "Claude Opus 5 1M Thinking Fast".into(),
+        },
+        AcpModel {
+            id: "claude-4.6-opus-max-thinking".into(),
+            name: "Claude Opus 4.6 1M Max Thinking".into(),
+        },
+    ];
+    assert_eq!(
+        default_resolve_model("claude-opus-5", Some("high"), true, true, &thinking_models)
+            .as_deref(),
+        Some("claude-opus-5-thinking-high-fast")
+    );
+    assert_eq!(
+        default_resolve_model(
+            "claude-opus-5",
+            Some("high"),
+            false,
+            false,
+            &thinking_models
+        )
+        .as_deref(),
+        Some("claude-opus-5-high")
+    );
+    assert_eq!(
+        default_resolve_model(
+            "claude-4.6-opus",
+            Some("max"),
+            false,
+            true,
+            &thinking_models
+        )
+        .as_deref(),
+        Some("claude-4.6-opus-max-thinking")
+    );
+}
+
+#[test]
+fn maps_acp_session_updates_and_permission_requests() {
+    let thought = map_session_update(&json!({
+        "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "思路" } }
+    }));
+    assert!(matches!(thought.as_slice(), [DriverEvent::ThinkingDelta { text }] if text == "思路"));
+
+    let hook = map_session_update(&json!({
+        "update": { "sessionUpdate": "tool_call", "toolCallId": "h1", "kind": "hookAdditionalContexts", "title": "" }
+    }));
+    assert!(hook.is_empty());
+
+    let done = map_session_update(&json!({
+        "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": { "stdout": "Cargo.toml\n" } }
+    }));
+    assert!(matches!(
+        done.as_slice(),
+        [DriverEvent::ToolFinished { call_id, ok: true, output_summary }] if call_id == "c1" && output_summary == "Cargo.toml"
+    ));
+
+    let ctx = map_session_update(&json!({
+        "update": { "sessionUpdate": "usage_update", "used": 15887, "size": 1048576 }
+    }));
+    assert!(matches!(
+        ctx.as_slice(),
+        [DriverEvent::ContextUpdated {
+            used: 15887,
+            limit: Some(1048576)
+        }]
+    ));
+
+    let usage = parse_prompt_usage(
+        &json!({ "usage": { "inputTokens": 100, "cacheReadTokens": 80, "outputTokens": 25, "totalTokens": 125 } }),
+    );
+    assert_eq!(
+        usage,
+        Some(TurnUsage {
+            input_tokens: 100,
+            output_tokens: 25,
+            total_tokens: 125,
+            cache_read_tokens: 80,
+            cache_creation_tokens: 0,
+        })
+    );
+}

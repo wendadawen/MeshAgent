@@ -1,0 +1,152 @@
+.wrap {
+  margin: 4px 0 8px;
+  padding: 8px 10px 7px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: var(--fs-2xs);
+}
+
+.title {
+  color: var(--color-text-3);
+  font-weight: 500;
+}
+
+.stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  color: var(--color-text-2);
+}
+
+.compactBadge {
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
+  font-family: var(--font-sans);
+  font-weight: 500;
+}
+
+.canvas {
+  position: relative;
+  width: 100%;
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  height: 88px;
+  overflow: visible;
+}
+
+.grid {
+  stroke: var(--color-line);
+  stroke-width: 1;
+}
+
+.limitLine {
+  stroke: var(--color-warn);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  opacity: 0.7;
+}
+
+.gradTop {
+  stop-color: var(--color-accent);
+  stop-opacity: 0.24;
+}
+
+.gradBottom {
+  stop-color: var(--color-accent);
+  stop-opacity: 0.02;
+}
+
+.line {
+  fill: none;
+  stroke: var(--color-accent);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.cursor {
+  stroke: var(--color-line-strong);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+
+.dot {
+  fill: var(--color-accent);
+}
+
+.dotActive {
+  fill: var(--color-accent);
+  stroke: var(--color-surface);
+  stroke-width: 1.5;
+}
+
+.dotWarn {
+  fill: var(--color-warn);
+}
+
+.dotWarnActive {
+  fill: var(--color-warn);
+  stroke: var(--color-surface);
+  stroke-width: 1.5;
+}
+
+.hit {
+  fill: transparent;
+  cursor: pointer;
+}
+
+.yMaxLabel {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  pointer-events: none;
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.footTime {
+  font-family: var(--font-mono);
+  color: var(--color-text-4);
+}
+
+.footVal {
+  font-family: var(--font-mono);
+  color: var(--color-text);
+  font-weight: 500;
+}
+
+.footTag {
+  margin-left: auto;
+  color: var(--color-warn);
+  font-weight: 500;
+}
+
+.footHint {
+  margin-left: auto;
+  color: var(--color-text-4);
+}

@@ -1,6 +1,7 @@
 //! 账号隔离管理、多桶额度统计与出口代理探测。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use mesh_protocol::{
     AccountProfile, AccountQuota, ErrorCode, ErrorPayload, Event, ProviderKind, QuotaBucket,
@@ -8,6 +9,7 @@ use mesh_protocol::{
 };
 use mesh_providers::{
     EgressPolicy, check_account_logged_in, default_account_id, is_default_account_id,
+    proxy_env_vars,
 };
 use uuid::Uuid;
 
@@ -16,6 +18,7 @@ use crate::gateway::AppState;
 const FIVE_HOURS_MS: i64 = 5 * 60 * 60 * 1000;
 const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const LABEL_MAX_CHARS: usize = 32;
+const ACCOUNT_ID_MAX_LEN: usize = 64;
 
 pub(crate) async fn list_accounts(state: &AppState) -> Result<Vec<AccountProfile>, ErrorPayload> {
     state.store.list_accounts().await.map_err(Into::into)
@@ -39,6 +42,7 @@ pub(crate) async fn save_account(
     profile.id = if id.is_empty() {
         Uuid::new_v4().to_string()
     } else {
+        validate_account_id(&id, profile.provider)?;
         id
     };
 
@@ -74,24 +78,33 @@ pub(crate) async fn save_account(
         ));
     }
 
-    // 非默认账号未填隔离目录时，自动分配 ~/.meshagent/accounts/<id> 并设置 0o700
+    // 非默认账号未填隔离目录时，自动分配 ~/.meshagent/accounts/<id>；自定义目录严格校验防路径遍历与敏感目录破坏
     if is_default_account_id(&profile.id) {
         profile.home_dir = None;
     } else {
+        let existing_accounts = state
+            .store
+            .list_accounts()
+            .await
+            .map_err(ErrorPayload::from)?;
         let custom_dir = profile
             .home_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        profile.home_dir = Some(custom_dir.unwrap_or_else(|| {
-            state
+        let resolved_dir = match custom_dir {
+            Some(dir) => {
+                validate_custom_home_dir(&dir, &profile.id, &state.data_dir, &existing_accounts)?
+            }
+            None => state
                 .data_dir
                 .join("accounts")
                 .join(&profile.id)
                 .to_string_lossy()
-                .into_owned()
-        }));
+                .into_owned(),
+        };
+        profile.home_dir = Some(resolved_dir);
     }
 
     if let Some(raw_key) = api_key {
@@ -115,6 +128,11 @@ pub(crate) async fn save_account(
         .save_account(&profile)
         .await
         .map_err(ErrorPayload::from)?;
+    state
+        .sessions
+        .stop_sessions_for_account(profile.provider, &profile.id)
+        .await;
+    state.providers.invalidate(profile.provider).await;
     Ok(profile)
 }
 
@@ -122,11 +140,76 @@ pub(crate) async fn delete_account(
     state: &AppState,
     account_id: &str,
 ) -> Result<bool, ErrorPayload> {
-    state
+    let existing = state
+        .store
+        .list_accounts()
+        .await
+        .map_err(ErrorPayload::from)?
+        .into_iter()
+        .find(|a| a.id == account_id);
+    let removed = state
         .store
         .delete_account(account_id)
         .await
-        .map_err(Into::into)
+        .map_err(ErrorPayload::from)?;
+    if let Some(profile) = existing {
+        state
+            .sessions
+            .stop_sessions_for_account(profile.provider, &profile.id)
+            .await;
+        state.providers.invalidate(profile.provider).await;
+        if removed
+            && !is_default_account_id(&profile.id)
+            && let Some(home) = profile.home_dir.as_deref()
+        {
+            cleanup_managed_account_dir(&state.data_dir, &profile.id, Path::new(home));
+        }
+    }
+    Ok(removed)
+}
+
+/// 为模型探测解析各厂商默认账号的出口代理环境变量；若开启防国内直连且出口未通过，则阻止直连探测。
+pub(crate) async fn resolve_probe_egress(
+    state: &AppState,
+) -> (
+    HashMap<ProviderKind, Vec<(String, String)>>,
+    HashSet<ProviderKind>,
+) {
+    let mut env_map = HashMap::new();
+    let mut blocked = HashSet::new();
+    let Ok(accounts) = state.store.list_accounts().await else {
+        return (env_map, blocked);
+    };
+    for kind in [ProviderKind::Cursor, ProviderKind::Agy] {
+        let def_id = default_account_id(kind);
+        let Some(profile) = accounts.iter().find(|a| a.id == def_id) else {
+            continue;
+        };
+        if !profile.block_cn_direct && profile.proxy_url.is_none() {
+            continue;
+        }
+        let policy = if profile.block_cn_direct {
+            EgressPolicy::ProxyOnly
+        } else {
+            EgressPolicy::ProxyWarnOnly
+        };
+        match state
+            .egress
+            .resolve(profile.proxy_url.as_deref(), policy)
+            .await
+        {
+            Ok(resolved) => {
+                if let Some(local_url) = resolved.local_http_url {
+                    env_map.insert(kind, proxy_env_vars(&local_url));
+                }
+            }
+            Err(_) if profile.block_cn_direct => {
+                blocked.insert(kind);
+            }
+            Err(_) => {}
+        }
+    }
+    (env_map, blocked)
 }
 
 #[derive(Default)]
@@ -304,7 +387,7 @@ pub(crate) async fn test_proxy(state: &AppState, proxy_url: &str, block_cn_direc
     } else {
         EgressPolicy::ProxyWarnOnly
     };
-    match state.egress.resolve(Some(proxy_url), policy).await {
+    match state.egress.check_proxy(proxy_url, policy).await {
         Ok(resolved) => Reply::ProxyCheck {
             ok: true,
             exit_country: resolved.exit_country,
@@ -318,6 +401,118 @@ pub(crate) async fn test_proxy(state: &AppState, proxy_url: &str, block_cn_direc
             detail: err.to_string(),
         },
     }
+}
+
+fn validate_account_id(id: &str, provider: ProviderKind) -> Result<(), ErrorPayload> {
+    if id.len() > ACCOUNT_ID_MAX_LEN
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "账号 ID 仅允许字母、数字及 - _ . :，且长度不超过 64",
+        ));
+    }
+    if id.starts_with("default:") && id != default_account_id(provider) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "保留前缀 default: 仅限当前厂商的本机默认账号",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_custom_home_dir(
+    raw: &str,
+    self_id: &str,
+    data_dir: &Path,
+    existing: &[AccountProfile],
+) -> Result<String, ErrorPayload> {
+    let path = Path::new(raw);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "自定义隔离目录必须是不含 .. 的绝对路径",
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "自定义隔离目录不允许使用符号链接",
+        ));
+    }
+    let norm = normalize_path(path);
+    if norm.parent().is_none() {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "隔离目录不能指向根目录",
+        ));
+    }
+    let norm_data = normalize_path(data_dir);
+    let managed_root = norm_data.join("accounts");
+    if (paths_overlap(&norm, &norm_data) && !norm.starts_with(&managed_root))
+        || norm == managed_root
+    {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "隔离目录不能指向 MeshAgent 内部数据或密钥目录",
+        ));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let norm_home = normalize_path(&home);
+        if norm == norm_home {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "隔离目录不能直接指向用户主目录",
+            ));
+        }
+        for forbidden in [".ssh", ".aws", ".gnupg", ".kube", ".config"] {
+            if paths_overlap(&norm, &norm_home.join(forbidden)) {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    format!("隔离目录不能指向敏感系统目录 ~/{forbidden}"),
+                ));
+            }
+        }
+    }
+    for other in existing {
+        if other.id == self_id {
+            continue;
+        }
+        if let Some(other_dir) = other.home_dir.as_deref() {
+            let norm_other = normalize_path(Path::new(other_dir));
+            if paths_overlap(&norm, &norm_other) {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "隔离目录与已有账号目录重叠",
+                ));
+            }
+        }
+    }
+    Ok(norm.to_string_lossy().into_owned())
+}
+
+fn cleanup_managed_account_dir(data_dir: &Path, account_id: &str, home: &Path) {
+    let expected = normalize_path(&data_dir.join("accounts").join(account_id));
+    let actual = normalize_path(home);
+    if actual == expected
+        && expected.exists()
+        && let Err(err) = std::fs::remove_dir_all(&expected)
+    {
+        tracing::warn!(path = %expected.display(), "清理已删除账号隔离目录失败: {err}");
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 #[cfg(test)]

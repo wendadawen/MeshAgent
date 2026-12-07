@@ -32,21 +32,18 @@ enum BridgeEventDto {
         hub_id: String,
         envelope: EventEnvelope,
     },
+    StreamLagged,
 }
 
-fn spawn_event_forwarder(
-    app: AppHandle,
-    pool: Arc<HubPool>,
-    hubs: Arc<FileHubStore>,
-    notifier: Arc<MobileNotifier>,
-) {
+fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubStore>) {
     let mut rx = pool.subscribe();
     tauri::async_runtime::spawn(async move {
         loop {
             let event = match rx.recv().await {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "移动端桥接事件流滞后，跳过旧帧继续转发");
+                    tracing::warn!(skipped, "移动端桥接事件流滞后，通知前端重载活跃会话");
+                    let _ = app.emit(BRIDGE_EVENT_NAME, BridgeEventDto::StreamLagged);
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -64,12 +61,39 @@ fn spawn_event_forwarder(
                     }
                 }
                 HubEvent::Envelope { hub_id, envelope } => {
-                    // 在 Rust 原生线程直接判定并发送系统通知，彻底绕过 Android 后台挂起的 WebView。
-                    notifier.handle_envelope(&app, &hub_id, &envelope);
                     BridgeEventDto::Envelope { hub_id, envelope }
                 }
             };
             let _ = app.emit(BRIDGE_EVENT_NAME, payload);
+        }
+    });
+}
+
+/// 独立的原生通知消费者：与 WebView 桥接解耦，避免后台 WebView 阻塞导致通知丢帧或滞后。
+fn spawn_notifier_listener(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<MobileNotifier>) {
+    let mut rx = pool.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let event = match rx.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "移动端原生通知事件流滞后，跳过旧帧继续监听");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            match event {
+                HubEvent::StateChanged {
+                    hub_id,
+                    state: ConnectionState::Connected { latest_seq, .. },
+                } => {
+                    notifier.on_connected(&hub_id, latest_seq);
+                }
+                HubEvent::Envelope { hub_id, envelope } => {
+                    notifier.handle_envelope(&app, &hub_id, &envelope);
+                }
+                HubEvent::StateChanged { .. } => {}
+            }
         }
     });
 }
@@ -94,7 +118,8 @@ pub fn run() {
                 hubs: Arc::clone(&hubs),
                 notifier: Arc::clone(&notifier),
             });
-            spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs, notifier);
+            spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs);
+            spawn_notifier_listener(app.handle().clone(), Arc::clone(&pool), notifier);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

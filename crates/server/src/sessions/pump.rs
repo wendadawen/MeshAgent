@@ -143,6 +143,7 @@ async fn handle_event(
         DriverEvent::ExternalId { external_id } => {
             apply_external_id(engine, live, external_id).await
         }
+        DriverEvent::SessionReset { reason } => on_session_reset(engine, live, reason).await,
         DriverEvent::TextDelta { text } => relay(engine, live, Event::TextDelta { text }).await,
         DriverEvent::ThinkingDelta { text } => {
             relay(engine, live, Event::ThinkingDelta { text }).await
@@ -237,6 +238,33 @@ async fn apply_external_id(
     let session = {
         let mut state = live.inner.lock().await;
         state.session.external_id = Some(external_id);
+        state.session.updated_at = now_ms();
+        state.session.clone()
+    };
+    engine::persist(engine, &session).await?;
+    publish_session(engine, &session).await
+}
+
+/// 底层 CLI 续聊失败并新建空白会话时，自动重建交接上下文供下一轮无损延续，杜绝静默失忆。
+async fn on_session_reset(
+    engine: &Engine,
+    live: &LiveSession,
+    reason: String,
+) -> Result<(), SessionError> {
+    tracing::warn!(%reason, "底层会话已重建，自动生成交接上下文以防失忆");
+    let sid = live.inner.lock().await.session.id.clone();
+    let rebuilt = crate::sessions::handoff::build_handoff_context(engine, &sid)
+        .await
+        .ok()
+        .flatten()
+        .map(|(prompt, _)| prompt);
+    let session = {
+        let mut state = live.inner.lock().await;
+        if let Some(prompt) = rebuilt {
+            state.pending_handoff.get_or_insert(prompt);
+            state.handoff_checked = true;
+        }
+        state.session.context_used = None;
         state.session.updated_at = now_ms();
         state.session.clone()
     };
@@ -350,44 +378,72 @@ async fn on_turn_finished(
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
-    let (session, turn_id, duration_ms, wait_ms, next, queue) = {
+    let (
+        session,
+        turn_id,
+        turn_model_label,
+        turn_provider,
+        duration_ms,
+        wait_ms,
+        next,
+        queue,
+        should_detach,
+        reset_failed_handoff_driver,
+    ) = {
         let mut state = live.inner.lock().await;
         state.pending.clear();
         state.pending_questions.clear();
+        let mut reset_failed_handoff_driver = false;
         if ok {
             state.in_flight_handoff = None;
         } else if let Some(ctx) = state.in_flight_handoff.take() {
             state.pending_handoff.get_or_insert(ctx);
+            // 若新会话已落盘 external_id 但首轮交接失败/被打断，必须重置 external_id 并停旧进程，避免重试时二次重复注入交接全文。
+            if state.session.external_id.is_some() {
+                state.session.external_id = None;
+                reset_failed_handoff_driver = true;
+            }
         }
         let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
+        let turn_model_label = state
+            .turn_model_label
+            .take()
+            .unwrap_or_else(|| format_model_label(&state.session));
+        let turn_provider = state.turn_provider.take().unwrap_or(state.session.provider);
         let (duration_ms, wait_ms) = state.take_turn_timing();
         let hold = state.hold_queue;
         state.hold_queue = false;
-        state.session.status = if ok || interrupted {
+        state.session.status = if state.session.archived {
+            SessionStatus::Archived
+        } else if ok || interrupted {
             SessionStatus::Idle
         } else {
             SessionStatus::Error
         };
         state.session.updated_at = now_ms();
         state.last_activity = std::time::Instant::now();
-        let next = if hold {
+        let next = if hold || state.session.archived {
             None
         } else {
             state.queue.pop_front().map(|item| (item.text, item.images))
         };
         let queue = queue_snapshot(&state.queue);
+        let should_detach = state.session.archived;
         (
             state.session.clone(),
             turn_id,
+            turn_model_label,
+            turn_provider,
             duration_ms,
             wait_ms,
             next,
             queue,
+            should_detach,
+            reset_failed_handoff_driver,
         )
     };
     engine::persist(engine, &session).await?;
     let session_id = session.id.clone();
-    let model_label = format_model_label(&session);
     publish_session(engine, &session).await?;
     engine::publish(
         engine,
@@ -399,13 +455,20 @@ async fn on_turn_finished(
             error,
             duration_ms,
             wait_ms,
-            model: Some(model_label),
-            provider: Some(session.provider),
+            model: Some(turn_model_label),
+            provider: Some(turn_provider),
             account_id: session.account_id.clone(),
             usage,
         },
     )
     .await?;
+    if reset_failed_handoff_driver {
+        live.force_stop().await;
+    }
+    if should_detach {
+        live.detach_if_idle_locked(engine, None).await;
+        return Ok(());
+    }
     if let Some((text, images)) = next {
         engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
         begin_turn(engine, live, &text, images).await?;

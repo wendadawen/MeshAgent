@@ -1,6 +1,7 @@
 // 会话信息弹层：用量、运行参数、子会话编组（或子会话的来源）。
 
 import { useEffect, useState, type ReactNode } from "react";
+import { ContextChart } from "../../components/ContextChart";
 import { Icon } from "../../components/Icon";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
@@ -105,6 +106,9 @@ export function SessionInfo(props: { session: Session }) {
           <ProgressBar percent={pct} variant="meter" warnAt={75} />
         </div>
       )}
+      {timeline.contextHistory.length > 0 ? (
+        <ContextChart points={timeline.contextHistory} limit={session.context_limit} />
+      ) : null}
       <Row label="tokens">
         {hasUsage
           ? totalCacheRead > 0

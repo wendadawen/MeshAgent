@@ -140,6 +140,20 @@ pub trait HubStore: Send + Sync {
     /// 新增或更新（同一 `hub_id` 原位替换）。
     fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError>;
     fn remove(&self, hub_id: &str) -> Result<(), ConnectorError>;
+    /// 锁内原子更新单个已保存 Hub 的局部字段（闭包返回 `true` 才写盘），杜绝并发读-改-写丢失更新。
+    fn mutate_hub(
+        &self,
+        hub_id: &str,
+        change: Box<dyn FnOnce(&mut HubConfig) -> bool + Send>,
+    ) -> Result<Option<HubConfig>, ConnectorError> {
+        let Some(mut hub) = self.list()?.into_iter().find(|item| item.hub_id == hub_id) else {
+            return Ok(None);
+        };
+        if change(&mut hub) {
+            self.save(&hub)?;
+        }
+        Ok(Some(hub))
+    }
 }
 
 /// 内存实现（供单元测试使用）。
@@ -170,6 +184,19 @@ impl HubStore for MemoryHubStore {
         self.hubs()?.retain(|hub| hub.hub_id != hub_id);
         Ok(())
     }
+
+    fn mutate_hub(
+        &self,
+        hub_id: &str,
+        change: Box<dyn FnOnce(&mut HubConfig) -> bool + Send>,
+    ) -> Result<Option<HubConfig>, ConnectorError> {
+        let mut hubs = self.hubs()?;
+        let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
+            return Ok(None);
+        };
+        let _ = change(target);
+        Ok(Some(target.clone()))
+    }
 }
 
 /// 同一 Hub 原位替换，新 Hub 追加到末尾（各平台实现共用）。
@@ -180,7 +207,7 @@ pub fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
     }
 }
 
-/// 当 Hub 远端名称发生变化时，同步刷新本地 `HubStore` 中的持久化名称（无变化时不写盘）。
+/// 当 Hub 远端名称发生变化时，原子同步刷新本地 `HubStore` 中的持久化名称（无变化时不写盘）。
 pub fn sync_hub_name(
     store: &dyn HubStore,
     hub_id: &str,
@@ -190,13 +217,19 @@ pub fn sync_hub_name(
     if trimmed.is_empty() {
         return Ok(false);
     }
-    let Some(mut hub) = store.list()?.into_iter().find(|item| item.hub_id == hub_id) else {
-        return Ok(false);
-    };
-    if hub.name == trimmed {
-        return Ok(false);
-    }
-    hub.name = trimmed.to_owned();
-    store.save(&hub)?;
-    Ok(true)
+    let next = trimmed.to_owned();
+    let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&changed);
+    let _ = store.mutate_hub(
+        hub_id,
+        Box::new(move |hub| {
+            if hub.name == next {
+                return false;
+            }
+            hub.name = next;
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        }),
+    )?;
+    Ok(changed.load(std::sync::atomic::Ordering::Relaxed))
 }

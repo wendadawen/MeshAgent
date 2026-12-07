@@ -177,12 +177,18 @@ struct Harness {
     log: Arc<Mutex<Vec<String>>>,
     interrupts: Arc<AtomicUsize>,
     approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
+    data_dir: std::path::PathBuf,
     dir: std::path::PathBuf,
 }
 
 async fn harness() -> Result<Harness, String> {
-    let dir = std::env::temp_dir().join(format!("mesh-ses-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&dir)
+    let root = std::env::temp_dir().join(format!("mesh-ses-{}", uuid::Uuid::new_v4()));
+    let data_dir = root.join("data");
+    let work_dir = root.join("work");
+    tokio::fs::create_dir_all(&data_dir)
+        .await
+        .map_err(|err| err.to_string())?;
+    tokio::fs::create_dir_all(&work_dir)
         .await
         .map_err(|err| err.to_string())?;
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -199,11 +205,12 @@ async fn harness() -> Result<Harness, String> {
     let mut registry = ProviderRegistry::new();
     registry.register(fake);
     Ok(Harness {
-        manager: SessionManager::new(Arc::new(store), Arc::new(registry), dir.clone()),
+        manager: SessionManager::new(Arc::new(store), Arc::new(registry), data_dir.clone()),
         log,
         interrupts,
         approvals,
-        dir,
+        data_dir,
+        dir: work_dir,
     })
 }
 
@@ -230,7 +237,12 @@ async fn wait_event(
 
 #[tokio::test]
 async fn creates_session_and_runs_turn() -> Result<(), String> {
-    let Harness { manager, dir, .. } = harness().await?;
+    let Harness {
+        manager,
+        data_dir,
+        dir,
+        ..
+    } = harness().await?;
     assert!(
         manager
             .create_session(
@@ -291,7 +303,8 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
     })
     .await?;
     assert!(
-        dir.join("sessions")
+        data_dir
+            .join("sessions")
             .join(&no_proj.id)
             .join("workspace")
             .is_dir()

@@ -544,7 +544,7 @@ async fn lan_failure_falls_back_to_relay_and_reports_via() {
         version: 1,
         node_id: "h-relay".into(),
         name: "远程".into(),
-        hub_pub_key: String::new(),
+        hub_pub_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
         lan_addrs: vec!["127.0.0.1:1".into()],
         relay_url: None,
         secret: "sec".into(),

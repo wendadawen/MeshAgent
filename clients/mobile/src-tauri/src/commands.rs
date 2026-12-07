@@ -155,6 +155,7 @@ pub async fn mesh_pair_hub(
 #[tauri::command]
 pub async fn mesh_remove_hub(state: State<'_, MobileState>, hub_id: String) -> CommandResult<()> {
     let _ = state.pool.disconnect(&hub_id).await;
+    state.notifier.clear_hub(&hub_id);
     Ok(state.hubs.remove(&hub_id)?)
 }
 
@@ -164,23 +165,25 @@ pub async fn mesh_update_hub_network(
     hub_id: String,
     patch: HubNetworkPatchDto,
 ) -> CommandResult<HubEntryDto> {
-    let mut hub = state
+    let hub = state
         .hubs
-        .list()?
-        .into_iter()
-        .find(|item| item.hub_id == hub_id)
+        .mutate_hub(
+            &hub_id,
+            Box::new(move |hub: &mut HubConfig| {
+                if let Some(lan_first) = patch.lan_first {
+                    hub.lan_first = lan_first;
+                }
+                if let Some(use_relay) = patch.use_relay {
+                    hub.use_relay = use_relay;
+                }
+                if let Some(ref relay_url) = patch.relay_url {
+                    let trimmed = relay_url.trim();
+                    hub.relay_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                true
+            }),
+        )?
         .ok_or(ErrorCode::HubNotFound)?;
-    if let Some(lan_first) = patch.lan_first {
-        hub.lan_first = lan_first;
-    }
-    if let Some(use_relay) = patch.use_relay {
-        hub.use_relay = use_relay;
-    }
-    if let Some(relay_url) = patch.relay_url {
-        let trimmed = relay_url.trim();
-        hub.relay_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    state.hubs.save(&hub)?;
     Ok(HubEntryDto::from(&hub))
 }
 

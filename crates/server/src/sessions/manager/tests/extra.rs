@@ -10,6 +10,7 @@ async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
         interrupts,
         approvals,
         dir,
+        ..
     } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager

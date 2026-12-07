@@ -34,6 +34,13 @@ pub trait Store: Send + Sync {
     /// 读取或写入节点级键值元数据（如 `node_id`）。
     async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError>;
     async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError>;
+    /// 在单个事务内原子写入多组节点级键值元数据，避免半更新状态。
+    async fn set_meta_batch(&self, pairs: &[(&str, &str)]) -> Result<(), StoreError> {
+        for (key, value) in pairs {
+            self.set_meta(key, value).await?;
+        }
+        Ok(())
+    }
 
     /// 会话增删改查（支持按关键词搜索与归档筛选）。
     async fn save_session(&self, session: &Session) -> Result<(), StoreError>;

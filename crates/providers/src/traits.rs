@@ -86,6 +86,8 @@ pub enum DriverEvent {
     ProcessStateChanged { alive: bool },
     /// 底层 CLI 分配或确认的持久化会话 ID（落盘后供休眠与重启自动续聊）。
     ExternalId { external_id: String },
+    /// 底层续聊（如 `session/load` / `thread/resume`）失败并已回退新建空白会话，需会话层重建交接上下文。
+    SessionReset { reason: String },
     /// 助手正文增量。
     TextDelta { text: String },
     /// 思考过程增量。
@@ -184,6 +186,10 @@ pub trait SessionDriver: Send + Sync {
     fn kind(&self) -> ProviderKind;
     /// 探测 Hub 本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
+    /// 携带指定隔离/代理环境变量探测本机 CLI，确保 `models` 探测同样遵守出口策略。
+    async fn probe_with_env(&self, _extra_env: &[(String, String)]) -> ProviderInfo {
+        self.probe().await
+    }
     /// 打开或恢复一个会话，返回控制句柄与标准事件流接收端。
     async fn open(
         &self,
@@ -257,4 +263,16 @@ pub trait EgressResolver: Send + Sync {
         proxy_url: Option<&str>,
         policy: EgressPolicy,
     ) -> Result<ResolvedProxy, ProviderError>;
+
+    /// 一次性探测代理连通性与出口国家（不常驻本地回环桥，且代理不可达时一律返回错误）。
+    async fn check_proxy(
+        &self,
+        proxy_url: &str,
+        policy: EgressPolicy,
+    ) -> Result<ResolvedProxy, ProviderError> {
+        self.resolve(Some(proxy_url), policy).await
+    }
+
+    /// 停机时回收全部本地回环代理桥与在途连接任务。
+    async fn shutdown(&self) {}
 }

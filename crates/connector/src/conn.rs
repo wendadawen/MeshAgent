@@ -2,11 +2,13 @@
 
 mod session;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorPayload, Reply};
 use mesh_transport::Transport;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
@@ -75,8 +77,14 @@ pub(crate) struct ConnArgs {
     /// 连接池内部键与对外事件 `hub_id`（正常连接与 `config.hub_id` 相同；配对探测为临时键）。
     pub slot_id: String,
     pub config: HubConfig,
-    pub transport: std::sync::Arc<dyn Transport>,
+    pub transport: Arc<dyn Transport>,
     pub events_tx: broadcast::Sender<HubEvent>,
+    pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
+    pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
+    pub conn_gen: u64,
+    pub wake: Arc<Notify>,
+    pub initial_seq: u64,
+    pub initial_synced: bool,
     pub timing: ConnTiming,
 }
 
@@ -108,14 +116,16 @@ pub(crate) fn spawn_conn(
     cancel_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     let backoff = args.timing.backoff_initial;
+    let last_seq = args.initial_seq;
+    let synced = args.initial_synced;
     tokio::spawn(async move {
         let mut machine = ConnMachine {
             args,
             state_tx,
             rpc_rx,
             cancel_rx,
-            last_seq: 0,
-            synced: false,
+            last_seq,
+            synced,
             attempt: 0,
             backoff,
         };
@@ -142,6 +152,8 @@ impl ConnMachine {
                 }
                 SessionEnd::Lost(message) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %message, "连接中断，准备重连");
+                    // 断线瞬间立即清空待发队列，杜绝旧连接周期的写指令跨越重连幽灵执行。
+                    self.fail_queued();
                     self.attempt = self.attempt.saturating_add(1);
                     self.publish(ConnectionState::Reconnecting {
                         attempt: self.attempt,
@@ -157,7 +169,22 @@ impl ConnMachine {
         self.fail_queued();
     }
 
+    fn save_cursor(&self) {
+        if let Ok(mut map) = self.args.cursors.lock() {
+            map.insert(self.args.slot_id.clone(), (self.last_seq, self.synced));
+        }
+    }
+
     fn publish(&self, state: ConnectionState) {
+        let is_current = self
+            .args
+            .active_gens
+            .lock()
+            .map(|m| m.get(&self.args.slot_id).copied() == Some(self.args.conn_gen))
+            .unwrap_or(true);
+        if !is_current {
+            return;
+        }
         let _ = self.state_tx.send(state.clone());
         let _ = self.args.events_tx.send(HubEvent::StateChanged {
             hub_id: self.args.slot_id.clone(),
@@ -179,6 +206,7 @@ impl ConnMachine {
         tokio::select! {
             biased;
             _ = until_cancelled(&mut cancel_rx) => Err(()),
+            _ = self.args.wake.notified() => Ok(()),
             _ = tokio::time::sleep(self.backoff) => Ok(()),
         }
     }

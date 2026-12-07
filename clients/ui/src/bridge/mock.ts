@@ -283,6 +283,16 @@ export function createMockBridge(): ClientBridge {
       }
       case "send_message":
         return send(command.session_id, command.text, command.images, command.steer);
+      case "promote_queued_message": {
+        const list = queues.get(command.session_id) ?? [];
+        const idx = list.findIndex((q) => q.id === command.queue_id);
+        if (idx < 0) throw mockError("not_found");
+        const [item] = list.splice(idx, 1);
+        queues.set(command.session_id, list);
+        push(command.session_id, { type: "queue_updated", queue: [...list] });
+        if (!item) throw mockError("not_found");
+        return send(command.session_id, item.text, item.images, runs.has(command.session_id));
+      }
       case "cancel_queued_message": {
         const list = (queues.get(command.session_id) ?? []).filter(
           (q) => q.id !== command.queue_id,

@@ -1,20 +1,26 @@
 //! 多 Hub 连接池。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{Command, PairingPayload, Reply};
-use mesh_transport::{Transport, lan_url};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use mesh_transport::{Transport, decode_public_key, lan_url};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, spawn_conn};
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent};
 
+/// 广播事件通道容量（大于服务端单批 2000 补齐上限，避免移动后台 WebView 挂起致 Lagged 丢帧）。
+const EVENTS_BROADCAST_CAP: usize = 4096;
+
 struct HubSlot {
+    config: HubConfig,
     cancel_tx: watch::Sender<bool>,
+    wake: Arc<Notify>,
     state_rx: watch::Receiver<ConnectionState>,
     rpc_tx: mpsc::Sender<PendingRpc>,
     join: StdMutex<Option<JoinHandle<()>>>,
@@ -25,6 +31,12 @@ pub struct HubPool {
     transport: Arc<dyn Transport>,
     events_tx: broadcast::Sender<HubEvent>,
     hubs: StdMutex<HashMap<String, HubSlot>>,
+    /// 跨重连/重建保留的 `hub_id -> (last_seq, synced)` 续传游标，仅在显式 disconnect 时清除。
+    cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
+    /// 每个槽位当前生效的连接代际号，抑制并发重连时旧连接迟到的 `Disconnected` 事件。
+    active_gens: Arc<StdMutex<HashMap<String, u64>>>,
+    next_gen: AtomicU64,
+    slot_lock: AsyncMutex<()>,
     timing: ConnTiming,
 }
 
@@ -39,11 +51,15 @@ impl HubPool {
     }
 
     pub(crate) fn with_timing(transport: Arc<dyn Transport>, timing: ConnTiming) -> Self {
-        let (events_tx, _) = broadcast::channel(512);
+        let (events_tx, _) = broadcast::channel(EVENTS_BROADCAST_CAP);
         Self {
             transport,
             events_tx,
             hubs: StdMutex::new(HashMap::new()),
+            cursors: Arc::new(StdMutex::new(HashMap::new())),
+            active_gens: Arc::new(StdMutex::new(HashMap::new())),
+            next_gen: AtomicU64::new(1),
+            slot_lock: AsyncMutex::new(()),
             timing,
         }
     }
@@ -60,12 +76,21 @@ impl HubPool {
                 "已连接该 Hub，无需重复配对".into(),
             ));
         }
+        let pub_key = payload.hub_pub_key.trim().to_owned();
+        if pub_key.is_empty() {
+            return Err(ConnectorError::InvalidPairingCode(
+                "配对码缺少 Hub 公钥指纹，请重新生成".into(),
+            ));
+        }
+        decode_public_key(&pub_key).map_err(|err| {
+            ConnectorError::InvalidPairingCode(format!("配对码中的 Hub 公钥无效: {err}"))
+        })?;
         let mut hub = HubConfig {
             hub_id: payload.node_id,
             name: payload.name,
             lan_urls: payload.lan_addrs.iter().map(|addr| lan_url(addr)).collect(),
             relay_url: payload.relay_url,
-            hub_pub_key: (!payload.hub_pub_key.trim().is_empty()).then_some(payload.hub_pub_key),
+            hub_pub_key: Some(pub_key),
             token: None,
             lan_first: true,
             use_relay: true,
@@ -101,22 +126,52 @@ impl HubPool {
     }
 
     async fn connect_slot(&self, slot_id: String, config: HubConfig) {
-        self.stop_hub(&slot_id).await;
+        let _guard = self.slot_lock.lock().await;
+        // 若同配置槽位已在运行（如移动端切回前台触发重连/探活），只发唤醒信号保留原 ConnMachine 与 last_seq，绝不销毁重建！
+        {
+            let hubs = lock(&self.hubs);
+            if let Some(existing) = hubs.get(&slot_id)
+                && existing.config == config
+                && !matches!(
+                    *existing.state_rx.borrow(),
+                    ConnectionState::Disconnected { .. }
+                )
+            {
+                existing.wake.notify_one();
+                return;
+            }
+        }
+        self.stop_hub_locked(&slot_id, false).await;
+        let conn_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        lock(&self.active_gens).insert(slot_id.clone(), conn_gen);
+        let (initial_seq, initial_synced) = lock(&self.cursors)
+            .get(&slot_id)
+            .copied()
+            .unwrap_or((0, false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (state_tx, state_rx) = watch::channel(ConnectionState::Connecting);
         let (rpc_tx, rpc_rx) = mpsc::channel(64);
+        let wake = Arc::new(Notify::new());
         let args = ConnArgs {
             slot_id: slot_id.clone(),
-            config,
+            config: config.clone(),
             transport: Arc::clone(&self.transport),
             events_tx: self.events_tx.clone(),
+            cursors: Arc::clone(&self.cursors),
+            active_gens: Arc::clone(&self.active_gens),
+            conn_gen,
+            wake: Arc::clone(&wake),
+            initial_seq,
+            initial_synced,
             timing: self.timing,
         };
         let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx);
         lock(&self.hubs).insert(
             slot_id,
             HubSlot {
+                config,
                 cancel_tx,
+                wake,
                 state_rx,
                 rpc_tx,
                 join: StdMutex::new(Some(join)),
@@ -125,6 +180,14 @@ impl HubPool {
     }
 
     async fn stop_hub(&self, hub_id: &str) -> bool {
+        let _guard = self.slot_lock.lock().await;
+        self.stop_hub_locked(hub_id, true).await
+    }
+
+    async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
+        if clear_cursor {
+            lock(&self.cursors).remove(hub_id);
+        }
         let slot = {
             let mut hubs = lock(&self.hubs);
             hubs.remove(hub_id)
@@ -133,6 +196,7 @@ impl HubPool {
             return false;
         };
         let _ = slot.cancel_tx.send(true);
+        slot.wake.notify_one();
         let handle = lock(&slot.join).take();
         drop(slot);
         let Some(mut handle) = handle else {

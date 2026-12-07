@@ -7,16 +7,18 @@ pub mod router;
 pub(crate) mod settings;
 pub mod stream;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use mesh_protocol::ServerInfo;
+use mesh_protocol::{Reply, ServerInfo};
 use mesh_providers::{EgressResolver, LocalEgressResolver, ProviderRegistry};
 use mesh_transport::{
     LanTransport, Listener, NoiseKeypair, Transport, TransportError, WssTransport,
     detect_lan_addrs, lan_url,
 };
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, oneshot, watch};
 
 use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
@@ -33,6 +35,45 @@ pub struct GatewayConfig {
     pub node_name: String,
 }
 
+/// 写指令有界幂等缓存（5 分钟窗口 / 最多 256 条），防止弱网重传导致重复建会话或重复发消息。
+pub(crate) struct IdempotencyCache {
+    entries: Mutex<VecDeque<(String, Instant, Reply)>>,
+}
+
+impl IdempotencyCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(crate) async fn get(&self, key: &str) -> Option<Reply> {
+        let mut guard = self.entries.lock().await;
+        let now = Instant::now();
+        while guard
+            .front()
+            .is_some_and(|(_, at, _)| now.duration_since(*at) > Duration::from_secs(300))
+        {
+            guard.pop_front();
+        }
+        guard
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, _, reply)| reply.clone())
+    }
+
+    pub(crate) async fn put(&self, key: String, reply: Reply) {
+        let mut guard = self.entries.lock().await;
+        if guard.iter().any(|(k, _, _)| k == &key) {
+            return;
+        }
+        if guard.len() >= 256 {
+            guard.pop_front();
+        }
+        guard.push_back((key, Instant::now(), reply));
+    }
+}
+
 pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<dyn FileSystem>,
@@ -47,6 +88,12 @@ pub(crate) struct AppState {
     pub listen_addr: String,
     /// 管理员 Link 发出「停止 Hub」时通知进程入口走优雅停机。
     pub stop_request: Arc<Notify>,
+    /// 未认证连接并发上限，防止未配对连接占满文件描述符。
+    pub unauth_conns: Arc<Semaphore>,
+    /// 服务停机广播信号，通知所有在途连接立刻结束并取消在途 RPC。
+    pub shutdown_rx: watch::Receiver<bool>,
+    /// 写指令幂等去重缓存。
+    pub idempotency: IdempotencyCache,
 }
 
 impl AppState {
@@ -167,6 +214,9 @@ pub async fn serve(
         data_dir.clone(),
     ));
     sessions.set_idle_minutes(current.idle_minutes);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = watch::channel(false);
     let stop_request = Arc::new(Notify::new());
     let state = Arc::new(AppState {
         sessions,
@@ -181,10 +231,10 @@ pub async fn serve(
         info: info.clone(),
         listen_addr: listen_addr.clone(),
         stop_request: Arc::clone(&stop_request),
+        unauth_conns: Arc::new(Semaphore::new(16)),
+        shutdown_rx: stop_rx.clone(),
+        idempotency: IdempotencyCache::new(),
     });
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let (done_tx, done_rx) = oneshot::channel();
-    let (stop_tx, stop_rx) = watch::channel(false);
     let handle_discovery = discovery_path.clone();
     let relay_node_id = info.node_id.clone();
     tokio::spawn(async move {
@@ -200,12 +250,13 @@ pub async fn serve(
             stop_rx,
         ));
         accept_loop(listener.as_ref(), shutdown_rx, Arc::clone(&state)).await;
-        // 先收尾中继与所有会话子进程，再删 `server.json` 并立即释放监听端口，确保探活转 false 时三者均已彻底清理。
+        // 先广播停机取消在途连接并封锁新子进程，再释放监听端口与全部会话/代理桥，最后删 `server.json`。
         let _ = stop_tx.send(true);
+        drop(listener);
         let _ = relay_task.await;
         state.sessions.shutdown_all().await;
+        state.egress.shutdown().await;
         drop(_discovery);
-        drop(listener);
         let _ = done_tx.send(());
     });
     Ok(ServerHandle {

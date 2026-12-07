@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use mesh_protocol::{Event, EventEnvelope, Session};
 use mesh_providers::{EgressResolver, ProviderRegistry};
@@ -19,6 +20,8 @@ pub(super) struct Engine {
     pub events: broadcast::Sender<EventEnvelope>,
     /// 串行化「SQLite 分配序号 + 广播入队」，避免并发会话推流出现乱序序号被客户端误丢。
     pub publish_lock: Arc<Mutex<()>>,
+    /// 服务进入停机阶段时置位，阻断在途请求继续拉起新子进程。
+    pub shutting_down: Arc<AtomicBool>,
     pub data_dir: PathBuf,
 }
 

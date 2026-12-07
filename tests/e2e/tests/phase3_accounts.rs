@@ -42,7 +42,13 @@ async fn multi_account_egress_guard_handoff_and_quota_attribution() -> Result<()
 
     let dir = TempDir::create()?;
     let running = common::Running::boot(dir.path()).await?;
-    let (pool, mut events) = connect(running.ws_url(), Some(running.token()), "e2e-p3").await?;
+    let (pool, mut events) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-p3",
+    )
+    .await?;
 
     // 1. 代理池配置与出口实测（CN 拦截 / US 放行）
     let us_endpoint = us_proxy.trim_start_matches("http://").to_owned();
@@ -155,6 +161,7 @@ async fn multi_account_egress_guard_handoff_and_quota_attribution() -> Result<()
                 cwd: None,
                 title: Some("防直连验证".into()),
                 permission: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -170,6 +177,7 @@ async fn multi_account_egress_guard_handoff_and_quota_attribution() -> Result<()
                 text: "应当被拦截".into(),
                 images: Vec::new(),
                 steer: false,
+                idempotency_key: None,
             },
         )
         .await
@@ -193,6 +201,7 @@ async fn multi_account_egress_guard_handoff_and_quota_attribution() -> Result<()
                 cwd: None,
                 title: Some("中途换号会话".into()),
                 permission: None,
+                idempotency_key: None,
             },
         )
         .await

@@ -14,6 +14,32 @@ import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
 import { EMPTY_TIMELINE, appendLocal, foldEvents, prependOlderEvents } from "./timeline";
 import type { Entry, QueuedMessage, SlashCommand } from "./types";
 
+const MAX_CACHED_TIMELINES = 24;
+
+function makeIdempotencyKey(): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function pruneTimelines(
+  timelines: Record<string, import("./types").Timeline>,
+  keepIds: readonly (string | null | undefined)[],
+): Record<string, import("./types").Timeline> {
+  const keys = Object.keys(timelines);
+  if (keys.length <= MAX_CACHED_TIMELINES) return timelines;
+  const keep = new Set(keepIds.filter((id): id is string => Boolean(id)));
+  const next: Record<string, import("./types").Timeline> = { ...timelines };
+  let excess = keys.length - MAX_CACHED_TIMELINES;
+  for (const key of keys) {
+    if (excess <= 0) break;
+    if (keep.has(key)) continue;
+    delete next[key];
+    excess -= 1;
+  }
+  return next;
+}
+
 async function run(task: () => Promise<unknown>) {
   try {
     await task();
@@ -69,16 +95,25 @@ export async function ensureLoaded(sessionId: string) {
     if (!isHubEpoch(epoch) || detail.type !== "session_detail") return;
     const buffered = loadingBuffers.get(sessionId) ?? [];
     const folded = foldEvents(buffered, foldEvents(detail.events, EMPTY_TIMELINE));
+    let latestQueue = detail.queue;
+    for (const env of buffered) {
+      if (env.event.type === "queue_updated") latestQueue = env.event.queue;
+    }
     const timeline = {
       ...folded,
       loaded: true,
       hasMore: folded.cleared ? false : detail.has_more,
       loadingMore: false,
     };
-    useMesh.setState((s) => ({
-      timelines: { ...s.timelines, [sessionId]: timeline },
-      queues: { ...s.queues, [sessionId]: detail.queue },
-    }));
+    useMesh.setState((s) => {
+      // 将最新访问的会话移至对象尾端，实现轻量 LRU 淘汰。
+      const { [sessionId]: _old, ...rest } = s.timelines;
+      const merged = pruneTimelines({ ...rest, [sessionId]: timeline }, [s.activeId, sessionId]);
+      return {
+        timelines: merged,
+        queues: { ...s.queues, [sessionId]: latestQueue },
+      };
+    });
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
   } finally {
@@ -166,6 +201,7 @@ export async function createSession(input: NewSession): Promise<boolean> {
       cwd: input.dir,
       title: null,
       permission: input.permission,
+      idempotency_key: makeIdempotencyKey(),
     });
     if (reply.type !== "session") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return false;
@@ -230,22 +266,22 @@ export function send(text: string, images: ImageAttachment[], steer = false) {
     const body = text.trim();
     if (!body && images.length === 0) return;
     const sessionId = requireActive();
-    await mutate({ type: "send_message", session_id: sessionId, text: body, images, steer });
-  });
-}
-
-/** 立即发送一条排队消息：从队列移除后作为插话发出。 */
-export function sendQueuedNow(item: QueuedMessage) {
-  return run(async () => {
-    const sessionId = requireActive();
-    await mutate({ type: "cancel_queued_message", session_id: sessionId, queue_id: item.id });
     await mutate({
       type: "send_message",
       session_id: sessionId,
-      text: item.text,
-      images: item.images,
-      steer: isBusy(sessionId),
+      text: body,
+      images,
+      steer,
+      idempotency_key: makeIdempotencyKey(),
     });
+  });
+}
+
+/** 立即发送一条排队消息：原子从队列移除并作为插话/立即发送，避免双 RPC 断线丢消息。 */
+export function sendQueuedNow(item: QueuedMessage) {
+  return run(async () => {
+    const sessionId = requireActive();
+    await mutate({ type: "promote_queued_message", session_id: sessionId, queue_id: item.id });
   });
 }
 

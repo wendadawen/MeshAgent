@@ -9,24 +9,17 @@ import type {
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, Reply } from "../protocol";
 import { dispatchBack } from "./back";
-import { errorText, fail, reportError } from "./errors";
+import { fail, reportError } from "./errors";
+import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
 import { ingest, loadingBuffers, sortSessions, toast, useMesh } from "./store";
-import type { Alert } from "./types";
 import { initUpdater, onUpdateEvent } from "./updater";
 
 const BATCH_MS = 16;
-const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
-  done: "已完成",
-  approval: "等待审批",
-  question: "等待回答",
-};
 let bridge: ClientBridge | null = null;
 let generation = 0;
 /** 单调递增的 Hub 切换代际号：切 Hub 或移除 Hub 时立即递增，系统性作废所有在途旧回包。 */
 let hubEpoch = 0;
-/** 复用单个 AudioContext 实例，避免自动播放受限时反复创建泄露原生音频线程。 */
-let sharedAudioCtx: AudioContext | null = null;
 /** 切 Hub 时同步清空 16ms 事件批处理队列，杜绝旧定时器误丢新 Hub 事件。 */
 let clearPendingBatch: () => void = () => undefined;
 
@@ -142,6 +135,10 @@ export function startConnection(b: ClientBridge): () => void {
       onUpdateEvent(event.update);
       return;
     }
+    if (event.kind === "stream_lagged") {
+      onStreamLagged();
+      return;
+    }
     if (event.hubId !== useMesh.getState().hubId) return;
     if (event.kind === "state_changed") {
       onConnection(event.connection);
@@ -167,7 +164,7 @@ export function startConnection(b: ClientBridge): () => void {
             if (wasAlive !== env.event.session.process_alive) processChanged = true;
           }
         }
-        announce(ingest(batch));
+        announceAlerts(bridge, ingest(batch));
         if (scopes.size > 0) void syncHubScopes(scopes, epoch);
         if (processChanged && useMesh.getState().settingsPage === "processes") {
           void syncProcessesQuiet(epoch);
@@ -180,10 +177,11 @@ export function startConnection(b: ClientBridge): () => void {
     if (gen !== generation) return;
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
-    const shouldReconnect =
+    const shouldWake =
       connection.state === "reconnecting" ||
+      connection.state === "connected" ||
       (connection.state === "disconnected" && connection.reason === null);
-    if (shouldReconnect) {
+    if (shouldWake) {
       void b.connect(hubId).catch(() => undefined);
     }
   });
@@ -252,6 +250,7 @@ function clearHubState() {
     queues: {},
     runStartedAt: {},
     timelines: {},
+    drafts: {},
     lastSeq: 0,
     lightbox: null,
     settingsPage: null,
@@ -369,59 +368,6 @@ export async function removeHub(hubId: string) {
   }
 }
 
-/** 按本 Link 的通知开关决定是否弹系统通知、应用内提示与提示音。 */
-function announce(alerts: Alert[]) {
-  // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留应用内 Toast 与提示音避免重复弹出。
-  const native =
-    bridge?.capabilities.canNativeNotify && !bridge.capabilities.nativeBackgroundNotify
-      ? bridge
-      : null;
-  const prefs = usePrefs.getState().notify;
-  let chimed = false;
-  for (const alert of alerts) {
-    const enabled =
-      alert.kind === "done" ? prefs.done : alert.kind === "failed" ? prefs.failed : prefs.approval;
-    if (!enabled) continue;
-    const text =
-      alert.kind === "failed"
-        ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
-        : ALERT_TEXT[alert.kind];
-    if (native) void native.notify(alert.title, text).catch(reportError);
-    if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
-    if (prefs.sound && !chimed) {
-      chimed = true;
-      playChime();
-    }
-  }
-}
-
-/** 用浏览器内置 Web Audio 播放轻柔提示音，复用单实例避免自动播放受限时泄漏音频线程。 */
-function playChime() {
-  try {
-    const AudioCtx = window.AudioContext;
-    if (!AudioCtx) return;
-    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
-      sharedAudioCtx = new AudioCtx();
-    }
-    const ctx = sharedAudioCtx;
-    if (ctx.state === "suspended") {
-      void ctx.resume().catch(() => undefined);
-    }
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(784, ctx.currentTime);
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.18);
-  } catch {
-    // 忽略自动播放限制或无音频输出设备
-  }
-}
-
 /** 重新查询同机 Hub 是否在运行（Hub 可能被某个 Link 停止或自行退出）。 */
 async function refreshLocalHub() {
   const b = bridge;
@@ -436,10 +382,17 @@ function onConnection(next: HubConnectionState) {
     return;
   }
   const lastSeq = useMesh.getState().lastSeq;
-  // Hub 重建库导致服务端序号倒退时，清空旧时间线并重置游标，防止新事件被旧 seq 拦截。
+  // Hub 重建库导致服务端序号倒退时，清空旧时间线与瞬态并重置游标，防止新事件被旧 seq 拦截。
   if (lastSeq > 0 && next.latestSeq < lastSeq) {
+    clearPendingBatch();
     loadingBuffers.clear();
-    useMesh.setState({ timelines: {}, lastSeq: next.latestSeq });
+    useMesh.setState({
+      timelines: {},
+      queues: {},
+      unread: {},
+      runStartedAt: {},
+      lastSeq: next.latestSeq,
+    });
   } else {
     useMesh.setState({ lastSeq: Math.max(lastSeq, next.latestSeq) });
   }
@@ -452,6 +405,15 @@ function onConnection(next: HubConnectionState) {
     applyHubName(useMesh.getState().hubId, next.server.name);
     void refreshHub();
   }
+}
+
+/** 桥接广播溢出导致漏帧时，清空本地过期时间线并触发活跃会话重拉，杜绝界面永久冻结。 */
+function onStreamLagged() {
+  if (!useMesh.getState().hubId) return;
+  clearPendingBatch();
+  loadingBuffers.clear();
+  useMesh.setState({ timelines: {} });
+  void refreshHub();
 }
 
 /** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号防串台。 */

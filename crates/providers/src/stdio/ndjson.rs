@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -18,6 +19,12 @@ use crate::traits::ProviderError;
 const STDERR_CAP: usize = 8 * 1024;
 /// 单行 NDJSON 上限（16 MiB），防止恶意或异常超长输出撑爆内存。
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// 单行缓冲回缩阈值，读过超大行（如图片）后释放闲置堆内存。
+const SHRINK_BUF_THRESHOLD: usize = 64 * 1024;
+/// 入站有界通道容量，对失控高噪音 CLI 施加背压避免 OOM。
+const INBOUND_CHANNEL_CAP: usize = 512;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 
 type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -37,7 +44,7 @@ impl NdjsonChannel {
         args: &[String],
         cwd: &Path,
         extra_env: &[(String, String)],
-    ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), ProviderError> {
+    ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
         let mut child = spawn_piped(bin, args, cwd, extra_env)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -58,7 +65,7 @@ impl NdjsonChannel {
 
     /// 基于任意异步读写流构造通道（供单测使用内存双工流，无需拉起外部子进程）。
     #[cfg(test)]
-    pub(crate) fn from_streams<W, R>(writer: W, reader: R) -> (Self, mpsc::UnboundedReceiver<Value>)
+    pub(crate) fn from_streams<W, R>(writer: W, reader: R) -> (Self, mpsc::Receiver<Value>)
     where
         W: AsyncWrite + Send + Unpin + 'static,
         R: AsyncRead + Send + Unpin + 'static,
@@ -71,12 +78,12 @@ impl NdjsonChannel {
         reader: R,
         stderr_pipe: Option<E>,
         child: Option<Child>,
-    ) -> (Self, mpsc::UnboundedReceiver<Value>)
+    ) -> (Self, mpsc::Receiver<Value>)
     where
         R: AsyncRead + Send + Unpin + 'static,
         E: AsyncRead + Send + Unpin + 'static,
     {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(INBOUND_CHANNEL_CAP);
         let closed = Arc::new(AtomicBool::new(false));
         let stderr = Arc::new(Mutex::new(String::new()));
 
@@ -94,8 +101,12 @@ impl NdjsonChannel {
         tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             let mut raw = Vec::new();
+            let mut receiver_dropped = false;
             loop {
                 raw.clear();
+                if raw.capacity() > SHRINK_BUF_THRESHOLD {
+                    raw.shrink_to(SHRINK_BUF_THRESHOLD);
+                }
                 match read_bounded_line(&mut buf_reader, &mut raw, MAX_LINE_BYTES).await {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Oversized) => {
@@ -111,7 +122,8 @@ impl NdjsonChannel {
                 }
                 match serde_json::from_str::<Value>(trimmed) {
                     Ok(value) => {
-                        if tx.send(value).is_err() {
+                        if tx.send(value).await.is_err() {
+                            receiver_dropped = true;
                             break;
                         }
                     }
@@ -121,8 +133,14 @@ impl NdjsonChannel {
                 }
             }
             closed_reader.store(true, Ordering::SeqCst);
-            if let Some(mut exited) = child_reaper.lock().await.take() {
-                let _ = exited.wait().await;
+            // 消费端丢弃 rx 时绝不能把活着的 Child 拿走死等 wait()（会让 shutdown 扑空、子进程永久逃逸）。
+            let exited = if !receiver_dropped {
+                child_reaper.lock().await.take()
+            } else {
+                None
+            };
+            if let Some(mut exited) = exited {
+                kill_and_wait(&mut exited).await;
             }
         });
 
@@ -136,7 +154,7 @@ impl NdjsonChannel {
         (channel, rx)
     }
 
-    /// 发送一条 JSON 消息（单行序列化 + `\n` + flush）。
+    /// 发送一条 JSON 消息（单行序列化 + `\n` + flush，带写超时防卡死管道永久挂起）。
     pub(crate) async fn send(&self, value: &Value) -> Result<(), ProviderError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ProviderError::Process("底层子进程通道已关闭".into()));
@@ -144,18 +162,19 @@ impl NdjsonChannel {
         let mut line = serde_json::to_string(value)
             .map_err(|err| ProviderError::Process(format!("序列化 JSON 消息失败: {err}")))?;
         line.push('\n');
-        let mut guard = self.writer.lock().await;
+        let mut guard = tokio::time::timeout(WRITE_TIMEOUT, self.writer.lock())
+            .await
+            .map_err(|_| ProviderError::Process("等待子进程输入管道锁超时".into()))?;
         let Some(writer) = guard.as_mut() else {
             return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
         };
-        writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|err| ProviderError::Process(format!("写入子进程失败: {err}")))?;
-        writer
-            .flush()
-            .await
-            .map_err(|err| ProviderError::Process(format!("刷新子进程管道失败: {err}")))
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            writer.write_all(line.as_bytes()).await?;
+            writer.flush().await
+        })
+        .await
+        .map_err(|_| ProviderError::Process("写入子进程输入管道超时".into()))?
+        .map_err(|err| ProviderError::Process(format!("写入子进程失败: {err}")))
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -171,12 +190,16 @@ impl NdjsonChannel {
         self.stderr.lock().await.trim().to_string()
     }
 
-    /// 关闭输入管道并回收常驻子进程。
+    /// 先强杀整棵子进程组（打破可能阻塞在满管道上的 send），再清理 writer，彻底消除与 send 的循环死锁。
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        *self.writer.lock().await = None;
-        if let Some(mut child) = self.child.lock().await.take() {
+        let child = self.child.lock().await.take();
+        if let Some(mut child) = child {
             kill_and_wait(&mut child).await;
+        }
+        if let Ok(mut guard) = tokio::time::timeout(WRITER_CLOSE_TIMEOUT, self.writer.lock()).await
+        {
+            *guard = None;
         }
     }
 }

@@ -89,6 +89,15 @@ export interface StreamSample {
   tokens: number;
 }
 
+/** 会话上下文用量变化采样点（用于绘制会话上下文长度曲线）。 */
+export interface ContextPoint {
+  seq: number;
+  ts: number;
+  used: number;
+  limit: number;
+  reset?: "compact" | "clear" | "switch";
+}
+
 export interface TurnEntry {
   kind: "turn";
   key: string;
@@ -146,6 +155,8 @@ export interface Timeline {
   lastUser: { text: string; images: ImageAttachment[] } | null;
   userPending: boolean;
   context: number | null;
+  /** 本会话已加载范围内的上下文长度变化序列（按事件序号升序）。 */
+  contextHistory: ContextPoint[];
 }
 
 export interface Draft {

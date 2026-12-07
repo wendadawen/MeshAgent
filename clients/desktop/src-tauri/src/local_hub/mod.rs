@@ -83,9 +83,26 @@ impl LocalHub {
             return Ok(());
         }
         std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建数据目录: {err}"))?;
-        let _ = std::fs::remove_file(dir.join("server.json"));
+
+        // 若上次拉起的 Hub 正在收尾退出（如刚收到 StopHub），先等待其彻底退出再决定拉起新进程，避免误判 exit status: 0。
+        if !self.need_spawn()? {
+            let wait_exit_until = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < wait_exit_until {
+                if proc::is_ready(&dir).await {
+                    return Ok(());
+                }
+                if self.reap_exited()?.is_some() {
+                    break;
+                }
+                tokio::time::sleep(POLL_STEP).await;
+            }
+        }
 
         if self.need_spawn()? {
+            // 仅确认旧进程已完全退出且服务不可达时，才清理陈旧的 server.json。
+            if !proc::is_ready(&dir).await {
+                let _ = std::fs::remove_file(dir.join("server.json"));
+            }
             let binary = match &self.options.server_bin {
                 Some(path) => path.clone(),
                 None => proc::locate_server()?,

@@ -276,7 +276,12 @@ async fn verify_daily(
     }
 }
 
-async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(), String> {
+async fn verify_pairing(
+    admin: &HubPool,
+    hub_id: &str,
+    ws_url: &str,
+    pub_key: &str,
+) -> Result<(), String> {
     let (code, _) = match rpc(
         admin,
         hub_id,
@@ -293,7 +298,7 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
         return Err(format!("配对码前缀不正确: {code}"));
     }
 
-    let (pair_pool, _events) = connect(ws_url, None, "e2e-pair").await?;
+    let (pair_pool, _events) = connect(ws_url, pub_key, None, "e2e-pair").await?;
     let reply = rpc(
         &pair_pool,
         "e2e-pair",
@@ -315,7 +320,7 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
         .await
         .map_err(|err| format!("断开配对连接失败: {err}"))?;
 
-    let (writer, _events) = connect(ws_url, Some(&token), "e2e-writer").await?;
+    let (writer, _events) = connect(ws_url, pub_key, Some(&token), "e2e-writer").await?;
     match rpc(
         &writer,
         "e2e-writer",
@@ -373,7 +378,13 @@ async fn verify_pairing(admin: &HubPool, hub_id: &str, ws_url: &str) -> Result<(
 }
 
 async fn verify_lifecycle(running: &Running, cwd: &Path) -> Result<(), String> {
-    let (pool, mut events) = connect(running.ws_url(), Some(running.token()), "e2e-admin").await?;
+    let (pool, mut events) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-admin",
+    )
+    .await?;
     verify_baseline(&pool, "e2e-admin").await?;
     let session_id = create_session(&pool, "e2e-admin", cwd).await?;
     let (queued, _) = send_text(&pool, "e2e-admin", &session_id, "你好 MeshAgent", false).await?;
@@ -386,7 +397,7 @@ async fn verify_lifecycle(running: &Running, cwd: &Path) -> Result<(), String> {
     verify_queue_interrupt(&pool, &mut events, "e2e-admin", &session_id).await?;
     verify_approval(&pool, &mut events, "e2e-admin", &session_id).await?;
     verify_daily(&pool, &mut events, "e2e-admin", &session_id).await?;
-    verify_pairing(&pool, "e2e-admin", running.ws_url()).await?;
+    verify_pairing(&pool, "e2e-admin", running.ws_url(), running.pub_key()).await?;
     pool.disconnect("e2e-admin")
         .await
         .map_err(|err| format!("断开管理连接失败: {err}"))?;
@@ -396,8 +407,9 @@ async fn verify_lifecycle(running: &Running, cwd: &Path) -> Result<(), String> {
 #[tokio::test]
 async fn full_phase1_session_lifecycle() -> Result<(), String> {
     let temp = TempDir::create()?;
+    let work = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
-    let result = verify_lifecycle(&running, temp.path()).await;
+    let result = verify_lifecycle(&running, work.path()).await;
     running.shutdown();
     result
 }

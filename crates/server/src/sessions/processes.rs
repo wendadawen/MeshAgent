@@ -128,12 +128,15 @@ async fn snapshot_rss_map(pids: &[u32]) -> HashMap<u32, u64> {
     if pids.is_empty() {
         return HashMap::new();
     }
-    let output = match Command::new("ps")
-        .args(["-axo", "pid=,ppid=,rss="])
-        .output()
-        .await
+    let output = match tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("ps")
+            .args(["-axo", "pid=,ppid=,rss="])
+            .output(),
+    )
+    .await
     {
-        Ok(out) if out.status.success() => out.stdout,
+        Ok(Ok(out)) if out.status.success() => out.stdout,
         _ => return HashMap::new(),
     };
     let text = String::from_utf8_lossy(&output);

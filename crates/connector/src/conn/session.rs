@@ -33,6 +33,7 @@ enum Beat {
 
 enum Wake {
     Cancel,
+    ProbeNow,
     Incoming(Option<Result<Option<Vec<u8>>, TransportError>>),
     Rpc(Option<PendingRpc>),
     Timer,
@@ -115,7 +116,9 @@ impl ConnMachine {
             return Err(SessionEnd::Lost("没有可用的局域网或中继地址".into()));
         }
         let mut last_error = String::from("连接失败");
-        let mut crypto_rejected: Option<String> = None;
+        let mut relay_codec_rejected: Option<String> = None;
+        let mut lan_codec_rejected: Option<String> = None;
+        let mut relay_transient_failed = false;
         let total = candidates.len();
 
         for (idx, (endpoint, via)) in candidates.into_iter().enumerate() {
@@ -134,14 +137,35 @@ impl ConnMachine {
             match attempt {
                 Ok(Ok(channel)) => return Ok((channel, via)),
                 Ok(Err(TransportError::Codec(detail))) => {
-                    crypto_rejected = Some(detail.clone());
+                    match via {
+                        ConnectionVia::Relay => relay_codec_rejected = Some(detail.clone()),
+                        ConnectionVia::Lan => lan_codec_rejected = Some(detail.clone()),
+                    }
                     last_error = detail;
                 }
-                Ok(Err(err)) => last_error = err.to_string(),
-                Err(_) => last_error = "建立通道超时".into(),
+                Ok(Err(err)) => {
+                    if matches!(via, ConnectionVia::Relay) {
+                        relay_transient_failed = true;
+                    }
+                    last_error = err.to_string();
+                }
+                Err(_) => {
+                    if matches!(via, ConnectionVia::Relay) {
+                        relay_transient_failed = true;
+                    }
+                    last_error = "建立通道超时".into();
+                }
             }
         }
-        if let Some(detail) = crypto_rejected {
+        // 中继按 hub_id 精准路由，公钥失配必为中间人或 Hub 重置，立即 Rejected；
+        // 若仅局域网旧 IP 遇公钥失配且中继遭遇临时断网抖动，则继续退避重连等待中继恢复。
+        if let Some(detail) = relay_codec_rejected {
+            return Err(SessionEnd::Rejected(ErrorPayload::new(
+                ErrorCode::Transport,
+                detail,
+            )));
+        }
+        if !relay_transient_failed && let Some(detail) = lan_codec_rejected {
             return Err(SessionEnd::Rejected(ErrorPayload::new(
                 ErrorCode::Transport,
                 detail,
@@ -234,6 +258,7 @@ impl ConnMachine {
             };
             match wake {
                 Wake::Cancel => return Err(SessionEnd::Cancelled),
+                Wake::ProbeNow => {}
                 Wake::Timer => return Err(SessionEnd::Lost("握手超时".into())),
                 Wake::Rpc(_) => {}
                 Wake::Incoming(Some(Ok(Some(bytes)))) => {
@@ -247,6 +272,7 @@ impl ConnMachine {
                                 self.last_seq = latest_seq;
                             }
                             self.synced = true;
+                            self.save_cursor();
                             self.attempt = 0;
                             self.backoff = self.args.timing.backoff_initial;
                             return Ok(LiveView {
@@ -279,7 +305,19 @@ impl ConnMachine {
         };
         let mut cancel_rx = self.cancel_rx.clone();
         let hub_id = self.args.slot_id.clone();
+        let mut last_wall = std::time::SystemTime::now();
         let end = loop {
+            // 检测 Android Doze / 系统休眠导致的壁钟跳变，立即缩短探活窗口避免 45 秒假在线盲区。
+            let now_wall = std::time::SystemTime::now();
+            if let Ok(delta) = now_wall.duration_since(last_wall)
+                && delta > self.args.timing.heartbeat_interval
+            {
+                beat = Beat::Idle {
+                    next: Instant::now(),
+                };
+            }
+            last_wall = now_wall;
+
             let deadline = match beat {
                 Beat::Idle { next } => next,
                 Beat::WaitAck { deadline } => deadline,
@@ -287,12 +325,29 @@ impl ConnMachine {
             let wake = tokio::select! {
                 biased;
                 _ = until_cancelled(&mut cancel_rx) => Wake::Cancel,
+                _ = self.args.wake.notified() => Wake::ProbeNow,
                 incoming = io.incoming.recv() => Wake::Incoming(incoming),
                 rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
                 _ = tokio::time::sleep_until(deadline) => Wake::Timer,
             };
             match wake {
                 Wake::Cancel => break SessionEnd::Cancelled,
+                Wake::ProbeNow => {
+                    let frame = ClientFrame::Heartbeat {
+                        ts: chrono::Utc::now().timestamp_millis(),
+                    };
+                    if let Err(end) = send_client(&io.outgoing, &frame).await {
+                        break end;
+                    }
+                    let probe_limit = self
+                        .args
+                        .timing
+                        .heartbeat_timeout
+                        .min(Duration::from_secs(5));
+                    beat = Beat::WaitAck {
+                        deadline: Instant::now() + probe_limit,
+                    };
+                }
                 Wake::Incoming(item) => match item {
                     Some(Ok(Some(bytes))) => {
                         if let Err(end) = self.on_frame(&bytes, &mut view, &mut pending, &mut beat)
@@ -402,6 +457,7 @@ impl ConnMachine {
         }
         self.last_seq = envelope.seq;
         self.synced = true;
+        self.save_cursor();
         if envelope.seq > view.latest_seq {
             view.latest_seq = envelope.seq;
             // 仅静默刷新本地连接快照中的游标，避免流式吐字时向前端高频广播 StateChanged。
