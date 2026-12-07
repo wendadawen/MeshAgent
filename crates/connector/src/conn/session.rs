@@ -255,11 +255,7 @@ impl ConnMachine {
         io: &mut ConnIo,
         via: ConnectionVia,
     ) -> Result<LiveView, SessionEnd> {
-        let since_seq = if self.synced {
-            Some(self.last_seq)
-        } else {
-            None
-        };
+        let since_seq = self.synced.then_some(self.last_seq);
         let hello = ClientFrame::Hello {
             protocol_version: PROTOCOL_VERSION,
             token: self.args.config.token.clone(),
@@ -486,6 +482,14 @@ impl ConnMachine {
     }
 
     fn on_event(&mut self, envelope: EventEnvelope, view: &mut LiveView) {
+        // `seq == 0` 为工作区瞬态流式帧（PTY 字节、后台任务日志、CDP 画面），直接透传且不污染聊天续传游标。
+        if envelope.seq == 0 {
+            let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
+                hub_id: self.args.slot_id.clone(),
+                envelope,
+            });
+            return;
+        }
         if envelope.seq <= self.last_seq {
             return;
         }
@@ -572,13 +576,9 @@ pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Endpoint)>
     let mut list = Vec::with_capacity(lan.len() + usize::from(relay.is_some()));
     if cfg.lan_first {
         list.extend(lan);
-        if let Some(r) = relay {
-            list.push(r);
-        }
+        list.extend(relay);
     } else {
-        if let Some(r) = relay {
-            list.push(r);
-        }
+        list.extend(relay);
         list.extend(lan);
     }
     list

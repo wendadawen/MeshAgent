@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { Button, ProgressBar, Tag } from "../../components/controls";
+import { selectSession } from "../../state/actions";
 import {
   formatResetIn,
   formatUsd,
@@ -10,9 +11,9 @@ import {
   tokens,
   VENDOR_NAME,
 } from "../../state/format";
-import { refreshQuotas } from "../../state/hubActions";
+import { loadSessionUsageRanking, refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
-import type { ProviderQuota, QuotaBucket } from "../../state/types";
+import type { ProviderQuota, QuotaBucket, SessionUsageRank } from "../../state/types";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./UsagePage.module.css";
@@ -47,13 +48,15 @@ export function UsagePage() {
   const sessions = useMesh((s) => s.sessions);
   const online = useMesh((s) => s.connection.state === "connected");
   const [loading, setLoading] = useState(false);
+  const [ranking, setRanking] = useState<SessionUsageRank[]>([]);
   const now = useNow(30_000);
 
   const reload = async () => {
     if (!online) return;
     setLoading(true);
     try {
-      await refreshQuotas();
+      const [, rankItems] = await Promise.all([refreshQuotas(), loadSessionUsageRanking(7, 15)]);
+      setRanking(rankItems);
     } finally {
       setLoading(false);
     }
@@ -192,6 +195,48 @@ export function UsagePage() {
                     : "暂无统计"
                 }
               />
+            );
+          })
+        )}
+      </Card>
+
+      <Group title="会话用量排行（近 7 天）" />
+      <Card>
+        {ranking.length === 0 ? (
+          <EmptyRow>{loading ? "正在加载会话排行…" : "近 7 天暂无会话用量记录"}</EmptyRow>
+        ) : (
+          ranking.map((item, idx) => {
+            const totalTok = item.input_tokens + item.output_tokens;
+            const summary = [
+              `${item.turns} 轮`,
+              totalTok > 0 ? `${tokens(totalTok)} tok` : null,
+              item.cost_usd_micros > 0 ? formatUsd(item.cost_usd_micros) : null,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return (
+              <button
+                key={item.session_id}
+                type="button"
+                className={styles.rankRow}
+                onClick={() => selectSession(item.session_id)}
+              >
+                <span className={styles.rankIndex}>{idx + 1}</span>
+                <VendorMark kind={item.provider} />
+                <span className={styles.rankBody}>
+                  <span className={styles.rankTitle}>{item.title || "未命名会话"}</span>
+                  <span className={styles.rankSub}>
+                    {item.model} · {summary}
+                  </span>
+                </span>
+                <span className={styles.rankMetric}>
+                  {item.cost_usd_micros > 0
+                    ? formatUsd(item.cost_usd_micros)
+                    : totalTok > 0
+                      ? tokens(totalTok)
+                      : `${item.turns} 轮`}
+                </span>
+              </button>
             );
           })
         )}

@@ -1,6 +1,6 @@
-// 右侧工作区（每个会话独立）：文件、提交图、后台、终端与网页标签；后端第 5 期上线前显示空状态。
+// 右侧工作区（每个会话独立）：文件树、Git 提交图、后台任务、远端终端与网页预览/CDP 实况。
 
-import { useCallback, useRef, useState, type ReactNode } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -15,7 +15,13 @@ import {
   setNarrowView,
   togglePanel,
 } from "../../state/ui";
+import { closeTerminal } from "../../state/workspace";
 import { useDismiss } from "../hooks";
+import { BgTasksTab } from "./BgTasksTab";
+import { FilesTab } from "./FilesTab";
+import { GitTab } from "./GitTab";
+import { TerminalTab } from "./TerminalTab";
+import { WebTab } from "./WebTab";
 import styles from "./Workspace.module.css";
 
 export function Workspace(props: { narrow: boolean }) {
@@ -38,6 +44,13 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
   ];
   const tab = panel.tab === "git" && !session.cwd ? "files" : panel.tab;
   const dynamic = panel.tabs.find((t) => t.id === tab);
+
+  const handleCloseTab = (item: PanelTabItem) => {
+    if (item.type === "term" && item.terminalId) {
+      void closeTerminal(item.terminalId).catch(() => undefined);
+    }
+    closeTab(session.id, item.id);
+  };
 
   return (
     <div className={styles.panel}>
@@ -72,7 +85,7 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
                 type="button"
                 className={styles.tabClose}
                 aria-label={`关闭 ${t.title}`}
-                onClick={() => closeTab(session.id, t.id)}
+                onClick={() => handleCloseTab(t)}
               >
                 <Icon name="x" size={11} />
               </button>
@@ -111,69 +124,20 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
         )}
       </div>
       <div className={styles.body}>
-        {dynamic ? <DynamicTab tab={dynamic} /> : <FixedTab tab={tab} session={session} />}
+        {dynamic ? (
+          dynamic.type === "term" ? (
+            <TerminalTab key={`${session.id}:${dynamic.id}`} session={session} tab={dynamic} />
+          ) : (
+            <WebTab key={`${session.id}:${dynamic.id}`} session={session} />
+          )
+        ) : tab === "git" ? (
+          <GitTab session={session} />
+        ) : tab === "bg" ? (
+          <BgTasksTab session={session} />
+        ) : (
+          <FilesTab session={session} />
+        )}
       </div>
     </div>
-  );
-}
-
-function Soon(props: {
-  icon: "file" | "branch" | "cpu" | "terminal" | "globe";
-  children: ReactNode;
-}) {
-  return (
-    <div className={styles.soon}>
-      <Icon name={props.icon} size={28} />
-      <span>{props.children}</span>
-    </div>
-  );
-}
-
-function FixedTab(props: { tab: string; session: Session }) {
-  if (props.tab === "git") {
-    return (
-      <>
-        <div className={styles.ghead}>
-          <span className={styles.branch}>
-            <Icon name="branch" size={13} />
-            {props.session.worktree_branch ?? "—"}
-          </span>
-        </div>
-        <Soon icon="branch">提交图将在第 5 期上线</Soon>
-      </>
-    );
-  }
-  if (props.tab === "bg") return <Soon icon="cpu">后台进程管理将在第 5 期上线</Soon>;
-  return (
-    <div className={styles.pad}>
-      <label className={styles.search}>
-        <Icon name="search" size={13} />
-        <input placeholder="搜索文件" autoComplete="off" disabled />
-      </label>
-      <Soon icon="file">文件浏览将在第 5 期上线</Soon>
-    </div>
-  );
-}
-
-function DynamicTab(props: { tab: PanelTabItem }) {
-  if (props.tab.type === "term") return <Soon icon="terminal">终端将在第 5 期上线</Soon>;
-  return (
-    <>
-      <div className={styles.wbar}>
-        <IconButton title="后退" disabled>
-          <Icon name="back" size={15} />
-        </IconButton>
-        <IconButton title="刷新" disabled>
-          <Icon name="refresh" size={15} />
-        </IconButton>
-        <label className={styles.url}>
-          <Icon name="globe" size={13} />
-          <input placeholder="输入网址" autoComplete="off" disabled />
-        </label>
-      </div>
-      <Soon icon="globe">
-        网页标签将在第 5 期上线，届时显示 Agent 通过浏览器 MCP 操作的实时画面
-      </Soon>
-    </>
   );
 }

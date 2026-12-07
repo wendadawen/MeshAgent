@@ -7,10 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mesh_protocol::GitCommitDetail;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::workspace::traits::{GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary};
+use crate::workspace::git_graph;
+use crate::workspace::traits::{
+    GitGraphData, GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary,
+};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const DIFF_STAT_GUARD_CHARS: usize = 16_000;
@@ -357,6 +361,18 @@ impl GitOps for LocalGitOps {
         self.remove_worktree_locked(repo_root, worktree_dir, branch, delete_branch)
             .await
     }
+
+    async fn git_graph(&self, dir: &Path, limit: u32) -> Result<GitGraphData, WorkspaceError> {
+        git_graph::load_git_graph(dir, limit).await
+    }
+
+    async fn git_commit_detail(
+        &self,
+        dir: &Path,
+        sha: &str,
+    ) -> Result<GitCommitDetail, WorkspaceError> {
+        git_graph::load_git_commit_detail(dir, sha).await
+    }
 }
 
 async fn auto_commit_dirty(worktree_dir: &Path, message: &str) -> Result<(), WorkspaceError> {
@@ -478,6 +494,14 @@ async fn current_branch(repo_root: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+pub(super) async fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+    let out = run_git(dir, args).await?;
+    if !out.ok {
+        return Err(WorkspaceError::Git(out.message()));
+    }
+    Ok(out.stdout)
 }
 
 async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {

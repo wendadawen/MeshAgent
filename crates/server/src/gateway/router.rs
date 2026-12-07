@@ -12,6 +12,7 @@ use crate::gateway::mcp::validate_and_normalize_mcp;
 use crate::gateway::quotas;
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
+use crate::gateway::workspace;
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 
 /// 按身份分发一条指令。未配对连接只能兑换配对码。
@@ -400,7 +401,14 @@ pub(crate) async fn dispatch(
             session_id,
             archived,
         } => match state.sessions.archive_session(&session_id, archived).await {
-            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Ok(session) => {
+                if archived {
+                    state.terminals.close_for_session(&session_id);
+                    state.bg_tasks.stop_for_session(&session_id).await;
+                    state.web_preview.detach_for_session(&session_id).await;
+                }
+                ok(Reply::Session(Box::new(session)))
+            }
             Err(error) => fail(error),
         },
         Command::PinSession { session_id, pinned } => {
@@ -509,6 +517,32 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
+        Command::SessionUsageRanking { days, limit } => {
+            match quotas::session_usage_ranking(state, days, limit).await {
+                Ok(items) => ok(Reply::SessionUsageRanking { items }),
+                Err(error) => fail(error),
+            }
+        }
+        Command::OpenSideSession {
+            main_session_id,
+            reset,
+        } => {
+            match state
+                .sessions
+                .open_side_session(&main_session_id, reset)
+                .await
+            {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
+        Command::PromoteSideSession { session_id } => {
+            match state.sessions.promote_side_session(&session_id).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
+        other => workspace::dispatch(state, other).await,
     }
 }
 

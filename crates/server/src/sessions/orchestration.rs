@@ -195,6 +195,7 @@ impl SessionManager {
             status: SessionStatus::Idle,
             external_id: None,
             parent_id: Some(params.parent_id),
+            side_of: None,
             worktree_branch: params.worktree_branch,
             worktree_base_branch: params.worktree_base_branch,
             roster_row_id: Some(params.roster_row_id),

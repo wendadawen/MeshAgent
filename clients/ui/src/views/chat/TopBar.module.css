@@ -118,6 +118,13 @@
   color: var(--color-err);
 }
 
+.sideDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-accent);
+}
+
 .info {
   width: 340px;
   padding: 9px 13px 13px;

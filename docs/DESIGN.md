@@ -226,7 +226,7 @@ MeshAgent/
   - 完成会话中途无损切换 Agent（≤24K 原文直传 / 超长写 `handoff.md`，兼容 Hub 重启恢复）、统一 `SessionDriver::probe_quota()` 与四家独立隔离 `quota.rs`（Agy / Codex / Claude / Cursor 官方额度 + Hub 近 5h / 7d 本地统计与费用采集）、做活「设置 → 用量」主页面、Hub 权威会话统计与上下文变化曲线，以及按厂商解耦的自动压缩策略配置（代理与多账号职责明确剥离交由专业外部工具管理）。
 - **第 4 阶段：任意会话按编组调度子会话与通用外部 MCP（已完成）**
   - 完成 `workspace/git` 隔离 worktree（创建、改动摘要、安全合并与归档保分支清理）、`server/team` 并发模板槽位调度（单层子会话、1–8 并发排队、`send_to_child` 原上下文续聊）、`mesh-server mcp-bridge` 全 4 家统一 stdio 总控 MCP（含 Codex 裸键与合规注解修复）、`ask` 模式先路由父会话裁决与 90 秒自动升级、事件唤醒与无输出看门狗、父会话归档级联清理，以及前端子会话编组编辑器与外部 stdio MCP 管理页。
-- **第 5 阶段：工作区辅助、用量排行与全端扩展**
-  - 落地远程终端 PTY、后台进程管理、Git 提交图、文件树与源码预览、外部浏览器 MCP 实时网页标签（CDP `screencast` 转发桥）、会话花费排行与更多平台（桌面端应用内自动更新与国内镜像加速已提前在第 1 阶段落地）。
-- **第 6 阶段：会话旁路对话（`/side`）**
-  - 参考 Cursor `/side`（Start a side chat for this conversation），在任意会话中通过 `/side` 命令或旁路入口发起独立旁路对话：基于当前会话上下文快照展开临时追问、代码解释与方案推演，不污染主会话上下文窗口、不打断运行中的主回合，可随时收起、关闭或按需保留，桌面端与移动端体验一致。
+- **第 5 阶段：工作区辅助与会话用量排行（已完成）**
+  - 落地会话级远端交互终端 PTY（`workspace/terminal` + `xterm.js` + 移动端快捷按键栏）、后台常驻任务管理与实时日志流（`workspace/bg_tasks`）、Git 拓扑提交图与单次提交 diff 检查（`workspace/git_graph`）、只读项目文件树/检索与点击行号引用插入（`workspace/files`）、本机开发端口回环代理与浏览器 CDP `screencast` 实况投屏交互（`workspace/web`），以及「设置 → 用量」会话花费与 Token 排行。
+- **第 6 阶段：会话旁路对话 `/side`（已完成）**
+  - 参考 Cursor `/side`（Start a side chat for this conversation），在任意会话中通过 `/side`（`/btw`）、`Cmd/Ctrl+Shift+S` 或顶栏入口发起独立旁路对话（`Session.side_of` 持久化跨端同步、不进入左侧主列表）：自动继承主会话当前上下文快照、并行追问不打断主回合、独立切换模型，支持按最新进度清空重开、转正为独立顶层会话、一键「引用回主对话」以及主输入框 `@side` 快捷引用。

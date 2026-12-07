@@ -27,6 +27,7 @@ import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
+import { latestSideReply, openSideSession, sendToSession } from "../../state/side";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment, QueuedMessage, Session } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
@@ -43,6 +44,7 @@ export function Composer(props: { session: Session }) {
   const sid = session.id;
   const draft = useMesh((s) => s.drafts[sid]) ?? draftOf(sid);
   const focusTick = useMesh((s) => s.focusTick);
+  const composerInsert = useMesh((s) => s.composerInsert);
   const connected = useMesh((s) => s.connection.state === "connected");
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const queue = useQueue(sid);
@@ -71,22 +73,58 @@ export function Composer(props: { session: Session }) {
     ? SLASH_COMMANDS.filter((c) => c.name.startsWith(draft.text))
     : [];
 
+  const lastInsertTickRef = useRef(0);
+  useEffect(() => {
+    if (!composerInsert || composerInsert.sessionId !== sid) return;
+    if (composerInsert.tick <= lastInsertTickRef.current) return;
+    lastInsertTickRef.current = composerInsert.tick;
+    const latest = draftOf(sid);
+    const sep = latest.text && !/\s$/.test(latest.text) ? " " : "";
+    setDraft(sid, { ...latest, text: `${latest.text}${sep}${composerInsert.text}` });
+  }, [composerInsert, sid]);
+
   useEffect(() => {
     if (hasKeyboard && !archived) input.current?.focus({ preventScroll: true });
   }, [sid, focusTick, hasKeyboard, archived]);
 
   const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draft, ...patch });
 
-  const runCommand = (name: string): boolean => {
-    if (name === "/compact" || name === "/clear") {
+  const openAndMaybeSendSide = (question: string) => {
+    if (!connected || archived || session.side_of) {
+      toast(
+        session.side_of
+          ? "旁路对话内部不支持再开旁路"
+          : archived
+            ? "已归档会话不支持旁路对话"
+            : "当前未连接 Hub",
+        "alert",
+      );
+      return;
+    }
+    void openSideSession(sid, false).then((side) => {
+      if (side && question) {
+        void sendToSession(side.id, question, [], false);
+      }
+    });
+  };
+
+  const runCommand = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    const sideMatch = trimmed.match(/^\/(?:side|btw)(?:\s+([\s\S]+))?$/i);
+    if (sideMatch) {
+      openAndMaybeSendSide((sideMatch[1] ?? "").trim());
+      update({ text: "" });
+      return true;
+    }
+    if (trimmed === "/compact" || trimmed === "/clear") {
       if (!connected || archived) {
         toast(archived ? "已归档会话不支持操作，请先取消归档" : "当前未连接 Hub", "alert");
         return false;
       }
-      if (name === "/compact") void compact();
+      if (trimmed === "/compact") void compact();
       else void clear();
-    } else if (name === "/model") setModelOpen(true);
-    else if (name === "/help") showHelp();
+    } else if (trimmed === "/model") setModelOpen(true);
+    else if (trimmed === "/help") showHelp();
     else return false;
     update({ text: "" });
     return true;
@@ -99,8 +137,21 @@ export function Composer(props: { session: Session }) {
       return;
     }
     if (!hasInput || !connected) return;
-    const text = draft.text.trim();
+    let text = draft.text.trim();
     if (draft.images.length === 0 && runCommand(text)) return;
+    if (/(^|\s)@side(\s|$)/.test(text)) {
+      const sideReply = latestSideReply(sid);
+      if (sideReply) {
+        const quoted = sideReply
+          .slice(0, 1200)
+          .split(/\r?\n/)
+          .map((l) => `> ${l}`)
+          .join("\n");
+        text = text.replace(/(^|\s)@side(\s|$)/g, `$1\n> **[旁路对话结论]**\n${quoted}\n$2`);
+      } else {
+        toast("当前会话还没有旁路对话回复可引用", "alert");
+      }
+    }
     const images = draft.images;
     sendingRef.current = true;
     setSending(true);

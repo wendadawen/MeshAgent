@@ -10,6 +10,7 @@ import type { Session } from "../../state/types";
 import { openDialog, setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { Flow } from "./Flow";
+import { SideChatDrawer } from "./SideChatDrawer";
 import { TopBar } from "./TopBar";
 import { useChatScroll } from "./useChatScroll";
 import styles from "./ChatView.module.css";
@@ -19,6 +20,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   const connected = useMesh((s) => s.connection.state === "connected");
   const sessionId = session?.id ?? null;
   const loaded = useMesh((s) => (sessionId ? Boolean(s.timelines[sessionId]?.loaded) : false));
+  const sideOpen = useMesh((s) => (sessionId ? Boolean(s.sideOpen[sessionId]) : false));
 
   // 同时监听 `loaded`：当 `onStreamLagged` 清空过期时间线后自动触发当前会话重拉，避免永久白屏。
   useEffect(() => {
@@ -66,7 +68,12 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
         collapsed={props.collapsed}
         onExpand={props.onExpand}
       />
-      <ChatScroll session={session} />
+      <div className={styles.stage}>
+        <ChatScroll session={session} />
+        {sideOpen && !session.side_of ? (
+          <SideChatDrawer mainSession={session} narrow={props.narrow} />
+        ) : null}
+      </div>
     </section>
   );
 }

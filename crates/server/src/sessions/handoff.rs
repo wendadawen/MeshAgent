@@ -95,6 +95,29 @@ pub(super) async fn build_handoff_context(
     Ok(Some((prompt, Some(path_str))))
 }
 
+/// 生成第 6 期 `/side` 旁路对话的初始上下文快照（默认引导只读调研，不与主会话抢改文件）。
+pub(super) async fn build_side_context(
+    engine: &Engine,
+    main_session_id: &str,
+) -> Result<String, SessionError> {
+    let events = load_events_since_clear(engine, main_session_id).await?;
+    let transcript = render_transcript(&events);
+    let guide = "你现在是当前主会话的旁路对话（/side），负责并行协助用户排查问题、解释代码或推演方案。\
+                 请优先采用只读分析与解答，除非用户明确指令，否则不要修改项目文件，以免与正在运行的主会话产生冲突。";
+    if transcript.trim().is_empty() {
+        return Ok(format!("[旁路对话说明]\n{guide}\n[旁路说明结束]"));
+    }
+    if transcript.chars().count() <= INLINE_HANDOFF_MAX_CHARS {
+        return Ok(format!(
+            "[旁路对话说明]\n{guide}\n\n[主会话上下文快照]\n{transcript}\n[上下文快照结束]"
+        ));
+    }
+    let tail = tail_chars(&transcript, TAIL_SUMMARY_CHARS * 2);
+    Ok(format!(
+        "[旁路对话说明]\n{guide}\n\n[主会话最近上下文快照]\n{tail}\n[上下文快照结束]"
+    ))
+}
+
 /// 检查持久化遥测事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次（也未 `/clear`），才拉取全文重建交接上下文。
 pub(super) async fn recover_pending_handoff(
     engine: &Engine,

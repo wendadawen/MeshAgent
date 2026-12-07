@@ -17,7 +17,10 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const [archOpen, setArchOpen] = useState(false);
   const sessions = useMesh((s) => s.sessions);
   const aliveCount = useMemo(() => sessions.filter((x) => x.process_alive).length, [sessions]);
-  const archived = useMemo(() => sessions.filter((x) => x.archived && !x.parent_id), [sessions]);
+  const archived = useMemo(
+    () => sessions.filter((x) => x.archived && !x.parent_id && !x.side_of),
+    [sessions],
+  );
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
   const online = useMesh((s) => s.connection.state === "connected");

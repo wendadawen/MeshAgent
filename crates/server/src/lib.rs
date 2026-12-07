@@ -110,7 +110,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             .map_err(|err| ServerError::Storage(err.to_string()))?,
     );
     let fs = Arc::new(LocalFileSystem::new());
-    let git = Arc::new(LocalGitOps::new());
+    let git: Arc<dyn workspace::GitOps> = Arc::new(LocalGitOps::new());
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(CursorDriver::new()));
     providers.register(Arc::new(CodexDriver::new()));
@@ -125,7 +125,12 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         Arc::clone(&providers),
         config.data_dir.clone(),
     ));
-    let team = TeamCoordinator::start(Arc::clone(&sessions), git, config.data_dir.clone()).await?;
+    let team = TeamCoordinator::start(
+        Arc::clone(&sessions),
+        Arc::clone(&git),
+        config.data_dir.clone(),
+    )
+    .await?;
     sessions
         .set_extra_mcp_provider(team.extra_mcp_provider())
         .await;
@@ -141,6 +146,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         },
         store,
         fs,
+        git,
         providers,
         sessions,
     )

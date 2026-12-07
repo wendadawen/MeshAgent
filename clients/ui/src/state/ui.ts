@@ -62,6 +62,14 @@ export function closeTab(sessionId: string, tabId: string) {
   });
 }
 
+/** 为指定终端标签页记录或清空已绑定的 Hub 远端 PTY ID。 */
+export function bindTabTerminal(sessionId: string, tabId: string, terminalId: string | undefined) {
+  updatePanel(sessionId, (p) => ({
+    ...p,
+    tabs: p.tabs.map((t) => (t.id === tabId ? { ...t, terminalId } : t)),
+  }));
+}
+
 export function setNarrowView(view: NarrowView) {
   useMesh.setState({ narrowView: view });
 }

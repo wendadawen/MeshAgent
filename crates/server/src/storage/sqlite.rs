@@ -96,6 +96,12 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        if !cols.iter().any(|c| c.1 == "side_of") {
+            sqlx::query("ALTER TABLE sessions ADD COLUMN side_of TEXT")
+                .execute(&pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
         Ok(Self { pool })
     }
 }
@@ -167,6 +173,7 @@ impl Store for SqliteStore {
             .bind(status)
             .bind(&session.external_id)
             .bind(&session.parent_id)
+            .bind(&session.side_of)
             .bind(&session.worktree_branch)
             .bind(&session.worktree_base_branch)
             .bind(&session.roster_row_id)

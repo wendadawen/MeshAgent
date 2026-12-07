@@ -1,0 +1,259 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.head {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.branch {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.clean {
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.branches {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.branchChip {
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.branchCur {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 560;
+}
+
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.commitRow {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  padding: 0 10px 0 4px;
+  text-align: left;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.rail {
+  flex: none;
+}
+
+.railLine {
+  stroke: var(--color-line-strong);
+  stroke-width: 1.5;
+}
+
+.railNode {
+  fill: var(--color-accent);
+}
+
+.commitBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 0;
+}
+
+.commitTop {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+
+.commitMsg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.refPill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent-soft);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-accent);
+}
+
+.commitMeta {
+  display: flex;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.shaBadge {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-accent);
+}
+
+.headTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  font-weight: 560;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detailScroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+}
+
+.meta {
+  margin-bottom: 10px;
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.filesSection,
+.diffSection {
+  margin-bottom: 12px;
+}
+
+.sectionLabel {
+  margin-bottom: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--color-text-2);
+}
+
+.fileRow {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.fileStatus {
+  flex: none;
+  width: 16px;
+  font-weight: 600;
+  color: var(--color-accent);
+}
+
+.filePath {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fileStat {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.add {
+  color: var(--color-ok);
+}
+
+.del {
+  color: var(--color-err);
+}
+
+.diffPre {
+  overflow: auto;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.diffAdd {
+  color: var(--color-ok);
+}
+
+.diffDel {
+  color: var(--color-err);
+}
+
+.diffHunk {
+  color: var(--color-accent);
+}
+
+.diffCtx {
+  color: var(--color-text-2);
+}
+
+.empty {
+  padding: 28px 16px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  text-align: center;
+}
+
+@media (hover: hover) {
+  .commitRow:hover {
+    background: var(--color-hover);
+  }
+}

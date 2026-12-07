@@ -45,6 +45,7 @@ base64 = "0.22"              # Base64 编解码（配对码、图片数据）
 chrono = { version = "0.4", features = ["serde"] } # 时间处理
 futures-util = "0.3"         # 异步流工具
 hex = "0.4"                  # 十六进制编解码
+portable-pty = "0.9"         # 跨平台 PTY 终端（安全封装，零手写 unsafe）
 serde = { version = "1", features = ["derive"] }   # 结构体序列化
 serde_json = "1"             # JSON 读写
 sha2 = "0.10"                # SHA-256 哈希计算
