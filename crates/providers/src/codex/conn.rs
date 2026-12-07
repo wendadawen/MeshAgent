@@ -205,15 +205,12 @@ fn build_codex_args(
         args.push(format!("model_auto_compact_token_limit={limit}"));
     }
     for server in mcp_servers {
-        let name = server.name.trim();
+        let key = sanitize_codex_toml_key(&server.name);
         let command = server.command.trim();
-        if name.is_empty() || command.is_empty() {
+        if key.is_empty() || command.is_empty() {
             continue;
         }
-        let Ok(quoted_name) = serde_json::to_string(name) else {
-            continue;
-        };
-        let prefix = format!("mcp_servers.{quoted_name}");
+        let prefix = format!("mcp_servers.{key}");
         if let Ok(cmd_val) = serde_json::to_string(command) {
             args.push("-c".to_string());
             args.push(format!("{prefix}.command={cmd_val}"));
@@ -224,20 +221,31 @@ fn build_codex_args(
             args.push("-c".to_string());
             args.push(format!("{prefix}.args={args_val}"));
         }
-        if !server.env.is_empty() {
-            let mut pairs = Vec::with_capacity(server.env.len());
-            for (k, v) in &server.env {
-                if let (Ok(qk), Ok(qv)) = (serde_json::to_string(k), serde_json::to_string(v)) {
-                    pairs.push(format!("{qk} = {qv}"));
-                }
-            }
-            if !pairs.is_empty() {
+        for (k, v) in &server.env {
+            let env_key = sanitize_codex_toml_key(k);
+            if !env_key.is_empty()
+                && let Ok(qv) = serde_json::to_string(v)
+            {
                 args.push("-c".to_string());
-                args.push(format!("{prefix}.env={{{}}}", pairs.join(", ")));
+                args.push(format!("{prefix}.env.{env_key}={qv}"));
             }
         }
     }
     args
+}
+
+/// Codex `-c` 点分路径仅接受合法裸键（加引号会把双引号当成名称本身导致启动失败）。
+fn sanitize_codex_toml_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 async fn open_or_resume_thread(
@@ -418,4 +426,28 @@ async fn handle_server_request(
         summary: parsed.summary,
         detail: parsed.detail,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_unquoted_codex_mcp_keys_and_env_entries() {
+        let args = build_codex_args(
+            &[ExternalMcpServer {
+                name: "mesh team".into(),
+                command: "/usr/local/bin/mesh-server".into(),
+                args: vec!["mcp-bridge".into()],
+                env: vec![("MESH_TOKEN".into(), "secret".into())],
+            }],
+            Some(400_000),
+        );
+        assert!(args.contains(&"model_auto_compact_token_limit=400000".to_string()));
+        assert!(args.contains(
+            &r#"mcp_servers.mesh_team.command="/usr/local/bin/mesh-server""#.to_string()
+        ));
+        assert!(args.contains(&r#"mcp_servers.mesh_team.args=["mcp-bridge"]"#.to_string()));
+        assert!(args.contains(&r#"mcp_servers.mesh_team.env.MESH_TOKEN="secret""#.to_string()));
+    }
 }
