@@ -91,14 +91,14 @@ export interface ToolGroupItem {
   duration: string | null;
 }
 
-/** 连续多条工具调用自动聚合卡片：已完成且无失败时默认折叠为一行摘要，运行中仅显露最近两条，有失败则保持展开。 */
+/** 连续多条工具调用自动聚合卡片：已完成时一律默认折叠为一行摘要（含失败项不做自动展开），运行中仅显露最近两条。 */
 export function ToolGroup(props: {
   items: ToolGroupItem[];
   totalDuration: string | null;
   live: boolean;
 }) {
   const { items, live } = props;
-  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   const runningCount = items.filter((item) => item.ok === null).length;
   const failedCount = items.filter((item) => item.ok === false).length;
@@ -111,7 +111,6 @@ export function ToolGroup(props: {
   }
   const breakdown = [...counts.entries()].map(([label, n]) => `${label} ×${n}`).join(" · ");
 
-  const expanded = manualOpen !== null ? manualOpen : failedCount > 0;
   const preview = !expanded && (runningCount > 0 || live) ? items.slice(-2) : [];
   const visible = expanded ? items : preview;
 
@@ -137,7 +136,7 @@ export function ToolGroup(props: {
         type="button"
         className={styles.head}
         aria-expanded={expanded}
-        onClick={() => setManualOpen(!expanded)}
+        onClick={() => setExpanded((v) => !v)}
       >
         {status}
         <span className={styles.kind}>{title}</span>
@@ -148,7 +147,7 @@ export function ToolGroup(props: {
       {visible.length > 0 ? (
         <div className={styles.groupBody}>
           {!expanded && items.length > visible.length ? (
-            <button type="button" className={styles.groupHint} onClick={() => setManualOpen(true)}>
+            <button type="button" className={styles.groupHint} onClick={() => setExpanded(true)}>
               已折叠前 {items.length - visible.length} 项，点击展开全部
             </button>
           ) : null}
