@@ -94,14 +94,21 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(container.querySelector(".katex")).not.toBeNull();
   });
 
-  it("Agent 设置详情页按厂商能力展示自动压缩预设或云端只读提示", () => {
+  it("Agent 设置详情页按厂商能力展示自动压缩预设或只读说明", () => {
     useMesh.setState({
       providers: [
+        {
+          kind: "claude",
+          label: "Claude Code",
+          available: true,
+          version: "2.1.332",
+          models: [],
+        },
         {
           kind: "agy",
           label: "Antigravity",
           available: true,
-          version: "1.5.15",
+          version: "1.5.25",
           models: [],
         },
         {
@@ -112,13 +119,18 @@ describe("ChatView & Sidebar core interactions", () => {
           models: [],
         },
       ],
-      autoCompact: { agy: "90%" },
+      autoCompact: { claude: "85%" },
     });
 
+    const claudeView = render(<AgentDetail kind="claude" onBack={() => {}} />);
+    expect(claudeView.container.textContent).toContain("上下文自动压缩");
+    expect(claudeView.container.textContent).toContain("关闭（仅手动）");
+    expect(claudeView.container.textContent).toContain("85%");
+    claudeView.unmount();
+
     const agyView = render(<AgentDetail kind="agy" onBack={() => {}} />);
-    expect(agyView.container.textContent).toContain("上下文自动压缩");
     expect(agyView.container.textContent).toContain("默认 (~512K)");
-    expect(agyView.container.textContent).toContain("90%");
+    expect(agyView.container.textContent).toContain("agy acp 协议暂不支持覆盖自动压缩阈值");
     agyView.unmount();
 
     const cursorView = render(<AgentDetail kind="cursor" onBack={() => {}} />);

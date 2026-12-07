@@ -182,16 +182,6 @@ interface AutoCompactMeta {
 }
 
 const AUTO_COMPACT_META: Partial<Record<ProviderKind, AutoCompactMeta>> = {
-  agy: {
-    presets: [
-      { label: "默认 (~512K)", value: "" },
-      { label: "80%", value: "80%" },
-      { label: "90%", value: "90%" },
-      { label: "95%", value: "95%" },
-    ],
-    placeholder: "如 85% / 900K / 900000",
-    hint: "Agy 最高可调高至接近模型窗口上限，不支持彻底关闭；空闲会话自动生效，运行中会话休眠再唤醒后生效。",
-  },
   claude: {
     presets: [
       { label: "默认", value: "" },
@@ -200,7 +190,7 @@ const AUTO_COMPACT_META: Partial<Record<ProviderKind, AutoCompactMeta>> = {
       { label: "95%", value: "95%" },
     ],
     placeholder: "如 off / 85% / 800K",
-    hint: "支持关闭自动压缩（off）、百分比或具体 token 上限；空闲会话自动生效，运行中会话休眠再唤醒后生效。",
+    hint: "支持关闭自动压缩（off）、百分比或 ≥ 100K 的 token 上限；空闲会话自动生效，运行中会话休眠再唤醒后生效。",
   },
   codex: {
     presets: [
@@ -213,6 +203,17 @@ const AUTO_COMPACT_META: Partial<Record<ProviderKind, AutoCompactMeta>> = {
   },
 };
 
+const AUTO_COMPACT_READONLY: Partial<Record<ProviderKind, { value: string; sub: string }>> = {
+  agy: {
+    value: "默认 (~512K)",
+    sub: "agy acp 协议暂不支持覆盖自动压缩阈值（仅交互式终端生效），需手动整理时可在对话发送 /compact",
+  },
+  cursor: {
+    value: "云端托管",
+    sub: "Cursor 由云端管理上下文，不支持自定义自动压缩阈值",
+  },
+};
+
 function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
   const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
   const [draft, setDraft] = useState(saved);
@@ -222,13 +223,14 @@ function AutoCompactSection(props: { kind: ProviderKind; canEdit: boolean }) {
     setDraft(saved);
   }, [saved]);
 
-  if (props.kind === "cursor") {
+  const readonlyInfo = AUTO_COMPACT_READONLY[props.kind];
+  if (readonlyInfo) {
     return (
       <>
         <Group title="上下文自动压缩" />
         <Card>
-          <Row label="触发阈值" sub="Cursor 由云端管理上下文，不支持自定义自动压缩阈值">
-            <Value tone="off">云端托管</Value>
+          <Row label="触发阈值" sub={readonlyInfo.sub}>
+            <Value tone="off">{readonlyInfo.value}</Value>
           </Row>
         </Card>
       </>

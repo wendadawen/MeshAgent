@@ -265,7 +265,6 @@ mod tests {
             ],
         );
         let mut auto_compact = BTreeMap::new();
-        auto_compact.insert(ProviderKind::Agy, " 90% ".into());
         auto_compact.insert(ProviderKind::Claude, "off".into());
         auto_compact.insert(ProviderKind::Codex, "900K".into());
         let (updated, changed) = service
@@ -291,13 +290,6 @@ mod tests {
         assert_eq!(
             updated
                 .auto_compact
-                .get(&ProviderKind::Agy)
-                .map(String::as_str),
-            Some("90%")
-        );
-        assert_eq!(
-            updated
-                .auto_compact
                 .get(&ProviderKind::Claude)
                 .map(String::as_str),
             Some("off")
@@ -309,7 +301,16 @@ mod tests {
                 .map(String::as_str),
             Some("900000")
         );
-        assert_eq!(changed.len(), 3);
+        assert_eq!(changed.len(), 2);
+
+        let mut unsupported_agy = BTreeMap::new();
+        unsupported_agy.insert(ProviderKind::Agy, "80%".into());
+        assert!(
+            service
+                .update(None, None, None, None, Some(unsupported_agy))
+                .await
+                .is_err()
+        );
 
         assert!(
             service
