@@ -435,8 +435,6 @@ export function clear() {
 }
 
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
-  { name: "/side", description: "打开当前会话的旁路对话（可带问题，如 /side 这是什么）" },
-  { name: "/btw", description: "旁路对话快捷别名，与 /side 相同" },
   { name: "/compact", description: "压缩上下文，保留关键摘要" },
   { name: "/clear", description: "清空当前会话的上下文" },
   { name: "/model", description: "切换当前会话使用的模型" },

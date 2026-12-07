@@ -1,13 +1,12 @@
 // 「Hub」设置：Hub 服务、Link 配对与授权、网络与中继。
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { QrCode } from "../../components/QrCode";
 import {
   Button,
   IconButton,
-  PhaseTag,
   Segmented,
   Select,
   StatusDot,
@@ -15,8 +14,16 @@ import {
   Tag,
   TextInput,
 } from "../../components/controls";
-import { capabilities } from "../../state/connection";
+import { Dialog } from "../../components/overlays";
+import {
+  canOpenLocalPath,
+  capabilities,
+  isOnThisMachine,
+  openLocalPath,
+} from "../../state/connection";
+import { reportError } from "../../state/errors";
 import { homePath, relAgo } from "../../state/format";
+import { readServerLog } from "../../state/workspace";
 import {
   createPairingCode,
   revokeLink,
@@ -65,6 +72,8 @@ export function HubServicePage() {
   const server = connection.state === "connected" ? connection.server : null;
   const dataDirText = server?.data_dir ? homePath(server.data_dir) : "—";
   const logPathText = server?.log_path ? homePath(server.log_path) : "—";
+  const canOpenLocal = Boolean(server && isOnThisMachine(current) && canOpenLocalPath());
+  const [logOpen, setLogOpen] = useState(false);
   return (
     <>
       <Card>
@@ -143,20 +152,112 @@ export function HubServicePage() {
           />
         </Row>
         <Row label="数据目录" sub={dataDirText} mono>
-          <PhaseTag phase={5} />
-          <Button size="xs" disabled>
-            打开
-          </Button>
+          {canOpenLocal && server?.data_dir ? (
+            <Button size="xs" onClick={() => openLocalPath(server.data_dir)}>
+              打开
+            </Button>
+          ) : (
+            <Button
+              size="xs"
+              disabled={!server?.data_dir}
+              onClick={() => server?.data_dir && copyText(server.data_dir, "已复制数据目录路径")}
+            >
+              复制
+            </Button>
+          )}
         </Row>
         <Row label="日志" sub={logPathText} mono>
-          <PhaseTag phase={5} />
-          <Button size="xs" disabled>
-            打开
-          </Button>
+          {canEdit ? (
+            <Button size="xs" onClick={() => setLogOpen(true)}>
+              查看
+            </Button>
+          ) : (
+            <Button
+              size="xs"
+              disabled={!server?.log_path}
+              onClick={() => server?.log_path && copyText(server.log_path, "已复制日志路径")}
+            >
+              复制
+            </Button>
+          )}
         </Row>
       </Card>
       <ProcessCard online={online} canSleepAll={canEdit} />
+      {logOpen ? (
+        <ServerLogModal
+          logPath={server?.log_path ?? null}
+          canOpenLocal={canOpenLocal}
+          onClose={() => setLogOpen(false)}
+        />
+      ) : null}
     </>
+  );
+}
+
+function ServerLogModal(props: {
+  logPath: string | null;
+  canOpenLocal: boolean;
+  onClose: () => void;
+}) {
+  const [loading, setLoading] = useState(false);
+  const [content, setContent] = useState("");
+  const [truncated, setTruncated] = useState(false);
+  const [sizeBytes, setSizeBytes] = useState(0);
+  const preRef = useRef<HTMLPreElement>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await readServerLog(500);
+      setContent(res.content);
+      setTruncated(res.truncated);
+      setSizeBytes(res.size_bytes);
+      requestAnimationFrame(() => {
+        if (preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
+      });
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const sizeText =
+    sizeBytes >= 1024 * 1024
+      ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+      : sizeBytes >= 1024
+        ? `${(sizeBytes / 1024).toFixed(1)} KB`
+        : `${sizeBytes} B`;
+
+  return (
+    <Dialog title="Hub 服务日志" onClose={props.onClose}>
+      <div className={styles.logBar}>
+        <span className={styles.logMeta}>
+          {sizeText}
+          {truncated ? " · 仅显示末尾 500 行" : ""}
+        </span>
+        <div className={styles.logActs}>
+          <Button size="xs" disabled={loading} onClick={() => void load()}>
+            {loading ? "读取中…" : "刷新"}
+          </Button>
+          <Button size="xs" disabled={!content} onClick={() => copyText(content, "已复制日志")}>
+            复制
+          </Button>
+          {props.canOpenLocal && props.logPath ? (
+            <Button size="xs" onClick={() => openLocalPath(props.logPath!)}>
+              访达显示
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      <pre ref={preRef} className={styles.logPre}>
+        {loading && !content ? "正在读取日志…" : content || "暂无日志"}
+      </pre>
+    </Dialog>
   );
 }
 

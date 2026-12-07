@@ -14,7 +14,6 @@ use uuid::Uuid;
 use crate::claude::conn::ClaudeState;
 use crate::claude::control::{
     build_control_request, build_permission_response, build_question_response, build_user_frame,
-    claude_permission_mode,
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::quota::ClaudeQuotaCache;
@@ -149,7 +148,7 @@ impl DriverSession for ClaudeSession {
         let reply = build_question_response(
             &pending.request_id,
             &pending.input,
-            &pending.prompt_key,
+            &pending.question_keys,
             answer,
         );
         pending.channel.send(&reply).await
@@ -210,20 +209,8 @@ impl DriverSession for ClaudeSession {
     }
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
-        let ch = self.state.channel.lock().await.clone();
-        if let Some(ch) = ch
-            && !ch.is_closed()
-        {
-            self.state
-                .send_control(
-                    &ch,
-                    json!({
-                        "subtype": "set_permission_mode",
-                        "mode": claude_permission_mode(permission),
-                    }),
-                )
-                .await?;
-        }
+        // 底层 Claude CLI 始终保持 `default` 回调模式，确保 `AskUserQuestion` 在全自动模式下也能弹出提问卡片，
+        // 普通工具审批由 `handle_control_request` 按最新 `state.permission` 即时生效。
         *self.state.permission.lock().await = permission;
         Ok(())
     }

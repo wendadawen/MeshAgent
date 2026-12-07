@@ -122,8 +122,8 @@ pub(crate) async fn session_usage_ranking(
         .into_iter()
         .filter_map(|(sid, acc)| {
             let s = session_map.get(&sid)?;
-            // 仅统计未归档顶层/子会话，避免点击隐藏旁路或已归档会话造成界面语义错乱。
-            if s.archived || s.side_of.is_some() {
+            // 仅统计未归档会话。
+            if s.archived {
                 return None;
             }
             Some(SessionUsageRank {

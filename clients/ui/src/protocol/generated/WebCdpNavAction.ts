@@ -3,4 +3,4 @@
 /**
  * 网页标签 CDP 导航动作。
  */
-export type WebCdpNavAction = { "kind": "goto", url: string, } | { "kind": "back" } | { "kind": "reload" };
+export type WebCdpNavAction = { "kind": "goto", url: string, } | { "kind": "back" } | { "kind": "forward" } | { "kind": "reload" };

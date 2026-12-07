@@ -151,6 +151,8 @@ export interface ClientBridge {
   requestCamera(): Promise<boolean>;
   /** 使用系统默认浏览器安全打开外部 HTTP(S) 链接。 */
   openExternal(url: string): Promise<void>;
+  /** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件（仅桌面端可用）。 */
+  openLocalPath?(path: string): Promise<void>;
   /** 获取当前更新状态。 */
   getUpdateState(): Promise<UpdateState>;
   /** 检查是否有新版本。 */

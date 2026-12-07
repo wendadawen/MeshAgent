@@ -19,14 +19,9 @@ import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./UsagePage.module.css";
 
 function emptyHint(q: ProviderQuota): string {
-  if (!q.logged_in) return "本机 CLI 尚未登录，登录后点击右上角刷新即可读取额度。";
-  if (q.provider === "claude") {
-    return "发送一轮 Claude 对话后将自动捕获官方 5 小时 / 7 天限额快照；下方实时累计本机 token 与费用。";
-  }
-  if (q.provider === "cursor") {
-    return "未检测到本机 Cursor IDE 登录态或上游暂未返回账期额度；已展示官方套餐与本机统计。";
-  }
-  return "官方 CLI 暂未返回剩余百分比；下方展示本机真实用量统计。";
+  if (!q.logged_in) return "未登录";
+  if (q.provider === "claude") return "首轮对话后同步";
+  return "暂无百分比额度";
 }
 
 function pctClass(rem: number): string | undefined {
@@ -167,7 +162,7 @@ export function UsagePage() {
         </div>
         <div className={styles.kpi}>
           <small>会话</small>
-          <b>{sessions.filter((x) => !x.side_of).length}</b>
+          <b>{sessions.length}</b>
           <span>当前 Hub</span>
         </div>
       </div>

@@ -125,8 +125,50 @@ jobs:
           if [ -f target/release/bundle/latest.json ]; then
             files+=(target/release/bundle/latest.json)
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber
-          else
-            gh release create "$TAG" "${files[@]}" --title "MeshAgent $TAG" --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "MeshAgent $TAG" --generate-notes || true
           fi
+          gh release upload "$TAG" "${files[@]}" --clobber
+
+  # 第三步（Linux x86_64 并行构建）：仅打包单文件盲转中继 mesh-wss-relay 并上传至同一 Release
+  release-wss-relay:
+    name: 打包 Linux x86_64 WSS 中继并发布
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+
+      - name: 编译并打包 mesh-wss-relay（Linux x86_64）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cargo build --release -p mesh-wss-relay
+          test -x target/release/mesh-wss-relay
+          strip target/release/mesh-wss-relay || true
+          out_dir="target/release/bundle/wss-relay"
+          mkdir -p "$out_dir"
+          tarball="mesh-wss-relay-v${VERSION}-linux-x86_64.tar.gz"
+          tar -C target/release -czf "${out_dir}/${tarball}" mesh-wss-relay
+          (cd "$out_dir" && sha256sum "$tarball" > "${tarball}.sha256")
+          ls -lh "$out_dir"
+
+      - name: 上传 wss-relay 产物到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          out_dir="target/release/bundle/wss-relay"
+          tarball="${out_dir}/mesh-wss-relay-v${VERSION}-linux-x86_64.tar.gz"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "MeshAgent $TAG" --generate-notes || true
+          fi
+          gh release upload "$TAG" "$tarball" "${tarball}.sha256" --clobber

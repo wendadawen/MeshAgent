@@ -145,7 +145,7 @@ impl LocalHub {
         }
     }
 
-    fn data_dir(&self) -> Result<PathBuf, String> {
+    pub fn data_dir(&self) -> Result<PathBuf, String> {
         match &self.options.data_dir {
             Some(custom) => Ok(custom.clone()),
             None => proc::default_data_dir(),

@@ -13,7 +13,7 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS sessions (\
         id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
         model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
-        status TEXT NOT NULL, external_id TEXT, parent_id TEXT, side_of TEXT, \
+        status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
         archived INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, context_used INTEGER, \
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
@@ -34,19 +34,19 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, cwd, permission, \
-    status, external_id, parent_id, side_of, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, unread, pinned_at, \
+    status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, unread, pinned_at, \
     context_used, context_limit, created_at, updated_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, cwd, \
-    permission, status, external_id, parent_id, side_of, worktree_branch, worktree_base_branch, roster_row_id, roster_json, \
+    permission, status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, \
     archived, unread, pinned_at, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, cwd = excluded.cwd, \
     permission = excluded.permission, status = excluded.status, \
     external_id = excluded.external_id, \
-    parent_id = excluded.parent_id, side_of = excluded.side_of, worktree_branch = excluded.worktree_branch, \
+    parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
     worktree_base_branch = excluded.worktree_base_branch, \
     roster_row_id = excluded.roster_row_id, roster_json = excluded.roster_json, archived = excluded.archived, \
     unread = excluded.unread, pinned_at = excluded.pinned_at, \
@@ -67,7 +67,6 @@ pub(super) struct SessionRow {
     status: String,
     external_id: Option<String>,
     parent_id: Option<String>,
-    side_of: Option<String>,
     worktree_branch: Option<String>,
     worktree_base_branch: Option<String>,
     roster_row_id: Option<String>,
@@ -129,8 +128,6 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::TurnFinished { .. } => "turn_finished",
         Event::TerminalOutput { .. } => "terminal_output",
         Event::TerminalExited { .. } => "terminal_exited",
-        Event::BgTaskOutput { .. } => "bg_task_output",
-        Event::BgTaskUpdated { .. } => "bg_task_updated",
         Event::WebScreencastFrame { .. } => "web_screencast_frame",
     }
 }
@@ -193,7 +190,6 @@ impl SessionRow {
             status: parse_enum(&self.status)?,
             external_id: self.external_id,
             parent_id: self.parent_id,
-            side_of: self.side_of,
             worktree_branch: self.worktree_branch,
             worktree_base_branch: self.worktree_base_branch,
             roster_row_id: self.roster_row_id,

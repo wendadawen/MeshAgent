@@ -35,7 +35,7 @@ pub(super) struct PendingApproval {
 pub(super) struct PendingQuestion {
     pub channel: Arc<NdjsonChannel>,
     pub request_id: String,
-    pub prompt_key: String,
+    pub question_keys: Vec<String>,
     pub input: Value,
 }
 
@@ -420,7 +420,7 @@ async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel
             PendingQuestion {
                 channel: Arc::clone(channel),
                 request_id: parsed_q.request_id,
-                prompt_key: parsed_q.prompt.clone(),
+                question_keys: parsed_q.question_keys,
                 input: parsed_q.input,
             },
         );
@@ -428,6 +428,8 @@ async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel
             question_id,
             prompt: parsed_q.prompt,
             options: parsed_q.options,
+            items: parsed_q.items,
+            deferred: false,
         });
         return;
     }

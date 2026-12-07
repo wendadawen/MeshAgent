@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use mesh_protocol::{
     ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionOption, QuotaBucket, TurnUsage,
+    ProviderInfo, ProviderKind, QuestionItem, QuestionOption, QuotaBucket, TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -108,6 +108,9 @@ pub enum DriverEvent {
         question_id: String,
         prompt: String,
         options: Vec<QuestionOption>,
+        items: Vec<QuestionItem>,
+        /// 是否为回合结束后通过下一条纯文本回复回答的异步提问。
+        deferred: bool,
     },
     /// 上下文 token 用量更新（`limit` 为驱动动态上报的窗口上限，未上报时保持已有值）。
     ContextUpdated { used: u64, limit: Option<u64> },

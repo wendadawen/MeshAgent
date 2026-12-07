@@ -75,10 +75,12 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::TerminalWrite { .. }
         | Command::TerminalResize { .. }
         | Command::TerminalClose { .. }
-        | Command::BgTaskStart { .. }
-        | Command::BgTaskStop { .. }
-        | Command::WebProxyFetch { .. }
+        | Command::KillSessionProcess { .. }
+        | Command::ReadServerLog { .. }
+        | Command::WebBrowserEnsure
         | Command::WebCdpTargets { .. }
+        | Command::WebCdpNewTab { .. }
+        | Command::WebCdpCloseTab { .. }
         | Command::WebCdpAttach { .. }
         | Command::WebCdpDetach { .. }
         | Command::WebCdpInput { .. }
@@ -119,13 +121,11 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::WorkspaceReadFile { .. }
         | Command::WorkspaceSearchFiles { .. }
         | Command::WorkspaceGitGraph { .. }
+        | Command::WorkspaceGitDiff { .. }
         | Command::WorkspaceGitCommit { .. }
         | Command::TerminalList { .. }
         | Command::TerminalSnapshot { .. }
-        | Command::BgTaskList { .. }
-        | Command::BgTaskLog { .. }
-        | Command::SessionUsageRanking { .. }
-        | Command::OpenSideSession { .. }
-        | Command::PromoteSideSession { .. } => LinkLevel::Write,
+        | Command::SessionProcessTree { .. }
+        | Command::SessionUsageRanking { .. } => LinkLevel::Write,
     }
 }

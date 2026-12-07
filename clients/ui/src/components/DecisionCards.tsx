@@ -1,7 +1,7 @@
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色）。
 
 import { useState } from "react";
-import type { ApprovalDecision, DecisionActor, QuestionOption } from "../protocol";
+import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
 import { isPlainEnter } from "./keys";
@@ -63,6 +63,7 @@ export function ApprovalCard(props: {
 export function QuestionCard(props: {
   prompt: string;
   options: QuestionOption[];
+  items?: QuestionItem[];
   answer: string | null;
   by: DecisionActor;
   isChild?: boolean;
@@ -71,10 +72,52 @@ export function QuestionCard(props: {
   onAnswer: (answer: string) => void;
 }) {
   const [draft, setDraft] = useState("");
+  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const [customs, setCustoms] = useState<Record<string, string>>({});
   const pending = props.answer === null && !props.cancelled;
-  const submit = () => {
+
+  const items: QuestionItem[] =
+    props.items && props.items.length > 0
+      ? props.items
+      : [{ id: "q-0", prompt: props.prompt, options: props.options, multi_select: false }];
+  const multiMode = items.length > 1 || Boolean(items[0]?.multi_select);
+
+  const submitSingle = () => {
     const text = draft.trim();
     if (text) props.onAnswer(text);
+  };
+
+  const toggleOption = (item: QuestionItem, label: string) => {
+    setPicked((prev) => {
+      const cur = prev[item.id] ?? [];
+      if (item.multi_select) {
+        const next = cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label];
+        return { ...prev, [item.id]: next };
+      }
+      return { ...prev, [item.id]: cur[0] === label ? [] : [label] };
+    });
+  };
+
+  const buildAnswerFor = (item: QuestionItem): string => {
+    const sel = picked[item.id] ?? [];
+    const extra = (customs[item.id] ?? "").trim();
+    const parts = extra ? [...sel, extra] : sel;
+    return parts.join("、");
+  };
+
+  const hasMultiAnswer = items.some((it) => buildAnswerFor(it).length > 0);
+
+  const submitMulti = () => {
+    if (!hasMultiAnswer) return;
+    if (items.length === 1) {
+      const only = items[0];
+      if (!only) return;
+      const ans = buildAnswerFor(only);
+      if (ans) props.onAnswer(ans);
+      return;
+    }
+    const lines = items.map((it, idx) => `${idx + 1}. ${buildAnswerFor(it) || "（未选）"}`);
+    props.onAnswer(lines.join("\n"));
   };
 
   if (!pending) {
@@ -93,7 +136,7 @@ export function QuestionCard(props: {
         {props.answer ? (
           <div className={styles.answer}>
             <Icon name="check" size={13} className={styles.allowed} />
-            {props.answer}
+            <span>{props.answer}</span>
           </div>
         ) : null}
       </div>
@@ -107,35 +150,85 @@ export function QuestionCard(props: {
         <b>{props.awaitingParent ? "等待父会话回答" : "需要你回答"}</b>
         {props.awaitingParent ? <span className={styles.state}>也可直接人工回答</span> : null}
       </div>
-      <div className={styles.question}>{props.prompt}</div>
-      {props.options.length > 0 ? (
-        <div className={styles.options}>
-          {props.options.map((o) => (
-            <button
-              key={o.id}
-              type="button"
-              className={styles.option}
-              onClick={() => props.onAnswer(o.label)}
-            >
-              {o.label}
-            </button>
-          ))}
+      {!multiMode ? (
+        <>
+          <div className={styles.question}>{items[0]?.prompt ?? props.prompt}</div>
+          {(items[0]?.options.length ?? 0) > 0 ? (
+            <div className={styles.options}>
+              {(items[0]?.options ?? []).map((o) => (
+                <button
+                  key={o.id}
+                  type="button"
+                  className={styles.option}
+                  onClick={() => props.onAnswer(o.label)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          <div className={styles.custom}>
+            <input
+              className={styles.input}
+              value={draft}
+              placeholder="其他回答"
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (isPlainEnter(e)) submitSingle();
+              }}
+            />
+            <Button size="sm" disabled={!draft.trim()} onClick={submitSingle}>
+              回答
+            </Button>
+          </div>
+        </>
+      ) : (
+        <div className={styles.multiList}>
+          {items.map((item, idx) => {
+            const sel = picked[item.id] ?? [];
+            return (
+              <div key={item.id} className={styles.multiItem}>
+                <div className={styles.question}>
+                  {items.length > 1 ? `${idx + 1}. ` : ""}
+                  {item.prompt}
+                  {item.multi_select ? <span className={styles.multiTag}>多选</span> : null}
+                </div>
+                {item.options.length > 0 ? (
+                  <div className={styles.options}>
+                    {item.options.map((o) => {
+                      const on = sel.includes(o.label);
+                      return (
+                        <button
+                          key={o.id}
+                          type="button"
+                          className={on ? `${styles.option} ${styles.optionOn}` : styles.option}
+                          onClick={() => toggleOption(item, o.label)}
+                        >
+                          <span className={styles.optCheck}>
+                            {on ? <Icon name="check" size={12} /> : null}
+                          </span>
+                          <span>{o.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                <input
+                  className={`${styles.input} ${styles.multiInput}`}
+                  value={customs[item.id] ?? ""}
+                  placeholder="补充说明（可选）"
+                  onChange={(e) => setCustoms((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                />
+              </div>
+            );
+          })}
+          <div className={styles.actions}>
+            <Button variant="primary" size="sm" disabled={!hasMultiAnswer} onClick={submitMulti}>
+              提交回答
+            </Button>
+          </div>
         </div>
-      ) : null}
-      <div className={styles.custom}>
-        <input
-          className={styles.input}
-          value={draft}
-          placeholder="其他回答"
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (isPlainEnter(e)) submit();
-          }}
-        />
-        <Button size="sm" disabled={!draft.trim()} onClick={submit}>
-          回答
-        </Button>
-      </div>
+      )}
     </div>
   );
 }

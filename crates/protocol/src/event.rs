@@ -8,7 +8,6 @@ use crate::model::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, ProviderKind,
     QuestionRequest, QueuedMessage, Session, TurnUsage,
 };
-use crate::workspace::BgTaskInfo;
 
 /// 带全局单调递增序号的事件信封（客户端断线重连后凭 `seq` 精确补齐不漏消息）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -157,16 +156,12 @@ pub enum Event {
         terminal_id: String,
         data_base64: String,
     },
-    /// 第 5 期远程 PTY 进程退出通知（`seq = 0` 瞬态帧）。
+    /// 远程 PTY 进程退出通知（`seq = 0` 瞬态帧）。
     TerminalExited {
         terminal_id: String,
         exit_code: Option<i32>,
     },
-    /// 第 5 期会话级后台长任务实时日志增量（`seq = 0` 瞬态帧）。
-    BgTaskOutput { task_id: String, chunk: String },
-    /// 第 5 期会话级后台长任务状态变更（`seq = 0` 瞬态帧）。
-    BgTaskUpdated { task: BgTaskInfo },
-    /// 第 5 期网页标签 CDP 实时画面帧（JPEG Base64，`seq = 0` 瞬态帧）。
+    /// 网页标签 CDP 实时画面帧（JPEG Base64，`seq = 0` 瞬态帧）。
     WebScreencastFrame {
         tab_id: String,
         target_url: String,

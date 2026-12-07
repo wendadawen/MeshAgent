@@ -16,7 +16,7 @@ pub struct FileEntry {
     pub size: u64,
 }
 
-/// 工作区源码/文本只读预览载荷（超大文件自动截断，二进制文件安全标记不传乱码）。
+/// 工作区文件只读预览载荷（超大文本自动截断；图片 ≤4MB 以 Base64 附带 MIME 预览）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FileContent {
     pub path: String,
@@ -26,6 +26,12 @@ pub struct FileContent {
     pub total_lines: u32,
     #[ts(type = "number")]
     pub size: u64,
+    /// 图片等可渲染二进制文件的 MIME 类型（如 `image/png`、`image/svg+xml`）。
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    /// 图片文件的 Base64 编码字节（仅在体积合规时下发）。
+    #[serde(default)]
+    pub data_base64: Option<String>,
 }
 
 /// 工作区文件名或内容搜索命中项。
@@ -38,12 +44,27 @@ pub struct FileSearchMatch {
     pub preview: Option<String>,
 }
 
-/// Git 分支简要信息。
+/// Git 分支简要信息（含本地与远程分支，以及相对上游的领先/落后提交数）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct GitBranchInfo {
     pub name: String,
     pub current: bool,
     pub head_sha: String,
+    #[serde(default)]
+    pub remote: bool,
+    #[serde(default)]
+    pub ahead: u32,
+    #[serde(default)]
+    pub behind: u32,
+}
+
+/// 工作区未提交改动条目（供 Git 标签只读列表与点击查看 diff）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitStatusFile {
+    pub path: String,
+    /// 变更状态标识（如 `M` / `A` / `D` / `R` / `?`）。
+    pub status: String,
+    pub staged: bool,
 }
 
 /// Git 提交图单个节点（按拓扑顺序返回，含父提交列表与分支/标签引用）。
@@ -96,30 +117,31 @@ pub struct TerminalInfo {
     pub created_at: i64,
 }
 
-/// 会话级后台长任务（开发服务器、watch、测试脚本等）状态快照。
+/// 当前会话关联的真实操作系统进程树节点（Agent CLI 及其派生子进程、该会话终端子进程）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct BgTaskInfo {
-    pub id: String,
-    pub session_id: String,
+pub struct SessionProcessEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    /// 来源类别：`"agent"` 或 `"terminal"`。
+    pub source: String,
     pub command: String,
-    pub pid: Option<u32>,
-    pub running: bool,
-    pub exit_code: Option<i32>,
+    /// CPU 占用（单位 0.1%，如 `125` 表示 `12.5%`）。
+    pub cpu_percent_tenths: u32,
     #[ts(type = "number")]
-    pub started_at: i64,
-    #[ts(type = "number | null")]
-    pub finished_at: Option<i64>,
+    pub memory_bytes: u64,
+    pub elapsed: String,
+    /// 是否为 Agent 主进程或终端根壳进程（禁止直接通过子进程终止按钮误杀）。
+    pub is_root: bool,
 }
 
-/// Hub 本机开发端口代理抓取的 HTTP 响应（严格限定 loopback，防 SSRF）。
+/// Hub 宿主机真实浏览器实况状态（自动发现已有调试浏览器或按需拉起本机 Chrome）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct WebProxyResponse {
-    pub status: u16,
-    pub content_type: String,
-    /// UTF-8 HTML/文本或经 Base64 编码的二进制响应体。
-    pub body: String,
-    pub is_base64: bool,
-    pub final_url: String,
+pub struct WebBrowserInfo {
+    pub port: u16,
+    pub cdp_url: String,
+    pub browser_name: String,
+    pub managed: bool,
+    pub targets: Vec<CdpTargetInfo>,
 }
 
 /// Hub 本机 CDP 浏览器可附着页面目标。
@@ -160,6 +182,7 @@ pub enum WebCdpInputEvent {
 pub enum WebCdpNavAction {
     Goto { url: String },
     Back,
+    Forward,
     Reload,
 }
 

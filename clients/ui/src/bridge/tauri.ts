@@ -122,6 +122,9 @@ export function createTauriBridge(): ClientBridge {
     requestCamera: () => requestAndroidCamera(),
     openExternal: (url: string) =>
       openAndroidExternal(url) ? Promise.resolve() : invoke("mesh_open_external", { url }),
+    ...(isMobile
+      ? {}
+      : { openLocalPath: (path: string) => invoke("mesh_open_local_path", { path }) }),
     getUpdateState: () => invoke<UpdateState>("mesh_update_state"),
     checkUpdate: () => invoke<UpdateState>("mesh_update_check"),
     async installUpdate(): Promise<void> {

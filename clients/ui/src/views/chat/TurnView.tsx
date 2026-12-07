@@ -144,6 +144,7 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
         <QuestionCard
           prompt={part.prompt}
           options={part.options}
+          items={part.items}
           answer={part.answer}
           by={part.by}
           isChild={isChild}

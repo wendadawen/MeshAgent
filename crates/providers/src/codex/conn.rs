@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::codex::map::{
     ApprovalStyle, SANDBOX_MODE, approval_cancel_reply, approval_policy, approval_reply,
-    map_notification, parse_approval_request, parse_turn_completed, parse_user_question,
+    map_agent_message_completed, map_notification, parse_approval_request, parse_turn_completed,
+    parse_user_question,
 };
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::{redact_mcp_secrets, utf8_path};
@@ -34,7 +35,7 @@ pub(super) struct PendingApproval {
 pub(super) struct PendingQuestion {
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
-    pub question_key: Option<String>,
+    pub question_keys: Vec<String>,
 }
 
 pub(super) struct LiveCodex {
@@ -346,6 +347,8 @@ async fn pump_inbound(
     rpc: Arc<JsonRpcClient>,
     mut rx: mpsc::Receiver<RpcInbound>,
 ) {
+    let mut streamed_item_ids = std::collections::HashSet::<String>::new();
+    let mut streamed_any_delta = false;
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
@@ -359,6 +362,8 @@ async fn pump_inbound(
                     state.usage_tracker.lock().await.observe_turn(&params);
                 }
                 if method == "turn/completed" {
+                    streamed_item_ids.clear();
+                    streamed_any_delta = false;
                     let (ok, interrupted, err) = parse_turn_completed(&params);
                     let cancelled = state.cancelled.load(Ordering::SeqCst) || interrupted;
                     let error = err
@@ -369,9 +374,34 @@ async fn pump_inbound(
                 }
                 if method == "thread/compacted" {
                     if state.compacting.load(Ordering::SeqCst) {
+                        streamed_item_ids.clear();
+                        streamed_any_delta = false;
                         state.finish_turn(true, false, None).await;
                     }
                     continue;
+                }
+                if method == "item/agentMessage/delta" {
+                    streamed_any_delta = true;
+                    if let Some(item_id) = params
+                        .get("itemId")
+                        .or_else(|| params.get("item_id"))
+                        .and_then(Value::as_str)
+                    {
+                        streamed_item_ids.insert(item_id.to_owned());
+                    }
+                }
+                if method == "item/completed" {
+                    let item_id = params
+                        .get("item")
+                        .and_then(|i| i.get("id"))
+                        .and_then(Value::as_str);
+                    let already_streamed = match item_id {
+                        Some(id) if !streamed_item_ids.is_empty() => streamed_item_ids.remove(id),
+                        _ => streamed_any_delta,
+                    };
+                    for event in map_agent_message_completed(&params, already_streamed) {
+                        let _ = state.events.send(event);
+                    }
                 }
                 for event in map_notification(&method, &params) {
                     let _ = state.events.send(event);
@@ -434,13 +464,15 @@ async fn handle_server_request(
             PendingQuestion {
                 rpc: Arc::clone(rpc),
                 rpc_id,
-                question_key: q.question_key,
+                question_keys: q.question_keys,
             },
         );
         let _ = state.events.send(DriverEvent::QuestionRequested {
             question_id,
             prompt: q.prompt,
             options: q.options,
+            items: q.items,
+            deferred: false,
         });
         return;
     }

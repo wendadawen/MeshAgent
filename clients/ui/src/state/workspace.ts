@@ -1,7 +1,6 @@
-// 第 5 期工作区辅助套件（文件树、Git 变更图、远端终端 PTY、后台任务、本机网页代理与 CDP 实况）的统一状态操作层。
+// 工作区辅助套件（文件树、Git 视图、远端终端 PTY、进程树观测、宿主机 Chrome 实况与服务日志）的状态操作层。
 
 import type {
-  BgTaskInfo,
   CdpTargetInfo,
   FileContent,
   FileEntry,
@@ -9,10 +8,12 @@ import type {
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,
+  GitStatusFile,
+  SessionProcessEntry,
   TerminalInfo,
+  WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
-  WebProxyResponse,
 } from "../protocol";
 import { invoke } from "./connection";
 import { unexpected } from "./errors";
@@ -21,6 +22,7 @@ export { onWorkspaceEvent } from "./workspaceEvents";
 export interface GitGraphResult {
   branch: string | null;
   dirty_count: number;
+  dirty_files: GitStatusFile[];
   branches: GitBranchInfo[];
   commits: GitCommitInfo[];
 }
@@ -56,15 +58,42 @@ export async function searchWorkspaceFiles(
   return reply.matches;
 }
 
-export async function loadGitGraph(sessionId: string, limit = 80): Promise<GitGraphResult> {
-  const reply = await invoke({ type: "workspace_git_graph", session_id: sessionId, limit });
+export async function loadGitGraph(
+  sessionId: string,
+  limit = 80,
+  branch: string | null = null,
+  search: string | null = null,
+): Promise<GitGraphResult> {
+  const reply = await invoke({
+    type: "workspace_git_graph",
+    session_id: sessionId,
+    limit,
+    branch,
+    search,
+  });
   if (reply.type !== "workspace_git_graph") throw unexpected(reply);
   return {
     branch: reply.current_branch,
     dirty_count: reply.dirty_count,
+    dirty_files: reply.dirty_files ?? [],
     branches: reply.branches,
     commits: reply.commits,
   };
+}
+
+export async function loadGitDiff(
+  sessionId: string,
+  path: string | null,
+  staged: boolean,
+): Promise<{ diff: string; truncated: boolean }> {
+  const reply = await invoke({
+    type: "workspace_git_diff",
+    session_id: sessionId,
+    path,
+    staged,
+  });
+  if (reply.type !== "workspace_git_diff") throw unexpected(reply);
+  return { diff: reply.diff, truncated: reply.truncated };
 }
 
 export async function loadGitCommit(sessionId: string, sha: string): Promise<GitCommitDetail> {
@@ -122,53 +151,51 @@ export async function snapshotTerminal(
   return { data_base64: reply.data_base64, exited: reply.exited, exit_code: reply.exit_code };
 }
 
-export async function listBgTasks(sessionId: string): Promise<BgTaskInfo[]> {
-  const reply = await invoke({ type: "bg_task_list", session_id: sessionId });
-  if (reply.type !== "bg_tasks") throw unexpected(reply);
-  return reply.tasks;
+export async function listSessionProcessTree(sessionId: string): Promise<SessionProcessEntry[]> {
+  const reply = await invoke({ type: "session_process_tree", session_id: sessionId });
+  if (reply.type !== "session_process_tree") throw unexpected(reply);
+  return reply.processes;
 }
 
-export async function startBgTask(sessionId: string, command: string): Promise<BgTaskInfo> {
-  const reply = await invoke({ type: "bg_task_start", session_id: sessionId, command });
-  if (reply.type !== "bg_task") throw unexpected(reply);
-  const { type: _, ...task } = reply;
-  return task;
+export async function killSessionProcess(sessionId: string, pid: number): Promise<void> {
+  const reply = await invoke({ type: "kill_session_process", session_id: sessionId, pid });
+  if (reply.type !== "ok") throw unexpected(reply);
 }
 
-export async function stopBgTask(taskId: string): Promise<BgTaskInfo> {
-  const reply = await invoke({ type: "bg_task_stop", task_id: taskId });
-  if (reply.type !== "bg_task") throw unexpected(reply);
-  const { type: _, ...task } = reply;
-  return task;
+export async function ensureWebBrowser(): Promise<WebBrowserInfo> {
+  const reply = await invoke({ type: "web_browser_ensure" });
+  if (reply.type !== "web_browser") throw unexpected(reply);
+  const { type: _, ...info } = reply;
+  return info;
 }
 
-export async function readBgTaskLog(
-  taskId: string,
-): Promise<{ output: string; truncated: boolean }> {
-  const reply = await invoke({ type: "bg_task_log", task_id: taskId });
-  if (reply.type !== "bg_task_log") throw unexpected(reply);
-  return { output: reply.output, truncated: reply.truncated };
-}
-
-export async function fetchWebProxy(url: string): Promise<WebProxyResponse> {
-  const reply = await invoke({ type: "web_proxy_fetch", url });
-  if (reply.type !== "web_proxy") throw unexpected(reply);
-  const { type: _, ...resp } = reply;
-  return resp;
-}
-
-export async function listCdpTargets(port = 9222): Promise<CdpTargetInfo[]> {
+export async function listCdpTargets(port: number): Promise<CdpTargetInfo[]> {
   const reply = await invoke({ type: "web_cdp_targets", port });
   if (reply.type !== "web_cdp_targets") throw unexpected(reply);
   return reply.targets;
+}
+
+export async function createCdpTab(
+  port: number,
+  url: string | null = null,
+): Promise<CdpTargetInfo> {
+  const reply = await invoke({ type: "web_cdp_new_tab", port, url });
+  if (reply.type !== "web_cdp_target") throw unexpected(reply);
+  const { type: _, ...target } = reply;
+  return target;
+}
+
+export async function closeCdpTab(port: number, targetId: string): Promise<void> {
+  const reply = await invoke({ type: "web_cdp_close_tab", port, target_id: targetId });
+  if (reply.type !== "ok") throw unexpected(reply);
 }
 
 export async function attachCdp(
   sessionId: string,
   tabId: string,
   wsUrl: string,
-  maxWidth = 1024,
-  maxHeight = 640,
+  maxWidth = 1280,
+  maxHeight = 800,
 ): Promise<void> {
   const reply = await invoke({
     type: "web_cdp_attach",
@@ -194,4 +221,17 @@ export async function sendCdpInput(tabId: string, input: WebCdpInputEvent): Prom
 export async function navigateCdp(tabId: string, action: WebCdpNavAction): Promise<void> {
   const reply = await invoke({ type: "web_cdp_navigate", tab_id: tabId, action });
   if (reply.type !== "ok") throw unexpected(reply);
+}
+
+export async function readServerLog(
+  tailLines = 400,
+): Promise<{ path: string; content: string; truncated: boolean; size_bytes: number }> {
+  const reply = await invoke({ type: "read_server_log", tail_lines: tailLines });
+  if (reply.type !== "server_log") throw unexpected(reply);
+  return {
+    path: reply.path,
+    content: reply.content,
+    truncated: reply.truncated,
+    size_bytes: reply.size_bytes,
+  };
 }

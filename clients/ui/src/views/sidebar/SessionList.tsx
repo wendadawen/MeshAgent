@@ -52,8 +52,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
     void Promise.allSettled(group.sessions.map((s) => archive(s.id, true)));
   };
 
-  const kidsOf = (id: string) =>
-    sessions.filter((s) => s.parent_id === id && !s.side_of && !s.archived);
+  const kidsOf = (id: string) => sessions.filter((s) => s.parent_id === id && !s.archived);
   const busy = (s: Session) => s.status === "running" || s.status === "waiting_approval";
 
   const row = (s: Session, flat = false) => {
@@ -101,10 +100,8 @@ export function SessionList(props: { query: string; narrow: boolean }) {
 
   const q = props.query.trim().toLowerCase();
   if (q) {
-    const hits = sessions.filter(
-      (s) =>
-        !s.side_of &&
-        `${titleOf(s)} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q),
+    const hits = sessions.filter((s) =>
+      `${titleOf(s)} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q),
     );
     return (
       <>
@@ -118,7 +115,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
     );
   }
 
-  const top = sessions.filter((s) => !s.parent_id && !s.side_of && !s.archived);
+  const top = sessions.filter((s) => !s.parent_id && !s.archived);
   const pins = top
     .filter((s) => s.pinned_at !== null)
     .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));

@@ -59,6 +59,7 @@ impl<A: AcpAdapter> AcpSession<A> {
             conn: Mutex::new(None),
             ready_gate: Mutex::new(()),
             approvals: Mutex::new(HashMap::new()),
+            pending_asks: Mutex::new(HashMap::new()),
             turn_active: AtomicBool::new(false),
             forward_updates: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -259,6 +260,7 @@ async fn execute_turn<A: AcpAdapter>(
     if state.cancelled.load(Ordering::SeqCst) {
         return Ok(("cancelled".into(), None));
     }
+    state.pending_asks.lock().await.clear();
     state.forward_updates.store(true, Ordering::SeqCst);
 
     let res = live
@@ -274,6 +276,7 @@ async fn execute_turn<A: AcpAdapter>(
         .await?;
     // 通过入站栅栏确保 session/prompt 回包前排队的尾帧 session/update 全部转发完毕，再关闭转发开关。
     live.rpc.flush_inbound().await;
+    state.flush_deferred_questions().await;
     let reason = res
         .get("stopReason")
         .and_then(Value::as_str)

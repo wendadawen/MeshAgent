@@ -1,10 +1,11 @@
-//! 第 5 期工作区 RPC 分发：将文件浏览、Git 提交图、远程 PTY、后台任务与网页代理/CDP 路由至 `workspace` 底座。
+//! 工作区 RPC 分发：将文件浏览、Git 视图、远程 PTY、进程树观测与宿主机浏览器实况路由至 `workspace` 底座。
 
 use std::path::PathBuf;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
 
 use crate::gateway::AppState;
+use crate::workspace::proc_tree;
 
 fn ok(reply: Reply) -> RpcResult {
     RpcResult::Ok(Box::new(reply))
@@ -14,7 +15,7 @@ fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
     RpcResult::Err(error.into())
 }
 
-/// 解析指定会话的工作区根目录（无项目会话与旁路/子会话共享对应主沙箱目录）。
+/// 解析指定会话的工作区根目录（无项目会话与子会话共享对应主沙箱目录）。
 async fn session_root_dir(
     state: &AppState,
     session_id: &str,
@@ -28,17 +29,13 @@ async fn session_root_dir(
     if require_active && session.archived {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
-            "已归档会话不支持启动终端、后台任务或网页实况",
+            "已归档会话不支持启动终端或浏览器实况",
         ));
     }
     if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
         return Ok(PathBuf::from(cwd));
     }
-    let owner_id = session
-        .side_of
-        .as_deref()
-        .or(session.parent_id.as_deref())
-        .unwrap_or(&session.id);
+    let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
     let dir = PathBuf::from(&state.meta.data_dir)
         .join("sessions")
         .join(owner_id)
@@ -52,14 +49,13 @@ async fn session_root_dir(
     Ok(dir)
 }
 
-/// 统一释放指定会话关联的终端、后台任务与 CDP 投屏资源。
+/// 统一释放指定会话关联的终端与 CDP 投屏资源。
 pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str) {
     state.terminals.close_for_session(session_id);
-    state.bg_tasks.stop_for_session(session_id).await;
     state.web_preview.detach_for_session(session_id).await;
 }
 
-/// 分发全部第 5 期工作区指令。
+/// 分发全部工作区指令。
 pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
     match command {
         Command::WorkspaceListFiles { session_id, path } => {
@@ -96,18 +92,47 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Err(err) => fail(err),
             }
         }
-        Command::WorkspaceGitGraph { session_id, limit } => {
+        Command::WorkspaceGitGraph {
+            session_id,
+            limit,
+            branch,
+            search,
+        } => {
             let root = match session_root_dir(state, &session_id, false).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            match state.git.git_graph(&root, limit.unwrap_or(80)).await {
+            match state
+                .git
+                .git_graph(
+                    &root,
+                    limit.unwrap_or(80),
+                    branch.as_deref(),
+                    search.as_deref(),
+                )
+                .await
+            {
                 Ok(data) => ok(Reply::WorkspaceGitGraph {
                     current_branch: data.current_branch,
                     dirty_count: data.dirty_count,
+                    dirty_files: data.dirty_files,
                     branches: data.branches,
                     commits: data.commits,
                 }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WorkspaceGitDiff {
+            session_id,
+            path,
+            staged,
+        } => {
+            let root = match session_root_dir(state, &session_id, false).await {
+                Ok(dir) => dir,
+                Err(err) => return fail(err),
+            };
+            match state.git.git_diff(&root, path.as_deref(), staged).await {
+                Ok((diff, truncated)) => ok(Reply::WorkspaceGitDiff { diff, truncated }),
                 Err(err) => fail(err),
             }
         }
@@ -182,38 +207,46 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }),
             Err(err) => fail(err),
         },
-        Command::BgTaskList { session_id } => ok(Reply::BgTasks {
-            tasks: state.bg_tasks.list(&session_id).await,
-        }),
-        Command::BgTaskStart {
-            session_id,
-            command,
-        } => {
-            let root = match session_root_dir(state, &session_id, true).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state.bg_tasks.start(&session_id, &root, &command).await {
-                Ok(task) => ok(Reply::BgTask(task)),
+        Command::SessionProcessTree { session_id } => {
+            if let Err(err) = state.sessions.get_session(&session_id).await {
+                return fail(err);
+            }
+            let agent_pid = state.sessions.agent_pid(&session_id).await;
+            let term_pids = state.terminals.pids_for_session(&session_id);
+            let processes = proc_tree::list_session_processes(agent_pid, &term_pids).await;
+            ok(Reply::SessionProcessTree { processes })
+        }
+        Command::KillSessionProcess { session_id, pid } => {
+            if let Err(err) = state.sessions.get_session(&session_id).await {
+                return fail(err);
+            }
+            let agent_pid = state.sessions.agent_pid(&session_id).await;
+            let term_pids = state.terminals.pids_for_session(&session_id);
+            match proc_tree::kill_session_child_process(agent_pid, &term_pids, pid).await {
+                Ok(()) => ok(Reply::Ok),
                 Err(err) => fail(err),
             }
         }
-        Command::BgTaskStop { task_id } => match state.bg_tasks.stop(&task_id).await {
-            Ok(task) => ok(Reply::BgTask(task)),
-            Err(err) => fail(err),
-        },
-        Command::BgTaskLog { task_id } => match state.bg_tasks.log(&task_id).await {
-            Ok((output, truncated)) => ok(Reply::BgTaskLog { output, truncated }),
-            Err(err) => fail(err),
-        },
-        Command::WebProxyFetch { url } => match state.web_preview.proxy_fetch(&url).await {
-            Ok(resp) => ok(Reply::WebProxy(resp)),
+        Command::WebBrowserEnsure => match state.web_preview.ensure_browser().await {
+            Ok(info) => ok(Reply::WebBrowser(info)),
             Err(err) => fail(err),
         },
         Command::WebCdpTargets { port } => match state.web_preview.cdp_targets(port).await {
             Ok(targets) => ok(Reply::WebCdpTargets { targets }),
             Err(err) => fail(err),
         },
+        Command::WebCdpNewTab { port, url } => {
+            match state.web_preview.cdp_new_tab(port, url.as_deref()).await {
+                Ok(target) => ok(Reply::WebCdpTarget(target)),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WebCdpCloseTab { port, target_id } => {
+            match state.web_preview.cdp_close_tab(port, &target_id).await {
+                Ok(()) => ok(Reply::Ok),
+                Err(err) => fail(err),
+            }
+        }
         Command::WebCdpAttach {
             session_id,
             tab_id,
@@ -249,9 +282,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Err(err) => fail(err),
             }
         }
-        _ => fail(ErrorPayload::new(
-            ErrorCode::Unsupported,
-            "未知的工作区指令",
-        )),
+        _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
     }
 }

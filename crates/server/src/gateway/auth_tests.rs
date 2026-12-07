@@ -217,13 +217,14 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
             cols: 80,
             rows: 24,
         },
-        Command::BgTaskStart {
+        Command::KillSessionProcess {
             session_id: "s1".into(),
-            command: "id".into(),
+            pid: 99999,
         },
-        Command::WebProxyFetch {
-            url: "http://127.0.0.1:5173/".into(),
+        Command::ReadServerLog {
+            tail_lines: Some(200),
         },
+        Command::WebBrowserEnsure,
         Command::WebCdpAttach {
             session_id: "s1".into(),
             tab_id: "t1".into(),

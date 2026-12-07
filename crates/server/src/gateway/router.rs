@@ -400,26 +400,15 @@ pub(crate) async fn dispatch(
         Command::ArchiveSession {
             session_id,
             archived,
-        } => {
-            let side_ids = if archived {
-                state.sessions.active_side_ids_of(&session_id).await
-            } else {
-                Vec::new()
-            };
-            match state.sessions.archive_session(&session_id, archived).await {
-                Ok(session) => {
-                    if archived {
-                        for sid in std::iter::once(session_id.as_str())
-                            .chain(side_ids.iter().map(String::as_str))
-                        {
-                            workspace::cleanup_session_resources(state, sid).await;
-                        }
-                    }
-                    ok(Reply::Session(Box::new(session)))
+        } => match state.sessions.archive_session(&session_id, archived).await {
+            Ok(session) => {
+                if archived {
+                    workspace::cleanup_session_resources(state, &session_id).await;
                 }
-                Err(error) => fail(error),
+                ok(Reply::Session(Box::new(session)))
             }
-        }
+            Err(error) => fail(error),
+        },
         Command::PinSession { session_id, pinned } => {
             match state.sessions.pin_session(&session_id, pinned).await {
                 Ok(session) => ok(Reply::Session(Box::new(session))),
@@ -532,35 +521,22 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
-        Command::OpenSideSession {
-            main_session_id,
-            reset,
-        } => {
-            let prev_sides = if reset {
-                state.sessions.active_side_ids_of(&main_session_id).await
-            } else {
-                Vec::new()
-            };
-            match state
-                .sessions
-                .open_side_session(&main_session_id, reset, !is_admin)
-                .await
+        Command::ReadServerLog { tail_lines } => {
+            let dir = std::path::PathBuf::from(&state.meta.data_dir);
+            let lines = tail_lines.unwrap_or(400);
+            match tokio::task::spawn_blocking(move || {
+                crate::logging::read_server_log_tail(&dir, lines)
+            })
+            .await
             {
-                Ok(session) => {
-                    for sid in prev_sides {
-                        if sid != session.id {
-                            workspace::cleanup_session_resources(state, &sid).await;
-                        }
-                    }
-                    ok(Reply::Session(Box::new(session)))
-                }
-                Err(error) => fail(error),
-            }
-        }
-        Command::PromoteSideSession { session_id } => {
-            match state.sessions.promote_side_session(&session_id).await {
-                Ok(session) => ok(Reply::Session(Box::new(session))),
-                Err(error) => fail(error),
+                Ok(Ok((path, content, truncated, size_bytes))) => ok(Reply::ServerLog {
+                    path,
+                    content,
+                    truncated,
+                    size_bytes,
+                }),
+                Ok(Err(err)) => fail(ErrorPayload::new(ErrorCode::Workspace, err)),
+                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
             }
         }
         other => workspace::dispatch(state, other).await,

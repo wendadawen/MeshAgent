@@ -23,19 +23,13 @@ let hubEpoch = 0;
 /** 切 Hub 时同步清空 16ms 事件批处理队列，杜绝旧定时器误丢新 Hub 事件。 */
 let clearPendingBatch: () => void = () => undefined;
 
-export function currentHubEpoch(): number {
-  return hubEpoch;
-}
-
-export function isHubEpoch(epoch: number): boolean {
-  return epoch === hubEpoch;
-}
-
-function advanceHubEpoch(): number {
+export const currentHubEpoch = () => hubEpoch;
+export const isHubEpoch = (epoch: number) => epoch === hubEpoch;
+const advanceHubEpoch = () => {
   hubEpoch += 1;
   clearPendingBatch();
   return hubEpoch;
-}
+};
 
 export function capabilities() {
   return (
@@ -52,20 +46,14 @@ export function capabilities() {
   );
 }
 
-/** 查询宿主是否已豁免系统电池优化（不支持平台默认 true）。 */
-export function isIgnoringBatteryOptimizations(): Promise<boolean> {
-  return bridge ? bridge.isIgnoringBatteryOptimizations() : Promise.resolve(true);
-}
-
-/** 引导用户跳转系统设置放行后台保活。 */
-export function requestIgnoreBatteryOptimizations(): Promise<void> {
-  return bridge ? bridge.requestIgnoreBatteryOptimizations() : Promise.resolve();
-}
-
-/** 订阅宿主切回前台事件（用于从系统设置返回后刷新权限/保活状态）。 */
-export function subscribeHostResume(handler: () => void): () => void {
-  return bridge ? bridge.onHostResume(handler) : () => undefined;
-}
+export const isIgnoringBatteryOptimizations = () =>
+  bridge ? bridge.isIgnoringBatteryOptimizations() : Promise.resolve(true);
+export const requestIgnoreBatteryOptimizations = () =>
+  bridge ? bridge.requestIgnoreBatteryOptimizations() : Promise.resolve();
+export const subscribeHostResume = (handler: () => void) =>
+  bridge ? bridge.onHostResume(handler) : () => undefined;
+export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.resolve(true));
+export const canOpenLocalPath = () => Boolean(bridge?.openLocalPath);
 
 /** 同步当前 Hub 名称到标题与已保存 Hub 列表，避免改名后侧栏/设置列表仍残留旧名。 */
 export function applyHubName(hubId: string | null, name: string) {
@@ -81,11 +69,6 @@ export function applyHubName(hubId: string | null, name: string) {
   }));
 }
 
-/** 申请摄像头权限（供扫码前向宿主请求动态权限）。 */
-export function requestCamera(): Promise<boolean> {
-  return bridge ? bridge.requestCamera() : Promise.resolve(true);
-}
-
 /** 使用系统默认浏览器打开外部 HTTP(S) 链接。 */
 export function openExternalUrl(url: string) {
   const clean = url.trim();
@@ -95,6 +78,13 @@ export function openExternalUrl(url: string) {
     return;
   }
   void bridge.openExternal(clean).catch(reportError);
+}
+
+/** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件。 */
+export function openLocalPath(path: string) {
+  const clean = path.trim();
+  if (!clean || !bridge?.openLocalPath) return;
+  void bridge.openLocalPath(clean).catch(reportError);
 }
 
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
@@ -246,7 +236,6 @@ function clearHubState() {
     timelines: {},
     drafts: {},
     panels: {},
-    sideOpen: {},
     composerInsert: null,
     lastSeq: 0,
     lightbox: null,
@@ -499,12 +488,10 @@ async function refreshHub() {
       if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
       const sessions = sortSessions(reply.sessions);
       useMesh.setState((s) => {
-        const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId && !x.side_of);
+        const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
         return {
           sessions,
-          activeId: keepActive
-            ? s.activeId
-            : (sessions.find((x) => !x.archived && !x.side_of)?.id ?? null),
+          activeId: keepActive ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
         };
       });
     }),

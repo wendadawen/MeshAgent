@@ -4,7 +4,6 @@ import { useEffect, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Lightbox, Toasts } from "../components/overlays";
 import { markSessionRead } from "../state/actions";
-import { closeSideDrawer, toggleSideDrawer } from "../state/side";
 import { registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { SIZE, usePrefs } from "../state/prefs";
@@ -53,15 +52,6 @@ export function AppShell() {
   useEffect(() => {
     return registerBackHandler(() => {
       const s = useMesh.getState();
-      if (
-        s.mode === "chat" &&
-        (!narrow || s.narrowView === "chat") &&
-        s.activeId &&
-        s.sideOpen[s.activeId]
-      ) {
-        closeSideDrawer(s.activeId);
-        return true;
-      }
       if (narrow && s.narrowView === "panel") {
         setNarrowView("chat");
         return true;
@@ -98,12 +88,6 @@ export function AppShell() {
       } else if (key === "b" && !narrow) {
         e.preventDefault();
         setCollapsed((v) => !v);
-      } else if (key === "s" && e.shiftKey && s.activeId && s.mode === "chat" && !s.dialog) {
-        const cur = s.sessions.find((x) => x.id === s.activeId);
-        if (cur && !cur.side_of && !cur.archived) {
-          e.preventDefault();
-          void toggleSideDrawer(cur.id);
-        }
       }
     };
     window.addEventListener("keydown", onKey);

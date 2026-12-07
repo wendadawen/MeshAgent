@@ -214,9 +214,13 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
     let ops = LocalGitOps::new();
-    let graph = ops.git_graph(&root, 20).await?;
+    let graph = ops.git_graph(&root, 20, None, None).await?;
     assert!(!graph.branches.is_empty());
     assert_eq!(graph.dirty_count, 1);
+    assert_eq!(graph.dirty_files.len(), 1);
+    assert_eq!(graph.dirty_files[0].path, "dirty.txt");
+    let (dirty_diff, _) = ops.git_diff(&root, Some("dirty.txt"), false).await?;
+    assert!(dirty_diff.contains("+untracked"));
     assert!(graph.commits.len() >= 2);
     let head = graph
         .commits

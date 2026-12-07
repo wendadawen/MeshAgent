@@ -1,18 +1,17 @@
-//! 第 5 期网页标签后端：本机 loopback 开发端口 HTTP 代理 + 本机 CDP 调试端口 screencast 实况桥接。
+//! 网页标签后端：Hub 宿主机真实 Chrome 浏览器实况（自动发现/按需拉起 + 多标签页 + CDP screencast 无锁共控）。
 //!
-//! 严格安全边界：仅允许访问 `127.0.0.1` / `localhost` / `[::1]`，杜绝 SSRF；零内置浏览器依赖，保持核心纯净。
+//! 严格安全边界：CDP 调试端口严格限定本机回环；零内置浏览器内核，直接复用宿主机 Chrome 与标准外部 MCP 协同。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use mesh_protocol::{
-    CdpTargetInfo, Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction, WebProxyResponse,
+    CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -20,9 +19,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::workspace::traits::WorkspaceError;
+use crate::workspace::web_browser::{
+    ManagedBrowser, cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser,
+    probe_cdp_port,
+};
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, inject_base_tag, loopback_http_get, normalize_loopback_ws_url,
-    parse_loopback_http_url, validate_cdp_navigate_url,
+    HTTP_TIMEOUT, loopback_http_get, normalize_loopback_ws_url, validate_cdp_navigate_url,
 };
 
 const MAX_CDP_PER_SESSION: usize = 4;
@@ -42,67 +44,95 @@ struct CdpSessionHandle {
     ctrl_tx: mpsc::Sender<CdpControl>,
 }
 
-/// 网页代理与 CDP 推流桥接管理器。
+/// 宿主机浏览器与 CDP 实况推流管理器。
 #[derive(Clone)]
 pub struct WebPreviewManager {
+    data_dir: PathBuf,
+    browser: Arc<Mutex<Option<ManagedBrowser>>>,
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
     next_gen: Arc<AtomicU64>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
 
 impl WebPreviewManager {
-    pub fn new(ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
+    pub fn new(data_dir: PathBuf, ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
         Self {
+            data_dir,
+            browser: Arc::new(Mutex::new(None)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
             next_gen: Arc::new(AtomicU64::new(1)),
             ephemeral_tx,
         }
     }
 
-    /// 经 Hub 抓取本机 loopback HTTP 开发服务页面（手机与桌面端共用）。
-    pub async fn proxy_fetch(&self, raw_url: &str) -> Result<WebProxyResponse, WorkspaceError> {
-        let parsed = parse_loopback_http_url(raw_url)?;
-        let (status, content_type, body_bytes) = loopback_http_get(
-            &parsed.connect_host,
-            &parsed.display_host,
-            parsed.port,
-            &parsed.path_and_query,
-        )
-        .await?;
-        let is_text = content_type.starts_with("text/")
-            || content_type.contains("json")
-            || content_type.contains("xml")
-            || content_type.contains("javascript")
-            || content_type.contains("svg");
-        let final_url = format!(
-            "http://{}:{}{}",
-            parsed.display_host, parsed.port, parsed.path_and_query
-        );
-        if is_text {
-            let mut text = String::from_utf8_lossy(&body_bytes).into_owned();
-            if content_type.contains("html") {
-                let base_href = format!("http://{}:{}/", parsed.display_host, parsed.port);
-                text = inject_base_tag(&text, &base_href);
-            }
-            Ok(WebProxyResponse {
-                status,
-                content_type,
-                body: text,
-                is_base64: false,
-                final_url,
-            })
+    /// 确保宿主机 Chrome 实况浏览器就绪：优先复用已运行实例，否则按需拉起带持久登录目录的本机 Chrome。
+    pub async fn ensure_browser(&self) -> Result<WebBrowserInfo, WorkspaceError> {
+        let mut guard = self.browser.lock().await;
+        let (port, browser_name, managed) = if let Some(b) = guard.as_mut()
+            && b.is_running()
+            && let Some(name) = probe_cdp_port(b.port).await
+        {
+            (b.port, name, true)
         } else {
-            Ok(WebProxyResponse {
-                status,
-                content_type,
-                body: BASE64.encode(&body_bytes),
-                is_base64: true,
-                final_url,
-            })
+            if let Some(mut stale) = guard.take() {
+                stale.shutdown().await;
+            }
+            if let Some((port, name)) = discover_existing_cdp().await {
+                (port, name, false)
+            } else {
+                let launched = launch_managed_browser(&self.data_dir).await?;
+                let info = (launched.port, launched.name.clone(), true);
+                *guard = Some(launched);
+                info
+            }
+        };
+        drop(guard);
+
+        let mut targets = self.cdp_targets(port).await?;
+        if targets.is_empty() {
+            let created = self.cdp_new_tab(port, None).await?;
+            targets.push(created);
+        }
+        Ok(WebBrowserInfo {
+            port,
+            cdp_url: format!("http://127.0.0.1:{port}"),
+            browser_name,
+            managed,
+            targets,
+        })
+    }
+
+    /// 在宿主机浏览器中新建标签页并返回可附着目标。
+    pub async fn cdp_new_tab(
+        &self,
+        port: u16,
+        url: Option<&str>,
+    ) -> Result<CdpTargetInfo, WorkspaceError> {
+        let item = cdp_create_tab(port, url).await?;
+        parse_cdp_target(&item)
+            .ok_or_else(|| WorkspaceError::Io("新建标签页未返回有效的 CDP 调试地址".into()))
+    }
+
+    /// 关闭宿主机浏览器中的指定标签页。
+    pub async fn cdp_close_tab(&self, port: u16, target_id: &str) -> Result<(), WorkspaceError> {
+        cdp_close_tab(port, target_id).await
+    }
+
+    /// Hub 退出时优雅关闭由 MeshAgent 托管拉起的浏览器子进程。
+    pub async fn shutdown_all(&self) {
+        let handles: Vec<CdpSessionHandle> = {
+            let mut map = self.cdp_tabs.lock().await;
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for h in handles {
+            let _ = h.ctrl_tx.send(CdpControl::Detach).await;
+        }
+        if let Some(mut b) = self.browser.lock().await.take() {
+            b.shutdown().await;
         }
     }
 
-    /// 查询 Hub 本机 CDP 调试端口（如 9222）上的可附着浏览器页面列表。
+    /// 查询 Hub 本机 CDP 调试端口上的可附着浏览器页面列表。
     pub async fn cdp_targets(&self, port: u16) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
         if port == 0 {
             return Err(WorkspaceError::InvalidPath("CDP 端口必须大于 0".into()));
@@ -116,36 +146,7 @@ impl WebPreviewManager {
         }
         let list: Vec<Value> = serde_json::from_slice(&bytes)
             .map_err(|err| WorkspaceError::Io(format!("解析 CDP 页面列表失败: {err}")))?;
-        let mut out = Vec::new();
-        for item in list {
-            if item.get("type").and_then(Value::as_str).unwrap_or("") != "page" {
-                continue;
-            }
-            let Some(id) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(raw_ws) = item.get("webSocketDebuggerUrl").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(ws_url) = normalize_loopback_ws_url(raw_ws) else {
-                continue;
-            };
-            out.push(CdpTargetInfo {
-                id: id.to_owned(),
-                title: item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("未命名页面")
-                    .to_owned(),
-                url: item
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                ws_url,
-            });
-        }
-        Ok(out)
+        Ok(list.iter().filter_map(parse_cdp_target).collect())
     }
 
     /// 附着指定 CDP 页面并开启按需 JPEG screencast 推流（带代际防竞争清理与全局上限）。
@@ -274,13 +275,6 @@ impl WebPreviewManager {
             }
         }
     }
-
-    pub async fn shutdown_all(&self) {
-        let mut map = self.cdp_tabs.lock().await;
-        for (_, handle) in map.drain() {
-            let _ = handle.ctrl_tx.try_send(CdpControl::Detach);
-        }
-    }
 }
 
 async fn send_ws_timed<S>(
@@ -365,6 +359,10 @@ async fn run_cdp_loop<S>(
                             WebCdpNavAction::Back => (
                                 "Runtime.evaluate",
                                 json!({ "expression": "history.back()" }),
+                            ),
+                            WebCdpNavAction::Forward => (
+                                "Runtime.evaluate",
+                                json!({ "expression": "history.forward()" }),
                             ),
                         };
                         let msg = send_cmd(next_id, method, params);
@@ -469,16 +467,70 @@ fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
             "Input.dispatchMouseEvent",
             json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
         )],
-        WebCdpInputEvent::Key { key } => vec![
-            (
-                "Input.dispatchKeyEvent",
-                json!({ "type": "keyDown", "key": key }),
-            ),
-            (
-                "Input.dispatchKeyEvent",
-                json!({ "type": "keyUp", "key": key }),
-            ),
-        ],
+        WebCdpInputEvent::Key { key } => {
+            let (code, vk, text) = map_cdp_key(&key);
+            let mut down = json!({
+                "type": "keyDown",
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            });
+            if let Some(t) = text {
+                down["text"] = Value::String(t.to_owned());
+            }
+            vec![
+                ("Input.dispatchKeyEvent", down),
+                (
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": key,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                    }),
+                ),
+            ]
+        }
         WebCdpInputEvent::Text { text } => vec![("Input.insertText", json!({ "text": text }))],
     }
+}
+
+fn map_cdp_key(key: &str) -> (&str, u32, Option<&str>) {
+    match key {
+        "Enter" => ("Enter", 13, Some("\r")),
+        "Backspace" => ("Backspace", 8, None),
+        "Tab" => ("Tab", 9, Some("\t")),
+        "Escape" => ("Escape", 27, None),
+        "ArrowUp" => ("ArrowUp", 38, None),
+        "ArrowDown" => ("ArrowDown", 40, None),
+        "ArrowLeft" => ("ArrowLeft", 37, None),
+        "ArrowRight" => ("ArrowRight", 39, None),
+        "Delete" => ("Delete", 46, None),
+        _ => (key, 0, None),
+    }
+}
+
+fn parse_cdp_target(item: &Value) -> Option<CdpTargetInfo> {
+    if item.get("type").and_then(Value::as_str).unwrap_or("") != "page" {
+        return None;
+    }
+    let id = item.get("id").and_then(Value::as_str)?;
+    let raw_ws = item.get("webSocketDebuggerUrl").and_then(Value::as_str)?;
+    let ws_url = normalize_loopback_ws_url(raw_ws).ok()?;
+    Some(CdpTargetInfo {
+        id: id.to_owned(),
+        title: item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("新标签页")
+            .to_owned(),
+        url: item
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        ws_url,
+    })
 }

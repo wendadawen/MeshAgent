@@ -139,6 +139,8 @@ export function createMockBridge(): ClientBridge {
             { id: "a", label: "继续修改" },
             { id: "b", label: "先不改" },
           ],
+          items: [],
+          deferred: false,
           awaiting_parent: false,
           created_at: Date.now(),
         },

@@ -1,4 +1,4 @@
-// 右侧工作区（每个会话独立）：文件树、Git 提交图、后台任务、远端终端与网页预览/CDP 实况。
+// 右侧工作区（每个会话独立）：文件、Git、进程树观测、远端终端与宿主机真实浏览器实况。
 
 import { useCallback, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
@@ -17,9 +17,9 @@ import {
 } from "../../state/ui";
 import { closeTerminal } from "../../state/workspace";
 import { useDismiss } from "../hooks";
-import { BgTasksTab } from "./BgTasksTab";
 import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
+import { ProcessesTab } from "./ProcessesTab";
 import { TerminalTab } from "./TerminalTab";
 import { WebTab } from "./WebTab";
 import styles from "./Workspace.module.css";
@@ -42,10 +42,11 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
   useDismiss(addRef, adding, closeAdd);
   const fixed: [string, string][] = [
     ["files", "文件"],
-    ...(session.cwd ? [["git", "提交图"] as [string, string]] : []),
-    ["bg", "后台"],
+    ...(session.cwd ? [["git", "Git"] as [string, string]] : []),
+    ["proc", "进程"],
   ];
-  const tab = panel.tab === "git" && !session.cwd ? "files" : panel.tab;
+  const tab =
+    panel.tab === "bg" ? "proc" : panel.tab === "git" && !session.cwd ? "files" : panel.tab;
   const dynamic = panel.tabs.find((t) => t.id === tab);
 
   const handleCloseTab = (item: PanelTabItem) => {
@@ -110,7 +111,7 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
                 />
                 <MenuItem
                   icon="globe"
-                  label="新标签页"
+                  label="网页"
                   onClick={() => {
                     closeAdd();
                     addTab(session.id, "web");
@@ -140,8 +141,8 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
           )
         ) : tab === "git" ? (
           <GitTab key={session.id} session={session} />
-        ) : tab === "bg" ? (
-          <BgTasksTab key={session.id} session={session} />
+        ) : tab === "proc" ? (
+          <ProcessesTab key={session.id} session={session} />
         ) : (
           <FilesTab key={session.id} session={session} />
         )}

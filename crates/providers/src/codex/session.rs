@@ -140,13 +140,13 @@ impl DriverSession for CodexSession {
                 "未找到待回答的提问: {question_id}"
             )));
         };
-        let key = pending.question_key.unwrap_or_else(|| "answer".into());
+        let mut answers = serde_json::Map::new();
+        for (key, value) in crate::question::decode_answers_by_key(&pending.question_keys, answer) {
+            answers.insert(key, json!({ "answers": [value] }));
+        }
         pending
             .rpc
-            .reply_ok(
-                pending.rpc_id,
-                json!({ "answers": { key: { "answers": [answer] } } }),
-            )
+            .reply_ok(pending.rpc_id, json!({ "answers": answers }))
             .await
     }
 

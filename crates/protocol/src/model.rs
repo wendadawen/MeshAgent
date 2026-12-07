@@ -155,9 +155,6 @@ pub struct Session {
     pub external_id: Option<String>,
     /// 若为子会话，指向父会话 ID；顶层会话为空。
     pub parent_id: Option<String>,
-    /// 若为第 6 期 `/side` 旁路对话，指向所依附的主会话 ID（不进入左侧栏主会话列表）。
-    #[serde(default)]
-    pub side_of: Option<String>,
     /// 子会话对应的隔离 Git worktree 分支名（如有）。
     #[serde(default)]
     pub worktree_branch: Option<String>,
@@ -274,6 +271,17 @@ pub struct QuestionOption {
     pub label: String,
 }
 
+/// 单个结构化子问题（支持单选、多选或自由补充，供四家 CLI 统一呈现）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct QuestionItem {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
 /// Agent 发起的待回答提问请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct QuestionRequest {
@@ -281,6 +289,13 @@ pub struct QuestionRequest {
     pub session_id: String,
     pub prompt: String,
     pub options: Vec<QuestionOption>,
+    /// 完整子问题列表（支持多题与多选；单题旧事件为空时前端回退使用 `prompt`/`options`）。
+    #[serde(default)]
+    pub items: Vec<QuestionItem>,
+    /// 是否为回合结束后仍等待用户回复的异步提问（如 Codex `request_user_input_async`、Agy `ask_question`）；
+    /// 为 `true` 时正常结束本轮后保留卡片不取消，回答时自动作为下一条纯文本消息发出。
+    #[serde(default)]
+    pub deferred: bool,
     /// 子会话提问先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
     #[serde(default)]
     pub awaiting_parent: bool,

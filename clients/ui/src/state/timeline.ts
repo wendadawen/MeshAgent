@@ -456,13 +456,11 @@ function resolveOrStash(
   }));
 }
 
-/** 回合结束时：仍未处理的审批与提问视为已取消，没等到结果的工具调用视为未完成。 */
-function settlePending(parts: Part[]): Part[] {
+/** 回合结束时：仍未处理的审批与同步提问视为已取消；正常结束时保留异步提问卡片待用户点击。 */
+function settlePending(parts: Part[], keepDeferred = false): Part[] {
   return parts.map((p) => {
-    if (
-      (p.kind === "approval" && p.decision === null) ||
-      (p.kind === "question" && p.answer === null)
-    )
+    if (p.kind === "approval" && p.decision === null) return { ...p, cancelled: true };
+    if (p.kind === "question" && p.answer === null && !(keepDeferred && p.deferred))
       return { ...p, cancelled: true };
     if (p.kind === "tool" && p.ok === null) return { ...p, ok: false };
     return p;
@@ -519,7 +517,7 @@ function finishTurn(
   }
   const finished: TurnEntry = {
     ...turn,
-    parts: settlePending(turn.parts),
+    parts: settlePending(turn.parts, state === "done"),
     state,
     error: state === "error" ? (ev.error ?? { code: "turn_failed", detail: "" }) : null,
     finishedAt: env.ts,

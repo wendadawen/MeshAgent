@@ -18,16 +18,16 @@ pub use model::{
     ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
     DEFAULT_SILENT_WAKE_MINUTES, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings,
     ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PermissionMode, ProviderInfo, ProviderKind,
-    ProviderQuota, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource,
-    QuotaWindow, RosterRow, ServerInfo, Session, SessionProcessInfo, SessionRoster, SessionStats,
-    SessionStatus, TurnUsage,
+    ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
+    QuotaSource, QuotaWindow, RosterRow, ServerInfo, Session, SessionProcessInfo, SessionRoster,
+    SessionStats, SessionStatus, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
-    BgTaskInfo, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
-    GitCommitDetail, GitCommitInfo, GitFileChange, SessionUsageRank, TerminalInfo,
-    WebCdpInputEvent, WebCdpNavAction, WebProxyResponse,
+    CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
+    GitCommitInfo, GitFileChange, GitStatusFile, SessionProcessEntry, SessionUsageRank,
+    TerminalInfo, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 
 #[cfg(test)]
@@ -36,16 +36,16 @@ mod ts_export {
     use ts_rs::TS;
 
     use crate::{
-        ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, CdpTargetInfo, ClientFrame,
-        Command, ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode,
-        ErrorPayload, Event, EventEnvelope, ExternalMcpServer, FileContent, FileEntry,
-        FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, HubScope,
+        ApprovalDecision, ApprovalRequest, AutoCompactSpec, CdpTargetInfo, ClientFrame, Command,
+        ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
+        Event, EventEnvelope, ExternalMcpServer, FileContent, FileEntry, FileSearchMatch,
+        GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile, HubScope,
         HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PairingPayload,
-        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionOption, QuestionRequest,
-        QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RosterRow, RpcResult,
-        ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionRoster, SessionStats,
-        SessionStatus, SessionUsageRank, TerminalInfo, TurnKind, TurnUsage, WebCdpInputEvent,
-        WebCdpNavAction, WebProxyResponse,
+        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
+        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RosterRow,
+        RpcResult, ServerFrame, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
+        SessionRoster, SessionStats, SessionStatus, SessionUsageRank, TerminalInfo, TurnKind,
+        TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
     };
 
     #[test]
@@ -74,6 +74,7 @@ mod ts_export {
             ApprovalDecision::export_all_to(&out_dir),
             ApprovalRequest::export_all_to(&out_dir),
             QuestionOption::export_all_to(&out_dir),
+            QuestionItem::export_all_to(&out_dir),
             QuestionRequest::export_all_to(&out_dir),
             TurnUsage::export_all_to(&out_dir),
             DirEntryInfo::export_all_to(&out_dir),
@@ -104,10 +105,11 @@ mod ts_export {
             GitBranchInfo::export_all_to(&out_dir),
             GitCommitInfo::export_all_to(&out_dir),
             GitFileChange::export_all_to(&out_dir),
+            GitStatusFile::export_all_to(&out_dir),
             GitCommitDetail::export_all_to(&out_dir),
             TerminalInfo::export_all_to(&out_dir),
-            BgTaskInfo::export_all_to(&out_dir),
-            WebProxyResponse::export_all_to(&out_dir),
+            SessionProcessEntry::export_all_to(&out_dir),
+            WebBrowserInfo::export_all_to(&out_dir),
             CdpTargetInfo::export_all_to(&out_dir),
             WebCdpInputEvent::export_all_to(&out_dir),
             WebCdpNavAction::export_all_to(&out_dir),

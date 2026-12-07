@@ -1,12 +1,20 @@
-// 工作区「提交图」标签页：分支与工作树脏态、拓扑提交图、点击提交查看变更文件与 diff。
+// 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton, Tag } from "../../components/controls";
+import { Button, IconButton, Select, Tag } from "../../components/controls";
 import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
-import type { GitCommitDetail, GitCommitInfo, Session } from "../../state/types";
-import { loadGitCommit, loadGitGraph, type GitGraphResult } from "../../state/workspace";
+import type { GitCommitDetail, GitCommitInfo, GitStatusFile, Session } from "../../state/types";
+import { copyText, insertToComposer } from "../../state/ui";
+import {
+  loadGitCommit,
+  loadGitDiff,
+  loadGitGraph,
+  type GitGraphResult,
+} from "../../state/workspace";
+import { toast } from "../../state/store";
+import { useNow } from "../hooks";
 import styles from "./GitTab.module.css";
 
 interface GraphRow {
@@ -16,7 +24,6 @@ interface GraphRow {
   maxLanes: number;
 }
 
-/** 轻量拓扑泳道分配：为每条提交计算主泳道与父提交连线坐标。 */
 function computeGraphRows(commits: GitCommitInfo[]): GraphRow[] {
   const active: (string | null)[] = [];
   const rows: GraphRow[] = [];
@@ -54,7 +61,6 @@ function computeGraphRows(commits: GitCommitInfo[]): GraphRow[] {
         parentLanes.push(pLane);
       }
     }
-    // 合并指向同一父提交的重复泳道。
     for (let i = 0; i < active.length; i += 1) {
       const val = active[i];
       if (val && active.indexOf(val) !== i) active[i] = null;
@@ -76,15 +82,46 @@ function diffLineClass(line: string): string | undefined {
   return styles.diffCtx;
 }
 
+/** 按文件路径从完整 patch 中抽取单个文件的 diff 段落。 */
+function filterDiffByFile(diff: string, filePath: string | null): string {
+  if (!filePath) return diff;
+  const sections = diff.split(/(?=^diff --git )/m);
+  const matched = sections.filter((sec) => {
+    const first = sec.split("\n", 1)[0] ?? "";
+    return first.includes(` b/${filePath}`) || first.includes(` a/${filePath}`);
+  });
+  return matched.length > 0 ? matched.join("") : diff;
+}
+
+function branchLabel(b: { name: string; current: boolean; ahead: number; behind: number }): string {
+  const track = [b.ahead > 0 ? `↑${b.ahead}` : "", b.behind > 0 ? `↓${b.behind}` : ""]
+    .filter(Boolean)
+    .join(" ");
+  const base = b.current ? `* ${b.name}` : b.name;
+  return track ? `${base} (${track})` : base;
+}
+
 export function GitTab(props: { session: Session }) {
   const { session } = props;
+  const now = useNow(60_000);
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [selectedBranch, setSelectedBranch] = useState("");
+  const [searchText, setSearchText] = useState("");
+  const [limit, setLimit] = useState(80);
+  const [dirtyOpen, setDirtyOpen] = useState(false);
+  const [dirtyDiff, setDirtyDiff] = useState<{
+    title: string;
+    path: string | null;
+    diff: string;
+    truncated: boolean;
+  } | null>(null);
   const [detail, setDetail] = useState<GitCommitDetail | null>(null);
+  const [detailFile, setDetailFile] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const mountedRef = useRef(true);
   const graphReqRef = useRef(0);
-  const commitReqRef = useRef(0);
+  const detailReqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -93,80 +130,200 @@ export function GitTab(props: { session: Session }) {
     };
   }, []);
 
-  const reload = useCallback(async () => {
-    const seq = (graphReqRef.current += 1);
-    setLoading(true);
-    try {
-      const data = await loadGitGraph(session.id, 80);
-      if (mountedRef.current && graphReqRef.current === seq) setGraph(data);
-    } catch (err) {
-      if (mountedRef.current && graphReqRef.current === seq) reportError(err);
-    } finally {
-      if (mountedRef.current && graphReqRef.current === seq) setLoading(false);
-    }
-  }, [session.id]);
+  const reload = useCallback(
+    async (branchVal: string, queryVal: string, limitVal: number) => {
+      const seq = (graphReqRef.current += 1);
+      setLoading(true);
+      try {
+        const data = await loadGitGraph(
+          session.id,
+          limitVal,
+          branchVal || null,
+          queryVal.trim() || null,
+        );
+        if (mountedRef.current && graphReqRef.current === seq) setGraph(data);
+      } catch (err) {
+        if (mountedRef.current && graphReqRef.current === seq) reportError(err);
+      } finally {
+        if (mountedRef.current && graphReqRef.current === seq) setLoading(false);
+      }
+    },
+    [session.id],
+  );
 
   useEffect(() => {
-    setGraph(null);
-    setDetail(null);
-    void reload();
-  }, [reload]);
+    const timer = window.setTimeout(
+      () => {
+        void reload(selectedBranch, searchText, limit);
+      },
+      searchText ? 220 : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [reload, selectedBranch, searchText, limit]);
 
   const openCommit = async (sha: string) => {
-    const seq = (commitReqRef.current += 1);
+    const seq = (detailReqRef.current += 1);
     setLoadingDetail(true);
     try {
       const d = await loadGitCommit(session.id, sha);
-      if (mountedRef.current && commitReqRef.current === seq) setDetail(d);
+      if (mountedRef.current && detailReqRef.current === seq) {
+        setDetail(d);
+        setDetailFile(null);
+      }
     } catch (err) {
-      if (mountedRef.current && commitReqRef.current === seq) reportError(err);
+      if (mountedRef.current && detailReqRef.current === seq) reportError(err);
     } finally {
-      if (mountedRef.current && commitReqRef.current === seq) setLoadingDetail(false);
+      if (mountedRef.current && detailReqRef.current === seq) setLoadingDetail(false);
     }
   };
 
+  const openDirtyDiff = async (file: GitStatusFile | null) => {
+    const seq = (detailReqRef.current += 1);
+    setLoadingDetail(true);
+    try {
+      const res = await loadGitDiff(session.id, file?.path ?? null, Boolean(file?.staged));
+      if (mountedRef.current && detailReqRef.current === seq) {
+        setDirtyDiff({
+          title: file ? `${file.staged ? "已暂存 · " : ""}${file.path}` : "全部未提交改动",
+          path: file?.path ?? null,
+          diff: res.diff,
+          truncated: res.truncated,
+        });
+      }
+    } catch (err) {
+      if (mountedRef.current && detailReqRef.current === seq) reportError(err);
+    } finally {
+      if (mountedRef.current && detailReqRef.current === seq) setLoadingDetail(false);
+    }
+  };
+
+  const branchGroups = useMemo(() => {
+    const branches = graph?.branches ?? [];
+    const local = branches.filter((b) => !b.remote);
+    const remote = branches.filter((b) => b.remote);
+    const groups = [
+      {
+        label: "范围",
+        options: [{ value: "", label: "全部分支" }],
+      },
+    ];
+    if (local.length > 0) {
+      groups.push({
+        label: "本地分支",
+        options: local.map((b) => ({ value: b.name, label: branchLabel(b) })),
+      });
+    }
+    if (remote.length > 0) {
+      groups.push({
+        label: "远程分支",
+        options: remote.map((b) => ({ value: b.name, label: b.name })),
+      });
+    }
+    return groups;
+  }, [graph?.branches]);
+
   const rows = useMemo(() => computeGraphRows(graph?.commits ?? []), [graph?.commits]);
 
-  if (detail) {
-    const diffLines = detail.diff ? detail.diff.split(/\r?\n/) : [];
+  if (dirtyDiff) {
     return (
       <div className={styles.root}>
-        <div className={styles.head}>
-          <IconButton title="返回提交图" onClick={() => setDetail(null)}>
+        <div className={styles.header}>
+          <IconButton title="返回" onClick={() => setDirtyDiff(null)}>
             <Icon name="back" size={14} />
           </IconButton>
-          <span className={styles.shaBadge}>{detail.sha.slice(0, 7)}</span>
-          <span className={styles.headTitle}>{detail.message}</span>
+          <span className={styles.detailTitle}>{dirtyDiff.title}</span>
+          {dirtyDiff.path ? (
+            <Button
+              size="xs"
+              onClick={() => {
+                insertToComposer(session.id, dirtyDiff.path!);
+                toast(`已插入引用 ${dirtyDiff.path}`);
+              }}
+            >
+              引用
+            </Button>
+          ) : null}
         </div>
-        <div className={styles.detailScroll}>
-          <div className={styles.meta}>
-            {detail.author} · {relAgo(detail.timestamp, Date.now())}
-          </div>
-          <div className={styles.filesSection}>
-            <div className={styles.sectionLabel}>变更文件 ({detail.files.length})</div>
-            {detail.files.map((f) => (
-              <div key={f.path} className={styles.fileRow}>
-                <span className={styles.fileStatus}>{f.status}</span>
-                <span className={styles.filePath}>{f.path}</span>
-                <span className={styles.fileStat}>
-                  {f.additions > 0 ? <span className={styles.add}>+{f.additions}</span> : null}
-                  {f.deletions > 0 ? <span className={styles.del}>-{f.deletions}</span> : null}
-                </span>
-              </div>
-            ))}
-          </div>
-          <div className={styles.diffSection}>
-            <div className={styles.sectionLabel}>
-              差异详情{detail.truncated ? "（已截断前 128 KB）" : ""}
-            </div>
-            <pre className={styles.diffPre}>
-              {diffLines.map((line, idx) => (
-                <div key={idx} className={diffLineClass(line)}>
+        <div className={styles.detailBody}>
+          {dirtyDiff.truncated ? <div className={styles.sectionLabel}>前 128 KB</div> : null}
+          {dirtyDiff.diff ? (
+            <pre className={styles.diff}>
+              {dirtyDiff.diff.split("\n").map((line, i) => (
+                <div key={i} className={diffLineClass(line)}>
                   {line || " "}
                 </div>
               ))}
             </pre>
+          ) : (
+            <div className={styles.empty}>无文本差异</div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (detail) {
+    const shownDiff = filterDiffByFile(detail.diff, detailFile);
+    return (
+      <div className={styles.root}>
+        <div className={styles.header}>
+          <IconButton title="返回" onClick={() => setDetail(null)}>
+            <Icon name="back" size={14} />
+          </IconButton>
+          <button
+            type="button"
+            className={styles.detailSha}
+            title="复制完整 SHA"
+            onClick={() => copyText(detail.sha, "已复制 SHA")}
+          >
+            {detail.sha.slice(0, 8)}
+          </button>
+          <span className={styles.detailMeta}>
+            {detail.author} · {relAgo(detail.timestamp, now)}
+          </span>
+        </div>
+        <div className={styles.detailBody}>
+          <div className={styles.detailMsg}>{detail.message}</div>
+          <div className={styles.sectionLabel}>
+            变更文件 ({detail.files.length})
+            {detailFile ? (
+              <button
+                type="button"
+                className={styles.clearFilter}
+                onClick={() => setDetailFile(null)}
+              >
+                查看全部
+              </button>
+            ) : null}
           </div>
+          <div className={styles.fileList}>
+            {detail.files.map((f) => (
+              <button
+                key={f.path}
+                type="button"
+                className={
+                  detailFile === f.path ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow
+                }
+                onClick={() => setDetailFile((cur) => (cur === f.path ? null : f.path))}
+              >
+                <span className={styles.fileStatus} data-st={f.status}>
+                  {f.status}
+                </span>
+                <span className={styles.filePath}>{f.path}</span>
+                <span className={styles.fileStat}>
+                  +{f.additions} -{f.deletions}
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className={styles.sectionLabel}>Diff{detail.truncated ? "（前 128 KB）" : ""}</div>
+          <pre className={styles.diff}>
+            {shownDiff.split("\n").map((line, i) => (
+              <div key={i} className={diffLineClass(line)}>
+                {line || " "}
+              </div>
+            ))}
+          </pre>
         </div>
       </div>
     );
@@ -174,84 +331,141 @@ export function GitTab(props: { session: Session }) {
 
   return (
     <div className={styles.root}>
-      <div className={styles.head}>
-        <span className={styles.branch}>
-          <Icon name="branch" size={13} />
-          {graph?.branch ?? session.worktree_branch ?? "—"}
-        </span>
-        {graph && graph.dirty_count > 0 ? (
-          <Tag>{graph.dirty_count} 项未提交</Tag>
-        ) : (
-          <span className={styles.clean}>工作区干净</span>
-        )}
-        <span className={styles.spacer} />
-        <IconButton title="刷新提交图" onClick={() => void reload()}>
-          <Icon name="refresh" size={14} spin={loading} />
+      <div className={styles.header}>
+        <div className={styles.branchSelect}>
+          <Select
+            value={selectedBranch}
+            groups={branchGroups}
+            onChange={(v) => {
+              setSelectedBranch(v);
+              setLimit(80);
+            }}
+          />
+        </div>
+        {graph ? (
+          graph.dirty_count > 0 ? (
+            <button
+              type="button"
+              className={dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip}
+              onClick={() => setDirtyOpen((v) => !v)}
+            >
+              {graph.dirty_count} 项未提交
+            </button>
+          ) : (
+            <span className={styles.clean}>干净</span>
+          )
+        ) : null}
+        <IconButton title="刷新" onClick={() => void reload(selectedBranch, searchText, limit)}>
+          <Icon name="refresh" size={14} />
         </IconButton>
       </div>
 
-      {graph && graph.branches.length > 1 ? (
-        <div className={styles.branches}>
-          {graph.branches.slice(0, 12).map((b) => (
-            <span
-              key={b.name}
-              className={b.current ? `${styles.branchChip} ${styles.branchCur}` : styles.branchChip}
-            >
-              {b.name}
-            </span>
-          ))}
-        </div>
-      ) : null}
+      <div className={styles.searchBar}>
+        <Icon name="search" size={13} />
+        <input
+          value={searchText}
+          placeholder="搜索提交信息或 SHA…"
+          onChange={(e) => setSearchText(e.target.value)}
+        />
+        {searchText ? (
+          <button
+            type="button"
+            className={styles.clearBtn}
+            aria-label="清空"
+            onClick={() => setSearchText("")}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        ) : null}
+      </div>
 
       <div className={styles.list}>
-        {loadingDetail ? <div className={styles.empty}>正在加载提交详情…</div> : null}
-        {loading && rows.length === 0 ? (
-          <div className={styles.empty}>正在读取 Git 提交图…</div>
-        ) : rows.length === 0 ? (
-          <div className={styles.empty}>当前目录暂无 Git 提交记录</div>
-        ) : (
-          rows.map((row) => {
-            const width = Math.max(row.maxLanes, 2) * 14 + 8;
-            const cx = row.lane * 14 + 10;
-            return (
+        {dirtyOpen && graph && graph.dirty_files.length > 0 ? (
+          <div className={styles.dirtyBox}>
+            <div className={styles.dirtyHead}>
+              <span>未提交改动 ({graph.dirty_files.length})</span>
+              <Button size="xs" onClick={() => void openDirtyDiff(null)}>
+                全部 Diff
+              </Button>
+            </div>
+            {graph.dirty_files.map((f, i) => (
               <button
-                key={row.commit.sha}
+                key={`${f.path}-${f.staged ? "s" : "u"}-${i}`}
                 type="button"
-                className={styles.commitRow}
-                onClick={() => void openCommit(row.commit.sha)}
+                className={styles.fileRow}
+                onClick={() => void openDirtyDiff(f)}
               >
-                <svg className={styles.rail} width={width} height={38} aria-hidden="true">
-                  <line x1={cx} y1={0} x2={cx} y2={19} className={styles.railLine} />
-                  {row.parentLanes.map((pl, idx) => (
-                    <line
-                      key={idx}
-                      x1={cx}
-                      y1={19}
-                      x2={pl * 14 + 10}
-                      y2={38}
-                      className={styles.railLine}
-                    />
-                  ))}
-                  <circle cx={cx} cy={19} r={3.6} className={styles.railNode} />
-                </svg>
-                <span className={styles.commitBody}>
-                  <span className={styles.commitTop}>
-                    <span className={styles.commitMsg}>{row.commit.message}</span>
-                    {row.commit.refs.slice(0, 2).map((r) => (
-                      <span key={r} className={styles.refPill}>
-                        {r}
-                      </span>
-                    ))}
-                  </span>
-                  <span className={styles.commitMeta}>
-                    <span>{row.commit.short_sha}</span>
-                    <span>{row.commit.author}</span>
-                    <span>{relAgo(row.commit.timestamp, Date.now())}</span>
-                  </span>
+                <span className={styles.fileStatus} data-st={f.status}>
+                  {f.status}
                 </span>
+                <span className={styles.filePath}>{f.path}</span>
+                {f.staged ? <Tag accent>暂存</Tag> : null}
               </button>
-            );
-          })
+            ))}
+          </div>
+        ) : null}
+
+        {loadingDetail ? <div className={styles.empty}>正在加载…</div> : null}
+        {loading && !graph ? (
+          <div className={styles.empty}>正在读取 Git…</div>
+        ) : rows.length === 0 ? (
+          <div className={styles.empty}>暂无提交记录</div>
+        ) : (
+          <>
+            {rows.map((r) => {
+              const svgW = Math.max(20, r.maxLanes * 14 + 8);
+              const cx = r.lane * 14 + 8;
+              return (
+                <button
+                  key={r.commit.sha}
+                  type="button"
+                  className={styles.commitRow}
+                  onClick={() => void openCommit(r.commit.sha)}
+                >
+                  <svg
+                    className={styles.graphSvg}
+                    width={svgW}
+                    height={38}
+                    viewBox={`0 0 ${svgW} 38`}
+                  >
+                    <line x1={cx} y1={0} x2={cx} y2={38} className={styles.laneLine} />
+                    {r.parentLanes
+                      .filter((pl) => pl !== r.lane)
+                      .map((pl) => (
+                        <path
+                          key={pl}
+                          d={`M ${cx} 19 C ${cx} 30, ${pl * 14 + 8} 28, ${pl * 14 + 8} 38`}
+                          className={styles.mergeLine}
+                        />
+                      ))}
+                    <circle cx={cx} cy={19} r={3.5} className={styles.node} data-lane={r.lane} />
+                  </svg>
+                  <div className={styles.commitBody}>
+                    <div className={styles.commitMsg}>
+                      {r.commit.refs.slice(0, 2).map((ref) => (
+                        <span key={ref} className={styles.refPill}>
+                          {ref}
+                        </span>
+                      ))}
+                      <span>{r.commit.message}</span>
+                    </div>
+                    <div className={styles.commitMeta}>
+                      <span className={styles.sha}>{r.commit.short_sha}</span>
+                      <span>{r.commit.author}</span>
+                      <span>{relAgo(r.commit.timestamp, now)}</span>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+            {rows.length >= limit && limit < 200 ? (
+              <div className={styles.moreBar}>
+                <Button size="xs" onClick={() => setLimit((n) => Math.min(200, n + 60))}>
+                  加载更多
+                </Button>
+              </div>
+            ) : null}
+          </>
         )}
       </div>
     </div>

@@ -14,9 +14,9 @@ use crate::model::{
     SessionRoster, SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
-    GitCommitDetail, GitCommitInfo, SessionUsageRank, TerminalInfo, WebCdpInputEvent,
-    WebCdpNavAction, WebProxyResponse,
+    CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
+    GitCommitInfo, GitStatusFile, SessionProcessEntry, SessionUsageRank, TerminalInfo,
+    WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -231,12 +231,23 @@ pub enum Command {
         #[serde(default)]
         search_content: bool,
     },
-    /// 第 5 期：查询工作区 Git 分支列表与拓扑提交图。
+    /// 查询工作区 Git 分支列表（含本地与远程）、未提交文件列表与拓扑提交图（支持按分支与关键词筛选）。
     WorkspaceGitGraph {
         session_id: String,
         limit: Option<u32>,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        search: Option<String>,
     },
-    /// 第 5 期：查询单次 Git 提交的改动文件与有界 diff。
+    /// 查询工作区未提交改动的有界 diff（`path` 为空时返回全部未提交 diff）。
+    WorkspaceGitDiff {
+        session_id: String,
+        path: Option<String>,
+        #[serde(default)]
+        staged: bool,
+    },
+    /// 查询单次 Git 提交的改动文件与有界 diff。
     WorkspaceGitCommit { session_id: String, sha: String },
     /// 第 5 期：列出当前会话的远程 PTY 终端。
     TerminalList { session_id: String },
@@ -261,19 +272,21 @@ pub enum Command {
     TerminalClose { terminal_id: String },
     /// 第 5 期：拉取指定 PTY 历史回滚缓存快照。
     TerminalSnapshot { terminal_id: String },
-    /// 第 5 期：列出当前会话的后台长任务。
-    BgTaskList { session_id: String },
-    /// 第 5 期：在会话工作目录启动后台长任务。
-    BgTaskStart { session_id: String, command: String },
-    /// 第 5 期：停止指定后台长任务。
-    BgTaskStop { task_id: String },
-    /// 第 5 期：读取指定后台长任务的最新日志缓存。
-    BgTaskLog { task_id: String },
-    /// 第 5 期：经 Hub 代理抓取本机 loopback 开发端口页面（桌面与手机通用）。
-    WebProxyFetch { url: String },
-    /// 第 5 期：列出 Hub 本机 CDP 调试端口上可附着的浏览器标签页。
+    /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程、该会话终端子进程）。
+    SessionProcessTree { session_id: String },
+    /// 优雅终止当前会话进程树中的指定派生子进程（仅管理员可用，禁止终止根进程）。
+    KillSessionProcess { session_id: String, pid: u32 },
+    /// 读取 Hub 服务日志尾部内容（仅管理员可调用，桌面端与手机端通用排障）。
+    ReadServerLog { tail_lines: Option<u32> },
+    /// 确保 Hub 宿主机真实浏览器已就绪（自动发现本机 CDP 调试浏览器或按需拉起本机 Chrome）。
+    WebBrowserEnsure,
+    /// 列出 Hub 本机 CDP 调试端口上可附着的浏览器标签页。
     WebCdpTargets { port: u16 },
-    /// 第 5 期：附着指定 CDP 页面并开启按需 screencast 推流。
+    /// 在 Hub 宿主机浏览器中新建标签页并跳转到指定网址（空则打开空白页）。
+    WebCdpNewTab { port: u16, url: Option<String> },
+    /// 关闭 Hub 宿主机浏览器中的指定标签页。
+    WebCdpCloseTab { port: u16, target_id: String },
+    /// 附着指定 CDP 页面并开启按需 screencast 推流。
     WebCdpAttach {
         session_id: String,
         tab_id: String,
@@ -281,31 +294,23 @@ pub enum Command {
         max_width: u32,
         max_height: u32,
     },
-    /// 第 5 期：断开指定网页标签的 CDP 推流。
+    /// 断开指定网页标签的 CDP 推流。
     WebCdpDetach { tab_id: String },
-    /// 第 5 期：向已附着的 CDP 页面派发键鼠输入事件（人与 Agent 无锁同屏操作）。
+    /// 向已附着的 CDP 页面派发键鼠输入事件（人与 Agent 无锁同屏操作）。
     WebCdpInput {
         tab_id: String,
         input: WebCdpInputEvent,
     },
-    /// 第 5 期：控制已附着的 CDP 页面导航（跳转/后退/刷新）。
+    /// 控制已附着的 CDP 页面导航（跳转/后退/前进/刷新）。
     WebCdpNavigate {
         tab_id: String,
         action: WebCdpNavAction,
     },
-    /// 第 5 期：按会话统计近 N 天花费与 Token 排行。
+    /// 按会话统计近 N 天花费与 Token 排行。
     SessionUsageRanking {
         limit: Option<u32>,
         days: Option<u32>,
     },
-    /// 第 6 期：为指定主会话打开或创建 `/side` 旁路对话（自动继承主会话上下文快照）。
-    OpenSideSession {
-        main_session_id: String,
-        #[serde(default)]
-        reset: bool,
-    },
-    /// 第 6 期：将旁路对话转正为独立顶层会话（进入左侧栏主列表）。
-    PromoteSideSession { session_id: String },
 }
 
 /// 对应指令的强类型返回载荷。
@@ -390,8 +395,14 @@ pub enum Reply {
     WorkspaceGitGraph {
         current_branch: Option<String>,
         dirty_count: u32,
+        #[serde(default)]
+        dirty_files: Vec<GitStatusFile>,
         branches: Vec<GitBranchInfo>,
         commits: Vec<GitCommitInfo>,
+    },
+    WorkspaceGitDiff {
+        diff: String,
+        truncated: bool,
     },
     WorkspaceGitCommit(GitCommitDetail),
     Terminals {
@@ -403,18 +414,21 @@ pub enum Reply {
         exited: bool,
         exit_code: Option<i32>,
     },
-    BgTasks {
-        tasks: Vec<BgTaskInfo>,
+    SessionProcessTree {
+        processes: Vec<SessionProcessEntry>,
     },
-    BgTask(BgTaskInfo),
-    BgTaskLog {
-        output: String,
+    ServerLog {
+        path: String,
+        content: String,
         truncated: bool,
+        #[ts(type = "number")]
+        size_bytes: u64,
     },
-    WebProxy(WebProxyResponse),
+    WebBrowser(WebBrowserInfo),
     WebCdpTargets {
         targets: Vec<CdpTargetInfo>,
     },
+    WebCdpTarget(CdpTargetInfo),
     SessionUsageRanking {
         items: Vec<SessionUsageRank>,
     },
