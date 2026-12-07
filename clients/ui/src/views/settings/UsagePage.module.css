@@ -1,0 +1,106 @@
+.card {
+  border-radius: var(--radius-xl);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  overflow: hidden;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 12px 14px;
+}
+
+.title {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  font-size: var(--fs-md);
+  font-weight: 560;
+}
+
+.buckets {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 14px 13px;
+  border-top: 1px solid var(--color-line);
+}
+
+.bucket {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.bucketTop {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.bucketName {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.bucketMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.pct {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.pctLow {
+  font-weight: 600;
+  color: var(--color-warn);
+}
+
+.pctZero {
+  font-weight: 600;
+  color: var(--color-err);
+}
+
+.reset {
+  color: var(--color-text-3);
+}
+
+.detail {
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.note {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--color-line);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--color-text-3);
+}
+
+.localLine {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}

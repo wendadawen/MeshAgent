@@ -8,6 +8,7 @@ import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Session } from "../src/state/types";
 import { ChatView } from "../src/views/chat/ChatView";
 import { AgentDetail } from "../src/views/settings/AgentPages";
+import { UsagePage } from "../src/views/settings/UsagePage";
 import { SessionList } from "../src/views/sidebar/SessionList";
 
 function makeSession(id: string, title: string, provider: Session["provider"] = "agy"): Session {
@@ -123,5 +124,74 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(cursorView.container.textContent).toContain("云端托管");
     expect(cursorView.container.textContent).toContain("Cursor 由云端管理上下文");
     cursorView.unmount();
+  });
+
+  it("用量页同时渲染官方剩余百分比、重置倒计时与本机近 7 天统计费用", () => {
+    const future = Date.now() + 3 * 60 * 60 * 1000;
+    useMesh.setState({
+      quotas: [
+        {
+          provider: "agy",
+          logged_in: true,
+          plan_label: "Antigravity",
+          buckets: [
+            {
+              label: "Gemini · 5 小时",
+              source: "official",
+              remaining_percent: 84,
+              resets_at: future,
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              has_token_usage: false,
+              turns: 0,
+              cost_usd_micros: 0,
+            },
+            {
+              label: "近 7 天",
+              source: "local_stats",
+              remaining_percent: null,
+              resets_at: null,
+              input_tokens: 200_000,
+              output_tokens: 15_000,
+              cache_read_tokens: 120_000,
+              cache_creation_tokens: 0,
+              has_token_usage: true,
+              turns: 8,
+              cost_usd_micros: 1_250_000,
+            },
+          ],
+        },
+        {
+          provider: "cursor",
+          logged_in: true,
+          plan_label: "Team",
+          buckets: [
+            {
+              label: "本账期套餐",
+              source: "official",
+              remaining_percent: 24,
+              resets_at: future,
+              detail: "剩余 $4.84 / $20.00",
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              has_token_usage: false,
+              turns: 0,
+              cost_usd_micros: 0,
+            },
+          ],
+        },
+      ],
+    });
+    const view = render(<UsagePage />);
+    expect(view.container.textContent).toContain("剩余 84%");
+    expect(view.container.textContent).toContain("剩余 24%");
+    expect(view.container.textContent).toContain("剩余 $4.84 / $20.00");
+    expect(view.container.textContent).toContain("$1.25");
+    expect(view.container.textContent).toContain("后重置");
+    view.unmount();
   });
 });
