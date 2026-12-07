@@ -60,7 +60,7 @@ pub(super) async fn begin_turn(
         text: driver_text,
         images: images.clone(),
     };
-    let (driver, turn_id, session_id, model_label) =
+    let (driver, session_id) =
         match reserve_turn(engine, live, TurnKind::Chat, Some((text, images))).await {
             Ok(reserved) => reserved,
             Err(err) => {
@@ -75,21 +75,14 @@ pub(super) async fn begin_turn(
         live.inner.lock().await.in_flight_handoff = Some(ctx);
     }
     let outcome = driver.send_turn(input).await;
-    if outcome.is_err() {
-        let mut state = live.inner.lock().await;
-        if let Some(ctx) = state.in_flight_handoff.take() {
-            state.pending_handoff.get_or_insert(ctx);
-        }
-    }
-    finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
+    finish_launch(engine, live, &session_id, outcome).await
 }
 
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(engine: &Engine, live: &LiveSession) -> Result<(), SessionError> {
-    let (driver, turn_id, session_id, model_label) =
-        reserve_turn(engine, live, TurnKind::Compact, None).await?;
+    let (driver, session_id) = reserve_turn(engine, live, TurnKind::Compact, None).await?;
     let outcome = driver.compact().await;
-    finish_launch(engine, live, &session_id, turn_id, model_label, outcome).await
+    finish_launch(engine, live, &session_id, outcome).await
 }
 
 /// 清空会话上下文：停止旧热进程并清空 `external_id` 与上下文用量，历史事件仍在 SQLite 保留。
@@ -106,9 +99,10 @@ pub(super) async fn reset_context(
             return Err(SessionError::Busy);
         }
     }
-    live.force_stop().await;
-    let session = {
+    let _ = live.force_stop().await;
+    let (session, had_queue) = {
         let mut state = live.inner.lock().await;
+        let had_queue = !state.queue.is_empty();
         state.queue.clear();
         state.hold_queue = false;
         state.pending_handoff = None;
@@ -118,10 +112,18 @@ pub(super) async fn reset_context(
         state.session.context_used = Some(0);
         state.session.status = SessionStatus::Idle;
         state.session.updated_at = now_ms();
-        state.session.clone()
+        (state.session.clone(), had_queue)
     };
     engine::persist(engine, &session).await?;
-    publish_session(engine, &session).await?;
+    engine::publish_session(engine, &session).await?;
+    if had_queue {
+        engine::publish(
+            engine,
+            Some(&session.id),
+            Event::QueueUpdated { queue: Vec::new() },
+        )
+        .await?;
+    }
     engine::publish(
         engine,
         Some(&session.id),
@@ -140,7 +142,7 @@ async fn reserve_turn(
     live: &LiveSession,
     kind: TurnKind,
     user_payload: Option<(&str, Vec<ImageAttachment>)>,
-) -> Result<(Arc<dyn DriverSession>, String, String, String), SessionError> {
+) -> Result<(Arc<dyn DriverSession>, String), SessionError> {
     let (driver, turn_id, session) = {
         let mut state = live.inner.lock().await;
         if state.session.archived {
@@ -172,9 +174,8 @@ async fn reserve_turn(
     };
 
     let session_id = session.id.clone();
-    let model_label = format_model_label(&session);
     engine::persist(engine, &session).await?;
-    publish_session(engine, &session).await?;
+    engine::publish_session(engine, &session).await?;
     if let Some((text, images)) = user_payload {
         engine::publish(
             engine,
@@ -189,53 +190,44 @@ async fn reserve_turn(
     engine::publish(
         engine,
         Some(&session_id),
-        Event::TurnStarted {
-            turn_id: turn_id.clone(),
-            kind,
-        },
+        Event::TurnStarted { turn_id, kind },
     )
     .await?;
-    Ok((driver, turn_id, session_id, model_label))
+    Ok((driver, session_id))
 }
 
 async fn finish_launch(
     engine: &Engine,
     live: &LiveSession,
     session_id: &str,
-    turn_id: String,
-    model_label: String,
     outcome: Result<(), ProviderError>,
 ) -> Result<(), SessionError> {
     let Err(err) = outcome else {
         return Ok(());
     };
     let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
-    let (failed, duration_ms, wait_ms) = {
-        let mut state = live.inner.lock().await;
-        state.turn_id = None;
-        let (dur, wait) = state.take_turn_timing();
-        state.session.status = SessionStatus::Error;
-        state.session.updated_at = now_ms();
-        (state.session.clone(), dur, wait)
-    };
-    let _ = engine::persist(engine, &failed).await;
-    let _ = publish_session(engine, &failed).await;
+    let finished = live.inner.lock().await.finish_turn_state(false, false);
+    let _ = engine::persist(engine, &finished.session).await;
+    let _ = engine::publish_session(engine, &finished.session).await;
     let _ = engine::publish(
         engine,
         Some(session_id),
         Event::TurnFinished {
-            turn_id,
+            turn_id: finished.turn_id,
             ok: false,
             interrupted: false,
             error: Some(error),
-            duration_ms,
-            wait_ms,
-            model: Some(model_label),
-            provider: Some(failed.provider),
+            duration_ms: finished.duration_ms,
+            wait_ms: finished.wait_ms,
+            model: Some(finished.model_label),
+            provider: Some(finished.provider),
             usage: None,
         },
     )
     .await;
+    if finished.reset_failed_handoff_driver {
+        live.force_stop_and_emit(engine).await;
+    }
     Err(provider_err(err))
 }
 
@@ -282,20 +274,4 @@ pub(super) fn format_model_label(session: &Session) -> String {
         label.push_str(" · fast");
     }
     label
-}
-
-/// 发布最新的会话状态快照事件。
-pub(super) async fn publish_session(
-    engine: &Engine,
-    session: &Session,
-) -> Result<(), SessionError> {
-    engine::publish(
-        engine,
-        Some(&session.id),
-        Event::SessionUpdated {
-            session: Box::new(session.clone()),
-        },
-    )
-    .await?;
-    Ok(())
 }

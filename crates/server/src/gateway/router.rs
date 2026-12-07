@@ -11,7 +11,7 @@ use crate::gateway::auth::{self, Principal};
 use crate::gateway::quotas;
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
-use crate::sessions::SwitchAgentParams;
+use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 
 /// 按身份分发一条指令。未配对连接只能兑换配对码。
 pub(crate) async fn dispatch(
@@ -218,9 +218,16 @@ pub(crate) async fn dispatch(
             };
             match state
                 .sessions
-                .create_session(
-                    provider, model, effort, fast, thinking, cwd, title, permission,
-                )
+                .create_session(CreateSessionParams {
+                    provider,
+                    model,
+                    effort,
+                    fast,
+                    thinking,
+                    cwd,
+                    title,
+                    permission,
+                })
                 .await
             {
                 Ok(session) => {

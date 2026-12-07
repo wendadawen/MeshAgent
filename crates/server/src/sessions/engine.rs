@@ -1,12 +1,13 @@
 //! 会话引擎共享依赖：存储、厂商注册表、数据目录与事件广播。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use mesh_protocol::{Event, EventEnvelope, Session};
+use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session};
 use mesh_providers::ProviderRegistry;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
 use crate::storage::{Store, StoreError};
@@ -21,6 +22,8 @@ pub(super) struct Engine {
     pub publish_lock: Arc<Mutex<()>>,
     /// 服务进入停机阶段时置位，阻断在途请求继续拉起新子进程。
     pub shutting_down: Arc<AtomicBool>,
+    /// 各厂商自动压缩策略（由网关设置层注入，避免会话层硬编码存储键）。
+    pub auto_compact: Arc<RwLock<BTreeMap<ProviderKind, String>>>,
     pub data_dir: PathBuf,
 }
 
@@ -74,4 +77,20 @@ pub(super) async fn publish(
         .map_err(map_store)?;
     let _ = engine.events.send(envelope.clone());
     Ok(envelope)
+}
+
+/// 广播最新的会话元数据快照事件。
+pub(super) async fn publish_session(
+    engine: &Engine,
+    session: &Session,
+) -> Result<(), SessionError> {
+    publish(
+        engine,
+        Some(&session.id),
+        Event::SessionUpdated {
+            session: Box::new(session.clone()),
+        },
+    )
+    .await?;
+    Ok(())
 }

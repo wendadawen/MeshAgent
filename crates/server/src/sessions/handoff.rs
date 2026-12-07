@@ -12,7 +12,8 @@ use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session, SessionStatus};
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy};
-use crate::sessions::turn::publish_session;
+use crate::sessions::records::resolve_provider_model;
+use crate::storage::secrets::write_private_atomic;
 
 const INLINE_HANDOFF_MAX_CHARS: usize = 24_000;
 const TAIL_SUMMARY_CHARS: usize = 4_000;
@@ -80,7 +81,7 @@ pub(super) async fn build_handoff_context(
 
     if transcript.chars().count() <= INLINE_HANDOFF_MAX_CHARS {
         let prompt = format!(
-            "[会话交接上下文]\n以下为本会话此前与另一位 Agent/账号的完整对话记录，请无损延续上下文继续协助用户，不要重复自我介绍或重做已完成的工作：\n\n{transcript}\n[交接上下文结束]"
+            "[会话交接上下文]\n以下为本会话此前与另一位 Agent 的完整对话记录，请无损延续上下文继续协助用户，不要重复自我介绍或重做已完成的工作：\n\n{transcript}\n[交接上下文结束]"
         );
         return Ok(Some((prompt, None)));
     }
@@ -94,13 +95,17 @@ pub(super) async fn build_handoff_context(
     Ok(Some((prompt, Some(path_str))))
 }
 
-/// 检查持久化事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次（也未 `/clear`），重建交接上下文。
+/// 检查持久化遥测事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次（也未 `/clear`），才拉取全文重建交接上下文。
 pub(super) async fn recover_pending_handoff(
     engine: &Engine,
     session_id: &str,
 ) -> Result<Option<String>, SessionError> {
-    let events = load_events_since_clear(engine, session_id).await?;
-    let needs_handoff = events
+    let telemetry = engine
+        .store
+        .list_session_telemetry_events(session_id)
+        .await
+        .map_err(engine::map_store)?;
+    let needs_handoff = telemetry
         .iter()
         .rev()
         .find(|e| {
@@ -125,7 +130,7 @@ pub(super) fn wrap_with_handoff(handoff: &str, user_text: &str) -> String {
     format!("{handoff}\n\n[用户最新消息]\n{user_text}")
 }
 
-/// 执行会话中途切换 Agent / 账号（仅空闲或出错态允许）。
+/// 执行会话中途切换 Agent（仅空闲或出错态允许）。
 pub(super) async fn switch_agent(
     engine: &Engine,
     live: &LiveSession,
@@ -143,38 +148,15 @@ pub(super) async fn switch_agent(
         state.session.clone()
     };
 
-    let probe = engine
-        .providers
-        .probe_one(params.provider)
-        .await
-        .ok_or_else(|| {
-            SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
-        })?;
-    if !probe.available {
-        return Err(SessionError::Provider(format!(
-            "{} CLI 当前不可用，请先确认已安装",
-            probe.label
-        )));
-    }
-    let model_explicit = params
-        .model
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty());
-    let model = match params.model {
-        Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
-        _ => probe
-            .default_model
-            .clone()
-            .unwrap_or_else(|| "default".to_owned()),
-    };
-    let (effort, fast, thinking) = crate::sessions::records::normalize_model_params(
-        &probe,
-        &model,
+    let (model, effort, fast, thinking) = resolve_provider_model(
+        &engine.providers,
+        params.provider,
+        params.model,
         params.effort,
         params.fast,
         params.thinking,
-        model_explicit,
-    );
+    )
+    .await?;
 
     // 幂等保护：目标厂商与模型参数与当前一致时直接返回，防止连点重复杀进程与刷屏注记。
     if prev.provider == params.provider
@@ -194,7 +176,7 @@ pub(super) async fn switch_agent(
     };
 
     // 停掉旧常驻驱动，准备切到新厂商
-    live.force_stop().await;
+    let _ = live.force_stop().await;
 
     let updated = {
         let mut state = live.inner.lock().await;
@@ -216,7 +198,7 @@ pub(super) async fn switch_agent(
     };
 
     engine::persist(engine, &updated).await?;
-    publish_session(engine, &updated).await?;
+    engine::publish_session(engine, &updated).await?;
     engine::publish(
         engine,
         Some(&updated.id),
@@ -237,13 +219,13 @@ async fn write_handoff_file(
     transcript: &str,
 ) -> Result<PathBuf, SessionError> {
     let dir = engine.data_dir.join("sessions").join(session_id);
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|err| SessionError::Storage(format!("创建会话交接目录失败: {err}")))?;
     let path = dir.join("handoff.md");
-    tokio::fs::write(&path, transcript)
+    let path_for_write = path.clone();
+    let bytes = transcript.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || write_private_atomic(&path_for_write, &bytes))
         .await
-        .map_err(|err| SessionError::Storage(format!("写入 handoff.md 失败: {err}")))?;
+        .map_err(|err| SessionError::Storage(format!("写入 handoff.md 任务异常: {err}")))?
+        .map_err(engine::map_store)?;
     Ok(path)
 }
 

@@ -16,6 +16,7 @@ use mesh_providers::{
 use tokio::sync::{Mutex, mpsc};
 
 use crate::sessions::SessionManager;
+use crate::sessions::records::CreateParams;
 use crate::storage::SqliteStore;
 
 struct FakeDriver {
@@ -247,47 +248,47 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
     } = harness().await?;
     assert!(
         manager
-            .create_session(
-                ProviderKind::Mock,
-                None,
-                None,
-                false,
-                false,
-                Some("/missing".into()),
-                None,
-                None,
-            )
+            .create_session(CreateParams {
+                provider: ProviderKind::Mock,
+                model: None,
+                effort: None,
+                fast: false,
+                thinking: false,
+                cwd: Some("/missing".into()),
+                title: None,
+                permission: None,
+            })
             .await
             .is_err()
     );
     assert!(
         manager
-            .create_session(
-                ProviderKind::Codex,
-                None,
-                None,
-                false,
-                false,
-                Some(dir.to_string_lossy().into()),
-                None,
-                None,
-            )
+            .create_session(CreateParams {
+                provider: ProviderKind::Codex,
+                model: None,
+                effort: None,
+                fast: false,
+                thinking: false,
+                cwd: Some(dir.to_string_lossy().into()),
+                title: None,
+                permission: None,
+            })
             .await
             .is_err()
     );
     let mut rx = manager.subscribe();
     // 不传 cwd 时属于无项目会话，后台自动分配沙箱目录。
     let no_proj = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
-            None,
-            Some("无项目".into()),
-            None,
-        )
+        .create_session(CreateParams {
+            provider: ProviderKind::Mock,
+            model: None,
+            effort: None,
+            fast: false,
+            thinking: false,
+            cwd: None,
+            title: Some("无项目".into()),
+            permission: None,
+        })
         .await
         .map_err(|err| err.to_string())?;
     assert!(no_proj.cwd.is_none());
@@ -326,16 +327,16 @@ async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
     let cwd = Some(dir.to_string_lossy().into_owned());
     let mut rx = manager.subscribe();
     let untitled = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
-            cwd.clone(),
-            None,
-            None,
-        )
+        .create_session(CreateParams {
+            provider: ProviderKind::Mock,
+            model: None,
+            effort: None,
+            fast: false,
+            thinking: false,
+            cwd: cwd.clone(),
+            title: None,
+            permission: None,
+        })
         .await
         .map_err(|err| err.to_string())?;
     assert!(untitled.title.is_empty());
@@ -356,16 +357,16 @@ async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
     assert_eq!(renamed.title, "帮我检查 一下全量测试的失败用例并逐");
 
     let named = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
+        .create_session(CreateParams {
+            provider: ProviderKind::Mock,
+            model: None,
+            effort: None,
+            fast: false,
+            thinking: false,
             cwd,
-            Some("自定义".into()),
-            None,
-        )
+            title: Some("自定义".into()),
+            permission: None,
+        })
         .await
         .map_err(|err| err.to_string())?;
     manager
@@ -393,16 +394,16 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
     } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager
-        .create_session(
-            ProviderKind::Mock,
-            Some("fake-model".into()),
-            None,
-            false,
-            false,
-            Some(dir.to_string_lossy().into_owned()),
-            None,
-            Some(PermissionMode::Ask),
-        )
+        .create_session(CreateParams {
+            provider: ProviderKind::Mock,
+            model: Some("fake-model".into()),
+            effort: None,
+            fast: false,
+            thinking: false,
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            title: None,
+            permission: Some(PermissionMode::Ask),
+        })
         .await
         .map_err(|err| err.to_string())?;
     manager
