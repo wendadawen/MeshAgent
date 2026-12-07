@@ -85,6 +85,19 @@ impl LiveState {
             .unwrap_or(0);
         (total_ms.saturating_sub(wait_ms), wait_ms)
     }
+
+    /// 统一刷新活跃时间戳：单调时钟与墙钟同步推进，杜绝两套时钟分叉。
+    pub(super) fn mark_active(&mut self, now: i64) {
+        self.last_activity = Instant::now();
+        self.last_active_at = now;
+    }
+
+    /// 计算当前已闲置时长：取单调时钟与墙钟差值的较大者，兼容 macOS 休眠期间单调时钟暂停。
+    pub(super) fn idle_elapsed(&self, now: i64) -> Duration {
+        let mono = self.last_activity.elapsed();
+        let wall_ms = now.saturating_sub(self.last_active_at).max(0) as u64;
+        mono.max(Duration::from_millis(wall_ms))
+    }
 }
 
 pub(super) fn is_busy(status: SessionStatus) -> bool {
@@ -218,8 +231,7 @@ impl LiveSession {
             state.driver_gen = state.driver_gen.saturating_add(1);
             let generation = state.driver_gen;
             state.driver = Some(Arc::clone(&driver));
-            state.last_activity = Instant::now();
-            state.last_active_at = now;
+            state.mark_active(now);
             let emit = if alive_now && !state.session.process_alive {
                 state.session.process_alive = true;
                 state.driver_started_at = Some(now);
@@ -242,8 +254,7 @@ impl LiveSession {
 
     pub(super) async fn touch(&self) {
         let mut state = self.inner.lock().await;
-        state.last_activity = Instant::now();
-        state.last_active_at = now_ms();
+        state.mark_active(now_ms());
     }
 
     pub(super) async fn detach_if_idle(&self, engine: &Engine, min_idle: Option<Duration>) -> bool {
@@ -274,7 +285,7 @@ impl LiveSession {
                 return false;
             }
             if let Some(limit) = min_idle
-                && state.last_activity.elapsed() < limit
+                && state.idle_elapsed(now_ms()) < limit
             {
                 return false;
             }
@@ -343,4 +354,48 @@ async fn load_provider_auto_compact(
         .get(&provider)
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_protocol::PermissionMode;
+
+    fn sample_session() -> Session {
+        Session {
+            id: "s1".into(),
+            title: "测试".into(),
+            provider: ProviderKind::Mock,
+            model: "mock-fast".into(),
+            effort: None,
+            fast: false,
+            thinking: true,
+            permission: PermissionMode::Auto,
+            cwd: Some("/tmp".into()),
+            status: SessionStatus::Idle,
+            created_at: 1_000,
+            updated_at: 1_000,
+            archived: false,
+            parent_id: None,
+            roster_row_id: None,
+            external_id: None,
+            context_used: None,
+            context_limit: 0,
+            process_alive: true,
+            worktree_branch: None,
+        }
+    }
+
+    #[test]
+    fn mark_active_and_idle_elapsed_cover_wall_clock_advance() {
+        let live = LiveSession::new(sample_session());
+        let mut state = live.inner.blocking_lock();
+        state.mark_active(10_000);
+        assert_eq!(state.last_active_at, 10_000);
+        // 模拟 macOS 休眠唤醒：单调时钟几乎未走，但墙钟已推进 20 分钟。
+        let after_sleep = 10_000 + 20 * 60 * 1_000;
+        assert!(state.idle_elapsed(after_sleep) >= Duration::from_secs(20 * 60));
+        // 若系统时间回调，不产生负值，仍按单调时钟保底。
+        assert!(state.idle_elapsed(5_000) < Duration::from_secs(5));
+    }
 }
