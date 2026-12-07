@@ -14,6 +14,7 @@ use tracing::debug;
 
 use crate::codex::conn::CodexState;
 use crate::codex::map::{approval_policy, approval_reply, build_turn_input, sandbox_policy};
+use crate::codex::usage::CodexUsageTracker;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -68,7 +69,7 @@ impl CodexSession {
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             active_turn_id: Mutex::new(None),
-            last_usage: Mutex::new(None),
+            usage_tracker: Mutex::new(CodexUsageTracker::default()),
             turn_active: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -100,8 +101,8 @@ impl DriverSession for CodexSession {
             return Err(ProviderError::Process("当前已有轮次在执行".into()));
         }
         self.state.cancelled.store(false, Ordering::SeqCst);
-        self.state.compacting.store(true, Ordering::SeqCst);
-        *self.state.last_usage.lock().await = None;
+        self.state.compacting.store(false, Ordering::SeqCst);
+        self.state.usage_tracker.lock().await.begin_turn();
 
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
@@ -203,6 +204,7 @@ impl DriverSession for CodexSession {
         }
         self.state.cancelled.store(false, Ordering::SeqCst);
         self.state.compacting.store(true, Ordering::SeqCst);
+        self.state.usage_tracker.lock().await.begin_turn();
 
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {

@@ -4,6 +4,7 @@ mod conn;
 mod map;
 mod quota;
 mod session;
+mod usage;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
