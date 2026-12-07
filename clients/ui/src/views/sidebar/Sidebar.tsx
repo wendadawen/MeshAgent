@@ -21,6 +21,8 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const archived = useMemo(() => sessions.filter((x) => x.archived && !x.parent_id), [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
+  const online = useMesh((s) => s.connection.state === "connected");
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const togglePin = usePrefs((s) => s.togglePin);
   const canScan = capabilities().canScanQr;
 
@@ -54,6 +56,7 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
         <button
           type="button"
           className={styles.newBtn}
+          disabled={!online}
           onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}
         >
           <Icon name="compose" size={15} />
@@ -113,12 +116,17 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
           <button
             type="button"
             className={styles.procBtn}
+            disabled={!isAdmin}
             title={
-              aliveCount > 0
-                ? `${aliveCount} 个后台进程常驻中，点击查看管理`
-                : "当前没有常驻后台进程，点击管理"
+              isAdmin
+                ? aliveCount > 0
+                  ? `${aliveCount} 个后台进程常驻中，点击查看管理`
+                  : "当前没有常驻后台进程，点击管理"
+                : `${aliveCount} 个后台进程常驻中`
             }
-            onClick={() => openSettings("host")}
+            onClick={() => {
+              if (isAdmin) openSettings("host");
+            }}
           >
             <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
             <span>{aliveCount} 进程</span>
