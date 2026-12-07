@@ -21,6 +21,7 @@ import remarkMath from "remark-math";
 import { Icon } from "./Icon";
 import { MermaidBlock } from "./MermaidBlock";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
+import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
 import styles from "./Markdown.module.css";
 
 interface HastNode {
@@ -50,20 +51,6 @@ function langOf(node: HastNode | undefined): string {
   const classes = Array.isArray(code?.properties?.className) ? code.properties.className : [];
   const lang = classes.find((c): c is string => typeof c === "string" && c.startsWith("language-"));
   return lang ? lang.slice("language-".length) : "text";
-}
-
-/** 将非代码块内的 `\[...\]` 与 `\(...\)` 规范化为 remark-math 识别的 `$$...$$` / `$...$`（兼容流式未闭合围栏）。 */
-function normalizeMathDelimiters(markdown: string): string {
-  if (!markdown.includes("\\(") && !markdown.includes("\\[")) return markdown;
-  const segments = markdown.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/g);
-  return segments
-    .map((segment, index) => {
-      if (index % 2 === 1) return segment;
-      return segment
-        .replace(/\\\[([\s\S]*?)\\\]/g, (_match, expr: string) => `\n$$\n${expr.trim()}\n$$\n`)
-        .replace(/\\\((.+?)\\\)/g, (_match, expr: string) => `$${expr.trim()}$`);
-    })
-    .join("");
 }
 
 function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
@@ -165,11 +152,11 @@ const SANITIZE_SCHEMA = {
   },
 };
 
-const REMARK: Options["remarkPlugins"] = [remarkCjkEmphasis, remarkGfm, remarkMath];
+const REMARK: Options["remarkPlugins"] = [remarkCjkEmphasis, remarkGfm, remarkMath, remarkSafeMath];
 const REHYPE: Options["rehypePlugins"] = [
   rehypeRaw,
   [rehypeSanitize, SANITIZE_SCHEMA],
-  [rehypeKatex, { throwOnError: false, strict: false }],
+  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit" }],
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
 
