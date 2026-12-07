@@ -20,14 +20,7 @@ import {
   VENDOR_NAME,
 } from "../../state/format";
 import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActions";
-import {
-  isBusy,
-  useAccountLabel,
-  useAccountProxySummary,
-  useModels,
-  useSession,
-  useTimeline,
-} from "../../state/selectors";
+import { isBusy, useModels, useSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, openDialog } from "../../state/ui";
@@ -47,8 +40,6 @@ function Row(props: { label: string; children: ReactNode; title?: string }) {
 export function SessionInfo(props: { session: Session }) {
   const { session } = props;
   const models = useModels(session.provider);
-  const accountLabel = useAccountLabel(session.provider, session.account_id);
-  const proxySummary = useAccountProxySummary(session.provider, session.account_id);
   const timeline = useTimeline(session.id);
   const parent = useSession(session.parent_id);
   const proc = useMesh((s) => s.processes.find((p) => p.session_id === session.id) ?? null);
@@ -146,16 +137,13 @@ export function SessionInfo(props: { session: Session }) {
           <Row label="闲置">{idleText()}</Row>
         </>
       ) : null}
-      <Row label="账号">
-        {VENDOR_NAME[session.provider]} · {accountLabel}
-      </Row>
+      <Row label="Agent">{VENDOR_NAME[session.provider]}</Row>
       <Row
         label="模型"
         title={modelParams(session.model, session.effort, session.fast, session.thinking)}
       >
         {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
       </Row>
-      <Row label="代理">{proxySummary}</Row>
       <div className={styles.ur}>
         <span>目录</span>
         <button

@@ -1,6 +1,6 @@
 //! 厂商驱动注册表：按 `ProviderKind` 统一查找、缓存与强制重探全部已接入 Agent。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,22 +50,8 @@ impl ProviderRegistry {
         self.order.clone()
     }
 
-    /// 清除指定厂商的探测缓存（例如账号代理策略变更后强制下次按新出口探测）。
-    pub async fn invalidate(&self, kind: ProviderKind) {
-        self.cache.lock().await.remove(&kind);
-    }
-
     /// 探测单个已注册厂商的可用性与模型列表（优先复用 60 秒有效缓存，避免建会话/切 Agent 每次阻塞起 CLI）。
     pub async fn probe_one(&self, kind: ProviderKind) -> Option<ProviderInfo> {
-        self.probe_one_with_env(kind, &[]).await
-    }
-
-    /// 携带指定代理/隔离环境变量探测单个厂商。
-    pub async fn probe_one_with_env(
-        &self,
-        kind: ProviderKind,
-        extra_env: &[(String, String)],
-    ) -> Option<ProviderInfo> {
         {
             let guard = self.cache.lock().await;
             if let Some(entry) = guard.get(&kind)
@@ -75,7 +61,7 @@ impl ProviderRegistry {
             }
         }
         let driver = self.drivers.get(&kind).cloned()?;
-        let info = driver.probe_with_env(extra_env).await;
+        let info = driver.probe().await;
         let mut guard = self.cache.lock().await;
         if info.available && !info.models.is_empty() {
             guard.insert(
@@ -93,43 +79,22 @@ impl ProviderRegistry {
 
     /// 并发探测全部已注册厂商的可用性与模型列表（命中 60 秒有效缓存时直接复用）。
     pub async fn probe_all(&self) -> Vec<ProviderInfo> {
-        self.probe_with_policy(false, &HashMap::new(), &HashSet::new())
-            .await
-            .0
+        self.probe_with_policy(false).await.0
     }
 
     /// 跳过缓存强制并发重探全部厂商，返回最新列表以及是否相对上次快照发生变化。
     pub async fn refresh_all(&self) -> (Vec<ProviderInfo>, bool) {
-        self.probe_with_policy(true, &HashMap::new(), &HashSet::new())
-            .await
+        self.probe_with_policy(true).await
     }
 
-    /// 按各厂商默认账号的出口代理环境并发探测全部厂商（若某厂商因防国内直连被阻止出口，则跳过直连探测）。
-    pub async fn probe_all_with_env(
-        &self,
-        force_refresh: bool,
-        env_by_provider: &HashMap<ProviderKind, Vec<(String, String)>>,
-        blocked_providers: &HashSet<ProviderKind>,
-    ) -> (Vec<ProviderInfo>, bool) {
-        self.probe_with_policy(force_refresh, env_by_provider, blocked_providers)
-            .await
-    }
-
-    async fn probe_with_policy(
-        &self,
-        force_refresh: bool,
-        env_by_provider: &HashMap<ProviderKind, Vec<(String, String)>>,
-        blocked_providers: &HashSet<ProviderKind>,
-    ) -> (Vec<ProviderInfo>, bool) {
+    async fn probe_with_policy(&self, force_refresh: bool) -> (Vec<ProviderInfo>, bool) {
         let cached_hits: HashMap<ProviderKind, ProviderInfo> = if force_refresh {
             HashMap::new()
         } else {
             let guard = self.cache.lock().await;
             guard
                 .iter()
-                .filter(|(k, entry)| {
-                    !blocked_providers.contains(k) && entry.at.elapsed() < PROBE_CACHE_TTL
-                })
+                .filter(|(_, entry)| entry.at.elapsed() < PROBE_CACHE_TTL)
                 .map(|(k, entry)| (*k, entry.info.clone()))
                 .collect()
         };
@@ -137,28 +102,12 @@ impl ProviderRegistry {
         let mut tasks = tokio::task::JoinSet::new();
         let mut collected: Vec<(usize, ProviderInfo, bool)> = Vec::with_capacity(self.order.len());
         for (idx, kind) in self.order.iter().enumerate() {
-            if blocked_providers.contains(kind) {
-                collected.push((
-                    idx,
-                    ProviderInfo {
-                        kind: *kind,
-                        label: kind.as_str().to_owned(),
-                        available: false,
-                        version: None,
-                        default_model: None,
-                        models: Vec::new(),
-                    },
-                    true,
-                ));
-                continue;
-            }
             if let Some(info) = cached_hits.get(kind) {
                 collected.push((idx, info.clone(), false));
                 continue;
             }
             if let Some(driver) = self.drivers.get(kind).cloned() {
-                let extra_env = env_by_provider.get(kind).cloned().unwrap_or_default();
-                tasks.spawn(async move { (idx, driver.probe_with_env(&extra_env).await, true) });
+                tasks.spawn(async move { (idx, driver.probe().await, true) });
             }
         }
         while let Some(res) = tasks.join_next().await {

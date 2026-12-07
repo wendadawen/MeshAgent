@@ -57,7 +57,6 @@ describe("timeline contextHistory & cross-page stitching", () => {
         wait_ms: 0,
         model: "claude-opus",
         provider: "claude",
-        account_id: null,
         usage: null,
       }),
     ];
@@ -116,7 +115,6 @@ describe("timeline contextHistory & cross-page stitching", () => {
         wait_ms: 0,
         model: "gemini-4-neon",
         provider: "agy",
-        account_id: null,
         usage: {
           input_tokens: 40_000,
           output_tokens: 8_000,
@@ -161,7 +159,6 @@ describe("timeline contextHistory & cross-page stitching", () => {
         wait_ms: 0,
         model: "gemini-4-neon",
         provider: "agy",
-        account_id: null,
         usage: {
           input_tokens: 100_000,
           output_tokens: 10_000,
@@ -190,7 +187,6 @@ describe("timeline contextHistory & cross-page stitching", () => {
           wait_ms: 0,
           model: "gemini-4-neon",
           provider: "agy",
-          account_id: null,
           usage: {
             input_tokens: 50_000,
             output_tokens: 5_000,

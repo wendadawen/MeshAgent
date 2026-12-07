@@ -134,9 +134,6 @@ pub struct Session {
     pub cwd: Option<String>,
     pub permission: PermissionMode,
     pub status: SessionStatus,
-    /// 绑定的账号 ID（空表示使用本机默认登录态）。
-    #[serde(default)]
-    pub account_id: Option<String>,
     /// 对应底层 CLI 自带的持久化会话 ID（用于休眠唤醒与服务重启无感续聊）。
     pub external_id: Option<String>,
     /// 若为子会话，指向父会话 ID；顶层会话为空。
@@ -383,45 +380,9 @@ pub struct HubSettings {
     /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
     #[serde(default)]
     pub relay_url: Option<String>,
-    /// Hub 维护的出口代理池（供各账号按需绑定）。
-    #[serde(default)]
-    pub proxies: Vec<ProxyEntry>,
     /// 各厂商自定义自动压缩策略（未包含或空串表示走 CLI 默认；支持 `"off"` / `"85%"` / `"900K"` / 精确 token 数，按厂商能力校验）。
     #[serde(default)]
     pub auto_compact: BTreeMap<ProviderKind, String>,
-}
-
-/// 代理池中的单条出口代理配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct ProxyEntry {
-    pub id: String,
-    pub name: String,
-    /// 代理协议（`"socks5"` 或 `"http"`）。
-    pub scheme: String,
-    /// 代理主机与端口（如 `127.0.0.1:7890`）。
-    pub endpoint: String,
-}
-
-/// 厂商账号与运行环境配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct AccountProfile {
-    pub id: String,
-    pub provider: ProviderKind,
-    pub label: String,
-    /// 隔离账号配置目录（空表示本机默认登录态）。
-    pub home_dir: Option<String>,
-    /// API 中转地址（密钥不进协议与响应）。
-    pub api_base_url: Option<String>,
-    /// 是否已在 Hub 私有密钥库保存该账号的 API 密钥（仅只读标记，不暴露明文）。
-    #[serde(default)]
-    pub has_api_key: bool,
-    /// 账号级独立代理地址（如 `socks5://127.0.0.1:7890` 或 `http://...`）。
-    pub proxy_url: Option<String>,
-    /// 按账号开启防国内直连保护（启动前验非 CN 出口 + 运行期 fail-closed）。
-    #[serde(default)]
-    pub block_cn_direct: bool,
 }
 
 /// 额度数据来源（无官方接口时如实标为本地统计，绝不编造百分比）。
@@ -433,7 +394,7 @@ pub enum QuotaSource {
     LocalStats,
 }
 
-/// 单个账号的一条额度统计桶（例如近 5 小时、近 7 天或官方窗口）。
+/// 单个厂商的一条额度统计桶（例如官方 5 小时 / 周窗口、账期额度或 Hub 本机近 5 小时 / 近 7 天统计）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct QuotaBucket {
@@ -442,6 +403,10 @@ pub struct QuotaBucket {
     pub remaining_percent: Option<u8>,
     #[ts(type = "number | null")]
     pub resets_at: Option<i64>,
+    /// 附加说明（如官方金额余额、已用/上限或停用状态）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail: Option<String>,
     #[ts(type = "number")]
     pub input_tokens: u64,
     #[ts(type = "number")]
@@ -458,14 +423,11 @@ pub struct QuotaBucket {
     pub turns: u32,
 }
 
-/// 单个账号的登录态与多桶额度快照。
+/// 单个厂商的本机登录态、套餐与多桶额度快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct AccountQuota {
-    /// `None` 表示该厂商的本机默认登录态。
-    pub account_id: Option<String>,
+pub struct ProviderQuota {
     pub provider: ProviderKind,
-    pub label: String,
     pub logged_in: bool,
     pub plan_label: Option<String>,
     pub buckets: Vec<QuotaBucket>,

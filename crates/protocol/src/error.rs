@@ -40,8 +40,6 @@ pub enum ErrorCode {
     PathNotFound,
     /// Agent 驱动或 CLI 不可用、启动失败。
     ProviderUnavailable,
-    /// 出口代理或防国内直连校验未通过，已阻止启动（防风控）。
-    EgressBlocked,
     /// 本轮执行失败（CLI 报告的原因见 detail）。
     TurnFailed,
     /// Agent 进程在本轮中意外退出。

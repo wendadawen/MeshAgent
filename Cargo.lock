@@ -850,7 +850,6 @@ name = "mesh-providers"
 version = "0.3.11"
 dependencies = [
  "async-trait",
- "base64",
  "chrono",
  "mesh-protocol",
  "serde",

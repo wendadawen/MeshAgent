@@ -228,7 +228,6 @@ async fn finish_launch(
             wait_ms,
             model: Some(model_label),
             provider: Some(failed.provider),
-            account_id: failed.account_id.clone(),
             usage: None,
         },
     )

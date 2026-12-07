@@ -5,18 +5,13 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{
-    AccountProfile, Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session,
-};
+use mesh_protocol::{Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
-use crate::storage::secrets::{
-    AccountSecrets, ensure_private_dir, precreate_private_file, tighten_private_file,
-};
+use crate::storage::secrets::{ensure_private_dir, precreate_private_file, tighten_private_file};
 use crate::storage::traits::{Store, StoreError, StoredLink};
 
-mod accounts;
 mod codec;
 mod links;
 
@@ -28,7 +23,6 @@ use codec::{
 /// 基于 SQLite 的存储实现。
 pub struct SqliteStore {
     pool: SqlitePool,
-    secrets: AccountSecrets,
 }
 
 impl SqliteStore {
@@ -37,14 +31,13 @@ impl SqliteStore {
         ensure_private_dir(data_dir)?;
         let db_path = data_dir.join("mesh.db");
         precreate_private_file(&db_path)?;
-        let secrets = AccountSecrets::open(data_dir)?;
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(5000));
-        let store = Self::connect(options, false, secrets).await?;
+        let store = Self::connect(options, false).await?;
         tighten_private_file(&db_path)?;
         tighten_private_file(&data_dir.join("mesh.db-wal"))?;
         tighten_private_file(&data_dir.join("mesh.db-shm"))?;
@@ -55,14 +48,10 @@ impl SqliteStore {
     pub async fn open_in_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        Self::connect(options, true, AccountSecrets::in_memory()).await
+        Self::connect(options, true).await
     }
 
-    async fn connect(
-        options: SqliteConnectOptions,
-        memory: bool,
-        secrets: AccountSecrets,
-    ) -> Result<Self, StoreError> {
+    async fn connect(options: SqliteConnectOptions, memory: bool) -> Result<Self, StoreError> {
         let mut pool = SqlitePoolOptions::new();
         if memory {
             pool = pool.max_connections(1);
@@ -77,7 +66,7 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
-        Ok(Self { pool, secrets })
+        Ok(Self { pool })
     }
 }
 
@@ -141,7 +130,6 @@ impl Store for SqliteStore {
             .bind(cwd)
             .bind(permission)
             .bind(status)
-            .bind(&session.account_id)
             .bind(&session.external_id)
             .bind(&session.parent_id)
             .bind(&session.worktree_branch)
@@ -388,38 +376,29 @@ impl Store for SqliteStore {
         links::delete(&self.pool, link_id).await
     }
 
-    async fn list_accounts(&self) -> Result<Vec<AccountProfile>, StoreError> {
-        accounts::list_accounts(&self.pool).await
-    }
-
-    async fn save_account(&self, account: &AccountProfile) -> Result<(), StoreError> {
-        accounts::save_account(&self.pool, account).await
-    }
-
-    async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
-        let removed = accounts::delete_account(&self.pool, account_id).await?;
-        self.secrets.set(account_id, None)?;
-        Ok(removed)
-    }
-
-    async fn get_account_secret(&self, account_id: &str) -> Result<Option<String>, StoreError> {
-        self.secrets.get(account_id)
-    }
-
-    async fn set_account_secret(
-        &self,
-        account_id: &str,
-        secret: Option<&str>,
-    ) -> Result<(), StoreError> {
-        self.secrets.set(account_id, secret)
-    }
-
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError> {
-        accounts::list_external_mcps(&self.pool).await
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT payload_json FROM external_mcps ORDER BY name ASC")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(query_err)?;
+        rows.into_iter()
+            .map(|row| serde_json::from_str(&row.0).map_err(codec_err))
+            .collect()
     }
 
     async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {
-        accounts::save_external_mcp(&self.pool, mcp).await
+        let payload = serde_json::to_string(mcp).map_err(codec_err)?;
+        sqlx::query(
+            "INSERT INTO external_mcps (name, payload_json) VALUES (?, ?) \
+             ON CONFLICT(name) DO UPDATE SET payload_json = excluded.payload_json",
+        )
+        .bind(&mcp.name)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(query_err)?;
+        Ok(())
     }
 }
 

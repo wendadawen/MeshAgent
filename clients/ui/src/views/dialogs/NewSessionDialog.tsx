@@ -1,4 +1,4 @@
-// 新建会话：Agent、账号、模型、推理强度、Thinking、Fast、项目目录、权限、子会话编组；默认沿用上一次的选择。
+// 新建会话：Agent、模型、推理强度、Thinking、Fast、项目目录、权限、子会话编组；默认沿用上一次的选择。
 
 import { useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
@@ -7,7 +7,7 @@ import { Dialog } from "../../components/overlays";
 import { createSession } from "../../state/actions";
 import { version, VENDOR_NAME, VENDOR_PROTOCOL } from "../../state/format";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
-import { customAccountsOf, useVisibleModels } from "../../state/selectors";
+import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, PermissionMode, ProviderKind } from "../../state/types";
 import { closeDialog } from "../../state/ui";
@@ -31,7 +31,6 @@ function pickModel(
 export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) {
   const hubId = useMesh((s) => s.hubId);
   const providers = useMesh((s) => s.providers);
-  const accounts = useMesh((s) => s.accounts);
   const recentDir = useMesh(
     (s) =>
       s.sessions.find((x) => x.id === s.activeId)?.cwd ??
@@ -41,21 +40,18 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const hubLast = usePrefs((s) => (hubId ? s.lastByHub[hubId] : undefined));
   const fallbackLast = usePrefs((s) => s.last);
   const last = useMemo(() => resolveLastChoice(hubLast, fallbackLast), [hubLast, fallbackLast]);
-  const [provider, setProvider] = useState<ProviderKind>(last.provider);
-  const providerAccounts = useMemo(
-    () => customAccountsOf(accounts, provider),
-    [accounts, provider],
-  );
-  const [accountId, setAccountId] = useState<string | null>(last.accountId ?? null);
-  const effectiveAccountId =
-    accountId && providerAccounts.some((a) => a.id === accountId) ? accountId : null;
+  const initialProvider =
+    providers.find((p) => p.kind === last.provider && p.available)?.kind ??
+    providers.find((p) => p.available)?.kind ??
+    last.provider;
+  const [provider, setProvider] = useState<ProviderKind>(initialProvider);
   const info = providers.find((p) => p.kind === provider) ?? null;
   const visibleModels = useVisibleModels(provider);
   const [modelId, setModelId] = useState<string | null>(last.model);
   const model = pickModel(visibleModels, modelId, info?.default_model ?? null);
   const [effort, setEffort] = useState<string | null>(last.effort);
   const [fast, setFast] = useState(last.fast);
-  const [thinking, setThinking] = useState<boolean | null>(null);
+  const [thinking, setThinking] = useState<boolean | null>(last.thinking);
   const [permission, setPermission] = useState<PermissionMode>(last.permission);
   const [noDir, setNoDir] = useState(props.noDir);
   const [dir, setDir] = useState<string | null>(null);
@@ -76,7 +72,6 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
     setBusy(true);
     const ok = await createSession({
       provider,
-      accountId: effectiveAccountId,
       model: model.id,
       effort: effortValue,
       fast: model.supports_fast && fast,
@@ -115,7 +110,6 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
             className={p.kind === provider ? `${styles.vcard} ${styles.on}` : styles.vcard}
             onClick={() => {
               setProvider(p.kind);
-              setAccountId(null);
               setModelId(null);
               setThinking(null);
             }}
@@ -126,45 +120,9 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
               <span className={styles.vmeta} title={p.version ?? undefined}>
                 <StatusDot tone={p.available ? "online" : "offline"} />
                 {p.available ? version(p.version) : "未安装"}
-                <span className={styles.vacct}>
-                  {" "}
-                  · {1 + customAccountsOf(accounts, p.kind).length} 个账号
-                </span>
               </span>
             </span>
             <Tag>{VENDOR_PROTOCOL[p.kind]}</Tag>
-          </button>
-        ))}
-      </div>
-
-      <div className={styles.label}>账号</div>
-      <div className={styles.achips}>
-        <button
-          type="button"
-          className={effectiveAccountId === null ? `${styles.achip} ${styles.on}` : styles.achip}
-          onClick={() => setAccountId(null)}
-        >
-          <b>本机登录</b>
-          <small>Hub 上 {VENDOR_NAME[provider]} 的默认登录</small>
-        </button>
-        {providerAccounts.map((acct) => (
-          <button
-            key={acct.id}
-            type="button"
-            className={
-              effectiveAccountId === acct.id ? `${styles.achip} ${styles.on}` : styles.achip
-            }
-            onClick={() => setAccountId(acct.id)}
-          >
-            <b>{acct.label}</b>
-            <small>
-              {[
-                acct.api_base_url ? "API 中转" : "隔离目录",
-                acct.block_cn_direct ? "防国内直连" : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </small>
           </button>
         ))}
       </div>

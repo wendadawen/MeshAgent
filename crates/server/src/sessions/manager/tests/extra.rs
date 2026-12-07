@@ -18,7 +18,6 @@ async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
             ProviderKind::Mock,
             None,
             None,
-            None,
             false,
             false,
             Some(dir.to_string_lossy().into_owned()),
@@ -114,7 +113,6 @@ async fn compact_runs_lifecycle_and_rejects_busy() -> Result<(), String> {
             ProviderKind::Mock,
             None,
             None,
-            None,
             false,
             false,
             Some(dir.to_string_lossy().into_owned()),
@@ -164,7 +162,6 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<()
             ProviderKind::Mock,
             None,
             None,
-            None,
             false,
             false,
             cwd.clone(),
@@ -176,7 +173,6 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<()
     let busy_s = manager
         .create_session(
             ProviderKind::Mock,
-            None,
             None,
             None,
             false,
@@ -241,7 +237,6 @@ async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result
     let session = manager
         .create_session(
             ProviderKind::Mock,
-            None,
             None,
             None,
             false,
@@ -315,7 +310,6 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> Result<(), String>
             ProviderKind::Mock,
             None,
             None,
-            None,
             false,
             false,
             Some(dir.to_string_lossy().into_owned()),
@@ -386,7 +380,6 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
             ProviderKind::Mock,
             None,
             None,
-            None,
             false,
             false,
             Some(dir.to_string_lossy().into_owned()),
@@ -406,7 +399,6 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
     let params = crate::sessions::SwitchAgentParams {
         session_id: session.id.clone(),
         provider: ProviderKind::Mock,
-        account_id: None,
         model: Some("mock-fast".into()),
         effort: None,
         fast: false,
@@ -421,7 +413,6 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
         .switch_session_agent(crate::sessions::SwitchAgentParams {
             session_id: session.id.clone(),
             provider: ProviderKind::Mock,
-            account_id: None,
             model: Some("mock-fast".into()),
             effort: None,
             fast: false,

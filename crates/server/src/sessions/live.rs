@@ -7,10 +7,7 @@ use std::time::{Duration, Instant};
 use mesh_protocol::{
     ApprovalRequest, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus,
 };
-use mesh_providers::{
-    DriverSession, EgressPolicy, ProviderError, SessionLaunchSpec, build_account_env,
-    default_account_id, proxy_env_vars,
-};
+use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
 
 use crate::sessions::SessionError;
@@ -158,7 +155,6 @@ impl LiveSession {
             SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
         })?;
         let cwd = engine.resolve_working_dir(&session).await?;
-        let env = resolve_launch_env(engine, &session).await?;
         let auto_compact = load_provider_auto_compact(engine, session.provider).await?;
         let mcp_servers = engine
             .store
@@ -174,7 +170,7 @@ impl LiveSession {
             thinking: session.thinking,
             permission: session.permission,
             external_id: session.external_id.clone(),
-            env,
+            env: Vec::new(),
             mcp_servers,
             auto_compact,
         };
@@ -327,61 +323,7 @@ async fn stop_driver(driver: Arc<dyn DriverSession>) {
 }
 
 pub(super) fn provider_err(err: ProviderError) -> SessionError {
-    match err {
-        ProviderError::EgressBlocked(detail) => SessionError::EgressBlocked(detail),
-        other => SessionError::Provider(other.to_string()),
-    }
-}
-
-/// 按会话绑定的账号（或厂商默认登录策略）拼装隔离环境变量与 fail-closed 代理桥。
-async fn resolve_launch_env(
-    engine: &Engine,
-    session: &Session,
-) -> Result<Vec<(String, String)>, SessionError> {
-    let accounts = engine
-        .store
-        .list_accounts()
-        .await
-        .map_err(engine::map_store)?;
-    let default_id = default_account_id(session.provider);
-    let profile = match session.account_id.as_deref() {
-        Some(id) => match accounts.into_iter().find(|a| a.id == id) {
-            Some(found) => found,
-            None => {
-                return Err(SessionError::EgressBlocked(
-                    "该会话绑定的账号已被删除，请先切换到可用账号再继续".into(),
-                ));
-            }
-        },
-        None => match accounts.into_iter().find(|a| a.id == default_id) {
-            Some(found) => found,
-            None => return Ok(Vec::new()),
-        },
-    };
-
-    let secret = engine
-        .store
-        .get_account_secret(&profile.id)
-        .await
-        .map_err(engine::map_store)?;
-    let mut env = build_account_env(&profile, secret.as_deref()).map_err(provider_err)?;
-
-    let policy = if profile.block_cn_direct {
-        EgressPolicy::ProxyOnly
-    } else {
-        EgressPolicy::AllowDirect
-    };
-    if profile.block_cn_direct || profile.proxy_url.is_some() {
-        let resolved = engine
-            .egress
-            .resolve(profile.proxy_url.as_deref(), policy)
-            .await
-            .map_err(provider_err)?;
-        if let Some(local_url) = resolved.local_http_url {
-            env.extend(proxy_env_vars(&local_url));
-        }
-    }
-    Ok(env)
+    SessionError::Provider(err.to_string())
 }
 
 /// 读取 Hub 为指定厂商持久化的自动压缩策略（未配置时返回 `None`）。

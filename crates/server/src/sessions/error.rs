@@ -16,8 +16,6 @@ pub enum SessionError {
     PathNotFound(String),
     #[error("厂商驱动不可用: {0}")]
     Provider(String),
-    #[error("网络出口或代理防护拦截: {0}")]
-    EgressBlocked(String),
     #[error("存储读写失败: {0}")]
     Storage(String),
     #[error("参数无效: {0}")]

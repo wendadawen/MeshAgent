@@ -1,17 +1,15 @@
-//! 厂商驱动层 3+1 核心抽象接口（7 大交接点之一）。
+//! 厂商驱动层核心抽象接口（7 大交接点之一）。
 //!
-//! 职责彻底拆分为 4 个互不耦合的小接口：
-//! 1. `SessionDriver`：会话执行与标准化事件流（Cursor / Antigravity / Codex / Claude / Mock）；
-//! 2. `AccountProvider`：账号环境隔离与额度查询（第 3 期实现）；
-//! 3. `CliInstaller`：CLI 探测、安装、升级与卸载（后续按需实现）；
-//! 4. `EgressResolver`：独立代理桥与防国内直连保护（第 3 期实现）。
+//! 职责拆分为两个互不耦合的小接口：
+//! 1. `SessionDriver`：会话执行、标准化事件流与本机官方额度探测（Cursor / Antigravity / Codex / Claude / Mock）；
+//! 2. `CliInstaller`：CLI 探测、安装、升级与卸载（后续按需实现）。
 
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use mesh_protocol::{
-    AccountProfile, ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment,
-    PermissionMode, ProviderInfo, ProviderKind, QuestionOption, TurnUsage,
+    ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment, PermissionMode,
+    ProviderInfo, ProviderKind, QuestionOption, TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -27,8 +25,6 @@ pub enum ProviderError {
     Unsupported(String),
     #[error("参数无效: {0}")]
     InvalidInput(String),
-    #[error("网络出口或代理校验未通过: {0}")]
-    EgressBlocked(String),
 }
 
 /// 单轮用户输入（正文 + 可选图片附件）。
@@ -188,36 +184,11 @@ pub trait SessionDriver: Send + Sync {
     fn kind(&self) -> ProviderKind;
     /// 探测 Hub 本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
-    /// 携带指定隔离/代理环境变量探测本机 CLI，确保 `models` 探测同样遵守出口策略。
-    async fn probe_with_env(&self, _extra_env: &[(String, String)]) -> ProviderInfo {
-        self.probe().await
-    }
     /// 打开或恢复一个会话，返回控制句柄与标准事件流接收端。
     async fn open(
         &self,
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>;
-}
-
-/// 账号额度快照（第 3 / 5 期多桶额度接口底座）。
-#[derive(Debug, Clone)]
-pub struct QuotaSnapshot {
-    pub plan_label: Option<String>,
-    pub remaining_percent: Option<u8>,
-    pub resets_at: Option<i64>,
-}
-
-/// 核心接口 2：账号环境隔离与额度查询（第 3 期按厂商实现）。
-#[async_trait]
-pub trait AccountProvider: Send + Sync {
-    fn kind(&self) -> ProviderKind;
-    /// 生成该账号启动 CLI 时应注入的隔离环境变量（清理宿主机敏感变量后注入）。
-    async fn build_env(
-        &self,
-        profile: &AccountProfile,
-    ) -> Result<Vec<(String, String)>, ProviderError>;
-    /// 探测账号登录态与剩余额度。
-    async fn probe_quota(&self, profile: &AccountProfile) -> Result<QuotaSnapshot, ProviderError>;
 }
 
 /// CLI 安装状态探测结果。
@@ -228,7 +199,7 @@ pub struct CliProbe {
     pub version: Option<String>,
 }
 
-/// 核心接口 3：CLI 探测、主动安装、升级与卸载（后续按需实现）。
+/// CLI 探测、主动安装、升级与卸载（后续按需实现）。
 #[async_trait]
 pub trait CliInstaller: Send + Sync {
     fn kind(&self) -> ProviderKind;
@@ -236,45 +207,4 @@ pub trait CliInstaller: Send + Sync {
     async fn install(&self) -> Result<CliProbe, ProviderError>;
     async fn upgrade(&self) -> Result<CliProbe, ProviderError>;
     async fn uninstall(&self) -> Result<(), ProviderError>;
-}
-
-/// 代理出口策略。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EgressPolicy {
-    /// 允许直连。
-    AllowDirect,
-    /// 禁止国内直连，检测失败直接阻止启动。
-    ProxyOnly,
-    /// 要求代理但失败时仅告警（按账号可选）。
-    ProxyWarnOnly,
-}
-
-/// 解析后的本机安全代理出口（真实代理凭证停留在内存中，不泄露给子进程）。
-#[derive(Debug, Clone)]
-pub struct ResolvedProxy {
-    pub local_http_url: Option<String>,
-    pub exit_country: Option<String>,
-    pub latency_ms: Option<u32>,
-}
-
-/// 核心接口 4：代理桥与防国内直连校验（第 3 期落地）。
-#[async_trait]
-pub trait EgressResolver: Send + Sync {
-    async fn resolve(
-        &self,
-        proxy_url: Option<&str>,
-        policy: EgressPolicy,
-    ) -> Result<ResolvedProxy, ProviderError>;
-
-    /// 一次性探测代理连通性与出口国家（不常驻本地回环桥，且代理不可达时一律返回错误）。
-    async fn check_proxy(
-        &self,
-        proxy_url: &str,
-        policy: EgressPolicy,
-    ) -> Result<ResolvedProxy, ProviderError> {
-        self.resolve(Some(proxy_url), policy).await
-    }
-
-    /// 停机时回收全部本地回环代理桥与在途连接任务。
-    async fn shutdown(&self) {}
 }

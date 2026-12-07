@@ -18,7 +18,6 @@ const TEXT: Record<ErrorCode, string> = {
   session_idle: "当前没有正在生成的回答",
   path_not_found: "目录或文件不存在",
   provider_unavailable: "Agent 暂时不可用",
-  egress_blocked: "出口代理或防国内直连校验未通过，已阻止启动",
   turn_failed: "本轮执行失败",
   agent_exited: "Agent 进程意外退出",
   invalid_input: "输入内容无效",

@@ -1,4 +1,4 @@
-//! Agent 厂商驱动与运行环境隔离层。
+//! Agent 厂商驱动与标准会话执行层。
 //!
 //! 内部四层清晰分离（单向无环）：
 //! - `process`：OS 子进程探测、敏感环境清理与回收；
@@ -8,34 +8,26 @@
 //!
 //! 上层仅依赖 `traits.rs` 中的冻结抽象接口。
 
-pub mod accounts;
 pub(crate) mod acp;
 pub mod agy;
 pub mod auto_compact;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
-pub mod egress;
 pub mod mock;
 pub(crate) mod process;
 pub mod registry;
 pub(crate) mod stdio;
 pub mod traits;
 
-pub use accounts::{
-    DefaultAccountProvider, build_account_env, check_account_logged_in, default_account_id,
-    is_default_account_id, proxy_env_vars,
-};
 pub use agy::AgyDriver;
 pub use auto_compact::normalize_auto_compact;
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use cursor::CursorDriver;
-pub use egress::{LocalEgressResolver, ProbeTarget};
 pub use mock::MockDriver;
 pub use registry::ProviderRegistry;
 pub use traits::{
-    AccountProvider, CliInstaller, CliProbe, DriverEvent, DriverProcessStatus, DriverSession,
-    EgressPolicy, EgressResolver, ProviderError, QuotaSnapshot, ResolvedProxy, SessionDriver,
-    SessionLaunchSpec, TurnInput,
+    CliInstaller, CliProbe, DriverEvent, DriverProcessStatus, DriverSession, ProviderError,
+    SessionDriver, SessionLaunchSpec, TurnInput,
 };

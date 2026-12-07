@@ -1,14 +1,14 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
 use mesh_protocol::{
-    AccountProfile, Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkInfo,
-    LinkLevel, PermissionMode, Reply, RpcResult,
+    Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkInfo, LinkLevel,
+    PermissionMode, Reply, RpcResult,
 };
 use mesh_transport::sanitize_relay_url_for_pairing;
 
 use crate::gateway::AppState;
-use crate::gateway::accounts;
 use crate::gateway::auth::{self, AuthError, Principal};
+use crate::gateway::quotas;
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
 use crate::sessions::SwitchAgentParams;
@@ -59,7 +59,6 @@ pub(crate) async fn dispatch(
             idle_minutes,
             enabled_models,
             relay_url,
-            proxies,
             auto_compact,
         } => match settings::apply(
             state,
@@ -67,7 +66,6 @@ pub(crate) async fn dispatch(
             idle_minutes,
             enabled_models,
             relay_url,
-            proxies,
             auto_compact,
         )
         .await
@@ -146,58 +144,23 @@ pub(crate) async fn dispatch(
             Err(error) => fail(error),
         },
         Command::ListProviders { force_refresh } => {
-            let (probe_env, blocked) = accounts::resolve_probe_egress(state).await;
-            let (providers, changed) = state
-                .providers
-                .probe_all_with_env(force_refresh, &probe_env, &blocked)
-                .await;
-            if force_refresh && changed {
-                notify_hub(state, HubScope::Providers).await;
-            }
+            let providers = if force_refresh {
+                let (list, changed) = state.providers.refresh_all().await;
+                if changed {
+                    notify_hub(state, HubScope::Providers).await;
+                }
+                list
+            } else {
+                state.providers.probe_all().await
+            };
             ok(Reply::Providers { providers })
         }
-        Command::ListAccounts => match accounts::list_accounts(state).await {
-            Ok(accounts) => ok(Reply::Accounts {
-                accounts: if is_admin {
-                    accounts
-                } else {
-                    accounts
-                        .into_iter()
-                        .map(sanitize_account_for_write)
-                        .collect()
-                },
-            }),
-            Err(error) => fail(error),
-        },
-        Command::SaveAccount { profile, api_key } => {
-            match accounts::save_account(state, profile, api_key).await {
-                Ok(saved) => {
-                    notify_hub(state, HubScope::Accounts).await;
-                    ok(Reply::Account(saved))
-                }
-                Err(error) => fail(error),
-            }
-        }
-        Command::DeleteAccount { account_id } => {
-            match accounts::delete_account(state, &account_id).await {
-                Ok(true) => {
-                    notify_hub(state, HubScope::Accounts).await;
-                    ok(Reply::Ok)
-                }
-                Ok(false) => fail(ErrorPayload::new(ErrorCode::NotFound, account_id)),
-                Err(error) => fail(error),
-            }
-        }
-        Command::ProbeAccountQuotas { provider } => {
-            match accounts::probe_quotas(state, provider).await {
+        Command::ProbeProviderQuotas { provider } => {
+            match quotas::probe_quotas(state, provider).await {
                 Ok(quotas) => ok(Reply::Quotas { quotas }),
                 Err(error) => fail(error),
             }
         }
-        Command::TestProxy {
-            proxy_url,
-            block_cn_direct,
-        } => ok(accounts::test_proxy(state, &proxy_url, block_cn_direct).await),
         Command::ListDirs { path } => match state.fs.list_dirs(path.as_deref()).await {
             Ok(listing) => ok(Reply::Dirs {
                 current: listing.current,
@@ -219,7 +182,6 @@ pub(crate) async fn dispatch(
         },
         Command::CreateSession {
             provider,
-            account_id,
             model,
             effort,
             fast,
@@ -253,7 +215,7 @@ pub(crate) async fn dispatch(
             match state
                 .sessions
                 .create_session(
-                    provider, account_id, model, effort, fast, thinking, cwd, title, permission,
+                    provider, model, effort, fast, thinking, cwd, title, permission,
                 )
                 .await
             {
@@ -270,7 +232,6 @@ pub(crate) async fn dispatch(
         Command::SwitchSessionAgent {
             session_id,
             provider,
-            account_id,
             model,
             effort,
             fast,
@@ -280,7 +241,6 @@ pub(crate) async fn dispatch(
             .switch_session_agent(SwitchAgentParams {
                 session_id,
                 provider,
-                account_id,
                 model,
                 effort,
                 fast,
@@ -505,51 +465,12 @@ async fn notify_hub(state: &AppState, scope: HubScope) {
     }
 }
 
-/// 非管理员 Link 读取设置时剥离中继查询口令与代理池账密，防止窃取 Hub 机密凭据。
+/// 非管理员 Link 读取设置时剥离中继查询口令，防止窃取 Hub 机密凭据。
 fn sanitize_settings_for_write(mut settings: HubSettings) -> HubSettings {
     settings.relay_url = settings
         .relay_url
         .as_deref()
         .map(sanitize_relay_url_for_pairing)
         .filter(|u| !u.is_empty());
-    for entry in &mut settings.proxies {
-        entry.endpoint = strip_authority_userinfo(&entry.endpoint);
-    }
     settings
-}
-
-/// 非管理员 Link 读取账号列表时脱敏代理 URL 与 API 中转地址中的账密及查询参数。
-fn sanitize_account_for_write(mut profile: AccountProfile) -> AccountProfile {
-    if let Some(url) = profile.proxy_url.as_deref() {
-        profile.proxy_url = Some(strip_url_secrets(url));
-    }
-    if let Some(url) = profile.api_base_url.as_deref() {
-        profile.api_base_url = Some(strip_url_secrets(url));
-    }
-    profile
-}
-
-fn strip_authority_userinfo(endpoint: &str) -> String {
-    let base = endpoint.trim().split(['?', '#']).next().unwrap_or("");
-    let auth_end = base.find('/').unwrap_or(base.len());
-    let authority = &base[..auth_end];
-    let clean_auth = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    format!("{clean_auth}{}", &base[auth_end..])
-}
-
-fn strip_url_secrets(url: &str) -> String {
-    let base = url.trim().split(['?', '#']).next().unwrap_or("");
-    let Some(scheme_end) = base.find("://") else {
-        return strip_authority_userinfo(base);
-    };
-    let rest = &base[scheme_end + 3..];
-    let auth_end = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let clean_auth = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    format!(
-        "{}{}{}",
-        &base[..scheme_end + 3],
-        clean_auth,
-        &rest[auth_end..]
-    )
 }

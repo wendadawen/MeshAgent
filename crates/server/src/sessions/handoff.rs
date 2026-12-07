@@ -1,4 +1,4 @@
-//! 会话中途无损切换 Agent / 账号的上下文交接模块。
+//! 会话中途无损切换 Agent 的上下文交接模块。
 //!
 //! - 短历史（≤ 24,000 字符）：直接整理为原文上下文在下一轮首条消息前无损透传；
 //! - 超长历史（> 24,000 字符）：全文落盘至 `~/.meshagent/sessions/<id>/handoff.md`，
@@ -19,11 +19,10 @@ const TAIL_SUMMARY_CHARS: usize = 4_000;
 const HANDOFF_BATCH_SIZE: u32 = 2000;
 const HANDOFF_MAX_EVENTS: usize = 50_000;
 
-/// 会话中途切换 Agent / 账号的入参。
+/// 会话中途切换 Agent 的入参。
 pub struct SwitchAgentParams {
     pub session_id: String,
     pub provider: ProviderKind,
-    pub account_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub fast: bool,
@@ -156,7 +155,6 @@ pub(super) async fn switch_agent(
             probe.label
         )));
     }
-    let account_id = validate_account_binding(engine, params.provider, params.account_id).await?;
     let model_explicit = params
         .model
         .as_deref()
@@ -177,9 +175,8 @@ pub(super) async fn switch_agent(
         model_explicit,
     );
 
-    // 幂等保护：目标厂商/账号/模型参数与当前一致时直接返回，防止连点重复杀进程与刷屏注记。
+    // 幂等保护：目标厂商与模型参数与当前一致时直接返回，防止连点重复杀进程与刷屏注记。
     if prev.provider == params.provider
-        && prev.account_id == account_id
         && prev.model == model
         && prev.effort == effort
         && prev.fast == fast
@@ -195,7 +192,7 @@ pub(super) async fn switch_agent(
         None => (None, None),
     };
 
-    // 停掉旧常驻驱动，准备切到新厂商/账号
+    // 停掉旧常驻驱动，准备切到新厂商
     live.force_stop().await;
 
     let updated = {
@@ -204,7 +201,6 @@ pub(super) async fn switch_agent(
         state.in_flight_handoff = None;
         state.handoff_checked = true;
         state.session.provider = params.provider;
-        state.session.account_id = account_id.clone();
         state.session.model = model.clone();
         state.session.effort = effort;
         state.session.fast = fast;
@@ -225,47 +221,13 @@ pub(super) async fn switch_agent(
         Some(&updated.id),
         Event::AgentSwitched {
             from_provider: prev.provider,
-            from_account_id: prev.account_id,
             to_provider: params.provider,
-            to_account_id: account_id,
             to_model: model,
             handoff_path,
         },
     )
     .await?;
     Ok(updated)
-}
-
-/// 校验会话绑定的账号是否存在且归属目标厂商。
-pub(super) async fn validate_account_binding(
-    engine: &Engine,
-    provider: ProviderKind,
-    account_id: Option<String>,
-) -> Result<Option<String>, SessionError> {
-    let Some(id) = account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
-        return Ok(None);
-    };
-    let accounts = engine
-        .store
-        .list_accounts()
-        .await
-        .map_err(engine::map_store)?;
-    let Some(found) = accounts.into_iter().find(|a| a.id == id) else {
-        return Err(SessionError::InvalidInput(format!("账号不存在: {id}")));
-    };
-    if found.provider != provider {
-        return Err(SessionError::InvalidInput(format!(
-            "账号 {} 不属于 {}",
-            found.label,
-            provider.as_str()
-        )));
-    }
-    Ok(Some(id))
 }
 
 async fn write_handoff_file(
