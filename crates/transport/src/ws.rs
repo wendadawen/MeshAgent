@@ -95,10 +95,7 @@ impl WsChannel {
     }
 
     fn encode(payload: Vec<u8>) -> Message {
-        match String::from_utf8(payload) {
-            Ok(text) => Message::text(text),
-            Err(err) => Message::binary(err.into_bytes()),
-        }
+        Message::binary(payload)
     }
 }
 

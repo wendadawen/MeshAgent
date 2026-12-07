@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 
-use crate::crypto::{NoiseKeypair, decode_public_key, handshake_initiator};
+use crate::crypto::{NoiseKeypair, handshake_pinned_initiator, require_pinned_pub_key};
 use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
 use crate::ws::{WsChannel, ws_config};
 
@@ -50,14 +50,7 @@ impl Transport for WssTransport {
                 node_id,
                 expected_pub_key,
             } => {
-                let pinned = expected_pub_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                    .ok_or_else(|| {
-                        TransportError::Codec("缺少 Hub 公钥指纹，拒绝经中继建立未钉扎连接".into())
-                    })?;
-                decode_public_key(pinned)?;
+                let pinned = require_pinned_pub_key(expected_pub_key.as_deref())?;
                 let ws_url = build_relay_ws_url(relay_url, "link", "node_id", node_id, false)?;
                 let (socket, _) =
                     tokio_tungstenite::connect_async_with_config(&ws_url, Some(ws_config()), false)
@@ -65,12 +58,7 @@ impl Transport for WssTransport {
                         .map_err(|err| TransportError::Connect(format!("{ws_url}: {err}")))?;
                 let raw: Box<dyn Channel> =
                     Box::new(WsChannel::from_client(socket, format!("relay:{node_id}")));
-                let kp = match &self.client_keypair {
-                    Some(kp) => kp.clone(),
-                    None => NoiseKeypair::generate()?,
-                };
-                let enc = handshake_initiator(raw, &kp, Some(pinned)).await?;
-                Ok(Box::new(enc))
+                handshake_pinned_initiator(raw, self.client_keypair.as_ref(), pinned).await
             }
             Endpoint::LanWs { .. } => Err(TransportError::Connect(
                 "WssTransport 不处理局域网端点".into(),

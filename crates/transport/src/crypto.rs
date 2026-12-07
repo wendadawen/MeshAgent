@@ -15,7 +15,7 @@ use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::{Builder, StatelessTransportState};
 use tokio::sync::Mutex;
 
-use crate::traits::{Channel, FrameCipher, TransportError};
+use crate::traits::{Channel, TransportError};
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const NOISE_KEY_LEN: usize = 32;
@@ -38,6 +38,12 @@ const FLAG_FINAL: u8 = 0x01;
 pub struct NoiseKeypair {
     private: Vec<u8>,
     public: Vec<u8>,
+}
+
+impl Drop for NoiseKeypair {
+    fn drop(&mut self) {
+        self.private.fill(0);
+    }
 }
 
 impl std::fmt::Debug for NoiseKeypair {
@@ -89,11 +95,6 @@ impl NoiseKeypair {
     pub fn public_base64(&self) -> String {
         STANDARD.encode(&self.public)
     }
-
-    /// 原始 32 字节公钥。
-    pub fn public_bytes(&self) -> &[u8] {
-        &self.public
-    }
 }
 
 /// 解析 Base64 编码的 32 字节 Hub 静态公钥。
@@ -110,8 +111,8 @@ pub fn decode_public_key(encoded: &str) -> Result<Vec<u8>, TransportError> {
     Ok(bytes)
 }
 
-/// Noise 会话帧加解密器（实现 `FrameCipher`，透明支持任意长度大帧分片）。
-pub struct NoiseCipher {
+/// Noise 会话帧加解密器（透明支持任意长度大帧分片）。
+struct NoiseCipher {
     state: StatelessTransportState,
     send_nonce: AtomicU64,
     recv_nonce: AtomicU64,
@@ -125,9 +126,7 @@ impl NoiseCipher {
             recv_nonce: AtomicU64::new(0),
         }
     }
-}
 
-impl FrameCipher for NoiseCipher {
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
         if plaintext.len() > MAX_FRAME_BYTES {
             return Err(TransportError::Codec(format!(
@@ -136,9 +135,10 @@ impl FrameCipher for NoiseCipher {
             )));
         }
         let chunk_count = plaintext.len().div_ceil(CHUNK_PLAIN_MAX).max(1);
+        let max_plain = plaintext.len().min(CHUNK_PLAIN_MAX);
         let mut out = Vec::with_capacity(plaintext.len() + chunk_count * (2 + 1 + NOISE_TAG_LEN));
-        let mut plain_buf = Vec::with_capacity(CHUNK_PLAIN_MAX + 1);
-        let mut cipher_buf = vec![0u8; CHUNK_PLAIN_MAX + 1 + NOISE_TAG_LEN];
+        let mut plain_buf = Vec::with_capacity(max_plain + 1);
+        let mut cipher_buf = vec![0u8; max_plain + 1 + NOISE_TAG_LEN];
 
         for idx in 0..chunk_count {
             let start = idx * CHUNK_PLAIN_MAX;
@@ -172,7 +172,8 @@ impl FrameCipher for NoiseCipher {
         let mut cursor = 0usize;
         let mut chunks = 0usize;
         let mut out = Vec::new();
-        let mut plain_buf = vec![0u8; CHUNK_PLAIN_MAX + 1 + NOISE_TAG_LEN];
+        let buf_cap = ciphertext.len().min(CHUNK_PLAIN_MAX + 1 + NOISE_TAG_LEN);
+        let mut plain_buf = vec![0u8; buf_cap];
         let mut finished = false;
 
         while cursor < ciphertext.len() {
@@ -233,20 +234,12 @@ impl FrameCipher for NoiseCipher {
     }
 }
 
-/// 包装任意底层 `Channel` 与 `FrameCipher` 的端到端加密通道。
+/// 包装任意底层 `Channel` 与 `NoiseCipher` 的端到端加密通道。
 pub struct EncryptedChannel {
     inner: Box<dyn Channel>,
-    cipher: Box<dyn FrameCipher>,
-    remote_pub_key: Option<String>,
+    cipher: NoiseCipher,
     send_gate: Mutex<()>,
     recv_gate: Mutex<()>,
-}
-
-impl EncryptedChannel {
-    /// 对端静态公钥（Base64），用于调试与审计日志。
-    pub fn remote_pub_key(&self) -> Option<&str> {
-        self.remote_pub_key.as_deref()
-    }
 }
 
 #[async_trait]
@@ -273,6 +266,34 @@ impl Channel for EncryptedChannel {
     fn peer_label(&self) -> String {
         self.inner.peer_label()
     }
+}
+
+/// 校验必须存在的 Hub 静态公钥指纹，并解析验证格式（局域网与 WSS 拨号共用）。
+pub(crate) fn require_pinned_pub_key(
+    expected_pub_key: Option<&str>,
+) -> Result<&str, TransportError> {
+    let key = expected_pub_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            TransportError::PublicKeyMismatch("缺少 Hub 公钥指纹，拒绝建立未钉扎的加密通道".into())
+        })?;
+    decode_public_key(key)?;
+    Ok(key)
+}
+
+/// 客户端（发起方）按固定或临时密钥对执行带公钥钉扎的 Noise XX 握手。
+pub(crate) async fn handshake_pinned_initiator(
+    inner: Box<dyn Channel>,
+    keypair: Option<&NoiseKeypair>,
+    pinned_pub_key: &str,
+) -> Result<Box<dyn Channel>, TransportError> {
+    let kp = match keypair {
+        Some(kp) => kp.clone(),
+        None => NoiseKeypair::generate()?,
+    };
+    let enc = handshake_initiator(inner, &kp, Some(pinned_pub_key)).await?;
+    Ok(Box::new(enc))
 }
 
 /// 客户端（发起方）执行 Noise XX 三步握手，并校验 Hub 静态公钥（若指定）。
@@ -327,7 +348,7 @@ async fn run_initiator(
         && remote_static.as_slice() != expected
     {
         let _ = inner.close().await;
-        return Err(TransportError::Codec(
+        return Err(TransportError::PublicKeyMismatch(
             "Hub 公钥指纹不匹配，疑似中间人或已重置，请重新配对".into(),
         ));
     }
@@ -343,8 +364,7 @@ async fn run_initiator(
         .map_err(|e| TransportError::Codec(format!("进入 Noise 传输态失败: {e}")))?;
     Ok(EncryptedChannel {
         inner,
-        cipher: Box::new(NoiseCipher::new(transport)),
-        remote_pub_key: Some(STANDARD.encode(&remote_static)),
+        cipher: NoiseCipher::new(transport),
         send_gate: Mutex::new(()),
         recv_gate: Mutex::new(()),
     })
@@ -400,14 +420,12 @@ async fn run_responder(
         .read_message(&msg3, &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 3 步读取失败: {e}")))?;
 
-    let remote_pub_key = state.get_remote_static().map(|k| STANDARD.encode(k));
     let transport = state
         .into_stateless_transport_mode()
         .map_err(|e| TransportError::Codec(format!("进入 Noise 传输态失败: {e}")))?;
     Ok(EncryptedChannel {
         inner,
-        cipher: Box::new(NoiseCipher::new(transport)),
-        remote_pub_key,
+        cipher: NoiseCipher::new(transport),
         send_gate: Mutex::new(()),
         recv_gate: Mutex::new(()),
     })
@@ -483,7 +501,6 @@ mod tests {
         );
         let client = client.expect("client handshake");
         let server = server.expect("server handshake");
-        assert_eq!(client.remote_pub_key(), Some(hub_pub.as_str()));
 
         // 空帧、短帧、跨多片 256KB 大帧（模拟 Base64 图片）均应精确往返
         let payloads = vec![
@@ -514,6 +531,6 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("公钥不匹配必须拒绝连接"),
         };
-        assert!(matches!(err, TransportError::Codec(_)));
+        assert!(matches!(err, TransportError::PublicKeyMismatch(_)));
     }
 }

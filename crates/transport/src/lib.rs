@@ -12,7 +12,5 @@ pub mod wss;
 pub use crypto::{NoiseKeypair, decode_public_key};
 pub use lan::{LanTransport, detect_lan_addrs, lan_url};
 pub use mesh::MeshTransport;
-pub use traits::{
-    Channel, Endpoint, FrameCipher, Listener, PlainCipher, Transport, TransportError,
-};
+pub use traits::{Channel, Endpoint, Listener, Transport, TransportError};
 pub use wss::{WssTransport, sanitize_relay_url_for_pairing, validate_relay_url};
