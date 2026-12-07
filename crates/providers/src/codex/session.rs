@@ -41,11 +41,24 @@ impl CodexSession {
                 external_id: id.clone(),
             });
         }
+        let auto_compact_tokens = spec
+            .auto_compact
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|policy| {
+                if policy.eq_ignore_ascii_case("off") {
+                    Some(0)
+                } else {
+                    policy.parse::<u64>().ok()
+                }
+            });
         let state = Arc::new(CodexState {
             bin,
             cwd: spec.cwd,
             env: spec.env,
             mcp_servers: spec.mcp_servers,
+            auto_compact_tokens,
             events,
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),

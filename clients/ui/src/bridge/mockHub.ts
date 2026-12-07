@@ -49,6 +49,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     enabled_models: {},
     relay_url: null,
     proxies: [],
+    auto_compact: {},
   };
   const entry = (): HubEntry => ({
     hubId: MOCK_HUB_ID,
@@ -97,6 +98,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
           relay_url:
             command.relay_url !== null ? command.relay_url.trim() || null : settings.relay_url,
           proxies: command.proxies ?? settings.proxies,
+          auto_compact: command.auto_compact ?? settings.auto_compact,
         };
         return { type: "hub_settings", ...settings };
       case "list_accounts":

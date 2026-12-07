@@ -42,6 +42,7 @@ pub(super) struct ClaudeState {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
+    pub auto_compact_tokens: Option<String>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
@@ -96,6 +97,7 @@ impl ClaudeState {
             desired_effort.as_deref(),
             desired_perm,
             &self.mcp_servers,
+            self.auto_compact_tokens.as_deref(),
         );
         let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
         let channel = Arc::new(channel);
@@ -210,6 +212,7 @@ fn build_claude_args(
     effort: Option<&str>,
     permission: PermissionMode,
     mcp_servers: &[ExternalMcpServer],
+    auto_compact_tokens: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -225,6 +228,10 @@ fn build_claude_args(
         "--settings".to_string(),
         r#"{"sandbox":{"enabled":false}}"#.to_string(),
     ];
+    if let Some(limit) = auto_compact_tokens.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--autocompact".to_string());
+        args.push(limit.to_string());
+    }
     if let Some(id) = resume_id.filter(|id| !id.is_empty()) {
         args.push("--resume".to_string());
         args.push(id.to_string());

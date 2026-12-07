@@ -107,6 +107,7 @@ mod tests {
             external_id: external_id.map(str::to_string),
             env: Vec::new(),
             mcp_servers: Vec::new(),
+            auto_compact: None,
         }
     }
 

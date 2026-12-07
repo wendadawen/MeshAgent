@@ -159,6 +159,7 @@ impl LiveSession {
         })?;
         let cwd = engine.resolve_working_dir(&session).await?;
         let env = resolve_launch_env(engine, &session).await?;
+        let auto_compact = load_provider_auto_compact(engine, session.provider).await?;
         let mcp_servers = engine
             .store
             .list_external_mcps()
@@ -175,6 +176,7 @@ impl LiveSession {
             external_id: session.external_id.clone(),
             env,
             mcp_servers,
+            auto_compact,
         };
         let (boxed, rx) = provider.open(spec.clone()).await.map_err(provider_err)?;
         let driver: Arc<dyn DriverSession> = Arc::from(boxed);
@@ -380,4 +382,23 @@ async fn resolve_launch_env(
         }
     }
     Ok(env)
+}
+
+/// 读取 Hub 为指定厂商持久化的自动压缩策略（未配置时返回 `None`）。
+async fn load_provider_auto_compact(
+    engine: &Engine,
+    provider: ProviderKind,
+) -> Result<Option<String>, SessionError> {
+    let raw = engine
+        .store
+        .get_meta("hub_auto_compact")
+        .await
+        .map_err(engine::map_store)?;
+    let map: std::collections::BTreeMap<ProviderKind, String> = raw
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    Ok(map
+        .get(&provider)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty()))
 }

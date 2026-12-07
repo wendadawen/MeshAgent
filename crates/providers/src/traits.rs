@@ -70,6 +70,8 @@ pub struct SessionLaunchSpec {
     pub env: Vec<(String, String)>,
     /// 透传给该会话的外部 MCP 服务清单。
     pub mcp_servers: Vec<ExternalMcpServer>,
+    /// Hub 为该厂商配置的自动压缩策略（空表示遵循 CLI 默认行为，由各驱动自行翻译为原生参数或环境变量）。
+    pub auto_compact: Option<String>,
 }
 
 /// 底层常驻 CLI 子进程的实时存活状态与 PID。

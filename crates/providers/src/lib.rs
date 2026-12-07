@@ -11,6 +11,7 @@
 pub mod accounts;
 pub(crate) mod acp;
 pub mod agy;
+pub mod auto_compact;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
@@ -26,6 +27,7 @@ pub use accounts::{
     is_default_account_id, proxy_env_vars,
 };
 pub use agy::AgyDriver;
+pub use auto_compact::normalize_auto_compact;
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use cursor::CursorDriver;

@@ -49,6 +49,10 @@ pub enum Command {
         /// 更新出口代理池列表。
         #[serde(default)]
         proxies: Option<Vec<ProxyEntry>>,
+        /// 更新各厂商自动压缩策略（空字符串表示恢复该厂商 CLI 默认值）。
+        #[serde(default)]
+        #[ts(optional)]
+        auto_compact: Option<BTreeMap<ProviderKind, String>>,
     },
     /// 生成一次性 Link 配对码。
     CreatePairingCode { level: LinkLevel },

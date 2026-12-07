@@ -49,6 +49,7 @@ pub(super) struct CodexState {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
+    pub auto_compact_tokens: Option<u64>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
@@ -78,7 +79,7 @@ impl CodexState {
             return Ok(Arc::clone(existing));
         }
 
-        let args = build_codex_args(&self.mcp_servers);
+        let args = build_codex_args(&self.mcp_servers, self.auto_compact_tokens);
         let cwd_text = utf8_path(&self.cwd)?;
         let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
@@ -192,9 +193,16 @@ impl CodexState {
     }
 }
 
-/// 为 `codex app-server --stdio` 注入外部 MCP 配置（通过 `-c mcp_servers."<name>".*` TOML 覆盖参数）。
-fn build_codex_args(mcp_servers: &[ExternalMcpServer]) -> Vec<String> {
+/// 为 `codex app-server --stdio` 注入外部 MCP 与自动压缩上限（`-c` TOML 覆盖参数）。
+fn build_codex_args(
+    mcp_servers: &[ExternalMcpServer],
+    auto_compact_tokens: Option<u64>,
+) -> Vec<String> {
     let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
+    if let Some(limit) = auto_compact_tokens {
+        args.push("-c".to_string());
+        args.push(format!("model_auto_compact_token_limit={limit}"));
+    }
     for server in mcp_servers {
         let name = server.name.trim();
         let command = server.command.trim();

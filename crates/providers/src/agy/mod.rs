@@ -52,8 +52,17 @@ impl SessionDriver for AgyDriver {
 
     async fn open(
         &self,
-        spec: SessionLaunchSpec,
+        mut spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
+        if let Some(limit) = spec
+            .auto_compact
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            spec.env
+                .push(("AGY_CLI_AUTO_COMPACT_OVERRIDE".into(), limit.to_owned()));
+        }
         self.0.open(spec).await
     }
 }
