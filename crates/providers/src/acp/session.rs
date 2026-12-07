@@ -161,15 +161,7 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
         *self.state.permission.lock().await = permission;
-        // 若此前 Auto 模式下曾发过 allow_always，切回 Ask 且当前空闲时立即重启连接清除服务端永久放行缓存；
-        // 注意必须先判空闲再 swap，避免运行中切换把标志提前清零。
-        if permission == PermissionMode::Ask
-            && !self.state.turn_active.load(Ordering::SeqCst)
-            && self.state.used_allow_always.swap(false, Ordering::SeqCst)
-            && let Some(live) = self.state.conn.lock().await.take()
-        {
-            live.rpc.shutdown().await;
-        }
+        self.state.reset_if_ask_after_allow_always().await;
         Ok(())
     }
 
@@ -223,6 +215,8 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
     state.forward_updates.store(false, Ordering::SeqCst);
     state.cancel_pending_approvals().await;
     state.turn_active.store(false, Ordering::SeqCst);
+    // 若轮次运行期间用户从 Auto 切回 Ask，轮次结束后立刻清掉曾放行 allow_always 的连接。
+    state.reset_if_ask_after_allow_always().await;
 
     let (ok, interrupted, error, usage) = match outcome {
         Ok((stop_reason, usage))
@@ -251,11 +245,20 @@ async fn execute_turn<A: AcpAdapter>(
     state: &Arc<AcpState<A>>,
     input: &TurnInput,
 ) -> Result<(String, Option<TurnUsage>), ProviderError> {
+    if *state.permission.lock().await == PermissionMode::Ask
+        && state.used_allow_always.swap(false, Ordering::SeqCst)
+        && let Some(old) = state.conn.lock().await.take()
+    {
+        old.rpc.shutdown().await;
+    }
     let live = state.ensure_ready().await?;
     if state.cancelled.load(Ordering::SeqCst) {
         return Ok(("cancelled".into(), None));
     }
     state.sync_model(&live).await?;
+    if state.cancelled.load(Ordering::SeqCst) {
+        return Ok(("cancelled".into(), None));
+    }
     state.forward_updates.store(true, Ordering::SeqCst);
 
     let res = live

@@ -7,12 +7,14 @@ mod quota;
 mod session;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use tokio::sync::mpsc;
 
+use crate::claude::quota::ClaudeQuotaCache;
 use crate::process::{find_binary, probe_cli_version};
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
@@ -24,11 +26,13 @@ const CANDIDATES: &[&str] = &["claude"];
 
 /// Claude Code 厂商驱动。
 #[derive(Default)]
-pub struct ClaudeDriver;
+pub struct ClaudeDriver {
+    quota_cache: Arc<ClaudeQuotaCache>,
+}
 
 impl ClaudeDriver {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -43,7 +47,7 @@ impl SessionDriver for ClaudeDriver {
     }
 
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
-        quota::probe_claude_quota().await
+        quota::probe_claude_quota(&self.quota_cache).await
     }
 
     async fn open(
@@ -51,7 +55,7 @@ impl SessionDriver for ClaudeDriver {
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let bin = find_claude_bin()?;
-        let (handle, rx) = session::ClaudeSession::open(bin, spec)?;
+        let (handle, rx) = session::ClaudeSession::open(bin, spec, Arc::clone(&self.quota_cache))?;
         Ok((Box::new(handle), rx))
     }
 }

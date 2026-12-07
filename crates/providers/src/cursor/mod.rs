@@ -52,7 +52,7 @@ impl SessionDriver for CursorDriver {
     }
 
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
-        quota::probe_cursor_quota().await
+        self.0.probe_quota().await
     }
 
     async fn open(
@@ -75,6 +75,10 @@ impl AcpAdapter for CursorAdapter {
             *self.raw_models.lock().await = raw;
         }
         info
+    }
+
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+        quota::probe_cursor_quota().await
     }
 
     async fn cached_models(&self) -> Vec<AcpModel> {
@@ -122,8 +126,7 @@ async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
             protocol: "ACP".into(),
             available: true,
             version,
-            default_model: models::pick_default_model(&found_models)
-                .or_else(|| Some("grok-4.7".into())),
+            default_model: models::pick_default_model(&found_models),
             models: found_models,
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Cursor),
         },

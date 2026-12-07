@@ -70,6 +70,17 @@ pub(super) struct AcpState<A: AcpAdapter> {
 }
 
 impl<A: AcpAdapter> AcpState<A> {
+    /// 若此前 Auto 模式下曾发过 `allow_always` 且当前已切回 `Ask` 并处于空闲态，重启底层连接清除永久放行缓存。
+    pub(super) async fn reset_if_ask_after_allow_always(&self) {
+        if *self.permission.lock().await == PermissionMode::Ask
+            && !self.turn_active.load(Ordering::SeqCst)
+            && self.used_allow_always.swap(false, Ordering::SeqCst)
+            && let Some(live) = self.conn.lock().await.take()
+        {
+            live.rpc.shutdown().await;
+        }
+    }
+
     /// 确保常驻 ACP 子进程存活且会话已就绪；若意外退出则自动拉起并 `session/load` 恢复。
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveConn>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
@@ -274,12 +285,43 @@ async fn pump_inbound<A: AcpAdapter>(
     rpc: Arc<JsonRpcClient>,
     mut rx: mpsc::Receiver<RpcInbound>,
 ) {
+    let mut ignored_hooks = std::collections::HashSet::<String>::new();
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } if method == "session/update" => {
                 // 仅在活跃轮次中转发，避免 `session/load` 重放历史造成重复落库。
                 if !state.forward_updates.load(Ordering::SeqCst) {
                     continue;
+                }
+                if let Some(update) = params.get("update") {
+                    let kind_tag = update
+                        .get("sessionUpdate")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let call_id = update.get("toolCallId").and_then(Value::as_str);
+                    if kind_tag == "tool_call"
+                        && update
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .is_some_and(|k| k.starts_with("hook"))
+                    {
+                        if let Some(id) = call_id {
+                            ignored_hooks.insert(id.to_owned());
+                        }
+                        continue;
+                    }
+                    if kind_tag == "tool_call_update"
+                        && call_id.is_some_and(|id| ignored_hooks.contains(id))
+                    {
+                        if matches!(
+                            update.get("status").and_then(Value::as_str),
+                            Some("completed" | "failed" | "cancelled" | "error")
+                        ) && let Some(id) = call_id
+                        {
+                            ignored_hooks.remove(id);
+                        }
+                        continue;
+                    }
                 }
                 for event in map_session_update(&params) {
                     let _ = state.events.send(event);
