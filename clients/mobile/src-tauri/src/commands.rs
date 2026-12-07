@@ -7,7 +7,7 @@ use mesh_connector::{
     HubNetworkPatch, HubPool, HubStore, sync_hub_name,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::State;
 
 use crate::notify::{MobileNotifier, NotifyPrefs};
@@ -68,22 +68,6 @@ pub struct LocalHubStatusDto {
     pub supported: bool,
     pub running: bool,
     pub pairing_code: Option<String>,
-}
-
-/// 移动端更新状态兜底快照（移动端通过应用商店或 APK 更新）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum UpdateStateDto {
-    Idle { current: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateConfigDto {
-    pub mode: String,
-    pub custom_url: String,
-    pub auto_check: bool,
-    pub builtin_mirrors: Vec<String>,
 }
 
 fn default_mobile_name() -> String {
@@ -247,39 +231,4 @@ pub fn mesh_open_external(url: String) -> CommandResult<()> {
         ErrorCode::Unsupported,
         "当前宿主未提供系统浏览器打开能力",
     ))
-}
-
-#[tauri::command]
-pub async fn mesh_update_state() -> CommandResult<UpdateStateDto> {
-    Ok(UpdateStateDto::Idle {
-        current: env!("CARGO_PKG_VERSION").to_owned(),
-    })
-}
-
-#[tauri::command]
-pub async fn mesh_update_check() -> CommandResult<UpdateStateDto> {
-    mesh_update_state().await
-}
-
-#[tauri::command]
-pub async fn mesh_update_install() -> CommandResult<()> {
-    Err(ErrorPayload::new(
-        ErrorCode::Unsupported,
-        "移动端暂不支持应用内安装更新",
-    ))
-}
-
-#[tauri::command]
-pub async fn mesh_update_config() -> CommandResult<UpdateConfigDto> {
-    Ok(UpdateConfigDto {
-        mode: "auto".to_owned(),
-        custom_url: String::new(),
-        auto_check: false,
-        builtin_mirrors: Vec::new(),
-    })
-}
-
-#[tauri::command]
-pub async fn mesh_set_update_config() -> CommandResult<UpdateConfigDto> {
-    mesh_update_config().await
 }

@@ -1,13 +1,9 @@
 // Android 原生 WebView 桥接适配：仅由 `bridge/tauri.ts` 内部使用，界面层与状态层严禁直接感知。
 
-import type { BridgeEvent, SetUpdateConfigInput, UpdateConfig, UpdateState } from "./interface";
+import type { BridgeEvent } from "./interface";
 
-interface AndroidNativeUpdater {
-  getStateJson(): string;
-  getConfigJson(): string;
-  setConfig(mode: string, customUrl: string, autoCheck: boolean): string;
-  check(): void;
-  install(): void;
+interface AndroidNativeInstaller {
+  installLocalApk(filePath: string): string;
 }
 
 interface AndroidNativeHost {
@@ -21,92 +17,31 @@ interface AndroidNativeHost {
 }
 
 interface AndroidBridgeWindow extends Window {
-  MeshAndroidUpdater?: AndroidNativeUpdater;
+  MeshAndroidUpdater?: AndroidNativeInstaller;
   MeshAndroidHost?: AndroidNativeHost;
-  __meshAndroidUpdateState?: (rawJson: string) => void;
   __meshCameraPermissionResult?: (granted: boolean) => void;
   __meshHandleBack?: () => boolean;
 }
-
-const DEFAULT_CONFIG: UpdateConfig = {
-  mode: "auto",
-  customUrl: "",
-  autoCheck: true,
-  builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
-};
 
 function win(): AndroidBridgeWindow {
   return window as AndroidBridgeWindow;
 }
 
-export function getAndroidUpdater(): AndroidNativeUpdater | null {
-  return win().MeshAndroidUpdater ?? null;
+/** 当前宿主是否提供 Android 本地 APK 安装器（供 Rust 更新引擎下载验签后拉起系统安装）。 */
+export function hasAndroidApkInstaller(): boolean {
+  return typeof win().MeshAndroidUpdater?.installLocalApk === "function";
 }
 
-export function parseAndroidUpdateState(raw: string): UpdateState {
-  try {
-    const parsed = JSON.parse(raw) as UpdateState;
-    if (parsed && typeof parsed.status === "string") return parsed;
-  } catch {
-    // 忽略损坏 JSON
+/** 调起 Android 极简原生安装器校验包名/证书并拉起系统安装；出错时抛出标准 ErrorPayload。 */
+export function installAndroidLocalApk(filePath: string): void {
+  const installer = win().MeshAndroidUpdater;
+  if (!installer?.installLocalApk) {
+    throw { code: "unsupported", detail: "当前宿主未提供 APK 安装能力" };
   }
-  return { status: "idle", current: "" };
-}
-
-export function parseAndroidUpdateConfig(raw: string): UpdateConfig {
-  const parsed = JSON.parse(raw) as Partial<UpdateConfig> & { error?: string };
-  if (typeof parsed.error === "string" && parsed.error.trim()) {
-    throw { code: "invalid_input", detail: parsed.error };
+  const err = installer.installLocalApk(filePath)?.trim();
+  if (err) {
+    throw { code: "storage", detail: err };
   }
-  return {
-    mode: parsed.mode === "direct" || parsed.mode === "custom" ? parsed.mode : "auto",
-    customUrl: typeof parsed.customUrl === "string" ? parsed.customUrl : "",
-    autoCheck: typeof parsed.autoCheck === "boolean" ? parsed.autoCheck : true,
-    builtinMirrors: Array.isArray(parsed.builtinMirrors)
-      ? parsed.builtinMirrors.filter((v): v is string => typeof v === "string")
-      : DEFAULT_CONFIG.builtinMirrors,
-  };
-}
-
-const updateListeners = new Set<(state: UpdateState) => void>();
-
-export function subscribeAndroidUpdater(listener: (state: UpdateState) => void): () => void {
-  updateListeners.add(listener);
-  win().__meshAndroidUpdateState = (rawJson: string) => {
-    const state = parseAndroidUpdateState(rawJson);
-    updateListeners.forEach((fn) => fn(state));
-  };
-  return () => {
-    updateListeners.delete(listener);
-  };
-}
-
-/** 触发 Android 检查更新，并等待本次检查结束后的状态（超时返回当前快照）。 */
-export function checkAndroidUpdate(updater: AndroidNativeUpdater): Promise<UpdateState> {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (state: UpdateState) => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(timer);
-      off();
-      resolve(state);
-    };
-    const off = subscribeAndroidUpdater((state) => {
-      if (state.status !== "checking") finish(state);
-    });
-    const timer = window.setTimeout(() => {
-      finish(parseAndroidUpdateState(updater.getStateJson()));
-    }, 30_000);
-    updater.check();
-  });
-}
-
-export function setAndroidUpdateConfig(
-  updater: AndroidNativeUpdater,
-  input: SetUpdateConfigInput,
-): UpdateConfig {
-  return parseAndroidUpdateConfig(updater.setConfig(input.mode, input.customUrl, input.autoCheck));
 }
 
 /** 根据连接状态事件同步 Android 前台保活服务；仅当在线集合或展示文案真正变化时调用，避免每 20s 心跳重复拉起前台服务。 */
@@ -213,8 +148,8 @@ export function requestAndroidCamera(): Promise<boolean> {
       }
       resolve(granted);
     };
+    const timer = window.setTimeout(() => finish(false), 30_000);
     win().__meshCameraPermissionResult = finish;
-    const timer = window.setTimeout(() => finish(false), 15_000);
     host.requestCameraPermission();
   });
 }

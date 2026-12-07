@@ -1,14 +1,15 @@
 //! 更新下载加速配置与地址重写：默认优先使用内置国内 GitHub 镜像，不通时自动回落至系统代理与直连。
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, Url};
+use url::Url;
 
-/// 内置国内 GitHub Release 加速镜像（安装包强制验签，镜像仅转发字节流）。
+/// 内置国内 GitHub Release 加速镜像（安装包与清单强制验签，镜像仅转发字节流）。
 pub const BUILTIN_MIRRORS: &[&str] = &["https://ghfast.top/", "https://gh-proxy.org/"];
 
-const GITHUB_HOSTS: &[&str] = &[
+/// 允许重写加速与重定向的 GitHub 官方主机白名单。
+pub const GITHUB_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
@@ -94,15 +95,27 @@ pub fn normalize_mirror_prefix(raw: &str) -> Option<String> {
     Some(format!("{base}/"))
 }
 
+/// 判断主机是否属于受信任的 GitHub 官方主机白名单。
+pub fn is_github_host(host: &str) -> bool {
+    GITHUB_HOSTS.iter().any(|g| g.eq_ignore_ascii_case(host))
+}
+
+/// 严格锁定发布资产地址必须位于本仓库的 GitHub Releases 下载路径。
+pub fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
+    let prefix = format!("https://github.com/{repo}/releases/download/");
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && url.as_str().starts_with(&prefix)
+}
+
 /// 仅对 GitHub 域名拼上加速镜像前缀，其余地址保持不变。
 pub fn apply_mirror_prefix(prefix: Option<&str>, target: &Url) -> Url {
     let Some(clean) = prefix.and_then(normalize_mirror_prefix) else {
         return target.clone();
     };
-    let is_github = target.scheme() == "https"
-        && target
-            .host_str()
-            .is_some_and(|host| GITHUB_HOSTS.iter().any(|g| g.eq_ignore_ascii_case(host)));
+    let is_github = target.scheme() == "https" && target.host_str().is_some_and(is_github_host);
     if !is_github {
         return target.clone();
     }
@@ -149,36 +162,54 @@ pub fn build_check_attempts(cfg: &UpdaterConfig, has_proxy: bool) -> Vec<(Option
     attempts
 }
 
-/// 生成安装包下载候选地址：优先沿用检查阶段成功的镜像，失败时自动依次回落。
-pub fn build_download_urls(
+/// 生成安装包下载候选序列：`(目标 URL, 镜像前缀, 是否走系统代理)`。
+///
+/// 镜像候选一律直连（`use_proxy = false`），原站 GitHub 候选按系统代理存在情况先代理再直连回落。
+pub fn build_download_attempts(
     winning_prefix: Option<&str>,
     cfg: &UpdaterConfig,
+    has_proxy: bool,
     original: &Url,
-) -> Vec<Url> {
-    let mut urls = Vec::new();
-    let mut push = |url: Url| {
-        if !urls.contains(&url) {
-            urls.push(url);
+) -> Vec<(Url, Option<String>, bool)> {
+    let mut out = Vec::new();
+    let mut push = |url: Url, prefix: Option<String>, use_proxy: bool| {
+        if !out
+            .iter()
+            .any(|(u, _, p): &(Url, Option<String>, bool)| u == &url && *p == use_proxy)
+        {
+            out.push((url, prefix, use_proxy));
         }
     };
     if cfg.mode == MirrorMode::Direct {
-        push(original.clone());
-        return urls;
+        if has_proxy {
+            push(original.clone(), None, true);
+        }
+        push(original.clone(), None, false);
+        return out;
     }
-    push(apply_mirror_prefix(winning_prefix, original));
+    if let Some(prefix) = winning_prefix.and_then(normalize_mirror_prefix) {
+        let mapped = apply_mirror_prefix(Some(&prefix), original);
+        push(mapped, Some(prefix), false);
+    }
     if cfg.mode == MirrorMode::Custom
         && let Some(custom) = normalize_mirror_prefix(&cfg.custom_url)
     {
-        push(apply_mirror_prefix(Some(&custom), original));
+        let mapped = apply_mirror_prefix(Some(&custom), original);
+        push(mapped, Some(custom), false);
     }
     for mirror in BUILTIN_MIRRORS {
-        push(apply_mirror_prefix(Some(mirror), original));
+        let prefix = (*mirror).to_owned();
+        let mapped = apply_mirror_prefix(Some(&prefix), original);
+        push(mapped, Some(prefix), false);
     }
-    push(original.clone());
-    urls
+    if has_proxy {
+        push(original.clone(), None, true);
+    }
+    push(original.clone(), None, false);
+    out
 }
 
-/// 读取常见代理环境变量（仅返回 `http` / `https` 代理供 updater 使用）。
+/// 读取常见代理环境变量（仅返回 `http` / `https` 代理供更新器使用）。
 pub fn system_proxy_url() -> Option<Url> {
     for key in [
         "HTTPS_PROXY",
@@ -208,17 +239,7 @@ pub fn system_proxy_url() -> Option<Url> {
     None
 }
 
-fn config_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_data_dir()
-        .ok()
-        .map(|dir| dir.join("updater.json"))
-}
-
-pub async fn load_config(app: &AppHandle) -> UpdaterConfig {
-    let Some(path) = config_path(app) else {
-        return UpdaterConfig::default();
-    };
+pub async fn load_config(path: &Path) -> UpdaterConfig {
     let Ok(bytes) = tokio::fs::read(path).await else {
         return UpdaterConfig::default();
     };
@@ -227,8 +248,7 @@ pub async fn load_config(app: &AppHandle) -> UpdaterConfig {
     cfg
 }
 
-pub async fn save_config(app: &AppHandle, cfg: &UpdaterConfig) -> Result<(), String> {
-    let path = config_path(app).ok_or_else(|| "无法定位应用配置目录".to_owned())?;
+pub async fn save_config(path: &Path, cfg: &UpdaterConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -289,19 +309,37 @@ mod tests {
     }
 
     #[test]
-    fn download_urls_prefer_winning_mirror_and_keep_direct_fallback() {
+    fn download_attempts_prefer_winning_mirror_and_split_proxy_vs_direct() {
         let orig = Url::parse(
             "https://github.com/wendadawen/MeshAgent/releases/download/v0.2.0/MeshAgent.app.tar.gz",
         )
         .unwrap();
-        let urls = build_download_urls(
+        let attempts = build_download_attempts(
             Some("https://gh-proxy.org/"),
             &UpdaterConfig::default(),
+            true,
             &orig,
         );
-        assert_eq!(urls.len(), 3);
-        assert!(urls[0].as_str().starts_with("https://gh-proxy.org/"));
-        assert!(urls[1].as_str().starts_with("https://ghfast.top/"));
-        assert_eq!(urls[2], orig);
+        assert_eq!(attempts.len(), 4);
+        assert!(attempts[0].0.as_str().starts_with("https://gh-proxy.org/"));
+        assert!(!attempts[0].2);
+        assert!(attempts[1].0.as_str().starts_with("https://ghfast.top/"));
+        assert!(!attempts[1].2);
+        assert_eq!(attempts[2].0, orig);
+        assert!(attempts[2].2);
+        assert_eq!(attempts[3].0, orig);
+        assert!(!attempts[3].2);
+    }
+
+    #[test]
+    fn release_asset_url_must_match_repository() {
+        let good = Url::parse(
+            "https://github.com/wendadawen/MeshAgent/releases/download/v0.3.14/MeshAgent.apk",
+        )
+        .unwrap();
+        assert!(is_allowed_release_asset("wendadawen/MeshAgent", &good));
+        let evil = Url::parse("https://github.com/evil/MeshAgent/releases/download/v0.3.14/a.apk")
+            .unwrap();
+        assert!(!is_allowed_release_asset("wendadawen/MeshAgent", &evil));
     }
 }

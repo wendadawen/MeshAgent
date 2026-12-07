@@ -2350,6 +2350,7 @@ version = "0.3.13"
 dependencies = [
  "mesh-connector",
  "mesh-protocol",
+ "mesh-updater",
  "serde",
  "serde_json",
  "tauri",
@@ -2388,6 +2389,26 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+]
+
+[[package]]
+name = "mesh-updater"
+version = "0.3.13"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "hex",
+ "minisign-verify",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

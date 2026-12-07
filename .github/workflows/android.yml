@@ -159,7 +159,7 @@ jobs:
             sleep 15
           done
 
-      # 对 APK 进行对齐、签名并生成 android-latest.json 更新清单
+      # 对 APK 进行对齐、签名并生成经 minisign 签名的 android-latest.json 更新清单
       - name: 对齐并签名 APK
         id: sign
         env:
@@ -167,6 +167,8 @@ jobs:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
@@ -224,9 +226,15 @@ jobs:
             fs.writeFileSync(process.argv[6], JSON.stringify(data, null, 2) + "\n");
           ' "$VERSION" "$LABEL" "$APK_URL" "$APK_SHA256" "$APK_SIZE" "$MANIFEST"
           cat "$MANIFEST"
+          MANIFEST_SIG="${MANIFEST}.sig"
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            npx --prefix clients/mobile tauri signer sign "$MANIFEST"
+            test -s "$MANIFEST_SIG"
+          fi
 
           echo "apk_path=$SIGNED" >> "$GITHUB_OUTPUT"
           echo "manifest_path=$MANIFEST" >> "$GITHUB_OUTPUT"
+          echo "manifest_sig_path=$MANIFEST_SIG" >> "$GITHUB_OUTPUT"
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 
       # 上传构建产物到 Actions
@@ -237,8 +245,9 @@ jobs:
           path: |
             ${{ steps.sign.outputs.apk_path }}
             ${{ steps.sign.outputs.manifest_path }}
+            ${{ steps.sign.outputs.manifest_sig_path }}
 
-      # 标签发版或指定 release_tag 时，同步上传 APK 与更新清单到 GitHub Releases
+      # 标签发版或指定 release_tag 时，同步上传 APK、更新清单与 minisign 签名到 GitHub Releases
       - name: 上传 APK 到 GitHub Releases
         if: steps.sign.outputs.release_tag != ''
         env:
@@ -246,9 +255,14 @@ jobs:
           TAG: ${{ steps.sign.outputs.release_tag }}
           APK: ${{ steps.sign.outputs.apk_path }}
           MANIFEST: ${{ steps.sign.outputs.manifest_path }}
+          MANIFEST_SIG: ${{ steps.sign.outputs.manifest_sig_path }}
         run: |
+          assets=("$APK" "$MANIFEST")
+          if [ -s "$MANIFEST_SIG" ]; then
+            assets+=("$MANIFEST_SIG")
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" "$MANIFEST" --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" "$APK" "$MANIFEST" --title "$TAG" --generate-notes
+            gh release create "$TAG" "${assets[@]}" --title "$TAG" --generate-notes
           fi

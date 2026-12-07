@@ -6,7 +6,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const BRIDGE_START = "// MESHAGENT_ANDROID_BRIDGES";
 const BRIDGE_END = "// MESHAGENT_ANDROID_BRIDGES_END";
-const DEFAULT_REPO = "wendadawen/MeshAgent";
 
 const REQUIRED_PERMISSIONS = [
   '<uses-permission android:name="android.permission.INTERNET" />',
@@ -42,7 +41,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
 
     override fun onWebViewCreate(webView: WebView) {
         meshWebView = webView
-        val updater = ApkUpdater(this, webView)
+        val updater = ApkUpdater(this)
         val host = AndroidHostBridge(this, webView)
         meshUpdater = updater
         meshHost = host
@@ -188,7 +187,6 @@ export function patchMainActivityKt(rawSource) {
 
 export function applyAndroidPatches(androidGenRoot, opts = {}) {
   const srcDir = opts.srcDir ?? fileURLToPath(new URL("../android-src", import.meta.url));
-  const repo = (opts.repo ?? process.env.GITHUB_REPOSITORY ?? DEFAULT_REPO).trim() || DEFAULT_REPO;
   const mainDir = path.join(androidGenRoot, "app", "src", "main");
   const manifestPath = path.join(mainDir, "AndroidManifest.xml");
   if (!existsSync(manifestPath)) {
@@ -209,17 +207,14 @@ export function applyAndroidPatches(androidGenRoot, opts = {}) {
 
   const pkgDir = path.join(mainDir, "java", "dev", "meshagent", "mobile");
   mkdirSync(pkgDir, { recursive: true });
-  for (const name of ["ApkUpdateFileProvider.kt", "AndroidHostBridge.kt", "KeepAliveService.kt"]) {
+  for (const name of [
+    "ApkUpdateFileProvider.kt",
+    "AndroidHostBridge.kt",
+    "KeepAliveService.kt",
+    "ApkUpdater.kt",
+  ]) {
     copyFileSync(path.join(srcDir, name), path.join(pkgDir, name));
   }
-  const updaterSrc = readFileSync(path.join(srcDir, "ApkUpdater.kt"), "utf8");
-  if (!updaterSrc.includes("__GITHUB_REPOSITORY__")) {
-    throw new Error("patch-android-manifest: ApkUpdater.kt 缺少 __GITHUB_REPOSITORY__ 占位符");
-  }
-  writeFileSync(
-    path.join(pkgDir, "ApkUpdater.kt"),
-    updaterSrc.replaceAll("__GITHUB_REPOSITORY__", repo),
-  );
 
   const mainActivityPath = path.join(pkgDir, "MainActivity.kt");
   if (!existsSync(mainActivityPath)) {

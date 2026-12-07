@@ -24,6 +24,7 @@ tauri-build = { version = "2", features = [] } # 构建期生成应用配置与�
 [dependencies]
 mesh-connector = { path = "../../../crates/connector" } # 客户端连接管理
 mesh-protocol = { path = "../../../crates/protocol" }   # 通信协议
+mesh-updater = { path = "../../../crates/updater" }     # 共享更新路由与配置引擎
 serde = { version = "1", features = ["derive"] }        # 序列化支持
 serde_json = "1"                                        # JSON 读写
 tauri = { version = "2", features = [] }                # 桌面窗口框架

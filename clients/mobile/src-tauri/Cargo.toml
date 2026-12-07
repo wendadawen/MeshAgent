@@ -29,6 +29,7 @@ tauri-build = { version = "2", features = [] } # 构建期生成应用配置与�
 [dependencies]
 mesh-connector = { path = "../../../crates/connector" } # 客户端连接管理与本地存储
 mesh-protocol = { path = "../../../crates/protocol" }   # 通信协议
+mesh-updater = { path = "../../../crates/updater" }     # 共享更新路由、minisign 验签与安全下载
 serde = { version = "1", features = ["derive"] }        # 序列化支持
 tauri = { version = "2", features = [] }                # 移动端 WebView 容器框架
 tauri-plugin-notification = "2"                         # 系统原生通知

@@ -10,6 +10,7 @@ members = [
     "crates/providers",            # 各家编程助手接入与管理
     "crates/server",               # Hub 后台主服务
     "crates/connector",            # 客户端连接与重连管理
+    "crates/updater",              # 桌面与移动共享的更新路由与验签引擎
     "tests/e2e",                   # 完整流程自动化测试
 ]
 # 桌面端与移动端依赖平台图形库，单独管理，避免无界面的 Linux 测试环境编译失败
