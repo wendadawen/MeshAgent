@@ -1,18 +1,11 @@
 // 会话上下文长度变化曲线（纯展示组件，不依赖 state/ 或 bridge/）。
 
 import { useId, useState } from "react";
+import type { ContextResetKind, ContextSample } from "../protocol";
 import styles from "./ContextChart.module.css";
 
-export interface ContextChartPoint {
-  seq: number;
-  ts: number;
-  used: number;
-  limit: number;
-  reset?: "compact" | "clear" | "switch";
-}
-
 interface ContextChartProps {
-  points: readonly ContextChartPoint[];
+  points: readonly ContextSample[];
   limit: number;
 }
 
@@ -25,7 +18,7 @@ const PAD_B = 10;
 const PLOT_W = VIEW_W - PAD_L - PAD_R;
 const PLOT_H = VIEW_H - PAD_T - PAD_B;
 
-const RESET_LABEL: Record<NonNullable<ContextChartPoint["reset"]>, string> = {
+const RESET_LABEL: Record<ContextResetKind, string> = {
   compact: "压缩回落",
   clear: "已清空",
   switch: "切换 Agent",

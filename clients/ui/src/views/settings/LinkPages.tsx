@@ -15,6 +15,7 @@ import { usePrefs, type NotifyPrefs, type SendKey, type ThemePref } from "../../
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog } from "../../state/ui";
+import { useConfirmAction } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 
@@ -30,7 +31,10 @@ const FONT_SCALES = [
   ["1.15", "特大"],
 ] as const;
 export function GeneralPage() {
-  const prefs = usePrefs();
+  const theme = usePrefs((s) => s.theme);
+  const fontScale = usePrefs((s) => s.fontScale);
+  const sendKey = usePrefs((s) => s.sendKey);
+  const setPrefs = usePrefs((s) => s.set);
   const currentLink = useMesh((s) => s.currentLink);
   const caps = capabilities();
   const sendKeys: readonly (readonly [SendKey, string])[] = [
@@ -59,16 +63,16 @@ export function GeneralPage() {
       <Card>
         <Row label="主题">
           <Segmented<ThemePref>
-            value={prefs.theme}
+            value={theme}
             options={THEMES}
-            onChange={(theme) => prefs.set({ theme })}
+            onChange={(next) => setPrefs({ theme: next })}
           />
         </Row>
         <Row label="字体大小">
           <Segmented
-            value={String(prefs.fontScale)}
+            value={String(fontScale)}
             options={FONT_SCALES}
-            onChange={(v) => prefs.set({ fontScale: Number(v) })}
+            onChange={(v) => setPrefs({ fontScale: Number(v) })}
           />
         </Row>
       </Card>
@@ -78,9 +82,9 @@ export function GeneralPage() {
           <Card>
             <Row label="发送消息">
               <Segmented<SendKey>
-                value={prefs.sendKey}
+                value={sendKey}
                 options={sendKeys}
-                onChange={(sendKey) => prefs.set({ sendKey })}
+                onChange={(next) => setPrefs({ sendKey: next })}
               />
             </Row>
           </Card>
@@ -169,6 +173,17 @@ export function HubsPage() {
   const hubName = useMesh((s) => s.hubName);
   const count = useMesh((s) => s.sessions.filter((x) => !x.parent_id && !x.archived).length);
   const { current, meta } = useHubStatus();
+  const { armed, trigger } = useConfirmAction();
+  const renderRemove = (hubId: string) =>
+    armed === hubId ? (
+      <Button size="xs" variant="danger" onClick={() => trigger(hubId, () => forgetHub(hubId))}>
+        确认移除
+      </Button>
+    ) : (
+      <IconButton title="移除" onClick={() => trigger(hubId, () => forgetHub(hubId))}>
+        <Icon name="trash" size={14} />
+      </IconButton>
+    );
   return (
     <>
       <Group
@@ -195,9 +210,7 @@ export function HubsPage() {
               }
               sub={`${meta} · ${count} 个会话`}
             >
-              <IconButton title="移除" onClick={() => void forgetHub(hub.hubId)}>
-                <Icon name="trash" size={14} />
-              </IconButton>
+              {renderRemove(hub.hubId)}
             </Row>
           ) : (
             <Row
@@ -209,9 +222,7 @@ export function HubsPage() {
               <Button size="xs" onClick={() => void switchHub(hub.hubId)}>
                 切换
               </Button>
-              <IconButton title="移除" onClick={() => void forgetHub(hub.hubId)}>
-                <Icon name="trash" size={14} />
-              </IconButton>
+              {renderRemove(hub.hubId)}
             </Row>
           ),
         )}

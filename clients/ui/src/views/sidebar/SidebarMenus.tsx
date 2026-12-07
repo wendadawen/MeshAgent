@@ -13,6 +13,7 @@ import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
+import ibxStyles from "./SidebarMenus.module.css";
 import styles from "./Sidebar.module.css";
 
 export function HubMenu() {
@@ -136,28 +137,28 @@ function InboxPopover(props: { version: string; onOpen: (sessionId: string) => v
 
   const list = items ?? [];
   return (
-    <Popover placement="below-start" className={styles.ibx}>
+    <Popover placement="below-start" className={ibxStyles.ibx}>
       <MenuTitle>待处理 · {list.length}</MenuTitle>
       {items !== null && list.length === 0 ? (
-        <div className={styles.ibxEmpty}>没有待处理</div>
+        <div className={ibxStyles.ibxEmpty}>没有待处理</div>
       ) : null}
       {list.map((item) => {
         const s = sessions.find((x) => x.id === item.sessionId);
         const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;
         return (
-          <div key={item.id} className={styles.ibxItem}>
-            <div className={styles.ibxHead}>
+          <div key={item.id} className={ibxStyles.ibxItem}>
+            <div className={ibxStyles.ibxHead}>
               <StatusDot tone="waiting" />
               {s ? <VendorMark kind={s.provider} /> : null}
-              <span className={styles.ibxTitle}>{titleOf(s)}</span>
-              <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
+              <span className={ibxStyles.ibxTitle}>{titleOf(s)}</span>
+              <span className={ibxStyles.ibxWhen}>{relAgo(item.ts, now)}</span>
             </div>
-            {parent ? <div className={styles.ibxSub}>子会话 · {titleOf(parent)}</div> : null}
+            {parent ? <div className={ibxStyles.ibxSub}>子会话 · {titleOf(parent)}</div> : null}
             {item.kind === "approval" ? (
               <>
-                <div className={styles.ibxCmd}>{item.command}</div>
-                {item.reason ? <div className={styles.ibxSub}>{item.reason}</div> : null}
-                <div className={styles.ibxActs}>
+                <div className={ibxStyles.ibxCmd}>{item.command}</div>
+                {item.reason ? <div className={ibxStyles.ibxSub}>{item.reason}</div> : null}
+                <div className={ibxStyles.ibxActs}>
                   <Button
                     variant="primary"
                     size="xs"
@@ -176,20 +177,20 @@ function InboxPopover(props: { version: string; onOpen: (sessionId: string) => v
               </>
             ) : (
               <>
-                <div className={styles.ibxQ}>{item.prompt}</div>
-                <div className={styles.ibxOpts}>
+                <div className={ibxStyles.ibxQ}>{item.prompt}</div>
+                <div className={ibxStyles.ibxOpts}>
                   {item.options.map((o) => (
                     <Button
                       key={o.id}
                       size="xs"
-                      className={styles.ibxOpt}
+                      className={ibxStyles.ibxOpt}
                       onClick={() => void answer(item.sessionId, item.id, o.label)}
                     >
                       {o.label}
                     </Button>
                   ))}
                 </div>
-                <div className={styles.ibxActs}>
+                <div className={ibxStyles.ibxActs}>
                   <span className={styles.spacer} />
                   <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
                     查看

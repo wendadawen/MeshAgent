@@ -14,6 +14,7 @@ import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { AutoCompactSpec, ProviderKind } from "../../state/types";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import agentStyles from "./AgentPages.module.css";
 import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
@@ -112,7 +113,7 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
         ) : (
           <>
             {provider.models.length > 6 ? (
-              <div className={styles.modelSearch}>
+              <div className={agentStyles.modelSearch}>
                 <TextInput
                   grow
                   value={query}
@@ -121,7 +122,7 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
                 />
               </div>
             ) : null}
-            <div className={styles.modelList}>
+            <div className={agentStyles.modelList}>
               {filtered.length === 0 ? (
                 <EmptyRow>没有匹配的模型</EmptyRow>
               ) : (
@@ -132,15 +133,21 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
                       key={m.id}
                       type="button"
                       disabled={!canEdit}
-                      className={on ? styles.modelRow : `${styles.modelRow} ${styles.modelOff}`}
+                      className={
+                        on ? agentStyles.modelRow : `${agentStyles.modelRow} ${agentStyles.modelOff}`
+                      }
                       onClick={() => void toggleProviderModel(provider.kind, m.id, allIds)}
                     >
                       <span
-                        className={on ? `${styles.modelBox} ${styles.modelBoxOn}` : styles.modelBox}
+                        className={
+                          on
+                            ? `${agentStyles.modelBox} ${agentStyles.modelBoxOn}`
+                            : agentStyles.modelBox
+                        }
                       >
                         {on ? <Icon name="check" size={12} /> : null}
                       </span>
-                      <span className={styles.modelName}>{m.label}</span>
+                      <span className={agentStyles.modelName}>{m.label}</span>
                       {m.supports_image ? null : <Tag>不收图片</Tag>}
                     </button>
                   );
@@ -253,8 +260,8 @@ function AutoCompactSection(props: {
     <>
       <Group title="上下文自动压缩" />
       <Card>
-        <div className={styles.compactBody}>
-          <div className={styles.compactChips}>
+        <div className={agentStyles.compactBody}>
+          <div className={agentStyles.compactChips}>
             {chips.map((preset) => {
               const active = saved === preset.value;
               return (
@@ -263,7 +270,9 @@ function AutoCompactSection(props: {
                   type="button"
                   disabled={!props.canEdit || saving}
                   className={
-                    active ? `${styles.compactChip} ${styles.compactChipOn}` : styles.compactChip
+                    active
+                      ? `${agentStyles.compactChip} ${agentStyles.compactChipOn}`
+                      : agentStyles.compactChip
                   }
                   onClick={() => void commit(preset.value)}
                 >
@@ -272,7 +281,7 @@ function AutoCompactSection(props: {
               );
             })}
           </div>
-          <div className={styles.compactForm}>
+          <div className={agentStyles.compactForm}>
             <TextInput
               grow
               value={draft}
@@ -292,7 +301,7 @@ function AutoCompactSection(props: {
               保存
             </Button>
           </div>
-          <p className={styles.compactHint}>{hint}</p>
+          <p className={agentStyles.compactHint}>{hint}</p>
         </div>
       </Card>
     </>

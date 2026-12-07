@@ -7,7 +7,14 @@ import { compareSemver } from "./format";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
 import { useUpdater } from "./updater";
-import type { ModelInfo, ProviderKind, QueuedMessage, Session, Timeline } from "./types";
+import type {
+  ModelInfo,
+  ProviderKind,
+  QueuedMessage,
+  Session,
+  SessionStatus,
+  Timeline,
+} from "./types";
 
 export interface HubStatus {
   current: HubEntry | undefined;
@@ -101,6 +108,10 @@ export function useQueue(sessionId: string | null): QueuedMessage[] {
   return useMesh((s) => (sessionId ? (s.queues[sessionId] ?? NO_QUEUE) : NO_QUEUE));
 }
 
-export function isBusy(session: Session | null): boolean {
-  return session?.status === "running" || session?.status === "waiting_approval";
+export function isStatusBusy(status: SessionStatus | undefined): boolean {
+  return status === "running" || status === "waiting_approval" || status === "queued";
+}
+
+export function isBusy(session: Session | null | undefined): boolean {
+  return isStatusBusy(session?.status);
 }

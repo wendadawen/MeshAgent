@@ -5,8 +5,10 @@ import type {
   ClientBridge,
   SetUpdateConfigInput,
   UpdateConfig,
+  UpdateMirrorMode,
   UpdateState,
 } from "../bridge/interface";
+export type { UpdateMirrorMode };
 import { reportError } from "./errors";
 import { toast } from "./store";
 
@@ -21,7 +23,7 @@ const DEFAULT_CONFIG: UpdateConfig = {
   mode: "auto",
   customUrl: "",
   autoCheck: true,
-  builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
+  builtinMirrors: [],
 };
 
 let activeBridge: ClientBridge | null = null;

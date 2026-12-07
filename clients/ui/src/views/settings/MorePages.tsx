@@ -1,10 +1,15 @@
 // 外部 MCP（第 4 期）与关于页；用量页拆分在 UsagePage.tsx。
 
 import { useEffect, useState } from "react";
-import type { UpdateMirrorMode } from "../../bridge/interface";
 import { Button, PhaseTag, Select, Switch, TextInput } from "../../components/controls";
 import { useMesh } from "../../state/store";
-import { checkForUpdates, installUpdate, saveUpdateConfig, useUpdater } from "../../state/updater";
+import {
+  checkForUpdates,
+  installUpdate,
+  saveUpdateConfig,
+  useUpdater,
+  type UpdateMirrorMode,
+} from "../../state/updater";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import styles from "./Settings.module.css";
 

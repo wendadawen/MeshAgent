@@ -15,7 +15,6 @@ import { useMesh } from "../../state/store";
 import type { ProviderQuota, QuotaBucket } from "../../state/types";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
-import shellStyles from "./Settings.module.css";
 import styles from "./UsagePage.module.css";
 
 function emptyHint(q: ProviderQuota): string {
@@ -149,18 +148,18 @@ export function UsagePage() {
       )}
 
       <Group title="本机近 7 天汇总" />
-      <div className={shellStyles.kpis}>
-        <div className={shellStyles.kpi}>
+      <div className={styles.kpis}>
+        <div className={styles.kpi}>
           <small>已上报费用</small>
           <b>{formatUsd(totalCostMicros)}</b>
           <span>{totalCostMicros > 0 ? "来自厂商账单上报" : "暂无费用上报"}</span>
         </div>
-        <div className={shellStyles.kpi}>
+        <div className={styles.kpi}>
           <small>Tokens</small>
           <b>{totalTokens7d > 0 ? tokens(totalTokens7d) : "—"}</b>
           <span>{totalTurns7d > 0 ? `${totalTurns7d} 轮（入 + 出）` : "近 7 天无对话"}</span>
         </div>
-        <div className={shellStyles.kpi}>
+        <div className={styles.kpi}>
           <small>会话</small>
           <b>{sessions.length}</b>
           <span>当前 Hub</span>

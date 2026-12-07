@@ -382,169 +382,11 @@
   width: 110px;
 }
 
-.avatar {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--vc) 14%, transparent);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--vc);
-}
-
-.modelSearch {
-  display: flex;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--color-line);
-}
-
-.modelList {
-  max-height: 280px;
-  padding: 4px;
-  overflow-y: auto;
-}
-
-.modelRow {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  min-height: 34px;
-  padding: 6px 10px;
-  border-radius: var(--radius-md);
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-  text-align: left;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .modelRow:hover {
-    background: var(--color-hover);
-  }
-}
-
-.modelOff {
-  color: var(--color-text-3);
-}
-
-.modelBox {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 4px;
-  box-shadow: 0 0 0 1px var(--color-line-strong);
-  color: var(--color-on-accent);
-}
-
-.modelBoxOn {
-  background: var(--color-accent);
-  box-shadow: none;
-}
-
-.modelName {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kpis {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-}
-
-.kpi {
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--color-surface-sub);
-}
-
-.kpi small {
-  display: block;
-  font-size: var(--fs-xs);
-  color: var(--color-text-3);
-}
-
-.kpi b {
-  display: block;
-  margin-top: 2px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xl);
-  font-weight: 620;
-  letter-spacing: -0.02em;
-}
-
-.kpi span {
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
 .procLink {
   padding: 0;
   font: inherit;
   color: inherit;
   text-align: left;
-}
-
-.compactBody {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-}
-
-.compactChips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.compactChip {
-  padding: 4px 10px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
-  transition:
-    background 0.12s var(--ease),
-    color 0.12s var(--ease);
-}
-
-.compactChipOn {
-  background: var(--color-accent-soft);
-  font-weight: 500;
-  color: var(--color-accent);
-}
-
-.compactChip:disabled {
-  opacity: 0.5;
-}
-
-.compactForm {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.compactHint {
-  margin: 0;
-  font-size: var(--fs-xs);
-  line-height: 1.45;
-  color: var(--color-text-3);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .compactChip:not(:disabled):not(.compactChipOn):hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -575,10 +417,6 @@
 
   .sub .content {
     display: block;
-  }
-
-  .kpis {
-    grid-template-columns: 1fr;
   }
 
   .row {
