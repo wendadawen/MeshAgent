@@ -78,6 +78,7 @@ impl SessionManager {
             parent_id: None,
             worktree_branch: None,
             roster_row_id: None,
+            roster: mesh_protocol::SessionRoster::default(),
             archived: false,
             context_used: None,
             context_limit: 0,

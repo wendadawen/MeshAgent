@@ -17,6 +17,7 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         parent_id: None,
         worktree_branch: None,
         roster_row_id: None,
+        roster: mesh_protocol::SessionRoster::default(),
         archived,
         context_used: Some(12),
         context_limit: 0,
@@ -182,6 +183,27 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     };
     store.save_external_mcp(&mcp).await?;
     assert_eq!(store.list_external_mcps().await?, vec![mcp]);
+    assert!(store.delete_external_mcp("browser").await?);
+    assert!(store.list_external_mcps().await?.is_empty());
+
+    let mut with_roster = sample_session("s-roster", "编组会话", "/tmp", 10, false);
+    with_roster.roster.rows.push(mesh_protocol::RosterRow {
+        id: "r1".into(),
+        provider: ProviderKind::Codex,
+        model: "gpt-5".into(),
+        effort: Some("high".into()),
+        fast: false,
+        thinking: true,
+        permission: Some(PermissionMode::Auto),
+        count: 3,
+    });
+    with_roster.roster.silent_wake_minutes = 8;
+    store.save_session(&with_roster).await?;
+    let loaded = store
+        .get_session("s-roster")
+        .await?
+        .ok_or_else(|| StoreError::NotFound("s-roster".into()))?;
+    assert_eq!(loaded.roster, with_roster.roster);
 
     let dir = std::env::temp_dir().join(format!("mesh-sqlite-{}", uuid::Uuid::new_v4()));
     let opened = SqliteStore::open(&dir).await?;

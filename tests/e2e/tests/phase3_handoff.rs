@@ -31,6 +31,7 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
                 cwd: None,
                 title: Some("中途切 Agent 会话".into()),
                 permission: None,
+                roster: None,
                 idempotency_key: None,
             },
         )

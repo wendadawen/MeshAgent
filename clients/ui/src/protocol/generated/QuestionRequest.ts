@@ -4,4 +4,8 @@ import type { QuestionOption } from "./QuestionOption";
 /**
  * Agent 发起的待回答提问请求。
  */
-export type QuestionRequest = { id: string, session_id: string, prompt: string, options: Array<QuestionOption>, created_at: number, };
+export type QuestionRequest = { id: string, session_id: string, prompt: string, options: Array<QuestionOption>, 
+/**
+ * 子会话提问先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
+ */
+awaiting_parent: boolean, created_at: number, };

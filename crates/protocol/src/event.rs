@@ -33,9 +33,11 @@ pub enum HubScope {
     Settings,
     /// 厂商 CLI 可用状态或模型清单发生变化。
     Providers,
+    /// Hub 通用外部 MCP 清单发生变化。
+    Mcps,
 }
 
-/// 回合类型：明确区分普通对话与手动上下文压缩，前端不再用启发式猜测。
+/// 回合类型：明确区分普通对话、手动上下文压缩与系统唤醒回合，前端不再用启发式猜测。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnKind {
@@ -44,6 +46,8 @@ pub enum TurnKind {
     Chat,
     /// 上下文压缩回合（`/compact`）。
     Compact,
+    /// Hub 自动唤醒父会话（子会话完成、失败、需审批或无输出超时）。
+    System,
 }
 
 /// 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
@@ -102,6 +106,8 @@ pub enum Event {
         #[serde(default)]
         resolved_by: DecisionActor,
     },
+    /// 子会话审批或提问由父会话上报给人（或超时自动升级），立即进入全局「待处理」。
+    RequestEscalated { request_id: String },
     /// 会话上下文已清空（`/clear`），客户端以此为新视图起点，SQLite 原文历史仍完整保留。
     SessionCleared,
     /// 会话中途切换了执行 Agent（在时间线留下清晰切换注记，同时记录交接文件路径）。

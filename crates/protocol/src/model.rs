@@ -160,9 +160,12 @@ pub struct Session {
     /// 子会话对应的隔离 Git worktree 分支名（如有）。
     #[serde(default)]
     pub worktree_branch: Option<String>,
-    /// 子会话来自父会话编组中的哪一行（预留给第 4 期）。
+    /// 子会话来自父会话编组中的哪一行。
     #[serde(default)]
     pub roster_row_id: Option<String>,
+    /// 本会话的子会话编组配置（子会话始终为空）。
+    #[serde(default)]
+    pub roster: SessionRoster,
     pub archived: bool,
     /// 当前上下文已使用 token 数（若厂商上报）。
     #[ts(type = "number | null")]
@@ -246,6 +249,9 @@ pub struct ApprovalRequest {
     pub tool_name: String,
     pub summary: String,
     pub detail: Option<String>,
+    /// 子会话请求先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
+    #[serde(default)]
+    pub awaiting_parent: bool,
     #[ts(type = "number")]
     pub created_at: i64,
 }
@@ -264,6 +270,9 @@ pub struct QuestionRequest {
     pub session_id: String,
     pub prompt: String,
     pub options: Vec<QuestionOption>,
+    /// 子会话提问先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
+    #[serde(default)]
+    pub awaiting_parent: bool,
     #[ts(type = "number")]
     pub created_at: i64,
 }
@@ -455,6 +464,57 @@ pub struct ProviderQuota {
     pub logged_in: bool,
     pub plan_label: Option<String>,
     pub buckets: Vec<QuotaBucket>,
+}
+
+/// 默认子会话无输出唤醒父会话时长（分钟）。
+pub const DEFAULT_SILENT_WAKE_MINUTES: u32 = 5;
+
+fn default_silent_wake_minutes() -> u32 {
+    DEFAULT_SILENT_WAKE_MINUTES
+}
+
+/// 子会话编组中的单行并发模板（不含角色说明，并发上限 1–8）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RosterRow {
+    pub id: String,
+    pub provider: ProviderKind,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+    #[serde(default)]
+    pub thinking: bool,
+    /// 可选权限覆盖；为空表示继承父会话权限模式。
+    #[serde(default)]
+    pub permission: Option<PermissionMode>,
+    /// 该行允许同时运行的最大子会话并发数（1–8）。
+    pub count: u8,
+}
+
+/// 会话级子会话编组配置（`rows` 为空表示不启用子会话调度）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionRoster {
+    #[serde(default)]
+    pub rows: Vec<RosterRow>,
+    /// 子会话无输出多少分钟后唤醒父会话（0 表示关闭看门狗，默认 5 分钟）。
+    #[serde(default = "default_silent_wake_minutes")]
+    pub silent_wake_minutes: u32,
+}
+
+impl Default for SessionRoster {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            silent_wake_minutes: DEFAULT_SILENT_WAKE_MINUTES,
+        }
+    }
+}
+
+impl SessionRoster {
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
 }
 
 /// 用户挂载的外部 MCP 服务配置（所有会话通用，如浏览器控制等外围工具）。

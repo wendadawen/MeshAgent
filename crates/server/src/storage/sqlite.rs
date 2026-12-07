@@ -66,6 +66,18 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        // 幂等补齐第 4 期新增列，平滑兼容旧版 mesh.db。
+        let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+            sqlx::query_as("PRAGMA table_info(sessions)")
+                .fetch_all(&pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        if !cols.iter().any(|c| c.1 == "roster_json") {
+            sqlx::query("ALTER TABLE sessions ADD COLUMN roster_json TEXT")
+                .execute(&pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
         Ok(Self { pool })
     }
 }
@@ -119,6 +131,10 @@ impl Store for SqliteStore {
         let fast: i64 = if session.fast { 1 } else { 0 };
         let thinking: i64 = if session.thinking { 1 } else { 0 };
         let cwd = session.cwd.as_deref().unwrap_or("");
+        let roster_json = (!session.roster.is_empty())
+            .then(|| serde_json::to_string(&session.roster))
+            .transpose()
+            .map_err(codec_err)?;
         sqlx::query(UPSERT_SESSION_SQL)
             .bind(&session.id)
             .bind(&session.title)
@@ -134,6 +150,7 @@ impl Store for SqliteStore {
             .bind(&session.parent_id)
             .bind(&session.worktree_branch)
             .bind(&session.roster_row_id)
+            .bind(roster_json)
             .bind(archived)
             .bind(opt_i64(session.context_used, "context_used")?)
             .bind(as_i64(session.context_limit, "context_limit")?)
@@ -406,6 +423,15 @@ impl Store for SqliteStore {
         .await
         .map_err(query_err)?;
         Ok(())
+    }
+
+    async fn delete_external_mcp(&self, name: &str) -> Result<bool, StoreError> {
+        let res = sqlx::query("DELETE FROM external_mcps WHERE name = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(query_err)?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

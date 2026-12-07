@@ -8,9 +8,10 @@ use ts_rs::TS;
 use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings, ImageAttachment, LinkInfo,
-    LinkLevel, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionRequest,
-    QueuedMessage, ServerInfo, Session, SessionProcessInfo, SessionStats,
+    ApprovalDecision, ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings,
+    ImageAttachment, LinkInfo, LinkLevel, PermissionMode, ProviderInfo, ProviderKind,
+    ProviderQuota, QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo,
+    SessionRoster, SessionStats,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -94,6 +95,10 @@ pub enum Command {
         cwd: Option<String>,
         title: Option<String>,
         permission: Option<PermissionMode>,
+        /// 可选的初始子会话编组配置。
+        #[serde(default)]
+        #[ts(optional)]
+        roster: Option<SessionRoster>,
         #[serde(default)]
         #[ts(optional)]
         idempotency_key: Option<String>,
@@ -170,6 +175,17 @@ pub enum Command {
         session_id: String,
         permission: PermissionMode,
     },
+    /// 更新顶层会话的子会话编组配置。
+    SetSessionRoster {
+        session_id: String,
+        roster: SessionRoster,
+    },
+    /// 列出 Hub 通用外部 MCP 配置。
+    ListExternalMcps,
+    /// 新增或更新外部 MCP 配置（仅管理级 Link 可操作）。
+    SaveExternalMcp { server: ExternalMcpServer },
+    /// 删除外部 MCP 配置（仅管理级 Link 可操作）。
+    DeleteExternalMcp { name: String },
     /// 修改会话标题。
     RenameSession { session_id: String, title: String },
     /// 归档或取消归档会话。
@@ -262,5 +278,8 @@ pub enum Reply {
     },
     Slept {
         count: u32,
+    },
+    ExternalMcps {
+        servers: Vec<ExternalMcpServer>,
     },
 }

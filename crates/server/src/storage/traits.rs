@@ -97,4 +97,5 @@ pub trait Store: Send + Sync {
     /// 外部 MCP 配置。
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError>;
     async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError>;
+    async fn delete_external_mcp(&self, name: &str) -> Result<bool, StoreError>;
 }

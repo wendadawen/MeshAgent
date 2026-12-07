@@ -2,6 +2,7 @@
 import type { ApprovalRequest } from "./ApprovalRequest";
 import type { DirEntryInfo } from "./DirEntryInfo";
 import type { EventEnvelope } from "./EventEnvelope";
+import type { ExternalMcpServer } from "./ExternalMcpServer";
 import type { HubSettings } from "./HubSettings";
 import type { LinkInfo } from "./LinkInfo";
 import type { ProviderInfo } from "./ProviderInfo";
@@ -24,4 +25,4 @@ has_more: boolean, queue: Array<QueuedMessage>, pending_approvals: Array<Approva
 /**
  * 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
  */
-stats?: SessionStats, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "slept", count: number, };
+stats?: SessionStats, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "slept", count: number, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, };

@@ -1,6 +1,6 @@
 //! SQLite 行映射、表结构与枚举编解码。
 
-use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session};
+use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session, SessionRoster};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::FromRow;
@@ -18,7 +18,7 @@ pub(super) const SCHEMA: &[&str] = &[
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
-        worktree_branch TEXT, roster_row_id TEXT)",
+        worktree_branch TEXT, roster_row_id TEXT, roster_json TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
@@ -34,20 +34,20 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, cwd, permission, \
-    status, external_id, parent_id, worktree_branch, roster_row_id, archived, \
+    status, external_id, parent_id, worktree_branch, roster_row_id, roster_json, archived, \
     context_used, context_limit, created_at, updated_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, cwd, \
-    permission, status, external_id, parent_id, worktree_branch, roster_row_id, \
+    permission, status, external_id, parent_id, worktree_branch, roster_row_id, roster_json, \
     archived, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, cwd = excluded.cwd, \
     permission = excluded.permission, status = excluded.status, \
     external_id = excluded.external_id, \
     parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
-    roster_row_id = excluded.roster_row_id, archived = excluded.archived, \
+    roster_row_id = excluded.roster_row_id, roster_json = excluded.roster_json, archived = excluded.archived, \
     context_used = excluded.context_used, context_limit = excluded.context_limit, \
     created_at = excluded.created_at, updated_at = excluded.updated_at";
 
@@ -67,6 +67,7 @@ pub(super) struct SessionRow {
     parent_id: Option<String>,
     worktree_branch: Option<String>,
     roster_row_id: Option<String>,
+    roster_json: Option<String>,
     archived: i64,
     context_used: Option<i64>,
     context_limit: i64,
@@ -115,6 +116,7 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::ApprovalResolved { .. } => "approval_resolved",
         Event::QuestionRequested { .. } => "question_requested",
         Event::QuestionResolved { .. } => "question_resolved",
+        Event::RequestEscalated { .. } => "request_escalated",
         Event::SessionCleared => "session_cleared",
         Event::AgentSwitched { .. } => "agent_switched",
         Event::ContextUpdated { .. } => "context_updated",
@@ -163,6 +165,10 @@ pub(super) fn like_pattern(query: &str) -> String {
 impl SessionRow {
     pub(super) fn into_session(self) -> Result<Session, StoreError> {
         let cwd = (!self.cwd.trim().is_empty()).then_some(self.cwd);
+        let roster: SessionRoster = match self.roster_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).map_err(codec_err)?,
+            _ => SessionRoster::default(),
+        };
         Ok(Session {
             id: self.id,
             title: self.title,
@@ -178,6 +184,7 @@ impl SessionRow {
             parent_id: self.parent_id,
             worktree_branch: self.worktree_branch,
             roster_row_id: self.roster_row_id,
+            roster,
             archived: self.archived != 0,
             context_used: opt_u64(self.context_used, "context_used")?,
             context_limit: as_u64(self.context_limit, "context_limit")?,
