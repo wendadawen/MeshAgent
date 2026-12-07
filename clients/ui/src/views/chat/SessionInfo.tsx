@@ -8,6 +8,7 @@ import { MenuSep } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
 import {
   duration,
+  formatUsd,
   fullTime,
   memorySize,
   modelLabel,
@@ -106,7 +107,7 @@ export function SessionInfo(props: { session: Session }) {
       {hasUsage && totalCacheWrite > 0 ? (
         <Row label="缓存写入">{tokens(totalCacheWrite)}</Row>
       ) : null}
-      <Row label="费用">—</Row>
+      <Row label="费用">{formatUsd(timeline.totalUsage.cost_usd_micros)}</Row>
       <Row label="回合" title={fullTime(session.created_at)}>
         {timeline.turnCount} 轮 · 创建于 {relAgo(session.created_at, now)}
       </Row>

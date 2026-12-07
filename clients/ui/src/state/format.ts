@@ -100,23 +100,47 @@ export function tokens(n: number): string {
   return n >= 1e6 ? `${(n / 1e6).toFixed(2).replace(/\.?0+$/, "")}M` : `${(n / 1000).toFixed(1)}k`;
 }
 
+/** 将微美元（1_000_000 = $1.00）格式化为可读费用；未上报或为 0 返回 "—"。 */
+export function formatUsd(micros: number | null | undefined): string {
+  if (!micros || micros <= 0) return "—";
+  const usd = micros / 1_000_000;
+  if (usd < 0.01) return "<$0.01";
+  return `$${usd.toFixed(2)}`;
+}
+
+/** 距额度重置的友好倒计时（如「2 小时 20 分后重置」「5 天 18 小时后重置」）。 */
+export function formatResetIn(resetsAt: number | null, now: number): string | null {
+  if (resetsAt === null || !Number.isFinite(resetsAt)) return null;
+  const diffMs = resetsAt - now;
+  if (diffMs <= 60_000) return "即将重置";
+  const totalMins = Math.floor(diffMs / 60_000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
+  if (hours > 0) return mins > 0 ? `${hours} 小时 ${mins} 分后重置` : `${hours} 小时后重置`;
+  return `${mins} 分钟后重置`;
+}
+
 /** 上下文上限「256k / 1M」 */
 export function limit(n: number): string {
   return n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : `${Math.round(n / 1000)}k`;
 }
 
 export function homePath(path: string): string {
-  return path.replace(/^\/Users\/[^/]+/, "~");
+  const norm = path.replace(/\\/g, "/");
+  return norm.replace(/^\/(?:Users|home)\/[^/]+/, "~").replace(/^[A-Za-z]:\/Users\/[^/]+/, "~");
 }
 
 /** 长路径只留末尾 n 段：「…/sessions/abc/workspace」 */
 export function tailPath(path: string, n = 2): string {
-  const seg = homePath(path).split("/");
-  return seg.length > n + 1 ? `…/${seg.slice(-n).join("/")}` : homePath(path);
+  const norm = homePath(path);
+  const seg = norm.split("/");
+  return seg.length > n + 1 ? `…/${seg.slice(-n).join("/")}` : norm;
 }
 
 export function baseName(path: string): string {
-  const parts = path.replace(/\/+$/, "").split("/");
+  const parts = path.replace(/[/\\]+$/, "").split(/[/\\]/);
   return parts[parts.length - 1] || path;
 }
 
