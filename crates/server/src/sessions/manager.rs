@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, Event, EventEnvelope, ImageAttachment,
-    ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStats, SessionStatus,
+    ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStats,
 };
 use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -58,6 +58,7 @@ impl SessionManager {
             publish_lock: Arc::new(Mutex::new(())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             auto_compact: Arc::new(RwLock::new(BTreeMap::new())),
+            extra_mcps: Arc::new(RwLock::new(None)),
             data_dir,
         };
         let lives = Arc::new(Mutex::new(HashMap::new()));
@@ -402,46 +403,8 @@ impl SessionManager {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), SessionError> {
-        let live = self.live_for(session_id).await?;
-        live.touch().await;
-        let _action = live.action.lock().await;
-        let driver = {
-            let state = live.inner.lock().await;
-            if !state.pending.iter().any(|item| item.id == approval_id) {
-                return Err(SessionError::NotFound(format!("审批不存在: {approval_id}")));
-            }
-            state.driver.clone()
-        };
-        let Some(driver) = driver else {
-            return Err(SessionError::Provider("会话驱动未就绪".into()));
-        };
-        driver
-            .respond_approval(approval_id, decision)
+        self.respond_approval_as(session_id, approval_id, decision, DecisionActor::Human)
             .await
-            .map_err(provider_err)?;
-        let session = {
-            let mut state = live.inner.lock().await;
-            state.pending.retain(|item| item.id != approval_id);
-            state.flush_wait_if_clear();
-            if state.pending.is_empty() && state.pending_questions.is_empty() {
-                state.session.status = SessionStatus::Running;
-            }
-            state.session.updated_at = now_ms();
-            state.session.clone()
-        };
-        engine::persist(&self.engine, &session).await?;
-        let sid = session.id.clone();
-        engine::publish(
-            &self.engine,
-            Some(&sid),
-            Event::ApprovalResolved {
-                approval_id: approval_id.to_owned(),
-                decision,
-                resolved_by: DecisionActor::Human,
-            },
-        )
-        .await?;
-        engine::publish_session(&self.engine, &session).await
     }
 
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。

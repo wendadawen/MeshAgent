@@ -3,12 +3,13 @@
 //! 内部严格三层单向无环：
 //! - 底座：`storage`、`workspace`（互不依赖）；
 //! - 核心：`sessions`（仅依赖 `storage` 与 `providers` 抽象接口）；
-//! - 上层：`gateway`（与未来 `team` 互不调用，仅向下组装）。
+//! - 上层：`gateway` 与 `team`（互不调用，仅向下组装）。
 
 pub mod gateway;
 pub mod logging;
 pub mod sessions;
 pub mod storage;
+pub mod team;
 pub mod workspace;
 
 use std::path::PathBuf;
@@ -22,8 +23,10 @@ use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 
 use crate::gateway::GatewayConfig;
+use crate::sessions::SessionManager;
 use crate::storage::SqliteStore;
-use crate::workspace::LocalFileSystem;
+use crate::team::TeamCoordinator;
+use crate::workspace::{LocalFileSystem, LocalGitOps};
 
 /// 服务端启动与运行错误。
 #[derive(Debug, Error)]
@@ -56,6 +59,7 @@ pub struct ServerHandle {
     pub pub_key: String,
     pub info: ServerInfo,
     stop_request: Arc<Notify>,
+    team_stop: Option<Arc<Notify>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
     discovery_path: Option<PathBuf>,
@@ -70,6 +74,9 @@ impl ServerHandle {
 
     /// 通知后台服务停止，并安全清理属于本进程的服务发现文件。
     pub fn shutdown(mut self) {
+        if let Some(stop) = self.team_stop.take() {
+            stop.notify_waiters();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -80,6 +87,9 @@ impl ServerHandle {
 
     /// 异步等待监听关闭与全部常驻 Agent 子进程优雅回收（最多 4 秒）。
     pub async fn shutdown_async(mut self) {
+        if let Some(stop) = self.team_stop.take() {
+            stop.notify_waiters();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -100,6 +110,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             .map_err(|err| ServerError::Storage(err.to_string()))?,
     );
     let fs = Arc::new(LocalFileSystem::new());
+    let git = Arc::new(LocalGitOps::new());
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(CursorDriver::new()));
     providers.register(Arc::new(CodexDriver::new()));
@@ -109,8 +120,17 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         providers.register(Arc::new(MockDriver::new()));
     }
     let providers = Arc::new(providers);
+    let sessions = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn storage::Store>,
+        Arc::clone(&providers),
+        config.data_dir.clone(),
+    ));
+    let team = TeamCoordinator::start(Arc::clone(&sessions), git, config.data_dir.clone()).await?;
+    sessions
+        .set_extra_mcp_provider(team.extra_mcp_provider())
+        .await;
 
-    gateway::serve(
+    let mut handle = gateway::serve(
         GatewayConfig {
             bind_addr: config.bind_addr,
             data_dir: config.data_dir,
@@ -119,6 +139,9 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         store,
         fs,
         providers,
+        sessions,
     )
-    .await
+    .await?;
+    handle.team_stop = Some(team.shutdown_handle());
+    Ok(handle)
 }

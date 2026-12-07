@@ -16,6 +16,7 @@ fn mock_params(
         cwd,
         title,
         permission,
+        roster: None,
     }
 }
 

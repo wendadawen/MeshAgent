@@ -201,17 +201,22 @@ impl MobileNotifier {
         };
         let set = pending.entry(hub_id.to_owned()).or_default();
         match event {
-            Event::ApprovalRequested { request } => {
+            Event::ApprovalRequested { request } if !request.awaiting_parent => {
                 set.insert(format!("a:{}", request.id));
             }
             Event::ApprovalResolved { approval_id, .. } => {
                 set.remove(&format!("a:{approval_id}"));
+                set.remove(&format!("e:{approval_id}"));
             }
-            Event::QuestionRequested { request } => {
+            Event::QuestionRequested { request } if !request.awaiting_parent => {
                 set.insert(format!("q:{}", request.id));
             }
             Event::QuestionResolved { question_id, .. } => {
                 set.remove(&format!("q:{question_id}"));
+                set.remove(&format!("e:{question_id}"));
+            }
+            Event::RequestEscalated { request_id } => {
+                set.insert(format!("e:{request_id}"));
             }
             _ => {}
         }
@@ -267,7 +272,7 @@ impl MobileNotifier {
                     None => "执行出错".to_owned(),
                 })
             }
-            Event::ApprovalRequested { request } if prefs.approval => {
+            Event::ApprovalRequested { request } if prefs.approval && !request.awaiting_parent => {
                 let tool = request.tool_name.trim();
                 Some(if tool.is_empty() {
                     "等待审批".to_owned()
@@ -275,7 +280,12 @@ impl MobileNotifier {
                     format!("等待审批：{tool}")
                 })
             }
-            Event::QuestionRequested { .. } if prefs.approval => Some("等待回答".to_owned()),
+            Event::QuestionRequested { request } if prefs.approval && !request.awaiting_parent => {
+                Some("等待回答".to_owned())
+            }
+            Event::RequestEscalated { .. } if prefs.approval => {
+                Some("子会话请求已上报，需人工处理".to_owned())
+            }
             _ => None,
         }
     }

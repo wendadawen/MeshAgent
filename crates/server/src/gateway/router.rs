@@ -198,7 +198,7 @@ pub(crate) async fn dispatch(
             cwd,
             title,
             permission,
-            roster: _,
+            roster,
             idempotency_key,
         } => {
             let idem_key = idempotency_key
@@ -228,6 +228,7 @@ pub(crate) async fn dispatch(
                     cwd,
                     title,
                     permission,
+                    roster,
                 })
                 .await
             {
@@ -431,10 +432,12 @@ pub(crate) async fn dispatch(
         Command::SleepIdleSessions => ok(Reply::Slept {
             count: state.sessions.sleep_idle_sessions().await,
         }),
-        Command::SetSessionRoster { .. } => fail(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "子会话编组引擎正在初始化",
-        )),
+        Command::SetSessionRoster { session_id, roster } => {
+            match state.sessions.set_session_roster(&session_id, roster).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
         Command::ListExternalMcps => match state.store.list_external_mcps().await {
             Ok(servers) => ok(Reply::ExternalMcps { servers }),
             Err(error) => fail(error),
@@ -446,9 +449,22 @@ pub(crate) async fn dispatch(
                     "外部 MCP 名称与命令不能为空",
                 ));
             }
-            if let Err(error) = state.store.save_external_mcp(&server).await {
+            if server.name.trim() == "mesh_team" {
+                return fail(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "mesh_team 为内置总控 MCP 保留名称，请更换其它名称",
+                ));
+            }
+            let normalized = mesh_protocol::ExternalMcpServer {
+                name: server.name.trim().to_owned(),
+                command: server.command.trim().to_owned(),
+                args: server.args,
+                env: server.env,
+            };
+            if let Err(error) = state.store.save_external_mcp(&normalized).await {
                 return fail(error);
             }
+            state.sessions.mark_all_mcp_dirty().await;
             notify_hub(state, HubScope::Mcps).await;
             match state.store.list_external_mcps().await {
                 Ok(servers) => ok(Reply::ExternalMcps { servers }),
@@ -459,6 +475,7 @@ pub(crate) async fn dispatch(
             if let Err(error) = state.store.delete_external_mcp(name.trim()).await {
                 return fail(error);
             }
+            state.sessions.mark_all_mcp_dirty().await;
             notify_hub(state, HubScope::Mcps).await;
             match state.store.list_external_mcps().await {
                 Ok(servers) => ok(Reply::ExternalMcps { servers }),

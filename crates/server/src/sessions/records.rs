@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use mesh_protocol::{Event, PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus};
+use mesh_protocol::{
+    DecisionActor, PermissionMode, ProviderInfo, ProviderKind, Session, SessionRoster,
+    SessionStatus,
+};
 use mesh_providers::ProviderRegistry;
 use uuid::Uuid;
 
@@ -23,6 +26,7 @@ pub struct CreateParams {
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub permission: Option<PermissionMode>,
+    pub roster: Option<SessionRoster>,
 }
 
 impl SessionManager {
@@ -62,6 +66,16 @@ impl SessionManager {
             .title
             .map(|value| value.trim().to_owned())
             .unwrap_or_default();
+        let roster = match params.roster {
+            Some(r) => {
+                crate::sessions::orchestration::validate_and_normalize_roster(
+                    &self.engine.providers,
+                    r,
+                )
+                .await?
+            }
+            None => SessionRoster::default(),
+        };
         let now = now_ms();
         let session = Session {
             id: Uuid::new_v4().to_string(),
@@ -78,7 +92,7 @@ impl SessionManager {
             parent_id: None,
             worktree_branch: None,
             roster_row_id: None,
-            roster: mesh_protocol::SessionRoster::default(),
+            roster,
             archived: false,
             context_used: None,
             context_limit: 0,
@@ -173,56 +187,8 @@ impl SessionManager {
         question_id: &str,
         answer: &str,
     ) -> Result<(), SessionError> {
-        let answer = answer.trim();
-        if answer.is_empty() {
-            return Err(SessionError::InvalidInput("回答不能为空".into()));
-        }
-        let live = self.live_for(session_id).await?;
-        live.touch().await;
-        let _action = live.action.lock().await;
-        let driver = {
-            let state = live.inner.lock().await;
-            if !state
-                .pending_questions
-                .iter()
-                .any(|item| item.id == question_id)
-            {
-                return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
-            }
-            state.driver.clone()
-        };
-        let Some(driver) = driver else {
-            return Err(SessionError::Provider("会话驱动未就绪".into()));
-        };
-        driver
-            .respond_question(question_id, answer)
+        self.respond_question_as(session_id, question_id, answer, DecisionActor::Human)
             .await
-            .map_err(|err| SessionError::Provider(err.to_string()))?;
-        let session = {
-            let mut state = live.inner.lock().await;
-            state
-                .pending_questions
-                .retain(|item| item.id != question_id);
-            state.flush_wait_if_clear();
-            if state.pending.is_empty() && state.pending_questions.is_empty() {
-                state.session.status = SessionStatus::Running;
-            }
-            state.session.updated_at = now_ms();
-            state.session.clone()
-        };
-        engine::persist(&self.engine, &session).await?;
-        let sid = session.id.clone();
-        engine::publish(
-            &self.engine,
-            Some(&sid),
-            Event::QuestionResolved {
-                question_id: question_id.to_owned(),
-                answer: answer.to_owned(),
-                resolved_by: mesh_protocol::DecisionActor::Human,
-            },
-        )
-        .await?;
-        engine::publish_session(&self.engine, &session).await
     }
 
     pub async fn set_model(

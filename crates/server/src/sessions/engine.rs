@@ -5,12 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session};
+use mesh_protocol::{Event, EventEnvelope, ExternalMcpServer, ProviderKind, Session};
 use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
 use crate::storage::{Store, StoreError};
+
+/// 会话级动态额外 MCP 提供器（由装配层注入，用于给编组非空的父会话挂载总控 MCP，避免 `sessions` 反向依赖 `team`）。
+pub type ExtraMcpProvider = Arc<dyn Fn(&Session) -> Vec<ExternalMcpServer> + Send + Sync>;
 
 /// 会话引擎在各子模块之间传递的只读依赖。
 #[derive(Clone)]
@@ -24,6 +27,8 @@ pub(super) struct Engine {
     pub shutting_down: Arc<AtomicBool>,
     /// 各厂商自动压缩策略（由网关设置层注入，避免会话层硬编码存储键）。
     pub auto_compact: Arc<RwLock<BTreeMap<ProviderKind, String>>>,
+    /// 可选的会话级额外 MCP 提供器（如父会话内置总控 MCP）。
+    pub extra_mcps: Arc<RwLock<Option<ExtraMcpProvider>>>,
     pub data_dir: PathBuf,
 }
 

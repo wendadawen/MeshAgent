@@ -179,6 +179,7 @@ pub async fn serve(
     store: Arc<dyn Store>,
     fs: Arc<dyn FileSystem>,
     providers: Arc<ProviderRegistry>,
+    sessions: Arc<SessionManager>,
 ) -> Result<ServerHandle, ServerError> {
     let GatewayConfig {
         bind_addr,
@@ -239,11 +240,6 @@ pub async fn serve(
     };
     discovery.write(&current.name).await?;
 
-    let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store),
-        providers.clone(),
-        data_dir,
-    ));
     sessions.set_idle_minutes(current.idle_minutes);
     sessions
         .set_auto_compact(current.auto_compact.clone())
@@ -296,6 +292,7 @@ pub async fn serve(
         pub_key,
         info,
         stop_request,
+        team_stop: None,
         shutdown_tx: Some(shutdown_tx),
         done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),
