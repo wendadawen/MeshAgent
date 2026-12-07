@@ -39,7 +39,7 @@ function groupByDir(list: Session[]): Group[] {
   return [...named, ...groups.filter((g) => g.dir === null)];
 }
 
-export function SessionList(props: { query: string }) {
+export function SessionList(props: { query: string; narrow: boolean }) {
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const unread = useMesh((s) => s.unread);
@@ -57,7 +57,7 @@ export function SessionList(props: { query: string }) {
     const kids = flat ? [] : kidsOf(s.id);
     const open = !kidsClosed[s.id];
     const rowProps = {
-      active: s.id === activeId,
+      active: !props.narrow && s.id === activeId,
       unread: Boolean(unread[s.id]),
       pinned: pinned.includes(s.id),
       runStartedAt: runStartedAt[s.id] ?? null,

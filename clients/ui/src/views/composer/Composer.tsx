@@ -9,7 +9,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
-import { Icon, VendorGlyph } from "../../components/Icon";
+import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import {
@@ -246,7 +246,7 @@ export function Composer(props: { session: Session }) {
               className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
               onClick={() => setModelOpen((v) => !v)}
             >
-              <VendorGlyph kind={session.provider} size={13} />
+              <VendorMark kind={session.provider} size="mark" />
               <span className={styles.chipLabel}>
                 {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
               </span>
