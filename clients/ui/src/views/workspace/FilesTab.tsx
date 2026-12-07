@@ -1,6 +1,6 @@
 // 工作区「文件」标签页：目录树浏览、文件名/内容检索、行号预览及点击行号引用插入主输入框。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { reportError } from "../../state/errors";
@@ -28,17 +28,28 @@ export function FilesTab(props: { session: Session }) {
   const [preview, setPreview] = useState<FileContent | null>(null);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
+  const mountedRef = useRef(true);
+  const fileReqRef = useRef(0);
+  const searchReqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadDir = useCallback(
     async (rel: string) => {
       setLoadingDir(rel);
       try {
         const res = await listWorkspaceFiles(session.id, rel || null);
+        if (!mountedRef.current) return;
         setTree((prev) => ({ ...prev, [rel]: res.entries }));
       } catch (err) {
-        reportError(err);
+        if (mountedRef.current) reportError(err);
       } finally {
-        setLoadingDir((cur) => (cur === rel ? null : cur));
+        if (mountedRef.current) setLoadingDir((cur) => (cur === rel ? null : cur));
       }
     },
     [session.id],
@@ -63,21 +74,24 @@ export function FilesTab(props: { session: Session }) {
   };
 
   const openFile = async (path: string, line: number | null = null) => {
+    const seq = (fileReqRef.current += 1);
     setLoadingFile(true);
     setHighlightLine(line);
     try {
       const file = await readWorkspaceFile(session.id, path);
+      if (!mountedRef.current || fileReqRef.current !== seq) return;
       setPreview(file);
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && fileReqRef.current === seq) reportError(err);
     } finally {
-      setLoadingFile(false);
+      if (mountedRef.current && fileReqRef.current === seq) setLoadingFile(false);
     }
   };
 
   const runSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const q = query.trim();
+    const seq = (searchReqRef.current += 1);
     if (!q) {
       setMatches(null);
       return;
@@ -85,11 +99,12 @@ export function FilesTab(props: { session: Session }) {
     setSearching(true);
     try {
       const list = await searchWorkspaceFiles(session.id, q, contentMode);
+      if (!mountedRef.current || searchReqRef.current !== seq) return;
       setMatches(list);
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && searchReqRef.current === seq) reportError(err);
     } finally {
-      setSearching(false);
+      if (mountedRef.current && searchReqRef.current === seq) setSearching(false);
     }
   };
 

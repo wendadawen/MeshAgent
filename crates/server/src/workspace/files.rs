@@ -194,8 +194,23 @@ impl FileSystem for LocalFileSystem {
                 continue;
             }
             let child = entry.path();
-            let Ok(child_meta) = tokio::fs::metadata(&child).await else {
+            let Ok(sym_meta) = tokio::fs::symlink_metadata(&child).await else {
                 continue;
+            };
+            let child_meta = if sym_meta.file_type().is_symlink() {
+                // 符号链接仅在解析目标仍位于工作区根内时才暴露元数据，防止探测宿主机外部文件。
+                let Ok(real) = tokio::fs::canonicalize(&child).await else {
+                    continue;
+                };
+                if !real.starts_with(&canon_root) {
+                    continue;
+                }
+                let Ok(meta) = tokio::fs::metadata(&real).await else {
+                    continue;
+                };
+                meta
+            } else {
+                sym_meta
             };
             let rel = child
                 .strip_prefix(&canon_root)

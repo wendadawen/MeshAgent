@@ -228,12 +228,12 @@ export const VENDOR_GLYPHS: Record<ProviderKind, ReactNode> = {
       <path d="M7.6 14.2h8.8" />
     </>
   ),
-  codex: <path d="M7.2 7.5L2.6 12l4.6 4.5M16.8 7.5L21.4 12l-4.6 4.5M13.6 5.2l-3.2 13.6" />,
+  codex: <path d="M6.4 7.8L2.2 12l4.2 4.2M17.6 7.8L21.8 12l-4.2 4.2M13.5 5.2l-3 13.6" />,
   claude: <path d="M12 3.2v17.6M4.4 7.6l15.2 8.8M4.4 16.4l15.2-8.8" />,
   mock: (
     <>
-      <circle cx="12" cy="12" r="8" />
-      <path d="M8.6 12h6.8M12 8.6v6.8" />
+      <circle cx="12" cy="12" r="8.4" />
+      <path d="M9 12h6M12 9v6" />
     </>
   ),
 };

@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
+import { Markdown } from "../src/components/Markdown";
 import { startConnection } from "../src/state/connection";
 import { openSideSession, promoteSideSession } from "../src/state/side";
 import { useMesh } from "../src/state/store";
@@ -94,5 +95,23 @@ describe("第 5 期工作区与第 6 期 /side 旁路对话", () => {
     const ok = await promoteSideSession(main.id, side!.id);
     expect(ok).toBe(true);
     await findByText(side!.title);
+  });
+
+  it("Markdown 对抗边界：Shell $$、嵌套 4 反引号围栏、引用块单行 $$、邻接公式与孤立 PUA", () => {
+    const sample = [
+      "当前 PID 是 $$，子进程是 $$；请用 ``` 包裹代码，公式 \\(a\\)$b$。",
+      "````markdown\n```text\n演示 \\(a + b\\) 原文\n```\n````",
+      "> 推导：\n> $$x = 1$$\n> 完毕",
+      '前文 \uE200 重要结论保留，见 \uE200entity\uE202["code","`foo`"]\uE201 文档。',
+    ].join("\n\n");
+    const { container } = render(<Markdown text={sample} />);
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(container.textContent).toContain("当前 PID 是 $$，子进程是 $$");
+    expect(container.querySelector("pre code")?.textContent).toContain("演示 \\(a + b\\) 原文");
+    expect(container.querySelectorAll("blockquote")).toHaveLength(1);
+    expect(container.querySelector("blockquote .katex-display")).not.toBeNull();
+    expect(container.textContent).toContain("重要结论保留");
+    expect(container.textContent).toContain("foo");
+    expect(container.textContent).not.toContain('"]');
   });
 });

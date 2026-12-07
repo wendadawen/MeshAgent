@@ -531,7 +531,7 @@ pub(super) fn normalize_model_params(
     (norm_effort, norm_fast, norm_thinking)
 }
 
-/// 禁止任意会话将工作目录指向 MeshAgent 内部数据目录或其子目录（防止直接操作库与密钥文件）。
+/// 禁止任意会话将工作目录指向或包含 MeshAgent 内部数据目录（防止直接读取库与密钥文件）。
 async fn is_inside_data_dir(cwd: &std::path::Path, data_dir: &std::path::Path) -> bool {
     let norm_cwd = tokio::fs::canonicalize(cwd)
         .await
@@ -539,5 +539,5 @@ async fn is_inside_data_dir(cwd: &std::path::Path, data_dir: &std::path::Path) -
     let norm_data = tokio::fs::canonicalize(data_dir)
         .await
         .unwrap_or_else(|_| data_dir.components().collect());
-    norm_cwd.starts_with(&norm_data)
+    norm_cwd.starts_with(&norm_data) || norm_data.starts_with(&norm_cwd)
 }

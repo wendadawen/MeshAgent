@@ -122,6 +122,10 @@ pub(crate) async fn session_usage_ranking(
         .into_iter()
         .filter_map(|(sid, acc)| {
             let s = session_map.get(&sid)?;
+            // 仅统计未归档顶层/子会话，避免点击隐藏旁路或已归档会话造成界面语义错乱。
+            if s.archived || s.side_of.is_some() {
+                return None;
+            }
             Some(SessionUsageRank {
                 session_id: sid,
                 title: s.title.clone(),
@@ -139,7 +143,9 @@ pub(crate) async fn session_usage_ranking(
         b.cost_usd_micros
             .cmp(&a.cost_usd_micros)
             .then_with(|| {
-                (b.input_tokens + b.output_tokens).cmp(&(a.input_tokens + a.output_tokens))
+                b.input_tokens
+                    .saturating_add(b.output_tokens)
+                    .cmp(&a.input_tokens.saturating_add(a.output_tokens))
             })
             .then_with(|| b.turns.cmp(&a.turns))
     });

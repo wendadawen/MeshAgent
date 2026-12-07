@@ -70,7 +70,19 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::ListExternalMcps
         | Command::SaveExternalMcp { .. }
         | Command::DeleteExternalMcp { .. }
-        | Command::SleepIdleSessions => LinkLevel::Admin,
+        | Command::SleepIdleSessions
+        | Command::TerminalCreate { .. }
+        | Command::TerminalWrite { .. }
+        | Command::TerminalResize { .. }
+        | Command::TerminalClose { .. }
+        | Command::BgTaskStart { .. }
+        | Command::BgTaskStop { .. }
+        | Command::WebProxyFetch { .. }
+        | Command::WebCdpTargets { .. }
+        | Command::WebCdpAttach { .. }
+        | Command::WebCdpDetach { .. }
+        | Command::WebCdpInput { .. }
+        | Command::WebCdpNavigate { .. } => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SwitchSessionAgent { .. }
         | Command::SendMessage { .. }
@@ -109,21 +121,9 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::WorkspaceGitGraph { .. }
         | Command::WorkspaceGitCommit { .. }
         | Command::TerminalList { .. }
-        | Command::TerminalCreate { .. }
-        | Command::TerminalWrite { .. }
-        | Command::TerminalResize { .. }
-        | Command::TerminalClose { .. }
         | Command::TerminalSnapshot { .. }
         | Command::BgTaskList { .. }
-        | Command::BgTaskStart { .. }
-        | Command::BgTaskStop { .. }
         | Command::BgTaskLog { .. }
-        | Command::WebProxyFetch { .. }
-        | Command::WebCdpTargets { .. }
-        | Command::WebCdpAttach { .. }
-        | Command::WebCdpDetach { .. }
-        | Command::WebCdpInput { .. }
-        | Command::WebCdpNavigate { .. }
         | Command::SessionUsageRanking { .. }
         | Command::OpenSideSession { .. }
         | Command::PromoteSideSession { .. } => LinkLevel::Write,

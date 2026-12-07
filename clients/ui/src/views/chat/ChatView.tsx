@@ -70,7 +70,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
       />
       <div className={styles.stage}>
         <ChatScroll session={session} />
-        {sideOpen && !session.side_of ? (
+        {sideOpen && !session.side_of && !session.archived ? (
           <SideChatDrawer mainSession={session} narrow={props.narrow} />
         ) : null}
       </div>

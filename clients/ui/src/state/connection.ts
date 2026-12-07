@@ -246,6 +246,8 @@ function clearHubState() {
     timelines: {},
     drafts: {},
     panels: {},
+    sideOpen: {},
+    composerInsert: null,
     lastSeq: 0,
     lightbox: null,
     settingsPage: null,
@@ -497,10 +499,12 @@ async function refreshHub() {
       if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
       const sessions = sortSessions(reply.sessions);
       useMesh.setState((s) => {
-        const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
+        const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId && !x.side_of);
         return {
           sessions,
-          activeId: keepActive ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
+          activeId: keepActive
+            ? s.activeId
+            : (sessions.find((x) => !x.archived && !x.side_of)?.id ?? null),
         };
       });
     }),

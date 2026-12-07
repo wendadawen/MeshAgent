@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -14,15 +15,20 @@ use mesh_protocol::{
     CdpTargetInfo, Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction, WebProxyResponse,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::workspace::traits::WorkspaceError;
+use crate::workspace::web_http::{
+    HTTP_TIMEOUT, inject_base_tag, loopback_http_get, normalize_loopback_ws_url,
+    parse_loopback_http_url, validate_cdp_navigate_url,
+};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CDP_PER_SESSION: usize = 4;
+const MAX_CDP_GLOBAL: usize = 16;
+const MAX_CDP_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum CdpControl {
     Input(WebCdpInputEvent),
@@ -31,14 +37,16 @@ enum CdpControl {
 }
 
 struct CdpSessionHandle {
+    generation: u64,
     session_id: String,
-    ctrl_tx: mpsc::UnboundedSender<CdpControl>,
+    ctrl_tx: mpsc::Sender<CdpControl>,
 }
 
 /// 网页代理与 CDP 推流桥接管理器。
 #[derive(Clone)]
 pub struct WebPreviewManager {
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
+    next_gen: Arc<AtomicU64>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
 
@@ -46,6 +54,7 @@ impl WebPreviewManager {
     pub fn new(ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
         Self {
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
+            next_gen: Arc::new(AtomicU64::new(1)),
             ephemeral_tx,
         }
     }
@@ -53,8 +62,13 @@ impl WebPreviewManager {
     /// 经 Hub 抓取本机 loopback HTTP 开发服务页面（手机与桌面端共用）。
     pub async fn proxy_fetch(&self, raw_url: &str) -> Result<WebProxyResponse, WorkspaceError> {
         let parsed = parse_loopback_http_url(raw_url)?;
-        let (status, content_type, body_bytes) =
-            loopback_http_get(&parsed.host, parsed.port, &parsed.path_and_query).await?;
+        let (status, content_type, body_bytes) = loopback_http_get(
+            &parsed.connect_host,
+            &parsed.display_host,
+            parsed.port,
+            &parsed.path_and_query,
+        )
+        .await?;
         let is_text = content_type.starts_with("text/")
             || content_type.contains("json")
             || content_type.contains("xml")
@@ -62,12 +76,12 @@ impl WebPreviewManager {
             || content_type.contains("svg");
         let final_url = format!(
             "http://{}:{}{}",
-            parsed.host, parsed.port, parsed.path_and_query
+            parsed.display_host, parsed.port, parsed.path_and_query
         );
         if is_text {
             let mut text = String::from_utf8_lossy(&body_bytes).into_owned();
             if content_type.contains("html") {
-                let base_href = format!("http://{}:{}/", parsed.host, parsed.port);
+                let base_href = format!("http://{}:{}/", parsed.display_host, parsed.port);
                 text = inject_base_tag(&text, &base_href);
             }
             Ok(WebProxyResponse {
@@ -93,7 +107,8 @@ impl WebPreviewManager {
         if port == 0 {
             return Err(WorkspaceError::InvalidPath("CDP 端口必须大于 0".into()));
         }
-        let (status, _, bytes) = loopback_http_get("127.0.0.1", port, "/json/list").await?;
+        let (status, _, bytes) =
+            loopback_http_get("127.0.0.1", "127.0.0.1", port, "/json/list").await?;
         if status >= 400 {
             return Err(WorkspaceError::Io(format!(
                 "CDP 端口 {port} 返回状态码 {status}"
@@ -103,19 +118,18 @@ impl WebPreviewManager {
             .map_err(|err| WorkspaceError::Io(format!("解析 CDP 页面列表失败: {err}")))?;
         let mut out = Vec::new();
         for item in list {
-            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind != "page" {
+            if item.get("type").and_then(Value::as_str).unwrap_or("") != "page" {
                 continue;
             }
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(ws_url) = item.get("webSocketDebuggerUrl").and_then(Value::as_str) else {
+            let Some(raw_ws) = item.get("webSocketDebuggerUrl").and_then(Value::as_str) else {
                 continue;
             };
-            if !is_loopback_ws_url(ws_url) {
+            let Ok(ws_url) = normalize_loopback_ws_url(raw_ws) else {
                 continue;
-            }
+            };
             out.push(CdpTargetInfo {
                 id: id.to_owned(),
                 title: item
@@ -128,13 +142,13 @@ impl WebPreviewManager {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                ws_url: ws_url.to_owned(),
+                ws_url,
             });
         }
         Ok(out)
     }
 
-    /// 附着指定 CDP 页面并开启按需 JPEG screencast 推流。
+    /// 附着指定 CDP 页面并开启按需 JPEG screencast 推流（带代际防竞争清理与全局上限）。
     pub async fn cdp_attach(
         &self,
         session_id: &str,
@@ -143,27 +157,50 @@ impl WebPreviewManager {
         max_width: u32,
         max_height: u32,
     ) -> Result<(), WorkspaceError> {
-        if !is_loopback_ws_url(ws_url) {
-            return Err(WorkspaceError::InvalidPath(
-                "仅允许附着本机 loopback CDP 地址".into(),
-            ));
-        }
+        let safe_ws = normalize_loopback_ws_url(ws_url)?;
         self.cdp_detach(tab_id).await;
 
-        let (ws_stream, _) =
-            tokio::time::timeout(HTTP_TIMEOUT, tokio_tungstenite::connect_async(ws_url))
-                .await
-                .map_err(|_| WorkspaceError::Io("连接 CDP WebSocket 超时".into()))?
-                .map_err(|err| WorkspaceError::Io(format!("连接 CDP WebSocket 失败: {err}")))?;
+        {
+            let map = self.cdp_tabs.lock().await;
+            if map.len() >= MAX_CDP_GLOBAL {
+                return Err(WorkspaceError::Io(format!(
+                    "Hub 最多同时附着 {MAX_CDP_GLOBAL} 个浏览器实况流"
+                )));
+            }
+            let per_sess = map.values().filter(|h| h.session_id == session_id).count();
+            if per_sess >= MAX_CDP_PER_SESSION {
+                return Err(WorkspaceError::Io(format!(
+                    "单个会话最多同时附着 {MAX_CDP_PER_SESSION} 个浏览器实况流"
+                )));
+            }
+        }
 
-        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        self.cdp_tabs.lock().await.insert(
-            tab_id.to_owned(),
-            CdpSessionHandle {
-                session_id: session_id.to_owned(),
-                ctrl_tx,
-            },
-        );
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+        ws_cfg.max_frame_size = Some(4 * 1024 * 1024);
+        let (ws_stream, _) = tokio::time::timeout(
+            HTTP_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(&safe_ws, Some(ws_cfg), false),
+        )
+        .await
+        .map_err(|_| WorkspaceError::Io("连接 CDP WebSocket 超时".into()))?
+        .map_err(|err| WorkspaceError::Io(format!("连接 CDP WebSocket 失败: {err}")))?;
+
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(64);
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = self.cdp_tabs.lock().await;
+            if let Some(prev) = map.insert(
+                tab_id.to_owned(),
+                CdpSessionHandle {
+                    generation,
+                    session_id: session_id.to_owned(),
+                    ctrl_tx,
+                },
+            ) {
+                let _ = prev.ctrl_tx.try_send(CdpControl::Detach);
+            }
+        }
 
         let tabs = Arc::clone(&self.cdp_tabs);
         let ephemeral_tx = self.ephemeral_tx.clone();
@@ -174,14 +211,17 @@ impl WebPreviewManager {
 
         tokio::spawn(async move {
             run_cdp_loop(ws_stream, ctrl_rx, ephemeral_tx, sid, tid.clone(), w, h).await;
-            tabs.lock().await.remove(&tid);
+            let mut map = tabs.lock().await;
+            if map.get(&tid).is_some_and(|h| h.generation == generation) {
+                map.remove(&tid);
+            }
         });
         Ok(())
     }
 
     pub async fn cdp_detach(&self, tab_id: &str) {
         if let Some(handle) = self.cdp_tabs.lock().await.remove(tab_id) {
-            let _ = handle.ctrl_tx.send(CdpControl::Detach);
+            let _ = handle.ctrl_tx.try_send(CdpControl::Detach);
         }
     }
 
@@ -190,14 +230,14 @@ impl WebPreviewManager {
         tab_id: &str,
         input: WebCdpInputEvent,
     ) -> Result<(), WorkspaceError> {
-        let map = self.cdp_tabs.lock().await;
-        let handle = map
-            .get(tab_id)
-            .ok_or_else(|| WorkspaceError::NotFound(format!("未附着 CDP 标签: {tab_id}")))?;
-        handle
-            .ctrl_tx
-            .send(CdpControl::Input(input))
-            .map_err(|_| WorkspaceError::Io("CDP 会话已断开".into()))
+        let tx = {
+            let map = self.cdp_tabs.lock().await;
+            map.get(tab_id)
+                .map(|h| h.ctrl_tx.clone())
+                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
+        };
+        tx.try_send(CdpControl::Input(input))
+            .map_err(|_| WorkspaceError::Io("CDP 输入队列繁忙或已断开".into()))
     }
 
     pub async fn cdp_navigate(
@@ -205,43 +245,60 @@ impl WebPreviewManager {
         tab_id: &str,
         action: WebCdpNavAction,
     ) -> Result<(), WorkspaceError> {
-        let map = self.cdp_tabs.lock().await;
-        let handle = map
-            .get(tab_id)
-            .ok_or_else(|| WorkspaceError::NotFound(format!("未附着 CDP 标签: {tab_id}")))?;
-        handle
-            .ctrl_tx
-            .send(CdpControl::Navigate(action))
-            .map_err(|_| WorkspaceError::Io("CDP 会话已断开".into()))
+        let action = match action {
+            WebCdpNavAction::Goto { url } => WebCdpNavAction::Goto {
+                url: validate_cdp_navigate_url(&url)?,
+            },
+            other => other,
+        };
+        let tx = {
+            let map = self.cdp_tabs.lock().await;
+            map.get(tab_id)
+                .map(|h| h.ctrl_tx.clone())
+                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
+        };
+        tx.try_send(CdpControl::Navigate(action))
+            .map_err(|_| WorkspaceError::Io("CDP 导航队列繁忙或已断开".into()))
     }
 
     pub async fn detach_for_session(&self, session_id: &str) {
-        let ids: Vec<String> = {
-            let map = self.cdp_tabs.lock().await;
-            map.iter()
-                .filter(|(_, h)| h.session_id == session_id)
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
+        let mut map = self.cdp_tabs.lock().await;
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, v)| v.session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
         for id in ids {
-            self.cdp_detach(&id).await;
+            if let Some(handle) = map.remove(&id) {
+                let _ = handle.ctrl_tx.try_send(CdpControl::Detach);
+            }
         }
     }
 
     pub async fn shutdown_all(&self) {
-        let handles: Vec<CdpSessionHandle> = {
-            let mut map = self.cdp_tabs.lock().await;
-            map.drain().map(|(_, v)| v).collect()
-        };
-        for h in handles {
-            let _ = h.ctrl_tx.send(CdpControl::Detach);
+        let mut map = self.cdp_tabs.lock().await;
+        for (_, handle) in map.drain() {
+            let _ = handle.ctrl_tx.try_send(CdpControl::Detach);
         }
     }
 }
 
+async fn send_ws_timed<S>(
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    msg: Message,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn run_cdp_loop<S>(
     ws: tokio_tungstenite::WebSocketStream<S>,
-    mut ctrl_rx: mpsc::UnboundedReceiver<CdpControl>,
+    mut ctrl_rx: mpsc::Receiver<CdpControl>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
     session_id: String,
     tab_id: String,
@@ -270,13 +327,13 @@ async fn run_cdp_loop<S>(
                 "quality": 65,
                 "maxWidth": max_width,
                 "maxHeight": max_height,
-                "everyNthFrame": 2
+                "everyNthFrame": 1
             }),
         ),
     ];
     next_id += 2;
     for msg in init_msgs {
-        if sink.send(msg).await.is_err() {
+        if !send_ws_timed(&mut sink, msg).await {
             return;
         }
     }
@@ -289,14 +346,14 @@ async fn run_cdp_loop<S>(
             ctrl = ctrl_rx.recv() => {
                 match ctrl {
                     None | Some(CdpControl::Detach) => {
-                        let _ = sink.send(send_cmd(next_id, "Page.stopScreencast", json!({}))).await;
+                        let _ = send_ws_timed(&mut sink, send_cmd(next_id, "Page.stopScreencast", json!({}))).await;
                         break;
                     }
                     Some(CdpControl::Input(ev)) => {
                         for (method, params) in cdp_input_messages(ev) {
                             let msg = send_cmd(next_id, method, params);
                             next_id += 1;
-                            if sink.send(msg).await.is_err() {
+                            if !send_ws_timed(&mut sink, msg).await {
                                 return;
                             }
                         }
@@ -312,15 +369,23 @@ async fn run_cdp_loop<S>(
                         };
                         let msg = send_cmd(next_id, method, params);
                         next_id += 1;
-                        if sink.send(msg).await.is_err() {
+                        if !send_ws_timed(&mut sink, msg).await {
                             return;
                         }
                     }
                 }
             }
             frame = stream.next() => {
-                let Some(Ok(Message::Text(text))) = frame else {
-                    break;
+                let text = match frame {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if !send_ws_timed(&mut sink, Message::Pong(payload)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Binary(_))) => continue,
+                    _ => break,
                 };
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
                     continue;
@@ -339,9 +404,12 @@ async fn run_cdp_loop<S>(
                     let sid_num = params.get("sessionId").and_then(Value::as_i64).unwrap_or(0);
                     let ack = send_cmd(next_id, "Page.screencastFrameAck", json!({ "sessionId": sid_num }));
                     next_id += 1;
-                    let _ = sink.send(ack).await;
-
-                    if let Some(data) = params.get("data").and_then(Value::as_str) {
+                    if !send_ws_timed(&mut sink, ack).await {
+                        break;
+                    }
+                    if let Some(data) = params.get("data").and_then(Value::as_str)
+                        && data.len() <= MAX_CDP_FRAME_BYTES
+                    {
                         let width = params
                             .pointer("/metadata/deviceWidth")
                             .and_then(Value::as_u64)
@@ -411,186 +479,6 @@ fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
                 json!({ "type": "keyUp", "key": key }),
             ),
         ],
-        WebCdpInputEvent::Text { text } => {
-            vec![("Input.insertText", json!({ "text": text }))]
-        }
-    }
-}
-
-struct ParsedLoopback {
-    host: String,
-    port: u16,
-    path_and_query: String,
-}
-
-fn parse_loopback_http_url(raw: &str) -> Result<ParsedLoopback, WorkspaceError> {
-    let trimmed = raw.trim();
-    let normalized = if trimmed.starts_with("http://") {
-        trimmed.to_owned()
-    } else if trimmed.starts_with("localhost") || trimmed.starts_with("127.0.0.1") {
-        format!("http://{trimmed}")
-    } else {
-        return Err(WorkspaceError::InvalidPath(
-            "网页预览仅支持 Hub 本机 http://localhost:<端口> 或 http://127.0.0.1:<端口>".into(),
-        ));
-    };
-    let rest = normalized
-        .strip_prefix("http://")
-        .ok_or_else(|| WorkspaceError::InvalidPath("仅支持 HTTP 本机地址".into()))?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
-        None => (rest, "/".to_owned()),
-    };
-    let (host, port_str) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p),
-        None => (authority, "80"),
-    };
-    if host != "localhost" && host != "127.0.0.1" && host != "[::1]" {
-        return Err(WorkspaceError::InvalidPath(
-            "安全限制：仅允许访问 Hub 本机回环地址（localhost / 127.0.0.1）".into(),
-        ));
-    }
-    let port = port_str
-        .parse::<u16>()
-        .map_err(|_| WorkspaceError::InvalidPath(format!("无效端口号: {port_str}")))?;
-    Ok(ParsedLoopback {
-        host: if host == "[::1]" {
-            "::1".to_owned()
-        } else {
-            host.to_owned()
-        },
-        port,
-        path_and_query,
-    })
-}
-
-fn is_loopback_ws_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("ws://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority);
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-}
-
-async fn loopback_http_get(
-    host: &str,
-    port: u16,
-    path_and_query: &str,
-) -> Result<(u16, String, Vec<u8>), WorkspaceError> {
-    let connect_host = if host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let mut stream = tokio::time::timeout(HTTP_TIMEOUT, TcpStream::connect((connect_host, port)))
-        .await
-        .map_err(|_| WorkspaceError::Io(format!("连接本机端口 {port} 超时")))?
-        .map_err(|err| WorkspaceError::Io(format!("连接本机端口 {port} 失败: {err}")))?;
-
-    let req = format!(
-        "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
-    );
-    tokio::time::timeout(HTTP_TIMEOUT, stream.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| WorkspaceError::Io("发送本机 HTTP 请求超时".into()))?
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-
-    let mut raw = Vec::new();
-    tokio::time::timeout(
-        HTTP_TIMEOUT,
-        (&mut stream)
-            .take((MAX_HTTP_BODY_BYTES + 64 * 1024) as u64)
-            .read_to_end(&mut raw),
-    )
-    .await
-    .map_err(|_| WorkspaceError::Io("读取本机 HTTP 响应超时".into()))?
-    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| WorkspaceError::Io("无效的 HTTP 响应头".into()))?;
-    let header_text = String::from_utf8_lossy(&raw[..split]);
-    let mut lines = header_text.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(502);
-    let mut content_type = "text/plain; charset=utf-8".to_owned();
-    let mut chunked = false;
-    for (k, v) in lines.filter_map(|line| line.split_once(':')) {
-        let val = v.trim();
-        if k.trim().eq_ignore_ascii_case("content-type") {
-            content_type = val.to_owned();
-        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
-    }
-    let mut body = if chunked {
-        decode_chunked(&raw[split + 4..])
-    } else {
-        raw[split + 4..].to_vec()
-    };
-    body.truncate(MAX_HTTP_BODY_BYTES);
-    Ok((status, content_type, body))
-}
-
-fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
-        let size_line = String::from_utf8_lossy(&data[..pos]);
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        data = &data[pos + 2..];
-        if size == 0 || data.len() < size {
-            break;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-        if out.len() >= MAX_HTTP_BODY_BYTES {
-            break;
-        }
-    }
-    out
-}
-
-fn inject_base_tag(html: &str, base_href: &str) -> String {
-    if html.to_ascii_lowercase().contains("<base ") {
-        return html.to_owned();
-    }
-    let tag = format!("<base href=\"{base_href}\">");
-    if let Some(pos) = html.to_ascii_lowercase().find("<head>") {
-        let idx = pos + 6;
-        return format!("{}{}{}", &html[..idx], tag, &html[idx..]);
-    }
-    format!("{tag}{html}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loopback_validator_blocks_non_loopback_hosts() {
-        assert!(parse_loopback_http_url("http://127.0.0.1:3000/app").is_ok());
-        assert!(parse_loopback_http_url("localhost:5173").is_ok());
-        assert!(parse_loopback_http_url("http://169.254.169.254/latest").is_err());
-        assert!(parse_loopback_http_url("http://example.com").is_err());
-        assert!(is_loopback_ws_url("ws://127.0.0.1:9222/devtools/page/1"));
-        assert!(!is_loopback_ws_url("ws://192.168.1.5:9222/devtools/page/1"));
+        WebCdpInputEvent::Text { text } => vec![("Input.insertText", json!({ "text": text }))],
     }
 }

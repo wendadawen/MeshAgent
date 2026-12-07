@@ -9,6 +9,7 @@ import { reportError } from "../../state/errors";
 import { relAgo, titleOf } from "../../state/format";
 import { loadPending, switchHub } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
+import { openSideSession } from "../../state/side";
 import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
@@ -132,7 +133,13 @@ export function InboxMenu() {
           items={items}
           onOpen={(id) => {
             close();
-            selectSession(id);
+            const target = sessions.find((s) => s.id === id);
+            if (target?.side_of) {
+              selectSession(target.side_of);
+              void openSideSession(target.side_of, false);
+            } else {
+              selectSession(id);
+            }
           }}
         />
       ) : null}

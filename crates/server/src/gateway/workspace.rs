@@ -14,19 +14,34 @@ fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
     RpcResult::Err(error.into())
 }
 
-/// 解析指定会话的工作区根目录（无项目会话自动落到其沙箱目录，确保文件/终端/后台均可用）。
-async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf, ErrorPayload> {
+/// 解析指定会话的工作区根目录（无项目会话与旁路/子会话共享对应主沙箱目录）。
+async fn session_root_dir(
+    state: &AppState,
+    session_id: &str,
+    require_active: bool,
+) -> Result<PathBuf, ErrorPayload> {
     let session = state
         .sessions
         .get_session(session_id)
         .await
         .map_err(ErrorPayload::from)?;
+    if require_active && session.archived {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "已归档会话不支持启动终端、后台任务或网页实况",
+        ));
+    }
     if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
         return Ok(PathBuf::from(cwd));
     }
+    let owner_id = session
+        .side_of
+        .as_deref()
+        .or(session.parent_id.as_deref())
+        .unwrap_or(&session.id);
     let dir = PathBuf::from(&state.meta.data_dir)
         .join("sessions")
-        .join(&session.id)
+        .join(owner_id)
         .join("workspace");
     if let Err(err) = tokio::fs::create_dir_all(&dir).await {
         return Err(ErrorPayload::new(
@@ -37,11 +52,18 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
     Ok(dir)
 }
 
+/// 统一释放指定会话关联的终端、后台任务与 CDP 投屏资源。
+pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str) {
+    state.terminals.close_for_session(session_id);
+    state.bg_tasks.stop_for_session(session_id).await;
+    state.web_preview.detach_for_session(session_id).await;
+}
+
 /// 分发全部第 5 期工作区指令。
 pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
     match command {
         Command::WorkspaceListFiles { session_id, path } => {
-            let root = match session_root_dir(state, &session_id).await {
+            let root = match session_root_dir(state, &session_id, false).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -51,7 +73,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WorkspaceReadFile { session_id, path } => {
-            let root = match session_root_dir(state, &session_id).await {
+            let root = match session_root_dir(state, &session_id, false).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -65,7 +87,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             query,
             search_content,
         } => {
-            let root = match session_root_dir(state, &session_id).await {
+            let root = match session_root_dir(state, &session_id, false).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -75,7 +97,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WorkspaceGitGraph { session_id, limit } => {
-            let root = match session_root_dir(state, &session_id).await {
+            let root = match session_root_dir(state, &session_id, false).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -90,7 +112,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WorkspaceGitCommit { session_id, sha } => {
-            let root = match session_root_dir(state, &session_id).await {
+            let root = match session_root_dir(state, &session_id, false).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -107,30 +129,47 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             cols,
             rows,
         } => {
-            let root = match session_root_dir(state, &session_id).await {
+            let root = match session_root_dir(state, &session_id, true).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            match state.terminals.create(&session_id, &root, cols, rows) {
-                Ok(info) => ok(Reply::Terminal(info)),
-                Err(err) => fail(err),
+            let mgr = state.terminals.clone();
+            let res =
+                tokio::task::spawn_blocking(move || mgr.create(&session_id, &root, cols, rows))
+                    .await;
+            match res {
+                Ok(Ok(info)) => ok(Reply::Terminal(info)),
+                Ok(Err(err)) => fail(err),
+                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
             }
         }
         Command::TerminalWrite {
             terminal_id,
             data_base64,
-        } => match state.terminals.write(&terminal_id, &data_base64) {
-            Ok(()) => ok(Reply::Ok),
-            Err(err) => fail(err),
-        },
+        } => {
+            let mgr = state.terminals.clone();
+            let res =
+                tokio::task::spawn_blocking(move || mgr.write(&terminal_id, &data_base64)).await;
+            match res {
+                Ok(Ok(())) => ok(Reply::Ok),
+                Ok(Err(err)) => fail(err),
+                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
+            }
+        }
         Command::TerminalResize {
             terminal_id,
             cols,
             rows,
-        } => match state.terminals.resize(&terminal_id, cols, rows) {
-            Ok(()) => ok(Reply::Ok),
-            Err(err) => fail(err),
-        },
+        } => {
+            let mgr = state.terminals.clone();
+            let res =
+                tokio::task::spawn_blocking(move || mgr.resize(&terminal_id, cols, rows)).await;
+            match res {
+                Ok(Ok(())) => ok(Reply::Ok),
+                Ok(Err(err)) => fail(err),
+                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
+            }
+        }
         Command::TerminalClose { terminal_id } => match state.terminals.close(&terminal_id) {
             Ok(()) => ok(Reply::Ok),
             Err(err) => fail(err),
@@ -150,7 +189,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             session_id,
             command,
         } => {
-            let root = match session_root_dir(state, &session_id).await {
+            let root = match session_root_dir(state, &session_id, true).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -181,14 +220,19 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             ws_url,
             max_width,
             max_height,
-        } => match state
-            .web_preview
-            .cdp_attach(&session_id, &tab_id, &ws_url, max_width, max_height)
-            .await
-        {
-            Ok(()) => ok(Reply::Ok),
-            Err(err) => fail(err),
-        },
+        } => {
+            if let Err(err) = session_root_dir(state, &session_id, true).await {
+                return fail(err);
+            }
+            match state
+                .web_preview
+                .cdp_attach(&session_id, &tab_id, &ws_url, max_width, max_height)
+                .await
+            {
+                Ok(()) => ok(Reply::Ok),
+                Err(err) => fail(err),
+            }
+        }
         Command::WebCdpDetach { tab_id } => {
             state.web_preview.cdp_detach(&tab_id).await;
             ok(Reply::Ok)

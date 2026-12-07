@@ -39,6 +39,8 @@
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  /* 禁用浏览器原生 scroll anchoring，避免与向前翻页时的手动 scrollTop 补偿叠加造成「双倍回弹时间循环」。 */
+  overflow-anchor: none;
 }
 
 .column {
@@ -48,6 +50,7 @@
 }
 
 .flow {
+  position: relative;
   flex: 1;
   width: 100%;
   max-width: var(--read-w);

@@ -45,6 +45,8 @@ pub struct SessionDetail {
 pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
+    /// 按主会话 ID 串行化 `/side` 创建/重置，消除 TOCTOU 并发重复建旁路与归档竞态。
+    pub(super) side_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     idle_minutes: Arc<AtomicU32>,
 }
 
@@ -72,6 +74,7 @@ impl SessionManager {
         Self {
             engine,
             lives,
+            side_locks: Mutex::new(HashMap::new()),
             idle_minutes,
         }
     }

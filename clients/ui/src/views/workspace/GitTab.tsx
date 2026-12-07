@@ -1,6 +1,6 @@
 // 工作区「提交图」标签页：分支与工作树脏态、拓扑提交图、点击提交查看变更文件与 diff。
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, Tag } from "../../components/controls";
 import { reportError } from "../../state/errors";
@@ -82,33 +82,46 @@ export function GitTab(props: { session: Session }) {
   const [loading, setLoading] = useState(false);
   const [detail, setDetail] = useState<GitCommitDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const mountedRef = useRef(true);
+  const graphReqRef = useRef(0);
+  const commitReqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const reload = useCallback(async () => {
+    const seq = (graphReqRef.current += 1);
     setLoading(true);
     try {
       const data = await loadGitGraph(session.id, 80);
-      setGraph(data);
+      if (mountedRef.current && graphReqRef.current === seq) setGraph(data);
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && graphReqRef.current === seq) reportError(err);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && graphReqRef.current === seq) setLoading(false);
     }
   }, [session.id]);
 
   useEffect(() => {
+    setGraph(null);
     setDetail(null);
     void reload();
   }, [reload]);
 
   const openCommit = async (sha: string) => {
+    const seq = (commitReqRef.current += 1);
     setLoadingDetail(true);
     try {
       const d = await loadGitCommit(session.id, sha);
-      setDetail(d);
+      if (mountedRef.current && commitReqRef.current === seq) setDetail(d);
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current && commitReqRef.current === seq) reportError(err);
     } finally {
-      setLoadingDetail(false);
+      if (mountedRef.current && commitReqRef.current === seq) setLoadingDetail(false);
     }
   };
 

@@ -1,15 +1,16 @@
-// 第 6 期 Cursor 风格 `/side` 旁路对话抽屉：独立并行追问、独立模型切换、重置/转正与一键「引用回主对话」。
+// 第 6 期 Cursor 风格 `/side` 旁路对话抽屉：独立并行追问、独立模型切换、审批/提问决策卡、重置/转正与一键「引用回主对话」。
 
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
-import { ensureLoaded } from "../../state/actions";
+import { answer, decide, ensureLoaded } from "../../state/actions";
 import { openExternalUrl } from "../../state/connection";
 import { errorText } from "../../state/errors";
 import { describeModel } from "../../state/format";
-import { isBusy, useModels } from "../../state/selectors";
+import { isBusy, useVisibleModels } from "../../state/selectors";
 import {
   closeSideDrawer,
   insertToComposer,
@@ -46,11 +47,12 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
   const side = useMesh((s) => s.sessions.find((x) => x.side_of === mainSession.id && !x.archived));
   const connected = useMesh((s) => s.connection.state === "connected");
   const timeline = useMesh((s) => (side ? s.timelines[side.id] : undefined));
-  const models = useModels(side?.provider ?? mainSession.provider);
+  const models = useVisibleModels(side?.provider ?? mainSession.provider);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -60,14 +62,21 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
   }, [side, connected, timeline?.loaded]);
 
   useEffect(() => {
+    stickRef.current = true;
     if (!narrow) inputRef.current?.focus({ preventScroll: true });
   }, [side?.id, narrow]);
 
   const entryCount = timeline?.entries.length ?? 0;
   useEffect(() => {
     const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
   }, [entryCount, timeline?.lastSeq]);
+
+  const onMessagesScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+  };
 
   const busy = side ? isBusy(side) : false;
 
@@ -80,6 +89,7 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
     const body = text.trim();
     if (!body) return;
     setSending(true);
+    stickRef.current = true;
     try {
       const target = side ?? (await openSideSession(mainSession.id, false));
       if (!target) return;
@@ -102,8 +112,8 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
     if (busyAction || !connected) return;
     setBusyAction(true);
     try {
-      await openSideSession(mainSession.id, true);
-      toast("已按主会话最新进度重开旁路对话");
+      const next = await openSideSession(mainSession.id, true);
+      if (next) toast("已按主会话最新进度重开旁路对话");
     } finally {
       setBusyAction(false);
     }
@@ -121,6 +131,7 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
 
   const quoteBack = (body: string) => {
     insertToComposer(mainSession.id, formatQuoteBack(body));
+    if (narrow) closeSideDrawer(mainSession.id);
     toast("已引用到主对话输入框");
   };
 
@@ -185,7 +196,7 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
 
       <div className={styles.subHint}>继承主会话快照 · 并行追问不打断主对话 · 不进入左侧主列表</div>
 
-      <div className={styles.messages} ref={listRef}>
+      <div className={styles.messages} ref={listRef} onScroll={onMessagesScroll}>
         {!timeline || timeline.entries.length === 0 ? (
           <div className={styles.empty}>
             <Icon name="spark" size={22} />
@@ -204,11 +215,42 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
             if (entry.kind === "turn") {
               const body = turnText(entry);
               const toolCount = entry.parts.filter((p) => p.kind === "tool").length;
+              const decisions = entry.parts.filter(
+                (p) => p.kind === "approval" || p.kind === "question",
+              );
               return (
                 <div key={entry.key} className={styles.turn}>
                   {toolCount > 0 ? (
                     <div className={styles.toolNote}>已调用 {toolCount} 次只读检查工具</div>
                   ) : null}
+                  {side
+                    ? decisions.map((part) =>
+                        part.kind === "approval" ? (
+                          <ApprovalCard
+                            key={part.id}
+                            tool={part.tool}
+                            command={part.command}
+                            reason={part.reason}
+                            decision={part.decision}
+                            by={part.by}
+                            awaitingParent={part.awaitingParent}
+                            cancelled={part.cancelled}
+                            onDecide={(d) => void decide(side.id, part.id, d)}
+                          />
+                        ) : (
+                          <QuestionCard
+                            key={part.id}
+                            prompt={part.prompt}
+                            options={part.options}
+                            answer={part.answer}
+                            by={part.by}
+                            awaitingParent={part.awaitingParent}
+                            cancelled={part.cancelled}
+                            onAnswer={(ans) => void answer(side.id, part.id, ans)}
+                          />
+                        ),
+                      )
+                    : null}
                   {body ? (
                     <Markdown
                       text={body}
@@ -216,7 +258,7 @@ export function SideChatDrawer(props: { mainSession: Session; narrow: boolean })
                       onOpenLink={(url) => void openExternalUrl(url)}
                       onCopy={writeClipboard}
                     />
-                  ) : entry.state === "live" ? (
+                  ) : entry.state === "live" && decisions.length === 0 ? (
                     <div className={styles.thinking}>正在思考…</div>
                   ) : null}
                   {entry.error ? (

@@ -418,7 +418,42 @@ function checkVersionConsistency() {
   }
 }
 
-// 5. 检查测试规范（E2E 禁止固定 sleep 同步）
+// 6. 校验强耦合 CSS-ABI 依赖（KaTeX HTML 生成器与 CSS 样式表）版本一致，防止类名裂脑导致静默排版崩坏
+function checkKatexAbiConsistency() {
+  const lockPath = path.join(ROOT, "clients/ui/package-lock.json");
+  if (!fs.existsSync(lockPath)) {
+    fail("katex-abi-sync", "缺少 clients/ui/package-lock.json，无法校验 KaTeX ABI 版本一致性");
+    return;
+  }
+  const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  const packages = lock.packages ?? {};
+  const rootVer = packages["node_modules/katex"]?.version;
+  const rehypePkg = packages["node_modules/rehype-katex"];
+  const nestedVer = packages["node_modules/rehype-katex/node_modules/katex"]?.version;
+  const requiredRange = rehypePkg?.dependencies?.katex;
+  const majorMinor = (v) => {
+    const m = typeof v === "string" ? v.match(/(\d+)\.(\d+)/) : null;
+    return m ? `${m[1]}.${m[2]}` : null;
+  };
+  if (!rootVer) {
+    fail("katex-abi-sync", "clients/ui/package-lock.json 缺少顶层 node_modules/katex 解析记录");
+    return;
+  }
+  if (nestedVer && majorMinor(nestedVer) !== majorMinor(rootVer)) {
+    fail(
+      "katex-abi-sync",
+      `clients/ui 顶层 katex (${rootVer}) 与 rehype-katex 嵌套 katex (${nestedVer}) 版本不一致，会导致 KaTeX CSS 类名失配`,
+    );
+  }
+  if (requiredRange && majorMinor(requiredRange) !== majorMinor(rootVer)) {
+    fail(
+      "katex-abi-sync",
+      `clients/ui 顶层 katex (${rootVer}) 与 rehype-katex 依赖范围 (${requiredRange}) 主次版本不兼容，会导致 KaTeX CSS 类名失配`,
+    );
+  }
+}
+
+// 7. 检查测试规范（E2E 禁止固定 sleep 同步）
 function checkTestHygiene() {
   const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
   for (const file of e2eFiles) {
@@ -438,6 +473,7 @@ checkFileSizes();
 checkRustHygiene();
 checkFrontendRules();
 checkVersionConsistency();
+checkKatexAbiConsistency();
 checkTestHygiene();
 
 if (errors.length > 0) {

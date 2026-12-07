@@ -102,6 +102,14 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        // 保证同一主会话最多存在一个活跃旁路对话，避免并发或异常恢复造成多旁路分裂。
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_side_of \
+             ON sessions(side_of) WHERE side_of IS NOT NULL AND archived = 0",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|err| StoreError::Init(err.to_string()))?;
         Ok(Self { pool })
     }
 }
@@ -291,6 +299,16 @@ impl Store for SqliteStore {
         session_id: Option<&str>,
         event: Event,
     ) -> Result<EventEnvelope, StoreError> {
+        if matches!(
+            event,
+            Event::TerminalOutput { .. }
+                | Event::TerminalExited { .. }
+                | Event::BgTaskOutput { .. }
+                | Event::BgTaskUpdated { .. }
+                | Event::WebScreencastFrame { .. }
+        ) {
+            return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
+        }
         let ts = chrono::Utc::now().timestamp_millis();
         let event_type = event_type_name(&event);
         let payload = serde_json::to_string(&event).map_err(codec_err)?;
@@ -396,7 +414,7 @@ impl Store for SqliteStore {
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let rows: Vec<EventRow> = sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE event_type = 'turn_finished' AND ts >= ? ORDER BY seq ASC",
+             WHERE event_type = 'turn_finished' AND ts >= ?",
         )
         .bind(since_ts)
         .fetch_all(&self.pool)

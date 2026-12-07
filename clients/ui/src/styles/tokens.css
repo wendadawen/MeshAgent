@@ -5,7 +5,8 @@
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
     "Helvetica Neue", "Microsoft YaHei", system-ui, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-mono:
+    "SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Mono", "Liberation Mono", monospace;
 
   --fs-2xs: calc(11px * var(--fz));
   --fs-xs: calc(11.5px * var(--fz));

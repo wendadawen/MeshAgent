@@ -171,7 +171,9 @@ export function NotifyPage() {
 export function HubsPage() {
   const hubs = useMesh((s) => s.hubs);
   const hubName = useMesh((s) => s.hubName);
-  const count = useMesh((s) => s.sessions.filter((x) => !x.parent_id && !x.archived).length);
+  const count = useMesh(
+    (s) => s.sessions.filter((x) => !x.parent_id && !x.side_of && !x.archived).length,
+  );
   const { current, meta } = useHubStatus();
   const { armed, trigger } = useConfirmAction();
   const renderRemove = (hubId: string) =>
