@@ -24,8 +24,17 @@ pub(super) fn default_data_dir() -> Result<PathBuf, String> {
     {
         return Ok(PathBuf::from(custom));
     }
-    let home = std::env::var_os("HOME").ok_or("未找到 HOME，无法定位数据目录")?;
-    Ok(PathBuf::from(home).join(".meshagent"))
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".meshagent"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".meshagent"));
+    }
+    Err("未找到 HOME 或 USERPROFILE，无法定位数据目录".into())
 }
 
 /// 服务发现文件存在且监听端口可连通，才算 Hub 正在运行。

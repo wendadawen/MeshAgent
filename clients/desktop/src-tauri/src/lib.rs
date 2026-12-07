@@ -5,15 +5,17 @@ pub mod device;
 pub mod local_hub;
 pub mod updater;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool, sync_hub_name,
+    ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool,
+    sync_hub_name,
 };
 use mesh_protocol::EventEnvelope;
-use mesh_transport::MeshTransport;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use tracing_subscriber::EnvFilter;
 
 use crate::commands::{DesktopState, HubConnectionStateDto};
 use crate::local_hub::LocalHub;
@@ -38,10 +40,11 @@ enum BridgeEventDto {
     StreamLagged,
 }
 
-/// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端，并在 Hub 名称变化时同步持久化到本地列表。
+/// 启动后台事件转发任务：将 `HubPool` 事件桥接到前端，并在 Hub 名称实际变更时同步持久化。
 fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubStore>) {
     let mut rx = pool.subscribe();
     tauri::async_runtime::spawn(async move {
+        let mut synced_names: HashMap<String, String> = HashMap::new();
         loop {
             let event = match rx.recv().await {
                 Ok(event) => event,
@@ -55,9 +58,17 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubSt
             let payload = match event {
                 HubEvent::StateChanged { hub_id, state } => {
                     if let ConnectionState::Connected { ref server, .. } = state
-                        && let Err(err) = sync_hub_name(hubs.as_ref(), &hub_id, &server.name)
+                        && synced_names.get(&hub_id).map(String::as_str)
+                            != Some(server.name.as_str())
                     {
-                        tracing::warn!(hub = %hub_id, "同步桌面端 Hub 名称失败: {err}");
+                        match sync_hub_name(hubs.as_ref(), &hub_id, &server.name) {
+                            Ok(_) => {
+                                synced_names.insert(hub_id.clone(), server.name.clone());
+                            }
+                            Err(err) => {
+                                tracing::warn!(hub = %hub_id, "同步桌面端 Hub 名称失败: {err}");
+                            }
+                        }
                     }
                     BridgeEventDto::StateChanged {
                         hub_id,
@@ -75,7 +86,12 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubSt
 
 /// 启动 MeshAgent 桌面应用。
 pub fn run() {
-    let pool = Arc::new(HubPool::new(Arc::new(MeshTransport::client())));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .try_init();
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())

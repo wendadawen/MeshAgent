@@ -55,8 +55,8 @@ function checkCrateDag() {
     "crates/providers/Cargo.toml": ["mesh-protocol"],
     "crates/connector/Cargo.toml": ["mesh-protocol", "mesh-transport"],
     "crates/server/Cargo.toml": ["mesh-protocol", "mesh-transport", "mesh-providers"],
-    "clients/desktop/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-transport"],
-    "clients/mobile/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector", "mesh-transport"],
+    "clients/desktop/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector"],
+    "clients/mobile/src-tauri/Cargo.toml": ["mesh-protocol", "mesh-connector"],
   };
 
   for (const [manifestRel, allowed] of Object.entries(allowedDeps)) {

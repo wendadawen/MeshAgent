@@ -78,6 +78,12 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
+    fun deviceModel(): String {
+        val model = Build.MODEL?.trim().orEmpty()
+        return model.take(32)
+    }
+
+    @JavascriptInterface
     fun isIgnoringBatteryOptimizations(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true

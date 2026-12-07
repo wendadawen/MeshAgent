@@ -158,18 +158,25 @@ impl MobileNotifier {
             self.finish_catchup(app, hub_id, prefs);
         }
 
+        // 所有非补齐事件一律推进已见序号，避免静默事件滞后导致重连时误判补齐窗口或重复推送。
+        let already_seen = if let Ok(mut seqs) = self.last_notified_seq.lock() {
+            let entry = seqs.entry(hub_id.to_owned()).or_insert(0);
+            if envelope.seq <= *entry {
+                true
+            } else {
+                *entry = envelope.seq;
+                false
+            }
+        } else {
+            false
+        };
+        if already_seen {
+            return;
+        }
+
         let Some(body) = self.build_notification_body(prefs, &envelope.event) else {
             return;
         };
-
-        // 按 Hub 维度的严格序号去重，防止重连或广播边界重复弹出同一条通知。
-        if let Ok(mut seqs) = self.last_notified_seq.lock() {
-            let entry = seqs.entry(hub_id.to_owned()).or_insert(0);
-            if envelope.seq <= *entry {
-                return;
-            }
-            *entry = envelope.seq;
-        }
 
         let title = envelope
             .session_id

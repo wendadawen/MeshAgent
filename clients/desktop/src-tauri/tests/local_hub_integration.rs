@@ -1,13 +1,11 @@
 //! 同机 Hub 真实集成测试：陈旧发现文件恢复、拉起真实 `mesh-server`、首次配对、建连 RPC、幂等启动与经协议停止。
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mesh_connector::{HubConnector, HubPool};
+use mesh_connector::{ConnectionProfile, HubConnector, HubPool};
 use mesh_desktop::local_hub::{LocalHub, LocalHubOptions};
 use mesh_protocol::{Command, Reply};
-use mesh_transport::MeshTransport;
 
 const STOP_WAIT: Duration = Duration::from_secs(10);
 const POLL_STEP: Duration = Duration::from_millis(50);
@@ -67,7 +65,7 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
     local_hub.start().await?;
 
     // 3. 与其它 Link 一样用配对码换取凭证，配对后首次配对码即作废。
-    let pool = HubPool::new(Arc::new(MeshTransport::client()));
+    let pool = HubPool::default_client(ConnectionProfile::Desktop);
     let hub = pool
         .pair(&code, "集成测试")
         .await
