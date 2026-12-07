@@ -21,6 +21,7 @@ use crate::claude::control::{
     encode_mcp_config, parse_control_approval, parse_control_question,
 };
 use crate::claude::map::ClaudeTurnParser;
+use crate::claude::quota::ClaudeQuotaCache;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 
@@ -57,6 +58,7 @@ pub(super) struct ClaudeState {
     pub questions: Mutex<HashMap<String, PendingQuestion>>,
     pub control_waiters: Mutex<HashMap<String, oneshot::Sender<Result<Value, ProviderError>>>>,
     pub parser: Mutex<ClaudeTurnParser>,
+    pub quota_cache: Arc<ClaudeQuotaCache>,
     pub turn_active: AtomicBool,
     pub cancelled: AtomicBool,
     pub stopped: AtomicBool,
@@ -91,29 +93,32 @@ impl ClaudeState {
         let saved_id = self.external_id.lock().await.clone();
         let desired_model = self.model.lock().await.clone();
         let desired_perm = *self.permission.lock().await;
-        let args = build_claude_args(
-            saved_id.as_deref(),
-            &desired_model,
-            desired_effort.as_deref(),
-            desired_perm,
-            &self.mcp_servers,
-            self.auto_compact_tokens.as_deref(),
-        );
-        let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
-        let channel = Arc::new(channel);
-        let state_loop = Arc::clone(self);
-        let ch_loop = Arc::clone(&channel);
-        tokio::spawn(async move {
-            pump_claude(state_loop, ch_loop, rx).await;
-        });
-
-        if let Err(err) = self
-            .send_control(&channel, json!({ "subtype": "initialize" }))
+        let channel = match self
+            .spawn_and_init(
+                saved_id.as_deref(),
+                &desired_model,
+                desired_effort.as_deref(),
+                desired_perm,
+            )
             .await
         {
-            channel.shutdown().await;
-            return Err(err);
-        }
+            Ok(ch) => ch,
+            Err(err) if saved_id.is_some() && !self.stopped.load(Ordering::SeqCst) => {
+                // 旧 `--resume` 会话记录失效/被清理时自动清空 external_id 并回退新建会话，避免永久瘫痪。
+                *self.external_id.lock().await = None;
+                let _ = self.events.send(DriverEvent::SessionReset {
+                    reason: format!("Claude 续聊失败，已自动回退新建会话: {err}"),
+                });
+                self.spawn_and_init(
+                    None,
+                    &desired_model,
+                    desired_effort.as_deref(),
+                    desired_perm,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         {
             let mut guard = self.channel.lock().await;
@@ -128,6 +133,38 @@ impl ClaudeState {
         let _ = self
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
+        Ok(channel)
+    }
+
+    async fn spawn_and_init(
+        self: &Arc<Self>,
+        resume_id: Option<&str>,
+        model: &str,
+        effort: Option<&str>,
+        permission: PermissionMode,
+    ) -> Result<Arc<NdjsonChannel>, ProviderError> {
+        let args = build_claude_args(
+            resume_id,
+            model,
+            effort,
+            permission,
+            &self.mcp_servers,
+            self.auto_compact_tokens.as_deref(),
+        );
+        let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
+        let channel = Arc::new(channel);
+        let state_loop = Arc::clone(self);
+        let ch_loop = Arc::clone(&channel);
+        tokio::spawn(async move {
+            pump_claude(state_loop, ch_loop, rx).await;
+        });
+        if let Err(err) = self
+            .send_control(&channel, json!({ "subtype": "initialize" }))
+            .await
+        {
+            channel.shutdown().await;
+            return Err(err);
+        }
         Ok(channel)
     }
 
@@ -268,14 +305,23 @@ async fn pump_claude(
             }
             _ => {}
         }
+        if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
+            state.quota_cache.record_msg(&msg);
+        }
         let (events, finish) = state.parser.lock().await.push(&msg);
+        let mut receiver_closed = false;
         for event in events {
             if let DriverEvent::ExternalId { external_id } = &event {
                 *state.external_id.lock().await = Some(external_id.clone());
             }
             if state.events.send(event).is_err() {
-                return;
+                receiver_closed = true;
+                break;
             }
+        }
+        if receiver_closed {
+            channel.shutdown().await;
+            break;
         }
         if let Some((ok, err, usage)) = finish {
             let cancelled = state.cancelled.load(Ordering::SeqCst);
@@ -288,27 +334,32 @@ async fn pump_claude(
         }
     }
 
-    // 校验当前退出通道是否仍是活跃通道：旧进程因修改 effort 主动替换后退出，绝不能误杀新轮次或覆写 process_alive。
-    let is_current = {
+    let stderr = channel.stderr_snapshot().await;
+    // 校验当前退出通道是否仍是活跃通道；若尚处于初始化握手期（guard 为 None），同样必须立刻唤醒等待中的 initialize 控制请求，避免白等 10s 并吞掉 stderr。
+    let (is_current, wake_waiters) = {
         let mut guard = state.channel.lock().await;
         if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &channel)) {
             *guard = None;
-            true
+            (true, true)
         } else {
-            false
+            (false, guard.is_none())
         }
     };
+    if wake_waiters {
+        let reason = if stderr.is_empty() {
+            "Claude 常驻进程已退出".to_string()
+        } else {
+            format!("Claude 常驻进程退出: {stderr}")
+        };
+        let mut waiters = state.control_waiters.lock().await;
+        for (_, waiter) in waiters.drain() {
+            let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
+        }
+    }
     if !is_current {
         return;
     }
 
-    let stderr = channel.stderr_snapshot().await;
-    {
-        let mut waiters = state.control_waiters.lock().await;
-        for (_, waiter) in waiters.drain() {
-            let _ = waiter.send(Err(ProviderError::Process("Claude 常驻进程已退出".into())));
-        }
-    }
     if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
         warn!("Claude 常驻进程退出，stderr: {stderr}");
     }

@@ -17,6 +17,7 @@ use crate::claude::control::{
     claude_permission_mode,
 };
 use crate::claude::map::ClaudeTurnParser;
+use crate::claude::quota::ClaudeQuotaCache;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -29,6 +30,7 @@ impl ClaudeSession {
     pub(crate) fn open(
         bin: PathBuf,
         spec: SessionLaunchSpec,
+        quota_cache: Arc<ClaudeQuotaCache>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let external_id = spec
             .external_id
@@ -77,6 +79,7 @@ impl ClaudeSession {
             questions: Mutex::new(HashMap::new()),
             control_waiters: Mutex::new(HashMap::new()),
             parser: Mutex::new(ClaudeTurnParser::new(parser_ext_id)),
+            quota_cache,
             turn_active: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -178,10 +181,11 @@ impl DriverSession for ClaudeSession {
         _fast: bool,
         _thinking: bool,
     ) -> Result<(), ProviderError> {
-        let effort_changed = *self.state.effort.lock().await != effort.map(str::to_string);
-        *self.state.model.lock().await = model.to_string();
-        *self.state.effort.lock().await = effort.map(str::to_string);
+        let next_effort = effort.map(str::to_string);
+        let effort_changed = *self.state.effort.lock().await != next_effort;
         if effort_changed && !self.state.turn_active.load(Ordering::SeqCst) {
+            *self.state.model.lock().await = model.to_string();
+            *self.state.effort.lock().await = next_effort;
             let old = self.state.channel.lock().await.take();
             if let Some(ch) = old {
                 ch.shutdown().await;
@@ -192,7 +196,6 @@ impl DriverSession for ClaudeSession {
         if let Some(ch) = ch
             && !ch.is_closed()
             && !model.trim().is_empty()
-            && model != "default"
         {
             self.state
                 .send_control(
@@ -201,11 +204,12 @@ impl DriverSession for ClaudeSession {
                 )
                 .await?;
         }
+        *self.state.model.lock().await = model.to_string();
+        *self.state.effort.lock().await = next_effort;
         Ok(())
     }
 
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError> {
-        *self.state.permission.lock().await = permission;
         let ch = self.state.channel.lock().await.clone();
         if let Some(ch) = ch
             && !ch.is_closed()
@@ -220,6 +224,7 @@ impl DriverSession for ClaudeSession {
                 )
                 .await?;
         }
+        *self.state.permission.lock().await = permission;
         Ok(())
     }
 

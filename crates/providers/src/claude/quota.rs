@@ -2,7 +2,7 @@
 //! - 登录态来自官方 `claude auth status --json`（不触碰钥匙串与未公开内部接口）；
 //! - 5 小时 / 7 天官方限额窗口来自 Claude Code 对话流中原生上报的 `rate_limits` / `rate_limit_event`。
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use mesh_protocol::{QuotaBucket, QuotaSource};
@@ -14,28 +14,47 @@ use crate::traits::ProviderQuotaSnapshot;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Default)]
-struct LiveClaudeQuota {
-    buckets: Vec<QuotaBucket>,
+/// 归属于 `ClaudeDriver` 实例的流式限额缓存（零全局静态态，多实例与单测完全隔离）。
+#[derive(Default)]
+pub(super) struct ClaudeQuotaCache {
+    buckets: Mutex<Vec<QuotaBucket>>,
 }
 
-fn live_cache() -> &'static Mutex<Option<LiveClaudeQuota>> {
-    static CACHE: OnceLock<Mutex<Option<LiveClaudeQuota>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-/// 当 Claude Code 在流式事件中上报官方 `rate_limits` / `rate_limit_event` 时更新内存快照。
-pub(super) fn record_stream_rate_limits(msg: &Value) {
-    let buckets = parse_claude_rate_limits(msg);
-    if buckets.is_empty() {
-        return;
+impl ClaudeQuotaCache {
+    /// 按窗口标签增量合并更新（收到单窗口 `rate_limit_event` 时保留其余窗口，不整表抹除）。
+    pub(super) fn record_msg(&self, msg: &Value) {
+        let incoming = parse_claude_rate_limits(msg);
+        if incoming.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        for item in incoming {
+            if let Some(existing) = guard.iter_mut().find(|b| b.label == item.label) {
+                *existing = item;
+            } else {
+                guard.push(item);
+            }
+        }
     }
-    if let Ok(mut guard) = live_cache().lock() {
-        *guard = Some(LiveClaudeQuota { buckets });
+
+    /// 读取有效窗口快照：未登录时清空不返回；已超过 `resets_at` 的陈旧窗口自动淘汰。
+    pub(super) fn snapshot(&self, logged_in: bool) -> Vec<QuotaBucket> {
+        let Ok(mut guard) = self.buckets.lock() else {
+            return Vec::new();
+        };
+        if !logged_in {
+            guard.clear();
+            return Vec::new();
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        guard.retain(|b| b.resets_at.is_none_or(|ts| ts > now_ms));
+        guard.clone()
     }
 }
 
-pub(super) async fn probe_claude_quota() -> ProviderQuotaSnapshot {
+pub(super) async fn probe_claude_quota(cache: &ClaudeQuotaCache) -> ProviderQuotaSnapshot {
     let Ok(bin) = find_claude_bin() else {
         return ProviderQuotaSnapshot::default();
     };
@@ -44,11 +63,7 @@ pub(super) async fn probe_claude_quota() -> ProviderQuotaSnapshot {
             Ok(out) if out.success => parse_auth_status(&out.stdout),
             _ => (false, None),
         };
-    let buckets = live_cache()
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|v| v.buckets.clone()))
-        .unwrap_or_default();
+    let buckets = cache.snapshot(logged_in);
     ProviderQuotaSnapshot {
         logged_in,
         plan_label,

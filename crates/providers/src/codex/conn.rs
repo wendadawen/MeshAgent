@@ -62,6 +62,8 @@ pub(super) struct CodexState {
     pub active_turn_id: Mutex<Option<String>>,
     pub last_usage: Mutex<Option<TurnUsage>>,
     pub turn_active: AtomicBool,
+    /// 是否正在执行显式手动压缩（`/compact`），防止正常轮次中的自动压缩 `thread/compacted` 误截断对话。
+    pub compacting: AtomicBool,
     pub cancelled: AtomicBool,
     pub stopped: AtomicBool,
 }
@@ -94,7 +96,7 @@ impl CodexState {
             .call(
                 "initialize",
                 json!({
-                    "clientInfo": { "name": "meshagent", "version": "0.1.0" },
+                    "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
                     "capabilities": {}
                 }),
                 Some(INIT_TIMEOUT),
@@ -160,6 +162,7 @@ impl CodexState {
         if !self.turn_active.swap(false, Ordering::SeqCst) {
             return;
         }
+        self.compacting.store(false, Ordering::SeqCst);
         *self.active_turn_id.lock().await = None;
         let usage = self.last_usage.lock().await.take();
         self.cancel_pending_requests().await;
@@ -310,7 +313,9 @@ async fn pump_inbound(
                     continue;
                 }
                 if method == "thread/compacted" {
-                    state.finish_turn(true, false, None).await;
+                    if state.compacting.load(Ordering::SeqCst) {
+                        state.finish_turn(true, false, None).await;
+                    }
                     continue;
                 }
                 for event in map_notification(&method, &params) {

@@ -16,6 +16,8 @@ pub(crate) struct ClaudeTurnParser {
     last_session_id: Option<String>,
     streamed_text: bool,
     started_tools: HashSet<String>,
+    /// 最近一次单步 `assistant.message.usage` 上报的真实上下文水位（避免用整轮多步累加的 `result.usage` 误报）。
+    last_context_used: Option<u64>,
 }
 
 impl ClaudeTurnParser {
@@ -24,18 +26,17 @@ impl ClaudeTurnParser {
             last_session_id: existing_external_id,
             streamed_text: false,
             started_tools: HashSet::new(),
+            last_context_used: None,
         }
     }
 
     pub(crate) fn reset_turn(&mut self) {
         self.streamed_text = false;
         self.started_tools.clear();
+        self.last_context_used = None;
     }
 
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
-        if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
-            super::quota::record_stream_rate_limits(msg);
-        }
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "system" => (self.on_system(msg), None),
@@ -129,6 +130,18 @@ impl ClaudeTurnParser {
             return Vec::new();
         };
         let mut out = Vec::new();
+        if let Some(u) = msg
+            .get("message")
+            .and_then(|m| m.get("usage"))
+            .and_then(|u| parse_usage(u, None))
+            && u.total_tokens > 0
+        {
+            self.last_context_used = Some(u.total_tokens);
+            out.push(DriverEvent::ContextUpdated {
+                used: u.total_tokens,
+                limit: None,
+            });
+        }
         for block in content {
             match block.get("type").and_then(Value::as_str).unwrap_or("") {
                 "text" if !self.streamed_text => {
@@ -197,11 +210,13 @@ impl ClaudeTurnParser {
             .get("usage")
             .and_then(|u| parse_usage(u, cost_usd_micros));
         let limit = parse_context_window(msg);
-        if let Some(ref u) = usage
-            && u.total_tokens > 0
-        {
+        let context_used = self
+            .last_context_used
+            .or_else(|| usage.as_ref().map(|u| u.total_tokens))
+            .unwrap_or(0);
+        if context_used > 0 && (self.last_context_used.is_none() || limit.is_some()) {
             out.push(DriverEvent::ContextUpdated {
-                used: u.total_tokens,
+                used: context_used,
                 limit,
             });
         }
@@ -211,18 +226,32 @@ impl ClaudeTurnParser {
             .get("result")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                is_err.then(|| {
+                    msg.get("errors")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("；")
+                        })
+                        .filter(|s| !s.is_empty())
+                })?
+            });
         if !is_err
             && !self.streamed_text
-            && let Some(body) = text
+            && let Some(ref body) = text
         {
             self.streamed_text = true;
-            out.push(DriverEvent::TextDelta {
-                text: body.to_string(),
-            });
+            out.push(DriverEvent::TextDelta { text: body.clone() });
         }
         let finish = if is_err {
-            (false, text.map(str::to_string), usage)
+            (false, text, usage)
         } else {
             (true, None, usage)
         };

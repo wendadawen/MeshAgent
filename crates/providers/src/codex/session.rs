@@ -70,6 +70,7 @@ impl CodexSession {
             active_turn_id: Mutex::new(None),
             last_usage: Mutex::new(None),
             turn_active: AtomicBool::new(false),
+            compacting: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         });
@@ -99,6 +100,7 @@ impl DriverSession for CodexSession {
             return Err(ProviderError::Process("当前已有轮次在执行".into()));
         }
         self.state.cancelled.store(false, Ordering::SeqCst);
+        self.state.compacting.store(true, Ordering::SeqCst);
         *self.state.last_usage.lock().await = None;
 
         let state = Arc::clone(&self.state);
@@ -200,6 +202,7 @@ impl DriverSession for CodexSession {
             return Err(ProviderError::Process("当前已有轮次在执行".into()));
         }
         self.state.cancelled.store(false, Ordering::SeqCst);
+        self.state.compacting.store(true, Ordering::SeqCst);
 
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
@@ -292,6 +295,17 @@ async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), Pr
         .and_then(Value::as_str)
     {
         *state.active_turn_id.lock().await = Some(tid.to_string());
+        // 若在 `turn/start` 往返期间用户已触发打断，拿到 turnId 后立刻补发原生打断。
+        if state.cancelled.load(Ordering::SeqCst) && !live.rpc.is_closed() {
+            let _ = live
+                .rpc
+                .call(
+                    "turn/interrupt",
+                    json!({ "threadId": live.thread_id, "turnId": tid }),
+                    Some(Duration::from_secs(5)),
+                )
+                .await;
+        }
     }
     Ok(())
 }

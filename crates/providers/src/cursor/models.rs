@@ -138,23 +138,29 @@ fn split_variant(id: &str) -> (String, Option<String>, bool, bool) {
 
 fn clean_family_label(family: &str, raw_label: &str) -> String {
     let mut trimmed = raw_label.replace('\u{200b}', "");
-    for token in [
-        "No Thinking",
-        "Thinking",
-        "(Fast)",
-        "Extra High",
-        "Minimal",
-        "Medium",
-        "XHigh",
-        "None",
-        "High",
-        "Fast",
-        "Low",
-        "Max",
-    ] {
-        trimmed = trimmed.replace(token, "");
+    // 先按词边界移除多词限定短语，再按空白分词过滤单词后缀，防止误伤 `"MiniMax"` 等模型名。
+    for phrase in ["No Thinking", "Extra High"] {
+        trimmed = trimmed.replace(phrase, " ");
     }
-    let cleaned = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|word| {
+            !matches!(
+                word.to_ascii_lowercase().as_str(),
+                "thinking"
+                    | "(fast)"
+                    | "minimal"
+                    | "medium"
+                    | "xhigh"
+                    | "none"
+                    | "high"
+                    | "fast"
+                    | "low"
+                    | "max"
+            )
+        })
+        .collect();
+    let cleaned = words.join(" ");
     if cleaned.is_empty() {
         family.to_string()
     } else {

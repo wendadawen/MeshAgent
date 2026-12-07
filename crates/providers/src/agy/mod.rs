@@ -52,7 +52,7 @@ impl SessionDriver for AgyDriver {
     }
 
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
-        quota::probe_agy_quota().await
+        self.0.probe_quota().await
     }
 
     async fn open(
@@ -75,6 +75,10 @@ impl AcpAdapter for AgyAdapter {
             *self.raw_models.lock().await = raw;
         }
         info
+    }
+
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+        quota::probe_agy_quota().await
     }
 
     async fn cached_models(&self) -> Vec<AcpModel> {
