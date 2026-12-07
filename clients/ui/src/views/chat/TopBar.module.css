@@ -102,6 +102,12 @@
   display: flex;
 }
 
+.quotaText {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
 .quotaLow {
   background: var(--color-warn-soft);
   color: var(--color-warn);

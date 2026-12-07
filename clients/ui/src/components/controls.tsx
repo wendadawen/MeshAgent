@@ -177,9 +177,24 @@ export function StatusDot(props: { tone: DotTone; large?: boolean; title?: strin
   );
 }
 
-/** 进度条用 SVG 绘制，宽度是元素属性而非内联样式；超过阈值变警示色。 */
-export function ProgressBar(props: { percent: number; variant: "thin" | "meter"; warnAt: number }) {
+/** 进度条用 SVG 绘制，宽度是元素属性而非内联样式；支持「已用」与「剩余电量」两种告警方向。 */
+export function ProgressBar(props: {
+  percent: number;
+  variant: "thin" | "meter";
+  warnAt: number;
+  tone?: "used" | "remaining";
+}) {
   const pct = Math.max(0, Math.min(100, props.percent));
+  const fillClass =
+    props.tone === "remaining"
+      ? pct <= 5
+        ? styles.barErr
+        : pct <= props.warnAt
+          ? styles.barWarn
+          : styles.barFill
+      : pct > props.warnAt
+        ? styles.barWarn
+        : styles.barFill;
   return (
     <svg
       className={cx(styles.bar, styles[props.variant])}
@@ -188,11 +203,7 @@ export function ProgressBar(props: { percent: number; variant: "thin" | "meter";
       aria-hidden="true"
     >
       <rect className={styles.barTrack} width="100" height="1" />
-      <rect
-        className={cx(styles.barFill, pct > props.warnAt && styles.barWarn)}
-        width={pct}
-        height="1"
-      />
+      <rect className={fillClass} width={pct} height="1" />
     </svg>
   );
 }

@@ -367,3 +367,7 @@
 .barWarn {
   fill: var(--color-warn);
 }
+
+.barErr {
+  fill: var(--color-err);
+}
