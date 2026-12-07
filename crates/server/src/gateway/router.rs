@@ -8,6 +8,7 @@ use mesh_transport::sanitize_relay_url_for_pairing;
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{self, Principal};
+use crate::gateway::mcp::validate_and_normalize_mcp;
 use crate::gateway::quotas;
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
@@ -433,6 +434,16 @@ pub(crate) async fn dispatch(
             count: state.sessions.sleep_idle_sessions().await,
         }),
         Command::SetSessionRoster { session_id, roster } => {
+            if !is_admin
+                && let Ok(existing) = state.sessions.get_session(&session_id).await
+                && existing.permission == PermissionMode::Auto
+                && roster.rows.iter().any(|row| row.permission.is_none())
+            {
+                return fail(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "读写权限 Link 不能在全自动会话中配置继承全自动权限的子会话编组行",
+                ));
+            }
             match state.sessions.set_session_roster(&session_id, roster).await {
                 Ok(session) => ok(Reply::Session(Box::new(session))),
                 Err(error) => fail(error),
@@ -443,23 +454,9 @@ pub(crate) async fn dispatch(
             Err(error) => fail(error),
         },
         Command::SaveExternalMcp { server } => {
-            if server.name.trim().is_empty() || server.command.trim().is_empty() {
-                return fail(ErrorPayload::new(
-                    ErrorCode::InvalidInput,
-                    "外部 MCP 名称与命令不能为空",
-                ));
-            }
-            if server.name.trim() == "mesh_team" {
-                return fail(ErrorPayload::new(
-                    ErrorCode::InvalidInput,
-                    "mesh_team 为内置总控 MCP 保留名称，请更换其它名称",
-                ));
-            }
-            let normalized = mesh_protocol::ExternalMcpServer {
-                name: server.name.trim().to_owned(),
-                command: server.command.trim().to_owned(),
-                args: server.args,
-                env: server.env,
+            let normalized = match validate_and_normalize_mcp(server) {
+                Ok(item) => item,
+                Err(error) => return fail(error),
             };
             if let Err(error) = state.store.save_external_mcp(&normalized).await {
                 return fail(error);
@@ -472,8 +469,16 @@ pub(crate) async fn dispatch(
             }
         }
         Command::DeleteExternalMcp { name } => {
-            if let Err(error) = state.store.delete_external_mcp(name.trim()).await {
-                return fail(error);
+            let trimmed = name.trim();
+            match state.store.delete_external_mcp(trimmed).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return fail(ErrorPayload::new(
+                        ErrorCode::NotFound,
+                        format!("外部 MCP 不存在: {trimmed}"),
+                    ));
+                }
+                Err(error) => return fail(error),
             }
             state.sessions.mark_all_mcp_dirty().await;
             notify_hub(state, HubScope::Mcps).await;

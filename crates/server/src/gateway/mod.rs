@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod errors;
+mod mcp;
 pub(crate) mod quotas;
 pub mod router;
 pub(crate) mod settings;
@@ -209,12 +210,37 @@ pub async fn serve(
         data_dir: meta.data_dir.clone(),
         log_path: meta.log_path.clone(),
     };
-    let reset_count = store
-        .reset_busy_sessions(chrono::Utc::now().timestamp_millis())
+    let now = chrono::Utc::now().timestamp_millis();
+    let reset_ids = store
+        .reset_busy_sessions(now)
         .await
         .map_err(|err| ServerError::Storage(err.to_string()))?;
-    if reset_count > 0 {
-        tracing::info!(reset_count, "已复位上次异常退出遗留的忙碌会话状态");
+    if !reset_ids.is_empty() {
+        for sid in &reset_ids {
+            let _ = store
+                .append_event(
+                    Some(sid),
+                    mesh_protocol::Event::TurnFinished {
+                        turn_id: format!("recovered-{now}"),
+                        ok: false,
+                        interrupted: true,
+                        error: Some(mesh_protocol::ErrorPayload::new(
+                            mesh_protocol::ErrorCode::AgentExited,
+                            "Hub 重启，上轮运行已中断",
+                        )),
+                        duration_ms: 0,
+                        wait_ms: 0,
+                        model: None,
+                        provider: None,
+                        usage: None,
+                    },
+                )
+                .await;
+        }
+        tracing::info!(
+            reset_count = reset_ids.len(),
+            "已复位上次异常退出遗留的忙碌会话状态并闭合未结回合"
+        );
     }
     let transport: Arc<dyn Transport> = Arc::new(LanTransport::encrypted(Some(keypair.clone())));
     let listener = transport

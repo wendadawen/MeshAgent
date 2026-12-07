@@ -27,6 +27,8 @@ pub(super) struct LiveState {
     pub session: Session,
     pub driver: Option<Arc<dyn DriverSession>>,
     pub queue: VecDeque<QueuedMessage>,
+    /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受手动打断 `hold_queue` 搁置。
+    pub system_queue: VecDeque<String>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
@@ -162,7 +164,7 @@ impl LiveState {
 pub(super) fn is_busy(status: SessionStatus) -> bool {
     matches!(
         status,
-        SessionStatus::Running | SessionStatus::WaitingApproval | SessionStatus::Queued
+        SessionStatus::Running | SessionStatus::WaitingApproval
     )
 }
 
@@ -174,6 +176,7 @@ impl LiveSession {
                 session,
                 driver: None,
                 queue: VecDeque::new(),
+                system_queue: VecDeque::new(),
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
                 turn_id: None,
@@ -217,6 +220,7 @@ impl LiveSession {
                 }
                 state.mcp_dirty = false;
                 if state.driver.is_some() {
+                    state.driver_gen = state.driver_gen.wrapping_add(1);
                     state.session.process_alive = false;
                     state.driver_started_at = None;
                     state.driver.take()
@@ -224,6 +228,7 @@ impl LiveSession {
                     None
                 }
             };
+            let had_stale = stale_driver.is_some();
             if let Some(old_driver) = stale_driver {
                 stop_driver(old_driver).await;
             }
@@ -245,7 +250,15 @@ impl LiveSession {
                 .await
                 .map_err(|err| SessionError::Storage(err.to_string()))?;
             if let Some(provider) = engine.extra_mcps.read().await.as_ref() {
-                mcp_servers.extend(provider(&session));
+                let extra = provider(&session);
+                if !extra.is_empty() {
+                    let reserved: std::collections::HashSet<String> = extra
+                        .iter()
+                        .map(|s| s.name.trim().to_ascii_lowercase())
+                        .collect();
+                    mcp_servers.retain(|s| !reserved.contains(&s.name.trim().to_ascii_lowercase()));
+                    mcp_servers.extend(extra);
+                }
             }
             let spec = SessionLaunchSpec {
                 cwd,
@@ -258,7 +271,16 @@ impl LiveSession {
                 mcp_servers,
                 auto_compact,
             };
-            let (boxed, rx) = provider.open(spec).await.map_err(provider_err)?;
+            let (boxed, rx) = match provider.open(spec).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if had_stale {
+                        let snapshot = self.inner.lock().await.session.clone();
+                        let _ = engine::publish_session(engine, &snapshot).await;
+                    }
+                    return Err(provider_err(err));
+                }
+            };
             let driver: Arc<dyn DriverSession> = Arc::from(boxed);
             let alive_now = driver.process_status().await.alive;
             let now = now_ms();
@@ -328,8 +350,9 @@ impl LiveSession {
     ) -> bool {
         let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
-            let active_queue =
-                !state.queue.is_empty() && !state.hold_queue && !state.session.archived;
+            let active_queue = ((!state.queue.is_empty() && !state.hold_queue)
+                || !state.system_queue.is_empty())
+                && !state.session.archived;
             if state.driver.is_none()
                 || is_busy(state.session.status)
                 || active_queue
@@ -422,6 +445,7 @@ mod tests {
             updated_at: 1_000,
             archived: false,
             parent_id: None,
+            worktree_base_branch: None,
             roster_row_id: None,
             roster: mesh_protocol::SessionRoster::default(),
             external_id: None,

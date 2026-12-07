@@ -15,6 +15,9 @@ use crate::storage::{Store, StoreError};
 /// 会话级动态额外 MCP 提供器（由装配层注入，用于给编组非空的父会话挂载总控 MCP，避免 `sessions` 反向依赖 `team`）。
 pub type ExtraMcpProvider = Arc<dyn Fn(&Session) -> Vec<ExternalMcpServer> + Send + Sync>;
 
+/// 内置免审工具校验器（由装配层注入，严格限定顶层非空编组会话与精确工具名白名单，避免 `sessions` 硬编码 `team` 标识）。
+pub type ToolAutoApproveChecker = Arc<dyn Fn(&Session, &str) -> bool + Send + Sync>;
+
 /// 会话引擎在各子模块之间传递的只读依赖。
 #[derive(Clone)]
 pub(super) struct Engine {
@@ -29,11 +32,14 @@ pub(super) struct Engine {
     pub auto_compact: Arc<RwLock<BTreeMap<ProviderKind, String>>>,
     /// 可选的会话级额外 MCP 提供器（如父会话内置总控 MCP）。
     pub extra_mcps: Arc<RwLock<Option<ExtraMcpProvider>>>,
+    /// 可选的内置工具免审校验器（由 `team` 在装配层注入）。
+    pub auto_approve_tool: Arc<RwLock<Option<ToolAutoApproveChecker>>>,
     pub data_dir: PathBuf,
 }
 
 impl Engine {
-    /// 为无项目会话分配并确保独立沙箱目录 `~/.meshagent/sessions/<id>/workspace/` 存在。
+    /// 为无项目会话分配并确保独立沙箱目录 `~/.meshagent/sessions/<id>/workspace/` 存在；
+    /// 若为无项目父会话拉起的子会话（`cwd = None` 且 `parent_id = Some(pid)`），共用父会话沙箱目录。
     pub(super) async fn resolve_working_dir(
         &self,
         session: &Session,
@@ -41,10 +47,11 @@ impl Engine {
         if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
             return Ok(PathBuf::from(cwd));
         }
+        let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
         let sandbox = self
             .data_dir
             .join("sessions")
-            .join(&session.id)
+            .join(owner_id)
             .join("workspace");
         tokio::fs::create_dir_all(&sandbox)
             .await

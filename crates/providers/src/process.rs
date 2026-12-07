@@ -459,6 +459,62 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
+/// 脱敏 CLI 错误输出中可能回显的外部 MCP 环境变量密钥值，避免泄露给日志或非管理员客户端。
+pub(crate) fn redact_mcp_secrets(
+    text: &str,
+    mcp_servers: &[mesh_protocol::ExternalMcpServer],
+) -> String {
+    let mut out = text.to_owned();
+    for server in mcp_servers {
+        for (_, val) in &server.env {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 {
+                out = out.replace(trimmed, "***");
+            }
+        }
+    }
+    out
+}
+
+/// 仅当前用户可读（`0o600`）的临时文件句柄，随 `Drop` 自动清理，避免密钥经命令行 `argv` 暴露。
+pub(crate) struct PrivateTempFile {
+    path: PathBuf,
+}
+
+impl PrivateTempFile {
+    pub(crate) fn create(prefix: &str, ext: &str, contents: &str) -> Result<Self, ProviderError> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("{prefix}-{}.{ext}", uuid::Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|err| ProviderError::Process(format!("创建私有临时配置文件失败: {err}")))?;
+        if let Err(err) = file.write_all(contents.as_bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(ProviderError::Process(format!(
+                "写入私有临时配置文件失败: {err}"
+            )));
+        }
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

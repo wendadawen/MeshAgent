@@ -16,6 +16,7 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         external_id: None,
         parent_id: None,
         worktree_branch: None,
+        worktree_base_branch: None,
         roster_row_id: None,
         roster: mesh_protocol::SessionRoster::default(),
         archived,
@@ -221,7 +222,85 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     drop(opened);
     let reopened = SqliteStore::open(&dir).await?;
     assert_eq!(reopened.get_meta("k").await?.as_deref(), Some("v"));
+
+    // 持久化重开验证：父子会话、编组、worktree 基准分支与外部 MCP 跨重启无损恢复，且 reset_busy_sessions 返回准确 ID。
+    reopened.save_session(&with_roster).await?;
+    let mut busy_child = sample_session("c-busy", "子会话", "/tmp/wt", 20, false);
+    busy_child.parent_id = Some("s-roster".into());
+    busy_child.roster_row_id = Some("r1".into());
+    busy_child.worktree_branch = Some("mesh/p-c".into());
+    busy_child.worktree_base_branch = Some("main".into());
+    busy_child.status = SessionStatus::Running;
+    reopened.save_session(&busy_child).await?;
+    reopened
+        .save_external_mcp(&ExternalMcpServer {
+            name: "docs".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "docs-mcp".into()],
+            env: vec![("TOKEN".into(), "abc".into())],
+        })
+        .await?;
     drop(reopened);
+
+    let after_restart = SqliteStore::open(&dir).await?;
+    let reset_ids = after_restart.reset_busy_sessions(99).await?;
+    assert_eq!(reset_ids, vec!["c-busy".to_string()]);
+    let c_loaded = after_restart
+        .get_session("c-busy")
+        .await?
+        .ok_or_else(|| StoreError::NotFound("c-busy".into()))?;
+    assert_eq!(c_loaded.parent_id.as_deref(), Some("s-roster"));
+    assert_eq!(c_loaded.worktree_branch.as_deref(), Some("mesh/p-c"));
+    assert_eq!(c_loaded.worktree_base_branch.as_deref(), Some("main"));
+    assert_eq!(c_loaded.status, SessionStatus::Idle);
+    assert_eq!(after_restart.list_external_mcps().await?.len(), 1);
+    drop(after_restart);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrates_legacy_sessions_table_missing_phase4_columns() -> Result<(), StoreError> {
+    let dir = std::env::temp_dir().join(format!("mesh-legacy-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| StoreError::Init(e.to_string()))?;
+    let db_path = dir.join("mesh.db");
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .map_err(|e| StoreError::Init(e.to_string()))?;
+    // 构造不含 `roster_json` 与 `worktree_base_branch` 的旧版表结构。
+    sqlx::query(
+        "CREATE TABLE sessions (\
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
+            model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
+            status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
+            archived INTEGER NOT NULL, context_used INTEGER, \
+            context_limit INTEGER NOT NULL DEFAULT 0, \
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+            effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
+            worktree_branch TEXT, roster_row_id TEXT)",
+    )
+    .execute(&pool)
+    .await
+    .map_err(query_err)?;
+    pool.close().await;
+
+    let migrated = SqliteStore::open(&dir).await?;
+    let mut s = sample_session("legacy-1", "旧库升级", "/tmp", 5, false);
+    s.worktree_base_branch = Some("main".into());
+    migrated.save_session(&s).await?;
+    let loaded = migrated
+        .get_session("legacy-1")
+        .await?
+        .ok_or_else(|| StoreError::NotFound("legacy-1".into()))?;
+    assert_eq!(loaded.worktree_base_branch.as_deref(), Some("main"));
+    drop(migrated);
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }

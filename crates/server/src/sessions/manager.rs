@@ -59,6 +59,7 @@ impl SessionManager {
             shutting_down: Arc::new(AtomicBool::new(false)),
             auto_compact: Arc::new(RwLock::new(BTreeMap::new())),
             extra_mcps: Arc::new(RwLock::new(None)),
+            auto_approve_tool: Arc::new(RwLock::new(None)),
             data_dir,
         };
         let lives = Arc::new(Mutex::new(HashMap::new()));

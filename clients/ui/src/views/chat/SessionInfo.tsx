@@ -157,15 +157,23 @@ export function SessionInfo(props: { session: Session }) {
         </button>
       </div>
       <MenuSep />
-      {parent ? (
+      {session.parent_id ? (
         <>
           <div className={styles.uh}>来源</div>
           <div className={styles.ur}>
             <span>父会话</span>
-            <button type="button" className={styles.upath} onClick={() => selectSession(parent.id)}>
-              <span>{titleOf(parent)}</span>
-              <Icon name="chevR" size={12} />
-            </button>
+            {parent ? (
+              <button
+                type="button"
+                className={styles.upath}
+                onClick={() => selectSession(parent.id)}
+              >
+                <span>{titleOf(parent)}</span>
+                <Icon name="chevR" size={12} />
+              </button>
+            ) : (
+              <span>{session.parent_id.slice(0, 8)}</span>
+            )}
           </div>
           {session.worktree_branch ? <Row label="隔离分支">{session.worktree_branch}</Row> : null}
         </>

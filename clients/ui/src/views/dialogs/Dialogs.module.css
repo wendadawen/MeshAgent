@@ -341,7 +341,7 @@
   gap: 6px;
   padding: 8px 10px;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border-soft);
+  border: 1px solid var(--color-line);
   background: var(--color-surface-sub);
 }
 

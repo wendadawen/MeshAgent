@@ -63,10 +63,14 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const visibleModels = useVisibleModels(provider);
   const [modelId, setModelId] = useState<string | null>(last.model);
   const model = pickModel(visibleModels, modelId, info?.default_model ?? null);
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const [effort, setEffort] = useState<string | null>(last.effort);
   const [fast, setFast] = useState(last.fast);
   const [thinking, setThinking] = useState<boolean | null>(last.thinking);
-  const [permission, setPermission] = useState<PermissionMode>(last.permission);
+  const [permission, setPermission] = useState<PermissionMode>(isAdmin ? last.permission : "ask");
+  useEffect(() => {
+    if (!isAdmin && permission === "auto") setPermission("ask");
+  }, [isAdmin, permission]);
   const [noDir, setNoDir] = useState(props.noDir);
   const [dir, setDir] = useState<string | null>(null);
   const [roster, setRoster] = useState<SessionRoster>({ rows: [], silent_wake_minutes: 5 });
@@ -219,12 +223,14 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
         权限
         <span className={styles.spacer} />
         <Segmented
-          value={permission}
+          value={isAdmin ? permission : "ask"}
           options={
-            [
-              ["auto", "全自动"],
-              ["ask", "需审批"],
-            ] as const
+            isAdmin
+              ? ([
+                  ["auto", "全自动"],
+                  ["ask", "需审批"],
+                ] as const)
+              : ([["ask", "需审批"]] as const)
           }
           onChange={setPermission}
         />

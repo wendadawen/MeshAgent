@@ -56,8 +56,6 @@ pub enum SessionStatus {
     /// 空闲，可立即接收新消息。
     #[default]
     Idle,
-    /// 排队等待可用槽位（子会话编组满员时使用）。
-    Queued,
     /// 正在执行当前轮次。
     Running,
     /// 等待人工审批或回答提问。
@@ -160,6 +158,9 @@ pub struct Session {
     /// 子会话对应的隔离 Git worktree 分支名（如有）。
     #[serde(default)]
     pub worktree_branch: Option<String>,
+    /// 创建 worktree 时主仓库所处的基准分支名（合并时核对防合错分支）。
+    #[serde(default)]
+    pub worktree_base_branch: Option<String>,
     /// 子会话来自父会话编组中的哪一行。
     #[serde(default)]
     pub roster_row_id: Option<String>,

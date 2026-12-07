@@ -3,14 +3,16 @@
 //! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions`、`storage` 与 `workspace::GitOps`。
 
 mod events;
-pub mod mcp_bridge;
+pub(crate) mod mcp_bridge;
 mod rpc;
 mod scheduler;
+mod schema;
 mod tools;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mesh_protocol::{ExternalMcpServer, Session};
@@ -18,7 +20,7 @@ use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use crate::ServerError;
-use crate::sessions::{ExtraMcpProvider, SessionManager};
+use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
 use crate::team::scheduler::TeamState;
 use crate::workspace::GitOps;
 
@@ -28,13 +30,20 @@ pub const TEAM_MCP_NAME: &str = "mesh_team";
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 
+/// 每个顶层父会话独立绑定的环回鉴权令牌簿（彻底杜绝跨父会话越权与子会话冒充）。
+#[derive(Default)]
+struct SessionTokenBook {
+    /// `parent_id -> (token, token_file_path)`
+    by_parent: HashMap<String, (String, PathBuf)>,
+}
+
 /// 子会话编组总控协调器。
 pub struct TeamCoordinator {
     sessions: Arc<SessionManager>,
     git: Arc<dyn GitOps>,
     data_dir: PathBuf,
     rpc_addr: SocketAddr,
-    rpc_token: String,
+    tokens: StdMutex<SessionTokenBook>,
     escalation_timeout: Duration,
     state: Arc<Mutex<TeamState>>,
     shutdown: Arc<Notify>,
@@ -77,13 +86,12 @@ impl TeamCoordinator {
         let rpc_addr = listener
             .local_addr()
             .map_err(|err| ServerError::Runtime(format!("读取总控环回端口失败: {err}")))?;
-        let rpc_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let coord = Arc::new(Self {
             sessions,
             git,
             data_dir,
             rpc_addr,
-            rpc_token,
+            tokens: StdMutex::new(SessionTokenBook::default()),
             escalation_timeout,
             state: Arc::new(Mutex::new(TeamState::default())),
             shutdown: Arc::new(Notify::new()),
@@ -116,12 +124,22 @@ impl TeamCoordinator {
         Arc::new(move |session: &Session| coord.mcp_for_session(session))
     }
 
+    /// 返回给 `SessionManager` 注入的内置总控工具免审校验器（精确白名单，零跨层硬编码）。
+    pub fn auto_approve_tool_checker(self: &Arc<Self>) -> ToolAutoApproveChecker {
+        Arc::new(schema::is_builtin_team_tool)
+    }
+
     /// 仅对配置了非空编组的顶层会话挂载内置总控 MCP；子会话绝不挂载，从能力边界封死嵌套孙会话。
+    ///
+    /// 每个父会话使用独立高熵令牌并写入 `0o600` 私有文件，避免令牌进入 CLI `argv` 或进程 `env`。
     pub fn mcp_for_session(&self, session: &Session) -> Vec<ExternalMcpServer> {
         if session.parent_id.is_some() || session.roster.is_empty() {
             return Vec::new();
         }
         let Ok(exe) = std::env::current_exe() else {
+            return Vec::new();
+        };
+        let Some(token_path) = self.ensure_session_token_file(&session.id) else {
             return Vec::new();
         };
         vec![ExternalMcpServer {
@@ -131,11 +149,60 @@ impl TeamCoordinator {
                 "mcp-bridge".to_owned(),
                 "--addr".to_owned(),
                 self.rpc_addr.to_string(),
-                "--session".to_owned(),
-                session.id.clone(),
+                "--token-file".to_owned(),
+                token_path.to_string_lossy().into_owned(),
             ],
-            env: vec![("MESHAGENT_TEAM_TOKEN".to_owned(), self.rpc_token.clone())],
+            env: Vec::new(),
         }]
+    }
+
+    /// 为指定顶层父会话签发或复用独立令牌，并持久化至 `0o600` 私有文件。
+    fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
+        let mut book = self.tokens.lock().ok()?;
+        if let Some((tok, path)) = book.by_parent.get(parent_id)
+            && write_private_token(path, tok).is_ok()
+        {
+            return Some(path.clone());
+        }
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let path = token_file_path(&self.data_dir, parent_id);
+        if write_private_token(&path, &token).is_err() {
+            return None;
+        }
+        book.by_parent
+            .insert(parent_id.to_owned(), (token, path.clone()));
+        Some(path)
+    }
+
+    /// 按恒定时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id`。
+    pub(super) fn resolve_parent_by_token(&self, candidate: &str) -> Option<String> {
+        if candidate.is_empty() {
+            return None;
+        }
+        let book = self.tokens.lock().ok()?;
+        let mut matched: Option<String> = None;
+        for (parent_id, (token, _)) in &book.by_parent {
+            if ct_eq(token.as_bytes(), candidate.as_bytes()) {
+                matched = Some(parent_id.clone());
+            }
+        }
+        matched
+    }
+
+    /// 父会话归档或清空编组时立即吊销其独立总控令牌并删除磁盘凭据文件。
+    pub(super) fn revoke_session_token(&self, parent_id: &str) {
+        if let Ok(mut book) = self.tokens.lock()
+            && let Some((_, path)) = book.by_parent.remove(parent_id)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// 为测试签发指定父会话的独立总控令牌。
+    pub fn issue_session_token(&self, parent_id: &str) -> Option<String> {
+        let _ = self.ensure_session_token_file(parent_id)?;
+        let book = self.tokens.lock().ok()?;
+        book.by_parent.get(parent_id).map(|(tok, _)| tok.clone())
     }
 
     /// 供内部测试或总控桥接直接调用工具入口。
@@ -153,20 +220,62 @@ impl TeamCoordinator {
         self.rpc_addr
     }
 
-    /// 本机环回总控鉴权口令（供测试使用）。
-    pub fn rpc_token(&self) -> &str {
-        &self.rpc_token
-    }
-
     /// 返回可用于统一停机的通知句柄。
     pub fn shutdown_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.shutdown)
     }
 
-    /// 停止总控后台监听与看门狗任务。
+    /// 停止总控后台监听与看门狗任务并清理运行时令牌文件。
     pub fn shutdown(&self) {
         self.shutdown.notify_waiters();
+        if let Ok(mut book) = self.tokens.lock() {
+            for (_, (_, path)) in book.by_parent.drain() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
+}
+
+fn token_file_path(data_dir: &Path, parent_id: &str) -> PathBuf {
+    data_dir
+        .join("runtime")
+        .join(format!("team-{parent_id}.token"))
+}
+
+fn write_private_token(path: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]

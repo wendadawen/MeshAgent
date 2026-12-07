@@ -48,8 +48,8 @@ pub trait Store: Send + Sync {
         include_archived: bool,
         query: Option<&str>,
     ) -> Result<Vec<Session>, StoreError>;
-    /// 启动时一次性重置上次异常退出遗留的忙碌状态会话，避免读路径出现写副作用。
-    async fn reset_busy_sessions(&self, now: i64) -> Result<u64, StoreError>;
+    /// 启动时一次性重置上次异常退出遗留的忙碌状态会话，并返回被重置的会话 ID 列表以便闭合未结回合。
+    async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError>;
 
     /// 追加一条带严格自增序号 `seq` 的事件并落盘返回完整信封。
     async fn append_event(

@@ -16,7 +16,9 @@ const KINDS: { match: RegExp; label: string; prompt: string }[] = [
 ];
 
 function kindOf(name: string) {
-  return KINDS.find((k) => k.match.test(name)) ?? { label: name, prompt: "›" };
+  const trimmed = name.trim();
+  if (!trimmed) return { label: "工具", prompt: "›" };
+  return KINDS.find((k) => k.match.test(trimmed)) ?? { label: trimmed, prompt: "›" };
 }
 
 /** 去掉各家标题里与类别重复的英文动词、反引号与 `zsh -lc '…'` 外壳，只留命令本身。 */
@@ -64,10 +66,12 @@ export function ToolCard(props: {
       </button>
       {open ? (
         <div className={styles.term}>
-          <div className={styles.line}>
-            <span className={styles.prompt}>{kind.prompt}</span>
-            {command}
-          </div>
+          {command ? (
+            <div className={styles.line}>
+              <span className={styles.prompt}>{kind.prompt}</span>
+              {command}
+            </div>
+          ) : null}
           <pre className={styles.out}>
             {props.ok === null ? "执行中…" : colorize(shown || "(无输出)")}
           </pre>

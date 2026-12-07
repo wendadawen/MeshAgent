@@ -339,6 +339,7 @@ export async function updateLinkLevel(linkId: string, level: LinkLevel) {
         useMesh.setState({
           currentLink: updated,
           links: stillAdmin ? useMesh.getState().links : [],
+          externalMcps: stillAdmin ? useMesh.getState().externalMcps : [],
         });
       }
     }
@@ -433,11 +434,12 @@ export async function saveExternalMcp(server: ExternalMcpServer): Promise<boolea
   try {
     const reply = await invoke({ type: "save_external_mcp", server });
     if (reply.type !== "external_mcps") throw unexpected(reply);
-    if (isHubEpoch(epoch)) useMesh.setState({ externalMcps: reply.servers });
+    if (!isHubEpoch(epoch)) return false;
+    useMesh.setState({ externalMcps: reply.servers });
     toast(`已保存外部 MCP「${server.name}」`);
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }
@@ -448,11 +450,12 @@ export async function deleteExternalMcp(name: string): Promise<boolean> {
   try {
     const reply = await invoke({ type: "delete_external_mcp", name });
     if (reply.type !== "external_mcps") throw unexpected(reply);
-    if (isHubEpoch(epoch)) useMesh.setState({ externalMcps: reply.servers });
+    if (!isHubEpoch(epoch)) return false;
+    useMesh.setState({ externalMcps: reply.servers });
     toast(`已删除外部 MCP「${name}」`);
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }

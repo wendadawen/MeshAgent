@@ -70,7 +70,7 @@ export function idleCountdownText(
   idleMinutes: number | null,
   style: "paren" | "dot" = "paren",
 ): string {
-  if (status === "running" || status === "waiting_approval" || status === "queued") {
+  if (status === "running" || status === "waiting_approval") {
     return "运行中";
   }
   const idleMs = Math.max(0, now - lastActiveAt);

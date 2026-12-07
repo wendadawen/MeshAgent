@@ -77,8 +77,8 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     });
   }, [props.narrow]);
 
-  // 管理级专属页面仅 admin 可见；网络（含本机局域网/中继开关）、Agents（只读）与用量页对读写 Link 保持开放。
-  const hideAdminPages = currentLink?.level === "write";
+  // 管理级专属页面严格白名单仅 admin 可见；网络（含本机局域网/中继开关）、Agents（只读）与用量页对读写 Link 保持开放。
+  const hideAdminPages = currentLink?.level !== "admin";
   const visibleHubPages = hideAdminPages
     ? HUB_PAGES.filter(([k]) => !ADMIN_ONLY_PAGES.has(k))
     : HUB_PAGES;

@@ -91,6 +91,7 @@ impl SessionManager {
             external_id: None,
             parent_id: None,
             worktree_branch: None,
+            worktree_base_branch: None,
             roster_row_id: None,
             roster,
             archived: false,

@@ -78,6 +78,12 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        if !cols.iter().any(|c| c.1 == "worktree_base_branch") {
+            sqlx::query("ALTER TABLE sessions ADD COLUMN worktree_base_branch TEXT")
+                .execute(&pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
         Ok(Self { pool })
     }
 }
@@ -149,6 +155,7 @@ impl Store for SqliteStore {
             .bind(&session.external_id)
             .bind(&session.parent_id)
             .bind(&session.worktree_branch)
+            .bind(&session.worktree_base_branch)
             .bind(&session.roster_row_id)
             .bind(roster_json)
             .bind(archived)
@@ -234,16 +241,27 @@ impl Store for SqliteStore {
         rows.into_iter().map(SessionRow::into_session).collect()
     }
 
-    async fn reset_busy_sessions(&self, now: i64) -> Result<u64, StoreError> {
-        let result = sqlx::query(
-            "UPDATE sessions SET status = 'idle', updated_at = ? \
+    async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(query_err)?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM sessions \
              WHERE status IN ('running', 'waiting_approval', 'waiting_question', 'queued')",
         )
-        .bind(now)
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(query_err)?;
-        Ok(result.rows_affected())
+        if !rows.is_empty() {
+            sqlx::query(
+                "UPDATE sessions SET status = 'idle', updated_at = ? \
+                 WHERE status IN ('running', 'waiting_approval', 'waiting_question', 'queued')",
+            )
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(query_err)?;
+        }
+        tx.commit().await.map_err(query_err)?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
     async fn append_event(

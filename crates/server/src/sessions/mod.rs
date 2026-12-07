@@ -12,7 +12,7 @@ mod records;
 mod telemetry;
 mod turn;
 
-pub use engine::ExtraMcpProvider;
+pub use engine::{ExtraMcpProvider, ToolAutoApproveChecker};
 pub use error::SessionError;
 pub use handoff::SwitchAgentParams;
 pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager};

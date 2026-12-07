@@ -109,7 +109,7 @@ export function useQueue(sessionId: string | null): QueuedMessage[] {
 }
 
 export function isStatusBusy(status: SessionStatus | undefined): boolean {
-  return status === "running" || status === "waiting_approval" || status === "queued";
+  return status === "running" || status === "waiting_approval";
 }
 
 export function isBusy(session: Session | null | undefined): boolean {

@@ -149,6 +149,7 @@ export function makeSession(
     external_id: null,
     parent_id: null,
     worktree_branch: null,
+    worktree_base_branch: null,
     roster_row_id: null,
     roster: { rows: [], silent_wake_minutes: 5 },
     archived: false,

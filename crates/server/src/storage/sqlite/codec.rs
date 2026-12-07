@@ -18,7 +18,7 @@ pub(super) const SCHEMA: &[&str] = &[
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
-        worktree_branch TEXT, roster_row_id TEXT, roster_json TEXT)",
+        worktree_branch TEXT, worktree_base_branch TEXT, roster_row_id TEXT, roster_json TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
@@ -34,19 +34,20 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, cwd, permission, \
-    status, external_id, parent_id, worktree_branch, roster_row_id, roster_json, archived, \
+    status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, \
     context_used, context_limit, created_at, updated_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, cwd, \
-    permission, status, external_id, parent_id, worktree_branch, roster_row_id, roster_json, \
+    permission, status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, \
     archived, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, cwd = excluded.cwd, \
     permission = excluded.permission, status = excluded.status, \
     external_id = excluded.external_id, \
     parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
+    worktree_base_branch = excluded.worktree_base_branch, \
     roster_row_id = excluded.roster_row_id, roster_json = excluded.roster_json, archived = excluded.archived, \
     context_used = excluded.context_used, context_limit = excluded.context_limit, \
     created_at = excluded.created_at, updated_at = excluded.updated_at";
@@ -66,6 +67,7 @@ pub(super) struct SessionRow {
     external_id: Option<String>,
     parent_id: Option<String>,
     worktree_branch: Option<String>,
+    worktree_base_branch: Option<String>,
     roster_row_id: Option<String>,
     roster_json: Option<String>,
     archived: i64,
@@ -183,6 +185,7 @@ impl SessionRow {
             external_id: self.external_id,
             parent_id: self.parent_id,
             worktree_branch: self.worktree_branch,
+            worktree_base_branch: self.worktree_base_branch,
             roster_row_id: self.roster_row_id,
             roster,
             archived: self.archived != 0,

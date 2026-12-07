@@ -28,7 +28,7 @@ import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
-import type { ImageAttachment, Session } from "../../state/types";
+import type { ImageAttachment, QueuedMessage, Session } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar, readImage, SlashMenu } from "./ComposerParts";
@@ -44,6 +44,7 @@ export function Composer(props: { session: Session }) {
   const draft = useMesh((s) => s.drafts[sid]) ?? draftOf(sid);
   const focusTick = useMesh((s) => s.focusTick);
   const connected = useMesh((s) => s.connection.state === "connected");
+  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const queue = useQueue(sid);
   const models = useModels(session.provider);
   const sendKey = usePrefs((s) => s.sendKey);
@@ -181,6 +182,19 @@ export function Composer(props: { session: Session }) {
     apply: (h) => setPrefs({ inputMin: clamp(h, 0, Math.round(window.innerHeight * 0.6)) }),
   });
 
+  const recallQueued = async (item: QueuedMessage) => {
+    const ok = await cancelQueued(item.id);
+    if (!ok) return;
+    const latest = draftOf(sid);
+    const mergedText =
+      latest.text.trim().length > 0 && item.text.trim().length > 0
+        ? `${item.text}\n${latest.text}`
+        : item.text || latest.text;
+    const mergedImages = [...item.images, ...latest.images].slice(0, MAX_IMAGES);
+    setDraft(sid, { text: mergedText, images: mergedImages });
+    input.current?.focus({ preventScroll: true });
+  };
+
   const stopMode = busy && !hasInput;
   const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""]
     .filter(Boolean)
@@ -190,7 +204,7 @@ export function Composer(props: { session: Session }) {
       <QueueBar
         queue={queue}
         onSendNow={(q) => void sendQueuedNow(q)}
-        onRemove={(id) => void cancelQueued(id)}
+        onRemove={(item) => void recallQueued(item)}
       />
       <div
         className={boxClass}
@@ -284,16 +298,24 @@ export function Composer(props: { session: Session }) {
           </div>
           <button
             type="button"
-            disabled={archived}
+            disabled={archived || (!isAdmin && session.permission === "ask")}
             className={
               session.permission === "ask" ? `${styles.chip} ${styles.chipAsk}` : styles.chip
             }
             aria-label={
               session.permission === "ask"
-                ? "当前权限：需审批，点击切换全自动"
+                ? isAdmin
+                  ? "当前权限：需审批，点击切换全自动"
+                  : "当前权限：需审批（仅管理员可切换全自动）"
                 : "当前权限：全自动，点击切换需审批"
             }
-            title={session.permission === "ask" ? "需审批" : "全自动"}
+            title={
+              session.permission === "ask"
+                ? isAdmin
+                  ? "需审批"
+                  : "需审批（仅管理员可切换全自动）"
+                : "全自动"
+            }
             onClick={() => void setPermission(session.permission === "ask" ? "auto" : "ask")}
           >
             <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />

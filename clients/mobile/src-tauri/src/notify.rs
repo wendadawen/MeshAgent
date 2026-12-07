@@ -10,6 +10,7 @@ use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 
 const MAX_TITLE_CACHE: usize = 512;
+type PendingKey = (Option<String>, String);
 
 /// 与前端 `NotifySyncPrefs` 对齐的通知偏好开关。
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -38,8 +39,8 @@ pub struct MobileNotifier {
     last_notified_seq: Mutex<HashMap<String, u64>>,
     /// 断线重连进入补齐窗口时记录 `latest_seq`，抑制历史补齐风暴并仅对未结审批/提问做单条汇总。
     catchup_until: Mutex<HashMap<String, u64>>,
-    /// 补齐窗口内仍处于挂起态的审批/提问 ID（按 hub 分组）。
-    catchup_pending: Mutex<HashMap<String, HashSet<String>>>,
+    /// 补齐窗口内仍处于挂起态的审批/提问 `(session_id, request_id)`（按 hub 分组，同 ID 自动去重且随回合结束清理）。
+    catchup_pending: Mutex<HashMap<String, HashSet<PendingKey>>>,
 }
 
 impl MobileNotifier {
@@ -143,7 +144,7 @@ impl MobileNotifier {
             .and_then(|map| map.get(hub_id).copied());
         if let Some(target_seq) = in_catchup {
             if envelope.seq <= target_seq {
-                self.track_catchup_pending(hub_id, &envelope.event);
+                self.track_catchup_pending(hub_id, envelope.session_id.as_deref(), &envelope.event);
                 if let Ok(mut seqs) = self.last_notified_seq.lock() {
                     let entry = seqs.entry(hub_id.to_owned()).or_insert(0);
                     if envelope.seq > *entry {
@@ -195,28 +196,32 @@ impl MobileNotifier {
         }
     }
 
-    fn track_catchup_pending(&self, hub_id: &str, event: &Event) {
+    fn track_catchup_pending(&self, hub_id: &str, session_id: Option<&str>, event: &Event) {
         let Ok(mut pending) = self.catchup_pending.lock() else {
             return;
         };
         let set = pending.entry(hub_id.to_owned()).or_default();
+        let sid = session_id.map(str::to_owned);
         match event {
             Event::ApprovalRequested { request } if !request.awaiting_parent => {
-                set.insert(format!("a:{}", request.id));
+                set.insert((sid, request.id.clone()));
             }
             Event::ApprovalResolved { approval_id, .. } => {
-                set.remove(&format!("a:{approval_id}"));
-                set.remove(&format!("e:{approval_id}"));
+                set.retain(|(_, id)| id != approval_id);
             }
             Event::QuestionRequested { request } if !request.awaiting_parent => {
-                set.insert(format!("q:{}", request.id));
+                set.insert((sid, request.id.clone()));
             }
             Event::QuestionResolved { question_id, .. } => {
-                set.remove(&format!("q:{question_id}"));
-                set.remove(&format!("e:{question_id}"));
+                set.retain(|(_, id)| id != question_id);
             }
-            Event::RequestEscalated { request_id } => {
-                set.insert(format!("e:{request_id}"));
+            Event::RequestEscalated { request_id, .. } => {
+                set.insert((sid, request_id.clone()));
+            }
+            Event::TurnFinished { .. } | Event::SessionCleared => {
+                if let Some(target) = session_id {
+                    set.retain(|(s, _)| s.as_deref() != Some(target));
+                }
             }
             _ => {}
         }
@@ -283,8 +288,12 @@ impl MobileNotifier {
             Event::QuestionRequested { request } if prefs.approval && !request.awaiting_parent => {
                 Some("等待回答".to_owned())
             }
-            Event::RequestEscalated { .. } if prefs.approval => {
-                Some("子会话请求已上报，需人工处理".to_owned())
+            Event::RequestEscalated { is_question, .. } if prefs.approval => {
+                Some(if *is_question {
+                    "子会话提问已上报，需人工回答".to_owned()
+                } else {
+                    "子会话审批已上报，需人工处理".to_owned()
+                })
             }
             _ => None,
         }

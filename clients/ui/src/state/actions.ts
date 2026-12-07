@@ -234,9 +234,11 @@ export async function createSession(input: NewSession): Promise<boolean> {
 }
 
 export async function setSessionRoster(sessionId: string, roster: SessionRoster): Promise<boolean> {
+  const epoch = currentHubEpoch();
   try {
     const reply = await invoke({ type: "set_session_roster", session_id: sessionId, roster });
     if (reply.type !== "session") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return false;
     const { type: _t, ...session } = reply;
     useMesh.setState((s) => ({
       sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
@@ -244,7 +246,7 @@ export async function setSessionRoster(sessionId: string, roster: SessionRoster)
     toast(roster.rows.length > 0 ? "子会话编组已保存" : "已清空子会话编组");
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }
@@ -317,10 +319,14 @@ export function sendQueuedNow(item: QueuedMessage) {
   });
 }
 
-export function cancelQueued(queueId: string) {
-  return run(() =>
-    mutate({ type: "cancel_queued_message", session_id: requireActive(), queue_id: queueId }),
-  );
+export async function cancelQueued(queueId: string): Promise<boolean> {
+  try {
+    await mutate({ type: "cancel_queued_message", session_id: requireActive(), queue_id: queueId });
+    return true;
+  } catch (err) {
+    reportError(err);
+    return false;
+  }
 }
 
 export function interrupt() {

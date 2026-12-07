@@ -1,0 +1,173 @@
+//! 内置总控 MCP 工具名称白名单与 JSON Schema 定义。
+
+use mesh_protocol::Session;
+use serde_json::{Value, json};
+
+use crate::team::TEAM_MCP_NAME;
+
+/// 内置总控 MCP 的全部精确工具名白名单（与免审校验及工具分派共享单一事实源）。
+pub(super) const TEAM_TOOL_NAMES: &[&str] = &[
+    "mesh_team_list_roster",
+    "mesh_team_list_children",
+    "mesh_team_spawn_child",
+    "mesh_team_send_to_child",
+    "mesh_team_read_child",
+    "mesh_team_stop_child",
+    "mesh_team_worktree_summary",
+    "mesh_team_worktree_merge",
+    "mesh_team_worktree_discard",
+    "mesh_team_decide_request",
+];
+
+/// 精确判定一个待审批工具名是否属于当前会话已挂载的内置总控 MCP 工具。
+///
+/// 仅当「顶层会话 && 编组非空 && 精确匹配内置 10 个工具名或其标准 MCP 前缀」时放行，
+/// 彻底封死外部 MCP 借子串伪造工具名绕过 `Ask` 审批的漏洞。
+pub(super) fn is_builtin_team_tool(session: &Session, raw_tool_name: &str) -> bool {
+    if session.parent_id.is_some() || session.roster.is_empty() {
+        return false;
+    }
+    let trimmed = raw_tool_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = trimmed
+        .strip_prefix(&format!("mcp__{TEAM_MCP_NAME}__"))
+        .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}:")))
+        .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}/")))
+        .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}.")))
+        .unwrap_or(trimmed);
+    TEAM_TOOL_NAMES.contains(&candidate)
+}
+
+/// 合规 MCP 工具注解（Codex 在 `approvalPolicy: never` 模式下要求工具携带非破坏性注解）。
+fn safe_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+    })
+}
+
+/// 返回内置总控 MCP 暴露的全部工具清单（工具名均以 `mesh_team_` 开头）。
+pub(super) fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "mesh_team_list_roster",
+            "description": "查看当前会话的子会话编组模板行（row_id、厂商、模型、并发上限与当前运行/排队数）",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_list_children",
+            "description": "列出当前父会话下所有未归档子会话（含状态、隔离分支、待裁决请求与排队任务）",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_spawn_child",
+            "description": "按指定编组行派发一个全新干净上下文的单层子会话；超并发上限时自动排队；可选独立 Git worktree",
+            "inputSchema": {
+                "type": "object",
+                "required": ["row_id", "task"],
+                "properties": {
+                    "row_id": { "type": "string", "description": "编组行 ID（来自 mesh_team_list_roster）" },
+                    "title": { "type": "string", "description": "简短子任务标题（显示在侧栏）" },
+                    "task": { "type": "string", "description": "下发给子会话的完整任务背景与目标要求" },
+                    "use_worktree": { "type": "boolean", "description": "是否在独立 Git worktree 中隔离改代码（仅父会话位于 Git 仓库时生效）" }
+                }
+            },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_send_to_child",
+            "description": "向已有子会话发送续聊/追问消息（完整保留该子会话上下文）",
+            "inputSchema": {
+                "type": "object",
+                "required": ["child_id", "message"],
+                "properties": {
+                    "child_id": { "type": "string" },
+                    "message": { "type": "string" }
+                }
+            },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_read_child",
+            "description": "读取子会话的最新正文输出、状态、待裁决请求与错误摘要",
+            "inputSchema": {
+                "type": "object",
+                "required": ["child_id"],
+                "properties": {
+                    "child_id": { "type": "string" }
+                }
+            },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_stop_child",
+            "description": "打断正在运行的子会话，或将其停止并归档",
+            "inputSchema": {
+                "type": "object",
+                "required": ["child_id"],
+                "properties": {
+                    "child_id": { "type": "string" },
+                    "archive": { "type": "boolean", "description": "是否同时归档该子会话（未合并 worktree 会自动提交快照后保留分支仅清目录）" }
+                }
+            },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_worktree_summary",
+            "description": "查看子会话隔离 Git worktree 的提交数、未提交文件列表与 diff 统计摘要",
+            "inputSchema": {
+                "type": "object",
+                "required": ["child_id"],
+                "properties": {
+                    "child_id": { "type": "string" }
+                }
+            },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_worktree_merge",
+            "description": "将空闲子会话的隔离 worktree 分支安全合并回父仓库基准分支并清理 worktree",
+            "inputSchema": {
+                "type": "object",
+                "required": ["child_id"],
+                "properties": {
+                    "child_id": { "type": "string" },
+                    "commit_message": { "type": "string" }
+                }
+            },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_worktree_discard",
+            "description": "丢弃空闲子会话的隔离 worktree 目录并删除对应临时分支",
+            "inputSchema": {
+                "type": "object",
+                "required": ["child_id"],
+                "properties": {
+                    "child_id": { "type": "string" }
+                }
+            },
+            "annotations": safe_annotations()
+        },
+        {
+            "name": "mesh_team_decide_request",
+            "description": "裁决子会话待处理的工具审批或提问（allow/deny/answer），或高风险上报给人（escalate）",
+            "inputSchema": {
+                "type": "object",
+                "required": ["child_id", "request_id", "action"],
+                "properties": {
+                    "child_id": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["allow", "deny", "answer", "escalate"] },
+                    "answer": { "type": "string", "description": "当 action 为 answer 时填写的回答内容" }
+                }
+            },
+            "annotations": safe_annotations()
+        }
+    ])
+}

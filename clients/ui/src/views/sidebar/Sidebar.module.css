@@ -336,6 +336,24 @@
   gap: 7px;
 }
 
+.vendorWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.aliveBadge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--color-ok);
+  box-shadow: 0 0 0 1.5px var(--color-surface);
+}
+
 .count {
   font-size: var(--fs-2xs);
   color: var(--color-text-4);

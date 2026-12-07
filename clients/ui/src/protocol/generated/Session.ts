@@ -37,6 +37,10 @@ parent_id: string | null,
  */
 worktree_branch: string | null, 
 /**
+ * 创建 worktree 时主仓库所处的基准分支名（合并时核对防合错分支）。
+ */
+worktree_base_branch: string | null, 
+/**
  * 子会话来自父会话编组中的哪一行。
  */
 roster_row_id: string | null, 

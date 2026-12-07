@@ -1,50 +1,59 @@
-//! 总控本机环回 NDJSON RPC 服务：承接 `mesh-server mcp-bridge` 的单次工具调用请求（绕开系统代理）。
+//! 本机环回总控 RPC 服务：承载 `mesh-server mcp-bridge` 与 Hub 主进程间的 per-session 令牌鉴权短连接调用。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tracing::debug;
 
 use crate::team::TeamCoordinator;
 
-const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const CONN_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 64;
 
+/// 桥接进程发往 Hub 的单次总控工具调用请求（父会话身份严格由令牌在服务端反查，绝不信任客户端自报）。
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct BridgeRequest {
+pub(crate) struct BridgeRequest {
     pub token: String,
-    pub session_id: String,
     pub tool: String,
     #[serde(default)]
     pub arguments: Value,
 }
 
+/// Hub 返回给桥接进程的调用结果。
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct BridgeResponse {
+pub(crate) struct BridgeResponse {
     pub ok: bool,
     pub text: String,
 }
 
+/// 启动本机环回监听循环，供总控 MCP 桥接进程回连。
 pub(super) async fn serve_loopback(
     listener: TcpListener,
     coord: Arc<TeamCoordinator>,
     shutdown: Arc<Notify>,
 ) {
+    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         let accepted = tokio::select! {
             _ = shutdown.notified() => break,
             res = listener.accept() => res,
         };
-        let Ok((stream, _peer)) = accepted else {
-            break;
+        let Ok((stream, _)) = accepted else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() else {
+            drop(stream);
+            continue;
         };
         let coord = Arc::clone(&coord);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = tokio::time::timeout(CONN_TIMEOUT, handle_conn(stream, coord)).await;
         });
     }
@@ -52,9 +61,10 @@ pub(super) async fn serve_loopback(
 
 async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
     let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
+    // 先套用字节上限再读行，彻底杜绝无换行大数据流在检查前触发 OOM。
+    let mut limited = BufReader::new(reader.take((MAX_REQ_BYTES + 1) as u64));
     let mut line = String::new();
-    match reader.read_line(&mut line).await {
+    match limited.read_line(&mut line).await {
         Ok(0) | Err(_) => return,
         Ok(n) if n > MAX_REQ_BYTES => {
             let _ = write_resp(
@@ -71,21 +81,18 @@ async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
     }
 
     let resp = match serde_json::from_str::<BridgeRequest>(&line) {
-        Ok(req) if req.token == coord.rpc_token => {
-            match coord
-                .call_tool(&req.session_id, &req.tool, &req.arguments)
-                .await
-            {
+        Ok(req) => match coord.resolve_parent_by_token(&req.token) {
+            Some(parent_id) => match coord.call_tool(&parent_id, &req.tool, &req.arguments).await {
                 Ok(text) => BridgeResponse { ok: true, text },
                 Err(err) => BridgeResponse {
                     ok: false,
                     text: err,
                 },
-            }
-        }
-        Ok(_) => BridgeResponse {
-            ok: false,
-            text: "总控鉴权失败".into(),
+            },
+            None => BridgeResponse {
+                ok: false,
+                text: "总控鉴权失败或会话令牌已失效".into(),
+            },
         },
         Err(err) => {
             debug!("解析总控环回请求失败: {err}");
@@ -98,13 +105,11 @@ async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
     let _ = write_resp(&mut writer, resp).await;
 }
 
-async fn write_resp(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    resp: BridgeResponse,
-) -> std::io::Result<()> {
-    let mut payload = serde_json::to_string(&resp)
-        .unwrap_or_else(|_| r#"{"ok":false,"text":"响应序列化失败"}"#.to_owned());
+async fn write_resp(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: BridgeResponse) {
+    let Ok(mut payload) = serde_json::to_string(&resp) else {
+        return;
+    };
     payload.push('\n');
-    writer.write_all(payload.as_bytes()).await?;
-    writer.flush().await
+    let _ = writer.write_all(payload.as_bytes()).await;
+    let _ = writer.flush().await;
 }

@@ -75,12 +75,13 @@ pub trait GitOps: Send + Sync {
         branch: &str,
     ) -> Result<WorktreeSummary, WorkspaceError>;
 
-    /// 将子会话 worktree 的改动（如有未提交改动先自动提交至子分支）合并回父仓库当前分支，并移除 worktree 目录与分支。
+    /// 将子会话 worktree 的改动（如有未提交改动先自动提交至子分支）安全合并回基准分支，并移除 worktree 目录与分支。
     async fn merge_worktree(
         &self,
         repo_root: &Path,
         worktree_dir: &Path,
         branch: &str,
+        expected_base_branch: Option<&str>,
         commit_message: &str,
     ) -> Result<String, WorkspaceError>;
 

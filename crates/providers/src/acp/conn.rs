@@ -14,10 +14,10 @@ use uuid::Uuid;
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
-    AcpModel, cancelled_outcome, map_mcp_servers, map_session_update, parse_available_models,
-    parse_permission_request, permission_outcome,
+    AcpModel, cancelled_outcome, map_mcp_servers, map_session_update_with_state,
+    parse_available_models, parse_permission_request, permission_outcome,
 };
-use crate::process::utf8_path;
+use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
@@ -286,6 +286,7 @@ async fn pump_inbound<A: AcpAdapter>(
     mut rx: mpsc::Receiver<RpcInbound>,
 ) {
     let mut ignored_hooks = std::collections::HashSet::<String>::new();
+    let mut started_tools = std::collections::HashSet::<String>::new();
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } if method == "session/update" => {
@@ -293,37 +294,49 @@ async fn pump_inbound<A: AcpAdapter>(
                 if !state.forward_updates.load(Ordering::SeqCst) {
                     continue;
                 }
+                let mut already_started = true;
                 if let Some(update) = params.get("update") {
                     let kind_tag = update
                         .get("sessionUpdate")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let call_id = update.get("toolCallId").and_then(Value::as_str);
-                    if kind_tag == "tool_call"
-                        && update
+                    if kind_tag == "tool_call" {
+                        if update
                             .get("kind")
                             .and_then(Value::as_str)
                             .is_some_and(|k| k.starts_with("hook"))
-                    {
-                        if let Some(id) = call_id {
-                            ignored_hooks.insert(id.to_owned());
+                        {
+                            if let Some(id) = call_id {
+                                ignored_hooks.insert(id.to_owned());
+                            }
+                            continue;
                         }
-                        continue;
+                        if let Some(id) = call_id {
+                            started_tools.insert(id.to_owned());
+                        }
                     }
-                    if kind_tag == "tool_call_update"
-                        && call_id.is_some_and(|id| ignored_hooks.contains(id))
-                    {
+                    if kind_tag == "tool_call_update" {
+                        if call_id.is_some_and(|id| ignored_hooks.contains(id)) {
+                            if matches!(
+                                update.get("status").and_then(Value::as_str),
+                                Some("completed" | "failed" | "cancelled" | "error")
+                            ) && let Some(id) = call_id
+                            {
+                                ignored_hooks.remove(id);
+                            }
+                            continue;
+                        }
                         if matches!(
                             update.get("status").and_then(Value::as_str),
                             Some("completed" | "failed" | "cancelled" | "error")
-                        ) && let Some(id) = call_id
-                        {
-                            ignored_hooks.remove(id);
+                        ) {
+                            already_started =
+                                call_id.map(|id| started_tools.remove(id)).unwrap_or(false);
                         }
-                        continue;
                     }
                 }
-                for event in map_session_update(&params) {
+                for event in map_session_update_with_state(&params, already_started) {
                     let _ = state.events.send(event);
                 }
             }
@@ -356,6 +369,7 @@ async fn pump_inbound<A: AcpAdapter>(
                 if !is_current {
                     break;
                 }
+                let stderr = redact_mcp_secrets(&stderr, &state.mcp_servers);
                 if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
                     warn!("ACP 常驻进程退出，stderr: {stderr}");
                 }
