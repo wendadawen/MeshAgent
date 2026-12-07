@@ -292,7 +292,6 @@ mod tests {
             wait_ms: 0,
             model: None,
             provider: None,
-            account_id: None,
             usage: None,
         };
         let all_on = NotifyPrefs::default();
@@ -315,7 +314,6 @@ mod tests {
             wait_ms: 0,
             model: None,
             provider: None,
-            account_id: None,
             usage: None,
         };
         assert_eq!(
