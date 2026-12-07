@@ -16,6 +16,7 @@ use crate::sessions::turn::publish_session;
 
 const INLINE_HANDOFF_MAX_CHARS: usize = 24_000;
 const TAIL_SUMMARY_CHARS: usize = 4_000;
+const HANDOFF_TOOL_ENTRY_MAX_CHARS: usize = 8_000;
 const HANDOFF_BATCH_SIZE: u32 = 2000;
 const HANDOFF_MAX_EVENTS: usize = 50_000;
 
@@ -290,15 +291,15 @@ fn render_transcript(events: &[EventEnvelope]) -> String {
                 ..
             } => {
                 flush_assistant(&mut assistant_buf, &mut out);
-                let brief: String = input_summary.chars().take(240).collect();
-                let _ = writeln!(out, "- 调用工具 `{name}`: {brief}");
+                let body = guard_chars(input_summary, HANDOFF_TOOL_ENTRY_MAX_CHARS);
+                let _ = writeln!(out, "- 调用工具 `{name}`: {body}");
             }
             Event::ToolFinished {
                 ok, output_summary, ..
             } => {
                 let status = if *ok { "成功" } else { "失败" };
-                let brief: String = output_summary.chars().take(240).collect();
-                let _ = writeln!(out, "- 工具结果（{status}）: {brief}\n");
+                let body = guard_chars(output_summary, HANDOFF_TOOL_ENTRY_MAX_CHARS);
+                let _ = writeln!(out, "- 工具结果（{status}）: {body}\n");
             }
             Event::ApprovalResolved { decision, .. } => {
                 flush_assistant(&mut assistant_buf, &mut out);
@@ -310,12 +311,12 @@ fn render_transcript(events: &[EventEnvelope]) -> String {
             }
             Event::QuestionRequested { request } => {
                 flush_assistant(&mut assistant_buf, &mut out);
-                let brief: String = request.prompt.chars().take(240).collect();
-                let _ = writeln!(out, "- 助手提问：{brief}");
+                let body = guard_chars(&request.prompt, HANDOFF_TOOL_ENTRY_MAX_CHARS);
+                let _ = writeln!(out, "- 助手提问：{body}");
             }
             Event::QuestionResolved { answer, .. } => {
-                let brief: String = answer.chars().take(240).collect();
-                let _ = writeln!(out, "- 用户回答：{brief}\n");
+                let body = guard_chars(answer, HANDOFF_TOOL_ENTRY_MAX_CHARS);
+                let _ = writeln!(out, "- 用户回答：{body}\n");
             }
             Event::TurnFinished { .. } => flush_assistant(&mut assistant_buf, &mut out),
             _ => {}
@@ -323,6 +324,16 @@ fn render_transcript(events: &[EventEnvelope]) -> String {
     }
     flush_assistant(&mut assistant_buf, &mut out);
     out
+}
+
+fn guard_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…（单条输出过长已截断）")
+    } else {
+        head
+    }
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {

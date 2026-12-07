@@ -428,7 +428,7 @@ pub(crate) async fn dispatch(
             count: state.sessions.sleep_idle_sessions().await,
         }),
         Command::EventsSince { since_seq, limit } => {
-            let limit = limit.unwrap_or(DEFAULT_CATCHUP_LIMIT);
+            let limit = limit.unwrap_or(DEFAULT_CATCHUP_LIMIT).clamp(1, 2000);
             match state.store.list_events_since(since_seq, limit).await {
                 Ok(events) => match state.store.latest_seq().await {
                     Ok(latest_seq) => ok(Reply::Events { events, latest_seq }),

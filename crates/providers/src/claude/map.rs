@@ -108,6 +108,12 @@ impl ClaudeTurnParser {
                 if block.get("type").and_then(Value::as_str) != Some("tool_use") {
                     return Vec::new();
                 }
+                // 流式块起手时 `input` 通常为空对象 `{}`，待随后的完整 `assistant` 块携真实入参再发射，
+                // 避免把真实命令/路径入参静默吞掉。
+                let input_summary = block.get("input").map(summarize_input).unwrap_or_default();
+                if input_summary.is_empty() {
+                    return Vec::new();
+                }
                 self.emit_tool_started(block)
             }
             _ => Vec::new(),
@@ -354,6 +360,22 @@ mod tests {
             "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "你好" } }
         }));
         assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
+
+        // 流式起手空 input 不得吞掉随后 assistant 块里的完整工具参数
+        let (empty_tool, _) = parser.push(&json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_start", "content_block": { "type": "tool_use", "id": "tu-1", "name": "Bash", "input": {} } }
+        }));
+        assert!(empty_tool.is_empty());
+        let (full_tool, _) = parser.push(&json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "tool_use", "id": "tu-1", "name": "Bash", "input": { "command": "ls -la" } }] }
+        }));
+        assert!(matches!(
+            full_tool.as_slice(),
+            [DriverEvent::ToolStarted { call_id, name, input_summary }]
+                if call_id == "tu-1" && name == "Bash" && input_summary == "ls -la"
+        ));
 
         let (res_events, finish) = parser.push(&json!({
             "type": "result",
