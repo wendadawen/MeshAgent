@@ -3,6 +3,7 @@
 mod conn;
 mod control;
 mod map;
+mod quota;
 mod session;
 
 use std::path::PathBuf;
@@ -13,7 +14,10 @@ use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use tokio::sync::mpsc;
 
 use crate::process::{find_binary, first_non_empty_line, run_short};
-use crate::traits::{DriverEvent, DriverSession, ProviderError, SessionDriver, SessionLaunchSpec};
+use crate::traits::{
+    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
+    SessionLaunchSpec,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["claude"];
@@ -36,6 +40,10 @@ impl SessionDriver for ClaudeDriver {
 
     async fn probe(&self) -> ProviderInfo {
         probe_claude_cli().await
+    }
+
+    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+        quota::probe_claude_quota().await
     }
 
     async fn open(

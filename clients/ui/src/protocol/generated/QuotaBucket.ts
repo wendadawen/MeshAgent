@@ -12,4 +12,8 @@ detail?: string, input_tokens: number, output_tokens: number, cache_read_tokens:
 /**
  * 该时间窗口内是否存在任意一轮上报了 token 用量（区分「未上报」与「真实为 0」）。
  */
-has_token_usage: boolean, turns: number, };
+has_token_usage: boolean, turns: number, 
+/**
+ * 该时间窗口内厂商上报的累计费用（微美元，1_000_000 = $1.00；无上报时为 0）。
+ */
+cost_usd_micros: number, };

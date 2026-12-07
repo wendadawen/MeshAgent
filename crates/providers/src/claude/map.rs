@@ -33,6 +33,9 @@ impl ClaudeTurnParser {
     }
 
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
+        if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
+            super::quota::record_stream_rate_limits(msg);
+        }
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "system" => (self.on_system(msg), None),
@@ -179,7 +182,14 @@ impl ClaudeTurnParser {
 
     fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         let mut out = Vec::new();
-        let usage = msg.get("usage").and_then(parse_usage);
+        let cost_usd_micros = msg
+            .get("total_cost_usd")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 1_000_000.0).round() as u64);
+        let usage = msg
+            .get("usage")
+            .and_then(|u| parse_usage(u, cost_usd_micros));
         let limit = parse_context_window(msg);
         if let Some(ref u) = usage
             && u.total_tokens > 0
@@ -277,7 +287,7 @@ fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-fn parse_usage(usage: &Value) -> Option<TurnUsage> {
+fn parse_usage(usage: &Value, cost_usd_micros: Option<u64>) -> Option<TurnUsage> {
     let raw_input = usage
         .get("input_tokens")
         .and_then(Value::as_u64)
@@ -298,12 +308,13 @@ fn parse_usage(usage: &Value) -> Option<TurnUsage> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let total = input.saturating_add(output);
-    (total > 0).then_some(TurnUsage {
+    (total > 0 || cost_usd_micros.is_some()).then_some(TurnUsage {
         input_tokens: input,
         output_tokens: output,
         total_tokens: total,
         cache_read_tokens: cache_read,
         cache_creation_tokens: cache_creation,
+        cost_usd_micros,
     })
 }
 
@@ -374,6 +385,7 @@ mod tests {
                     total_tokens: 60,
                     cache_read_tokens: 40,
                     cache_creation_tokens: 5,
+                    cost_usd_micros: None,
                 })
             ))
         );

@@ -1,4 +1,4 @@
-//! 各厂商本机用量与额度汇总（结合本地 SQLite 统计与驱动官方额度探测）。
+//! 各厂商官方额度探测与本地 SQLite 统计汇总。
 
 use std::collections::HashMap;
 
@@ -17,6 +17,7 @@ struct BucketAcc {
     output_tokens: u64,
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
+    cost_usd_micros: u64,
     has_token_usage: bool,
     turns: u32,
 }
@@ -32,11 +33,14 @@ impl BucketAcc {
             self.cache_creation_tokens = self
                 .cache_creation_tokens
                 .saturating_add(u.cache_creation_tokens);
+            if let Some(cost) = u.cost_usd_micros {
+                self.cost_usd_micros = self.cost_usd_micros.saturating_add(cost);
+            }
         }
     }
 }
 
-/// 汇总各厂商近 5 小时 / 近 7 天真实本地用量统计（后续由各驱动官方额度探测叠加在顶部）。
+/// 并发汇总各厂商官方额度快照（由各自 `quota.rs` 独立探测）与 Hub 本地近 5 小时 / 近 7 天真实统计。
 pub(crate) async fn probe_quotas(
     state: &AppState,
     provider_filter: Option<ProviderKind>,
@@ -45,15 +49,13 @@ pub(crate) async fn probe_quotas(
     let since_7d = now.saturating_sub(SEVEN_DAYS_MS);
     let since_5h = now.saturating_sub(FIVE_HOURS_MS);
 
-    let events = state
-        .store
-        .list_turn_events_since(since_7d)
-        .await
-        .map_err(ErrorPayload::from)?;
-    let session_providers: HashMap<String, ProviderKind> = state
-        .store
-        .list_sessions(true, None)
-        .await
+    let (official_list, events_res, sessions_res) = tokio::join!(
+        state.providers.probe_quotas(provider_filter),
+        state.store.list_turn_events_since(since_7d),
+        state.store.list_sessions(true, None),
+    );
+    let events = events_res.map_err(ErrorPayload::from)?;
+    let session_providers: HashMap<String, ProviderKind> = sessions_res
         .map_err(ErrorPayload::from)?
         .into_iter()
         .map(|s| (s.id, s.provider))
@@ -81,19 +83,16 @@ pub(crate) async fn probe_quotas(
         }
     }
 
-    let providers: Vec<ProviderKind> = match provider_filter {
-        Some(kind) => vec![kind],
-        None => state.providers.registered_kinds(),
-    };
-    let mut out = Vec::with_capacity(providers.len());
-    for kind in providers {
-        let b5 = build_local_bucket("近 5 小时", acc_5h.get(&kind));
-        let b7 = build_local_bucket("近 7 天", acc_7d.get(&kind));
+    let mut out = Vec::with_capacity(official_list.len());
+    for (kind, snap) in official_list {
+        let mut buckets = snap.buckets;
+        buckets.push(build_local_bucket("近 5 小时", acc_5h.get(&kind)));
+        buckets.push(build_local_bucket("近 7 天", acc_7d.get(&kind)));
         out.push(ProviderQuota {
             provider: kind,
-            logged_in: true,
-            plan_label: None,
-            buckets: vec![b5, b7],
+            logged_in: snap.logged_in,
+            plan_label: snap.plan_label,
+            buckets,
         });
     }
     Ok(out)
@@ -112,6 +111,7 @@ fn build_local_bucket(label: &str, acc: Option<&BucketAcc>) -> QuotaBucket {
         cache_creation_tokens: acc.map_or(0, |v| v.cache_creation_tokens),
         has_token_usage: acc.is_some_and(|v| v.has_token_usage),
         turns: acc.map_or(0, |v| v.turns),
+        cost_usd_micros: acc.map_or(0, |v| v.cost_usd_micros),
     }
 }
 
@@ -120,12 +120,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bucket_tracks_cache_tokens_and_distinguishes_missing_usage() {
+    fn bucket_tracks_cache_tokens_cost_and_distinguishes_missing_usage() {
         let mut without = BucketAcc::default();
         without.record(None);
         let b0 = build_local_bucket("近 5 小时", Some(&without));
         assert_eq!(b0.turns, 1);
         assert!(!b0.has_token_usage);
+        assert_eq!(b0.cost_usd_micros, 0);
 
         let mut with = BucketAcc::default();
         with.record(Some(&TurnUsage {
@@ -134,10 +135,12 @@ mod tests {
             total_tokens: 1200,
             cache_read_tokens: 800,
             cache_creation_tokens: 50,
+            cost_usd_micros: Some(12_500),
         }));
         let b1 = build_local_bucket("近 5 小时", Some(&with));
         assert!(b1.has_token_usage);
         assert_eq!(b1.cache_read_tokens, 800);
         assert_eq!(b1.cache_creation_tokens, 50);
+        assert_eq!(b1.cost_usd_micros, 12_500);
     }
 }

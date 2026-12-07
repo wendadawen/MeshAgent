@@ -175,6 +175,7 @@ pub(crate) fn parse_turn_usage(params: &Value) -> Option<TurnUsage> {
         total_tokens,
         cache_read_tokens,
         cache_creation_tokens: 0,
+        cost_usd_micros: None,
     })
 }
 
@@ -502,6 +503,7 @@ mod tests {
                 total_tokens: 12400,
                 cache_read_tokens: 9600,
                 cache_creation_tokens: 0,
+                cost_usd_micros: None,
             })
         );
     }
