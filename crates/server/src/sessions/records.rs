@@ -90,7 +90,6 @@ impl SessionManager {
             status: SessionStatus::Idle,
             external_id: None,
             parent_id: None,
-            side_of: None,
             worktree_branch: None,
             worktree_base_branch: None,
             roster_row_id: None,
@@ -302,7 +301,7 @@ impl SessionManager {
     ) -> Result<Session, SessionError> {
         let live = self.lives.lock().await.get(session_id).cloned();
         let Some(live) = live else {
-            let updated = self
+            return self
                 .mutate(session_id, move |session| {
                     session.archived = archived;
                     if archived {
@@ -310,11 +309,7 @@ impl SessionManager {
                         session.unread = false;
                     }
                 })
-                .await?;
-            if archived {
-                self.archive_side_sessions_of(session_id).await;
-            }
-            return Ok(updated);
+                .await;
         };
         let _action = live.action.lock().await;
         let session = {
@@ -323,6 +318,7 @@ impl SessionManager {
             if archived {
                 state.session.pinned_at = None;
                 state.session.unread = false;
+                state.pending_questions.clear();
             }
             state.session.updated_at = now_ms();
             state.session.clone()
@@ -330,7 +326,6 @@ impl SessionManager {
         engine::persist(&self.engine, &session).await?;
         engine::publish_session(&self.engine, &session).await?;
         if archived {
-            self.archive_side_sessions_of(session_id).await;
             live.detach_if_idle_locked(&self.engine, None).await;
             let mut lives = self.lives.lock().await;
             let snapshot = {
@@ -356,10 +351,8 @@ impl SessionManager {
         pinned: bool,
     ) -> Result<Session, SessionError> {
         let apply = |session: &mut Session| -> Result<(), SessionError> {
-            if session.parent_id.is_some() || session.side_of.is_some() {
-                return Err(SessionError::InvalidInput(
-                    "子会话与旁路对话不支持置顶".into(),
-                ));
+            if session.parent_id.is_some() {
+                return Err(SessionError::InvalidInput("子会话不支持置顶".into()));
             }
             if session.archived {
                 return Err(SessionError::Archived);

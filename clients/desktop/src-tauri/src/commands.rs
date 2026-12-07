@@ -247,3 +247,64 @@ pub fn mesh_open_external(url: String) -> CommandResult<()> {
     });
     Ok(())
 }
+
+/// 在系统文件管理器中打开本机 Hub 数据目录或选中其中的日志文件（严格限制在同机 data_dir 内部，防止远端任意路径注入）。
+#[tauri::command]
+pub fn mesh_open_local_path(state: State<'_, DesktopState>, path: String) -> CommandResult<()> {
+    let clean = path.trim();
+    if clean.is_empty() || clean.chars().any(char::is_control) {
+        return Err(ErrorPayload::new(ErrorCode::InvalidInput, "路径无效"));
+    }
+    let root = state
+        .local_hub
+        .data_dir()
+        .map_err(|detail| ErrorPayload::new(ErrorCode::Workspace, detail))?;
+    let canon_root = std::fs::canonicalize(&root).map_err(|err| {
+        ErrorPayload::new(ErrorCode::Workspace, format!("无法定位数据目录: {err}"))
+    })?;
+    let canon_target = std::fs::canonicalize(clean)
+        .map_err(|err| ErrorPayload::new(ErrorCode::NotFound, format!("目标路径不存在: {err}")))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(ErrorPayload::new(
+            ErrorCode::Forbidden,
+            "仅允许打开本机 Hub 数据目录及其内部文件",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        if canon_target.is_file() {
+            c.arg("-R");
+        }
+        c.arg(&canon_target);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer.exe");
+        if canon_target.is_file() {
+            c.arg(format!("/select,{}", canon_target.display()));
+        } else {
+            c.arg(&canon_target);
+        }
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        let dir = if canon_target.is_file() {
+            canon_target.parent().unwrap_or(&canon_root)
+        } else {
+            &canon_target
+        };
+        c.arg(dir);
+        c
+    };
+    let mut child = cmd.spawn().map_err(|err| {
+        ErrorPayload::new(ErrorCode::Unknown, format!("打开系统文件管理器失败: {err}"))
+    })?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}

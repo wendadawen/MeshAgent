@@ -218,7 +218,7 @@ function AutoCompactSection(props: {
       <>
         <Group title="上下文自动压缩" />
         <Card>
-          <Row label="触发阈值" sub="该厂商由云端托管上下文，不支持自定义自动压缩阈值">
+          <Row label="触发阈值">
             <Value tone="off">云端托管</Value>
           </Row>
         </Card>
@@ -231,10 +231,7 @@ function AutoCompactSection(props: {
       <>
         <Group title="上下文自动压缩" />
         <Card>
-          <Row
-            label="触发阈值"
-            sub="当前协议暂不支持覆盖自动压缩阈值（仅交互式终端生效），需手动整理时可在对话发送 /compact"
-          >
+          <Row label="触发阈值">
             <Value tone="off">默认 ({props.spec.default_label})</Value>
           </Row>
         </Card>
@@ -242,23 +239,14 @@ function AutoCompactSection(props: {
     );
   }
 
-  const { supports_off, supports_percent, min_tokens, presets } = props.spec;
+  const { supports_off, supports_percent, presets } = props.spec;
   const chips = [
     { label: "默认", value: "" },
     ...presets.map((value) => ({ label: presetLabel(value), value })),
   ];
-  const minText = tokens(min_tokens).toUpperCase();
-  const caps = [
-    supports_off ? "关闭（off）" : null,
-    supports_percent ? "百分比" : null,
-    min_tokens > 1000 ? `≥ ${minText} 的 token 上限` : "具体 token 上限",
-  ]
-    .filter(Boolean)
-    .join("、");
   const placeholder = supports_percent
     ? `如 ${supports_off ? "off / " : ""}85% / 800K`
     : `如 ${supports_off ? "off / " : ""}900K / 900000`;
-  const hint = `支持${caps}${supports_percent ? "" : "（不支持百分比）"}；空闲会话自动生效，运行中会话休眠再唤醒后生效。`;
 
   const commit = async (value: string) => {
     if (!props.canEdit || saving) return;
@@ -317,7 +305,6 @@ function AutoCompactSection(props: {
               保存
             </Button>
           </div>
-          <p className={agentStyles.compactHint}>{hint}</p>
         </div>
       </Card>
     </>

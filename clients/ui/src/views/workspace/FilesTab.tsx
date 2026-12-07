@@ -1,32 +1,33 @@
-// 工作区「文件」标签页：目录树浏览、文件名/内容检索、行号预览及点击行号引用插入主输入框。
+// 工作区「文件」标签页：Symbols 文件类型图标目录树、搜索、多格式渲染预览与点击行号引用。
 
+import { DefaultFolderOpenedIcon, FileIcon, FolderIcon } from "@react-symbols/icons/utils";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { reportError } from "../../state/errors";
-import { insertToComposer } from "../../state/side";
 import { toast } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
+import { insertToComposer } from "../../state/ui";
 import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../../state/workspace";
+import { FilePreviewPane } from "./filePreview";
 import styles from "./FilesTab.module.css";
 
-function formatBytes(size: number): string {
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function FilesTab(props: { session: Session }) {
   const { session } = props;
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [loadingDir, setLoadingDir] = useState<string | null>(null);
+  const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState("");
   const [contentMode, setContentMode] = useState(false);
   const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [preview, setPreview] = useState<FileContent | null>(null);
-  const [highlightLine, setHighlightLine] = useState<number | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const mountedRef = useRef(true);
   const fileReqRef = useRef(0);
@@ -41,7 +42,7 @@ export function FilesTab(props: { session: Session }) {
 
   const loadDir = useCallback(
     async (rel: string) => {
-      setLoadingDir(rel);
+      setLoadingDir((prev) => ({ ...prev, [rel]: true }));
       try {
         const res = await listWorkspaceFiles(session.id, rel || null);
         if (!mountedRef.current) return;
@@ -49,7 +50,7 @@ export function FilesTab(props: { session: Session }) {
       } catch (err) {
         if (mountedRef.current) reportError(err);
       } finally {
-        if (mountedRef.current) setLoadingDir((cur) => (cur === rel ? null : cur));
+        if (mountedRef.current) setLoadingDir((prev) => ({ ...prev, [rel]: false }));
       }
     },
     [session.id],
@@ -58,29 +59,49 @@ export function FilesTab(props: { session: Session }) {
   useEffect(() => {
     setTree({});
     setExpanded({});
-    setMatches(null);
     setPreview(null);
-    setHighlightLine(null);
+    setMatches(null);
     setQuery("");
     void loadDir("");
-  }, [session.id, loadDir]);
+  }, [loadDir]);
 
-  const toggleDir = (path: string) => {
-    const next = !expanded[path];
-    setExpanded((prev) => ({ ...prev, [path]: next }));
-    if (next && !tree[path]) {
-      void loadDir(path);
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      searchReqRef.current += 1;
+      setMatches(null);
+      setSearching(false);
+      return;
     }
+    const seq = (searchReqRef.current += 1);
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      void searchWorkspaceFiles(session.id, q, contentMode)
+        .then((res) => {
+          if (mountedRef.current && searchReqRef.current === seq) setMatches(res);
+        })
+        .catch((err) => {
+          if (mountedRef.current && searchReqRef.current === seq) reportError(err);
+        })
+        .finally(() => {
+          if (mountedRef.current && searchReqRef.current === seq) setSearching(false);
+        });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [query, contentMode, session.id]);
+
+  const toggleDir = (entry: FileEntry) => {
+    const next = !expanded[entry.path];
+    setExpanded((prev) => ({ ...prev, [entry.path]: next }));
+    if (next && !tree[entry.path]) void loadDir(entry.path);
   };
 
-  const openFile = async (path: string, line: number | null = null) => {
+  const openFile = async (rel: string) => {
     const seq = (fileReqRef.current += 1);
     setLoadingFile(true);
-    setHighlightLine(line);
     try {
-      const file = await readWorkspaceFile(session.id, path);
-      if (!mountedRef.current || fileReqRef.current !== seq) return;
-      setPreview(file);
+      const file = await readWorkspaceFile(session.id, rel);
+      if (mountedRef.current && fileReqRef.current === seq) setPreview(file);
     } catch (err) {
       if (mountedRef.current && fileReqRef.current === seq) reportError(err);
     } finally {
@@ -88,39 +109,21 @@ export function FilesTab(props: { session: Session }) {
     }
   };
 
-  const runSearch = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const q = query.trim();
-    const seq = (searchReqRef.current += 1);
-    if (!q) {
-      setMatches(null);
-      return;
-    }
-    setSearching(true);
-    try {
-      const list = await searchWorkspaceFiles(session.id, q, contentMode);
-      if (!mountedRef.current || searchReqRef.current !== seq) return;
-      setMatches(list);
-    } catch (err) {
-      if (mountedRef.current && searchReqRef.current === seq) reportError(err);
-    } finally {
-      if (mountedRef.current && searchReqRef.current === seq) setSearching(false);
-    }
-  };
-
-  const cite = (ref: string) => {
-    insertToComposer(session.id, `\`${ref}\` `);
+  const quotePath = (ref: string) => {
+    insertToComposer(session.id, ref);
     toast(`已插入引用 ${ref}`);
   };
 
-  const renderNodes = (dir: string, depth: number) => {
-    const list = tree[dir];
-    if (!list) return null;
-    if (list.length === 0 && depth === 0) {
+  const renderNodes = (rel: string, depth: number) => {
+    const entries = tree[rel];
+    if (!entries) return null;
+    if (entries.length === 0 && depth === 0) {
       return <div className={styles.empty}>目录为空</div>;
     }
-    return list.map((entry) => {
-      const isOpen = Boolean(expanded[entry.path]);
+    return entries.map((entry) => {
+      const open = Boolean(expanded[entry.path]);
+      const busy = Boolean(loadingDir[entry.path]);
+      const d = Math.min(depth, 6);
       return (
         <div key={entry.path}>
           <button
@@ -128,114 +131,81 @@ export function FilesTab(props: { session: Session }) {
             className={
               preview?.path === entry.path ? `${styles.row} ${styles.rowActive}` : styles.row
             }
-            data-depth={Math.min(depth, 6)}
-            onClick={() => (entry.is_dir ? toggleDir(entry.path) : void openFile(entry.path))}
+            data-depth={d}
+            onClick={() => (entry.is_dir ? toggleDir(entry) : void openFile(entry.path))}
           >
-            <span className={styles.caret}>
-              {entry.is_dir ? <Icon name={isOpen ? "chevD" : "chevR"} size={12} /> : null}
+            {entry.is_dir ? (
+              <span className={styles.caret}>
+                <Icon name={open ? "chevD" : "chevR"} size={12} />
+              </span>
+            ) : (
+              <span className={styles.caret} />
+            )}
+            <span className={styles.fileIco}>
+              {entry.is_dir ? (
+                open ? (
+                  <DefaultFolderOpenedIcon width={16} height={16} />
+                ) : (
+                  <FolderIcon folderName={entry.name} width={16} height={16} />
+                )
+              ) : (
+                <FileIcon fileName={entry.name} autoAssign width={16} height={16} />
+              )}
             </span>
-            <Icon name={entry.is_dir ? "folder" : "file"} size={14} />
             <span className={styles.name}>{entry.name}</span>
+            {entry.is_dir && busy ? <span className={styles.size}>…</span> : null}
             {!entry.is_dir ? <span className={styles.size}>{formatBytes(entry.size)}</span> : null}
           </button>
-          {entry.is_dir && isOpen ? renderNodes(entry.path, depth + 1) : null}
+          {entry.is_dir && open ? renderNodes(entry.path, depth + 1) : null}
         </div>
       );
     });
   };
 
   if (preview) {
-    const lines = preview.binary ? [] : preview.content.split(/\r?\n/);
     return (
-      <div className={styles.root}>
-        <div className={styles.previewHead}>
-          <IconButton title="返回文件树" onClick={() => setPreview(null)}>
-            <Icon name="back" size={14} />
-          </IconButton>
-          <span className={styles.previewPath} title={preview.path}>
-            {preview.path}
-          </span>
-          <Button size="xs" onClick={() => cite(preview.path)}>
-            引用文件
-          </Button>
-        </div>
-        <div className={styles.previewHint}>
-          点击左侧行号可快速插入 <code>path:L行号</code> 引用到主输入框
-          {preview.truncated ? "（文件较大，已截断前 256 KB）" : ""}
-        </div>
-        {preview.binary ? (
-          <div className={styles.empty}>
-            二进制文件（{formatBytes(preview.size)}），不支持文本预览
-          </div>
-        ) : (
-          <div className={styles.codeWrap}>
-            {lines.map((line, idx) => {
-              const no = idx + 1;
-              const isHi = highlightLine === no;
-              return (
-                <div
-                  key={no}
-                  className={isHi ? `${styles.codeLine} ${styles.codeLineHi}` : styles.codeLine}
-                >
-                  <button
-                    type="button"
-                    className={styles.lineNo}
-                    title={`引用 ${preview.path}:L${no}`}
-                    onClick={() => cite(`${preview.path}:L${no}`)}
-                  >
-                    {no}
-                  </button>
-                  <span className={styles.lineText}>{line || " "}</span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      <FilePreviewPane
+        key={preview.path}
+        file={preview}
+        onBack={() => setPreview(null)}
+        onQuote={quotePath}
+      />
     );
   }
 
   return (
     <div className={styles.root}>
-      <form className={styles.toolbar} onSubmit={(e) => void runSearch(e)}>
-        <label className={styles.search}>
-          <Icon name="search" size={13} />
+      <div className={styles.toolbar}>
+        <div className={styles.search}>
+          <Icon name="search" size={14} />
           <input
             value={query}
-            onChange={(e) => {
-              const next = e.target.value;
-              setQuery(next);
-              if (!next.trim()) setMatches(null);
-            }}
             placeholder={contentMode ? "搜索文件内容…" : "搜索文件名…"}
-            autoComplete="off"
+            onChange={(e) => setQuery(e.target.value)}
           />
           {query ? (
             <button
               type="button"
               className={styles.clearBtn}
               aria-label="清空搜索"
-              onClick={() => {
-                setQuery("");
-                setMatches(null);
-              }}
+              onClick={() => setQuery("")}
             >
               <Icon name="x" size={12} />
             </button>
           ) : null}
-        </label>
+        </div>
         <button
           type="button"
           className={contentMode ? `${styles.modeBtn} ${styles.modeOn}` : styles.modeBtn}
-          onClick={() => setContentMode((v) => !v)}
           title="切换文件名 / 文件内容搜索"
+          onClick={() => setContentMode((v) => !v)}
         >
           {contentMode ? "内容" : "文件名"}
         </button>
         <IconButton title="刷新目录" onClick={() => void loadDir("")}>
-          <Icon name="refresh" size={14} spin={loadingDir === ""} />
+          <Icon name="refresh" size={14} />
         </IconButton>
-      </form>
+      </div>
 
       <div className={styles.list}>
         {loadingFile ? <div className={styles.empty}>正在读取文件…</div> : null}
@@ -245,14 +215,22 @@ export function FilesTab(props: { session: Session }) {
           matches.length === 0 ? (
             <div className={styles.empty}>未找到匹配项</div>
           ) : (
-            matches.map((m, idx) => (
+            matches.map((m, i) => (
               <button
-                key={`${m.path}:${m.line ?? 0}:${idx}`}
+                key={`${m.path}-${m.line ?? 0}-${i}`}
                 type="button"
                 className={styles.matchRow}
-                onClick={() => void openFile(m.path, m.line)}
+                onClick={() => void openFile(m.path)}
               >
                 <span className={styles.matchPath}>
+                  <span className={styles.fileIco}>
+                    <FileIcon
+                      fileName={m.path.split("/").pop() ?? m.path}
+                      autoAssign
+                      width={14}
+                      height={14}
+                    />
+                  </span>
                   {m.path}
                   {m.line ? `:L${m.line}` : ""}
                 </span>

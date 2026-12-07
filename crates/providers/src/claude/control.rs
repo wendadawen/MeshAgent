@@ -1,10 +1,13 @@
 //! Claude Code 双向控制协议（`control_request` / `control_response`）与输入编码。
 
-use mesh_protocol::{ApprovalDecision, ExternalMcpServer, PermissionMode, QuestionOption};
+use mesh_protocol::{
+    ApprovalDecision, ExternalMcpServer, PermissionMode, QuestionItem, QuestionOption,
+};
 use serde_json::{Value, json};
 
 use crate::claude::map::summarize_input;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
+use crate::question::{decode_answers_by_key, parse_structured_questions};
 use crate::traits::TurnInput;
 
 /// 解析后的 Claude 反向工具审批请求（`control_request` / `can_use_tool`）。
@@ -17,20 +20,21 @@ pub(crate) struct ParsedClaudeApproval {
     pub input: Value,
 }
 
-/// 解析后的 Claude `AskUserQuestion` 提问请求。
+/// 解析后的 Claude `AskUserQuestion` 提问请求（支持单题与多题数组）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedClaudeQuestion {
     pub request_id: String,
     pub prompt: String,
     pub options: Vec<QuestionOption>,
+    pub items: Vec<QuestionItem>,
+    pub question_keys: Vec<String>,
     pub input: Value,
 }
 
-pub(crate) fn claude_permission_mode(permission: PermissionMode) -> &'static str {
-    match permission {
-        PermissionMode::Auto => "bypassPermissions",
-        PermissionMode::Ask => "default",
-    }
+/// 始终让 Claude CLI 运行在 `default` 模式并经 `--permission-prompts=host` 回调宿主，
+/// 由 `handle_control_request` 在 `Auto` 模式下毫秒级放行普通工具、同时保留 `AskUserQuestion` 交互提问卡片。
+pub(crate) fn claude_permission_mode(_permission: PermissionMode) -> &'static str {
+    "default"
 }
 
 /// 构造 Claude `stream-json` 用户消息帧（支持纯文本或文本 + 图片块）。
@@ -80,67 +84,50 @@ pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion
         return None;
     }
     let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
-    let first_q = input
-        .get("questions")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first());
-    let prompt = first_q
-        .and_then(|q| {
-            q.get("question")
-                .or_else(|| q.get("prompt"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| input.get("prompt").and_then(Value::as_str))?
+    if let Some(arr) = input.get("questions").and_then(Value::as_array)
+        && let Some(parsed) = parse_structured_questions(arr)
+    {
+        return Some(ParsedClaudeQuestion {
+            request_id,
+            prompt: parsed.prompt,
+            options: parsed.options,
+            items: parsed.items,
+            question_keys: parsed.keys,
+            input,
+        });
+    }
+    let prompt = input
+        .get("prompt")
+        .and_then(Value::as_str)?
         .trim()
         .to_string();
     if prompt.is_empty() {
         return None;
     }
-    let options = first_q
-        .and_then(|q| q.get("options").and_then(Value::as_array))
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .filter_map(|(idx, item)| {
-                    let label = item
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.as_str())?
-                        .trim();
-                    if label.is_empty() {
-                        return None;
-                    }
-                    let id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("opt-{idx}"));
-                    Some(QuestionOption {
-                        id,
-                        label: label.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Some(ParsedClaudeQuestion {
         request_id,
+        question_keys: vec![prompt.clone()],
         prompt,
-        options,
+        options: Vec::new(),
+        items: Vec::new(),
         input,
     })
 }
 
-/// 构造回复 `AskUserQuestion` 的 `control_response`（将用户回答写入 `updatedInput.answers`）。
+/// 构造回复 `AskUserQuestion` 的 `control_response`（将单题或多题用户回答写入 `updatedInput.answers`）。
 pub(crate) fn build_question_response(
     request_id: &str,
     original_input: &Value,
-    prompt_key: &str,
+    question_keys: &[String],
     answer: &str,
 ) -> Value {
     let mut updated = original_input.clone();
     if let Some(obj) = updated.as_object_mut() {
-        obj.insert("answers".into(), json!({ prompt_key: answer }));
+        let mut answers = serde_json::Map::new();
+        for (key, value) in decode_answers_by_key(question_keys, answer) {
+            answers.insert(key, Value::String(value));
+        }
+        obj.insert("answers".into(), Value::Object(answers));
     }
     build_permission_response(request_id, ApprovalDecision::Allow, &updated, false)
 }

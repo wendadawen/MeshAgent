@@ -28,7 +28,7 @@ use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
 use crate::storage::Store;
-use crate::workspace::{BgTaskManager, FileSystem, GitOps, TerminalManager, WebPreviewManager};
+use crate::workspace::{FileSystem, GitOps, TerminalManager, WebPreviewManager};
 use crate::{ServerError, ServerHandle};
 
 /// 网关启动配置。
@@ -91,7 +91,6 @@ pub(crate) struct AppState {
     pub fs: Arc<dyn FileSystem>,
     pub git: Arc<dyn GitOps>,
     pub terminals: TerminalManager,
-    pub bg_tasks: BgTaskManager,
     pub web_preview: WebPreviewManager,
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
     pub providers: Arc<ProviderRegistry>,
@@ -284,14 +283,12 @@ pub async fn serve(
     let stop_request = Arc::new(Notify::new());
     let (ephemeral_tx, _) = broadcast::channel(512);
     let terminals = TerminalManager::new(ephemeral_tx.clone());
-    let bg_tasks = BgTaskManager::new(ephemeral_tx.clone());
-    let web_preview = WebPreviewManager::new(ephemeral_tx.clone());
+    let web_preview = WebPreviewManager::new(data_dir.clone(), ephemeral_tx.clone());
     let state = Arc::new(AppState {
         sessions,
         fs,
         git,
         terminals,
-        bg_tasks,
         web_preview,
         ephemeral_tx,
         providers,
@@ -326,7 +323,6 @@ pub async fn serve(
         drop(listener);
         let _ = relay_task.await;
         state.terminals.shutdown_all();
-        state.bg_tasks.shutdown_all().await;
         state.web_preview.shutdown_all().await;
         state.sessions.shutdown_all().await;
         drop(_discovery);

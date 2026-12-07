@@ -116,13 +116,25 @@ impl GitOps for FakeGitOps {
         &self,
         _dir: &Path,
         _limit: u32,
+        _branch: Option<&str>,
+        _search: Option<&str>,
     ) -> Result<crate::workspace::GitGraphData, WorkspaceError> {
         Ok(crate::workspace::GitGraphData {
             current_branch: Some("main".into()),
             dirty_count: 0,
+            dirty_files: Vec::new(),
             branches: Vec::new(),
             commits: Vec::new(),
         })
+    }
+
+    async fn git_diff(
+        &self,
+        _dir: &Path,
+        _path: Option<&str>,
+        _staged: bool,
+    ) -> Result<(String, bool), WorkspaceError> {
+        Ok((String::new(), false))
     }
 
     async fn git_commit_detail(

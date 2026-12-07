@@ -132,11 +132,6 @@ export function Tag(props: { children: ReactNode; accent?: boolean }) {
   return <span className={cx(styles.tag, props.accent && styles.tagAccent)}>{props.children}</span>;
 }
 
-/** 尚未上线的功能：控件置灰，旁边用它标注所属期数。 */
-export function PhaseTag(props: { phase: number }) {
-  return <Tag>第 {props.phase} 期</Tag>;
-}
-
 export type DotTone =
   "idle" | "running" | "waiting" | "unread" | "error" | "online" | "relay" | "warn" | "offline";
 

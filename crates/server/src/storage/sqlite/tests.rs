@@ -15,7 +15,6 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         status: SessionStatus::Idle,
         external_id: None,
         parent_id: None,
-        side_of: None,
         worktree_branch: None,
         worktree_base_branch: None,
         roster_row_id: None,

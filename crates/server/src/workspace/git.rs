@@ -362,8 +362,23 @@ impl GitOps for LocalGitOps {
             .await
     }
 
-    async fn git_graph(&self, dir: &Path, limit: u32) -> Result<GitGraphData, WorkspaceError> {
-        git_graph::load_git_graph(dir, limit).await
+    async fn git_graph(
+        &self,
+        dir: &Path,
+        limit: u32,
+        branch: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<GitGraphData, WorkspaceError> {
+        git_graph::load_git_graph(dir, limit, branch, search).await
+    }
+
+    async fn git_diff(
+        &self,
+        dir: &Path,
+        path: Option<&str>,
+        staged: bool,
+    ) -> Result<(String, bool), WorkspaceError> {
+        git_graph::load_git_diff(dir, path, staged).await
     }
 
     async fn git_commit_detail(

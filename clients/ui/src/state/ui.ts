@@ -135,3 +135,21 @@ export function copyText(text: string, message = "已复制") {
     toast(ok ? message : "复制失败，请手动长按选择复制", ok ? "copy" : "alert");
   });
 }
+
+let insertTick = 0;
+
+/** 将文件行号等引用片段插入指定会话输入框，并唤醒聚焦。 */
+export function insertToComposer(sessionId: string, text: string) {
+  const clean = text.trim();
+  if (!clean) return;
+  insertTick += 1;
+  useMesh.setState((s) => ({
+    composerInsert: { sessionId, text: clean, tick: insertTick },
+    focusTick: s.focusTick + 1,
+    narrowView: s.narrowView === "panel" ? "chat" : s.narrowView,
+  }));
+}
+
+export function clearComposerInsert(tick: number) {
+  useMesh.setState((s) => (s.composerInsert?.tick === tick ? { composerInsert: null } : s));
+}

@@ -16,6 +16,7 @@ pub mod codex;
 pub mod cursor;
 pub mod mock;
 pub(crate) mod process;
+pub(crate) mod question;
 pub mod registry;
 pub(crate) mod stdio;
 pub mod traits;

@@ -95,33 +95,7 @@ pub(super) async fn build_handoff_context(
     Ok(Some((prompt, Some(path_str))))
 }
 
-/// 生成第 6 期 `/side` 旁路对话的初始上下文快照（默认引导只读调研，不与主会话抢改文件）。
-pub(super) async fn build_side_context(
-    engine: &Engine,
-    main_session_id: &str,
-) -> Result<String, SessionError> {
-    let events = load_events_since_clear(engine, main_session_id).await?;
-    let transcript = render_transcript_with_tool_cap(&events, 2_000);
-    let guide = "你现在是当前主会话的旁路对话（/side），负责并行协助用户排查问题、解释代码或推演方案。\
-                 请优先采用只读分析与解答，除非用户明确指令，否则不要修改项目文件，以免与正在运行的主会话产生冲突。";
-    if transcript.trim().is_empty() {
-        return Ok(format!("[旁路对话说明]\n{guide}\n[旁路说明结束]"));
-    }
-    if transcript.chars().count() <= INLINE_HANDOFF_MAX_CHARS {
-        return Ok(format!(
-            "[旁路对话说明]\n{guide}\n\n[主会话上下文快照]\n{transcript}\n[上下文快照结束]"
-        ));
-    }
-    // 超长主会话保留首段目标（4K）+ 末尾最近对话（16K）且按行边界切分，避免 24K→8K 悬崖截断。
-    let head = head_lines(&transcript, 4_000);
-    let tail = tail_lines(&transcript, 16_000);
-    Ok(format!(
-        "[旁路对话说明]\n{guide}\n\n[主会话初始目标]\n{head}\n\n...（中间历史已省略）...\n\n[主会话最近上下文快照]\n{tail}\n[上下文快照结束]"
-    ))
-}
-
-/// 检查持久化遥测事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次，
-/// 或属于尚未完成首轮的 `/side` 旁路会话（含 Hub 重启恢复场景），则重建交接上下文。
+/// 检查持久化遥测事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次，则重建交接上下文。
 pub(super) async fn recover_pending_handoff(
     engine: &Engine,
     session_id: &str,
@@ -143,13 +117,6 @@ pub(super) async fn recover_pending_handoff(
         return Ok(build_handoff_context(engine, session_id)
             .await?
             .map(|(prompt, _)| prompt));
-    }
-    if last_marker.is_none()
-        && let Ok(Some(session)) = engine.store.get_session(session_id).await
-        && session.external_id.is_none()
-        && let Some(main_id) = session.side_of.as_deref()
-    {
-        return Ok(Some(build_side_context(engine, main_id).await?));
     }
     Ok(None)
 }
@@ -209,10 +176,8 @@ pub(super) async fn switch_agent(
 
     let updated = {
         let mut state = live.inner.lock().await;
-        // 若为尚未发过首轮消息的旁路对话提前切换 Agent，保留已挂载的主会话上下文快照。
-        if pending_prompt.is_some() || state.session.side_of.is_none() {
-            state.pending_handoff = pending_prompt;
-        }
+        state.pending_handoff = pending_prompt;
+        state.pending_questions.clear();
         state.in_flight_handoff = None;
         state.handoff_checked = true;
         state.session.provider = params.provider;
@@ -362,22 +327,4 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
         return text.to_owned();
     }
     text.chars().skip(total - max_chars).collect()
-}
-
-fn head_lines(text: &str, max_chars: usize) -> String {
-    let chunk: String = text.chars().take(max_chars).collect();
-    if let Some(pos) = chunk.rfind('\n') {
-        chunk[..pos].to_owned()
-    } else {
-        chunk
-    }
-}
-
-fn tail_lines(text: &str, max_chars: usize) -> String {
-    let chunk = tail_chars(text, max_chars);
-    if let Some(pos) = chunk.find('\n') {
-        chunk[pos + 1..].to_owned()
-    } else {
-        chunk
-    }
 }

@@ -133,6 +133,43 @@ pub fn init_server_logging(data_dir: &Path) {
         .try_init();
 }
 
+const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+/// 只读读取 `<data_dir>/server.log` 末尾若干行（有界字节上限，供桌面与手机端直接排障）。
+pub fn read_server_log_tail(
+    data_dir: &Path,
+    tail_lines: u32,
+) -> Result<(String, String, bool, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let path = data_dir.join("server.log");
+    let path_str = path.display().to_string();
+    let Ok(mut file) = fs::File::open(&path) else {
+        return Ok((path_str, String::new(), false, 0));
+    };
+    let size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut truncated = false;
+    if size_bytes > MAX_LOG_TAIL_BYTES {
+        truncated = true;
+        let _ = file.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::with_capacity(size_bytes.min(MAX_LOG_TAIL_BYTES) as usize);
+    file.read_to_end(&mut buf)
+        .map_err(|err| format!("读取日志文件失败: {err}"))?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated && let Some(pos) = text.find('\n') {
+        // 跳过字节截断后残缺的首行，保证每行日志完整可读。
+        text = text[pos + 1..].to_owned();
+    }
+    let max_lines = tail_lines.clamp(20, 2000) as usize;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > max_lines {
+        truncated = true;
+        text = lines[lines.len() - max_lines..].join("\n");
+    }
+    Ok((path_str, text, truncated, size_bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

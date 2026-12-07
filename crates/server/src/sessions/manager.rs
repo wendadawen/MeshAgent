@@ -45,8 +45,6 @@ pub struct SessionDetail {
 pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
-    /// 按主会话 ID 串行化 `/side` 创建/重置，消除 TOCTOU 并发重复建旁路与归档竞态。
-    pub(super) side_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     idle_minutes: Arc<AtomicU32>,
 }
 
@@ -74,9 +72,16 @@ impl SessionManager {
         Self {
             engine,
             lives,
-            side_locks: Mutex::new(HashMap::new()),
             idle_minutes,
         }
+    }
+
+    /// 返回指定会话当前存活 Agent CLI 主进程的 OS PID（供进程树观测器扫描子进程）。
+    pub async fn agent_pid(&self, session_id: &str) -> Option<u32> {
+        let live = self.lives.lock().await.get(session_id).cloned()?;
+        let driver = live.inner.lock().await.driver.clone()?;
+        let status = driver.process_status().await;
+        status.alive.then_some(status.pid).flatten()
     }
 
     /// 调整空闲休眠阈值（分钟，0 表示不休眠），下一次巡检即生效。
@@ -264,13 +269,46 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let busy = {
-            let state = live.inner.lock().await;
+        let (busy, deferred_resolved) = {
+            let mut state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            is_busy(state.session.status)
+            let has_deferred = state.pending_questions.iter().any(|q| q.deferred);
+            if has_deferred && state.session.provider == ProviderKind::Agy && !images.is_empty() {
+                return Err(SessionError::InvalidInput(
+                    "当前正在回答 Agy 的提问，仅支持纯文字回复，请移除图片后发送或直接点击上方选项卡片"
+                        .into(),
+                ));
+            }
+            let busy = is_busy(state.session.status);
+            let mut resolved_ids = Vec::new();
+            if !busy && has_deferred {
+                state.pending_questions.retain(|q| {
+                    if q.deferred {
+                        resolved_ids.push(q.id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            (busy, resolved_ids)
         };
+        if !deferred_resolved.is_empty() {
+            for qid in deferred_resolved {
+                let _ = engine::publish(
+                    &self.engine,
+                    Some(session_id),
+                    Event::QuestionResolved {
+                        question_id: qid,
+                        answer: text.to_owned(),
+                        resolved_by: mesh_protocol::DecisionActor::Human,
+                    },
+                )
+                .await;
+            }
+        }
         if busy {
             let queue_id = enqueue(&self.engine, &live, text.to_owned(), images, steer).await?;
             if steer {

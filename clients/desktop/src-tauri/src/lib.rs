@@ -135,6 +135,7 @@ pub fn run() {
             commands::mesh_notify,
             commands::mesh_sync_notify_prefs,
             commands::mesh_open_external,
+            commands::mesh_open_local_path,
             updater::mesh_update_state,
             updater::mesh_update_check,
             updater::mesh_update_install,

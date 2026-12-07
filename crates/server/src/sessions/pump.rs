@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ApprovalRequest, ErrorCode, ErrorPayload, Event, PermissionMode, QuestionOption,
+    ApprovalRequest, ErrorCode, ErrorPayload, Event, PermissionMode, QuestionItem, QuestionOption,
     QuestionRequest, SessionStatus, TurnUsage,
 };
 use mesh_providers::DriverEvent;
@@ -212,7 +212,9 @@ async fn handle_event(
             question_id,
             prompt,
             options,
-        } => on_question(engine, live, question_id, prompt, options).await,
+            items,
+            deferred,
+        } => on_question(engine, live, question_id, prompt, options, items, deferred).await,
         DriverEvent::ContextUpdated { used, limit } => on_context(engine, live, used, limit).await,
         DriverEvent::TurnFinished {
             ok,
@@ -359,6 +361,8 @@ async fn on_question(
     question_id: String,
     prompt: String,
     options: Vec<QuestionOption>,
+    items: Vec<QuestionItem>,
+    deferred: bool,
 ) -> Result<(), SessionError> {
     let has_team_router = engine.extra_mcps.read().await.is_some();
     let (session, request) = {
@@ -371,12 +375,16 @@ async fn on_question(
             session_id: state.session.id.clone(),
             prompt,
             options,
+            items,
+            deferred,
             awaiting_parent,
             created_at: now_ms(),
         };
         state.pending_questions.push(request.clone());
-        state.mark_wait_start();
-        state.session.status = SessionStatus::WaitingApproval;
+        if !deferred {
+            state.mark_wait_start();
+            state.session.status = SessionStatus::WaitingApproval;
+        }
         state.session.updated_at = now_ms();
         (state.session.clone(), request)
     };

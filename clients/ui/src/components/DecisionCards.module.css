@@ -119,12 +119,64 @@
 }
 
 .option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 12px;
   border-radius: 9px;
   background: var(--color-surface);
   box-shadow: 0 0 0 1px var(--color-line-strong);
   font-size: var(--fs-ui);
   text-align: left;
+}
+
+.optionOn {
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1.5px var(--color-accent);
+  color: var(--color-accent);
+}
+
+.optCheck {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+}
+
+.optionOn .optCheck {
+  background: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.multiList {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.multiItem {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.multiTag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--color-active);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.multiInput {
+  margin-top: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {

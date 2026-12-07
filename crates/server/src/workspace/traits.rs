@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use mesh_protocol::{
     DirEntryInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
-    GitCommitInfo,
+    GitCommitInfo, GitStatusFile,
 };
 use thiserror::Error;
 
@@ -30,11 +30,12 @@ pub struct DirListing {
     pub entries: Vec<DirEntryInfo>,
 }
 
-/// 工作区 Git 提交图汇总数据。
+/// 工作区 Git 提交图汇总数据（含本地/远程分支、未提交文件列表与拓扑提交图）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitGraphData {
     pub current_branch: Option<String>,
     pub dirty_count: u32,
+    pub dirty_files: Vec<GitStatusFile>,
     pub branches: Vec<GitBranchInfo>,
     pub commits: Vec<GitCommitInfo>,
 }
@@ -124,10 +125,24 @@ pub trait GitOps: Send + Sync {
         delete_branch: bool,
     ) -> Result<(), WorkspaceError>;
 
-    /// 第 5 期：读取工作区所在 Git 仓库的当前分支、未提交文件数、分支列表与拓扑提交图。
-    async fn git_graph(&self, dir: &Path, limit: u32) -> Result<GitGraphData, WorkspaceError>;
+    /// 读取工作区所在 Git 仓库的分支列表（含远程）、未提交文件列表与拓扑提交图（支持按分支与关键词筛选）。
+    async fn git_graph(
+        &self,
+        dir: &Path,
+        limit: u32,
+        branch: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<GitGraphData, WorkspaceError>;
 
-    /// 第 5 期：读取单次提交的改动文件列表与有界 diff 原文。
+    /// 读取工作区未提交改动的有界 diff 原文。
+    async fn git_diff(
+        &self,
+        dir: &Path,
+        path: Option<&str>,
+        staged: bool,
+    ) -> Result<(String, bool), WorkspaceError>;
+
+    /// 读取单次提交的改动文件列表与有界 diff 原文。
     async fn git_commit_detail(
         &self,
         dir: &Path,

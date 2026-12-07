@@ -88,6 +88,8 @@ async fn question_turn(shared: &Shared, ctrl: &TurnCtrl) -> Outcome {
                 label: "方案B".into(),
             },
         ],
+        items: Vec::new(),
+        deferred: false,
     };
     if !send(shared, requested) {
         return Outcome::Closed;

@@ -220,6 +220,8 @@ export function reconcilePending(
       ts: req.created_at,
       prompt: req.prompt,
       options: req.options,
+      items: req.items ?? [],
+      deferred: Boolean(req.deferred),
       answer: null,
       by: "human",
       awaitingParent: req.awaiting_parent,
@@ -390,7 +392,14 @@ export function upsertQuestionPart(parts: Part[], req: QuestionRequest, ts: numb
   if (exists) {
     return parts.map((p) =>
       p.kind === "question" && p.id === req.id
-        ? { ...p, prompt: req.prompt, options: req.options, awaitingParent: req.awaiting_parent }
+        ? {
+            ...p,
+            prompt: req.prompt,
+            options: req.options,
+            items: req.items ?? [],
+            deferred: Boolean(req.deferred),
+            awaitingParent: req.awaiting_parent,
+          }
         : p,
     );
   }
@@ -402,6 +411,8 @@ export function upsertQuestionPart(parts: Part[], req: QuestionRequest, ts: numb
       ts,
       prompt: req.prompt,
       options: req.options,
+      items: req.items ?? [],
+      deferred: Boolean(req.deferred),
       answer: null,
       by: "human",
       awaitingParent: req.awaiting_parent,

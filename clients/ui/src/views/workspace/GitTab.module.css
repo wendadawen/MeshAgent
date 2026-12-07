@@ -5,7 +5,7 @@
   min-height: 0;
 }
 
-.head {
+.header {
   display: flex;
   flex: none;
   gap: 8px;
@@ -14,111 +14,141 @@
   border-bottom: 1px solid var(--color-line);
 }
 
-.branch {
-  display: inline-flex;
-  gap: 5px;
+.branchSelect {
+  flex: 1;
+  min-width: 0;
+}
+
+.dirtyChip {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--color-warn-soft);
+  font-size: var(--fs-2xs);
+  color: var(--color-warn);
+  font-weight: 560;
+}
+
+.dirtyChipOn {
+  box-shadow: 0 0 0 1px var(--color-warn);
+}
+
+.clean {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--color-ok);
+}
+
+.searchBar {
+  display: flex;
+  flex: none;
   align-items: center;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  font-family: var(--font-mono);
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  color: var(--color-text-3);
+}
+
+.searchBar input {
+  flex: 1;
+  min-width: 0;
   font-size: var(--fs-xs);
   color: var(--color-text);
 }
 
-.clean {
-  font-size: var(--fs-xs);
+.clearBtn {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
   color: var(--color-text-3);
-}
-
-.spacer {
-  flex: 1;
-}
-
-.branches {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-line);
-}
-
-.branchChip {
-  padding: 2px 7px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-.branchCur {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-  font-weight: 560;
 }
 
 .list {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  padding: 4px 0;
+}
+
+.dirtyBox {
+  margin: 6px 10px 8px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+.dirtyHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 560;
+  color: var(--color-text-2);
 }
 
 .commitRow {
   display: flex;
-  gap: 6px;
   align-items: center;
+  gap: 6px;
   width: 100%;
-  padding: 0 10px 0 4px;
+  padding: 0 10px 0 6px;
   text-align: left;
-  border-bottom: 1px solid var(--color-line);
 }
 
-.rail {
+.graphSvg {
   flex: none;
+  display: block;
 }
 
-.railLine {
+.laneLine {
   stroke: var(--color-line-strong);
   stroke-width: 1.5;
 }
 
-.railNode {
+.mergeLine {
+  fill: none;
+  stroke: var(--color-accent);
+  stroke-width: 1.5;
+  opacity: 0.7;
+}
+
+.node {
   fill: var(--color-accent);
 }
 
-.commitBody {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 6px 0;
+.node[data-lane="1"] {
+  fill: var(--color-ok);
 }
 
-.commitTop {
-  display: flex;
-  gap: 6px;
-  align-items: center;
+.node[data-lane="2"] {
+  fill: var(--color-warn);
+}
+
+.commitBody {
+  flex: 1;
   min-width: 0;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--color-line);
 }
 
 .commitMsg {
-  flex: 1;
-  min-width: 0;
+  display: flex;
+  gap: 5px;
+  align-items: center;
   overflow: hidden;
   font-size: var(--fs-sm);
   color: var(--color-text);
-  text-overflow: ellipsis;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .refPill {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
+  padding: 0 5px;
+  border-radius: 4px;
   background: var(--color-accent-soft);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
@@ -128,132 +158,175 @@
 .commitMeta {
   display: flex;
   gap: 8px;
-  font-family: var(--font-mono);
+  margin-top: 2px;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
 }
 
-.shaBadge {
-  flex: none;
-  padding: 2px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
+.sha {
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--color-accent);
+  color: var(--color-text-2);
 }
 
-.headTitle {
+.detailTitle {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  font-size: var(--fs-sm);
-  font-weight: 560;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
   color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.detailScroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 10px;
+.detailSha {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--color-accent);
 }
 
-.meta {
-  margin-bottom: 10px;
+.detailMeta {
+  margin-left: auto;
   font-size: var(--fs-xs);
   color: var(--color-text-3);
 }
 
-.filesSection,
-.diffSection {
-  margin-bottom: 12px;
+.detailBody {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px;
+}
+
+.detailMsg {
+  margin-bottom: 10px;
+  font-size: var(--fs-sm);
+  font-weight: 560;
+  white-space: pre-wrap;
 }
 
 .sectionLabel {
-  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 10px 0 6px;
   font-size: var(--fs-xs);
-  font-weight: 600;
-  color: var(--color-text-2);
+  font-weight: 560;
+  color: var(--color-text-3);
+}
+
+.clearFilter {
+  font-size: var(--fs-2xs);
+  color: var(--color-accent);
+}
+
+.fileList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .fileRow {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
-  padding: 4px 6px;
+  width: 100%;
+  padding: 5px 8px;
   border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
+  text-align: left;
+}
+
+.fileRowOn {
+  box-shadow: 0 0 0 1px var(--color-accent);
+  background: var(--color-accent-soft);
 }
 
 .fileStatus {
   flex: none;
   width: 16px;
-  font-weight: 600;
+  font-weight: 700;
   color: var(--color-accent);
+}
+
+.fileStatus[data-st="A"],
+.fileStatus[data-st="?"] {
+  color: var(--color-ok);
+}
+
+.fileStatus[data-st="D"] {
+  color: var(--color-err);
 }
 
 .filePath {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .fileStat {
-  display: flex;
   flex: none;
-  gap: 6px;
+  color: var(--color-text-3);
 }
 
-.add {
-  color: var(--color-ok);
-}
-
-.del {
-  color: var(--color-err);
-}
-
-.diffPre {
-  overflow: auto;
-  padding: 8px;
+.diff {
+  margin: 0;
+  padding: 8px 0;
+  overflow-x: auto;
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-2xs);
   line-height: 1.5;
+  font-variant-ligatures: none;
 }
 
 .diffAdd {
+  padding: 0 8px;
+  background: var(--color-ok-soft);
   color: var(--color-ok);
 }
 
 .diffDel {
+  padding: 0 8px;
+  background: var(--color-err-soft);
   color: var(--color-err);
 }
 
 .diffHunk {
+  padding: 0 8px;
   color: var(--color-accent);
 }
 
 .diffCtx {
+  padding: 0 8px;
   color: var(--color-text-2);
 }
 
-.empty {
-  padding: 28px 16px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-  text-align: center;
+.moreBar {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 14px;
 }
 
-@media (hover: hover) {
+.empty {
+  padding: 28px 14px;
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--color-text-4);
+}
+
+@media (hover: hover) and (pointer: fine) {
   .commitRow:hover {
+    background: var(--color-hover);
+  }
+
+  .fileRow:hover {
     background: var(--color-hover);
   }
 }

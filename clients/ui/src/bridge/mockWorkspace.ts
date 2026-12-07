@@ -1,7 +1,7 @@
-// 浏览器模拟桥的第 5/6 期扩展处理器：文件树、Git 图、终端 PTY、后台任务、网页代理/CDP、用量排行与旁路对话。
+// 浏览器模拟桥的工作区、日志与用量排行处理器（文件树、Git、PTY 终端、进程树、宿主机浏览器实况）。
 
 import type {
-  BgTaskInfo,
+  CdpTargetInfo,
   Command,
   Event,
   FileEntry,
@@ -10,9 +10,9 @@ import type {
   GitCommitInfo,
   Reply,
   Session,
+  SessionProcessEntry,
   TerminalInfo,
 } from "../protocol";
-import { makeSession } from "./mockData";
 import { mockError } from "./mockHub";
 
 interface MockWorkspaceDeps {
@@ -38,7 +38,7 @@ const SAMPLE_COMMITS: GitCommitInfo[] = [
     parents: ["99887766554433221100ffeeddccbbaa99887766"],
     author: "MeshAgent Dev",
     timestamp: Date.now() - 1800_000,
-    message: "feat: 第五期工作区与第六期旁路对话",
+    message: "feat: 工作区与多端协同增强",
     refs: ["HEAD -> main"],
   },
   {
@@ -48,7 +48,7 @@ const SAMPLE_COMMITS: GitCommitInfo[] = [
     author: "MeshAgent Dev",
     timestamp: Date.now() - 86_400_000,
     message: "chore: 初始化核心工作区",
-    refs: ["tag: v0.4.4"],
+    refs: ["tag: v0.5.1"],
   },
 ];
 
@@ -68,9 +68,17 @@ function decodeUtf8Base64(b64: string): string {
 
 export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const terminals = new Map<string, { info: TerminalInfo; buffer: string }>();
-  const bgTasks = new Map<string, { info: BgTaskInfo; log: string }>();
+  const procKilled = new Set<number>();
+  let mockTabs: CdpTargetInfo[] = [
+    {
+      id: "tab-1",
+      title: "MeshAgent Preview",
+      url: "https://github.com/wendadawen/MeshAgent",
+      ws_url: "ws://127.0.0.1:9222/devtools/page/tab-1",
+    },
+  ];
   let termSeq = 0;
-  let taskSeq = 0;
+  let tabSeq = 1;
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel.replace(/^\/+|\/+$/g, "")}/` : "";
@@ -113,6 +121,8 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           total_lines: content.split("\n").length,
           truncated: false,
           binary: false,
+          mime_type: null,
+          data_base64: null,
         };
       }
       case "workspace_search_files": {
@@ -133,13 +143,47 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         }
         return { type: "workspace_search", matches };
       }
-      case "workspace_git_graph":
+      case "workspace_git_graph": {
+        const q = (command.search ?? "").trim().toLowerCase();
+        const commits = q
+          ? SAMPLE_COMMITS.filter(
+              (c) =>
+                c.message.toLowerCase().includes(q) ||
+                c.short_sha.toLowerCase().includes(q) ||
+                c.author.toLowerCase().includes(q),
+            )
+          : SAMPLE_COMMITS;
         return {
           type: "workspace_git_graph",
           current_branch: "main",
           dirty_count: 1,
-          branches: [{ name: "main", current: true, head_sha: "a1b2c3d" }],
-          commits: SAMPLE_COMMITS,
+          dirty_files: [{ path: "crates/server/src/lib.rs", status: "M", staged: false }],
+          branches: [
+            {
+              name: "main",
+              current: true,
+              head_sha: "a1b2c3d",
+              remote: false,
+              ahead: 1,
+              behind: 0,
+            },
+            {
+              name: "origin/main",
+              current: false,
+              head_sha: "9988776",
+              remote: true,
+              ahead: 0,
+              behind: 0,
+            },
+          ],
+          commits,
+        };
+      }
+      case "workspace_git_diff":
+        return {
+          type: "workspace_git_diff",
+          diff: `--- a/${command.path ?? "crates/server/src/lib.rs"}\n+++ b/${command.path ?? "crates/server/src/lib.rs"}\n@@ -1,2 +1,3 @@\n //! Hub 核心服务端入口。\n+println!("updated");\n`,
+          truncated: false,
         };
       case "workspace_git_commit": {
         const commit = SAMPLE_COMMITS.find((c) => c.sha === command.sha) ?? SAMPLE_COMMITS[0]!;
@@ -180,25 +224,31 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       }
       case "terminal_write": {
         const entry = terminals.get(command.terminal_id);
-        if (!entry) throw mockError("not_found");
-        const input = decodeUtf8Base64(command.data_base64);
-        const echoed = input.endsWith("\r") || input.endsWith("\n") ? `${input}\r\n$ ` : input;
-        entry.buffer += echoed;
+        if (!entry) throw mockError("not_found", command.terminal_id);
+        const text = decodeUtf8Base64(command.data_base64);
+        const echo = text.includes("\r") ? `${text}\r\n$ ` : text;
+        entry.buffer += echo;
         deps.pushEphemeral(entry.info.session_id, {
           type: "terminal_output",
           terminal_id: command.terminal_id,
-          data_base64: encodeUtf8Base64(echoed),
+          data_base64: encodeUtf8Base64(echo),
         });
         return { type: "ok" };
       }
-      case "terminal_resize":
+      case "terminal_resize": {
+        const entry = terminals.get(command.terminal_id);
+        if (entry) {
+          entry.info.cols = command.cols;
+          entry.info.rows = command.rows;
+        }
         return { type: "ok" };
+      }
       case "terminal_close":
         terminals.delete(command.terminal_id);
         return { type: "ok" };
       case "terminal_snapshot": {
         const entry = terminals.get(command.terminal_id);
-        if (!entry) throw mockError("not_found");
+        if (!entry) throw mockError("not_found", command.terminal_id);
         return {
           type: "terminal_snapshot",
           data_base64: encodeUtf8Base64(entry.buffer),
@@ -206,125 +256,93 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           exit_code: entry.info.exit_code,
         };
       }
-      case "bg_task_list":
+      case "session_process_tree": {
+        const base: SessionProcessEntry[] = [
+          {
+            pid: 4100,
+            ppid: 1,
+            source: "agent",
+            command: "agy acp",
+            cpu_percent_tenths: 12,
+            memory_bytes: 98 * 1024 * 1024,
+            elapsed: "12:04",
+            is_root: true,
+          },
+          {
+            pid: 4188,
+            ppid: 4100,
+            source: "agent",
+            command: "cargo test -p mesh-server --lib",
+            cpu_percent_tenths: 45,
+            memory_bytes: 214 * 1024 * 1024,
+            elapsed: "00:32",
+            is_root: false,
+          },
+        ];
         return {
-          type: "bg_tasks",
-          tasks: [...bgTasks.values()]
-            .map((t) => t.info)
-            .filter((t) => t.session_id === command.session_id),
+          type: "session_process_tree",
+          processes: base.filter((p) => !procKilled.has(p.pid)),
         };
-      case "bg_task_start": {
-        taskSeq += 1;
-        const id = `mock-bg-${taskSeq}`;
-        const info: BgTaskInfo = {
-          id,
-          session_id: command.session_id,
-          command: command.command,
-          pid: 42000 + taskSeq,
-          running: true,
-          exit_code: null,
-          started_at: Date.now(),
-          finished_at: null,
-        };
-        const initial = `$ ${command.command}\n[mock] 后台任务已启动 (PID ${info.pid})\n`;
-        bgTasks.set(id, { info, log: initial });
-        deps.pushEphemeral(command.session_id, { type: "bg_task_updated", task: info });
-        return { type: "bg_task", ...info };
       }
-      case "bg_task_stop": {
-        const entry = bgTasks.get(command.task_id);
-        if (!entry) throw mockError("not_found");
-        entry.info = {
-          ...entry.info,
-          running: false,
-          exit_code: 0,
-          finished_at: Date.now(),
-        };
-        deps.pushEphemeral(entry.info.session_id, { type: "bg_task_updated", task: entry.info });
-        return { type: "bg_task", ...entry.info };
-      }
-      case "bg_task_log": {
-        const entry = bgTasks.get(command.task_id);
-        if (!entry) throw mockError("not_found");
-        return { type: "bg_task_log", output: entry.log, truncated: false };
-      }
-      case "web_proxy_fetch":
+      case "kill_session_process":
+        procKilled.add(command.pid);
+        return { type: "ok" };
+      case "read_server_log":
         return {
-          type: "web_proxy",
-          final_url: command.url,
-          status: 200,
-          content_type: "text/html; charset=utf-8",
-          body: `<!doctype html><html><body><h3>本机开发服务预览</h3><p>${command.url}</p></body></html>`,
-          is_base64: false,
+          type: "server_log",
+          path: "/Users/me/.meshagent/server.log",
+          content: "2026-12-08T07:00:00Z INFO mesh_server: MeshAgent Hub 已启动\n",
+          truncated: false,
+          size_bytes: 68,
+        };
+      case "web_browser_ensure":
+        return {
+          type: "web_browser",
+          port: 9222,
+          cdp_url: "http://127.0.0.1:9222",
+          browser_name: "Chrome/135.0",
+          managed: true,
+          targets: mockTabs,
         };
       case "web_cdp_targets":
-        return {
-          type: "web_cdp_targets",
-          targets: [
-            {
-              id: "mock-cdp-page-1",
-              title: "Local Dev App",
-              url: "http://localhost:5173/",
-              ws_url: "ws://127.0.0.1:9222/devtools/page/mock-cdp-page-1",
-            },
-          ],
+        return { type: "web_cdp_targets", targets: mockTabs };
+      case "web_cdp_new_tab": {
+        tabSeq += 1;
+        const created: CdpTargetInfo = {
+          id: `tab-${tabSeq}`,
+          title: command.url || "新标签页",
+          url: command.url || "about:blank",
+          ws_url: `ws://127.0.0.1:${command.port}/devtools/page/tab-${tabSeq}`,
         };
+        mockTabs = [...mockTabs, created];
+        return { type: "web_cdp_target", ...created };
+      }
+      case "web_cdp_close_tab":
+        mockTabs = mockTabs.filter((t) => t.id !== command.target_id);
+        return { type: "ok" };
       case "web_cdp_attach":
       case "web_cdp_detach":
       case "web_cdp_input":
       case "web_cdp_navigate":
         return { type: "ok" };
-      case "session_usage_ranking": {
-        const items = deps.sessions
-          .filter((s) => !s.archived && !s.side_of)
-          .slice(0, command.limit ?? 15)
-          .map((s, idx) => ({
-            session_id: s.id,
-            title: s.title,
-            provider: s.provider,
-            model: s.model,
-            turns: 8 - Math.min(idx, 6),
-            input_tokens: 24_000 * (4 - Math.min(idx, 3)),
-            output_tokens: 6_200 * (4 - Math.min(idx, 3)),
-            cache_read_tokens: 12_000 * (4 - Math.min(idx, 3)),
-            cost_usd_micros: 185_000 * (4 - Math.min(idx, 3)),
-          }));
-        return { type: "session_usage_ranking", items };
-      }
-      case "open_side_session": {
-        const main = deps.find(command.main_session_id);
-        if (!main) throw mockError("not_found");
-        if (main.side_of) throw mockError("invalid_input", "旁路内部不可嵌套开启旁路");
-        const existing = deps.sessions.find(
-          (s) => s.side_of === command.main_session_id && !s.archived,
-        );
-        if (existing && !command.reset) {
-          return { type: "session", ...existing };
-        }
-        if (existing && command.reset) {
-          existing.archived = true;
-          deps.push(existing.id, { type: "session_updated", session: { ...existing } });
-        }
-        const side = makeSession({
-          id: `side-${Date.now().toString(36)}`,
-          title: `旁路 · ${main.title || "未命名"}`,
-          provider: main.provider,
-          model: main.model,
-          cwd: main.cwd,
-          side_of: main.id,
-        });
-        deps.sessions.unshift(side);
-        deps.push(side.id, { type: "session_updated", session: { ...side } });
-        return { type: "session", ...side };
-      }
-      case "promote_side_session": {
-        const target = deps.find(command.session_id);
-        if (!target || !target.side_of) throw mockError("invalid_input", "该会话不是旁路对话");
-        target.side_of = null;
-        target.updated_at = Date.now();
-        deps.push(target.id, { type: "session_updated", session: { ...target } });
-        return { type: "session", ...target };
-      }
+      case "session_usage_ranking":
+        return {
+          type: "session_usage_ranking",
+          items: deps.sessions
+            .filter((s) => !s.archived)
+            .slice(0, command.limit ?? 20)
+            .map((s, idx) => ({
+              session_id: s.id,
+              title: s.title || "未命名会话",
+              provider: s.provider,
+              model: s.model,
+              input_tokens: 18_000 + idx * 4_200,
+              output_tokens: 3_600 + idx * 900,
+              cache_read_tokens: 12_000 + idx * 2_000,
+              turns: 4 + idx,
+              cost_usd_micros: 120_000 + idx * 35_000,
+            })),
+        };
       default:
         return null;
     }

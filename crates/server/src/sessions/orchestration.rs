@@ -143,9 +143,9 @@ impl SessionManager {
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if state.session.parent_id.is_some() || state.session.side_of.is_some() {
+            if state.session.parent_id.is_some() {
                 return Err(SessionError::InvalidInput(
-                    "子会话或旁路对话不能配置编组或拉起子会话".into(),
+                    "子会话不能配置编组或拉起子会话".into(),
                 ));
             }
             let was_empty = state.session.roster.is_empty();
@@ -176,7 +176,7 @@ impl SessionManager {
         if parent.archived {
             return Err(SessionError::Archived);
         }
-        if parent.parent_id.is_some() || parent.side_of.is_some() {
+        if parent.parent_id.is_some() {
             return Err(SessionError::InvalidInput(
                 "仅顶层主会话允许创建单层子会话".into(),
             ));
@@ -195,7 +195,6 @@ impl SessionManager {
             status: SessionStatus::Idle,
             external_id: None,
             parent_id: Some(params.parent_id),
-            side_of: None,
             worktree_branch: params.worktree_branch,
             worktree_base_branch: params.worktree_base_branch,
             roster_row_id: Some(params.roster_row_id),
@@ -343,7 +342,7 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let driver = {
+        let (driver, is_deferred) = {
             let state = live.inner.lock().await;
             let Some(item) = state
                 .pending_questions
@@ -357,8 +356,35 @@ impl SessionManager {
                     "该提问已升级给人处理，父会话无权再裁决".into(),
                 ));
             }
-            state.driver.clone()
+            (state.driver.clone(), item.deferred)
         };
+        if is_deferred {
+            let session = {
+                let mut state = live.inner.lock().await;
+                state
+                    .pending_questions
+                    .retain(|item| item.id != question_id);
+                state.session.updated_at = now_ms();
+                state.session.clone()
+            };
+            engine::persist(&self.engine, &session).await?;
+            let sid = session.id.clone();
+            engine::publish(
+                &self.engine,
+                Some(&sid),
+                Event::QuestionResolved {
+                    question_id: question_id.to_owned(),
+                    answer: answer.to_owned(),
+                    resolved_by: actor,
+                },
+            )
+            .await?;
+            engine::publish_session(&self.engine, &session).await?;
+            drop(_action);
+            self.send_message(session_id, answer, Vec::new(), false)
+                .await?;
+            return Ok(());
+        }
         let Some(driver) = driver else {
             return Err(SessionError::Provider("会话驱动未就绪".into()));
         };

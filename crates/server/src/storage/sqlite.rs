@@ -96,20 +96,14 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
-        if !cols.iter().any(|c| c.1 == "side_of") {
-            sqlx::query("ALTER TABLE sessions ADD COLUMN side_of TEXT")
+        if cols.iter().any(|c| c.1 == "side_of") {
+            let _ = sqlx::query("DROP INDEX IF EXISTS idx_sessions_active_side_of")
                 .execute(&pool)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
+                .await;
+            let _ = sqlx::query("UPDATE sessions SET archived = 1 WHERE side_of IS NOT NULL")
+                .execute(&pool)
+                .await;
         }
-        // 保证同一主会话最多存在一个活跃旁路对话，避免并发或异常恢复造成多旁路分裂。
-        sqlx::query(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_side_of \
-             ON sessions(side_of) WHERE side_of IS NOT NULL AND archived = 0",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|err| StoreError::Init(err.to_string()))?;
         Ok(Self { pool })
     }
 }
@@ -181,7 +175,6 @@ impl Store for SqliteStore {
             .bind(status)
             .bind(&session.external_id)
             .bind(&session.parent_id)
-            .bind(&session.side_of)
             .bind(&session.worktree_branch)
             .bind(&session.worktree_base_branch)
             .bind(&session.roster_row_id)
@@ -303,8 +296,6 @@ impl Store for SqliteStore {
             event,
             Event::TerminalOutput { .. }
                 | Event::TerminalExited { .. }
-                | Event::BgTaskOutput { .. }
-                | Event::BgTaskUpdated { .. }
                 | Event::WebScreencastFrame { .. }
         ) {
             return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));

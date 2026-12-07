@@ -62,6 +62,27 @@ impl TerminalManager {
         out
     }
 
+    /// 返回指定会话下所有仍在运行中的终端根壳进程 PID（供进程树观测器收集终端派生子进程）。
+    pub fn pids_for_session(&self, session_id: &str) -> Vec<u32> {
+        let items: Vec<Arc<StdMutex<PtyEntry>>> = {
+            let Ok(map) = self.entries.lock() else {
+                return Vec::new();
+            };
+            map.values().cloned().collect()
+        };
+        items
+            .into_iter()
+            .filter_map(|entry| {
+                let guard = entry.lock().ok()?;
+                if guard.info.session_id == session_id && !guard.info.exited {
+                    guard.child.process_id()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// 在指定会话工作目录下创建一个新的交互式 PTY 终端。
     pub fn create(
         &self,

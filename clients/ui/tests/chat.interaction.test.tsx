@@ -33,7 +33,6 @@ function makeSession(id: string, title: string, provider: Session["provider"] = 
     status: "idle",
     external_id: null,
     parent_id: null,
-    side_of: null,
     worktree_branch: null,
     worktree_base_branch: null,
     roster_row_id: null,
@@ -183,12 +182,10 @@ describe("ChatView & Sidebar core interactions", () => {
 
     const agyView = render(<AgentDetail kind="agy" onBack={() => {}} />);
     expect(agyView.container.textContent).toContain("默认 (~512K)");
-    expect(agyView.container.textContent).toContain("当前协议暂不支持覆盖自动压缩阈值");
     agyView.unmount();
 
     const cursorView = render(<AgentDetail kind="cursor" onBack={() => {}} />);
     expect(cursorView.container.textContent).toContain("云端托管");
-    expect(cursorView.container.textContent).toContain("该厂商由云端托管上下文");
     cursorView.unmount();
   });
 

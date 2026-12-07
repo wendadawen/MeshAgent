@@ -7,6 +7,7 @@ import type {
   ErrorPayload,
   ImageAttachment,
   ProviderKind,
+  QuestionItem,
   QuestionOption,
   TurnUsage,
 } from "../protocol";
@@ -15,7 +16,6 @@ export type {
   ApprovalDecision,
   ApprovalRequest,
   AutoCompactSpec,
-  BgTaskInfo,
   CdpTargetInfo,
   ContextResetKind,
   ContextSample,
@@ -28,6 +28,7 @@ export type {
   GitCommitDetail,
   GitCommitInfo,
   GitFileChange,
+  GitStatusFile,
   LinkInfo,
   LinkLevel,
   ImageAttachment,
@@ -36,6 +37,7 @@ export type {
   ProviderInfo,
   ProviderKind,
   ProviderQuota,
+  QuestionItem,
   QuestionOption,
   QueuedMessage,
   QuotaBucket,
@@ -43,6 +45,7 @@ export type {
   QuotaWindow,
   RosterRow,
   Session,
+  SessionProcessEntry,
   SessionProcessInfo,
   SessionRoster,
   SessionStats,
@@ -50,9 +53,9 @@ export type {
   SessionUsageRank,
   TerminalInfo,
   TurnUsage,
+  WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
-  WebProxyResponse,
 } from "../protocol";
 
 /** 斜杠命令（全部由界面自己执行，不经过 Hub）。 */
@@ -92,6 +95,8 @@ export interface QuestionPart {
   ts: number;
   prompt: string;
   options: QuestionOption[];
+  items: QuestionItem[];
+  deferred: boolean;
   answer: string | null;
   by: DecisionActor;
   awaitingParent?: boolean;

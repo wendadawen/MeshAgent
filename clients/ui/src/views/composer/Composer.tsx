@@ -27,15 +27,9 @@ import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
-import {
-  clearComposerInsert,
-  latestSideReply,
-  openSideSession,
-  sendToSession,
-} from "../../state/side";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment, QueuedMessage, Session } from "../../state/types";
-import { draftOf, setDraft } from "../../state/ui";
+import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar, readImage, SlashMenu } from "./ComposerParts";
 import { ModelMenu } from "./ModelMenu";
@@ -92,33 +86,8 @@ export function Composer(props: { session: Session }) {
 
   const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draft, ...patch });
 
-  const openAndMaybeSendSide = (question: string) => {
-    if (!connected || archived || session.side_of) {
-      toast(
-        session.side_of
-          ? "旁路对话内部不支持再开旁路"
-          : archived
-            ? "已归档会话不支持旁路对话"
-            : "当前未连接 Hub",
-        "alert",
-      );
-      return;
-    }
-    void openSideSession(sid, false).then((side) => {
-      if (side && question) {
-        void sendToSession(side.id, question, [], false);
-      }
-    });
-  };
-
   const runCommand = (raw: string): boolean => {
     const trimmed = raw.trim();
-    const sideMatch = trimmed.match(/^\/(?:side|btw)(?:\s+([\s\S]+))?$/i);
-    if (sideMatch) {
-      openAndMaybeSendSide((sideMatch[1] ?? "").trim());
-      update({ text: "" });
-      return true;
-    }
     if (trimmed === "/compact" || trimmed === "/clear") {
       if (!connected || archived) {
         toast(archived ? "已归档会话不支持操作，请先取消归档" : "当前未连接 Hub", "alert");
@@ -140,24 +109,8 @@ export function Composer(props: { session: Session }) {
       return;
     }
     if (!hasInput || !connected) return;
-    let text = draft.text.trim();
+    const text = draft.text.trim();
     if (draft.images.length === 0 && runCommand(text)) return;
-    if (/(^|\s)@side(\s|$)/.test(text)) {
-      const sideReply = latestSideReply(sid);
-      if (!sideReply) {
-        toast("当前会话还没有已加载的旁路对话回复可引用，请先打开旁路抽屉", "alert");
-        return;
-      }
-      const quoted = sideReply
-        .slice(0, 1200)
-        .split(/\r?\n/)
-        .map((l) => `> ${l}`)
-        .join("\n");
-      text = text.replace(
-        /(^|\s)@side(\s|$)/g,
-        (_m, lead: string, trail: string) => `${lead}\n> **[旁路对话结论]**\n${quoted}\n${trail}`,
-      );
-    }
     const images = draft.images;
     sendingRef.current = true;
     setSending(true);

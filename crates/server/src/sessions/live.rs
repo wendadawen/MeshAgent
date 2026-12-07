@@ -106,7 +106,12 @@ impl LiveState {
     /// 统一收尾本轮状态：清空审批/提问与回合记账字段，按结果结清或回滚交接，并切换会话状态。
     pub(super) fn finish_turn_state(&mut self, ok: bool, interrupted: bool) -> FinishedTurn {
         self.pending.clear();
-        self.pending_questions.clear();
+        if ok && !interrupted {
+            // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）在回合正常结束后仍保留待答。
+            self.pending_questions.retain(|q| q.deferred);
+        } else {
+            self.pending_questions.clear();
+        }
         let mut reset_failed_handoff_driver = false;
         if ok {
             self.in_flight_handoff = None;
@@ -452,7 +457,6 @@ mod tests {
             unread: false,
             pinned_at: None,
             parent_id: None,
-            side_of: None,
             worktree_base_branch: None,
             roster_row_id: None,
             roster: mesh_protocol::SessionRoster::default(),

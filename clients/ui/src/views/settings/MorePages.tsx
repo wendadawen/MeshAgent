@@ -246,7 +246,7 @@ export function McpPage() {
           />
           <TextInput
             grow
-            placeholder="可执行命令（如 npx）"
+            placeholder="命令"
             value={command}
             onChange={(e) => {
               setCommand(e.target.value);
@@ -257,7 +257,7 @@ export function McpPage() {
         <div className={styles.row}>
           <TextInput
             grow
-            placeholder="参数（支持引号包裹含空格参数，如 -y @playwright/mcp@latest）"
+            placeholder="参数"
             value={argsText}
             onChange={(e) => {
               setArgsText(e.target.value);
@@ -269,7 +269,7 @@ export function McpPage() {
           <textarea
             className={styles.mcpEnv}
             rows={2}
-            placeholder="环境变量（可选，每行 KEY=VALUE）"
+            placeholder="环境变量（KEY=VALUE）"
             value={envText}
             onChange={(e) => {
               setEnvText(e.target.value);

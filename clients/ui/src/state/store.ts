@@ -63,9 +63,7 @@ export interface MeshState {
   timelines: Record<string, Timeline>;
   drafts: Record<string, Draft>;
   panels: Record<string, PanelState>;
-  /** 主会话 ID → 旁路对话抽屉是否展开。 */
-  sideOpen: Record<string, boolean>;
-  /** 跨组件向指定主会话输入框插入引用文本的脉冲信号。 */
+  /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
   dialog: Dialog | null;
   lightbox: string | null;
@@ -109,7 +107,6 @@ export const useMesh = create<MeshState>()(() => ({
   timelines: {},
   drafts: {},
   panels: {},
-  sideOpen: {},
   composerInsert: null,
   dialog: null,
   lightbox: null,

@@ -1,8 +1,8 @@
-//! 第 5 期 Git 提交图与单次提交详情查询（纯只读操作，复用 `git.rs` 安全子进程执行器）。
+//! 工作区只读 Git 视图查询：本地与远程分支、未提交文件与 diff、按分支/关键词筛选的拓扑提交图、单次提交详情。
 
 use std::path::Path;
 
-use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange};
+use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile};
 
 use crate::workspace::git::run_git_stdout as run_git;
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
@@ -24,21 +24,125 @@ fn validate_sha(sha: &str) -> Result<&str, WorkspaceError> {
     Ok(trimmed)
 }
 
-/// 读取当前目录所在仓库的分支列表、未提交文件数与拓扑提交图。
-pub(super) async fn load_git_graph(dir: &Path, limit: u32) -> Result<GitGraphData, WorkspaceError> {
+fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(WorkspaceError::InvalidPath(format!("无效的分支名: {name}")));
+    }
+    Ok(trimmed)
+}
+
+fn validate_rel_path(path: &str) -> Result<&str, WorkspaceError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "无效的文件路径: {path}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn truncate_diff(raw: String) -> (String, bool) {
+    if raw.len() > MAX_DIFF_BYTES {
+        let mut end = MAX_DIFF_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        (raw[..end].to_owned(), true)
+    } else {
+        (raw, false)
+    }
+}
+
+fn parse_track_counts(track: &str) -> (u32, u32) {
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let inner = track.trim().trim_start_matches('[').trim_end_matches(']');
+    for part in inner.split(',') {
+        let p = part.trim();
+        if let Some(n) = p.strip_prefix("ahead ") {
+            ahead = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = p.strip_prefix("behind ") {
+            behind = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+fn parse_status_files(status_out: &str) -> Vec<GitStatusFile> {
+    let mut files = Vec::new();
+    for line in status_out.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let raw_path = line[3..].trim();
+        let path = raw_path
+            .rsplit_once(" -> ")
+            .map(|(_, dst)| dst)
+            .unwrap_or(raw_path)
+            .trim_matches('"')
+            .to_owned();
+        if path.is_empty() {
+            continue;
+        }
+        if x == '?' && y == '?' {
+            files.push(GitStatusFile {
+                path,
+                status: "?".into(),
+                staged: false,
+            });
+            continue;
+        }
+        if x != ' ' {
+            files.push(GitStatusFile {
+                path: path.clone(),
+                status: x.to_string(),
+                staged: true,
+            });
+        }
+        if y != ' ' {
+            files.push(GitStatusFile {
+                path,
+                status: y.to_string(),
+                staged: false,
+            });
+        }
+    }
+    files
+}
+
+/// 读取当前目录所在仓库的分支列表（含本地/远程）、未提交改动与拓扑提交图。
+pub(super) async fn load_git_graph(
+    dir: &Path,
+    limit: u32,
+    branch: Option<&str>,
+    search: Option<&str>,
+) -> Result<GitGraphData, WorkspaceError> {
     let max_n = limit.clamp(1, MAX_COMMITS_LIMIT).to_string();
 
-    let status_out = run_git(dir, &["status", "--porcelain"]).await?;
-    let dirty_count = status_out
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count() as u32;
+    let status_out = run_git(dir, &["status", "--porcelain", "-uall"]).await?;
+    let dirty_files = parse_status_files(&status_out);
+    let dirty_count = dirty_files.len() as u32;
 
     let branch_out = run_git(
         dir,
         &[
             "branch",
-            "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)",
+            "-a",
+            "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)\t%(refname)\t%(upstream:track)",
         ],
     )
     .await
@@ -47,38 +151,58 @@ pub(super) async fn load_git_graph(dir: &Path, limit: u32) -> Result<GitGraphDat
     let mut current_branch = None;
     let mut branches = Vec::new();
     for line in branch_out.lines() {
-        let mut parts = line.split('\t');
-        let head = parts.next().unwrap_or("").trim();
-        let name = parts.next().unwrap_or("").trim();
-        let sha = parts.next().unwrap_or("").trim();
-        if name.is_empty() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 {
             continue;
         }
-        let current = head == "*";
+        let head = parts[0].trim();
+        let name = parts[1].trim();
+        let sha = parts[2].trim();
+        let full_ref = parts[3].trim();
+        let track = parts.get(4).copied().unwrap_or("");
+        if name.is_empty() || name.ends_with("/HEAD") || full_ref.ends_with("/HEAD") {
+            continue;
+        }
+        let remote = full_ref.starts_with("refs/remotes/");
+        let current = !remote && head == "*";
         if current {
             current_branch = Some(name.to_owned());
         }
+        let (ahead, behind) = parse_track_counts(track);
         branches.push(GitBranchInfo {
             name: name.to_owned(),
             current,
             head_sha: sha.to_owned(),
+            remote,
+            ahead,
+            behind,
         });
     }
 
-    // 空仓库（尚无任何 commit）直接返回空提交图，避免 `git log` 报错。
-    let log_out = match run_git(
-        dir,
-        &[
-            "log",
-            "--all",
-            "--topo-order",
-            "-n",
-            &max_n,
-            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e",
-        ],
-    )
-    .await
-    {
+    let clean_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(validate_ref_name(b)?),
+        None => None,
+    };
+    let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut args: Vec<String> = vec!["log".into()];
+    if let Some(b) = clean_branch {
+        args.push(b.to_owned());
+    } else {
+        args.push("--all".into());
+    }
+    args.push("--topo-order".into());
+    args.push("-n".into());
+    args.push(max_n);
+    if let Some(q) = clean_search {
+        args.push("--regexp-ignore-case".into());
+        args.push("--fixed-strings".into());
+        args.push(format!("--grep={q}"));
+    }
+    args.push("--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e".into());
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let log_out = match run_git(dir, &arg_refs).await {
         Ok(out) => out,
         Err(WorkspaceError::Git(msg))
             if msg.contains("does not have any commits yet")
@@ -87,6 +211,7 @@ pub(super) async fn load_git_graph(dir: &Path, limit: u32) -> Result<GitGraphDat
             return Ok(GitGraphData {
                 current_branch,
                 dirty_count,
+                dirty_files,
                 branches,
                 commits: Vec::new(),
             });
@@ -94,6 +219,37 @@ pub(super) async fn load_git_graph(dir: &Path, limit: u32) -> Result<GitGraphDat
         Err(err) => return Err(err),
     };
 
+    let mut commits = parse_commits(&log_out);
+    // 若搜索词像哈希前缀但 `--grep` 未命中提交信息，补做一次精确前缀匹配。
+    if commits.is_empty()
+        && let Some(q) = clean_search
+        && q.len() >= 4
+        && q.len() <= 40
+        && q.chars().all(|c| c.is_ascii_hexdigit())
+        && let Ok(single) = run_git(
+            dir,
+            &[
+                "show",
+                "-s",
+                "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e",
+                q,
+            ],
+        )
+        .await
+    {
+        commits = parse_commits(&single);
+    }
+
+    Ok(GitGraphData {
+        current_branch,
+        dirty_count,
+        dirty_files,
+        branches,
+        commits,
+    })
+}
+
+fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
     let mut commits = Vec::new();
     for rec in log_out.split('\x1e') {
         let trimmed = rec.trim();
@@ -137,13 +293,54 @@ pub(super) async fn load_git_graph(dir: &Path, limit: u32) -> Result<GitGraphDat
             refs,
         });
     }
+    commits
+}
 
-    Ok(GitGraphData {
-        current_branch,
-        dirty_count,
-        branches,
-        commits,
-    })
+/// 读取工作区未提交改动（已暂存或未暂存）的有界 diff；对未跟踪新文件自动拼出新增预览。
+pub(super) async fn load_git_diff(
+    dir: &Path,
+    path: Option<&str>,
+    staged: bool,
+) -> Result<(String, bool), WorkspaceError> {
+    let clean_path = match path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(validate_rel_path(p)?),
+        None => None,
+    };
+    let mut args = vec!["diff"];
+    if staged {
+        args.push("--cached");
+    }
+    if let Some(p) = clean_path {
+        args.push("--");
+        args.push(p);
+    }
+    let raw = run_git(dir, &args).await.unwrap_or_default();
+    if !raw.trim().is_empty() {
+        return Ok(truncate_diff(raw));
+    }
+    // 若指定单文件无 tracked diff，尝试按未跟踪文本文件生成新增 diff 预览。
+    if !staged && let Some(p) = clean_path {
+        let full = dir.join(p);
+        if let Ok(bytes) = tokio::fs::read(&full).await
+            && !bytes[..bytes.len().min(4096)].contains(&0)
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            let mut synthetic = format!(
+                "--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+                text.lines().count()
+            );
+            for line in text.lines() {
+                synthetic.push('+');
+                synthetic.push_str(line);
+                synthetic.push('\n');
+                if synthetic.len() > MAX_DIFF_BYTES {
+                    break;
+                }
+            }
+            return Ok(truncate_diff(synthetic));
+        }
+    }
+    Ok((String::new(), false))
 }
 
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
@@ -205,15 +402,7 @@ pub(super) async fn load_git_commit_detail(
     let raw_diff = run_git(dir, &["show", "--format=", "--patch", sha])
         .await
         .unwrap_or_default();
-    let (diff, truncated) = if raw_diff.len() > MAX_DIFF_BYTES {
-        let mut end = MAX_DIFF_BYTES;
-        while end > 0 && !raw_diff.is_char_boundary(end) {
-            end -= 1;
-        }
-        (raw_diff[..end].to_owned(), true)
-    } else {
-        (raw_diff, false)
-    };
+    let (diff, truncated) = truncate_diff(raw_diff);
 
     Ok(GitCommitDetail {
         sha: full_sha,

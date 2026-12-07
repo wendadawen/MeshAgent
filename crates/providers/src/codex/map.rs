@@ -1,9 +1,11 @@
 //! Codex `app-server` 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可单测）。
 
-use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode, QuestionOption};
+use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode, QuestionItem, QuestionOption};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
+use crate::question::parse_structured_questions;
 use crate::traits::{DriverEvent, TurnInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +26,8 @@ pub(crate) struct ParsedCodexApproval {
 pub(crate) struct ParsedCodexQuestion {
     pub prompt: String,
     pub options: Vec<QuestionOption>,
-    pub question_key: Option<String>,
+    pub items: Vec<QuestionItem>,
+    pub question_keys: Vec<String>,
 }
 
 /// 与其余三家一致：不进 Codex 的 OS 沙箱，以本机用户权限运行，仅靠权限档位把关。
@@ -223,59 +226,81 @@ pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<Par
     }
 }
 
-/// 解析 Codex `item/tool/requestUserInput` 提问请求。
+/// 解析 Codex `item/tool/requestUserInput` 提问请求（支持单题与多题数组）。
 pub(crate) fn parse_user_question(params: &Value) -> Option<ParsedCodexQuestion> {
-    let first = params
-        .get("questions")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first());
-    let prompt = first
-        .and_then(|q| {
-            q.get("question")
-                .or_else(|| q.get("prompt"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| params.get("prompt").and_then(Value::as_str))?
+    if let Some(arr) = params.get("questions").and_then(Value::as_array)
+        && let Some(parsed) = parse_structured_questions(arr)
+    {
+        return Some(ParsedCodexQuestion {
+            prompt: parsed.prompt,
+            options: parsed.options,
+            items: parsed.items,
+            question_keys: parsed.keys,
+        });
+    }
+    let prompt = params
+        .get("prompt")
+        .and_then(Value::as_str)?
         .trim()
         .to_string();
     if prompt.is_empty() {
         return None;
     }
-    let question_key = first
-        .and_then(|q| q.get("id").and_then(Value::as_str))
-        .map(str::to_string);
-    let options = first
-        .and_then(|q| q.get("options").and_then(Value::as_array))
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .filter_map(|(i, opt)| {
-                    let label = opt
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .or_else(|| opt.as_str())?
-                        .trim();
-                    if label.is_empty() {
-                        return None;
-                    }
-                    let id = opt
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("opt-{i}"));
-                    Some(QuestionOption {
-                        id,
-                        label: label.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Some(ParsedCodexQuestion {
         prompt,
-        options,
-        question_key,
+        options: Vec::new(),
+        items: Vec::new(),
+        question_keys: vec!["answer".to_owned()],
     })
+}
+
+/// 解析 Codex `item/completed` 中的 `agentMessage`（覆盖新版 `request_user_input_async` 与非流式正文回退）。
+pub(crate) fn map_agent_message_completed(
+    params: &Value,
+    already_streamed: bool,
+) -> Vec<DriverEvent> {
+    let Some(item) = params.get("item") else {
+        return Vec::new();
+    };
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    if !kind.eq_ignore_ascii_case("agentMessage") {
+        return Vec::new();
+    }
+    if let Some(raw_questions) = item.get("questions").and_then(Value::as_array)
+        && let Some(parsed) = parse_structured_questions(raw_questions)
+    {
+        return vec![DriverEvent::QuestionRequested {
+            question_id: Uuid::new_v4().to_string(),
+            prompt: parsed.prompt,
+            options: parsed.options,
+            items: parsed.items,
+            deferred: true,
+        }];
+    }
+    if already_streamed {
+        return Vec::new();
+    }
+    extract_agent_message_text(item)
+        .map(|text| vec![DriverEvent::TextDelta { text }])
+        .unwrap_or_default()
+}
+
+fn extract_agent_message_text(item: &Value) -> Option<String> {
+    if let Some(text) = item
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(text.to_owned());
+    }
+    let parts: Vec<&str> = item
+        .get("content")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 pub(crate) fn approval_reply(style: ApprovalStyle, decision: ApprovalDecision) -> Value {
@@ -448,5 +473,36 @@ mod tests {
                 limit: Some(258400)
             })
         ));
+    }
+
+    #[test]
+    fn maps_codex_async_user_input_question_without_dropping() {
+        let completed = json!({
+            "item": {
+                "type": "AgentMessage",
+                "id": "call_1",
+                "delivery": "async",
+                "content": [{ "type": "Text", "text": "选哪个？\n- A\n- B" }],
+                "questions": [{ "title": "选哪个？", "options": ["A", "B"] }]
+            }
+        });
+        let events = map_agent_message_completed(&completed, false);
+        assert!(matches!(
+            events.as_slice(),
+            [DriverEvent::QuestionRequested { prompt, options, items, deferred: true, .. }]
+                if prompt == "选哪个？" && options.len() == 2 && items.len() == 1
+        ));
+
+        let plain = json!({
+            "item": {
+                "type": "agentMessage",
+                "content": [{ "type": "text", "text": "未流式直出文本" }]
+            }
+        });
+        assert!(matches!(
+            map_agent_message_completed(&plain, false).as_slice(),
+            [DriverEvent::TextDelta { text }] if text == "未流式直出文本"
+        ));
+        assert!(map_agent_message_completed(&plain, true).is_empty());
     }
 }

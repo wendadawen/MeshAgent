@@ -6,7 +6,6 @@ import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { rename } from "../../state/actions";
-import { toggleSideDrawer } from "../../state/side";
 import {
   formatResetIn,
   limit,
@@ -48,9 +47,6 @@ export function TopBar(props: {
   const infoRef = useRef<HTMLDivElement>(null);
   const quotaRef = useRef<HTMLDivElement>(null);
   const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
-  const sideOpen = useMesh((s) => Boolean(s.sideOpen[session.id]));
-  const hasSide = useMesh((s) => s.sessions.some((x) => x.side_of === session.id && !x.archived));
-  const connected = useMesh((s) => s.connection.state === "connected");
   const quotas = useMesh((s) => s.quotas);
   const closeInfo = useCallback(() => setInfoOpen(false), []);
   const closeQuota = useCallback(() => setQuotaOpen(false), []);
@@ -177,19 +173,6 @@ export function TopBar(props: {
           </Popover>
         ) : null}
       </div>
-      {!session.side_of && !session.archived ? (
-        <button
-          type="button"
-          className={sideOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
-          title="旁路对话 (/side · Cmd/Ctrl+Shift+S)"
-          disabled={!connected && !sideOpen}
-          onClick={() => void toggleSideDrawer(session.id)}
-        >
-          <Icon name="spark" size={13} />
-          <span className={styles.quotaLabel}>旁路</span>
-          {hasSide && !sideOpen ? <span className={styles.sideDot} aria-hidden="true" /> : null}
-        </button>
-      ) : null}
       {props.narrow || !panelOpen ? (
         <IconButton title="展开工作区" onClick={() => togglePanel(session.id, props.narrow)}>
           <Icon name="panelR" />

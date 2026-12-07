@@ -3,6 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use mesh_protocol::{DirEntryInfo, FileContent, FileEntry, FileSearchMatch};
 
 use crate::workspace::traits::{DirListing, FileSystem, WorkspaceError};
@@ -99,6 +101,20 @@ async fn resolve_jailed_path(
         )));
     }
     Ok((canon_root, canon_target))
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
 }
 
 fn is_probably_binary(bytes: &[u8]) -> bool {
@@ -249,6 +265,38 @@ impl FileSystem for LocalFileSystem {
             .map(to_slash_path)
             .unwrap_or_else(|_| rel_path.to_owned());
 
+        let image_mime = image_mime_for_path(&target);
+        if let Some(mime) = image_mime
+            && mime != "image/svg+xml"
+        {
+            const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+            if size <= MAX_IMAGE_BYTES {
+                let raw = tokio::fs::read(&target)
+                    .await
+                    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+                return Ok(FileContent {
+                    path: display_rel,
+                    content: String::new(),
+                    truncated: false,
+                    binary: true,
+                    total_lines: 0,
+                    size,
+                    mime_type: Some(mime.to_owned()),
+                    data_base64: Some(BASE64.encode(&raw)),
+                });
+            }
+            return Ok(FileContent {
+                path: display_rel,
+                content: String::new(),
+                truncated: true,
+                binary: true,
+                total_lines: 0,
+                size,
+                mime_type: Some(mime.to_owned()),
+                data_base64: None,
+            });
+        }
+
         let mut file = tokio::fs::File::open(&target)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -272,8 +320,15 @@ impl FileSystem for LocalFileSystem {
                 binary: true,
                 total_lines: 0,
                 size,
+                mime_type: None,
+                data_base64: None,
             });
         }
+        let svg_b64 = if image_mime == Some("image/svg+xml") && !truncated {
+            Some(BASE64.encode(&buf))
+        } else {
+            None
+        };
         let content = String::from_utf8_lossy(&buf).into_owned();
         let total_lines = content.lines().count() as u32;
         Ok(FileContent {
@@ -283,6 +338,8 @@ impl FileSystem for LocalFileSystem {
             binary: false,
             total_lines,
             size,
+            mime_type: image_mime.map(str::to_owned),
+            data_base64: svg_b64,
         })
     }
 
