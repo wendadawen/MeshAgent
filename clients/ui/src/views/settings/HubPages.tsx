@@ -31,7 +31,7 @@ import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { LinkLevel } from "../../state/types";
 import { copyText } from "../../state/ui";
-import { useNow } from "../hooks";
+import { useConfirmAction, useNow } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
@@ -60,6 +60,7 @@ export function HubServicePage() {
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
+  const stopConfirm = useConfirmAction();
   const canEdit = online && isAdmin;
   const server = connection.state === "connected" ? connection.server : null;
   const dataDirText = server?.data_dir ? homePath(server.data_dir) : "—";
@@ -107,9 +108,14 @@ export function HubServicePage() {
             </Button>
           ) : null}
           {canEdit ? (
-            <Button variant="danger" size="sm" disabled={busy} onClick={() => void stopHub()}>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={busy}
+              onClick={() => stopConfirm.trigger("stop_hub", () => stopHub())}
+            >
               <Icon name="power" size={14} />
-              停止
+              {stopConfirm.armed === "stop_hub" ? "确认停止" : "停止"}
             </Button>
           ) : null}
           {localStopped && capabilities().canStartLocalHub ? (
@@ -161,10 +167,12 @@ export function LinksPage() {
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const canEdit = online && isAdmin;
   const [level, setLevel] = useState<LinkLevel>("write");
+  const [issuing, setIssuing] = useState(false);
   const [pair, setPair] = useState<{ code: string; expiresAt: number; level: LinkLevel } | null>(
     null,
   );
-  const now = useNow(1000);
+  const revokeConfirm = useConfirmAction();
+  const now = useNow(pair ? 1000 : links.length > 0 ? 30_000 : null);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
 
   useEffect(() => {
@@ -172,8 +180,14 @@ export function LinksPage() {
   }, [pair, left]);
 
   const issue = async () => {
-    const res = await createPairingCode(level);
-    if (res) setPair({ ...res, level });
+    if (issuing) return;
+    setIssuing(true);
+    try {
+      const res = await createPairingCode(level);
+      if (res) setPair({ ...res, level });
+    } finally {
+      setIssuing(false);
+    }
   };
 
   return (
@@ -207,8 +221,13 @@ export function LinksPage() {
         ) : (
           <Row label="权限">
             <Segmented<LinkLevel> value={level} options={LEVELS} onChange={setLevel} />
-            <Button variant="primary" size="sm" disabled={!canEdit} onClick={() => void issue()}>
-              生成配对码
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!canEdit || issuing}
+              onClick={() => void issue()}
+            >
+              {issuing ? "生成中…" : "生成配对码"}
             </Button>
           </Row>
         )}
@@ -241,8 +260,13 @@ export function LinksPage() {
               onChange={(next) => void updateLinkLevel(d.id, next as LinkLevel)}
             />
             {d.id === selfId ? null : (
-              <Button size="xs" disabled={!canEdit} onClick={() => void revokeLink(d.id)}>
-                踢下线
+              <Button
+                size="xs"
+                variant={revokeConfirm.armed === d.id ? "danger" : undefined}
+                disabled={!canEdit}
+                onClick={() => revokeConfirm.trigger(d.id, () => revokeLink(d.id))}
+              >
+                {revokeConfirm.armed === d.id ? "确认踢出" : "踢下线"}
               </Button>
             )}
           </Row>

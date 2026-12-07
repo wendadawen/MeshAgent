@@ -1,6 +1,6 @@
 // 界面统一的时间、时长、token、路径与模型名格式（纯函数，格式见 UI_SPEC）。
 
-import type { ModelInfo, ProviderKind, QuotaWindow, Session } from "./types";
+import type { ModelInfo, ProviderKind, QuotaWindow, Session, SessionStatus } from "./types";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -60,6 +60,28 @@ export function duration(ms: number): string {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m} 分 ${pad2(s % 60)} 秒`;
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+/** 格式化常驻 CLI 进程的闲置时长与距自动休眠倒计时，供会话信息弹层与后台进程卡片共用。 */
+export function idleCountdownText(
+  status: SessionStatus,
+  lastActiveAt: number,
+  now: number,
+  idleMinutes: number | null,
+  style: "paren" | "dot" = "paren",
+): string {
+  if (status === "running" || status === "waiting_approval" || status === "queued") {
+    return "运行中";
+  }
+  const idleMs = Math.max(0, now - lastActiveAt);
+  const elapsed = duration(idleMs);
+  const base = style === "dot" ? `闲置 ${elapsed}` : elapsed;
+  if (!idleMinutes || idleMinutes <= 0) return base;
+  const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
+  if (style === "dot") {
+    return remainMs === 0 ? `${base} · 即将休眠` : `${base} · 距休眠 ${duration(remainMs)}`;
+  }
+  return remainMs === 0 ? `${base}（即将休眠）` : `${base}（${duration(remainMs)}后休眠）`;
 }
 
 /** 实时计时「2:37」 */

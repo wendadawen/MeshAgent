@@ -10,6 +10,7 @@ import type {
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, unexpected } from "./errors";
 import { resolveLastChoice, usePrefs } from "./prefs";
+import { isStatusBusy } from "./selectors";
 import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
 import {
   EMPTY_TIMELINE,
@@ -69,8 +70,7 @@ function requireActive(): string {
 }
 
 function isBusy(sessionId: string): boolean {
-  const status = useMesh.getState().sessions.find((s) => s.id === sessionId)?.status;
-  return status === "running" || status === "waiting_approval";
+  return isStatusBusy(useMesh.getState().sessions.find((s) => s.id === sessionId)?.status);
 }
 
 export function selectSession(sessionId: string) {

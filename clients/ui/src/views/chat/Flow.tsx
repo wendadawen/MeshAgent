@@ -53,7 +53,7 @@ export function Flow(props: { session: Session }) {
         return (
           <div key={entry.key}>
             {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
-            <EntryView sessionId={session.id} entry={entry} models={models} isLast={i === last} />
+            <EntryView sessionId={session.id} entry={entry} isLast={i === last} />
           </div>
         );
       })}
@@ -64,7 +64,6 @@ export function Flow(props: { session: Session }) {
 const EntryView = memo(function EntryView(props: {
   sessionId: string;
   entry: Entry;
-  models: ModelInfo[];
   isLast: boolean;
 }) {
   const { entry } = props;

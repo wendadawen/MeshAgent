@@ -104,3 +104,41 @@
   font-size: var(--fs-xs);
   color: var(--color-text-3);
 }
+
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.kpi {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--color-surface-sub);
+}
+
+.kpi small {
+  display: block;
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.kpi b {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xl);
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
+
+.kpi span {
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+@media (max-width: 959px) {
+  .kpis {
+    grid-template-columns: 1fr;
+  }
+}

@@ -4,45 +4,34 @@ import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, StatusDot } from "../../components/controls";
 import { selectSession } from "../../state/actions";
-import { duration, memorySize, titleOf, VENDOR_NAME } from "../../state/format";
+import {
+  idleCountdownText,
+  memorySize,
+  modelLabel,
+  titleOf,
+  VENDOR_NAME,
+} from "../../state/format";
 import {
   refreshProcesses,
   sleepIdleSessions,
   sleepSession,
   wakeSession,
 } from "../../state/hubActions";
+import { isStatusBusy } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { SessionStatus } from "../../state/types";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group } from "./parts";
 import styles from "./Settings.module.css";
 
-function isSessionBusy(status: SessionStatus): boolean {
-  return status === "running" || status === "waiting_approval" || status === "queued";
-}
-
-function idleMeta(
-  status: SessionStatus,
-  lastActiveAt: number,
-  now: number,
-  idleMinutes: number | null,
-): string {
-  if (isSessionBusy(status)) return "运行中";
-  const idleMs = Math.max(0, now - lastActiveAt);
-  const base = `闲置 ${duration(idleMs)}`;
-  if (!idleMinutes || idleMinutes <= 0) return base;
-  const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
-  return `${base} · 距休眠 ${duration(remainMs)}`;
-}
-
 export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
   const processes = useMesh((s) => s.processes);
   const sessions = useMesh((s) => s.sessions);
+  const providers = useMesh((s) => s.providers);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [sleepingAll, setSleepingAll] = useState(false);
   const [showSleeping, setShowSleeping] = useState(false);
-  const now = useNow(processes.length > 0 ? 1000 : 10_000);
+  const now = useNow(processes.length > 0 ? 1000 : null);
 
   useEffect(() => {
     if (!props.online) return;
@@ -52,7 +41,7 @@ export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
   }, [props.online]);
 
   const idleCount = useMemo(
-    () => processes.filter((p) => !isSessionBusy(p.status)).length,
+    () => processes.filter((p) => !isStatusBusy(p.status)).length,
     [processes],
   );
   const sleepingSessions = useMemo(
@@ -105,13 +94,13 @@ export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
           <EmptyRow>当前没有常驻后台进程（全部已休眠）</EmptyRow>
         ) : (
           processes.map((proc) => {
-            const busy = isSessionBusy(proc.status);
+            const busy = isStatusBusy(proc.status);
             const title = proc.session_title || "新会话";
             const meta = [
               VENDOR_NAME[proc.provider],
               proc.pid !== null ? `PID ${proc.pid}` : null,
               `内存 ${memorySize(proc.memory_bytes)}`,
-              idleMeta(proc.status, proc.last_active_at, now, idleMinutes),
+              idleCountdownText(proc.status, proc.last_active_at, now, idleMinutes, "dot"),
             ]
               .filter(Boolean)
               .join(" · ");
@@ -172,7 +161,14 @@ export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
                       </button>
                     </b>
                     <small>
-                      {VENDOR_NAME[s.provider]} · {s.model}
+                      {VENDOR_NAME[s.provider]} ·{" "}
+                      {modelLabel(
+                        providers.find((p) => p.kind === s.provider)?.models ?? [],
+                        s.model,
+                        s.effort,
+                        s.fast,
+                        s.thinking,
+                      )}
                     </small>
                   </div>
                   <Button

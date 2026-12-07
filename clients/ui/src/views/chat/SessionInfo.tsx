@@ -7,9 +7,9 @@ import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { selectSession } from "../../state/actions";
 import {
-  duration,
   formatUsd,
   fullTime,
+  idleCountdownText,
   memorySize,
   modelLabel,
   modelParams,
@@ -71,11 +71,7 @@ export function SessionInfo(props: { session: Session }) {
   const idleText = () => {
     if (busy) return "运行中";
     if (!proc) return "—";
-    const idleMs = Math.max(0, now - proc.last_active_at);
-    const base = duration(idleMs);
-    if (!idleMinutes || idleMinutes <= 0) return base;
-    const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
-    return remainMs === 0 ? `${base}（即将休眠）` : `${base}（${duration(remainMs)}后休眠）`;
+    return idleCountdownText(session.status, proc.last_active_at, now, idleMinutes, "paren");
   };
   const hasUsage = timeline.hasUsage;
   const totalIn = timeline.totalUsage.input_tokens;

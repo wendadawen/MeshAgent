@@ -1,9 +1,11 @@
 // 视图共用的小钩子：定时刷新的当前时间、窄屏判断、点击外部关闭、平滑吐字、指针拖动调整尺寸。
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
@@ -12,15 +14,88 @@ import { registerBackHandler } from "../state/back";
 export const clamp = (value: number, min: number, max: number) =>
   Math.max(min, Math.min(max, value));
 
-/** 每隔 ms 毫秒刷新一次的当前时间，用于计时与相对时间。 */
-export function useNow(ms: number): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), ms);
-    return () => window.clearInterval(id);
-  }, [ms]);
-  return now;
+interface SharedClock {
+  now: number;
+  timer: number | null;
+  listeners: Set<() => void>;
+}
+
+const clocks = new Map<number, SharedClock>();
+
+function getSharedClock(ms: number): SharedClock {
+  let entry = clocks.get(ms);
+  if (!entry) {
+    entry = { now: Date.now(), timer: null, listeners: new Set() };
+    clocks.set(ms, entry);
+  }
+  return entry;
+}
+
+const noopSubscribe = () => () => undefined;
+
+/** 共享单例时钟：相同刷新周期的所有组件复用同一个定时器，`ms = null` 时零定时器开销。 */
+export function useNow(ms: number | null): number {
+  const staticNow = useRef(Date.now());
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (ms === null || ms <= 0) return noopSubscribe();
+      const clock = getSharedClock(ms);
+      clock.now = Date.now();
+      clock.listeners.add(onStoreChange);
+      if (clock.timer === null) {
+        clock.timer = window.setInterval(() => {
+          clock.now = Date.now();
+          clock.listeners.forEach((fn) => fn());
+        }, ms);
+      }
+      return () => {
+        clock.listeners.delete(onStoreChange);
+        if (clock.listeners.size === 0 && clock.timer !== null) {
+          window.clearInterval(clock.timer);
+          clock.timer = null;
+          clocks.delete(ms);
+        }
+      };
+    },
+    [ms],
+  );
+  const getSnapshot = useCallback(
+    () => (ms === null || ms <= 0 ? staticNow.current : getSharedClock(ms).now),
+    [ms],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** 高危操作的二次点击内联确认钩子：首次点击进入待确认态并在 timeoutMs 后自动复位。 */
+export function useConfirmAction(timeoutMs = 4000) {
+  const [armed, setArmed] = useState<string | null>(null);
+  const timerRef = useRef(0);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+
+  const disarm = useCallback(() => {
+    window.clearTimeout(timerRef.current);
+    timerRef.current = 0;
+    setArmed(null);
+  }, []);
+
+  const trigger = useCallback(
+    (key: string, action: () => void | Promise<unknown>) => {
+      if (armed === key) {
+        disarm();
+        void action();
+        return;
+      }
+      setArmed(key);
+      window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = 0;
+        setArmed(null);
+      }, timeoutMs);
+    },
+    [armed, disarm, timeoutMs],
+  );
+
+  return { armed, trigger, disarm };
 }
 
 const NARROW_QUERY = "(max-width: 959px)";
