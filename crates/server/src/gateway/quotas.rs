@@ -50,33 +50,22 @@ pub(crate) async fn probe_quotas(
     let since_7d = now.saturating_sub(SEVEN_DAYS_MS);
     let since_5h = now.saturating_sub(FIVE_HOURS_MS);
 
-    let (official_list, events_res, sessions_res) = tokio::join!(
+    let (official_list, events_res) = tokio::join!(
         state.providers.probe_quotas(provider_filter),
         state.store.list_turn_events_since(since_7d),
-        state.store.list_sessions(true, None),
     );
     let events = events_res.map_err(ErrorPayload::from)?;
-    let session_providers: HashMap<String, ProviderKind> = sessions_res
-        .map_err(ErrorPayload::from)?
-        .into_iter()
-        .map(|s| (s.id, s.provider))
-        .collect();
 
     let mut acc_5h: HashMap<ProviderKind, BucketAcc> = HashMap::new();
     let mut acc_7d: HashMap<ProviderKind, BucketAcc> = HashMap::new();
 
     for env in events {
         if let Event::TurnFinished {
-            provider, usage, ..
+            provider: Some(prov),
+            usage,
+            ..
         } = env.event
         {
-            let owner = env
-                .session_id
-                .as_deref()
-                .and_then(|sid| session_providers.get(sid).copied());
-            let Some(prov) = provider.or(owner) else {
-                continue;
-            };
             acc_7d.entry(prov).or_default().record(usage.as_ref());
             if env.ts >= since_5h {
                 acc_5h.entry(prov).or_default().record(usage.as_ref());

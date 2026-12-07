@@ -48,6 +48,8 @@ pub trait Store: Send + Sync {
         include_archived: bool,
         query: Option<&str>,
     ) -> Result<Vec<Session>, StoreError>;
+    /// 启动时一次性重置上次异常退出遗留的忙碌状态会话，避免读路径出现写副作用。
+    async fn reset_busy_sessions(&self, now: i64) -> Result<u64, StoreError>;
 
     /// 追加一条带严格自增序号 `seq` 的事件并落盘返回完整信封。
     async fn append_event(
@@ -59,12 +61,6 @@ pub trait Store: Send + Sync {
     async fn list_events_since(
         &self,
         since_seq: u64,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError>;
-    /// 查询单个会话最新的历史事件流。
-    async fn list_session_events(
-        &self,
-        session_id: &str,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 按游标向前分页查询单个会话的历史事件流（`before_seq = None` 取最新，返回升序结果）。
@@ -87,6 +83,7 @@ pub trait Store: Send + Sync {
 
     /// 已配对 Link 与凭证管理。
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;
+    async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError>;
     async fn find_link_by_token_hash(
         &self,
         token_hash: &str,
@@ -100,12 +97,4 @@ pub trait Store: Send + Sync {
     /// 外部 MCP 配置。
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError>;
     async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError>;
-}
-
-/// 二进制附件存储接口（第 5 期用于发图片与文件附件，与关系库解耦）。
-#[async_trait]
-pub trait BlobStore: Send + Sync {
-    async fn put(&self, bytes: &[u8], content_type: &str) -> Result<String, StoreError>;
-    async fn get(&self, id: &str) -> Result<Option<(Vec<u8>, String)>, StoreError>;
-    async fn delete(&self, id: &str) -> Result<bool, StoreError>;
 }

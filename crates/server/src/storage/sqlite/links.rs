@@ -26,6 +26,18 @@ pub(super) async fn save(pool: &SqlitePool, link: &StoredLink) -> Result<(), Sto
     Ok(())
 }
 
+pub(super) async fn get(pool: &SqlitePool, link_id: &str) -> Result<Option<LinkInfo>, StoreError> {
+    let row: Option<LinkRow> = sqlx::query_as(
+        "SELECT id, name, level, token_hash, paired_at, last_seen_at \
+         FROM links WHERE id = ?",
+    )
+    .bind(link_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(query_err)?;
+    row.map(|r| r.into_stored().map(|s| s.info)).transpose()
+}
+
 pub(super) async fn find_by_token_hash(
     pool: &SqlitePool,
     token_hash: &str,

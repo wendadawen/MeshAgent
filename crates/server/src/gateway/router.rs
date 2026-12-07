@@ -1,13 +1,13 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
 use mesh_protocol::{
-    Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkInfo, LinkLevel,
-    PermissionMode, Reply, RpcResult,
+    Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkLevel, PermissionMode,
+    Reply, RpcResult,
 };
 use mesh_transport::sanitize_relay_url_for_pairing;
 
 use crate::gateway::AppState;
-use crate::gateway::auth::{self, AuthError, Principal};
+use crate::gateway::auth::{self, Principal};
 use crate::gateway::quotas;
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
@@ -17,30 +17,32 @@ use crate::sessions::SwitchAgentParams;
 pub(crate) async fn dispatch(
     state: &AppState,
     principal: Option<&Principal>,
+    peer: &str,
     command: Command,
 ) -> RpcResult {
-    let effective = if let Some(principal) = principal {
+    let current_link = if let Some(principal) = principal {
         // 每次指令均以存储层权威权限为准，确保降级/撤销在已有长连接上立刻生效。
-        let fresh = match state.auth.link(&principal.link_id).await {
-            Ok(info) => Principal {
-                link_id: info.id,
-                level: info.level,
-            },
+        let info = match state.auth.link(&principal.link_id).await {
+            Ok(info) => info,
             Err(err) => return fail(err),
+        };
+        let fresh = Principal {
+            link_id: info.id.clone(),
+            level: info.level,
         };
         if let Err(payload) = auth::authorize(&fresh, &command) {
             return RpcResult::Err(payload);
         }
-        Some(fresh)
+        Some(info)
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
         return fail(ErrorCode::Unauthorized);
     } else {
         None
     };
-    let is_admin = effective
+    let is_admin = current_link
         .as_ref()
-        .is_some_and(|p| p.level == LinkLevel::Admin);
-    let link_id = effective.as_ref().map_or("", |p| p.link_id.as_str());
+        .is_some_and(|info| info.level == LinkLevel::Admin);
+    let link_id = current_link.as_ref().map_or("", |info| info.id.as_str());
     match command {
         Command::Ping => ok(Reply::Pong {
             server_time: chrono::Utc::now().timestamp_millis(),
@@ -94,7 +96,11 @@ pub(crate) async fn dispatch(
             }
         }
         Command::RedeemPairingCode { code, link_name } => {
-            match state.auth.redeem_pairing_code(&code, &link_name).await {
+            match state
+                .auth
+                .redeem_pairing_code(peer, &code, &link_name)
+                .await
+            {
                 Ok((link, token)) => {
                     notify_hub(state, HubScope::Links).await;
                     ok(Reply::Paired { link, token })
@@ -106,7 +112,10 @@ pub(crate) async fn dispatch(
             Ok(links) => ok(Reply::Links { links }),
             Err(error) => fail(error),
         },
-        Command::CurrentLink => link_reply(state.auth.link(link_id).await),
+        Command::CurrentLink => match current_link {
+            Some(info) => ok(Reply::Link(info)),
+            None => fail(ErrorCode::Unauthorized),
+        },
         Command::RenameCurrentLink { name } => match state.auth.rename_link(link_id, &name).await {
             Ok(info) => {
                 notify_hub(state, HubScope::Links).await;
@@ -201,16 +210,11 @@ pub(crate) async fn dispatch(
             {
                 return ok(cached);
             }
-            let permission = if !is_admin {
-                if permission == Some(PermissionMode::Auto) {
-                    return fail(ErrorPayload::new(
-                        ErrorCode::Forbidden,
-                        "读写权限 Link 不能创建自动放行（Auto）会话，请使用需审批（Ask）模式",
-                    ));
-                }
-                Some(PermissionMode::Ask)
-            } else {
+            // 非管理员的 Auto 已被 auth::authorize 拒绝，此处仅确保未显式指定时默认 Ask。
+            let permission = if is_admin {
                 permission
+            } else {
+                Some(PermissionMode::Ask)
             };
             match state
                 .sessions
@@ -372,18 +376,10 @@ pub(crate) async fn dispatch(
         Command::SetSessionPermission {
             session_id,
             permission,
-        } => {
-            if !is_admin && permission == PermissionMode::Auto {
-                return fail(ErrorPayload::new(
-                    ErrorCode::Forbidden,
-                    "读写权限 Link 不能将会话切换为自动放行（Auto）模式",
-                ));
-            }
-            match state.sessions.set_permission(&session_id, permission).await {
-                Ok(session) => ok(Reply::Session(Box::new(session))),
-                Err(error) => fail(error),
-            }
-        }
+        } => match state.sessions.set_permission(&session_id, permission).await {
+            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Err(error) => fail(error),
+        },
         Command::RenameSession { session_id, title } => {
             match state.sessions.rename_session(&session_id, &title).await {
                 Ok(session) => ok(Reply::Session(Box::new(session))),
@@ -446,13 +442,6 @@ fn ok(reply: Reply) -> RpcResult {
 
 fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
     RpcResult::Err(error.into())
-}
-
-fn link_reply(result: Result<LinkInfo, AuthError>) -> RpcResult {
-    match result {
-        Ok(link) => ok(Reply::Link(link)),
-        Err(error) => fail(error),
-    }
 }
 
 async fn notify_hub(state: &AppState, scope: HubScope) {

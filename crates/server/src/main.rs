@@ -66,14 +66,21 @@ async fn main() {
     }
 }
 
-/// 获取默认本机数据目录（`$MESHAGENT_HOME` 或 `~/.meshagent`）。
+/// 获取默认本机数据目录（`$MESHAGENT_HOME` 或 `$HOME/.meshagent` / `%USERPROFILE%\.meshagent`）。
 fn default_data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("MESHAGENT_HOME")
         && !home.trim().is_empty()
     {
         return PathBuf::from(home);
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".meshagent");
+    }
+    if let Ok(home) = std::env::var("USERPROFILE")
+        && !home.trim().is_empty()
+    {
         return PathBuf::from(home).join(".meshagent");
     }
     PathBuf::from(".meshagent")
