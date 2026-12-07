@@ -305,6 +305,7 @@ pub(crate) async fn dispatch(
                 queue: detail.queue,
                 pending_approvals: detail.pending_approvals,
                 pending_questions: detail.pending_questions,
+                stats: detail.stats,
             }),
             Err(error) => fail(error),
         },

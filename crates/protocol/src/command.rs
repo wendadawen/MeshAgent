@@ -10,7 +10,7 @@ use crate::event::EventEnvelope;
 use crate::model::{
     AccountProfile, AccountQuota, ApprovalDecision, ApprovalRequest, DirEntryInfo, HubSettings,
     ImageAttachment, LinkInfo, LinkLevel, PermissionMode, ProviderInfo, ProviderKind, ProxyEntry,
-    QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo,
+    QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo, SessionStats,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -275,6 +275,10 @@ pub enum Reply {
         pending_approvals: Vec<ApprovalRequest>,
         #[serde(default)]
         pending_questions: Vec<QuestionRequest>,
+        /// 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        stats: Option<SessionStats>,
     },
     MessageAccepted {
         queued: bool,

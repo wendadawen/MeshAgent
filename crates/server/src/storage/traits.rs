@@ -78,6 +78,11 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 获取当前最新事件序号（空库返回 0）。
     async fn latest_seq(&self) -> Result<u64, StoreError>;
+    /// 查询单个会话用于全局统计与上下文曲线聚合的轻量事件（仅回合结束、上下文更新、清屏与切换事件）。
+    async fn list_session_telemetry_events(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 按时间窗口查询回合完成事件（用于多桶额度本地真实统计）。
     async fn list_turn_events_since(&self, since_ts: i64)
     -> Result<Vec<EventEnvelope>, StoreError>;

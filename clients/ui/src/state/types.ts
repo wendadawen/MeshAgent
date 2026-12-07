@@ -2,6 +2,7 @@
 
 import type {
   ApprovalDecision,
+  ContextSample,
   DecisionActor,
   ErrorPayload,
   ImageAttachment,
@@ -14,6 +15,9 @@ export type {
   AccountProfile,
   AccountQuota,
   ApprovalDecision,
+  ApprovalRequest,
+  ContextResetKind,
+  ContextSample,
   DecisionActor,
   LinkInfo,
   LinkLevel,
@@ -29,6 +33,7 @@ export type {
   QuotaSource,
   Session,
   SessionProcessInfo,
+  SessionStats,
   SessionStatus,
   TurnUsage,
 } from "../protocol";
@@ -89,14 +94,8 @@ export interface StreamSample {
   tokens: number;
 }
 
-/** 会话上下文用量变化采样点（用于绘制会话上下文长度曲线）。 */
-export interface ContextPoint {
-  seq: number;
-  ts: number;
-  used: number;
-  limit: number;
-  reset?: "compact" | "clear" | "switch";
-}
+/** 会话上下文用量变化采样点（直接复用协议定义，前后端零重复）。 */
+export type ContextPoint = ContextSample;
 
 export interface TurnEntry {
   kind: "turn";
@@ -155,8 +154,18 @@ export interface Timeline {
   lastUser: { text: string; images: ImageAttachment[] } | null;
   userPending: boolean;
   context: number | null;
-  /** 本会话已加载范围内的上下文长度变化序列（按事件序号升序）。 */
+  /** 本会话上下文长度变化序列（由 Hub 权威下发并叠加实时增量）。 */
   contextHistory: ContextPoint[];
+  /** 会话已完成回合总数（来自 Hub 全量统计 + 实时增量，不受分页视口影响）。 */
+  turnCount: number;
+  /** 会话累计 token 用量（来自 Hub 全量统计 + 实时增量）。 */
+  totalUsage: TurnUsage;
+  /** 会话是否包含任何真实 token 统计。 */
+  hasUsage: boolean;
+  /** 已并入统计与曲线基线的最新事件序号（防重算、防漏算）。 */
+  statsSeq: number;
+  /** 当前统计与曲线是否已由 Hub 权威全量基线初始化（向上翻页时不再重复叠加）。 */
+  statsAuthoritative: boolean;
 }
 
 export interface Draft {

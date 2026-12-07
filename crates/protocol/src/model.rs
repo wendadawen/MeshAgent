@@ -283,6 +283,46 @@ pub struct TurnUsage {
     pub cache_creation_tokens: u64,
 }
 
+/// 会话上下文曲线上的回落/重置类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ContextResetKind {
+    Compact,
+    Clear,
+    Switch,
+}
+
+/// 会话上下文长度变化采样点（由 Hub 从完整持久化事件流聚合）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ContextSample {
+    #[ts(type = "number")]
+    pub seq: u64,
+    #[ts(type = "number")]
+    pub ts: i64,
+    #[ts(type = "number")]
+    pub used: u64,
+    #[ts(type = "number")]
+    pub limit: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reset: Option<ContextResetKind>,
+}
+
+/// 会话全量统计与上下文变化曲线（自建会话或最近一次 `/clear` 起的权威聚合，确保多端一致）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionStats {
+    /// 已纳入本次统计的最新事件序号（前端增量叠加实时事件时的精确去重基线）。
+    #[ts(type = "number")]
+    pub as_of_seq: u64,
+    pub turn_count: u32,
+    pub total_usage: TurnUsage,
+    pub has_usage: bool,
+    pub context_history: Vec<ContextSample>,
+}
+
 /// 目录选择与文件列表条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

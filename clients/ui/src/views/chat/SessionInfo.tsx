@@ -85,15 +85,11 @@ export function SessionInfo(props: { session: Session }) {
     const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
     return `${base}（${duration(remainMs)}后休眠）`;
   };
-  const turns = timeline.entries.filter((e) => e.kind === "turn" && e.finishedAt !== null);
-  const hasUsage = turns.some((e) => e.kind === "turn" && e.usage !== null);
-  const sum = (
-    pick: "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_creation_tokens",
-  ) => turns.reduce((n, e) => n + (e.kind === "turn" ? (e.usage?.[pick] ?? 0) : 0), 0);
-  const totalIn = sum("input_tokens");
-  const totalOut = sum("output_tokens");
-  const totalCacheRead = sum("cache_read_tokens");
-  const totalCacheWrite = sum("cache_creation_tokens");
+  const hasUsage = timeline.hasUsage;
+  const totalIn = timeline.totalUsage.input_tokens;
+  const totalOut = timeline.totalUsage.output_tokens;
+  const totalCacheRead = timeline.totalUsage.cache_read_tokens;
+  const totalCacheWrite = timeline.totalUsage.cache_creation_tokens;
   const dir = sessionDir(session);
   const pct = contextPercent(session);
 
@@ -121,7 +117,7 @@ export function SessionInfo(props: { session: Session }) {
       ) : null}
       <Row label="费用">—</Row>
       <Row label="回合" title={fullTime(session.created_at)}>
-        {turns.length} 轮 · 创建于 {relAgo(session.created_at, now)}
+        {timeline.turnCount} 轮 · 创建于 {relAgo(session.created_at, now)}
       </Row>
       <MenuSep />
       <div className={styles.uh}>运行</div>
