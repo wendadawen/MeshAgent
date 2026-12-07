@@ -32,6 +32,10 @@ export function RosterEditor(props: {
   const enabledModels = useMesh((s) => s.enabledModels);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const available = providers.filter((p) => p.available);
+  const [wakeDraft, setWakeDraft] = useState(() => String(props.value.silent_wake_minutes));
+  useEffect(() => {
+    setWakeDraft(String(props.value.silent_wake_minutes));
+  }, [props.value.silent_wake_minutes]);
 
   const modelsOf = (kind: ProviderKind, keepId?: string) => {
     const info = providers.find((p) => p.kind === kind);
@@ -45,17 +49,20 @@ export function RosterEditor(props: {
     return {
       id: nextRowId(),
       provider: kind,
-      model: chosen?.id ?? info?.default_model ?? "default",
+      model: chosen?.id ?? info?.default_model ?? "",
       effort: chosen?.default_effort ?? null,
       fast: false,
       thinking: chosen?.default_thinking ?? false,
-      permission: null,
+      permission: !isAdmin && props.parentPermission === "auto" ? "ask" : null,
       count: 1,
     };
   };
 
   const addRow = () => {
-    const first = available[0]?.kind ?? providers[0]?.kind;
+    const first =
+      available.find((p) => modelsOf(p.kind).length > 0)?.kind ??
+      available[0]?.kind ??
+      providers[0]?.kind;
     if (!first) return;
     props.onChange({
       ...props.value,
@@ -109,6 +116,18 @@ export function RosterEditor(props: {
         props.value.rows.map((row, idx) => {
           const models = modelsOf(row.provider, row.model);
           const curModel = models.find((m) => m.id === row.model) ?? models[0];
+          const baseProviders = available.length > 0 ? available : providers;
+          const providerOptions = baseProviders.map((p) => ({
+            value: p.kind,
+            label: VENDOR_NAME[p.kind],
+          }));
+          if (!providerOptions.some((o) => o.value === row.provider)) {
+            providerOptions.unshift({
+              value: row.provider,
+              label: `${VENDOR_NAME[row.provider]}（未安装）`,
+            });
+          }
+          const allowInherit = isAdmin || props.parentPermission !== "auto";
           const permOptions = isAdmin
             ? [
                 { value: "inherit", label: inheritLabel },
@@ -116,8 +135,13 @@ export function RosterEditor(props: {
                 { value: "auto", label: "全自动" },
               ]
             : [
-                { value: "inherit", label: inheritLabel },
+                ...(allowInherit ? [{ value: "inherit", label: inheritLabel }] : []),
                 { value: "ask", label: "需审批" },
+                ...(row.permission === "auto"
+                  ? [{ value: "auto", label: "全自动（仅管理员可改）" }]
+                  : !allowInherit && row.permission === null
+                    ? [{ value: "inherit", label: "继承（全自动·仅管理员可改）" }]
+                    : []),
               ];
           return (
             <div key={row.id} className={styles.rosterRow}>
@@ -125,14 +149,7 @@ export function RosterEditor(props: {
                 <Select
                   value={row.provider}
                   title="Agent"
-                  groups={[
-                    {
-                      options: (available.length > 0 ? available : providers).map((p) => ({
-                        value: p.kind,
-                        label: VENDOR_NAME[p.kind],
-                      })),
-                    },
-                  ]}
+                  groups={[{ options: providerOptions }]}
                   onChange={(v) => changeProvider(idx, v as ProviderKind)}
                 />
                 {models.length > 0 ? (
@@ -142,7 +159,9 @@ export function RosterEditor(props: {
                     groups={[{ options: models.map((m) => ({ value: m.id, label: m.label })) }]}
                     onChange={(v) => changeModel(idx, row.provider, v)}
                   />
-                ) : null}
+                ) : (
+                  <span className={styles.rosterEmpty}>该厂商暂无可用模型</span>
+                )}
                 {curModel && curModel.efforts.length > 1 ? (
                   <Select
                     value={row.effort ?? curModel.default_effort ?? ""}
@@ -220,23 +239,38 @@ export function RosterEditor(props: {
           <Icon name="plus" size={13} />
           添加
         </Button>
+        {available.length === 0 ? <span className={styles.rosterEmpty}>暂无可用 Agent</span> : null}
         {props.value.rows.length > 0 ? (
-          <label className={styles.rosterWake}>
-            无输出唤醒（分）
+          <label className={styles.rosterWake} title="填 0 表示关闭无输出唤醒">
+            无输出唤醒（分，0 关闭）
             <TextInput
               type="number"
               min={0}
               max={180}
               className={styles.rosterWakeInput}
-              value={String(props.value.silent_wake_minutes)}
+              value={wakeDraft}
               onChange={(e) => {
-                const n = Number(e.target.value);
-                props.onChange({
-                  ...props.value,
-                  silent_wake_minutes: Number.isFinite(n)
+                const raw = e.target.value;
+                setWakeDraft(raw);
+                if (raw.trim() === "") return;
+                const n = Number(raw);
+                if (Number.isFinite(n)) {
+                  props.onChange({
+                    ...props.value,
+                    silent_wake_minutes: Math.max(0, Math.min(180, Math.round(n))),
+                  });
+                }
+              }}
+              onBlur={() => {
+                const n = Number(wakeDraft);
+                const next =
+                  wakeDraft.trim() !== "" && Number.isFinite(n)
                     ? Math.max(0, Math.min(180, Math.round(n)))
-                    : 0,
-                });
+                    : 0;
+                setWakeDraft(String(next));
+                if (next !== props.value.silent_wake_minutes) {
+                  props.onChange({ ...props.value, silent_wake_minutes: next });
+                }
               }}
             />
           </label>
@@ -250,13 +284,14 @@ export function RosterDialog(props: { sessionId: string }) {
   const session = useSession(props.sessionId);
   const [draft, setDraft] = useState<SessionRoster>(() => session?.roster ?? DEFAULT_ROSTER);
   const [busy, setBusy] = useState(false);
+  const isChild = Boolean(session?.parent_id);
 
   useEffect(() => {
     if (session) setDraft(session.roster);
   }, [session?.id]);
 
   const save = async () => {
-    if (!session) return;
+    if (!session || isChild) return;
     setBusy(true);
     const ok = await setSessionRoster(session.id, draft);
     setBusy(false);
@@ -270,18 +305,26 @@ export function RosterDialog(props: { sessionId: string }) {
       footer={
         <>
           <Button onClick={closeDialog}>取消</Button>
-          <Button variant="primary" disabled={busy || !session} onClick={() => void save()}>
+          <Button
+            variant="primary"
+            disabled={busy || !session || isChild}
+            onClick={() => void save()}
+          >
             {busy ? "保存中…" : "保存"}
           </Button>
         </>
       }
     >
       <div className={styles.label}>{titleOf(session)}</div>
-      <RosterEditor
-        value={draft}
-        onChange={setDraft}
-        parentPermission={session?.permission ?? "ask"}
-      />
+      {isChild ? (
+        <div className={styles.rosterEmpty}>子会话仅支持单层，不能再配置子会话编组</div>
+      ) : (
+        <RosterEditor
+          value={draft}
+          onChange={setDraft}
+          parentPermission={session?.permission ?? "ask"}
+        />
+      )}
     </Dialog>
   );
 }

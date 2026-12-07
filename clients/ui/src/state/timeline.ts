@@ -9,6 +9,8 @@ import {
   mergeSplitTurn,
   pushContextPoint,
   reconcilePending,
+  upsertApprovalPart,
+  upsertQuestionPart,
 } from "./timelineHelpers";
 export { reconcilePending };
 import type { Entry, Part, Timeline, TurnEntry } from "./types";
@@ -199,70 +201,66 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
-        parts: [
-          ...turn.parts,
-          {
-            kind: "approval",
-            id: ev.request.id,
-            ts: env.ts,
-            tool: ev.request.tool_name,
-            command: ev.request.summary,
-            reason: ev.request.detail,
-            decision: null,
-            by: "human",
-            awaitingParent: ev.request.awaiting_parent,
-            resolvedAt: null,
-            cancelled: false,
-          },
-        ],
+        parts: upsertApprovalPart(turn.parts, ev.request, env.ts),
       }));
     case "approval_resolved":
-      return resolvePart(t, ev.approval_id, (p) =>
-        p.kind === "approval"
-          ? {
-              ...p,
-              decision: ev.decision,
-              by: ev.resolved_by ?? "human",
-              awaitingParent: false,
-              resolvedAt: env.ts,
-            }
-          : p,
+      return resolveOrStash(
+        t,
+        env,
+        ev.approval_id,
+        (p) =>
+          p.kind === "approval"
+            ? {
+                ...p,
+                decision: ev.decision,
+                by: ev.resolved_by ?? "human",
+                awaitingParent: false,
+                resolvedAt: env.ts,
+              }
+            : p,
+        {
+          kind: "approval",
+          decision: ev.decision,
+          by: ev.resolved_by ?? "human",
+          resolvedAt: env.ts,
+        },
       );
     case "question_requested":
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
-        parts: [
-          ...turn.parts,
-          {
-            kind: "question",
-            id: ev.request.id,
-            ts: env.ts,
-            prompt: ev.request.prompt,
-            options: ev.request.options,
-            answer: null,
-            by: "human",
-            awaitingParent: ev.request.awaiting_parent,
-            resolvedAt: null,
-            cancelled: false,
-          },
-        ],
+        parts: upsertQuestionPart(turn.parts, ev.request, env.ts),
       }));
     case "question_resolved":
-      return resolvePart(t, ev.question_id, (p) =>
-        p.kind === "question"
-          ? {
-              ...p,
-              answer: ev.answer,
-              by: ev.resolved_by ?? "human",
-              awaitingParent: false,
-              resolvedAt: env.ts,
-            }
-          : p,
+      return resolveOrStash(
+        t,
+        env,
+        ev.question_id,
+        (p) =>
+          p.kind === "question"
+            ? {
+                ...p,
+                answer: ev.answer,
+                by: ev.resolved_by ?? "human",
+                awaitingParent: false,
+                resolvedAt: env.ts,
+              }
+            : p,
+        {
+          kind: "question",
+          answer: ev.answer,
+          by: ev.resolved_by ?? "human",
+          resolvedAt: env.ts,
+        },
       );
     case "request_escalated":
-      return resolvePart(t, ev.request_id, (p) =>
-        p.kind === "approval" || p.kind === "question" ? { ...p, awaitingParent: false } : p,
+      return resolveOrStash(
+        t,
+        env,
+        ev.request_id,
+        (p) =>
+          p.kind === "approval" || p.kind === "question" ? { ...p, awaitingParent: false } : p,
+        { kind: "escalated" },
       );
     case "context_updated":
       return {
@@ -433,7 +431,13 @@ function appendText(parts: Part[], kind: "think" | "text", text: string, seq: nu
   return [...parts, { kind, id: `${kind}${seq}`, text }];
 }
 
-function resolvePart(t: Timeline, id: string, patch: (p: Part) => Part): Timeline {
+function resolveOrStash(
+  t: Timeline,
+  env: EventEnvelope,
+  id: string,
+  patch: (p: Part) => Part,
+  orphan: import("./types").OrphanDecision,
+): Timeline {
   for (let i = t.entries.length - 1; i >= 0; i -= 1) {
     const e = t.entries[i];
     if (e?.kind !== "turn") continue;
@@ -446,7 +450,10 @@ function resolvePart(t: Timeline, id: string, patch: (p: Part) => Part): Timelin
     if (target) parts[idx] = patch(target);
     return replaceAt(t, i, { ...e, parts });
   }
-  return t;
+  return withOpenTurn(t, env, (turn) => ({
+    ...turn,
+    orphanDecisions: { ...(turn.orphanDecisions ?? {}), [id]: orphan },
+  }));
 }
 
 /** 回合结束时：仍未处理的审批与提问视为已取消，没等到结果的工具调用视为未完成。 */

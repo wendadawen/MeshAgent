@@ -137,16 +137,7 @@ export function PhaseTag(props: { phase: number }) {
 }
 
 export type DotTone =
-  | "idle"
-  | "running"
-  | "waiting"
-  | "unread"
-  | "error"
-  | "queued"
-  | "online"
-  | "relay"
-  | "warn"
-  | "offline";
+  "idle" | "running" | "waiting" | "unread" | "error" | "online" | "relay" | "warn" | "offline";
 
 export function StatusDot(props: { tone: DotTone; large?: boolean; title?: string }) {
   return (

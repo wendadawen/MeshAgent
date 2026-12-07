@@ -1,19 +1,22 @@
 // 核心多步交互回归测试：切会话 DOM 唯一性、窄屏列表高亮边界、输入框厂商色标识。
 
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalCard } from "../src/components/DecisionCards";
 import { Markdown } from "../src/components/Markdown";
-import { ToolGroup } from "../src/components/ToolCard";
+import { ToolCard, ToolGroup } from "../src/components/ToolCard";
+import * as actionsMod from "../src/state/actions";
 import { useMesh } from "../src/state/store";
-import { EMPTY_TIMELINE } from "../src/state/timeline";
-import type { RosterRow, Session } from "../src/state/types";
+import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
+import type { EventEnvelope, RosterRow, Session } from "../src/state/types";
 import { ChatView } from "../src/views/chat/ChatView";
+import { Composer } from "../src/views/composer/Composer";
 import { RosterEditor } from "../src/views/dialogs/RosterDialogs";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { McpPage } from "../src/views/settings/MorePages";
 import { UsagePage } from "../src/views/settings/UsagePage";
 import { SessionList } from "../src/views/sidebar/SessionList";
+import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
 
 function makeSession(id: string, title: string, provider: Session["provider"] = "agy"): Session {
   return {
@@ -30,6 +33,7 @@ function makeSession(id: string, title: string, provider: Session["provider"] = 
     external_id: null,
     parent_id: null,
     worktree_branch: null,
+    worktree_base_branch: null,
     roster_row_id: null,
     roster: { rows: [], silent_wake_minutes: 5 },
     archived: false,
@@ -268,8 +272,10 @@ describe("ChatView & Sidebar core interactions", () => {
     view.unmount();
   });
 
-  it("子会话编组编辑器可增删行与调整并发数，审批卡区分等待父会话态，外部 MCP 页正确展示", () => {
+  it("子会话编组编辑器可增删行与调并发，外部 MCP 页校验参数/环境变量，审批卡区分来源与上报", () => {
     useMesh.setState({
+      hubId: "h1",
+      connection: { state: "connected", reason: null },
       currentLink: {
         id: "l1",
         name: "Admin",
@@ -328,7 +334,7 @@ describe("ChatView & Sidebar core interactions", () => {
     const addBtn = container.querySelector("button");
     if (addBtn) fireEvent.click(addBtn);
     expect(latest.rows).toHaveLength(1);
-    expect(latest.rows[0]?.provider).toBe("codex");
+    expect(latest.rows[0]?.count).toBe(1);
     rerender(
       <RosterEditor
         value={latest}
@@ -338,27 +344,186 @@ describe("ChatView & Sidebar core interactions", () => {
         parentPermission="ask"
       />,
     );
-    expect(container.textContent).toContain("无输出唤醒");
+    const plusBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "+",
+    );
+    if (plusBtn) fireEvent.click(plusBtn);
+    expect(latest.rows[0]?.count).toBe(2);
+    const delRowBtn = container.querySelector('button[title="删除此行"]');
+    if (delRowBtn) fireEvent.click(delRowBtn);
+    expect(latest.rows).toHaveLength(0);
     unmount();
 
-    const apView = render(
+    const apWait = render(
       <ApprovalCard
         tool="bash"
         command="rm -rf tmp"
         reason={null}
         decision={null}
         by="human"
+        isChild
         awaitingParent
         cancelled={false}
         onDecide={() => {}}
       />,
     );
-    expect(apView.container.textContent).toContain("等待父会话审批");
-    apView.unmount();
+    expect(apWait.container.textContent).toContain("等待父会话审批");
+    apWait.unmount();
+
+    const apHuman = render(
+      <ApprovalCard
+        tool="bash"
+        command="rm -rf tmp"
+        reason={null}
+        decision="allow"
+        by="human"
+        isChild
+        cancelled={false}
+        onDecide={() => {}}
+      />,
+    );
+    expect(apHuman.container.textContent).toContain("人工已允许");
+    apHuman.unmount();
 
     const mcpView = render(<McpPage />);
     expect(mcpView.container.textContent).toContain("playwright");
-    expect(mcpView.container.textContent).toContain("npx -y @playwright/mcp");
+    const inputs = mcpView.container.querySelectorAll("input");
+    const envArea = mcpView.container.querySelector("textarea");
+    const saveBtn = Array.from(mcpView.container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "保存",
+    );
+    if (inputs[0] && inputs[1] && saveBtn) {
+      fireEvent.change(inputs[0], { target: { value: "mesh_team" } });
+      fireEvent.change(inputs[1], { target: { value: "echo" } });
+      fireEvent.click(saveBtn);
+      expect(mcpView.container.textContent).toContain("保留名称");
+
+      fireEvent.change(inputs[0], { target: { value: "docs_mcp" } });
+      if (envArea) fireEvent.change(envArea, { target: { value: "INVALID_LINE" } });
+      fireEvent.click(saveBtn);
+      expect(mcpView.container.textContent).toContain("KEY=VALUE");
+    }
     mcpView.unmount();
+  });
+
+  it("工具卡空名称兜底、侧栏热进程静止角标解耦、跨页审批缝合与排队撤回回填草稿", async () => {
+    // 1. 工具卡空名称兜底「工具」且空命令不渲染孤立 `›`
+    const tc = render(<ToolCard name="" input="" output="truncated" ok={false} duration={null} />);
+    expect(tc.container.textContent).toContain("工具");
+    const head = tc.container.querySelector("button");
+    if (head) fireEvent.click(head);
+    expect(tc.container.textContent).not.toContain("›");
+    expect(tc.container.textContent).toContain("truncated");
+    tc.unmount();
+
+    // 2. 侧栏空闲 + 热进程存活：左侧保持静止灰点 idle，右侧厂商图标显示静止绿点角标
+    const idleAlive: Session = { ...makeSession("s-alive", "空闲热进程", "codex"), process_alive: true };
+    expect(toneOf(idleAlive, false)).toBe("idle");
+    const row = render(
+      <SessionRow
+        session={idleAlive}
+        active={false}
+        unread={false}
+        pinned={false}
+        runStartedAt={null}
+        onSelect={() => {}}
+        onPin={() => {}}
+        onArchive={() => {}}
+      />,
+    );
+    expect(row.container.querySelector('[aria-label="后台进程常驻中"]')).not.toBeNull();
+    row.unmount();
+
+    // 3. 跨页孤立审批终态在 prependOlderEvents 时无损缝合
+    const newer: EventEnvelope[] = [
+      {
+        seq: 20,
+        ts: 2000,
+        session_id: "s-alive",
+        event: {
+          type: "approval_resolved",
+          approval_id: "ap-x",
+          decision: "allow",
+          resolved_by: "parent_session",
+        },
+      },
+      {
+        seq: 21,
+        ts: 2100,
+        session_id: "s-alive",
+        event: {
+          type: "turn_finished",
+          turn_id: "t1",
+          ok: true,
+          interrupted: false,
+          error: null,
+          duration_ms: 500,
+          wait_ms: 0,
+          model: "gpt-5",
+          provider: "codex",
+          usage: null,
+        },
+      },
+    ];
+    const older: EventEnvelope[] = [
+      {
+        seq: 10,
+        ts: 1000,
+        session_id: "s-alive",
+        event: { type: "turn_started", turn_id: "t1", kind: "chat" },
+      },
+      {
+        seq: 11,
+        ts: 1100,
+        session_id: "s-alive",
+        event: {
+          type: "approval_requested",
+          request: {
+            id: "ap-x",
+            session_id: "s-alive",
+            tool_name: "shell",
+            summary: "echo hi",
+            detail: null,
+            awaiting_parent: true,
+            created_at: 1100,
+          },
+        },
+      },
+    ];
+    const stitched = prependOlderEvents(older, false, foldEvents(newer));
+    const turn = stitched.entries.find((e) => e.kind === "turn");
+    const part = turn?.kind === "turn" ? turn.parts.find((p) => p.kind === "approval") : undefined;
+    expect(part?.kind === "approval" ? part.decision : null).toBe("allow");
+    expect(part?.kind === "approval" ? part.by : null).toBe("parent_session");
+
+    // 4. 排队消息点击「撤回并编辑」后，服务端撤回成功且文本与图片完整回填至输入框
+    const cancelSpy = vi.spyOn(actionsMod, "cancelQueued").mockResolvedValue(true);
+    useMesh.setState({
+      activeId: idleAlive.id,
+      sessions: [idleAlive],
+      queues: {
+        [idleAlive.id]: [
+          {
+            id: "q1",
+            text: "待修改的排队消息",
+            images: [{ name: "a.png", mime_type: "image/png", data_base64: "AA==" }],
+            queued_at: 100,
+          },
+        ],
+      },
+      drafts: { [idleAlive.id]: { text: "原有草稿", images: [] } },
+      connection: { state: "connected", reason: null },
+    });
+    const comp = render(<Composer session={idleAlive} />);
+    const recallBtn = comp.container.querySelector('button[title="撤回并编辑"]');
+    expect(recallBtn).not.toBeNull();
+    if (recallBtn) fireEvent.click(recallBtn);
+    await waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledWith("q1");
+      expect(useMesh.getState().drafts[idleAlive.id]?.text).toBe("待修改的排队消息\n原有草稿");
+      expect(useMesh.getState().drafts[idleAlive.id]?.images).toHaveLength(1);
+    });
+    cancelSpy.mockRestore();
+    comp.unmount();
   });
 });

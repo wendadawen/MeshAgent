@@ -245,6 +245,7 @@ export function createMockBridge(): ClientBridge {
           thinking: command.thinking,
           cwd: command.cwd,
           permission: command.permission ?? "auto",
+          roster: command.roster ?? { rows: [], silent_wake_minutes: 5 },
           updated_at: Date.now(),
           created_at: Date.now(),
         });
@@ -413,21 +414,36 @@ export function createMockBridge(): ClientBridge {
       }
       case "set_session_roster": {
         const s = find(command.session_id);
-        if (!s) return { type: "ok" };
+        if (!s) throw mockError("not_found");
+        if (s.parent_id) throw mockError("invalid_input", "子会话不能配置编组");
         patch(s.id, { roster: command.roster });
         return { type: "session", ...s };
       }
       case "list_external_mcps":
         return { type: "external_mcps", servers: externalMcps };
       case "save_external_mcp": {
+        const clean = command.server.name.trim();
+        const lower = clean.toLowerCase();
+        if (
+          !clean ||
+          lower === "mesh_team" ||
+          lower.startsWith("mesh_team_") ||
+          lower.startsWith("mesh_team-")
+        ) {
+          throw mockError("invalid_input", "mesh_team 为内置总控保留名称");
+        }
         externalMcps = [
-          ...externalMcps.filter((m) => m.name !== command.server.name),
-          command.server,
+          ...externalMcps.filter((m) => m.name !== clean),
+          { ...command.server, name: clean },
         ].sort((a, b) => a.name.localeCompare(b.name));
+        push(null, { type: "hub_invalidated", scope: "mcps" });
         return { type: "external_mcps", servers: externalMcps };
       }
       case "delete_external_mcp": {
+        const existed = externalMcps.some((m) => m.name === command.name);
+        if (!existed) throw mockError("not_found");
         externalMcps = externalMcps.filter((m) => m.name !== command.name);
+        push(null, { type: "hub_invalidated", scope: "mcps" });
         return { type: "external_mcps", servers: externalMcps };
       }
       default:

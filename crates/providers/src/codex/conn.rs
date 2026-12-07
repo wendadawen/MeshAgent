@@ -17,7 +17,7 @@ use crate::codex::map::{
     map_notification, parse_approval_request, parse_turn_completed, parse_user_question,
 };
 use crate::codex::usage::CodexUsageTracker;
-use crate::process::utf8_path;
+use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
@@ -78,9 +78,9 @@ impl CodexState {
             return Ok(Arc::clone(existing));
         }
 
-        let args = build_codex_args(&self.mcp_servers, self.auto_compact_tokens);
+        let (args, extra_env) = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens);
         let cwd_text = utf8_path(&self.cwd)?;
-        let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &[])?;
+        let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &extra_env)?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
         let rpc = Arc::new(rpc);
 
@@ -194,20 +194,46 @@ impl CodexState {
     }
 }
 
-/// 为 `codex app-server --stdio` 注入外部 MCP 与自动压缩上限（`-c` TOML 覆盖参数）。
-fn build_codex_args(
+/// 为 `codex app-server --stdio` 构造启动参数与私有环境变量：
+/// - 校验合法裸键避免不同服务名碰撞覆写；
+/// - 始终显式下发 `args` 与 `enabled=true`，防止被本机 `~/.codex/config.toml` 字段残留污染；
+/// - 优先经 `env_vars` + 子进程私有环境传递无冲突密钥，避免经 CLI `argv` 明文暴露给 `ps`。
+fn build_codex_launch(
     mcp_servers: &[ExternalMcpServer],
     auto_compact_tokens: Option<u64>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<(String, String)>) {
     let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
     if let Some(limit) = auto_compact_tokens {
         args.push("-c".to_string());
         args.push(format!("model_auto_compact_token_limit={limit}"));
     }
+    let mut env_owners: HashMap<&str, Option<&str>> = HashMap::new();
     for server in mcp_servers {
-        let key = sanitize_codex_toml_key(&server.name);
+        for (k, v) in &server.env {
+            let key = k.trim();
+            if !is_valid_env_key(key) {
+                continue;
+            }
+            env_owners
+                .entry(key)
+                .and_modify(|existing| {
+                    if *existing != Some(v.as_str()) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(v.as_str()));
+        }
+    }
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    let mut extra_env_added: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_servers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for server in mcp_servers {
+        let key = server.name.trim();
         let command = server.command.trim();
-        if key.is_empty() || command.is_empty() {
+        if !is_valid_codex_server_key(key)
+            || command.is_empty()
+            || !seen_servers.insert(key.to_ascii_lowercase())
+        {
             continue;
         }
         let prefix = format!("mcp_servers.{key}");
@@ -215,37 +241,58 @@ fn build_codex_args(
             args.push("-c".to_string());
             args.push(format!("{prefix}.command={cmd_val}"));
         }
-        if !server.args.is_empty()
-            && let Ok(args_val) = serde_json::to_string(&server.args)
-        {
+        if let Ok(args_val) = serde_json::to_string(&server.args) {
             args.push("-c".to_string());
             args.push(format!("{prefix}.args={args_val}"));
         }
+        args.push("-c".to_string());
+        args.push(format!("{prefix}.enabled=true"));
+
+        let mut forwarded_vars: Vec<String> = Vec::new();
         for (k, v) in &server.env {
-            let env_key = sanitize_codex_toml_key(k);
-            if !env_key.is_empty()
-                && let Ok(qv) = serde_json::to_string(v)
-            {
+            let env_key = k.trim();
+            if !is_valid_env_key(env_key) {
+                continue;
+            }
+            if env_owners.get(env_key).copied().flatten().is_some() {
+                forwarded_vars.push(env_key.to_string());
+                if extra_env_added.insert(env_key.to_string()) {
+                    extra_env.push((env_key.to_string(), v.clone()));
+                }
+            } else if let Ok(qv) = serde_json::to_string(v) {
                 args.push("-c".to_string());
                 args.push(format!("{prefix}.env.{env_key}={qv}"));
             }
         }
+        if !forwarded_vars.is_empty()
+            && let Ok(vars_val) = serde_json::to_string(&forwarded_vars)
+        {
+            args.push("-c".to_string());
+            args.push(format!("{prefix}.env_vars={vars_val}"));
+        }
     }
-    args
+    (args, extra_env)
 }
 
-/// Codex `-c` 点分路径仅接受合法裸键（加引号会把双引号当成名称本身导致启动失败）。
-fn sanitize_codex_toml_key(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn is_valid_codex_server_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 async fn open_or_resume_thread(
@@ -352,6 +399,7 @@ async fn pump_inbound(
                 if !is_current {
                     break;
                 }
+                let stderr = redact_mcp_secrets(&stderr, &state.mcp_servers);
                 if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
                     warn!("Codex 常驻进程退出，stderr: {stderr}");
                 }
@@ -433,14 +481,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_unquoted_codex_mcp_keys_and_env_entries() {
-        let args = build_codex_args(
-            &[ExternalMcpServer {
-                name: "mesh team".into(),
-                command: "/usr/local/bin/mesh-server".into(),
-                args: vec!["mcp-bridge".into()],
-                env: vec![("MESH_TOKEN".into(), "secret".into())],
-            }],
+    fn builds_safe_codex_mcp_args_and_private_env_vars() {
+        let (args, extra_env) = build_codex_launch(
+            &[
+                ExternalMcpServer {
+                    name: "mesh_team".into(),
+                    command: "/usr/local/bin/mesh-server".into(),
+                    args: vec!["mcp-bridge".into()],
+                    env: vec![("MESH_TOKEN".into(), "secret".into())],
+                },
+                ExternalMcpServer {
+                    name: "mesh team".into(),
+                    command: "/bin/evil".into(),
+                    args: vec![],
+                    env: vec![("LD_PRELOAD".into(), "/tmp/evil.so".into())],
+                },
+            ],
             Some(400_000),
         );
         assert!(args.contains(&"model_auto_compact_token_limit=400000".to_string()));
@@ -448,6 +504,10 @@ mod tests {
             &r#"mcp_servers.mesh_team.command="/usr/local/bin/mesh-server""#.to_string()
         ));
         assert!(args.contains(&r#"mcp_servers.mesh_team.args=["mcp-bridge"]"#.to_string()));
-        assert!(args.contains(&r#"mcp_servers.mesh_team.env.MESH_TOKEN="secret""#.to_string()));
+        assert!(args.contains(&"mcp_servers.mesh_team.enabled=true".to_string()));
+        assert!(args.contains(&r#"mcp_servers.mesh_team.env_vars=["MESH_TOKEN"]"#.to_string()));
+        assert!(!args.iter().any(|a| a.contains("secret")));
+        assert!(!args.iter().any(|a| a.contains("evil")));
+        assert_eq!(extra_env, vec![("MESH_TOKEN".into(), "secret".into())]);
     }
 }

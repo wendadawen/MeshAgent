@@ -151,3 +151,67 @@ async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
+    use mesh_protocol::{
+        Command, ExternalMcpServer, PermissionMode, ProviderKind, RosterRow, SessionRoster,
+    };
+
+    let writer = Principal {
+        link_id: "w1".into(),
+        level: LinkLevel::Write,
+    };
+    let admin = Principal {
+        link_id: "a1".into(),
+        level: LinkLevel::Admin,
+    };
+    let mcp = ExternalMcpServer {
+        name: "playwright".into(),
+        command: "npx".into(),
+        args: vec![],
+        env: vec![],
+    };
+    let auto_roster = SessionRoster {
+        rows: vec![RosterRow {
+            id: "r1".into(),
+            provider: ProviderKind::Mock,
+            model: "mock-fast".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            permission: Some(PermissionMode::Auto),
+            count: 1,
+        }],
+        silent_wake_minutes: 5,
+    };
+
+    for cmd in [
+        Command::ListExternalMcps,
+        Command::SaveExternalMcp {
+            server: mcp.clone(),
+        },
+        Command::DeleteExternalMcp {
+            name: "playwright".into(),
+        },
+        Command::SetSessionRoster {
+            session_id: "s1".into(),
+            roster: auto_roster.clone(),
+        },
+        Command::CreateSession {
+            provider: ProviderKind::Mock,
+            model: None,
+            effort: None,
+            fast: false,
+            thinking: false,
+            cwd: None,
+            title: None,
+            permission: Some(PermissionMode::Ask),
+            roster: Some(auto_roster),
+            idempotency_key: None,
+        },
+    ] {
+        assert!(authorize(&writer, &cmd).is_err(), "write link 应被拒绝");
+        assert!(authorize(&admin, &cmd).is_ok(), "admin link 应允许");
+    }
+}

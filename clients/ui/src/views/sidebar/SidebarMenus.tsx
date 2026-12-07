@@ -89,12 +89,33 @@ export function HubMenu() {
 
 export function InboxMenu() {
   const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<PendingItem[]>([]);
   const ref = useRef<HTMLDivElement>(null);
   const sessions = useMesh((s) => s.sessions);
+  const pendingVersion = useMesh((s) => s.pendingVersion);
   const waiting = sessions.filter((s) => s.status === "waiting_approval" && !s.archived);
+  const version = `${pendingVersion}|${waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")}`;
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
-  if (waiting.length === 0) return null;
+
+  useEffect(() => {
+    if (waiting.length === 0) {
+      setItems([]);
+      setOpen(false);
+      return;
+    }
+    let stale = false;
+    loadPending()
+      .then((list) => {
+        if (!stale) setItems(list);
+      })
+      .catch(reportError);
+    return () => {
+      stale = true;
+    };
+  }, [version, waiting.length]);
+
+  if (items.length === 0) return null;
   return (
     <div className={styles.anchor} ref={ref}>
       <button
@@ -104,11 +125,11 @@ export function InboxMenu() {
       >
         <Icon name="inbox" size={15} className={styles.inboxIco} />
         待处理
-        <span className={styles.badge}>{waiting.length}</span>
+        <span className={styles.badge}>{items.length}</span>
       </button>
       {open ? (
         <InboxPopover
-          version={waiting.map((s) => `${s.id}:${s.updated_at}`).join("|")}
+          items={items}
           onOpen={(id) => {
             close();
             selectSession(id);
@@ -119,29 +140,14 @@ export function InboxMenu() {
   );
 }
 
-function InboxPopover(props: { version: string; onOpen: (sessionId: string) => void }) {
-  const [items, setItems] = useState<PendingItem[] | null>(null);
+function InboxPopover(props: { items: PendingItem[]; onOpen: (sessionId: string) => void }) {
   const sessions = useMesh((s) => s.sessions);
   const now = useNow(20_000);
-  useEffect(() => {
-    let stale = false;
-    loadPending()
-      .then((list) => {
-        if (!stale) setItems(list);
-      })
-      .catch(reportError);
-    return () => {
-      stale = true;
-    };
-  }, [props.version]);
-
-  const list = items ?? [];
+  const list = props.items;
   return (
     <Popover placement="below-start" className={ibxStyles.ibx}>
       <MenuTitle>待处理 · {list.length}</MenuTitle>
-      {items !== null && list.length === 0 ? (
-        <div className={ibxStyles.ibxEmpty}>没有待处理</div>
-      ) : null}
+      {list.length === 0 ? <div className={ibxStyles.ibxEmpty}>没有待处理</div> : null}
       {list.map((item) => {
         const s = sessions.find((x) => x.id === item.sessionId);
         const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;

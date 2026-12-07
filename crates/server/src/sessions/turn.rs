@@ -122,6 +122,7 @@ pub(super) async fn reset_context(
         let mut state = live.inner.lock().await;
         let had_queue = !state.queue.is_empty();
         state.queue.clear();
+        state.system_queue.clear();
         state.hold_queue = false;
         state.pending_handoff = None;
         state.in_flight_handoff = None;

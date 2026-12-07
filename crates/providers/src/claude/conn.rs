@@ -22,6 +22,7 @@ use crate::claude::control::{
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::quota::ClaudeQuotaCache;
+use crate::process::{PrivateTempFile, redact_mcp_secrets};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 
@@ -143,12 +144,24 @@ impl ClaudeState {
         effort: Option<&str>,
         permission: PermissionMode,
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
+        // 将 MCP 配置（含环境变量凭据）写入 0o600 私有临时文件，避免经 CLI `argv` 泄露给本机 `ps`。
+        let mcp_file = match encode_mcp_config(&self.mcp_servers) {
+            Some(json) => Some(PrivateTempFile::create(
+                "meshagent-claude-mcp",
+                "json",
+                &json,
+            )?),
+            None => None,
+        };
+        let mcp_path = mcp_file
+            .as_ref()
+            .map(|f| f.path().to_string_lossy().into_owned());
         let args = build_claude_args(
             resume_id,
             model,
             effort,
             permission,
-            &self.mcp_servers,
+            mcp_path.as_deref(),
             self.auto_compact_tokens.as_deref(),
         );
         let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
@@ -156,7 +169,7 @@ impl ClaudeState {
         let state_loop = Arc::clone(self);
         let ch_loop = Arc::clone(&channel);
         tokio::spawn(async move {
-            pump_claude(state_loop, ch_loop, rx).await;
+            pump_claude(state_loop, ch_loop, rx, mcp_file).await;
         });
         if let Err(err) = self
             .send_control(&channel, json!({ "subtype": "initialize" }))
@@ -248,7 +261,7 @@ fn build_claude_args(
     model: &str,
     effort: Option<&str>,
     permission: PermissionMode,
-    mcp_servers: &[ExternalMcpServer],
+    mcp_config_path: Option<&str>,
     auto_compact_tokens: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -281,9 +294,9 @@ fn build_claude_args(
         args.push("--effort".to_string());
         args.push(eff.trim().to_string());
     }
-    if let Some(mcp_json) = encode_mcp_config(mcp_servers) {
+    if let Some(mcp_path) = mcp_config_path.filter(|p| !p.is_empty()) {
         args.push("--mcp-config".to_string());
-        args.push(mcp_json);
+        args.push(mcp_path.to_string());
     }
     args
 }
@@ -292,6 +305,7 @@ async fn pump_claude(
     state: Arc<ClaudeState>,
     channel: Arc<NdjsonChannel>,
     mut rx: mpsc::Receiver<Value>,
+    _mcp_file: Option<PrivateTempFile>,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg.get("type").and_then(Value::as_str) {
@@ -334,7 +348,7 @@ async fn pump_claude(
         }
     }
 
-    let stderr = channel.stderr_snapshot().await;
+    let stderr = redact_mcp_secrets(&channel.stderr_snapshot().await, &state.mcp_servers);
     // 校验当前退出通道是否仍是活跃通道；若尚处于初始化握手期（guard 为 None），同样必须立刻唤醒等待中的 initialize 控制请求，避免白等 10s 并吞掉 stderr。
     let (is_current, wake_waiters) = {
         let mut guard = state.channel.lock().await;

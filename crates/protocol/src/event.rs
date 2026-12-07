@@ -107,7 +107,11 @@ pub enum Event {
         resolved_by: DecisionActor,
     },
     /// 子会话审批或提问由父会话上报给人（或超时自动升级），立即进入全局「待处理」。
-    RequestEscalated { request_id: String },
+    RequestEscalated {
+        request_id: String,
+        #[serde(default)]
+        is_question: bool,
+    },
     /// 会话上下文已清空（`/clear`），客户端以此为新视图起点，SQLite 原文历史仍完整保留。
     SessionCleared,
     /// 会话中途切换了执行 Agent（在时间线留下清晰切换注记，同时记录交接文件路径）。

@@ -1,4 +1,4 @@
-//! 第 4 阶段端到端测试：编组配置与权限隔离、外部 MCP 管理与控制面广播、总控环回 RPC 与子会话调度闭环。
+//! 第 4 阶段端到端测试：编组配置与权限隔离、外部 MCP 校验与控制面广播、热进程编组切换及重启恢复。
 
 mod common;
 
@@ -210,7 +210,75 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
         "读写 Link 应被禁止在编组中配置 Auto 权限: {auto_roster_denied:?}"
     );
 
-    // 4. 管理员删除外部 MCP 后列表清空。
+    // 读写 Link 同样不得通过 `permission: None` 继承全自动父会话权限来绕过红线。
+    let inherit_auto_denied = write_authed
+        .send_command(
+            "e2e-p4-write-2",
+            Command::SetSessionRoster {
+                session_id: session.id.clone(),
+                roster: SessionRoster {
+                    rows: vec![RosterRow {
+                        id: "r-inherit".into(),
+                        provider: ProviderKind::Mock,
+                        model: "mock-fast".into(),
+                        effort: None,
+                        fast: false,
+                        thinking: false,
+                        permission: None,
+                        count: 1,
+                    }],
+                    silent_wake_minutes: 5,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(inherit_auto_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden),
+        "读写 Link 应被禁止继承 Auto 父会话权限: {inherit_auto_denied:?}"
+    );
+
+    let save_mcp_denied = write_authed
+        .send_command(
+            "e2e-p4-write-2",
+            Command::SaveExternalMcp {
+                server: ExternalMcpServer {
+                    name: "other".into(),
+                    command: "echo".into(),
+                    args: vec![],
+                    env: vec![],
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(save_mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden)
+    );
+
+    let del_mcp_denied = write_authed
+        .send_command(
+            "e2e-p4-write-2",
+            Command::DeleteExternalMcp {
+                name: "playwright".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(del_mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden)
+    );
+
+    // 4. 管理员删除不存在的外部 MCP 应返回 NotFound；删除已有项后列表清空。
+    let missing_del = admin_pool
+        .send_command(
+            "e2e-p4-admin",
+            Command::DeleteExternalMcp {
+                name: "nonexistent".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(missing_del, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::NotFound)
+    );
+
     let Reply::ExternalMcps { servers: after_del } = admin_pool
         .send_command(
             "e2e-p4-admin",
@@ -224,6 +292,40 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
         return Err("DeleteExternalMcp 未返回 ExternalMcps".into());
     };
     assert!(after_del.is_empty());
+
+    // 5. 热进程空闲态通过真实 RPC 切换编组（空 ↔ 非空）不得死锁。
+    let _ = admin_pool
+        .send_command(
+            "e2e-p4-admin",
+            Command::SendMessage {
+                session_id: session.id.clone(),
+                text: "warm up".into(),
+                images: vec![],
+                steer: false,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(session.id.as_str())
+            && matches!(env.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let Reply::Session(cleared_roster) = admin_pool
+        .send_command(
+            "e2e-p4-admin",
+            Command::SetSessionRoster {
+                session_id: session.id.clone(),
+                roster: SessionRoster::default(),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("热进程清空编组失败".into());
+    };
+    assert!(cleared_roster.roster.is_empty());
 
     let _ = write_authed.disconnect("e2e-p4-write-2").await;
     let _ = admin_pool.disconnect("e2e-p4-admin").await;

@@ -122,3 +122,58 @@ fn maps_acp_session_updates_and_permission_requests() {
         })
     );
 }
+
+#[test]
+fn extracts_output_field_and_synthesizes_orphan_tool_started_while_filtering_hooks() {
+    // 1. rawOutput 含 `{"exit_code":-1,"output":"..."}` 必须抽出 output 正文，不能裸露原始 JSON。
+    let orphan = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-orphan",
+                "kind": "execute",
+                "title": "cargo test",
+                "status": "failed",
+                "rawOutput": { "exit_code": -1, "output": "The tool's output was truncated." }
+            }
+        }),
+        false,
+    );
+    assert_eq!(orphan.len(), 2);
+    assert!(matches!(
+        &orphan[0],
+        DriverEvent::ToolStarted { call_id, name, input_summary }
+            if call_id == "c-orphan" && name == "execute" && input_summary == "cargo test"
+    ));
+    assert!(matches!(
+        &orphan[1],
+        DriverEvent::ToolFinished { call_id, ok: false, output_summary }
+            if call_id == "c-orphan" && output_summary == "The tool's output was truncated."
+    ));
+
+    // 2. tool_call_update 中的 hook 必须被忽略，不产生空白孤儿卡片。
+    let hook = map_session_update_with_state(
+        &json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "h1",
+                "kind": "hookAdditionalContexts",
+                "status": "completed",
+                "rawOutput": { "output": "ignored" }
+            }
+        }),
+        false,
+    );
+    assert!(hook.is_empty());
+
+    // 3. ACP mcpServers 映射正确转换 env 数组。
+    let mapped = map_mcp_servers(&[mesh_protocol::ExternalMcpServer {
+        name: "browser".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "@playwright/mcp".into()],
+        env: vec![("HEADLESS".into(), "1".into())],
+    }]);
+    assert_eq!(mapped[0]["name"], "browser");
+    assert_eq!(mapped[0]["env"][0]["name"], "HEADLESS");
+    assert_eq!(mapped[0]["env"][0]["value"], "1");
+}

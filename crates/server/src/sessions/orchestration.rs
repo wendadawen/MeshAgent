@@ -10,15 +10,16 @@ use mesh_providers::ProviderRegistry;
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, ExtraMcpProvider, now_ms};
+use crate::sessions::engine::{self, ExtraMcpProvider, ToolAutoApproveChecker, now_ms};
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::records::resolve_provider_model;
-use crate::sessions::turn::{begin_system_turn, enqueue};
+use crate::sessions::turn::begin_system_turn;
 
 const MIN_ROW_COUNT: u8 = 1;
 const MAX_ROW_COUNT: u8 = 8;
 const MAX_ROSTER_ROWS: usize = 16;
+const MAX_SYSTEM_QUEUE: usize = 32;
 
 /// 创建受父会话托管的单层子会话参数。
 #[derive(Debug, Clone)]
@@ -34,6 +35,7 @@ pub struct CreateChildParams {
     pub thinking: bool,
     pub cwd: Option<String>,
     pub worktree_branch: Option<String>,
+    pub worktree_base_branch: Option<String>,
     pub permission: PermissionMode,
 }
 
@@ -97,12 +99,26 @@ impl SessionManager {
         *self.engine.extra_mcps.write().await = Some(provider);
     }
 
-    /// 标记全部已加载会话的 MCP 配置已变更：空闲会话下次发消息前自动无感重建热进程。
+    /// 注入内置工具免审校验器（由 `lib.rs` 装配，严禁 `sessions` 硬编码 `team` 标识）。
+    pub async fn set_auto_approve_tool(&self, checker: ToolAutoApproveChecker) {
+        *self.engine.auto_approve_tool.write().await = Some(checker);
+    }
+
+    /// 标记全部已加载会话的 MCP 配置已变更，并立即卸载空闲热进程使新配置生效。
     pub async fn mark_all_mcp_dirty(&self) {
         let lives: Vec<_> = self.lives.lock().await.values().cloned().collect();
         for live in lives {
             live.inner.lock().await.mcp_dirty = true;
+            let _ = live.detach_if_idle(&self.engine, None).await;
         }
+    }
+
+    /// 强制停止指定会话的热常驻驱动进程（例如清理 worktree 目录前先释放句柄）。
+    pub async fn force_stop_session(&self, session_id: &str) -> Result<(), SessionError> {
+        let live = self.live_for(session_id).await?;
+        let _action = live.action.lock().await;
+        live.force_stop_and_emit(&self.engine).await;
+        Ok(())
     }
 
     /// 获取单个会话的最新快照（优先取内存活跃态）。
@@ -146,16 +162,25 @@ impl SessionManager {
         engine::persist(&self.engine, &updated).await?;
         engine::publish_session(&self.engine, &updated).await?;
         if toggled_mcp && should_detach_idle {
-            let _ = live.detach_if_idle(&self.engine, None).await;
+            let _ = live.detach_if_idle_locked(&self.engine, None).await;
         }
         Ok(updated)
     }
 
-    /// 创建单层子会话（允许受管 worktree 目录位于 `data_dir/sessions/<id>/worktree`）。
+    /// 创建单层子会话（强制校验父会话存在、未归档且本身非子会话）。
     pub async fn create_child_session(
         &self,
         params: CreateChildParams,
     ) -> Result<Session, SessionError> {
+        let parent = self.get_session(&params.parent_id).await?;
+        if parent.archived {
+            return Err(SessionError::Archived);
+        }
+        if parent.parent_id.is_some() {
+            return Err(SessionError::InvalidInput(
+                "仅顶层会话允许创建单层子会话".into(),
+            ));
+        }
         let now = now_ms();
         let session = Session {
             id: params.id,
@@ -171,6 +196,7 @@ impl SessionManager {
             external_id: None,
             parent_id: Some(params.parent_id),
             worktree_branch: params.worktree_branch,
+            worktree_base_branch: params.worktree_base_branch,
             roster_row_id: Some(params.roster_row_id),
             roster: SessionRoster::default(),
             archived: false,
@@ -185,13 +211,21 @@ impl SessionManager {
         Ok(session)
     }
 
-    /// 合并或丢弃子会话 worktree 后清空会话上的 `worktree_branch` 字段。
-    pub async fn clear_worktree_branch(&self, session_id: &str) -> Result<Session, SessionError> {
+    /// 合并或丢弃子会话 worktree 后清空会话上的分支字段，并避免 `cwd` 悬空指向已删除目录。
+    pub async fn clear_worktree_branch(
+        &self,
+        session_id: &str,
+        fallback_cwd: Option<String>,
+    ) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
         let updated = {
             let mut state = live.inner.lock().await;
             state.session.worktree_branch = None;
+            state.session.worktree_base_branch = None;
+            if fallback_cwd.is_some() {
+                state.session.cwd = fallback_cwd;
+            }
             state.session.updated_at = now_ms();
             state.session.clone()
         };
@@ -200,7 +234,7 @@ impl SessionManager {
         Ok(updated)
     }
 
-    /// 由 Hub 自动向父会话发送系统唤醒消息（忙碌时安全排队，空闲时立刻以 `TurnKind::System` 执行）。
+    /// 由 Hub 自动向父会话发送系统唤醒消息（忙碌时写入专用系统队列保持 `TurnKind::System`，空闲时立即执行）。
     pub async fn send_system_message(
         &self,
         session_id: &str,
@@ -214,14 +248,21 @@ impl SessionManager {
         live.touch().await;
         let _action = live.action.lock().await;
         let busy = {
-            let state = live.inner.lock().await;
+            let mut state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            is_busy(state.session.status)
+            if is_busy(state.session.status) {
+                if state.system_queue.len() >= MAX_SYSTEM_QUEUE {
+                    state.system_queue.pop_front();
+                }
+                state.system_queue.push_back(trimmed.to_owned());
+                true
+            } else {
+                false
+            }
         };
         if busy {
-            let _ = enqueue(&self.engine, &live, trimmed.to_owned(), Vec::new(), false).await?;
             return Ok(true);
         }
         live.ensure_driver(&self.engine).await?;
@@ -242,8 +283,13 @@ impl SessionManager {
         let _action = live.action.lock().await;
         let driver = {
             let state = live.inner.lock().await;
-            if !state.pending.iter().any(|item| item.id == approval_id) {
+            let Some(item) = state.pending.iter().find(|item| item.id == approval_id) else {
                 return Err(SessionError::NotFound(format!("审批不存在: {approval_id}")));
+            };
+            if actor == DecisionActor::ParentSession && !item.awaiting_parent {
+                return Err(SessionError::InvalidInput(
+                    "该审批已升级给人处理，父会话无权再裁决".into(),
+                ));
             }
             state.driver.clone()
         };
@@ -296,12 +342,17 @@ impl SessionManager {
         let _action = live.action.lock().await;
         let driver = {
             let state = live.inner.lock().await;
-            if !state
+            let Some(item) = state
                 .pending_questions
                 .iter()
-                .any(|item| item.id == question_id)
-            {
+                .find(|item| item.id == question_id)
+            else {
                 return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
+            };
+            if actor == DecisionActor::ParentSession && !item.awaiting_parent {
+                return Err(SessionError::InvalidInput(
+                    "该提问已升级给人处理，父会话无权再裁决".into(),
+                ));
             }
             state.driver.clone()
         };
@@ -346,9 +397,11 @@ impl SessionManager {
         request_id: &str,
     ) -> Result<bool, SessionError> {
         let live = self.live_for(session_id).await?;
-        let changed = {
+        let _action = live.action.lock().await;
+        let (changed, is_question) = {
             let mut state = live.inner.lock().await;
             let mut hit = false;
+            let mut question = false;
             for item in &mut state.pending {
                 if item.id == request_id && item.awaiting_parent {
                     item.awaiting_parent = false;
@@ -359,9 +412,10 @@ impl SessionManager {
                 if item.id == request_id && item.awaiting_parent {
                     item.awaiting_parent = false;
                     hit = true;
+                    question = true;
                 }
             }
-            hit
+            (hit, question)
         };
         if changed {
             engine::publish(
@@ -369,6 +423,7 @@ impl SessionManager {
                 Some(session_id),
                 Event::RequestEscalated {
                     request_id: request_id.to_owned(),
+                    is_question,
                 },
             )
             .await?;
@@ -388,6 +443,7 @@ impl SessionManager {
             let mut state = live.inner.lock().await;
             let had_queue = !state.queue.is_empty();
             state.queue.clear();
+            state.system_queue.clear();
             state.pending.clear();
             state.pending_questions.clear();
             state.hold_queue = false;

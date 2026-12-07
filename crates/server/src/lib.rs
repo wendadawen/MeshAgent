@@ -129,6 +129,9 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     sessions
         .set_extra_mcp_provider(team.extra_mcp_provider())
         .await;
+    sessions
+        .set_auto_approve_tool(team.auto_approve_tool_checker())
+        .await;
 
     let mut handle = gateway::serve(
         GatewayConfig {
@@ -144,4 +147,9 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     .await?;
     handle.team_stop = Some(team.shutdown_handle());
     Ok(handle)
+}
+
+/// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。
+pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
+    team::mcp_bridge::run_mcp_bridge(addr, token).await
 }

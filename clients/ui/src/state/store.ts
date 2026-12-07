@@ -66,6 +66,8 @@ export interface MeshState {
   lightbox: string | null;
   /** 每次递增都让输入框获得焦点。 */
   focusTick: number;
+  /** 每次审批/提问/上报/解决事件递增，驱动全局「待处理」实时刷新。 */
+  pendingVersion: number;
   toasts: Toast[];
   lastSeq: number;
 }
@@ -106,6 +108,7 @@ export const useMesh = create<MeshState>()(() => ({
   dialog: null,
   lightbox: null,
   focusTick: 0,
+  pendingVersion: 0,
   toasts: [],
   lastSeq: 0,
 }));
@@ -143,7 +146,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   const alerts: Alert[] = [];
   if (batch.length === 0) return alerts;
   useMesh.setState((s) => {
-    let { sessions, unread, queues, runStartedAt, timelines, lastSeq } = s;
+    let { sessions, unread, queues, runStartedAt, timelines, lastSeq, pendingVersion } = s;
     for (const env of batch) {
       lastSeq = Math.max(lastSeq, env.seq);
       const ev = env.event;
@@ -166,23 +169,34 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       } else if (ev.type === "turn_finished") {
         const { [sid]: _done, ...rest } = runStartedAt;
         runStartedAt = rest;
+        pendingVersion += 1;
         if (!ev.interrupted) {
           if (away) unread = { ...unread, [sid]: true };
           alerts.push({ title, kind: ev.ok ? "done" : "failed", error: ev.error, away });
         }
       } else if (ev.type === "approval_requested") {
+        pendingVersion += 1;
         if (!ev.request.awaiting_parent) {
           alerts.push({ title, kind: "approval", error: null, away });
         }
       } else if (ev.type === "question_requested") {
+        pendingVersion += 1;
         if (!ev.request.awaiting_parent) {
           alerts.push({ title, kind: "question", error: null, away });
         }
+      } else if (ev.type === "approval_resolved" || ev.type === "question_resolved") {
+        pendingVersion += 1;
       } else if (ev.type === "request_escalated") {
-        alerts.push({ title, kind: "approval", error: null, away });
+        pendingVersion += 1;
+        alerts.push({
+          title,
+          kind: ev.is_question ? "question" : "approval",
+          error: null,
+          away,
+        });
       }
     }
-    return { sessions, unread, queues, runStartedAt, timelines, lastSeq };
+    return { sessions, unread, queues, runStartedAt, timelines, lastSeq, pendingVersion };
   });
   return alerts;
 }

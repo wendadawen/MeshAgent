@@ -78,6 +78,8 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
   }
   const merged: Part[] = [];
   const consumed = new Set<string>();
+  const orphans = newer.orphanDecisions ?? {};
+  const remainingOrphans = { ...orphans };
   for (const part of older.parts) {
     if (part.kind === "tool" || part.kind === "approval" || part.kind === "question") {
       const replacement = newerById.get(part.id);
@@ -93,7 +95,38 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
           merged.push(replacement);
         }
         consumed.add(part.id);
+        delete remainingOrphans[part.id];
         continue;
+      }
+      const orphan = remainingOrphans[part.id];
+      if (orphan) {
+        delete remainingOrphans[part.id];
+        if (part.kind === "approval" && orphan.kind === "approval") {
+          merged.push({
+            ...part,
+            decision: orphan.decision,
+            by: orphan.by,
+            awaitingParent: false,
+            resolvedAt: orphan.resolvedAt,
+            cancelled: false,
+          });
+          continue;
+        }
+        if (part.kind === "question" && orphan.kind === "question") {
+          merged.push({
+            ...part,
+            answer: orphan.answer,
+            by: orphan.by,
+            awaitingParent: false,
+            resolvedAt: orphan.resolvedAt,
+            cancelled: false,
+          });
+          continue;
+        }
+        if (orphan.kind === "escalated" && (part.kind === "approval" || part.kind === "question")) {
+          merged.push({ ...part, awaitingParent: false });
+          continue;
+        }
       }
     }
     merged.push(part);
@@ -118,25 +151,50 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
     parts: merged,
     genMs: older.genMs + newer.genMs,
     genEstTokens: older.genEstTokens + newer.genEstTokens,
+    orphanDecisions: Object.keys(remainingOrphans).length > 0 ? remainingOrphans : undefined,
   };
 }
 
-/** 将会话详情返回的实时待审批/待提问与已折叠时间线对齐，避免超长回合中被翻页窗口截断而漏显。 */
+/** 将会话详情返回的实时待审批/待提问与已折叠时间线对齐（含同步最新 `awaitingParent` 状态）。 */
 export function reconcilePending(
   tl: Timeline,
   approvals: ApprovalRequest[],
   questions: QuestionRequest[],
 ): Timeline {
   if (approvals.length === 0 && questions.length === 0) return tl;
+  const approvalById = new Map(approvals.map((req) => [req.id, req]));
+  const questionById = new Map(questions.map((req) => [req.id, req]));
   const existingApprovals = new Set<string>();
   const existingQuestions = new Set<string>();
-  for (const entry of tl.entries) {
-    if (entry.kind !== "turn") continue;
-    for (const part of entry.parts) {
-      if (part.kind === "approval") existingApprovals.add(part.id);
-      else if (part.kind === "question") existingQuestions.add(part.id);
+  let synced = false;
+  const nextEntries = tl.entries.map((entry) => {
+    if (entry.kind !== "turn") return entry;
+    let turnChanged = false;
+    const parts = entry.parts.map((part) => {
+      if (part.kind === "approval") {
+        existingApprovals.add(part.id);
+        const live = approvalById.get(part.id);
+        if (live && part.decision === null && part.awaitingParent !== live.awaiting_parent) {
+          turnChanged = true;
+          return { ...part, awaitingParent: live.awaiting_parent };
+        }
+      } else if (part.kind === "question") {
+        existingQuestions.add(part.id);
+        const live = questionById.get(part.id);
+        if (live && part.answer === null && part.awaitingParent !== live.awaiting_parent) {
+          turnChanged = true;
+          return { ...part, awaitingParent: live.awaiting_parent };
+        }
+      }
+      return part;
+    });
+    if (turnChanged) {
+      synced = true;
+      return { ...entry, parts };
     }
-  }
+    return entry;
+  });
+  const base = synced ? { ...tl, entries: nextEntries } : tl;
   const extraParts: Part[] = [];
   for (const req of approvals) {
     if (existingApprovals.has(req.id)) continue;
@@ -169,12 +227,12 @@ export function reconcilePending(
       cancelled: false,
     });
   }
-  if (extraParts.length === 0) return tl;
-  const openEntry = tl.open !== null ? tl.entries[tl.open] : undefined;
-  if (openEntry?.kind === "turn" && tl.open !== null) {
-    const entries = tl.entries.slice();
-    entries[tl.open] = { ...openEntry, parts: [...openEntry.parts, ...extraParts] };
-    return { ...tl, entries };
+  if (extraParts.length === 0) return base;
+  const openEntry = base.open !== null ? base.entries[base.open] : undefined;
+  if (openEntry?.kind === "turn" && base.open !== null) {
+    const entries = base.entries.slice();
+    entries[base.open] = { ...openEntry, parts: [...openEntry.parts, ...extraParts] };
+    return { ...base, entries };
   }
   const ts = approvals[0]?.created_at ?? questions[0]?.created_at ?? Date.now();
   const synthetic: TurnEntry = {
@@ -290,4 +348,65 @@ export function calcLiveTokRate(turn: TurnEntry, now: number): number | null {
   const spanMs = Math.max(sampleSpanMs, now - first.ts);
   const rate = sum / (spanMs / 1000);
   return rate > 0.2 ? rate : null;
+}
+
+/** 按 `id` 幂等插入或原地更新待审批卡片，杜绝加载窗口与实时推送竞态产生双卡片。 */
+export function upsertApprovalPart(parts: Part[], req: ApprovalRequest, ts: number): Part[] {
+  const exists = parts.some((p) => p.kind === "approval" && p.id === req.id);
+  if (exists) {
+    return parts.map((p) =>
+      p.kind === "approval" && p.id === req.id
+        ? {
+            ...p,
+            tool: req.tool_name,
+            command: req.summary,
+            reason: req.detail,
+            awaitingParent: req.awaiting_parent,
+          }
+        : p,
+    );
+  }
+  return [
+    ...parts,
+    {
+      kind: "approval",
+      id: req.id,
+      ts,
+      tool: req.tool_name,
+      command: req.summary,
+      reason: req.detail,
+      decision: null,
+      by: "human",
+      awaitingParent: req.awaiting_parent,
+      resolvedAt: null,
+      cancelled: false,
+    },
+  ];
+}
+
+/** 按 `id` 幂等插入或原地更新待提问卡片。 */
+export function upsertQuestionPart(parts: Part[], req: QuestionRequest, ts: number): Part[] {
+  const exists = parts.some((p) => p.kind === "question" && p.id === req.id);
+  if (exists) {
+    return parts.map((p) =>
+      p.kind === "question" && p.id === req.id
+        ? { ...p, prompt: req.prompt, options: req.options, awaitingParent: req.awaiting_parent }
+        : p,
+    );
+  }
+  return [
+    ...parts,
+    {
+      kind: "question",
+      id: req.id,
+      ts,
+      prompt: req.prompt,
+      options: req.options,
+      answer: null,
+      by: "human",
+      awaitingParent: req.awaiting_parent,
+      resolvedAt: null,
+      cancelled: false,
+    },
+  ];
 }

@@ -50,7 +50,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [kidsClosed, setKidsClosed] = useState<Record<string, boolean>>({});
 
-  const kidsOf = (id: string) => sessions.filter((s) => s.parent_id === id);
+  const kidsOf = (id: string) => sessions.filter((s) => s.parent_id === id && !s.archived);
   const busy = (s: Session) => s.status === "running" || s.status === "waiting_approval";
 
   const row = (s: Session, flat = false) => {
@@ -69,6 +69,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
       <div key={s.id}>
         <SessionRow
           session={s}
+          kid={flat && Boolean(s.parent_id)}
           {...rowProps}
           kids={{
             running: kids.filter(busy).length,
@@ -84,7 +85,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
                 session={k}
                 kid
                 {...rowProps}
-                active={k.id === activeId}
+                active={!props.narrow && k.id === activeId}
                 unread={Boolean(unread[k.id])}
                 runStartedAt={runStartedAt[k.id] ?? null}
                 onSelect={() => selectSession(k.id)}

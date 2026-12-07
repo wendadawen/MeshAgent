@@ -285,7 +285,16 @@ pub(crate) fn map_mcp_servers(servers: &[ExternalMcpServer]) -> Value {
 }
 
 /// 将 ACP `session/update` 通知参数转换为标准 `DriverEvent` 列表。
+#[cfg(test)]
 pub(crate) fn map_session_update(params: &Value) -> Vec<DriverEvent> {
+    map_session_update_with_state(params, true)
+}
+
+/// 将 ACP `session/update` 转为标准 `DriverEvent`；若终态更新缺少前置 `tool_call`，自动补发 `ToolStarted`。
+pub(crate) fn map_session_update_with_state(
+    params: &Value,
+    tool_already_started: bool,
+) -> Vec<DriverEvent> {
     let Some(update) = params.get("update") else {
         return Vec::new();
     };
@@ -301,7 +310,7 @@ pub(crate) fn map_session_update(params: &Value) -> Vec<DriverEvent> {
             .map(|text| vec![DriverEvent::TextDelta { text }])
             .unwrap_or_default(),
         "tool_call" => map_tool_started(update),
-        "tool_call_update" => map_tool_update(update),
+        "tool_call_update" => map_tool_update(update, tool_already_started),
         "usage_update" => map_usage_update(update).into_iter().collect(),
         _ => Vec::new(),
     }
@@ -338,8 +347,23 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
         None => (allow_always.clone(), allow_always.is_some()),
     };
 
+    let explicit_name = tool
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tool_name = match explicit_name {
+        Some(name) => name.to_string(),
+        None if matches!(kind, "other" | "tool") && !summary.is_empty() => summary
+            .split_whitespace()
+            .next()
+            .map(str::to_string)
+            .unwrap_or_else(|| kind.to_string()),
+        None => kind.to_string(),
+    };
+
     ParsedPermission {
-        tool_name: kind.to_string(),
+        tool_name,
         summary,
         detail,
         allow_option_id,
@@ -423,7 +447,15 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     }]
 }
 
-fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
+fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEvent> {
+    let kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool");
+    if kind.starts_with("hook") {
+        return Vec::new();
+    }
     let ok = match update.get("status").and_then(Value::as_str).unwrap_or("") {
         "completed" => true,
         "failed" | "cancelled" | "error" => false,
@@ -441,11 +473,16 @@ fn map_tool_update(update: &Value) -> Vec<DriverEvent> {
             extract_tool_content_text(update).map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS))
         })
         .unwrap_or_default();
-    vec![DriverEvent::ToolFinished {
+    let mut events = Vec::new();
+    if !tool_already_started {
+        events.extend(map_tool_started(update));
+    }
+    events.push(DriverEvent::ToolFinished {
         call_id,
         ok,
         output_summary,
-    }]
+    });
+    events
 }
 
 fn map_usage_update(update: &Value) -> Option<DriverEvent> {
@@ -494,7 +531,7 @@ fn brief_value(value: &Value) -> String {
         return trimmed.to_string();
     }
     for key in [
-        "stdout", "command", "path", "content", "message", "stderr", "error",
+        "stdout", "output", "command", "path", "content", "message", "stderr", "error",
     ] {
         if let Some(text) = value
             .get(key)

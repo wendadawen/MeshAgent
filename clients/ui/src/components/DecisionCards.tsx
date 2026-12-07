@@ -13,12 +13,13 @@ export function ApprovalCard(props: {
   reason: string | null;
   decision: ApprovalDecision | null;
   by: DecisionActor;
+  isChild?: boolean;
   awaitingParent?: boolean;
   cancelled: boolean;
   onDecide: (decision: ApprovalDecision) => void;
 }) {
   const pending = props.decision === null && !props.cancelled;
-  const by = props.by === "parent_session" ? "父会话" : "";
+  const by = props.by === "parent_session" ? "父会话" : props.isChild ? "人工" : "";
   return (
     <div className={pending ? `${styles.card} ${styles.warn}` : `${styles.card} ${styles.settled}`}>
       <div className={styles.head}>
@@ -64,6 +65,7 @@ export function QuestionCard(props: {
   options: QuestionOption[];
   answer: string | null;
   by: DecisionActor;
+  isChild?: boolean;
   awaitingParent?: boolean;
   cancelled: boolean;
   onAnswer: (answer: string) => void;
@@ -81,8 +83,10 @@ export function QuestionCard(props: {
         <div className={styles.head}>
           <Icon name="help" size={15} className={styles.icoMuted} />
           <b>{props.cancelled ? "提问已取消" : "提问"}</b>
-          {props.by === "parent_session" && !props.cancelled ? (
+          {!props.cancelled && props.by === "parent_session" ? (
             <span className={styles.chip}>父会话已回答</span>
+          ) : !props.cancelled && props.isChild ? (
+            <span className={styles.chip}>人工已回答</span>
           ) : null}
         </div>
         <div className={`${styles.question} ${styles.questionDone}`}>{props.prompt}</div>

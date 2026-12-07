@@ -42,7 +42,10 @@ function rel(file) {
 }
 
 function stripRustTestSection(content) {
-  const m = content.match(/^[ \t]*#\[cfg\(test\)\]/m);
+  // 仅剥离文件尾部的 `#[cfg(test)] mod ...` 块，避免文件中部单个测试辅助方法导致后续生产代码逃逸守卫。
+  const m = content.match(
+    /^[ \t]*#\[cfg\(test\)\][ \t]*\n(?:[ \t]*#\[[^\]]+\][ \t]*\n)*[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\b/m,
+  );
   return m?.index === undefined ? content : content.slice(0, m.index);
 }
 
@@ -78,27 +81,37 @@ function checkServerLayers() {
   const rules = [
     {
       dir: "crates/server/src/storage",
-      forbid: [/crate::workspace\b/, /crate::sessions\b/, /crate::gateway\b/, /crate::team\b/],
+      forbid: [
+        /(?:crate|super)::workspace\b/,
+        /(?:crate|super)::sessions\b/,
+        /(?:crate|super)::gateway\b/,
+        /(?:crate|super)::team\b/,
+      ],
       desc: "storage 底座禁止依赖 workspace/sessions/gateway/team",
     },
     {
       dir: "crates/server/src/workspace",
-      forbid: [/crate::storage\b/, /crate::sessions\b/, /crate::gateway\b/, /crate::team\b/],
+      forbid: [
+        /(?:crate|super)::storage\b/,
+        /(?:crate|super)::sessions\b/,
+        /(?:crate|super)::gateway\b/,
+        /(?:crate|super)::team\b/,
+      ],
       desc: "workspace 底座禁止依赖 storage/sessions/gateway/team",
     },
     {
       dir: "crates/server/src/sessions",
-      forbid: [/crate::gateway\b/, /crate::team\b/, /\bsqlx::/],
+      forbid: [/(?:crate|super)::gateway\b/, /(?:crate|super)::team\b/, /\bsqlx::/],
       desc: "sessions 核心禁止反向依赖 gateway/team 或绕过 Store 直接调用 sqlx",
     },
     {
       dir: "crates/server/src/gateway",
-      forbid: [/crate::team\b/, /\bsqlx::/],
+      forbid: [/(?:crate|super)::team\b/, /\bsqlx::/],
       desc: "gateway 入口禁止直接依赖 team 或绕过 Store 调用 sqlx",
     },
     {
       dir: "crates/server/src/team",
-      forbid: [/crate::gateway\b/, /\bsqlx::/],
+      forbid: [/(?:crate|super)::gateway\b/, /\bsqlx::/],
       desc: "team 编排层禁止反向依赖 gateway 或绕过 Store 调用 sqlx",
     },
   ];
@@ -175,7 +188,15 @@ function checkFrontendRules() {
 
   // 4.1 协议生成产物必须存在
   const genDir = path.join(uiSrc, "protocol/generated");
-  for (const required of ["Command.ts", "Reply.ts", "EventEnvelope.ts", "Session.ts"]) {
+  for (const required of [
+    "Command.ts",
+    "Reply.ts",
+    "EventEnvelope.ts",
+    "Session.ts",
+    "SessionRoster.ts",
+    "RosterRow.ts",
+    "ExternalMcpServer.ts",
+  ]) {
     if (!fs.existsSync(path.join(genDir, required))) {
       fail("protocol-sync", `缺少自动生成的协议类型文件 clients/ui/src/protocol/generated/${required}`);
     }

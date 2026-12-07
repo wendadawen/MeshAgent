@@ -77,7 +77,13 @@ impl SessionDriver for MockDriver {
                 external_id: external_id.clone(),
             })
             .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
-        let session = session::MockSession::new(events, external_id, model, spec.permission);
+        let session = session::MockSession::new(
+            events,
+            external_id,
+            model,
+            spec.permission,
+            spec.mcp_servers,
+        );
         Ok((Box::new(session), rx))
     }
 }

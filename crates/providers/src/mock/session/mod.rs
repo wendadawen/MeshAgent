@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, PermissionMode, TurnUsage};
+use mesh_protocol::{ApprovalDecision, ExternalMcpServer, PermissionMode, TurnUsage};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use crate::traits::{DriverEvent, DriverProcessStatus, DriverSession, ProviderError, TurnInput};
@@ -42,6 +42,7 @@ struct Shared {
     external_id: String,
     model: Mutex<String>,
     permission: Mutex<PermissionMode>,
+    mcp_servers: Vec<ExternalMcpServer>,
     used: Mutex<u64>,
     stopped: AtomicBool,
     turn: Mutex<Option<TurnCtrl>>,
@@ -59,6 +60,7 @@ impl MockSession {
         external_id: String,
         model: String,
         permission: PermissionMode,
+        mcp_servers: Vec<ExternalMcpServer>,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -66,6 +68,7 @@ impl MockSession {
                 external_id,
                 model: Mutex::new(model),
                 permission: Mutex::new(permission),
+                mcp_servers,
                 used: Mutex::new(0),
                 stopped: AtomicBool::new(false),
                 turn: Mutex::new(None),

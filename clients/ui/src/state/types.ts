@@ -102,6 +102,11 @@ export interface StreamSample {
 /** 会话上下文用量变化采样点（直接复用协议定义，前后端零重复）。 */
 export type ContextPoint = ContextSample;
 
+export type OrphanDecision =
+  | { kind: "approval"; decision: ApprovalDecision; by: DecisionActor; resolvedAt: number }
+  | { kind: "question"; answer: string; by: DecisionActor; resolvedAt: number }
+  | { kind: "escalated" };
+
 export interface TurnEntry {
   kind: "turn";
   key: string;
@@ -126,6 +131,8 @@ export interface TurnEntry {
   lastStreamAt: number | null;
   /** 最近 2.5 秒的滑动窗口吐字样本（用于实时 `~tok/s` 速度显示）。 */
   streamSamples: StreamSample[];
+  /** 跨页切分在请求与裁决之间时暂存的孤立审批/提问终态，等待向上翻页缝合。 */
+  orphanDecisions?: Record<string, OrphanDecision>;
 }
 
 export interface SwitchNoteMeta {

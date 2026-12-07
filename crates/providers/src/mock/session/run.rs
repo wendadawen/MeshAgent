@@ -12,6 +12,25 @@ pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Out
     if ctrl.cancel.load(Ordering::SeqCst) {
         return Outcome::Interrupted;
     }
+    if text.contains("[mcps]") {
+        let names = shared
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let marker = marker(shared).await;
+        return if send(
+            shared,
+            DriverEvent::TextDelta {
+                text: format!("{marker}mcps={names}"),
+            },
+        ) {
+            Outcome::Done(None)
+        } else {
+            Outcome::Closed
+        };
+    }
     if text.contains("[slow]") {
         return slow_turn(shared, ctrl, text).await;
     }
@@ -19,7 +38,7 @@ pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Out
         return question_turn(shared, ctrl).await;
     }
     let permission = *shared.permission.lock().await;
-    if text.contains("[need_approval]")
+    if text.contains("[need_approval")
         || (permission == PermissionMode::Ask && text.contains("[tool]"))
     {
         return approval_turn(shared, ctrl, text).await;
@@ -96,9 +115,10 @@ async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome 
     let approval_id = format!("appr-{}", uuid::Uuid::new_v4());
     let summary = summarize(text);
     *shared.approval.lock().await = Some((approval_id.clone(), tx));
+    let tool_name = extract_approval_tool_name(text).unwrap_or_else(|| "shell".into());
     let requested = DriverEvent::ApprovalRequested {
         approval_id,
-        tool_name: "shell".into(),
+        tool_name,
         summary: summary.clone(),
         detail: Some(text.to_string()),
     };
@@ -289,4 +309,12 @@ async fn until_cancelled(ctrl: &TurnCtrl) {
         }
         notified.await;
     }
+}
+
+fn extract_approval_tool_name(text: &str) -> Option<String> {
+    let prefix = "[need_approval:";
+    let start = text.find(prefix)? + prefix.len();
+    let end = text[start..].find(']')?;
+    let name = text[start..start + end].trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }

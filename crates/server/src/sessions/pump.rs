@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ApprovalRequest, ErrorCode, ErrorPayload, Event, QuestionOption, QuestionRequest,
-    SessionStatus, TurnUsage,
+    ApprovalRequest, ErrorCode, ErrorPayload, Event, PermissionMode, QuestionOption,
+    QuestionRequest, SessionStatus, TurnUsage,
 };
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
-use crate::sessions::turn::begin_turn;
+use crate::sessions::turn::{begin_system_turn, begin_turn};
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
 const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(20);
@@ -302,8 +302,17 @@ async fn on_approval(
     summary: String,
     detail: Option<String>,
 ) -> Result<(), SessionError> {
-    // 内置总控 MCP 工具（`mesh_team_*`）由 Hub 自身掌控权限与配额，直接自动放行以免打扰用户。
-    if tool_name.contains("mesh_team") {
+    // 仅由装配层注入的精确白名单校验器决定是否免审放行内置总控工具，禁止子串模糊匹配与跨层硬编码。
+    let auto_allow = {
+        let checker = engine.auto_approve_tool.read().await.clone();
+        if let Some(check) = checker {
+            let session = live.inner.lock().await.session.clone();
+            check(&session, &tool_name)
+        } else {
+            false
+        }
+    };
+    if auto_allow {
         let driver = live.inner.lock().await.driver.clone();
         if let Some(driver) = driver {
             let _ = driver
@@ -312,9 +321,12 @@ async fn on_approval(
         }
         return Ok(());
     }
+    let has_team_router = engine.extra_mcps.read().await.is_some();
     let (session, request) = {
         let mut state = live.inner.lock().await;
-        let awaiting_parent = state.session.parent_id.is_some();
+        let awaiting_parent = has_team_router
+            && state.session.parent_id.is_some()
+            && state.session.permission == PermissionMode::Ask;
         let request = ApprovalRequest {
             id: approval_id,
             session_id: state.session.id.clone(),
@@ -348,9 +360,12 @@ async fn on_question(
     prompt: String,
     options: Vec<QuestionOption>,
 ) -> Result<(), SessionError> {
+    let has_team_router = engine.extra_mcps.read().await.is_some();
     let (session, request) = {
         let mut state = live.inner.lock().await;
-        let awaiting_parent = state.session.parent_id.is_some();
+        let awaiting_parent = has_team_router
+            && state.session.parent_id.is_some()
+            && state.session.permission == PermissionMode::Ask;
         let request = QuestionRequest {
             id: question_id,
             session_id: state.session.id.clone(),
@@ -414,12 +429,14 @@ async fn on_turn_finished(
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
-    let (finished, should_drain, should_detach) = {
+    let (finished, drain_system, should_drain_user, should_detach) = {
         let mut state = live.inner.lock().await;
         let finished = state.finish_turn_state(ok, interrupted);
         let should_detach = state.session.archived;
-        let should_drain = !finished.hold_queue && !should_detach && !state.queue.is_empty();
-        (finished, should_drain, should_detach)
+        let drain_system = !should_detach && !state.system_queue.is_empty();
+        let should_drain_user =
+            !drain_system && !finished.hold_queue && !should_detach && !state.queue.is_empty();
+        (finished, drain_system, should_drain_user, should_detach)
     };
     engine::persist(engine, &finished.session).await?;
     let session_id = finished.session.id.clone();
@@ -447,7 +464,15 @@ async fn on_turn_finished(
         live.detach_if_idle_locked(engine, None).await;
         return Ok(());
     }
-    if should_drain {
+    if drain_system {
+        live.ensure_driver(engine).await?;
+        let sys_text = live.inner.lock().await.system_queue.pop_front();
+        if let Some(text) = sys_text {
+            begin_system_turn(engine, live, &text).await?;
+        }
+        return Ok(());
+    }
+    if should_drain_user {
         // 先确保驱动就绪（尤其是失败交接停掉旧驱动后需重建），再出队避免拉起失败丢失排队消息。
         live.ensure_driver(engine).await?;
         let next = {

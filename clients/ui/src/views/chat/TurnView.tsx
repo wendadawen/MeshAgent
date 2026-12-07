@@ -9,6 +9,7 @@ import { answer, decide } from "../../state/actions";
 import { openExternalUrl } from "../../state/connection";
 import { toolDuration } from "../../state/format";
 import type { Part, ToolPart, TurnEntry } from "../../state/types";
+import { useMesh } from "../../state/store";
 import { writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { TurnFooter } from "./TurnFooter";
@@ -56,6 +57,9 @@ export const TurnView = memo(function TurnView(props: {
   isLast: boolean;
 }) {
   const { turn } = props;
+  const isChild = useMesh((s) =>
+    Boolean(s.sessions.find((x) => x.id === props.sessionId)?.parent_id),
+  );
   const live = turn.state === "live";
   const blocks = groupParts(turn.parts);
   return (
@@ -93,6 +97,7 @@ export const TurnView = memo(function TurnView(props: {
           <PartView
             key={block.part.id}
             sessionId={props.sessionId}
+            isChild={isChild}
             part={block.part}
             live={live && block.isTail}
           />
@@ -103,8 +108,8 @@ export const TurnView = memo(function TurnView(props: {
   );
 });
 
-function PartView(props: { sessionId: string; part: Part; live: boolean }) {
-  const { part, sessionId } = props;
+function PartView(props: { sessionId: string; isChild: boolean; part: Part; live: boolean }) {
+  const { part, sessionId, isChild } = props;
   switch (part.kind) {
     case "think":
       return <Thinking text={part.text} live={props.live} />;
@@ -128,6 +133,7 @@ function PartView(props: { sessionId: string; part: Part; live: boolean }) {
           reason={part.reason}
           decision={part.decision}
           by={part.by}
+          isChild={isChild}
           awaitingParent={part.awaitingParent}
           cancelled={part.cancelled}
           onDecide={(d) => void decide(sessionId, part.id, d)}
@@ -140,6 +146,7 @@ function PartView(props: { sessionId: string; part: Part; live: boolean }) {
           options={part.options}
           answer={part.answer}
           by={part.by}
+          isChild={isChild}
           awaitingParent={part.awaitingParent}
           cancelled={part.cancelled}
           onAnswer={(text) => void answer(sessionId, part.id, text)}

@@ -143,7 +143,7 @@ async fn wait_shutdown_signal() {
 
 async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
     let mut addr = String::new();
-    let mut session_id = String::new();
+    let mut token_file = String::new();
     let mut idx = 0;
     while idx < raw.len() {
         match raw[idx].as_str() {
@@ -151,16 +151,27 @@ async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
                 addr = raw[idx + 1].clone();
                 idx += 2;
             }
-            "--session" if idx + 1 < raw.len() => {
-                session_id = raw[idx + 1].clone();
+            "--token-file" if idx + 1 < raw.len() => {
+                token_file = raw[idx + 1].clone();
                 idx += 2;
             }
             _ => idx += 1,
         }
     }
-    let token = std::env::var("MESHAGENT_TEAM_TOKEN").unwrap_or_default();
-    if addr.is_empty() || session_id.is_empty() || token.is_empty() {
-        return Err("缺少 --addr / --session 参数或 MESHAGENT_TEAM_TOKEN 环境变量".into());
+    let token = if !token_file.is_empty() {
+        tokio::fs::read_to_string(&token_file)
+            .await
+            .map_err(|err| format!("读取总控令牌文件失败: {err}"))?
+            .trim()
+            .to_owned()
+    } else {
+        std::env::var("MESHAGENT_TEAM_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    if addr.is_empty() || token.is_empty() {
+        return Err("缺少 --addr 参数或 --token-file / MESHAGENT_TEAM_TOKEN 凭据".into());
     }
-    mesh_server::team::mcp_bridge::run_mcp_bridge(&addr, &session_id, &token).await
+    mesh_server::run_mcp_bridge(&addr, &token).await
 }

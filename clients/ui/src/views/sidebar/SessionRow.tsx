@@ -7,19 +7,18 @@ import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
 import styles from "./Sidebar.module.css";
 
+/** 左侧状态点仅反映会话对话状态，不再混入后台热进程存活呼吸灯以免产生“仍在运行”的误解。 */
 export function toneOf(session: Session, unread: boolean): DotTone {
   switch (session.status) {
     case "running":
       return "running";
     case "waiting_approval":
       return "waiting";
-    case "queued":
-      return "queued";
     case "error":
       return "error";
     default:
       if (unread && !session.archived) return "unread";
-      return session.process_alive ? "online" : "idle";
+      return "idle";
   }
 }
 
@@ -76,7 +75,19 @@ export function SessionRow(props: {
               {kids.total}
             </span>
           ) : null}
-          <VendorMark kind={session.provider} title={VENDOR_NAME[session.provider]} />
+          <span
+            className={styles.vendorWrap}
+            title={
+              session.process_alive
+                ? `${VENDOR_NAME[session.provider]}（后台进程常驻中）`
+                : VENDOR_NAME[session.provider]
+            }
+          >
+            <VendorMark kind={session.provider} />
+            {session.process_alive ? (
+              <span className={styles.aliveBadge} aria-label="后台进程常驻中" />
+            ) : null}
+          </span>
           {time}
         </span>
       </button>
