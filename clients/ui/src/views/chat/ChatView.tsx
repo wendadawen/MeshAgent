@@ -1,9 +1,9 @@
 // 对话页：顶栏 + 消息流 + 底部悬浮输入舱；不在底部时显示「回到底部 / 新消息」胶囊。
 
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { ensureLoaded } from "../../state/actions";
+import { ensureLoaded, loadEarlier } from "../../state/actions";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -72,7 +72,16 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
 function ChatScroll(props: { session: Session }) {
   const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
   const lastSeq = useMesh((s) => s.timelines[props.session.id]?.lastSeq ?? 0);
-  const { scroll, flow, dock, away, fresh, onScroll, jump } = useChatScroll(firstSeq, lastSeq);
+  const hasMore = useMesh((s) => s.timelines[props.session.id]?.hasMore ?? false);
+  const loadingMore = useMesh((s) => s.timelines[props.session.id]?.loadingMore ?? false);
+  const onLoadEarlier = useCallback(() => {
+    void loadEarlier(props.session.id);
+  }, [props.session.id]);
+  const { scroll, flow, dock, away, fresh, onScroll, jump } = useChatScroll(firstSeq, lastSeq, {
+    hasMore,
+    loadingMore,
+    onLoadEarlier,
+  });
 
   return (
     <div className={styles.scroll} ref={scroll} onScroll={onScroll}>
