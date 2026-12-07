@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{Command, PairingPayload, Reply};
-use mesh_transport::{Transport, decode_public_key, lan_url};
+use mesh_transport::{MeshTransport, Transport, decode_public_key, lan_url};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::conn::pair::redeem_pairing_once;
 use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, spawn_conn};
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent};
 
@@ -45,6 +46,11 @@ impl HubPool {
         Self::with_profile(transport, ConnectionProfile::Desktop)
     }
 
+    /// 按客户端运行形态创建使用默认 `MeshTransport` 的连接池（屏蔽桌面/移动壳对 `mesh-transport` 的直接依赖）。
+    pub fn default_client(profile: ConnectionProfile) -> Self {
+        Self::with_profile(Arc::new(MeshTransport::client()), profile)
+    }
+
     /// 按客户端运行形态（桌面端/移动端）构造连接池。
     pub fn with_profile(transport: Arc<dyn Transport>, profile: ConnectionProfile) -> Self {
         Self::with_timing(transport, ConnTiming::for_profile(profile))
@@ -77,11 +83,6 @@ impl HubPool {
             ));
         }
         let pub_key = payload.hub_pub_key.trim().to_owned();
-        if pub_key.is_empty() {
-            return Err(ConnectorError::InvalidPairingCode(
-                "配对码缺少 Hub 公钥指纹，请重新生成".into(),
-            ));
-        }
         decode_public_key(&pub_key).map_err(|err| {
             ConnectorError::InvalidPairingCode(format!("配对码中的 Hub 公钥无效: {err}"))
         })?;
@@ -95,34 +96,26 @@ impl HubPool {
             lan_first: true,
             use_relay: true,
         };
-        let probe_id = format!("pairing:{}", hub.hub_id);
-        self.connect_slot(probe_id.clone(), hub.clone()).await;
-        let redeem = Command::RedeemPairingCode {
-            code: code.to_owned(),
-            link_name: link_name.to_owned(),
-        };
-        let reply = self.send_command(&probe_id, redeem).await;
-        self.stop_hub(&probe_id).await;
-        match reply {
-            Ok(Reply::Paired { token, .. }) => {
-                hub.token = Some(token);
-                Ok(hub)
-            }
-            Ok(other) => Err(ConnectorError::Transport(format!(
-                "配对返回了意外结果: {other:?}"
-            ))),
-            Err(ConnectorError::Disconnected(_) | ConnectorError::Timeout(_)) => {
+        let token = redeem_pairing_once(
+            Arc::clone(&self.transport),
+            &hub,
+            code,
+            link_name,
+            self.timing.handshake_timeout,
+        )
+        .await
+        .map_err(|err| match err {
+            ConnectorError::Disconnected(_) | ConnectorError::Timeout(_) => {
                 let mut targets = hub.lan_urls.clone();
                 if let Some(r) = &hub.relay_url {
                     targets.push(r.clone());
                 }
-                Err(ConnectorError::Transport(format!(
-                    "无法连接 {}",
-                    targets.join("、")
-                )))
+                ConnectorError::Transport(format!("无法连接 {}", targets.join("、")))
             }
-            Err(err) => Err(err),
-        }
+            other => other,
+        })?;
+        hub.token = Some(token);
+        Ok(hub)
     }
 
     async fn connect_slot(&self, slot_id: String, config: HubConfig) {
@@ -187,6 +180,7 @@ impl HubPool {
     async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
         if clear_cursor {
             lock(&self.cursors).remove(hub_id);
+            lock(&self.active_gens).remove(hub_id);
         }
         let slot = {
             let mut hubs = lock(&self.hubs);

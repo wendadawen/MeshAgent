@@ -1,5 +1,6 @@
 //! 单条 Hub 长连接：局域网优先、强心跳、退避重连与 `since_seq` 续传。
 
+pub(crate) mod pair;
 mod session;
 
 use std::collections::HashMap;
@@ -14,9 +15,9 @@ use tokio::task::JoinHandle;
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
 /// 默认桌面端心跳发送间隔。超过超时仍无下行帧则视为假死。
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// 默认单次 RPC 请求超时时间。
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 客户端运行形态预设：将桌面端与移动端的心跳/超时策略收敛为单一抽象，避免向外暴露零散时序参数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,7 +61,7 @@ impl Default for ConnTiming {
             heartbeat_timeout: HEARTBEAT_INTERVAL,
             request_timeout: REQUEST_TIMEOUT,
             handshake_timeout: Duration::from_secs(10),
-            connect_wait: Duration::from_secs(5),
+            connect_wait: Duration::from_secs(14),
             backoff_initial: Duration::from_millis(200),
             backoff_max: Duration::from_secs(5),
         }
