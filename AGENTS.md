@@ -18,9 +18,10 @@
   - `crates/transport`：仅依赖 `protocol`。
   - `crates/providers`：仅依赖 `protocol`。
   - `crates/connector`：仅依赖 `protocol`、`transport`。
+  - `crates/updater`：零内部依赖，桌面端与移动端共用的更新镜像路由、minisign 验签与安全下载引擎。
   - `crates/server`：依赖 `protocol`、`transport`、`providers`。
     - 内部严格三层单向：`[storage, workspace]`（互不依赖）→ `sessions` → `[team, gateway]`（互不依赖）。
-  - `clients/desktop`、`clients/mobile`：仅依赖 `protocol`、`connector`（严禁触碰 `server` 内部实现）。
+  - `clients/desktop`、`clients/mobile`：仅依赖 `protocol`、`connector`、`updater`（严禁触碰 `transport` 或 `server` 内部实现）。
 - **前端 `clients/ui` 四层单向解耦**：
   - `protocol/generated` → `bridge/interface.ts` → `state` → `components` / `views`。
   - `components` 为纯展示组件（仅收 props，禁止引用 `state` 或 `bridge`）。
