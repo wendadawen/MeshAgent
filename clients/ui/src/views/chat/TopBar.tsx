@@ -6,11 +6,20 @@ import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { rename } from "../../state/actions";
-import { limit, sessionDir, tailPath, titleOf, tokens } from "../../state/format";
+import {
+  formatResetIn,
+  limit,
+  sessionDir,
+  tailPath,
+  titleOf,
+  tokens,
+  VENDOR_NAME,
+} from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
-import { useDismiss } from "../hooks";
+import { useDismiss, useNow } from "../hooks";
+import { primaryQuotaRemaining, QuotaPopover } from "./QuotaPopover";
 import { SessionInfo } from "./SessionInfo";
 import styles from "./TopBar.module.css";
 
@@ -34,15 +43,33 @@ export function TopBar(props: {
 }) {
   const { session } = props;
   const [infoOpen, setInfoOpen] = useState(false);
+  const [quotaOpen, setQuotaOpen] = useState(false);
   const infoRef = useRef<HTMLDivElement>(null);
+  const quotaRef = useRef<HTMLDivElement>(null);
   const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
+  const quotas = useMesh((s) => s.quotas);
   const closeInfo = useCallback(() => setInfoOpen(false), []);
+  const closeQuota = useCallback(() => setQuotaOpen(false), []);
   useDismiss(infoRef, infoOpen, closeInfo);
+  useDismiss(quotaRef, quotaOpen, closeQuota);
+  const now = useNow(60_000);
   const dataDir = useMesh((s) =>
     s.connection.state === "connected" ? s.connection.server.data_dir : null,
   );
   const dir = sessionDir(session, dataDir);
   const pct = contextPercent(session);
+  const quota = primaryQuotaRemaining(quotas, session.provider);
+  const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : "";
+  const quotaTitle = quota
+    ? `${VENDOR_NAME[session.provider]} · ${quota.label} 剩余 ${quota.remaining}%${quotaReset ? `（${quotaReset}）` : ""}`
+    : `${VENDOR_NAME[session.provider]} 实时额度（点击查看全部厂商）`;
+  const quotaTone = quota
+    ? quota.remaining <= 5
+      ? styles.quotaZero
+      : quota.remaining <= 20
+        ? styles.quotaLow
+        : ""
+    : "";
 
   return (
     <header className={styles.top}>
@@ -73,12 +100,52 @@ export function TopBar(props: {
         </button>
       </div>
 
+      <div className={styles.anchor} ref={quotaRef}>
+        <button
+          type="button"
+          className={[styles.ctx, quotaTone, quotaOpen ? styles.ctxOn : ""]
+            .filter(Boolean)
+            .join(" ")}
+          title={quotaTitle}
+          onClick={() => {
+            setInfoOpen(false);
+            setQuotaOpen((v) => !v);
+          }}
+        >
+          {quota ? (
+            <>
+              <span className={styles.ctxBar}>
+                <ProgressBar
+                  percent={Math.max(0, 100 - quota.remaining)}
+                  variant="thin"
+                  warnAt={80}
+                />
+              </span>
+              <span>{quota.remaining}%</span>
+            </>
+          ) : (
+            <>
+              <Icon name="chart" size={13} />
+              <span className={styles.quotaLabel}>额度</span>
+            </>
+          )}
+        </button>
+        {quotaOpen ? (
+          <Popover placement="below-end">
+            <QuotaPopover currentProvider={session.provider} onClose={closeQuota} />
+          </Popover>
+        ) : null}
+      </div>
+
       <div className={styles.anchor} ref={infoRef}>
         <button
           type="button"
           className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
           title="会话信息"
-          onClick={() => setInfoOpen((v) => !v)}
+          onClick={() => {
+            setQuotaOpen(false);
+            setInfoOpen((v) => !v);
+          }}
         >
           {pct === null ? null : (
             <span className={styles.ctxBar}>

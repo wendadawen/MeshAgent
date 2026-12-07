@@ -1,0 +1,134 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 320px;
+  padding: 10px 12px 8px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.headTitle {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--color-text-2);
+}
+
+.empty {
+  padding: 16px 4px;
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+  text-align: center;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+}
+
+.itemCur {
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}
+
+.itemHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vendor {
+  font-size: var(--fs-sm);
+  font-weight: 560;
+  color: var(--color-text);
+}
+
+.buckets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bucket {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bucketRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-xs);
+}
+
+.bucketLabel {
+  color: var(--color-text-2);
+}
+
+.bucketMeta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.pct {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.pctLow {
+  font-weight: 600;
+  color: var(--color-warn);
+}
+
+.pctZero {
+  font-weight: 600;
+  color: var(--color-err);
+}
+
+.reset {
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
+.fallback {
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 6px 4px;
+  border-top: 1px solid var(--color-line);
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .foot:hover {
+    color: var(--color-text);
+  }
+}

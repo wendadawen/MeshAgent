@@ -102,6 +102,16 @@
   display: flex;
 }
 
+.quotaLow {
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
+}
+
+.quotaZero {
+  background: var(--color-err-soft);
+  color: var(--color-err);
+}
+
 .info {
   width: 340px;
   padding: 9px 13px 13px;
@@ -203,7 +213,8 @@
 
 @media (max-width: 959px) {
   .path,
-  .ctxBar {
+  .ctxBar,
+  .quotaLabel {
     display: none;
   }
 }

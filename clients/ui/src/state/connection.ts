@@ -7,7 +7,7 @@ import type {
   HubEntry,
   HubNetworkPatch,
 } from "../bridge/interface";
-import type { Command, EventEnvelope, HubScope, Reply } from "../protocol";
+import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { dispatchBack } from "./back";
 import { fail, reportError } from "./errors";
 import { announceAlerts } from "./notify";
@@ -152,11 +152,18 @@ export function startConnection(b: ClientBridge): () => void {
         const batch = pending.splice(0);
         if (!isHubEpoch(epoch)) return;
         const scopes = new Set<HubScope>();
+        const finishedProviders = new Set<ProviderKind>();
         for (const env of batch) {
           if (env.event.type === "hub_invalidated") scopes.add(env.event.scope);
+          if (env.event.type === "turn_finished" && env.event.ok && env.event.provider) {
+            finishedProviders.add(env.event.provider);
+          }
         }
         announceAlerts(bridge, ingest(batch));
         if (scopes.size > 0) void syncHubScopes(scopes, epoch);
+        for (const provider of finishedProviders) {
+          void probeQuotasSilent(epoch, provider);
+        }
       }, BATCH_MS);
     }
   });
@@ -234,7 +241,6 @@ function clearHubState() {
     processes: [],
     sessions: [],
     activeId: null,
-    unread: {},
     queues: {},
     runStartedAt: {},
     timelines: {},
@@ -385,7 +391,6 @@ function onConnection(next: HubConnectionState) {
     useMesh.setState({
       timelines: {},
       queues: {},
-      unread: {},
       runStartedAt: {},
       lastSeq: next.latestSeq,
     });
@@ -531,6 +536,39 @@ async function refreshHub() {
   if (!isHubEpoch(epoch)) return;
   const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);
+  // 后台静默预热全厂商额度，不阻塞首屏且失败不打扰用户，确保对话顶栏胶囊立即可见。
+  void probeQuotasSilent(epoch);
+}
+
+const QUOTA_THROTTLE_MS = 120_000;
+const lastQuotaProbe = new Map<string, number>();
+
+async function probeQuotasSilent(epoch: number, provider?: ProviderKind) {
+  const key = `${epoch}:${provider ?? "all"}`;
+  const now = Date.now();
+  if (now - (lastQuotaProbe.get(key) ?? 0) < QUOTA_THROTTLE_MS) return;
+  lastQuotaProbe.set(key, now);
+  try {
+    const reply = await invoke({
+      type: "probe_provider_quotas",
+      provider: provider ?? null,
+    });
+    if (!isHubEpoch(epoch) || reply.type !== "quotas") return;
+    if (provider) {
+      useMesh.setState((s) => {
+        const next = new Map(reply.quotas.map((q) => [q.provider, q]));
+        const merged = s.quotas.map((q) => next.get(q.provider) ?? q);
+        for (const q of reply.quotas) {
+          if (!merged.some((x) => x.provider === q.provider)) merged.push(q);
+        }
+        return { quotas: merged };
+      });
+    } else {
+      useMesh.setState({ quotas: reply.quotas });
+    }
+  } catch {
+    // 后台预拉额度失败静默忽略，用户点击弹层刷新时仍可显式报错。
+  }
 }
 
 // 连接模块持有通信桥单例，热更新替换会清空通信桥导致界面卡在假离线，开发模式下直接整页刷新。

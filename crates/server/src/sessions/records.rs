@@ -95,6 +95,7 @@ impl SessionManager {
             roster_row_id: None,
             roster,
             archived: false,
+            unread: false,
             pinned_at: None,
             context_used: None,
             context_limit: 0,
@@ -305,6 +306,7 @@ impl SessionManager {
                     session.archived = archived;
                     if archived {
                         session.pinned_at = None;
+                        session.unread = false;
                     }
                 })
                 .await;
@@ -315,6 +317,7 @@ impl SessionManager {
             state.session.archived = archived;
             if archived {
                 state.session.pinned_at = None;
+                state.session.unread = false;
             }
             state.session.updated_at = now_ms();
             state.session.clone()
@@ -374,6 +377,31 @@ impl SessionManager {
             engine::publish_session(&self.engine, &session).await?;
             session
         };
+        Ok(session)
+    }
+
+    /// 将会话标记为已读（幂等，且不改 `updated_at`），跨端同步消除未读状态。
+    pub async fn mark_session_read(&self, session_id: &str) -> Result<Session, SessionError> {
+        let live = self.lives.lock().await.get(session_id).cloned();
+        let (session, changed) = if let Some(live) = live {
+            let _action = live.action.lock().await;
+            let (session, changed) = {
+                let mut state = live.inner.lock().await;
+                let changed = state.session.unread;
+                state.session.unread = false;
+                (state.session.clone(), changed)
+            };
+            (session, changed)
+        } else {
+            let mut session = self.stored_session(session_id).await?;
+            let changed = session.unread;
+            session.unread = false;
+            (session, changed)
+        };
+        if changed {
+            engine::persist(&self.engine, &session).await?;
+            engine::publish_session(&self.engine, &session).await?;
+        }
         Ok(session)
     }
 

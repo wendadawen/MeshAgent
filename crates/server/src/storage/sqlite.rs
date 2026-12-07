@@ -90,6 +90,12 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        if !cols.iter().any(|c| c.1 == "unread") {
+            sqlx::query("ALTER TABLE sessions ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
+                .execute(&pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
         Ok(Self { pool })
     }
 }
@@ -140,6 +146,7 @@ impl Store for SqliteStore {
         let permission = enum_token(&session.permission)?;
         let status = enum_token(&session.status)?;
         let archived: i64 = if session.archived { 1 } else { 0 };
+        let unread: i64 = if session.unread { 1 } else { 0 };
         let fast: i64 = if session.fast { 1 } else { 0 };
         let thinking: i64 = if session.thinking { 1 } else { 0 };
         let cwd = session.cwd.as_deref().unwrap_or("");
@@ -165,6 +172,7 @@ impl Store for SqliteStore {
             .bind(&session.roster_row_id)
             .bind(roster_json)
             .bind(archived)
+            .bind(unread)
             .bind(session.pinned_at)
             .bind(opt_i64(session.context_used, "context_used")?)
             .bind(as_i64(session.context_limit, "context_limit")?)

@@ -200,6 +200,7 @@ impl SessionManager {
             roster_row_id: Some(params.roster_row_id),
             roster: SessionRoster::default(),
             archived: false,
+            unread: false,
             pinned_at: None,
             context_used: None,
             context_limit: 0,
@@ -449,6 +450,7 @@ impl SessionManager {
             state.pending_questions.clear();
             state.hold_queue = false;
             state.session.archived = true;
+            state.session.unread = false;
             state.session.pinned_at = None;
             state.session.status = SessionStatus::Idle;
             state.session.process_alive = false;

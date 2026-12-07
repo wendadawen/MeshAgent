@@ -168,6 +168,9 @@ pub struct Session {
     #[serde(default)]
     pub roster: SessionRoster,
     pub archived: bool,
+    /// 会话最新完成回复是否尚未被任意已连接端阅读（在 Hub 持久化并实时同步）。
+    #[serde(default)]
+    pub unread: bool,
     /// 会话置顶时间戳（毫秒）；非空表示已置顶，并按此值倒序排列实现跨端同步置顶。
     #[serde(default)]
     #[ts(type = "number | null")]

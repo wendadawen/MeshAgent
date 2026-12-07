@@ -463,6 +463,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::RenameSession { .. }
         | Command::ArchiveSession { .. }
         | Command::PinSession { .. }
+        | Command::MarkSessionRead { .. }
         | Command::CompactSession { .. }
         | Command::ClearSession { .. }
         | Command::ListProcesses

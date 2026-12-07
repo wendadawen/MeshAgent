@@ -215,13 +215,20 @@
   white-space: nowrap;
 }
 
-.groupAdd {
+.groupActs {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.groupAct {
   opacity: 0;
   transition: opacity 0.12s;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .group:hover .groupAdd {
+  .group:hover .groupAct {
     opacity: 1;
   }
 }
@@ -496,7 +503,7 @@
     display: inline-flex;
   }
 
-  .groupAdd {
+  .groupAct {
     opacity: 1;
   }
 }

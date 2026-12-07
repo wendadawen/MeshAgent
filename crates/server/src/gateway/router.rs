@@ -409,6 +409,12 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
+        Command::MarkSessionRead { session_id } => {
+            match state.sessions.mark_session_read(&session_id).await {
+                Ok(session) => ok(Reply::Session(Box::new(session))),
+                Err(error) => fail(error),
+            }
+        }
         Command::CompactSession { session_id } => {
             match state.sessions.compact_session(&session_id).await {
                 Ok(()) => ok(Reply::Ok),

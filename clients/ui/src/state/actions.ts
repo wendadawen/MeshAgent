@@ -74,11 +74,37 @@ function isBusy(sessionId: string): boolean {
   return isStatusBusy(useMesh.getState().sessions.find((s) => s.id === sessionId)?.status);
 }
 
+const markingRead = new Set<string>();
+
+/** 标记会话已读并实时同步到 Hub（乐观消除本地未读态，并广播至其余已连接端）。 */
+export async function markSessionRead(sessionId: string) {
+  const s = useMesh.getState();
+  const target = s.sessions.find((x) => x.id === sessionId);
+  if (!target?.unread || markingRead.has(sessionId)) return;
+  markingRead.add(sessionId);
+  const epoch = currentHubEpoch();
+  useMesh.setState((cur) => ({
+    sessions: cur.sessions.map((x) => (x.id === sessionId ? { ...x, unread: false } : x)),
+  }));
+  try {
+    if (useMesh.getState().connection.state === "connected") {
+      await invoke({ type: "mark_session_read", session_id: sessionId });
+    }
+  } catch {
+    // 断线或只读端静默忽略，重连后会以 Hub 最新状态为准
+    if (isHubEpoch(epoch)) {
+      useMesh.setState((cur) => ({
+        sessions: cur.sessions.map((x) => (x.id === sessionId ? { ...x, unread: true } : x)),
+      }));
+    }
+  } finally {
+    markingRead.delete(sessionId);
+  }
+}
+
 export function selectSession(sessionId: string) {
-  useMesh.setState((s) => {
-    const { [sessionId]: _read, ...unread } = s.unread;
-    return { activeId: sessionId, mode: "chat", narrowView: "chat", unread };
-  });
+  useMesh.setState({ activeId: sessionId, mode: "chat", narrowView: "chat" });
+  void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
 }
 
