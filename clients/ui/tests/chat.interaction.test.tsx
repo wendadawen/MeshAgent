@@ -1,8 +1,9 @@
 // 核心多步交互回归测试：切会话 DOM 唯一性、窄屏列表高亮边界、输入框厂商色标识。
 
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Markdown } from "../src/components/Markdown";
+import { ToolGroup } from "../src/components/ToolCard";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Session } from "../src/state/types";
@@ -192,6 +193,34 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(view.container.textContent).toContain("剩余 $4.84 / $20.00");
     expect(view.container.textContent).toContain("$1.25");
     expect(view.container.textContent).toContain("后重置");
+    view.unmount();
+  });
+
+  it("工具调用组即使包含失败项也默认收起，点击后再展开", () => {
+    const view = render(
+      <ToolGroup
+        live={false}
+        totalDuration="0.6s"
+        items={[
+          { id: "t1", name: "read", input: "Read a.ts", output: "ok", ok: true, duration: "0.1s" },
+          {
+            id: "t2",
+            name: "read",
+            input: "Read missing.ts",
+            output: "ENOENT",
+            ok: false,
+            duration: "0.2s",
+          },
+        ]}
+      />,
+    );
+    const head = view.container.querySelector("button");
+    expect(head?.getAttribute("aria-expanded")).toBe("false");
+    expect(view.container.textContent).toContain("已执行 2 项（1 项失败）");
+    expect(view.container.textContent).not.toContain("missing.ts");
+    if (head) fireEvent.click(head);
+    expect(head?.getAttribute("aria-expanded")).toBe("true");
+    expect(view.container.textContent).toContain("missing.ts");
     view.unmount();
   });
 });
