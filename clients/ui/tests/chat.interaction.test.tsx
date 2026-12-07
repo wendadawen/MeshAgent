@@ -2,6 +2,7 @@
 
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Markdown } from "../src/components/Markdown";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Session } from "../src/state/types";
@@ -80,5 +81,15 @@ describe("ChatView & Sidebar core interactions", () => {
 
     const wideView = render(<SessionList query="" narrow={false} />);
     expect(wideView.container.querySelectorAll('[class*="rowOn"]')).toHaveLength(1);
+  });
+
+  it("Markdown 不把代码模板与金额里的 $ 误判为报错红字公式，且保留合法数学公式", () => {
+    const sample =
+      "代码 top-${session.id} 和 scroll-${session.id}，以及 $10 到 $20，时间复杂度 $O(n \\log n)$。";
+    const { container } = render(<Markdown text={sample} />);
+    expect(container.querySelector(".katex-error")).toBeNull();
+    expect(container.textContent).toContain("top-${session.id}");
+    expect(container.textContent).toContain("$10 到 $20");
+    expect(container.querySelector(".katex")).not.toBeNull();
   });
 });
