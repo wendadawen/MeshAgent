@@ -4,7 +4,7 @@ mod common;
 
 use common::{EVENT_TIMEOUT, Running, TempDir, connect, send_text, wait_for_event};
 use mesh_connector::HubConnector;
-use mesh_protocol::{Command, Event, ProviderKind, QuotaSource, Reply};
+use mesh_protocol::{Command, Event, ProviderKind, QuotaSource, QuotaWindow, Reply};
 
 #[tokio::test]
 async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
@@ -111,7 +111,7 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
     let local_5h = qm
         .buckets
         .iter()
-        .find(|b| b.source == QuotaSource::LocalStats && b.label == "近 5 小时")
+        .find(|b| b.source == QuotaSource::LocalStats && b.window == Some(QuotaWindow::Hours5))
         .ok_or("未找到近 5 小时本地统计")?;
     assert_eq!(local_5h.turns, 2);
 

@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
-use crate::sessions::turn::{begin_turn, format_model_label, publish_session};
+use crate::sessions::turn::begin_turn;
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
 const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(20);
@@ -73,24 +73,34 @@ pub(super) async fn run_pump(
         tokio::select! {
             biased;
             _ = wait_deadline(batch.deadline) => {
-                flush_batch(&engine, &live, &mut batch).await;
+                if !flush_batch(&engine, &live, &mut batch, generation).await {
+                    return;
+                }
             }
             next = rx.recv() => {
                 let Some(event) = next else {
-                    flush_batch(&engine, &live, &mut batch).await;
+                    if !flush_batch(&engine, &live, &mut batch, generation).await {
+                        return;
+                    }
                     break;
                 };
                 if let Some((kind, text)) = as_delta(&event) {
-                    if batch.kind.is_some_and(|cur| cur != kind) {
-                        flush_batch(&engine, &live, &mut batch).await;
+                    if batch.kind.is_some_and(|cur| cur != kind)
+                        && !flush_batch(&engine, &live, &mut batch, generation).await
+                    {
+                        return;
                     }
                     batch.push(kind, text);
-                    if batch.buf.len() >= DELTA_FLUSH_BYTES {
-                        flush_batch(&engine, &live, &mut batch).await;
+                    if batch.buf.len() >= DELTA_FLUSH_BYTES
+                        && !flush_batch(&engine, &live, &mut batch, generation).await
+                    {
+                        return;
                     }
                     continue;
                 }
-                flush_batch(&engine, &live, &mut batch).await;
+                if !flush_batch(&engine, &live, &mut batch, generation).await {
+                    return;
+                }
                 let _action = live.action.lock().await;
                 if live.inner.lock().await.driver_gen != generation {
                     return;
@@ -122,20 +132,32 @@ async fn wait_deadline(deadline: Option<Instant>) {
     }
 }
 
-async fn flush_batch(engine: &Engine, live: &LiveSession, batch: &mut DeltaBatch) {
+/// 在持有 `live.action` 并核对 `driver_gen == generation` 下刷出流式增量，杜绝旧进程残留增量污染 `/clear` 或切换后的新会话。
+async fn flush_batch(
+    engine: &Engine,
+    live: &LiveSession,
+    batch: &mut DeltaBatch,
+    generation: u64,
+) -> bool {
     if batch.is_empty() {
-        return;
+        return true;
     }
-    if let Some(event) = batch.take_event()
-        && let Err(err) = relay(engine, live, event).await
-    {
+    let Some(event) = batch.take_event() else {
+        return true;
+    };
+    let _action = live.action.lock().await;
+    if live.inner.lock().await.driver_gen != generation {
+        return false;
+    }
+    if let Err(err) = relay(engine, live, event).await {
         tracing::warn!("刷新流式增量失败: {err}");
     }
+    true
 }
 
 async fn handle_event(
     engine: &Engine,
-    live: &LiveSession,
+    live: &Arc<LiveSession>,
     event: DriverEvent,
 ) -> Result<(), SessionError> {
     match event {
@@ -227,7 +249,7 @@ async fn on_process_state(
         }
         state.session.clone()
     };
-    publish_session(engine, &session).await
+    engine::publish_session(engine, &session).await
 }
 
 async fn apply_external_id(
@@ -242,7 +264,7 @@ async fn apply_external_id(
         state.session.clone()
     };
     engine::persist(engine, &session).await?;
-    publish_session(engine, &session).await
+    engine::publish_session(engine, &session).await
 }
 
 /// 底层 CLI 续聊失败并新建空白会话时，自动重建交接上下文供下一轮无损延续，杜绝静默失忆。
@@ -269,7 +291,7 @@ async fn on_session_reset(
         state.session.clone()
     };
     engine::persist(engine, &session).await?;
-    publish_session(engine, &session).await
+    engine::publish_session(engine, &session).await
 }
 
 async fn on_approval(
@@ -304,7 +326,7 @@ async fn on_approval(
         Event::ApprovalRequested { request },
     )
     .await?;
-    publish_session(engine, &session).await
+    engine::publish_session(engine, &session).await
 }
 
 async fn on_question(
@@ -337,7 +359,7 @@ async fn on_question(
         Event::QuestionRequested { request },
     )
     .await?;
-    publish_session(engine, &session).await
+    engine::publish_session(engine, &session).await
 }
 
 async fn on_context(
@@ -365,12 +387,12 @@ async fn on_context(
         },
     )
     .await?;
-    publish_session(engine, &session).await
+    engine::publish_session(engine, &session).await
 }
 
 async fn on_turn_finished(
     engine: &Engine,
-    live: &LiveSession,
+    live: &Arc<LiveSession>,
     ok: bool,
     interrupted: bool,
     error: Option<ErrorPayload>,
@@ -378,98 +400,52 @@ async fn on_turn_finished(
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
-    let (
-        session,
-        turn_id,
-        turn_model_label,
-        turn_provider,
-        duration_ms,
-        wait_ms,
-        next,
-        queue,
-        should_detach,
-        reset_failed_handoff_driver,
-    ) = {
+    let (finished, should_drain, should_detach) = {
         let mut state = live.inner.lock().await;
-        state.pending.clear();
-        state.pending_questions.clear();
-        let mut reset_failed_handoff_driver = false;
-        if ok {
-            state.in_flight_handoff = None;
-        } else if let Some(ctx) = state.in_flight_handoff.take() {
-            state.pending_handoff.get_or_insert(ctx);
-            // 若新会话已落盘 external_id 但首轮交接失败/被打断，必须重置 external_id 并停旧进程，避免重试时二次重复注入交接全文。
-            if state.session.external_id.is_some() {
-                state.session.external_id = None;
-                reset_failed_handoff_driver = true;
-            }
-        }
-        let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
-        let turn_model_label = state
-            .turn_model_label
-            .take()
-            .unwrap_or_else(|| format_model_label(&state.session));
-        let turn_provider = state.turn_provider.take().unwrap_or(state.session.provider);
-        let (duration_ms, wait_ms) = state.take_turn_timing();
-        let hold = state.hold_queue;
-        state.hold_queue = false;
-        state.session.status = if ok || interrupted {
-            SessionStatus::Idle
-        } else {
-            SessionStatus::Error
-        };
-        let now = now_ms();
-        state.session.updated_at = now;
-        state.mark_active(now);
-        let next = if hold || state.session.archived {
-            None
-        } else {
-            state.queue.pop_front().map(|item| (item.text, item.images))
-        };
-        let queue = queue_snapshot(&state.queue);
+        let finished = state.finish_turn_state(ok, interrupted);
         let should_detach = state.session.archived;
-        (
-            state.session.clone(),
-            turn_id,
-            turn_model_label,
-            turn_provider,
-            duration_ms,
-            wait_ms,
-            next,
-            queue,
-            should_detach,
-            reset_failed_handoff_driver,
-        )
+        let should_drain = !finished.hold_queue && !should_detach && !state.queue.is_empty();
+        (finished, should_drain, should_detach)
     };
-    engine::persist(engine, &session).await?;
-    let session_id = session.id.clone();
-    publish_session(engine, &session).await?;
+    engine::persist(engine, &finished.session).await?;
+    let session_id = finished.session.id.clone();
+    engine::publish_session(engine, &finished.session).await?;
     engine::publish(
         engine,
         Some(&session_id),
         Event::TurnFinished {
-            turn_id,
+            turn_id: finished.turn_id,
             ok,
             interrupted,
             error,
-            duration_ms,
-            wait_ms,
-            model: Some(turn_model_label),
-            provider: Some(turn_provider),
+            duration_ms: finished.duration_ms,
+            wait_ms: finished.wait_ms,
+            model: Some(finished.model_label),
+            provider: Some(finished.provider),
             usage,
         },
     )
     .await?;
-    if reset_failed_handoff_driver {
-        live.force_stop().await;
+    if finished.reset_failed_handoff_driver {
+        live.force_stop_and_emit(engine).await;
     }
     if should_detach {
         live.detach_if_idle_locked(engine, None).await;
         return Ok(());
     }
-    if let Some((text, images)) = next {
-        engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
-        begin_turn(engine, live, &text, images).await?;
+    if should_drain {
+        // 先确保驱动就绪（尤其是失败交接停掉旧驱动后需重建），再出队避免拉起失败丢失排队消息。
+        live.ensure_driver(engine).await?;
+        let next = {
+            let mut state = live.inner.lock().await;
+            let item = state.queue.pop_front();
+            let queue = queue_snapshot(&state.queue);
+            item.map(|msg| (msg.text, msg.images, queue))
+        };
+        if let Some((text, images, queue)) = next {
+            engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
+            begin_turn(engine, live, &text, images).await?;
+        }
     }
     Ok(())
 }
@@ -495,35 +471,27 @@ async fn on_driver_closed(
             state.session.updated_at = now_ms();
             (state.session.clone(), None)
         } else {
-            state.pending.clear();
-            state.pending_questions.clear();
-            if let Some(ctx) = state.in_flight_handoff.take() {
-                state.pending_handoff.get_or_insert(ctx);
-            }
-            let turn_id = state.turn_id.take().unwrap_or_else(|| "turn".to_owned());
-            let (duration_ms, wait_ms) = state.take_turn_timing();
-            state.session.status = SessionStatus::Error;
-            state.session.updated_at = now_ms();
-            (state.session.clone(), Some((turn_id, duration_ms, wait_ms)))
+            let finished = state.finish_turn_state(false, false);
+            (finished.session.clone(), Some(finished))
         }
     };
     let (session, active_turn) = outcome;
     engine::persist(engine, &session).await?;
-    publish_session(engine, &session).await?;
-    let Some((turn_id, duration_ms, wait_ms)) = active_turn else {
+    engine::publish_session(engine, &session).await?;
+    let Some(finished) = active_turn else {
         return Ok(());
     };
-    let finished = Event::TurnFinished {
-        turn_id,
+    let event = Event::TurnFinished {
+        turn_id: finished.turn_id,
         ok: false,
         interrupted: false,
         error: Some(ErrorCode::AgentExited.into()),
-        duration_ms,
-        wait_ms,
-        model: Some(format_model_label(&session)),
-        provider: Some(session.provider),
+        duration_ms: finished.duration_ms,
+        wait_ms: finished.wait_ms,
+        model: Some(finished.model_label),
+        provider: Some(finished.provider),
         usage: None,
     };
-    engine::publish(engine, Some(&session.id), finished).await?;
+    engine::publish(engine, Some(&session.id), event).await?;
     Ok(())
 }

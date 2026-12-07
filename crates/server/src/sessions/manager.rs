@@ -1,6 +1,6 @@
 //! 统一会话引擎：生命周期、排队插话、审批、打断与事件广播。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
@@ -8,16 +8,15 @@ use std::time::Duration;
 
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, Event, EventEnvelope, ImageAttachment,
-    PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStats,
-    SessionStatus,
+    ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStats, SessionStatus,
 };
 use mesh_providers::ProviderRegistry;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::handoff::{self, SwitchAgentParams};
-use crate::sessions::live::{self, LiveSession, is_busy, normalize_restarted, provider_err};
+use crate::sessions::live::{self, LiveSession, is_busy, provider_err};
 use crate::sessions::records::CreateParams;
 use crate::sessions::telemetry;
 use crate::sessions::turn::{begin_turn, enqueue};
@@ -58,6 +57,7 @@ impl SessionManager {
             events,
             publish_lock: Arc::new(Mutex::new(())),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            auto_compact: Arc::new(RwLock::new(BTreeMap::new())),
             data_dir,
         };
         let lives = Arc::new(Mutex::new(HashMap::new()));
@@ -79,6 +79,11 @@ impl SessionManager {
         self.idle_minutes.store(minutes, Ordering::Relaxed);
     }
 
+    /// 注入最新的各厂商自动压缩策略（下一次驱动拉起生效）。
+    pub async fn set_auto_compact(&self, map: BTreeMap<ProviderKind, String>) {
+        *self.engine.auto_compact.write().await = map;
+    }
+
     /// 优雅关闭全部活跃会话的常驻子进程（先立停机屏障封锁新启动，再带上限超时回收全部已有子进程）。
     pub async fn shutdown_all(&self) {
         self.engine.shutting_down.store(true, Ordering::SeqCst);
@@ -89,7 +94,7 @@ impl SessionManager {
         let mut tasks = tokio::task::JoinSet::new();
         for live in snapshot {
             tasks.spawn(async move {
-                live.force_stop().await;
+                let _ = live.force_stop().await;
             });
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
@@ -109,34 +114,8 @@ impl SessionManager {
         Ok(())
     }
 
-    /// 查询指定厂商是否已注册。
-    pub fn has_provider(&self, kind: ProviderKind) -> bool {
-        self.engine.providers.get(kind).is_some()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_session(
-        &self,
-        provider: ProviderKind,
-        model: Option<String>,
-        effort: Option<String>,
-        fast: bool,
-        thinking: bool,
-        cwd: Option<String>,
-        title: Option<String>,
-        permission: Option<PermissionMode>,
-    ) -> Result<Session, SessionError> {
-        self.insert_session(CreateParams {
-            provider,
-            model,
-            effort,
-            fast,
-            thinking,
-            cwd,
-            title,
-            permission,
-        })
-        .await
+    pub async fn create_session(&self, params: CreateParams) -> Result<Session, SessionError> {
+        self.insert_session(params).await
     }
 
     /// 会话中途无损切换执行 Agent（仅空闲/出错态允许）。
@@ -159,22 +138,11 @@ impl SessionManager {
             .list_sessions(include_archived, query)
             .await
             .map_err(engine::map_store)?;
-        let mut stale = Vec::new();
-        {
-            let lives = self.lives.lock().await;
-            for session in &mut sessions {
-                if let Some(live) = lives.get(&session.id) {
-                    *session = live.inner.lock().await.session.clone();
-                    continue;
-                }
-                if is_busy(session.status) {
-                    *session = normalize_restarted(session.clone());
-                    stale.push(session.clone());
-                }
+        let lives = self.lives.lock().await;
+        for session in &mut sessions {
+            if let Some(live) = lives.get(&session.id) {
+                *session = live.inner.lock().await.session.clone();
             }
-        }
-        for session in stale {
-            engine::persist(&self.engine, &session).await?;
         }
         Ok(sessions)
     }
@@ -195,14 +163,7 @@ impl SessionManager {
                     state.pending_questions.clone(),
                 )
             } else {
-                let stored = self.load_session(session_id).await?;
-                let session = if is_busy(stored.status) {
-                    let session = normalize_restarted(stored);
-                    engine::persist(&self.engine, &session).await?;
-                    session
-                } else {
-                    stored
-                };
+                let session = self.load_session(session_id).await?;
                 (session, Vec::new(), Vec::new(), Vec::new())
             };
         let page_limit = limit
@@ -320,7 +281,7 @@ impl SessionManager {
         Ok((false, None))
     }
 
-    /// 原子将排队中的消息提为立即插话/发送（单次锁内完成移队与发送，断线不丢消息）。
+    /// 原子将排队中的消息提为立即插话/发送：忙时原地移至队首并打断，闲时先就绪驱动再出队防丢失。
     pub async fn promote_queued_message(
         &self,
         session_id: &str,
@@ -329,7 +290,7 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let (removed, sid, queue, busy) = {
+        let busy_promote = {
             let mut state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
@@ -337,26 +298,44 @@ impl SessionManager {
             let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
                 return Err(SessionError::NotFound(queue_id.to_owned()));
             };
+            if is_busy(state.session.status) {
+                if let Some(item) = state.queue.remove(pos) {
+                    state.hold_queue = false;
+                    state.queue.push_front(item);
+                }
+                let sid = state.session.id.clone();
+                let queue = live::queue_snapshot(&state.queue);
+                let driver = state.driver.clone();
+                Some((sid, queue, driver))
+            } else {
+                None
+            }
+        };
+        if let Some((sid, queue, driver)) = busy_promote {
+            engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
+            if let Some(driver) = driver {
+                driver.interrupt().await.map_err(provider_err)?;
+            }
+            return Ok((true, Some(queue_id.to_owned())));
+        }
+        // 空闲态先拉起驱动，成功后再出队发送，确保拉起失败时不丢排队消息。
+        live.ensure_driver(&self.engine).await?;
+        let (removed, sid, queue) = {
+            let mut state = live.inner.lock().await;
+            let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            };
             let Some(item) = state.queue.remove(pos) else {
                 return Err(SessionError::NotFound(queue_id.to_owned()));
             };
+            state.hold_queue = false;
             (
                 item,
                 state.session.id.clone(),
                 live::queue_snapshot(&state.queue),
-                is_busy(state.session.status),
             )
         };
         engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-        if busy {
-            let new_id = enqueue(&self.engine, &live, removed.text, removed.images, true).await?;
-            let driver = live.inner.lock().await.driver.clone();
-            if let Some(driver) = driver {
-                driver.interrupt().await.map_err(provider_err)?;
-            }
-            return Ok((true, Some(new_id)));
-        }
-        live.ensure_driver(&self.engine).await?;
         begin_turn(&self.engine, &live, &removed.text, removed.images).await?;
         Ok((false, None))
     }
@@ -462,7 +441,7 @@ impl SessionManager {
             },
         )
         .await?;
-        self.emit_session(&session).await
+        engine::publish_session(&self.engine, &session).await
     }
 
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。
@@ -506,11 +485,47 @@ pub(super) async fn sweep_idle(
     engine: &Engine,
     min_idle: Duration,
 ) -> usize {
-    let snapshot: Vec<Arc<LiveSession>> = lives.lock().await.values().cloned().collect();
+    let snapshot: Vec<(String, Arc<LiveSession>)> = lives
+        .lock()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+        .collect();
     let mut reaped = 0;
-    for live in snapshot {
+    let mut evict_candidates = Vec::new();
+    for (id, live) in snapshot {
         if live.detach_if_idle(engine, Some(min_idle)).await {
             reaped += 1;
+        }
+        if let Ok(state) = live.inner.try_lock()
+            && state.driver.is_none()
+            && !is_busy(state.session.status)
+            && state.queue.is_empty()
+            && state.pending.is_empty()
+            && state.pending_questions.is_empty()
+            && state.pending_handoff.is_none()
+            && state.idle_elapsed(now_ms()) >= min_idle
+        {
+            evict_candidates.push(id);
+        }
+    }
+    if !evict_candidates.is_empty() {
+        let mut map = lives.lock().await;
+        for id in evict_candidates {
+            let can_evict = map.get(&id).is_some_and(|live| {
+                live.action.try_lock().is_ok()
+                    && live.inner.try_lock().is_ok_and(|st| {
+                        st.driver.is_none()
+                            && !is_busy(st.session.status)
+                            && st.queue.is_empty()
+                            && st.pending.is_empty()
+                            && st.pending_questions.is_empty()
+                            && st.pending_handoff.is_none()
+                    })
+            });
+            if can_evict {
+                map.remove(&id);
+            }
         }
     }
     reaped

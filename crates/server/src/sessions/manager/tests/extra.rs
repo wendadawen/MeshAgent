@@ -2,6 +2,23 @@
 
 use super::*;
 
+fn mock_params(
+    cwd: Option<String>,
+    title: Option<String>,
+    permission: Option<PermissionMode>,
+) -> CreateParams {
+    CreateParams {
+        provider: ProviderKind::Mock,
+        model: None,
+        effort: None,
+        fast: false,
+        thinking: false,
+        cwd,
+        title,
+        permission,
+    }
+}
+
 #[tokio::test]
 async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
     let Harness {
@@ -14,16 +31,11 @@ async fn approval_and_interrupt_hold_queue() -> Result<(), String> {
     } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
+        .create_session(mock_params(
             Some(dir.to_string_lossy().into_owned()),
             None,
             None,
-        )
+        ))
         .await
         .map_err(|err| err.to_string())?;
     manager
@@ -109,16 +121,11 @@ async fn compact_runs_lifecycle_and_rejects_busy() -> Result<(), String> {
     let Harness { manager, dir, .. } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
+        .create_session(mock_params(
             Some(dir.to_string_lossy().into_owned()),
             None,
             None,
-        )
+        ))
         .await
         .map_err(|err| err.to_string())?;
     manager
@@ -158,29 +165,11 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<()
     let mut rx = manager.subscribe();
     let cwd = Some(dir.to_string_lossy().into_owned());
     let idle_s = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
-            cwd.clone(),
-            None,
-            None,
-        )
+        .create_session(mock_params(cwd.clone(), None, None))
         .await
         .map_err(|err| err.to_string())?;
     let busy_s = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
-            cwd,
-            None,
-            None,
-        )
+        .create_session(mock_params(cwd, None, None))
         .await
         .map_err(|err| err.to_string())?;
 
@@ -235,16 +224,11 @@ async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result
     let Harness { manager, dir, .. } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
+        .create_session(mock_params(
             Some(dir.to_string_lossy().into_owned()),
             None,
             None,
-        )
+        ))
         .await
         .map_err(|err| err.to_string())?;
     manager
@@ -306,16 +290,11 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> Result<(), String>
     let Harness { manager, dir, .. } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
+        .create_session(mock_params(
             Some(dir.to_string_lossy().into_owned()),
             Some("分页测试".into()),
             Some(PermissionMode::Auto),
-        )
+        ))
         .await
         .map_err(|err| err.to_string())?;
 
@@ -376,16 +355,11 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
     } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager
-        .create_session(
-            ProviderKind::Mock,
-            None,
-            None,
-            false,
-            false,
+        .create_session(mock_params(
             Some(dir.to_string_lossy().into_owned()),
             Some("切号回滚测试".into()),
             Some(PermissionMode::Auto),
-        )
+        ))
         .await
         .map_err(|err| err.to_string())?;
 

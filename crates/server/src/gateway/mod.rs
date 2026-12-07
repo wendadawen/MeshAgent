@@ -245,6 +245,9 @@ pub async fn serve(
         data_dir,
     ));
     sessions.set_idle_minutes(current.idle_minutes);
+    sessions
+        .set_auto_compact(current.auto_compact.clone())
+        .await;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(false);

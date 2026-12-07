@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use mesh_protocol::{Event, PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus};
+use mesh_providers::ProviderRegistry;
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, now_ms};
-use crate::sessions::live::{LiveSession, is_busy, normalize_restarted};
+use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{begin_compact, reset_context};
 
@@ -42,45 +43,21 @@ impl SessionManager {
             {
                 return Err(SessionError::PathNotFound(dir.clone()));
             }
-            if is_inside_data_dir(std::path::Path::new(dir), &self.engine.data_dir) {
+            if is_inside_data_dir(std::path::Path::new(dir), &self.engine.data_dir).await {
                 return Err(SessionError::InvalidInput(
                     "工作目录不能指向或包含 MeshAgent 内部数据目录".into(),
                 ));
             }
         }
-        let probe = self
-            .engine
-            .providers
-            .probe_one(params.provider)
-            .await
-            .ok_or_else(|| {
-                SessionError::Provider(format!("未注册厂商: {}", params.provider.as_str()))
-            })?;
-        if !probe.available {
-            return Err(SessionError::Provider(format!(
-                "{} CLI 当前不可用，请先确认已安装",
-                probe.label
-            )));
-        }
-        let model_explicit = params
-            .model
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        let model = match params.model {
-            Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
-            _ => probe
-                .default_model
-                .clone()
-                .unwrap_or_else(|| "default".to_owned()),
-        };
-        let (effort, fast, thinking) = normalize_model_params(
-            &probe,
-            &model,
+        let (model, effort, fast, thinking) = resolve_provider_model(
+            &self.engine.providers,
+            params.provider,
+            params.model,
             params.effort,
             params.fast,
             params.thinking,
-            model_explicit,
-        );
+        )
+        .await?;
         let title = params
             .title
             .map(|value| value.trim().to_owned())
@@ -109,7 +86,7 @@ impl SessionManager {
             updated_at: now,
         };
         engine::persist(&self.engine, &session).await?;
-        self.emit_session(&session).await?;
+        engine::publish_session(&self.engine, &session).await?;
         Ok(session)
     }
 
@@ -117,19 +94,17 @@ impl SessionManager {
         &self,
         session_id: &str,
     ) -> Result<Arc<LiveSession>, SessionError> {
-        let mut lives = self.lives.lock().await;
-        if let Some(live) = lives.get(session_id).cloned() {
+        if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
             return Ok(live);
         }
+        // 不跨 SQLite I/O 持有全局 lives 锁，避免单次慢查询阻塞所有会话。
         let stored = self.stored_session(session_id).await?;
-        let restarted = is_busy(stored.status);
-        let session = normalize_restarted(stored);
-        if restarted {
-            engine::persist(&self.engine, &session).await?;
-        }
-        let live = Arc::new(LiveSession::new(session));
-        lives.insert(session_id.to_owned(), Arc::clone(&live));
-        Ok(live)
+        let mut lives = self.lives.lock().await;
+        Ok(Arc::clone(
+            lives
+                .entry(session_id.to_owned())
+                .or_insert_with(|| Arc::new(LiveSession::new(stored))),
+        ))
     }
 
     pub(super) async fn load_session(&self, session_id: &str) -> Result<Session, SessionError> {
@@ -156,32 +131,27 @@ impl SessionManager {
     where
         F: FnOnce(&mut Session),
     {
-        let session = if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
-            let mut state = live.inner.lock().await;
-            update(&mut state.session);
-            state.session.updated_at = now_ms();
-            state.session.clone()
+        let live = self.lives.lock().await.get(session_id).cloned();
+        let session = if let Some(live) = live {
+            let _action = live.action.lock().await;
+            let session = {
+                let mut state = live.inner.lock().await;
+                update(&mut state.session);
+                state.session.updated_at = now_ms();
+                state.session.clone()
+            };
+            engine::persist(&self.engine, &session).await?;
+            engine::publish_session(&self.engine, &session).await?;
+            session
         } else {
             let mut session = self.stored_session(session_id).await?;
             update(&mut session);
             session.updated_at = now_ms();
+            engine::persist(&self.engine, &session).await?;
+            engine::publish_session(&self.engine, &session).await?;
             session
         };
-        engine::persist(&self.engine, &session).await?;
-        self.emit_session(&session).await?;
         Ok(session)
-    }
-
-    pub(super) async fn emit_session(&self, session: &Session) -> Result<(), SessionError> {
-        engine::publish(
-            &self.engine,
-            Some(&session.id),
-            Event::SessionUpdated {
-                session: Box::new(session.clone()),
-            },
-        )
-        .await?;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -251,7 +221,7 @@ impl SessionManager {
             },
         )
         .await?;
-        self.emit_session(&session).await
+        engine::publish_session(&self.engine, &session).await
     }
 
     pub async fn set_model(
@@ -311,7 +281,7 @@ impl SessionManager {
             state.session.clone()
         };
         engine::persist(&self.engine, &updated).await?;
-        self.emit_session(&updated).await?;
+        engine::publish_session(&self.engine, &updated).await?;
         Ok(updated)
     }
 
@@ -336,7 +306,7 @@ impl SessionManager {
             state.session.clone()
         };
         engine::persist(&self.engine, &updated).await?;
-        self.emit_session(&updated).await?;
+        engine::publish_session(&self.engine, &updated).await?;
         Ok(updated)
     }
 
@@ -359,26 +329,36 @@ impl SessionManager {
         session_id: &str,
         archived: bool,
     ) -> Result<Session, SessionError> {
-        let session = self
-            .mutate(session_id, move |session| {
-                session.archived = archived;
-            })
-            .await?;
-        let live = if archived {
-            self.lives.lock().await.get(session_id).cloned()
-        } else {
-            None
+        let live = self.lives.lock().await.get(session_id).cloned();
+        let Some(live) = live else {
+            return self
+                .mutate(session_id, move |session| session.archived = archived)
+                .await;
         };
-        if let Some(live) = live {
-            live.detach_if_idle(&self.engine, None).await;
-            // 若已成功卸掉驱动且处于空闲归档态，立即从 lives 表驱逐释放内存。
-            let can_evict = {
+        let _action = live.action.lock().await;
+        let session = {
+            let mut state = live.inner.lock().await;
+            state.session.archived = archived;
+            state.session.updated_at = now_ms();
+            state.session.clone()
+        };
+        engine::persist(&self.engine, &session).await?;
+        engine::publish_session(&self.engine, &session).await?;
+        if archived {
+            live.detach_if_idle_locked(&self.engine, None).await;
+            let mut lives = self.lives.lock().await;
+            let snapshot = {
                 let st = live.inner.lock().await;
-                st.session.archived && st.driver.is_none() && !is_busy(st.session.status)
+                let can_evict = st.session.archived
+                    && st.driver.is_none()
+                    && !is_busy(st.session.status)
+                    && st.queue.is_empty();
+                (can_evict, st.session.clone())
             };
-            if can_evict {
-                self.lives.lock().await.remove(session_id);
+            if snapshot.0 {
+                lives.remove(session_id);
             }
+            return Ok(snapshot.1);
         }
         Ok(session)
     }
@@ -428,6 +408,40 @@ impl SessionManager {
     }
 }
 
+/// 探测厂商可用性并解析规范化后的 `(model, effort, fast, thinking)`，供新建会话与切换 Agent 共享。
+pub(super) async fn resolve_provider_model(
+    providers: &ProviderRegistry,
+    provider: ProviderKind,
+    model: Option<String>,
+    effort: Option<String>,
+    fast: bool,
+    thinking: bool,
+) -> Result<(String, Option<String>, bool, bool), SessionError> {
+    let probe = providers
+        .probe_one(provider)
+        .await
+        .ok_or_else(|| SessionError::Provider(format!("未注册厂商: {}", provider.as_str())))?;
+    if !probe.available {
+        return Err(SessionError::Provider(format!(
+            "{} CLI 当前不可用，请先确认已安装",
+            probe.label
+        )));
+    }
+    let model_explicit = model
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let model = match model {
+        Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
+        _ => probe
+            .default_model
+            .clone()
+            .unwrap_or_else(|| "default".to_owned()),
+    };
+    let (effort, fast, thinking) =
+        normalize_model_params(&probe, &model, effort, fast, thinking, model_explicit);
+    Ok((model, effort, fast, thinking))
+}
+
 /// 按目标模型的真实能力清单裁剪 `effort`/`fast`/`thinking`，杜绝跨模型泄漏或落盘驱动不支持的参数。
 pub(super) fn normalize_model_params(
     probe: &ProviderInfo,
@@ -468,9 +482,12 @@ pub(super) fn normalize_model_params(
 }
 
 /// 禁止任意会话将工作目录指向 MeshAgent 内部数据目录或其子目录（防止直接操作库与密钥文件）。
-fn is_inside_data_dir(cwd: &std::path::Path, data_dir: &std::path::Path) -> bool {
-    let norm_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.components().collect());
-    let norm_data =
-        std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.components().collect());
+async fn is_inside_data_dir(cwd: &std::path::Path, data_dir: &std::path::Path) -> bool {
+    let norm_cwd = tokio::fs::canonicalize(cwd)
+        .await
+        .unwrap_or_else(|_| cwd.components().collect());
+    let norm_data = tokio::fs::canonicalize(data_dir)
+        .await
+        .unwrap_or_else(|_| data_dir.components().collect());
     norm_cwd.starts_with(&norm_data)
 }

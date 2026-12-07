@@ -7,10 +7,9 @@ use mesh_protocol::{Session, SessionProcessInfo};
 use tokio::process::Command;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::now_ms;
+use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::{SessionManager, sweep_idle};
-use crate::sessions::turn::publish_session;
 
 impl SessionManager {
     /// 列出当前 Hub 下所有存活的后台常驻 CLI 子进程快照。
@@ -94,17 +93,18 @@ impl SessionManager {
             state.driver_started_at.get_or_insert(now);
             state.session.clone()
         };
-        publish_session(&self.engine, &session).await?;
+        engine::publish_session(&self.engine, &session).await?;
         Ok(session)
     }
 
-    /// 手动休眠单个会话的空闲后台 CLI 子进程（运行中或待审批时拒绝）。
+    /// 手动休眠单个会话的空闲后台 CLI 子进程（运行中、待审批或活跃排队时拒绝）。
     pub async fn sleep_session(&self, session_id: &str) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         {
             let state = live.inner.lock().await;
+            let active_queue = !state.queue.is_empty() && !state.hold_queue;
             if is_busy(state.session.status)
-                || !state.queue.is_empty()
+                || active_queue
                 || !state.pending.is_empty()
                 || !state.pending_questions.is_empty()
             {
@@ -139,47 +139,63 @@ async fn snapshot_rss_map(pids: &[u32]) -> HashMap<u32, u64> {
         _ => return HashMap::new(),
     };
     let text = String::from_utf8_lossy(&output);
+    let table = PsTable::parse(&text);
     let mut map = HashMap::with_capacity(pids.len());
     for &pid in pids {
-        if let Some(bytes) = parse_ps_tree_rss(&text, pid) {
+        if let Some(bytes) = table.tree_rss_bytes(pid) {
             map.insert(pid, bytes);
         }
     }
     map
 }
 
-/// 从 `ps -axo pid=,ppid=,rss=` 输出中累加指定进程及其整棵子进程树的 RSS 字节数。
-fn parse_ps_tree_rss(ps_output: &str, root_pid: u32) -> Option<u64> {
-    let mut rss_kb: HashMap<u32, u64> = HashMap::new();
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for line in ps_output.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Some(kb) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-            continue;
-        };
-        rss_kb.insert(pid, kb);
-        children.entry(ppid).or_default().push(pid);
+struct PsTable {
+    rss_kb: HashMap<u32, u64>,
+    children: HashMap<u32, Vec<u32>>,
+}
+
+impl PsTable {
+    /// 单次解析 `ps -axo pid=,ppid=,rss=` 输出，避免多进程查询时重复 O(P×N) 扫描。
+    fn parse(ps_output: &str) -> Self {
+        let mut rss_kb: HashMap<u32, u64> = HashMap::new();
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for line in ps_output.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(kb) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            rss_kb.insert(pid, kb);
+            children.entry(ppid).or_default().push(pid);
+        }
+        Self { rss_kb, children }
     }
-    if !rss_kb.contains_key(&root_pid) {
-        return None;
-    }
-    let mut total_kb = 0u64;
-    let mut queue = VecDeque::from([root_pid]);
-    while let Some(pid) = queue.pop_front() {
-        if let Some(kb) = rss_kb.remove(&pid) {
-            total_kb = total_kb.saturating_add(kb);
-            if let Some(kids) = children.get(&pid) {
-                queue.extend(kids.iter().copied());
+
+    fn tree_rss_bytes(&self, root_pid: u32) -> Option<u64> {
+        if !self.rss_kb.contains_key(&root_pid) {
+            return None;
+        }
+        let mut visited = std::collections::HashSet::new();
+        let mut total_kb = 0u64;
+        let mut queue = VecDeque::from([root_pid]);
+        while let Some(pid) = queue.pop_front() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            if let Some(&kb) = self.rss_kb.get(&pid) {
+                total_kb = total_kb.saturating_add(kb);
+                if let Some(kids) = self.children.get(&pid) {
+                    queue.extend(kids.iter().copied());
+                }
             }
         }
+        Some(total_kb.saturating_mul(1024))
     }
-    Some(total_kb.saturating_mul(1024))
 }
 
 #[cfg(test)]
@@ -193,11 +209,12 @@ mod tests {
             200  100   40960\n\
             201  200    2048\n\
             300    1   99999\n";
+        let table = PsTable::parse(sample);
         assert_eq!(
-            parse_ps_tree_rss(sample, 100),
+            table.tree_rss_bytes(100),
             Some((10240 + 40960 + 2048) * 1024)
         );
-        assert_eq!(parse_ps_tree_rss(sample, 300), Some(99999 * 1024));
-        assert_eq!(parse_ps_tree_rss(sample, 999), None);
+        assert_eq!(table.tree_rss_bytes(300), Some(99999 * 1024));
+        assert_eq!(table.tree_rss_bytes(999), None);
     }
 }

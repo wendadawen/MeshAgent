@@ -169,7 +169,9 @@ fn downsample_preserving_cliffs(
         .filter_map(|(idx, pt)| keep[idx].then_some(pt))
         .collect();
     if out.len() > max_points {
-        out.truncate(max_points);
+        // 极端情况下（压缩拐点自身超限）始终保住首点与最新末点，裁剪中间最旧拐点。
+        let drop_count = out.len() - max_points;
+        out.drain(1..=drop_count);
     }
     out
 }

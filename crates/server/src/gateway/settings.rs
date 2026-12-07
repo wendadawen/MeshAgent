@@ -193,6 +193,10 @@ pub(crate) async fn apply(
         .update(name, idle_minutes, enabled_models, relay_url, auto_compact)
         .await?;
     state.sessions.set_idle_minutes(settings.idle_minutes);
+    state
+        .sessions
+        .set_auto_compact(settings.auto_compact.clone())
+        .await;
     for provider in changed_providers {
         let reaped = state.sessions.reap_idle_provider(provider).await;
         if reaped > 0 {

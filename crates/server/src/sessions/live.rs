@@ -1,6 +1,8 @@
 //! 活跃会话内存态：驱动句柄、排队消息、待审批/提问列表与回合计时。
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,9 +19,8 @@ use crate::sessions::pump;
 /// 进程内正在托管的会话。
 pub(super) struct LiveSession {
     pub inner: Mutex<LiveState>,
-    /// 串行化发消息、打断与轮次收尾，避免队列和状态交错。
+    /// 串行化发消息、打断、参数变更与轮次收尾，避免队列和状态交错。
     pub action: Mutex<()>,
-    open_gate: Mutex<()>,
 }
 
 pub(super) struct LiveState {
@@ -44,12 +45,24 @@ pub(super) struct LiveState {
     pub last_active_at: i64,
     /// 当前常驻子进程的启动时间戳（Unix 毫秒）。
     pub driver_started_at: Option<i64>,
-    /// 中途切换 Agent/账号后尚未注入首轮的上下文交接文本。
+    /// 中途切换 Agent 后尚未注入首轮的上下文交接文本。
     pub pending_handoff: Option<String>,
     /// 本轮正在随首条消息发送的交接文本：仅在本轮 `TurnFinished { ok: true }` 后结清，失败/打断则回滚。
     pub in_flight_handoff: Option<String>,
     /// 启动/重启后是否已校验过持久化事件流中的未完成交接（避免依赖 `external_id.is_none()` 误跳过）。
     pub handoff_checked: bool,
+}
+
+/// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
+pub(super) struct FinishedTurn {
+    pub session: Session,
+    pub turn_id: String,
+    pub model_label: String,
+    pub provider: ProviderKind,
+    pub duration_ms: u64,
+    pub wait_ms: u64,
+    pub hold_queue: bool,
+    pub reset_failed_handoff_driver: bool,
 }
 
 impl LiveState {
@@ -86,6 +99,50 @@ impl LiveState {
         (total_ms.saturating_sub(wait_ms), wait_ms)
     }
 
+    /// 统一收尾本轮状态：清空审批/提问与回合记账字段，按结果结清或回滚交接，并切换会话状态。
+    pub(super) fn finish_turn_state(&mut self, ok: bool, interrupted: bool) -> FinishedTurn {
+        self.pending.clear();
+        self.pending_questions.clear();
+        let mut reset_failed_handoff_driver = false;
+        if ok {
+            self.in_flight_handoff = None;
+        } else if let Some(ctx) = self.in_flight_handoff.take() {
+            self.pending_handoff.get_or_insert(ctx);
+            // 若新会话已落盘 external_id 但首轮交接失败/被打断，必须重置 external_id 并停旧进程，避免重试时二次重复注入交接全文。
+            if self.session.external_id.is_some() {
+                self.session.external_id = None;
+                reset_failed_handoff_driver = true;
+            }
+        }
+        let turn_id = self.turn_id.take().unwrap_or_else(|| "turn".to_owned());
+        let model_label = self
+            .turn_model_label
+            .take()
+            .unwrap_or_else(|| crate::sessions::turn::format_model_label(&self.session));
+        let provider = self.turn_provider.take().unwrap_or(self.session.provider);
+        let (duration_ms, wait_ms) = self.take_turn_timing();
+        let hold_queue = self.hold_queue;
+        self.hold_queue = false;
+        self.session.status = if ok || interrupted {
+            SessionStatus::Idle
+        } else {
+            SessionStatus::Error
+        };
+        let now = now_ms();
+        self.session.updated_at = now;
+        self.mark_active(now);
+        FinishedTurn {
+            session: self.session.clone(),
+            turn_id,
+            model_label,
+            provider,
+            duration_ms,
+            wait_ms,
+            hold_queue,
+            reset_failed_handoff_driver,
+        }
+    }
+
     /// 统一刷新活跃时间戳：单调时钟与墙钟同步推进，杜绝两套时钟分叉。
     pub(super) fn mark_active(&mut self, now: i64) {
         self.last_activity = Instant::now();
@@ -105,15 +162,6 @@ pub(super) fn is_busy(status: SessionStatus) -> bool {
         status,
         SessionStatus::Running | SessionStatus::WaitingApproval | SessionStatus::Queued
     )
-}
-
-/// 进程重启后内存里没有驱动，库里残留的运行态一律视为空闲。
-pub(super) fn normalize_restarted(mut session: Session) -> Session {
-    if is_busy(session.status) {
-        session.status = SessionStatus::Idle;
-        session.updated_at = now_ms();
-    }
-    session
 }
 
 impl LiveSession {
@@ -142,112 +190,98 @@ impl LiveSession {
                 handoff_checked: false,
             }),
             action: Mutex::new(()),
-            open_gate: Mutex::new(()),
         }
     }
 
-    /// 懒加载或按 `external_id` 恢复底层驱动，并只启动一路事件泵。
-    pub(super) async fn ensure_driver(
-        self: &Arc<Self>,
-        engine: &Engine,
-    ) -> Result<(), SessionError> {
-        let _gate = self.open_gate.lock().await;
-        if engine
-            .shutting_down
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(SessionError::Provider(
-                "Hub 正在停机，已拒绝启动新进程".into(),
-            ));
-        }
-        if self.inner.lock().await.driver.is_some() {
-            return Ok(());
-        }
-        let session = self.inner.lock().await.session.clone();
-        let provider = engine.providers.get(session.provider).ok_or_else(|| {
-            SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
-        })?;
-        let cwd = engine.resolve_working_dir(&session).await?;
-        let auto_compact = load_provider_auto_compact(engine, session.provider).await?;
-        let mcp_servers = engine
-            .store
-            .list_external_mcps()
-            .await
-            .map_err(|err| SessionError::Storage(err.to_string()))?;
-        let spec = SessionLaunchSpec {
-            cwd,
-            model: session.model.clone(),
-            effort: session.effort.clone(),
-            fast: session.fast,
-            thinking: session.thinking,
-            permission: session.permission,
-            external_id: session.external_id.clone(),
-            mcp_servers,
-            auto_compact,
-        };
-        let (boxed, rx) = provider.open(spec.clone()).await.map_err(provider_err)?;
-        let driver: Arc<dyn DriverSession> = Arc::from(boxed);
-        // 打开期间若并发修改了模型或权限，挂入驱动前补同步，杜绝 UI 与底层热进程参数失配。
-        let drift = {
-            let state = self.inner.lock().await;
-            let s = &state.session;
-            let model_drift = (s.model != spec.model
-                || s.effort != spec.effort
-                || s.fast != spec.fast
-                || s.thinking != spec.thinking)
-                .then(|| (s.model.clone(), s.effort.clone(), s.fast, s.thinking));
-            let perm_drift = (s.permission != spec.permission).then_some(s.permission);
-            (model_drift, perm_drift)
-        };
-        if let Some((model, effort, fast, thinking)) = drift.0 {
-            let _ = driver
-                .set_model(&model, effort.as_deref(), fast, thinking)
-                .await;
-        }
-        if let Some(perm) = drift.1 {
-            let _ = driver.set_permission(perm).await;
-        }
-        let alive_now = driver.process_status().await.alive;
-        let now = now_ms();
-        let (generation, session_to_emit) = {
-            let mut state = self.inner.lock().await;
+    /// 懒加载或按 `external_id` 恢复底层驱动，并只启动一路事件泵（调用方必须已持有 `self.action`）。
+    pub(super) fn ensure_driver<'a>(
+        self: &'a Arc<Self>,
+        engine: &'a Engine,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        Box::pin(async move {
             if engine
                 .shutting_down
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
-                drop(state);
-                stop_driver(driver).await;
                 return Err(SessionError::Provider(
-                    "Hub 正在停机，已取消启动新进程".into(),
+                    "Hub 正在停机，已拒绝启动新进程".into(),
                 ));
             }
-            if state.driver.is_some() {
-                drop(state);
-                stop_driver(driver).await;
+            if self.inner.lock().await.driver.is_some() {
                 return Ok(());
             }
-            state.driver_gen = state.driver_gen.saturating_add(1);
-            let generation = state.driver_gen;
-            state.driver = Some(Arc::clone(&driver));
-            state.mark_active(now);
-            let emit = if alive_now && !state.session.process_alive {
-                state.session.process_alive = true;
-                state.driver_started_at = Some(now);
-                Some(state.session.clone())
-            } else {
-                None
+            let session = self.inner.lock().await.session.clone();
+            let provider = engine.providers.get(session.provider).ok_or_else(|| {
+                SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
+            })?;
+            let cwd = engine.resolve_working_dir(&session).await?;
+            let auto_compact = engine
+                .auto_compact
+                .read()
+                .await
+                .get(&session.provider)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            let mcp_servers = engine
+                .store
+                .list_external_mcps()
+                .await
+                .map_err(|err| SessionError::Storage(err.to_string()))?;
+            let spec = SessionLaunchSpec {
+                cwd,
+                model: session.model.clone(),
+                effort: session.effort.clone(),
+                fast: session.fast,
+                thinking: session.thinking,
+                permission: session.permission,
+                external_id: session.external_id.clone(),
+                mcp_servers,
+                auto_compact,
             };
-            (generation, emit)
-        };
-        if let Some(session) = session_to_emit {
-            let _ = crate::sessions::turn::publish_session(engine, &session).await;
-        }
-        let engine = engine.clone();
-        let live = Arc::clone(self);
-        tokio::spawn(async move {
-            pump::run_pump(rx, engine, live, generation).await;
-        });
-        Ok(())
+            let (boxed, rx) = provider.open(spec).await.map_err(provider_err)?;
+            let driver: Arc<dyn DriverSession> = Arc::from(boxed);
+            let alive_now = driver.process_status().await.alive;
+            let now = now_ms();
+            let (generation, session_to_emit) = {
+                let mut state = self.inner.lock().await;
+                if engine
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    drop(state);
+                    stop_driver(driver).await;
+                    return Err(SessionError::Provider(
+                        "Hub 正在停机，已取消启动新进程".into(),
+                    ));
+                }
+                if state.driver.is_some() {
+                    drop(state);
+                    stop_driver(driver).await;
+                    return Ok(());
+                }
+                state.driver_gen = state.driver_gen.saturating_add(1);
+                let generation = state.driver_gen;
+                state.driver = Some(Arc::clone(&driver));
+                state.mark_active(now);
+                let emit = if alive_now && !state.session.process_alive {
+                    state.session.process_alive = true;
+                    state.driver_started_at = Some(now);
+                    Some(state.session.clone())
+                } else {
+                    None
+                };
+                (generation, emit)
+            };
+            if let Some(session) = session_to_emit {
+                let _ = engine::publish_session(engine, &session).await;
+            }
+            let engine = engine.clone();
+            let live = Arc::clone(self);
+            tokio::spawn(async move {
+                pump::run_pump(rx, engine, live, generation).await;
+            });
+            Ok(())
+        })
     }
 
     pub(super) async fn touch(&self) {
@@ -274,9 +308,11 @@ impl LiveSession {
     ) -> bool {
         let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
+            let active_queue =
+                !state.queue.is_empty() && !state.hold_queue && !state.session.archived;
             if state.driver.is_none()
                 || is_busy(state.session.status)
-                || !state.queue.is_empty()
+                || active_queue
                 || !state.pending.is_empty()
                 || !state.pending_questions.is_empty()
             {
@@ -300,23 +336,33 @@ impl LiveSession {
         if let Some(driver) = driver {
             stop_driver(driver).await;
             if let Some(session) = session_to_emit {
-                let _ = crate::sessions::turn::publish_session(engine, &session).await;
+                let _ = engine::publish_session(engine, &session).await;
             }
             return true;
         }
         false
     }
 
-    pub(super) async fn force_stop(&self) {
-        let driver = {
+    pub(super) async fn force_stop(&self) -> Option<Session> {
+        let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
             state.driver_gen = state.driver_gen.saturating_add(1);
+            let was_alive = state.session.process_alive;
             state.session.process_alive = false;
             state.driver_started_at = None;
-            state.driver.take()
+            let emit = was_alive.then(|| state.session.clone());
+            (state.driver.take(), emit)
         };
         if let Some(driver) = driver {
             stop_driver(driver).await;
+        }
+        session_to_emit
+    }
+
+    /// 强制停止驱动，并在进程存活标记发生变化时对外广播最新会话状态。
+    pub(super) async fn force_stop_and_emit(&self, engine: &Engine) {
+        if let Some(session) = self.force_stop().await {
+            let _ = engine::publish_session(engine, &session).await;
         }
     }
 }
@@ -333,25 +379,6 @@ async fn stop_driver(driver: Arc<dyn DriverSession>) {
 
 pub(super) fn provider_err(err: ProviderError) -> SessionError {
     SessionError::Provider(err.to_string())
-}
-
-/// 读取 Hub 为指定厂商持久化的自动压缩策略（未配置时返回 `None`）。
-async fn load_provider_auto_compact(
-    engine: &Engine,
-    provider: ProviderKind,
-) -> Result<Option<String>, SessionError> {
-    let raw = engine
-        .store
-        .get_meta("hub_auto_compact")
-        .await
-        .map_err(engine::map_store)?;
-    let map: std::collections::BTreeMap<ProviderKind, String> = raw
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-    Ok(map
-        .get(&provider)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty()))
 }
 
 #[cfg(test)]
