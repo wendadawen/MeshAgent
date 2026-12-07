@@ -3,7 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use mesh_protocol::DirEntryInfo;
+use mesh_protocol::{
+    DirEntryInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
+    GitCommitInfo,
+};
 use thiserror::Error;
 
 /// 工作区操作错误。
@@ -27,11 +30,38 @@ pub struct DirListing {
     pub entries: Vec<DirEntryInfo>,
 }
 
-/// 本机目录访问抽象。
+/// 工作区 Git 提交图汇总数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitGraphData {
+    pub current_branch: Option<String>,
+    pub dirty_count: u32,
+    pub branches: Vec<GitBranchInfo>,
+    pub commits: Vec<GitCommitInfo>,
+}
+
+/// 本机目录与项目只读文件访问抽象。
 #[async_trait]
 pub trait FileSystem: Send + Sync {
     /// 列出指定路径下的子目录（`path` 为空时默认用户主目录）。
     async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError>;
+
+    /// 列出项目根目录下指定子目录的文件与子文件夹（严格禁越界）。
+    async fn list_files(
+        &self,
+        root: &Path,
+        rel_path: Option<&str>,
+    ) -> Result<Vec<FileEntry>, WorkspaceError>;
+
+    /// 只读读取项目根目录内的指定文件（大文件自动截断，二进制文件安全标记）。
+    async fn read_file(&self, root: &Path, rel_path: &str) -> Result<FileContent, WorkspaceError>;
+
+    /// 在项目根目录内按文件名或文本内容搜索（自动跳过 `.git`/`node_modules`/`target`）。
+    async fn search_files(
+        &self,
+        root: &Path,
+        query: &str,
+        search_content: bool,
+    ) -> Result<Vec<FileSearchMatch>, WorkspaceError>;
 }
 
 /// 子会话隔离 Git worktree 创建结果。
@@ -53,7 +83,7 @@ pub struct WorktreeSummary {
     pub diff_stat: String,
 }
 
-/// 本机 Git worktree 隔离与合并抽象（与对话内核解耦）。
+/// 本机 Git 操作抽象（隔离 worktree 与第 5 期提交图查询，与对话内核解耦）。
 #[async_trait]
 pub trait GitOps: Send + Sync {
     /// 判断目录是否位于 Git 仓库内；若是返回仓库根目录，否则返回 `None`。
@@ -93,4 +123,14 @@ pub trait GitOps: Send + Sync {
         branch: &str,
         delete_branch: bool,
     ) -> Result<(), WorkspaceError>;
+
+    /// 第 5 期：读取工作区所在 Git 仓库的当前分支、未提交文件数、分支列表与拓扑提交图。
+    async fn git_graph(&self, dir: &Path, limit: u32) -> Result<GitGraphData, WorkspaceError>;
+
+    /// 第 5 期：读取单次提交的改动文件列表与有界 diff 原文。
+    async fn git_commit_detail(
+        &self,
+        dir: &Path,
+        sha: &str,
+    ) -> Result<GitCommitDetail, WorkspaceError>;
 }

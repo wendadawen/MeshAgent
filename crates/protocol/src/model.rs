@@ -155,6 +155,9 @@ pub struct Session {
     pub external_id: Option<String>,
     /// 若为子会话，指向父会话 ID；顶层会话为空。
     pub parent_id: Option<String>,
+    /// 若为第 6 期 `/side` 旁路对话，指向所依附的主会话 ID（不进入左侧栏主会话列表）。
+    #[serde(default)]
+    pub side_of: Option<String>,
     /// 子会话对应的隔离 Git worktree 分支名（如有）。
     #[serde(default)]
     pub worktree_branch: Option<String>,

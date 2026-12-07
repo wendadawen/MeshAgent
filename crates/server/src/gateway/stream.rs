@@ -77,6 +77,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     };
 
     let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
+    let mut ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
     let (server_info, latest_seq, link) = if let Some(ref auth_principal) = principal {
         let seq = match state.store.latest_seq().await {
             Ok(seq) => seq,
@@ -129,6 +130,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         &state,
         principal,
         &mut events,
+        &mut ephemeral,
         &mut revocations,
         &mut shutdown_rx,
         &cancel_tx,
@@ -296,6 +298,7 @@ async fn run_loop(
     state: &Arc<AppState>,
     principal: Option<Principal>,
     events: &mut Option<broadcast::Receiver<EventEnvelope>>,
+    ephemeral: &mut Option<broadcast::Receiver<EventEnvelope>>,
     revocations: &mut Option<broadcast::Receiver<String>>,
     shutdown_rx: &mut watch::Receiver<bool>,
     cancel_tx: &watch::Sender<bool>,
@@ -432,6 +435,20 @@ async fn run_loop(
                         *events = None;
                     }
                     Some(Ok(_)) | None => {}
+                }
+            }
+            live_frame = next_broadcast(ephemeral), if !catching_up => {
+                match live_frame {
+                    Some(Ok(envelope)) => {
+                        if !send_frame(channel.as_ref(), &ServerFrame::Event { envelope }).await {
+                            break;
+                        }
+                    }
+                    Some(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                    Some(Err(broadcast::error::RecvError::Closed)) => {
+                        *ephemeral = None;
+                    }
+                    None => {}
                 }
             }
         }

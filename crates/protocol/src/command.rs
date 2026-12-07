@@ -13,6 +13,11 @@ use crate::model::{
     ProviderQuota, QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo,
     SessionRoster, SessionStats,
 };
+use crate::workspace::{
+    BgTaskInfo, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, SessionUsageRank, TerminalInfo, WebCdpInputEvent,
+    WebCdpNavAction, WebProxyResponse,
+};
 
 /// RPC 调用结果（前后端统一判别联合体）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -212,6 +217,95 @@ pub enum Command {
         since_seq: u64,
         limit: Option<u32>,
     },
+    /// 第 5 期：列出工作区目录文件（路径相对会话根目录）。
+    WorkspaceListFiles {
+        session_id: String,
+        path: Option<String>,
+    },
+    /// 第 5 期：只读预览工作区单个文件内容。
+    WorkspaceReadFile { session_id: String, path: String },
+    /// 第 5 期：按文件名或文件内容搜索工作区。
+    WorkspaceSearchFiles {
+        session_id: String,
+        query: String,
+        #[serde(default)]
+        search_content: bool,
+    },
+    /// 第 5 期：查询工作区 Git 分支列表与拓扑提交图。
+    WorkspaceGitGraph {
+        session_id: String,
+        limit: Option<u32>,
+    },
+    /// 第 5 期：查询单次 Git 提交的改动文件与有界 diff。
+    WorkspaceGitCommit { session_id: String, sha: String },
+    /// 第 5 期：列出当前会话的远程 PTY 终端。
+    TerminalList { session_id: String },
+    /// 第 5 期：在会话工作目录创建交互式 PTY 终端。
+    TerminalCreate {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// 第 5 期：向指定 PTY 写入原始输入字节（Base64）。
+    TerminalWrite {
+        terminal_id: String,
+        data_base64: String,
+    },
+    /// 第 5 期：调整指定 PTY 视口行列大小。
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// 第 5 期：关闭并回收指定 PTY。
+    TerminalClose { terminal_id: String },
+    /// 第 5 期：拉取指定 PTY 历史回滚缓存快照。
+    TerminalSnapshot { terminal_id: String },
+    /// 第 5 期：列出当前会话的后台长任务。
+    BgTaskList { session_id: String },
+    /// 第 5 期：在会话工作目录启动后台长任务。
+    BgTaskStart { session_id: String, command: String },
+    /// 第 5 期：停止指定后台长任务。
+    BgTaskStop { task_id: String },
+    /// 第 5 期：读取指定后台长任务的最新日志缓存。
+    BgTaskLog { task_id: String },
+    /// 第 5 期：经 Hub 代理抓取本机 loopback 开发端口页面（桌面与手机通用）。
+    WebProxyFetch { url: String },
+    /// 第 5 期：列出 Hub 本机 CDP 调试端口上可附着的浏览器标签页。
+    WebCdpTargets { port: u16 },
+    /// 第 5 期：附着指定 CDP 页面并开启按需 screencast 推流。
+    WebCdpAttach {
+        session_id: String,
+        tab_id: String,
+        ws_url: String,
+        max_width: u32,
+        max_height: u32,
+    },
+    /// 第 5 期：断开指定网页标签的 CDP 推流。
+    WebCdpDetach { tab_id: String },
+    /// 第 5 期：向已附着的 CDP 页面派发键鼠输入事件（人与 Agent 无锁同屏操作）。
+    WebCdpInput {
+        tab_id: String,
+        input: WebCdpInputEvent,
+    },
+    /// 第 5 期：控制已附着的 CDP 页面导航（跳转/后退/刷新）。
+    WebCdpNavigate {
+        tab_id: String,
+        action: WebCdpNavAction,
+    },
+    /// 第 5 期：按会话统计近 N 天花费与 Token 排行。
+    SessionUsageRanking {
+        limit: Option<u32>,
+        days: Option<u32>,
+    },
+    /// 第 6 期：为指定主会话打开或创建 `/side` 旁路对话（自动继承主会话上下文快照）。
+    OpenSideSession {
+        main_session_id: String,
+        #[serde(default)]
+        reset: bool,
+    },
+    /// 第 6 期：将旁路对话转正为独立顶层会话（进入左侧栏主列表）。
+    PromoteSideSession { session_id: String },
 }
 
 /// 对应指令的强类型返回载荷。
@@ -285,5 +379,43 @@ pub enum Reply {
     },
     ExternalMcps {
         servers: Vec<ExternalMcpServer>,
+    },
+    WorkspaceFiles {
+        entries: Vec<FileEntry>,
+    },
+    WorkspaceFile(FileContent),
+    WorkspaceSearch {
+        matches: Vec<FileSearchMatch>,
+    },
+    WorkspaceGitGraph {
+        current_branch: Option<String>,
+        dirty_count: u32,
+        branches: Vec<GitBranchInfo>,
+        commits: Vec<GitCommitInfo>,
+    },
+    WorkspaceGitCommit(GitCommitDetail),
+    Terminals {
+        terminals: Vec<TerminalInfo>,
+    },
+    Terminal(TerminalInfo),
+    TerminalSnapshot {
+        data_base64: String,
+        exited: bool,
+        exit_code: Option<i32>,
+    },
+    BgTasks {
+        tasks: Vec<BgTaskInfo>,
+    },
+    BgTask(BgTaskInfo),
+    BgTaskLog {
+        output: String,
+        truncated: bool,
+    },
+    WebProxy(WebProxyResponse),
+    WebCdpTargets {
+        targets: Vec<CdpTargetInfo>,
+    },
+    SessionUsageRanking {
+        items: Vec<SessionUsageRank>,
     },
 }

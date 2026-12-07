@@ -111,6 +111,27 @@ impl GitOps for FakeGitOps {
         let _ = tokio::fs::remove_dir_all(worktree_dir).await;
         Ok(())
     }
+
+    async fn git_graph(
+        &self,
+        _dir: &Path,
+        _limit: u32,
+    ) -> Result<crate::workspace::GitGraphData, WorkspaceError> {
+        Ok(crate::workspace::GitGraphData {
+            current_branch: Some("main".into()),
+            dirty_count: 0,
+            branches: Vec::new(),
+            commits: Vec::new(),
+        })
+    }
+
+    async fn git_commit_detail(
+        &self,
+        _dir: &Path,
+        sha: &str,
+    ) -> Result<mesh_protocol::GitCommitDetail, WorkspaceError> {
+        Err(WorkspaceError::NotFound(sha.to_owned()))
+    }
 }
 
 pub(super) async fn wait_ev<F>(

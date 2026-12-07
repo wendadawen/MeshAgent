@@ -452,6 +452,7 @@ mod tests {
             unread: false,
             pinned_at: None,
             parent_id: None,
+            side_of: None,
             worktree_base_branch: None,
             roster_row_id: None,
             roster: mesh_protocol::SessionRoster::default(),

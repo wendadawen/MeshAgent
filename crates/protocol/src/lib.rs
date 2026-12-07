@@ -9,6 +9,7 @@ pub mod event;
 pub mod model;
 pub mod pairing;
 pub mod wire;
+pub mod workspace;
 
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
@@ -23,6 +24,11 @@ pub use model::{
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
+pub use workspace::{
+    BgTaskInfo, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitFileChange, SessionUsageRank, TerminalInfo,
+    WebCdpInputEvent, WebCdpNavAction, WebProxyResponse,
+};
 
 #[cfg(test)]
 mod ts_export {
@@ -30,13 +36,16 @@ mod ts_export {
     use ts_rs::TS;
 
     use crate::{
-        ApprovalDecision, ApprovalRequest, AutoCompactSpec, ClientFrame, Command, ContextResetKind,
-        ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
-        PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionOption,
-        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RosterRow,
-        RpcResult, ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionRoster,
-        SessionStats, SessionStatus, TurnKind, TurnUsage,
+        ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, CdpTargetInfo, ClientFrame,
+        Command, ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode,
+        ErrorPayload, Event, EventEnvelope, ExternalMcpServer, FileContent, FileEntry,
+        FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, HubScope,
+        HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PairingPayload,
+        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionOption, QuestionRequest,
+        QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RosterRow, RpcResult,
+        ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionRoster, SessionStats,
+        SessionStatus, SessionUsageRank, TerminalInfo, TurnKind, TurnUsage, WebCdpInputEvent,
+        WebCdpNavAction, WebProxyResponse,
     };
 
     #[test]
@@ -89,6 +98,20 @@ mod ts_export {
             Event::export_all_to(&out_dir),
             ClientFrame::export_all_to(&out_dir),
             ServerFrame::export_all_to(&out_dir),
+            FileEntry::export_all_to(&out_dir),
+            FileContent::export_all_to(&out_dir),
+            FileSearchMatch::export_all_to(&out_dir),
+            GitBranchInfo::export_all_to(&out_dir),
+            GitCommitInfo::export_all_to(&out_dir),
+            GitFileChange::export_all_to(&out_dir),
+            GitCommitDetail::export_all_to(&out_dir),
+            TerminalInfo::export_all_to(&out_dir),
+            BgTaskInfo::export_all_to(&out_dir),
+            WebProxyResponse::export_all_to(&out_dir),
+            CdpTargetInfo::export_all_to(&out_dir),
+            WebCdpInputEvent::export_all_to(&out_dir),
+            WebCdpNavAction::export_all_to(&out_dir),
+            SessionUsageRank::export_all_to(&out_dir),
         ];
 
         for result in results {

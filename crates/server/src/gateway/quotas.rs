@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use mesh_protocol::{
     ErrorPayload, Event, ProviderKind, ProviderQuota, QuotaBucket, QuotaSource, QuotaWindow,
-    TurnUsage,
+    SessionUsageRank, TurnUsage,
 };
 
 use crate::gateway::AppState;
@@ -86,6 +86,65 @@ pub(crate) async fn probe_quotas(
         });
     }
     Ok(out)
+}
+
+/// 按会话聚合近 N 天花费与 Token 排行（用于「设置 → 用量」页会话排行表）。
+pub(crate) async fn session_usage_ranking(
+    state: &AppState,
+    limit: Option<u32>,
+    days: Option<u32>,
+) -> Result<Vec<SessionUsageRank>, ErrorPayload> {
+    let window_days = i64::from(days.unwrap_or(7).clamp(1, 90));
+    let since = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_sub(window_days * 24 * 60 * 60 * 1000);
+    let max_items = limit.unwrap_or(20).clamp(1, 100) as usize;
+
+    let (events_res, sessions_res) = tokio::join!(
+        state.store.list_turn_events_since(since),
+        state.store.list_sessions(true, None),
+    );
+    let events = events_res.map_err(ErrorPayload::from)?;
+    let sessions = sessions_res.map_err(ErrorPayload::from)?;
+    let session_map: HashMap<String, _> = sessions.into_iter().map(|s| (s.id.clone(), s)).collect();
+
+    let mut per_session: HashMap<String, BucketAcc> = HashMap::new();
+    for env in events {
+        let Some(sid) = env.session_id else {
+            continue;
+        };
+        if let Event::TurnFinished { usage, .. } = env.event {
+            per_session.entry(sid).or_default().record(usage.as_ref());
+        }
+    }
+
+    let mut ranks: Vec<SessionUsageRank> = per_session
+        .into_iter()
+        .filter_map(|(sid, acc)| {
+            let s = session_map.get(&sid)?;
+            Some(SessionUsageRank {
+                session_id: sid,
+                title: s.title.clone(),
+                provider: s.provider,
+                model: s.model.clone(),
+                input_tokens: acc.input_tokens,
+                output_tokens: acc.output_tokens,
+                cache_read_tokens: acc.cache_read_tokens,
+                turns: acc.turns,
+                cost_usd_micros: acc.cost_usd_micros,
+            })
+        })
+        .collect();
+    ranks.sort_by(|a, b| {
+        b.cost_usd_micros
+            .cmp(&a.cost_usd_micros)
+            .then_with(|| {
+                (b.input_tokens + b.output_tokens).cmp(&(a.input_tokens + a.output_tokens))
+            })
+            .then_with(|| b.turns.cmp(&a.turns))
+    });
+    ranks.truncate(max_items);
+    Ok(ranks)
 }
 
 fn build_local_bucket(window: QuotaWindow, acc: Option<&BucketAcc>) -> QuotaBucket {

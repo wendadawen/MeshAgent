@@ -5,6 +5,7 @@ import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/int
 import type { EventEnvelope } from "../protocol";
 import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
+import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
   Alert,
   ExternalMcpServer,
@@ -62,6 +63,10 @@ export interface MeshState {
   timelines: Record<string, Timeline>;
   drafts: Record<string, Draft>;
   panels: Record<string, PanelState>;
+  /** 主会话 ID → 旁路对话抽屉是否展开。 */
+  sideOpen: Record<string, boolean>;
+  /** 跨组件向指定主会话输入框插入引用文本的脉冲信号。 */
+  composerInsert: { sessionId: string; text: string; tick: number } | null;
   dialog: Dialog | null;
   lightbox: string | null;
   /** 每次递增都让输入框获得焦点。 */
@@ -104,6 +109,8 @@ export const useMesh = create<MeshState>()(() => ({
   timelines: {},
   drafts: {},
   panels: {},
+  sideOpen: {},
+  composerInsert: null,
   dialog: null,
   lightbox: null,
   focusTick: 0,
@@ -165,10 +172,19 @@ export function isViewingSession(
 export function ingest(batch: EventEnvelope[]): Alert[] {
   const alerts: Alert[] = [];
   if (batch.length === 0) return alerts;
+  const regular: EventEnvelope[] = [];
+  for (const env of batch) {
+    if (isEphemeralWorkspaceEvent(env)) {
+      emitWorkspaceEvent(env);
+    } else {
+      regular.push(env);
+    }
+  }
+  if (regular.length === 0) return alerts;
   useMesh.setState((s) => {
     let { sessions, queues, runStartedAt, timelines, lastSeq, pendingVersion } = s;
-    for (const env of batch) {
-      lastSeq = Math.max(lastSeq, env.seq);
+    for (const env of regular) {
+      if (env.seq > 0) lastSeq = Math.max(lastSeq, env.seq);
       const ev = env.event;
       const sid = env.session_id;
       if (ev.type === "session_updated") sessions = upsert(sessions, ev.session);

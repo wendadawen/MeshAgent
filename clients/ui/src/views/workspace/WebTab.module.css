@@ -1,0 +1,180 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.modeBar {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+}
+
+.modeBtn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.modeOn {
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  color: var(--color-text);
+  font-weight: 560;
+}
+
+.bar {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.url {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  color: var(--color-text-3);
+}
+
+.url input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.portLabel {
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}
+
+.portInput {
+  width: 68px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.stage {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  overflow: auto;
+  background: var(--color-surface-sub);
+}
+
+.iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--color-surface);
+}
+
+.frame {
+  max-width: 100%;
+  max-height: 100%;
+  cursor: pointer;
+  object-fit: contain;
+}
+
+.textBody {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cdpInputBar {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--color-line);
+}
+
+.cdpInput {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.targetList {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.targetRow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--color-line);
+  text-align: left;
+}
+
+.targetTitle {
+  font-size: var(--fs-sm);
+  font-weight: 540;
+  color: var(--color-text);
+}
+
+.targetUrl {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+  padding: 36px 20px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  text-align: center;
+}
+
+@media (hover: hover) {
+  .targetRow:hover {
+    background: var(--color-hover);
+  }
+}

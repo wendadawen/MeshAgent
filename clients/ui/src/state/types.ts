@@ -15,10 +15,19 @@ export type {
   ApprovalDecision,
   ApprovalRequest,
   AutoCompactSpec,
+  BgTaskInfo,
+  CdpTargetInfo,
   ContextResetKind,
   ContextSample,
   DecisionActor,
   ExternalMcpServer,
+  FileContent,
+  FileEntry,
+  FileSearchMatch,
+  GitBranchInfo,
+  GitCommitDetail,
+  GitCommitInfo,
+  GitFileChange,
   LinkInfo,
   LinkLevel,
   ImageAttachment,
@@ -38,7 +47,12 @@ export type {
   SessionRoster,
   SessionStats,
   SessionStatus,
+  SessionUsageRank,
+  TerminalInfo,
   TurnUsage,
+  WebCdpInputEvent,
+  WebCdpNavAction,
+  WebProxyResponse,
 } from "../protocol";
 
 /** 斜杠命令（全部由界面自己执行，不经过 Hub）。 */
@@ -212,6 +226,8 @@ export interface PanelTabItem {
   id: string;
   type: "term" | "web";
   title: string;
+  /** 绑定到 Hub 的真实远端 PTY 终端 ID（按需创建后持久化在标签页上）。 */
+  terminalId?: string;
 }
 
 export interface PanelState {

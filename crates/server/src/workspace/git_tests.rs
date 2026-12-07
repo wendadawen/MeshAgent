@@ -183,3 +183,57 @@ async fn rejects_empty_repo_and_invalid_branch_names() -> Result<(), WorkspaceEr
     let _ = tokio::fs::remove_dir_all(&empty).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), WorkspaceError> {
+    let root = init_temp_repo().await?;
+    tokio::fs::write(root.join("note.txt"), "line1\nline2\n")
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    assert!(run_git(&root, &["add", "note.txt"]).await?.ok);
+    assert!(
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "add note",
+            ],
+        )
+        .await?
+        .ok
+    );
+    tokio::fs::write(root.join("dirty.txt"), "untracked")
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+
+    let ops = LocalGitOps::new();
+    let graph = ops.git_graph(&root, 20).await?;
+    assert!(!graph.branches.is_empty());
+    assert_eq!(graph.dirty_count, 1);
+    assert!(graph.commits.len() >= 2);
+    let head = graph
+        .commits
+        .first()
+        .ok_or_else(|| WorkspaceError::Git("missing head".into()))?;
+    assert_eq!(head.message, "add note");
+
+    let detail = ops.git_commit_detail(&root, &head.sha).await?;
+    assert_eq!(detail.sha, head.sha);
+    assert!(
+        detail
+            .files
+            .iter()
+            .any(|f| f.path == "note.txt" && f.additions == 2)
+    );
+    assert!(detail.diff.contains("+line1"));
+
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}

@@ -33,6 +33,7 @@ function makeSession(id: string, title: string, provider: Session["provider"] = 
     status: "idle",
     external_id: null,
     parent_id: null,
+    side_of: null,
     worktree_branch: null,
     worktree_base_branch: null,
     roster_row_id: null,

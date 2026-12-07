@@ -1,3 +1,5 @@
+use mesh_protocol::{Command, PermissionMode};
+
 use super::*;
 use crate::storage::SqliteStore;
 

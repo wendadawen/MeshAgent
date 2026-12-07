@@ -1,0 +1,174 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.agentBar {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.agentLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.dotOn,
+.dotOff,
+.dotOk,
+.dotErr {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.dotOn {
+  background: var(--color-accent);
+}
+
+.dotOff {
+  background: var(--color-text-4);
+}
+
+.dotOk {
+  background: var(--color-ok);
+}
+
+.dotErr {
+  background: var(--color-err);
+}
+
+.form {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.taskList {
+  flex: 0 1 42%;
+  min-height: 80px;
+  overflow: auto;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.taskRow {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.taskActive {
+  background: var(--color-active);
+}
+
+.taskMain {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  text-align: left;
+}
+
+.taskText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.taskCmd {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.taskMeta {
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.logWrap {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.logHead {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.trunc {
+  color: var(--color-text-3);
+}
+
+.logBody {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--color-text);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.empty {
+  padding: 24px 14px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  text-align: center;
+}
+
+@media (hover: hover) {
+  .taskRow:hover {
+    background: var(--color-hover);
+  }
+}

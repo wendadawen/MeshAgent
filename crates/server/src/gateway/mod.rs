@@ -1,12 +1,14 @@
 //! 客户端网络入口层：承接传输连接、鉴权配对、指令分发与实时事件推送。
 
 pub mod auth;
+mod auth_policy;
 mod errors;
 mod mcp;
 pub(crate) mod quotas;
 pub mod router;
 pub(crate) mod settings;
 pub mod stream;
+pub(crate) mod workspace;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -14,19 +16,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{Reply, ServerInfo};
+use mesh_protocol::{EventEnvelope, Reply, ServerInfo};
 use mesh_providers::ProviderRegistry;
 use mesh_transport::{
     LanTransport, Listener, NoiseKeypair, Transport, TransportError, WssTransport,
     detect_lan_addrs, lan_url,
 };
-use tokio::sync::{Mutex, Notify, Semaphore, oneshot, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, broadcast, oneshot, watch};
 
 use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
 use crate::storage::Store;
-use crate::workspace::FileSystem;
+use crate::workspace::{BgTaskManager, FileSystem, GitOps, TerminalManager, WebPreviewManager};
 use crate::{ServerError, ServerHandle};
 
 /// 网关启动配置。
@@ -87,6 +89,11 @@ pub(crate) struct ServerMeta {
 pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<dyn FileSystem>,
+    pub git: Arc<dyn GitOps>,
+    pub terminals: TerminalManager,
+    pub bg_tasks: BgTaskManager,
+    pub web_preview: WebPreviewManager,
+    pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
     pub providers: Arc<ProviderRegistry>,
     pub auth: Arc<AuthService>,
     pub store: Arc<dyn Store>,
@@ -179,6 +186,7 @@ pub async fn serve(
     config: GatewayConfig,
     store: Arc<dyn Store>,
     fs: Arc<dyn FileSystem>,
+    git: Arc<dyn GitOps>,
     providers: Arc<ProviderRegistry>,
     sessions: Arc<SessionManager>,
 ) -> Result<ServerHandle, ServerError> {
@@ -274,9 +282,18 @@ pub async fn serve(
     let (done_tx, done_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_request = Arc::new(Notify::new());
+    let (ephemeral_tx, _) = broadcast::channel(512);
+    let terminals = TerminalManager::new(ephemeral_tx.clone());
+    let bg_tasks = BgTaskManager::new(ephemeral_tx.clone());
+    let web_preview = WebPreviewManager::new(ephemeral_tx.clone());
     let state = Arc::new(AppState {
         sessions,
         fs,
+        git,
+        terminals,
+        bg_tasks,
+        web_preview,
+        ephemeral_tx,
         providers,
         auth: Arc::new(auth),
         store,
@@ -308,6 +325,9 @@ pub async fn serve(
         let _ = stop_tx.send(true);
         drop(listener);
         let _ = relay_task.await;
+        state.terminals.shutdown_all();
+        state.bg_tasks.shutdown_all().await;
+        state.web_preview.shutdown_all().await;
         state.sessions.shutdown_all().await;
         drop(_discovery);
         let _ = done_tx.send(());

@@ -12,6 +12,7 @@ import type {
 import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
 import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
+import { createMockWorkspaceHandler } from "./mockWorkspace";
 
 interface Run {
   stopped: boolean;
@@ -36,7 +37,12 @@ export function createMockBridge(): ClientBridge {
     history.push(envelope);
     emit({ kind: "envelope", hubId: HUB, envelope });
   };
+  const pushEphemeral = (sid: string | null, event: Event) => {
+    const envelope = { seq: 0, ts: Date.now(), session_id: sid, event };
+    emit({ kind: "envelope", hubId: HUB, envelope });
+  };
   const find = (id: string) => sessions.find((s) => s.id === id);
+  const workspaceAnswer = createMockWorkspaceHandler({ sessions, find, push, pushEphemeral });
   const patch = (id: string, partial: Partial<Session>) => {
     const s = find(id);
     if (!s) return;
@@ -463,8 +469,10 @@ export function createMockBridge(): ClientBridge {
         push(null, { type: "hub_invalidated", scope: "mcps" });
         return { type: "external_mcps", servers: externalMcps };
       }
-      default:
-        return { type: "ok" };
+      default: {
+        const ws = workspaceAnswer(command);
+        return ws ?? { type: "ok" };
+      }
     }
   }
 

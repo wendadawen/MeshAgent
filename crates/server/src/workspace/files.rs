@@ -1,11 +1,29 @@
-//! 本机目录选择。
+//! 本机目录选择与工作区只读文件浏览、预览及搜索（严格路径沙箱禁越界）。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use mesh_protocol::DirEntryInfo;
+use mesh_protocol::{DirEntryInfo, FileContent, FileEntry, FileSearchMatch};
 
 use crate::workspace::traits::{DirListing, FileSystem, WorkspaceError};
+
+const MAX_READ_BYTES: usize = 256 * 1024;
+const MAX_SEARCH_MATCHES: usize = 120;
+const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
+const MAX_WALK_FILES: usize = 6_000;
+const MAX_PREVIEW_CHARS: usize = 200;
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "__pycache__",
+];
 
 /// 本机文件系统实现。
 #[derive(Debug, Default, Clone)]
@@ -33,6 +51,59 @@ fn home_dir() -> Result<PathBuf, WorkspaceError> {
 
 fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn to_slash_path(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+async fn resolve_jailed_path(
+    root: &Path,
+    rel_path: Option<&str>,
+) -> Result<(PathBuf, PathBuf), WorkspaceError> {
+    let canon_root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|err| WorkspaceError::NotFound(format!("{}: {err}", display_path(root))))?;
+    let rel = rel_path.unwrap_or("").trim().trim_start_matches('/');
+    if rel.is_empty() {
+        return Ok((canon_root.clone(), canon_root));
+    }
+    let rel_buf = PathBuf::from(rel);
+    for comp in rel_buf.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "禁止越界访问路径: {rel}"
+            )));
+        }
+    }
+    let candidate = canon_root.join(&rel_buf);
+    let canon_target =
+        tokio::fs::canonicalize(&candidate)
+            .await
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => WorkspaceError::NotFound(rel.to_owned()),
+                _ => WorkspaceError::Io(err.to_string()),
+            })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "路径超出项目根目录范围: {rel}"
+        )));
+    }
+    Ok((canon_root, canon_target))
+}
+
+fn is_probably_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    sample.contains(&0)
 }
 
 #[async_trait]
@@ -96,6 +167,207 @@ impl FileSystem for LocalFileSystem {
             entries,
         })
     }
+
+    async fn list_files(
+        &self,
+        root: &Path,
+        rel_path: Option<&str>,
+    ) -> Result<Vec<FileEntry>, WorkspaceError> {
+        let (canon_root, target) = resolve_jailed_path(root, rel_path).await?;
+        let meta = tokio::fs::metadata(&target)
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        if !meta.is_dir() {
+            return Err(WorkspaceError::InvalidPath("目标不是目录".into()));
+        }
+        let mut reader = tokio::fs::read_dir(&target)
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        let mut entries = Vec::new();
+        while let Some(entry) = reader
+            .next_entry()
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))?
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                continue;
+            }
+            let child = entry.path();
+            let Ok(child_meta) = tokio::fs::metadata(&child).await else {
+                continue;
+            };
+            let rel = child
+                .strip_prefix(&canon_root)
+                .map(to_slash_path)
+                .unwrap_or_else(|_| name.clone());
+            entries.push(FileEntry {
+                name,
+                path: rel,
+                is_dir: child_meta.is_dir(),
+                size: if child_meta.is_dir() {
+                    0
+                } else {
+                    child_meta.len()
+                },
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    async fn read_file(&self, root: &Path, rel_path: &str) -> Result<FileContent, WorkspaceError> {
+        let (canon_root, target) = resolve_jailed_path(root, Some(rel_path)).await?;
+        let meta = tokio::fs::metadata(&target)
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        if !meta.is_file() {
+            return Err(WorkspaceError::InvalidPath("目标不是普通文件".into()));
+        }
+        let size = meta.len();
+        let display_rel = target
+            .strip_prefix(&canon_root)
+            .map(to_slash_path)
+            .unwrap_or_else(|_| rel_path.to_owned());
+
+        let mut file = tokio::fs::File::open(&target)
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        let mut buf = Vec::with_capacity((size as usize).min(MAX_READ_BYTES + 1));
+        use tokio::io::AsyncReadExt;
+        (&mut file)
+            .take((MAX_READ_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+
+        let truncated = buf.len() > MAX_READ_BYTES || size > MAX_READ_BYTES as u64;
+        if buf.len() > MAX_READ_BYTES {
+            buf.truncate(MAX_READ_BYTES);
+        }
+        if is_probably_binary(&buf) {
+            return Ok(FileContent {
+                path: display_rel,
+                content: String::new(),
+                truncated: false,
+                binary: true,
+                total_lines: 0,
+                size,
+            });
+        }
+        let content = String::from_utf8_lossy(&buf).into_owned();
+        let total_lines = content.lines().count() as u32;
+        Ok(FileContent {
+            path: display_rel,
+            content,
+            truncated,
+            binary: false,
+            total_lines,
+            size,
+        })
+    }
+
+    async fn search_files(
+        &self,
+        root: &Path,
+        query: &str,
+        search_content: bool,
+    ) -> Result<Vec<FileSearchMatch>, WorkspaceError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (canon_root, _) = resolve_jailed_path(root, None).await?;
+        tokio::task::spawn_blocking(move || search_blocking(&canon_root, &needle, search_content))
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))
+    }
+}
+
+fn search_blocking(root: &Path, needle: &str, search_content: bool) -> Vec<FileSearchMatch> {
+    let mut matches = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        if matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        children.sort();
+        for path in children {
+            if matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES {
+                break;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if !IGNORED_DIRS.contains(&name.as_str()) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            visited += 1;
+            let rel = path
+                .strip_prefix(root)
+                .map(to_slash_path)
+                .unwrap_or_else(|_| name.clone());
+
+            if !search_content {
+                if rel.to_lowercase().contains(needle) {
+                    matches.push(FileSearchMatch {
+                        path: rel,
+                        line: None,
+                        preview: None,
+                    });
+                }
+                continue;
+            }
+            if meta.len() > MAX_SEARCH_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if is_probably_binary(&bytes) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            for (idx, line) in text.lines().enumerate() {
+                if line.to_lowercase().contains(needle) {
+                    let trimmed = line.trim();
+                    let preview: String = trimmed.chars().take(MAX_PREVIEW_CHARS).collect();
+                    matches.push(FileSearchMatch {
+                        path: rel.clone(),
+                        line: Some((idx + 1) as u32),
+                        preview: Some(preview),
+                    });
+                    if matches.len() >= MAX_SEARCH_MATCHES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    matches
 }
 
 #[cfg(test)]
@@ -103,47 +375,64 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn lists_dirs_and_rejects_files() -> Result<(), String> {
+    async fn lists_reads_searches_and_blocks_traversal() -> Result<(), String> {
         let root = std::env::temp_dir().join(format!("mesh-fs-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(root.join("b"))
+        tokio::fs::create_dir_all(root.join("src"))
             .await
-            .map_err(|err| err.to_string())?;
-        tokio::fs::create_dir_all(root.join("a"))
+            .map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(root.join("node_modules/pkg"))
             .await
-            .map_err(|err| err.to_string())?;
-        tokio::fs::create_dir_all(root.join(".hidden"))
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    println!(\"hello_mesh\");\n}\n",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("bin.dat"), [0u8, 1, 2, 3])
             .await
-            .map_err(|err| err.to_string())?;
-        tokio::fs::write(root.join("note.txt"), "hello")
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("node_modules/pkg/a.js"), "hello_mesh")
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|e| e.to_string())?;
 
         let fs = LocalFileSystem::new();
-        let root_text = root.to_str().ok_or("临时目录路径不是 UTF-8")?;
-        let listing = fs
-            .list_dirs(Some(root_text))
+        let top = fs
+            .list_files(&root, None)
             .await
-            .map_err(|err| err.to_string())?;
-        let canonical = tokio::fs::canonicalize(&root)
-            .await
-            .map_err(|err| err.to_string())?;
-        assert_eq!(listing.current, canonical.to_string_lossy());
-        assert_eq!(
-            listing
-                .entries
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a", "b"]
-        );
-        assert!(listing.parent.is_some());
+            .map_err(|e| e.to_string())?;
+        assert!(top.iter().any(|e| e.path == "src" && e.is_dir));
+        assert!(top.iter().any(|e| e.path == "bin.dat" && !e.is_dir));
 
-        let note = root.join("note.txt");
-        assert!(
-            fs.list_dirs(Some(note.to_str().ok_or("路径编码失败")?))
-                .await
-                .is_err()
-        );
+        // 越界访问必须被拦截
+        assert!(fs.read_file(&root, "../etc/passwd").await.is_err());
+
+        let rs = fs
+            .read_file(&root, "src/main.rs")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(!rs.binary && !rs.truncated && rs.total_lines == 3);
+        assert!(rs.content.contains("hello_mesh"));
+
+        let bin = fs
+            .read_file(&root, "bin.dat")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(bin.binary);
+
+        let by_name = fs
+            .search_files(&root, "main.rs", false)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].path, "src/main.rs");
+
+        let by_content = fs
+            .search_files(&root, "hello_mesh", true)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(by_content.len(), 1);
+        assert_eq!(by_content[0].line, Some(2));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
         Ok(())

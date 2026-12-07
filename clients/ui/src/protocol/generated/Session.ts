@@ -33,6 +33,10 @@ external_id: string | null,
  */
 parent_id: string | null, 
 /**
+ * 若为第 6 期 `/side` 旁路对话，指向所依附的主会话 ID（不进入左侧栏主会话列表）。
+ */
+side_of: string | null, 
+/**
  * 子会话对应的隔离 Git worktree 分支名（如有）。
  */
 worktree_branch: string | null, 

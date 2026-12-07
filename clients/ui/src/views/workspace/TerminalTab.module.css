@@ -1,0 +1,79 @@
+.root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--color-surface);
+}
+
+.banner {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.viewport {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 8px;
+  overflow: hidden;
+}
+
+.bootHint {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--color-surface);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  pointer-events: none;
+}
+
+.keybar {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  align-items: center;
+  padding: 6px 8px;
+  overflow-x: auto;
+  border-top: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+  scrollbar-width: none;
+}
+
+.keyBtn {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.keyBtn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .keybar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .keyBtn:not(:disabled):hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}

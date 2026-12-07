@@ -11,17 +11,21 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true             # 异步接口
+base64.workspace = true                  # PTY/网页代理二进制编解码
 chrono.workspace = true                  # 时间戳记录
+futures-util.workspace = true            # 异步流工具（CDP WebSocket 双向收发）
 hex.workspace = true                     # 哈希值十六进制编码
 mesh-protocol = { path = "../protocol" }     # 通信消息格式
 mesh-providers = { path = "../providers" }   # 编程助手驱动
 mesh-transport = { path = "../transport" }   # 网络监听与收发
+portable-pty.workspace = true            # 第 5 期跨平台交互式 PTY 终端
 serde.workspace = true                   # 序列化支持
 serde_json.workspace = true              # JSON 编解码
 sha2.workspace = true                    # 凭证哈希校验
 sqlx.workspace = true                    # 本地 SQLite 数据库
 thiserror.workspace = true               # 错误定义
 tokio.workspace = true                   # 异步运行时
+tokio-tungstenite.workspace = true       # 第 5 期本机 CDP WebSocket 客户端
 tracing.workspace = true                 # 日志记录
 tracing-subscriber.workspace = true      # 日志文件与终端输出
 uuid.workspace = true                    # 会话、链接与事件唯一编号
