@@ -236,6 +236,7 @@ function clearHubState() {
   useMesh.setState((s) => ({
     idleMinutes: null,
     enabledModels: {},
+    autoCompact: {},
     relayUrl: null,
     proxies: [],
     accounts: [],
@@ -444,6 +445,7 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
         useMesh.setState({
           idleMinutes: reply.idle_minutes,
           enabledModels: reply.enabled_models,
+          autoCompact: reply.auto_compact ?? {},
           relayUrl: reply.relay_url ?? null,
           proxies: reply.proxies ?? [],
         });
@@ -509,6 +511,7 @@ async function refreshHub() {
       useMesh.setState({
         idleMinutes: reply.idle_minutes,
         enabledModels: reply.enabled_models,
+        autoCompact: reply.auto_compact ?? {},
         relayUrl: reply.relay_url ?? null,
         proxies: reply.proxies ?? [],
       });

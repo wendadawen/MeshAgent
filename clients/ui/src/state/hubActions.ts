@@ -112,14 +112,15 @@ export async function renameCurrentLink(name: string) {
   }
 }
 
-/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、WSS 中继地址或代理池（只传要改的字段）。 */
+/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、自动压缩策略、WSS 中继地址或代理池（只传要改的字段）。 */
 export async function updateHubSettings(patch: {
   name?: string;
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
+  autoCompact?: Partial<Record<ProviderKind, string>>;
   relayUrl?: string;
   proxies?: ProxyEntry[];
-}) {
+}): Promise<boolean> {
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   try {
@@ -130,6 +131,7 @@ export async function updateHubSettings(patch: {
       enabled_models: patch.enabledModels ?? null,
       relay_url: patch.relayUrl ?? null,
       proxies: patch.proxies ?? null,
+      auto_compact: patch.autoCompact,
     });
     if (reply.type === "hub_settings") {
       if (patch.relayUrl !== undefined && targetHubId) {
@@ -137,11 +139,12 @@ export async function updateHubSettings(patch: {
         const clean = (reply.relay_url ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
         await updateHubNetwork(targetHubId, { relayUrl: clean });
       }
-      if (!isHubEpoch(epoch)) return;
+      if (!isHubEpoch(epoch)) return true;
       applyHubName(targetHubId, reply.name);
       useMesh.setState({
         idleMinutes: reply.idle_minutes,
         enabledModels: reply.enabled_models,
+        autoCompact: reply.auto_compact ?? {},
         relayUrl: reply.relay_url ?? null,
         proxies: reply.proxies ?? [],
       });
@@ -151,9 +154,15 @@ export async function updateHubSettings(patch: {
       if (patch.proxies !== undefined) {
         toast("代理列表已更新", "check");
       }
+      if (patch.autoCompact !== undefined) {
+        toast("自动压缩策略已保存，空闲会话自动生效", "check");
+      }
+      return true;
     }
+    return false;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
+    return false;
   }
 }
 
@@ -281,6 +290,23 @@ export async function setProviderEnabledModels(provider: ProviderKind, ids: stri
     nextMap[provider] = ids;
   }
   await updateHubSettings({ enabledModels: nextMap });
+}
+
+/** 设置单个厂商在 Hub 上的自动压缩策略（空字符串表示恢复 CLI 默认行为）。 */
+export async function setProviderAutoCompact(
+  provider: ProviderKind,
+  value: string,
+): Promise<boolean> {
+  const nextMap: Partial<Record<ProviderKind, string>> = {
+    ...useMesh.getState().autoCompact,
+  };
+  const trimmed = value.trim();
+  if (!trimmed) {
+    delete nextMap[provider];
+  } else {
+    nextMap[provider] = trimmed;
+  }
+  return updateHubSettings({ autoCompact: nextMap });
 }
 
 export async function refreshProviders() {

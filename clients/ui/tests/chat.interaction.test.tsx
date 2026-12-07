@@ -7,6 +7,7 @@ import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Session } from "../src/state/types";
 import { ChatView } from "../src/views/chat/ChatView";
+import { AgentDetail } from "../src/views/settings/AgentPages";
 import { SessionList } from "../src/views/sidebar/SessionList";
 
 function makeSession(id: string, title: string, provider: Session["provider"] = "agy"): Session {
@@ -91,5 +92,38 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(container.textContent).toContain("top-${session.id}");
     expect(container.textContent).toContain("$10 到 $20");
     expect(container.querySelector(".katex")).not.toBeNull();
+  });
+
+  it("Agent 设置详情页按厂商能力展示自动压缩预设或云端只读提示", () => {
+    useMesh.setState({
+      providers: [
+        {
+          kind: "agy",
+          label: "Antigravity",
+          available: true,
+          version: "1.5.15",
+          models: [],
+        },
+        {
+          kind: "cursor",
+          label: "Cursor",
+          available: true,
+          version: "2.0.0",
+          models: [],
+        },
+      ],
+      autoCompact: { agy: "90%" },
+    });
+
+    const agyView = render(<AgentDetail kind="agy" onBack={() => {}} />);
+    expect(agyView.container.textContent).toContain("上下文自动压缩");
+    expect(agyView.container.textContent).toContain("默认 (~512K)");
+    expect(agyView.container.textContent).toContain("90%");
+    agyView.unmount();
+
+    const cursorView = render(<AgentDetail kind="cursor" onBack={() => {}} />);
+    expect(cursorView.container.textContent).toContain("云端托管");
+    expect(cursorView.container.textContent).toContain("Cursor 由云端管理上下文");
+    cursorView.unmount();
   });
 });
