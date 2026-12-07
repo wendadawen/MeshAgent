@@ -126,7 +126,7 @@ MeshAgent/
 │   │
 │   ├── transport/                          # [1期] 仅依赖 protocol；Hub 与 Link 共用传输层
 │   │   ├── src/
-│   │   │   ├── traits.rs                   # [接口 2] Transport / Listener / Channel / FrameCipher
+│   │   │   ├── traits.rs                   # [接口 2] Transport / Listener / Channel
 │   │   │   ├── lan/                        # [1期] 本机 & 同 Wi-Fi 局域网直连
 │   │   │   ├── crypto.rs                   # [2期] Noise 端到端加密
 │   │   │   ├── wss/                        # [2期] 远程 WSS 加密中继客户端
@@ -135,7 +135,7 @@ MeshAgent/
 │   │
 │   ├── providers/                          # [1期] 仅依赖 protocol；四层清晰抽象
 │   │   └── src/
-│   │       ├── traits.rs                   # [接口 3] SessionDriver（含 probe_quota）/ CliInstaller
+│   │       ├── traits.rs                   # [接口 3] SessionDriver（含 probe_quota）
 │   │       ├── registry.rs                 # 并发厂商与额度探测注册表
 │   │       ├── process.rs                  # OS 子进程探测、敏感环境清理与回收
 │   │       ├── stdio/                      # 双向 NDJSON 与 JSON-RPC 2.0 通道
@@ -152,10 +152,10 @@ MeshAgent/
 │   │       ├── lib.rs                      # 模块装配入口
 │   │       ├── logging.rs                  # 4MB 轮转文件日志 + stderr 镜像
 │   │       ├── storage/                    # [底座] 数据持久化
-│   │       │   ├── traits.rs               # [接口 4] Store + BlobStore
+│   │       │   ├── traits.rs               # [接口 4] Store
 │   │       │   └── sqlite.rs               # [1期] SQLite WAL 实现
 │   │       ├── workspace/                  # [底座] 本机项目操作（与对话零耦合）
-│   │       │   ├── traits.rs               # [接口 5] FileSystem / GitOps / TerminalHost
+│   │       │   ├── traits.rs               # [接口 5] FileSystem
 │   │       │   ├── files.rs                # [1期选目录 · 5期浏览预览]
 │   │       │   ├── git.rs                  # [4期 worktree · 5期提交图]
 │   │       │   └── terminal.rs             # [5期] 远程 PTY 与后台进程
@@ -168,6 +168,11 @@ MeshAgent/
 │   │       ├── traits.rs                   # [接口 6] HubConnector / HubStore
 │   │       ├── conn.rs                     # 单条 Hub 连接：局域网优先切中继、强心跳、秒级重连、since_seq 补齐
 │   │       └── pool.rs                     # 多 Hub 连接池与配对
+│   │
+│   └── updater/                            # 零内部依赖；桌面与移动端共用的更新镜像路由、minisign 验签与安全下载引擎
+│       └── src/
+│           ├── lib.rs                      # 更新配置、镜像候选排序与平台客户端公共入口
+│           └── android.rs                  # Android manifest 验签、版本比较与防重入安全下载
 │
 ├── clients/
 │   ├── ui/                                 # [1期] 100% 共享 React 界面（桌面与手机共用）
@@ -194,10 +199,10 @@ MeshAgent/
 | 序号 | 接口文件 | 核心职责 | 解耦目的 |
 | --- | --- | --- | --- |
 | 1 | `crates/protocol/src/lib.rs` | `Command → Reply` 与带序号 `EventEnvelope` | 前后端唯一契约源，自动生成 TS 类型 |
-| 2 | `crates/transport/src/traits.rs` | `Transport` / `Listener` / `Channel` / `FrameCipher` | `lan` / `wss` / 未来 `p2p` 完全可插拔 |
-| 3 | `crates/providers/src/traits.rs` | `SessionDriver`（含 `probe_quota`）/ `CliInstaller` | 厂商协议怪癖与额度探测锁死在各自目录内部 |
-| 4 | `crates/server/src/storage/traits.rs` | `Store` / `BlobStore` | 业务层不直接写 SQL 或磁盘路径 |
-| 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` / `GitOps` / `TerminalHost` | 本机项目操作与对话内核隔离 |
+| 2 | `crates/transport/src/traits.rs` | `Transport` / `Listener` / `Channel` | `lan` / `wss` / 未来 `p2p` 完全可插拔 |
+| 3 | `crates/providers/src/traits.rs` | `SessionDriver`（含 `probe_quota`） | 厂商协议怪癖与额度探测锁死在各自目录内部 |
+| 4 | `crates/server/src/storage/traits.rs` | `Store` | 业务层不直接写 SQL 或磁盘路径 |
+| 5 | `crates/server/src/workspace/traits.rs` | `FileSystem` | 本机项目操作与对话内核隔离 |
 | 6 | `crates/connector/src/traits.rs` | `HubConnector` / `HubStore` | 连接引擎与平台安全存储解耦 |
 | 7 | `clients/ui/src/bridge/interface.ts` | `ClientBridge` | 界面层零原生 API 依赖，全端 100% 共用 |
 
