@@ -341,8 +341,17 @@ export function createMockBridge(): ClientBridge {
         if (command.archived) stop(command.session_id);
         patch(command.session_id, {
           archived: command.archived,
+          ...(command.archived ? { pinned_at: null } : {}),
         });
         return { type: "ok" };
+      case "pin_session": {
+        const s = find(command.session_id);
+        if (s && !s.archived && !s.parent_id) {
+          s.pinned_at = command.pinned ? (s.pinned_at ?? Date.now()) : null;
+          push(command.session_id, { type: "session_updated", session: { ...s } });
+        }
+        return { type: "ok" };
+      }
       case "compact_session": {
         const sid = command.session_id;
         const turnId = `k${Date.now()}`;

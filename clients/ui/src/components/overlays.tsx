@@ -142,38 +142,50 @@ export function Dialog(props: {
   );
 }
 
-/** 有 `detail` 的提示可展开原始说明，并带关闭按钮。 */
+/** 全局轻提示与独立错误提示条：错误具备明显错误语义边框与关闭按钮，带 `detail` 可展开查看。 */
 export function Toasts(props: {
-  items: { id: number; text: string; icon: IconName; detail: string }[];
+  items: { id: number; text: string; icon: IconName; tone: "info" | "error"; detail: string }[];
   onClose: (id: number) => void;
 }) {
   if (props.items.length === 0) return null;
   return (
     <div className={styles.toasts}>
-      {props.items.map((t) => (
-        <div key={t.id} className={cx(styles.toast, t.detail && styles.toastSticky)}>
-          <Icon name={t.icon} size={14} className={styles.toastIco} />
-          <div className={styles.toastBody}>
-            {t.text}
-            {t.detail ? (
-              <details className={styles.toastDetail}>
-                <summary>详情</summary>
-                <pre>{t.detail}</pre>
-              </details>
+      {props.items.map((t) => {
+        const isError = t.tone === "error";
+        const interactive = Boolean(t.detail) || isError;
+        return (
+          <div
+            key={t.id}
+            role={isError ? "alert" : "status"}
+            className={cx(
+              styles.toast,
+              isError && styles.toastError,
+              interactive && styles.toastSticky,
+            )}
+          >
+            <Icon name={t.icon} size={14} className={styles.toastIco} />
+            <div className={styles.toastBody}>
+              {t.text}
+              {t.detail ? (
+                <details className={styles.toastDetail}>
+                  <summary>详情</summary>
+                  <pre>{t.detail}</pre>
+                </details>
+              ) : null}
+            </div>
+            {interactive ? (
+              <button
+                type="button"
+                className={styles.toastClose}
+                aria-label="关闭"
+                onClick={() => props.onClose(t.id)}
+              >
+                <Icon name="x" size={13} />
+              </button>
             ) : null}
           </div>
-          {t.detail ? (
-            <button
-              type="button"
-              className={styles.toastClose}
-              aria-label="关闭"
-              onClick={() => props.onClose(t.id)}
-            >
-              <Icon name="x" size={13} />
-            </button>
-          ) : null}
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

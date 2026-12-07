@@ -12,7 +12,7 @@ import { capabilities, requestCamera } from "../../state/connection";
 import { VENDOR_NAME, titleOf } from "../../state/format";
 import { addHub } from "../../state/hubActions";
 import { filterVisibleModels, useSession } from "../../state/selectors";
-import { toast, useMesh } from "../../state/store";
+import { useMesh } from "../../state/store";
 import type { PermissionMode, ProviderKind, RosterRow, SessionRoster } from "../../state/types";
 import { closeDialog } from "../../state/ui";
 import styles from "./Dialogs.module.css";
@@ -332,6 +332,7 @@ export function RosterDialog(props: { sessionId: string }) {
 export function AddHubDialog(props: { initialScan?: boolean }) {
   const canScan = capabilities().canScanQr;
   const [code, setCode] = useState("");
+  const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
 
@@ -345,9 +346,10 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
 
   const connectWith = async (raw: string) => {
     if (!raw.trim()) {
-      toast("请输入配对码", "alert");
+      setError("请输入配对码");
       return;
     }
+    setError("");
     setBusy(true);
     const added = await addHub(raw);
     setBusy(false);
@@ -390,7 +392,10 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
           className={styles.full}
           value={code}
           placeholder="ma1-…（在该 Hub 的「Hub → Link」里生成）"
-          onChange={(e) => setCode(e.target.value)}
+          onChange={(e) => {
+            setCode(e.target.value);
+            if (error) setError("");
+          }}
           onKeyDown={(e) => {
             if (isPlainEnter(e)) void connectWith(code);
           }}
@@ -402,6 +407,11 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
           </Button>
         ) : null}
       </div>
+      {error ? (
+        <div className={styles.fieldErr} role="alert">
+          {error}
+        </div>
+      ) : null}
     </Dialog>
   );
 }

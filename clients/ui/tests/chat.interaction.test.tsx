@@ -6,6 +6,7 @@ import { ApprovalCard } from "../src/components/DecisionCards";
 import { Markdown } from "../src/components/Markdown";
 import { ToolCard, ToolGroup } from "../src/components/ToolCard";
 import * as actionsMod from "../src/state/actions";
+import * as hubActionsMod from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import type { EventEnvelope, RosterRow, Session } from "../src/state/types";
@@ -37,6 +38,7 @@ function makeSession(id: string, title: string, provider: Session["provider"] = 
     roster_row_id: null,
     roster: { rows: [], silent_wake_minutes: 5 },
     archived: false,
+    pinned_at: null,
     context_used: 120_000,
     context_limit: 1_048_576,
     process_alive: true,
@@ -525,5 +527,40 @@ describe("ChatView & Sidebar core interactions", () => {
     });
     cancelSpy.mockRestore();
     comp.unmount();
+  });
+
+  it("AgentDetail 模型显示区域提供刷新按钮并正确展示刷新态", async () => {
+    let finishRefresh: () => void = () => {};
+    const refreshSpy = vi.spyOn(hubActionsMod, "refreshProviders").mockImplementation(
+      () => new Promise<void>((resolve) => { finishRefresh = resolve; }),
+    );
+    const server = { version: "0.4.1", hub_id: "h1", hostname: "mac", os: "macos", protocol_version: 1 };
+    const model = {
+      id: "gemini-4-neon", label: "Gemini 4 Neon", supports_image: true,
+      efforts: [], supports_fast: false, supports_thinking: false, context_window: null,
+    };
+    useMesh.setState({
+      connection: { state: "connected", via: "direct", latencyMs: 5, server },
+      currentLink: { id: "l1", name: "mac", level: "admin", created_at: 0, last_seen_at: 0 },
+      providers: [{
+        kind: "agy", label: "Antigravity CLI", protocol: "ACP", available: true,
+        version: "1.5.25", models: [model], default_model: "gemini-4-neon",
+        auto_compact: { mode: "fixed_default", default_label: "~512K" },
+      }],
+    });
+    const view = render(<AgentDetail kind="agy" onBack={() => {}} />);
+    const btn = Array.from(view.container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "刷新",
+    );
+    expect(btn).toBeDefined();
+    if (btn) fireEvent.click(btn);
+    await waitFor(() => {
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(view.container.textContent).toContain("刷新中…");
+    });
+    await act(async () => { finishRefresh(); });
+    await waitFor(() => expect(view.container.textContent).not.toContain("刷新中…"));
+    refreshSpy.mockRestore();
+    view.unmount();
   });
 });

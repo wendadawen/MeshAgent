@@ -10,7 +10,6 @@ import type {
 } from "../bridge/interface";
 export type { UpdateMirrorMode };
 import { reportError } from "./errors";
-import { toast } from "./store";
 
 export interface UpdaterStore {
   supported: boolean;
@@ -102,7 +101,6 @@ export async function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>) {
   try {
     const config = await activeBridge.setUpdateConfig(input);
     useUpdater.setState({ config });
-    toast("更新设置已保存", "check");
   } catch (err) {
     reportError(err);
   }

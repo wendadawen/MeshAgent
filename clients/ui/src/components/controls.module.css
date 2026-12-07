@@ -249,6 +249,36 @@
   color: var(--color-accent);
 }
 
+.dotSlot {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+}
+
+.dotSlotLarge {
+  width: 14px;
+  height: 14px;
+}
+
+.dotRunning {
+  color: var(--color-accent);
+}
+
+.dotRunning svg {
+  stroke-width: 2;
+}
+
+.dotUnread {
+  color: var(--color-ok);
+}
+
+.dotUnread svg {
+  stroke-width: 2.2;
+}
+
 .dot {
   flex: none;
   width: 7px;
@@ -262,17 +292,11 @@
   height: 9px;
 }
 
-.dot-running {
-  background: var(--color-accent);
-  animation: breathe 1.6s ease-in-out infinite;
-}
-
 .dot-waiting {
   background: var(--color-warn);
   animation: pulse 1.4s ease-out infinite;
 }
 
-.dot-unread,
 .dot-relay {
   background: var(--color-accent);
 }
@@ -293,18 +317,6 @@
 
 .dot-offline {
   background: var(--color-text-4);
-}
-
-@keyframes breathe {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.35;
-    transform: scale(0.8);
-  }
 }
 
 @keyframes pulse {

@@ -78,10 +78,10 @@ export function errorLine(err: unknown): string {
   return error.detail ? `${TEXT[error.code]}：${error.detail}` : TEXT[error.code];
 }
 
-/** 弹出错误提示，有原始说明时可展开查看。 */
+/** 弹出错误提示（独立错误视觉样式），有原始说明时可展开查看。 */
 export function alertError(err: unknown) {
   const error = toError(err);
-  toast(TEXT[error.code], "alert", error.detail);
+  toast(TEXT[error.code], "alert", error.detail, "error");
 }
 
 /** 同 `alertError`，但当前 Hub 的连接类错误静默（已体现在横幅与侧栏状态里）。 */

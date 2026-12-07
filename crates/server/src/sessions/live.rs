@@ -444,6 +444,7 @@ mod tests {
             created_at: 1_000,
             updated_at: 1_000,
             archived: false,
+            pinned_at: None,
             parent_id: None,
             worktree_base_branch: None,
             roster_row_id: None,

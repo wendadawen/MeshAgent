@@ -153,6 +153,7 @@ export function makeSession(
     roster_row_id: null,
     roster: { rows: [], silent_wake_minutes: 5 },
     archived: false,
+    pinned_at: null,
     context_used: 0,
     context_limit: 0,
     process_alive: false,

@@ -84,6 +84,12 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        if !cols.iter().any(|c| c.1 == "pinned_at") {
+            sqlx::query("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER")
+                .execute(&pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
         Ok(Self { pool })
     }
 }
@@ -159,6 +165,7 @@ impl Store for SqliteStore {
             .bind(&session.roster_row_id)
             .bind(roster_json)
             .bind(archived)
+            .bind(session.pinned_at)
             .bind(opt_i64(session.context_used, "context_used")?)
             .bind(as_i64(session.context_limit, "context_limit")?)
             .bind(session.created_at)

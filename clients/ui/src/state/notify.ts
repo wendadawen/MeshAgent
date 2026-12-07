@@ -1,9 +1,8 @@
-// 前端系统通知、应用内提示与提示音分发：仅负责把状态层产出的 Alert 按偏好投递。
+// 前端系统通知与提示音分发：仅负责把状态层产出的 Alert 按偏好投递（不再叠加重复的应用内 Toast）。
 
 import type { ClientBridge } from "../bridge/interface";
 import { errorText, fail, reportError } from "./errors";
 import { usePrefs } from "./prefs";
-import { toast } from "./store";
 import type { Alert } from "./types";
 
 const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
@@ -15,9 +14,9 @@ const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
 /** 复用单个 AudioContext 实例，避免自动播放受限时反复创建泄露原生音频线程。 */
 let sharedAudioCtx: AudioContext | null = null;
 
-/** 按本 Link 的通知开关决定是否弹系统通知、应用内提示与提示音。 */
+/** 按本 Link 的通知开关决定是否弹系统原生通知与提示音（单通道提醒，避免与应用内 Toast 重复打扰）。 */
 export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
-  // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留应用内 Toast 与提示音避免重复弹出。
+  // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留提示音避免重复弹出。
   const native =
     bridge?.capabilities.canNativeNotify && !bridge.capabilities.nativeBackgroundNotify
       ? bridge
@@ -32,11 +31,10 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       alert.kind === "failed"
         ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
         : ALERT_TEXT[alert.kind];
-    // 仅在窗口后台或处于其他会话时弹出桌面系统通知，避免正盯着当前对话时重复打扰。
+    // 窗口后台或用户位于其他会话/页面时统一走系统原生通知，避免正盯着当前对话时重复打扰。
     if (native && (alert.away || (typeof document !== "undefined" && document.hidden))) {
       void native.notify(alert.title, text).catch(reportError);
     }
-    if (alert.away) toast(`「${alert.title}」${text}`, alert.kind === "done" ? "check" : "alert");
     if (prefs.sound && !chimed) {
       chimed = true;
       playChime();

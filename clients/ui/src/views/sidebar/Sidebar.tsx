@@ -3,9 +3,8 @@
 import { useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
-import { archive, selectSession } from "../../state/actions";
+import { archive, pin, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
-import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { SessionList } from "./SessionList";
@@ -23,7 +22,6 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const settingsOpen = useMesh((s) => s.mode === "settings");
   const online = useMesh((s) => s.connection.state === "connected");
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
-  const togglePin = usePrefs((s) => s.togglePin);
   const canScan = capabilities().canScanQr;
 
   return (
@@ -95,7 +93,7 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
                   pinned={false}
                   runStartedAt={null}
                   onSelect={() => selectSession(s.id)}
-                  onPin={() => togglePin(s.id)}
+                  onPin={() => void pin(s.id, s.pinned_at === null)}
                   onArchive={() => void archive(s.id, false)}
                 />
               ))
