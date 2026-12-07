@@ -4,4 +4,4 @@ pub mod files;
 pub mod traits;
 
 pub use files::LocalFileSystem;
-pub use traits::{DirListing, FileSystem, GitOps, TerminalHost, WorkspaceError, WorktreeHandle};
+pub use traits::{DirListing, FileSystem, WorkspaceError};

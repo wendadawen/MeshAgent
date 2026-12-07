@@ -17,7 +17,7 @@ mod links;
 
 use codec::{
     EventRow, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64, as_u64, codec_err,
-    enum_token, like_pattern, opt_i64, query_err,
+    enum_token, event_type_name, like_pattern, opt_i64, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -217,21 +217,36 @@ impl Store for SqliteStore {
         rows.into_iter().map(SessionRow::into_session).collect()
     }
 
+    async fn reset_busy_sessions(&self, now: i64) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "UPDATE sessions SET status = 'idle', updated_at = ? \
+             WHERE status IN ('running', 'waiting_approval', 'waiting_question', 'queued')",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(query_err)?;
+        Ok(result.rows_affected())
+    }
+
     async fn append_event(
         &self,
         session_id: Option<&str>,
         event: Event,
     ) -> Result<EventEnvelope, StoreError> {
         let ts = chrono::Utc::now().timestamp_millis();
+        let event_type = event_type_name(&event);
         let payload = serde_json::to_string(&event).map_err(codec_err)?;
-        let result =
-            sqlx::query("INSERT INTO events (ts, session_id, payload_json) VALUES (?, ?, ?)")
-                .bind(ts)
-                .bind(session_id)
-                .bind(payload)
-                .execute(&self.pool)
-                .await
-                .map_err(query_err)?;
+        let result = sqlx::query(
+            "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
+        )
+        .bind(ts)
+        .bind(session_id)
+        .bind(event_type)
+        .bind(payload)
+        .execute(&self.pool)
+        .await
+        .map_err(query_err)?;
         let seq = as_u64(result.last_insert_rowid(), "seq")?;
         Ok(EventEnvelope {
             seq,
@@ -257,15 +272,6 @@ impl Store for SqliteStore {
         .await
         .map_err(query_err)?;
         rows.into_iter().map(EventRow::into_envelope).collect()
-    }
-
-    async fn list_session_events(
-        &self,
-        session_id: &str,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        self.list_session_events_before(session_id, None, limit)
-            .await
     }
 
     async fn list_session_events_before(
@@ -317,10 +323,7 @@ impl Store for SqliteStore {
         let rows: Vec<EventRow> = sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
              WHERE session_id = ? \
-               AND (payload_json LIKE '%\"turn_finished\"%' \
-                 OR payload_json LIKE '%\"context_updated\"%' \
-                 OR payload_json LIKE '%\"session_cleared\"%' \
-                 OR payload_json LIKE '%\"agent_switched\"%') \
+               AND event_type IN ('turn_finished', 'context_updated', 'session_cleared', 'agent_switched') \
              ORDER BY seq ASC",
         )
         .bind(session_id)
@@ -336,7 +339,7 @@ impl Store for SqliteStore {
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let rows: Vec<EventRow> = sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE ts >= ? AND payload_json LIKE '%\"turn_finished\"%' ORDER BY seq ASC",
+             WHERE event_type = 'turn_finished' AND ts >= ? ORDER BY seq ASC",
         )
         .bind(since_ts)
         .fetch_all(&self.pool)
@@ -347,6 +350,10 @@ impl Store for SqliteStore {
 
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {
         links::save(&self.pool, link).await
+    }
+
+    async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError> {
+        links::get(&self.pool, link_id).await
     }
 
     async fn find_link_by_token_hash(

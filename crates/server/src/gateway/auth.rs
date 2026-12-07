@@ -1,11 +1,14 @@
 //! 一次性配对码（含首次配对码）、Link 凭证签发与分级鉴权。所有 Link 一律平等，没有本机特权身份。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, LinkInfo, LinkLevel, PairingPayload};
+use mesh_protocol::{
+    Command, ErrorCode, ErrorPayload, LinkInfo, LinkLevel, PairingPayload, PermissionMode,
+};
 use mesh_transport::{NoiseKeypair, sanitize_relay_url_for_pairing};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -19,9 +22,10 @@ use crate::storage::{Store, StoreError, StoredLink};
 const PAIRING_TTL_SECS: i64 = 600;
 const PAIRING_LIMIT: usize = 16;
 const LINK_NAME_MAX_CHARS: usize = 32;
-/// 60 秒滑窗内允许的鉴权/配对码失败上限，防止未认证连接高频撞库。
+/// 单来源 60 秒滑窗内允许的鉴权/配对码失败上限，按来源隔离防单个异常端连坐正常设备。
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_FAIL_LIMIT: usize = 24;
+const AUTH_FAIL_MAX_BUCKETS: usize = 256;
 /// 首次配对码文件（Hub 还没有任何 Link 时生成，仅本机用户可读）。
 pub const FIRST_PAIRING_FILE: &str = "pairing.code";
 const NOISE_KEY_REL_PATH: &str = "secrets/noise.key";
@@ -75,7 +79,7 @@ pub struct AuthService {
     keypair: NoiseKeypair,
     first_code_path: PathBuf,
     pending: Mutex<VecDeque<PendingCode>>,
-    auth_failures: Mutex<VecDeque<Instant>>,
+    auth_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
     write_lock: Mutex<()>,
     revoked_tx: broadcast::Sender<String>,
 }
@@ -93,7 +97,7 @@ impl AuthService {
             }
         };
         let key_path = data_dir.join(NOISE_KEY_REL_PATH);
-        let keypair = load_or_migrate_keypair(&key_path, store.as_ref()).await?;
+        let keypair = load_or_create_keypair(&key_path)?;
         let (revoked_tx, _) = broadcast::channel(64);
         Ok(Self {
             store,
@@ -101,7 +105,7 @@ impl AuthService {
             keypair,
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
             pending: Mutex::new(VecDeque::new()),
-            auth_failures: Mutex::new(VecDeque::new()),
+            auth_failures: Mutex::new(HashMap::new()),
             write_lock: Mutex::new(()),
             revoked_tx,
         })
@@ -198,64 +202,73 @@ impl AuthService {
     /// 核销配对码并签发 Link 凭证。明文凭证只返回这一次，库中仅存哈希。
     pub async fn redeem_pairing_code(
         &self,
+        peer: &str,
         code: &str,
         link_name: &str,
     ) -> Result<(LinkInfo, String), AuthError> {
-        self.check_rate_limit().await?;
+        let bucket = rate_limit_bucket(peer);
+        self.check_rate_limit(&bucket).await?;
         let link_name = valid_name(link_name)?;
         let payload = match PairingPayload::decode(code) {
             Ok(p) if p.node_id == self.node_id => p,
             _ => {
-                self.record_auth_failure().await;
+                self.record_auth_failure(&bucket).await;
                 return Err(AuthError::PairingInvalid);
             }
         };
         let now = now_secs();
-        let level = {
+        let consumed = {
             let mut pending = self.pending.lock().await;
             let index = pending
                 .iter()
                 .position(|item| ct_eq(&item.secret, &payload.secret));
             let Some(item) = index.and_then(|i| pending.remove(i)) else {
                 drop(pending);
-                self.record_auth_failure().await;
+                self.record_auth_failure(&bucket).await;
                 return Err(AuthError::PairingInvalid);
             };
             if item.expires_at <= now {
                 drop(pending);
-                self.record_auth_failure().await;
+                self.record_auth_failure(&bucket).await;
                 return Err(AuthError::PairingExpired);
             }
-            item.level
+            item
         };
         let token = random_token();
         let seen = now_ms();
         let info = LinkInfo {
             id: Uuid::new_v4().to_string(),
             name: link_name,
-            level,
+            level: consumed.level,
             paired_at: seen,
             last_seen_at: seen,
         };
-        self.store
+        if let Err(err) = self
+            .store
             .save_link(&StoredLink {
                 info: info.clone(),
                 token_hash: token_hash(&token),
             })
-            .await?;
+            .await
+        {
+            // 落盘失败时回滚待用配对码，避免一次性配对码被静默消耗。
+            self.pending.lock().await.push_front(consumed);
+            return Err(err.into());
+        }
         remove_quietly(&self.first_code_path);
         Ok((info, token))
     }
 
     /// 按凭证哈希查找已配对 Link。
-    pub async fn authenticate(&self, token: &str) -> Result<Principal, AuthError> {
-        self.check_rate_limit().await?;
+    pub async fn authenticate(&self, peer: &str, token: &str) -> Result<Principal, AuthError> {
+        let bucket = rate_limit_bucket(peer);
+        self.check_rate_limit(&bucket).await?;
         let Some(link) = self
             .store
             .find_link_by_token_hash(&token_hash(token))
             .await?
         else {
-            self.record_auth_failure().await;
+            self.record_auth_failure(&bucket).await;
             return Err(AuthError::Unauthorized);
         };
         self.store.touch_link(&link.info.id, now_ms()).await?;
@@ -265,24 +278,33 @@ impl AuthService {
         })
     }
 
-    async fn check_rate_limit(&self) -> Result<(), AuthError> {
+    async fn check_rate_limit(&self, bucket: &str) -> Result<(), AuthError> {
         let mut guard = self.auth_failures.lock().await;
         let now = Instant::now();
-        while guard
-            .front()
-            .is_some_and(|ts| now.duration_since(*ts) >= AUTH_FAIL_WINDOW)
+        prune_auth_failures(&mut guard, now);
+        if guard
+            .get(bucket)
+            .is_some_and(|queue| queue.len() >= AUTH_FAIL_LIMIT)
         {
-            guard.pop_front();
-        }
-        if guard.len() >= AUTH_FAIL_LIMIT {
             return Err(AuthError::Invalid("认证失败次数过多，请稍后再试".into()));
         }
         Ok(())
     }
 
-    async fn record_auth_failure(&self) {
+    async fn record_auth_failure(&self, bucket: &str) {
         let mut guard = self.auth_failures.lock().await;
-        guard.push_back(Instant::now());
+        let now = Instant::now();
+        prune_auth_failures(&mut guard, now);
+        if !guard.contains_key(bucket)
+            && guard.len() >= AUTH_FAIL_MAX_BUCKETS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.entry(bucket.to_owned()).or_default().push_back(now);
     }
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, AuthError> {
@@ -290,10 +312,9 @@ impl AuthService {
     }
 
     pub async fn link(&self, link_id: &str) -> Result<LinkInfo, AuthError> {
-        self.list_links()
+        self.store
+            .get_link(link_id)
             .await?
-            .into_iter()
-            .find(|link| link.id == link_id)
             .ok_or(AuthError::Unauthorized)
     }
 
@@ -361,18 +382,35 @@ impl AuthService {
     }
 }
 
-/// 按 Link 权限级别限制指令。未持有凭证的连接不走这里。
+/// 按 Link 权限级别与细粒度策略校验指令。未持有凭证的连接不走这里。
 pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPayload> {
     if principal.level < min_level(command) {
-        Err(ErrorCode::Forbidden.into())
-    } else {
-        Ok(())
+        return Err(ErrorCode::Forbidden.into());
     }
-}
-
-/// 判断指令是否需要管理级权限。
-pub fn requires_admin(command: &Command) -> bool {
-    min_level(command) == LinkLevel::Admin
+    if principal.level < LinkLevel::Admin {
+        match command {
+            Command::CreateSession {
+                permission: Some(PermissionMode::Auto),
+                ..
+            } => {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "读写权限 Link 不能创建自动放行（Auto）会话，请使用需审批（Ask）模式",
+                ));
+            }
+            Command::SetSessionPermission {
+                permission: PermissionMode::Auto,
+                ..
+            } => {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "读写权限 Link 不能将会话切换为自动放行（Auto）模式",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn min_level(command: &Command) -> LinkLevel {
@@ -459,11 +497,32 @@ fn ct_eq(left: &str, right: &str) -> bool {
     diff == 0
 }
 
-/// 优先从 `secrets/noise.key` (`0o600`) 读取私钥；兼容平滑迁移历史 `meta.noise_private_key` 并清库。
-async fn load_or_migrate_keypair(
-    key_path: &Path,
-    store: &dyn Store,
-) -> Result<NoiseKeypair, ServerError> {
+fn rate_limit_bucket(peer: &str) -> String {
+    let trimmed = peer.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return sock.ip().to_string();
+    }
+    if trimmed.is_empty() {
+        "unknown".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn prune_auth_failures(buckets: &mut HashMap<String, VecDeque<Instant>>, now: Instant) {
+    buckets.retain(|_, queue| {
+        while queue
+            .front()
+            .is_some_and(|ts| now.duration_since(*ts) >= AUTH_FAIL_WINDOW)
+        {
+            queue.pop_front();
+        }
+        !queue.is_empty()
+    });
+}
+
+/// 从 `secrets/noise.key` (`0o600`) 读取或首次生成静态 Noise 私钥。
+fn load_or_create_keypair(key_path: &Path) -> Result<NoiseKeypair, ServerError> {
     match std::fs::read_to_string(key_path) {
         Ok(raw) if !raw.trim().is_empty() => {
             tighten_private_file(key_path).map_err(store_err)?;
@@ -472,17 +531,8 @@ async fn load_or_migrate_keypair(
         }
         Ok(_) => Err(ServerError::Runtime("Hub Noise 私钥文件为空".into())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let legacy = store
-                .get_meta("noise_private_key")
-                .await
-                .map_err(store_err)?;
-            let kp = match legacy {
-                Some(raw) if !raw.trim().is_empty() => NoiseKeypair::from_private_base64(&raw)
-                    .map_err(|e| ServerError::Runtime(e.to_string()))?,
-                _ => NoiseKeypair::generate().map_err(|e| ServerError::Runtime(e.to_string()))?,
-            };
+            let kp = NoiseKeypair::generate().map_err(|e| ServerError::Runtime(e.to_string()))?;
             write_private_atomic(key_path, kp.private_base64().as_bytes()).map_err(store_err)?;
-            let _ = store.set_meta("noise_private_key", "").await;
             Ok(kp)
         }
         Err(err) => Err(ServerError::Runtime(err.to_string())),

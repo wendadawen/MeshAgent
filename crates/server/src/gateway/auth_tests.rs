@@ -38,14 +38,18 @@ async fn first_code_pairs_an_ordinary_admin_link_once() -> Result<(), String> {
     }
 
     let (admin, token) = auth
-        .redeem_pairing_code(&code, "MacBook")
+        .redeem_pairing_code("127.0.0.1:10001", &code, "MacBook")
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(admin.level, LinkLevel::Admin);
     assert!(!file.exists());
-    assert!(auth.redeem_pairing_code(&code, "再来一次").await.is_err());
+    assert!(
+        auth.redeem_pairing_code("127.0.0.1:10001", &code, "再来一次")
+            .await
+            .is_err()
+    );
     let principal = auth
-        .authenticate(&token)
+        .authenticate("127.0.0.1:10001", &token)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(principal.link_id, admin.id);
@@ -69,7 +73,8 @@ async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
             let (code, _) = auth
                 .create_pairing_code(level, "测试 Hub", addrs, None)
                 .await?;
-            auth.redeem_pairing_code(&code, " 手机 ").await
+            auth.redeem_pairing_code("127.0.0.1:10002", &code, " 手机 ")
+                .await
         }
     };
     let (admin, _) = pair(LinkLevel::Admin)
@@ -81,13 +86,23 @@ async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
     assert_eq!(phone.name, "手机");
 
     let principal = auth
-        .authenticate(&phone_token)
+        .authenticate("127.0.0.1:10002", &phone_token)
         .await
         .map_err(|err| err.to_string())?;
     let revoke = Command::RevokeLink {
         link_id: admin.id.clone(),
     };
     assert!(authorize(&principal, &revoke).is_err());
+    assert!(
+        authorize(
+            &principal,
+            &Command::SetSessionPermission {
+                session_id: "s1".into(),
+                permission: PermissionMode::Auto,
+            }
+        )
+        .is_err()
+    );
     assert!(authorize(&principal, &Command::CurrentLink).is_ok());
 
     let renamed = auth
@@ -128,7 +143,11 @@ async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
             .await
             .map_err(|err| err.to_string())?
     );
-    assert!(auth.authenticate(&phone_token).await.is_err());
+    assert!(
+        auth.authenticate("127.0.0.1:10002", &phone_token)
+            .await
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

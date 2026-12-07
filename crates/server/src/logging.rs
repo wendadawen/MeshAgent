@@ -77,16 +77,16 @@ fn open_append(path: &Path) -> (Option<File>, u64) {
 
 /// 同时写入轮转日志文件与标准错误流的 `MakeWriter`。
 #[derive(Clone)]
-pub struct RotatingLogMakeWriter {
+struct RotatingLogMakeWriter {
     sink: Arc<Mutex<FileSink>>,
 }
 
-pub struct RotatingLogGuard {
+struct RotatingLogGuard {
     sink: Arc<Mutex<FileSink>>,
 }
 
 impl RotatingLogMakeWriter {
-    pub fn new(data_dir: &Path) -> Self {
+    fn new(data_dir: &Path) -> Self {
         Self {
             sink: Arc::new(Mutex::new(FileSink::open(data_dir))),
         }

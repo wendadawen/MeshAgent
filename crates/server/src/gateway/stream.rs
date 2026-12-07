@@ -32,18 +32,19 @@ const MAX_INFLIGHT_RPCS: usize = 32;
 
 /// 处理一条传输通道的完整生命周期。
 pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppState>) {
-    let channel: Arc<Box<dyn Channel>> = Arc::new(channel);
-    let hello = match read_hello(channel.as_ref().as_ref()).await {
+    let channel: Arc<dyn Channel> = Arc::from(channel);
+    let peer = channel.peer_label();
+    let hello = match read_hello(channel.as_ref()).await {
         Ok(hello) => hello,
         Err(error) => {
-            reject(channel.as_ref().as_ref(), error).await;
+            reject(channel.as_ref(), error).await;
             return;
         }
     };
     if hello.protocol_version != PROTOCOL_VERSION {
         let detail = format!("Hub {PROTOCOL_VERSION}，Link {}", hello.protocol_version);
         reject(
-            channel.as_ref().as_ref(),
+            channel.as_ref(),
             ErrorPayload::new(ErrorCode::ProtocolMismatch, detail),
         )
         .await;
@@ -54,17 +55,17 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     let mut revocations = Some(state.auth.subscribe_revocations());
     let mut _unauth_permit = None;
     let principal = if let Some(token) = hello.token.as_deref() {
-        match state.auth.authenticate(token).await {
+        match state.auth.authenticate(&peer, token).await {
             Ok(principal) => Some(principal),
             Err(err) => {
-                reject(channel.as_ref().as_ref(), err.into()).await;
+                reject(channel.as_ref(), err.into()).await;
                 return;
             }
         }
     } else {
         let Ok(permit) = Arc::clone(&state.unauth_conns).try_acquire_owned() else {
             reject(
-                channel.as_ref().as_ref(),
+                channel.as_ref(),
                 ErrorPayload::new(ErrorCode::Transport, "未认证配对连接数已达上限，请稍后重试"),
             )
             .await;
@@ -80,7 +81,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         let seq = match state.store.latest_seq().await {
             Ok(seq) => seq,
             Err(err) => {
-                reject(channel.as_ref().as_ref(), err.into()).await;
+                reject(channel.as_ref(), err.into()).await;
                 return;
             }
         };
@@ -102,7 +103,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         )
     };
     if !send_frame(
-        channel.as_ref().as_ref(),
+        channel.as_ref(),
         &ServerFrame::Welcome {
             protocol_version: PROTOCOL_VERSION,
             server: server_info,
@@ -124,6 +125,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     };
     run_loop(
         &channel,
+        &peer,
         &state,
         principal,
         &mut events,
@@ -219,11 +221,10 @@ async fn catch_up_step(
         let sent = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => false,
-            rev = next_broadcast(revocations) => {
-                if handle_revocation(channel, state, Some(link_id), rev, revocations).await {
-                    return (next_cursor, false, true);
-                }
-                send_frame(channel, &frame).await
+            _ = wait_self_revoked(state, link_id, revocations) => {
+                let error = ErrorCode::Unauthorized.into();
+                let _ = send_frame(channel, &ServerFrame::Rejected { error }).await;
+                return (next_cursor, false, true);
             }
             ok = send_frame(channel, &frame) => ok,
         };
@@ -260,9 +261,38 @@ async fn poll_revoked_now(
     }
 }
 
+/// 仅当本连接的 `link_id` 真正被撤销时返回，避免其他 Link 的撤销广播中断本连接正在发送的帧。
+async fn wait_self_revoked(
+    state: &AppState,
+    link_id: &str,
+    revocations: &mut Option<broadcast::Receiver<String>>,
+) {
+    let Some(rx) = revocations.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        match rx.recv().await {
+            Ok(id) if id == link_id => return,
+            Ok(_) => continue,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if state.auth.link(link_id).await.is_err() {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                *revocations = None;
+                std::future::pending::<()>().await;
+                return;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
-    channel: &Arc<Box<dyn Channel>>,
+    channel: &Arc<dyn Channel>,
+    peer: &str,
     state: &Arc<AppState>,
     principal: Option<Principal>,
     events: &mut Option<broadcast::Receiver<EventEnvelope>>,
@@ -278,6 +308,8 @@ async fn run_loop(
     let unauth_deadline = principal
         .is_none()
         .then(|| tokio::time::Instant::now() + UNAUTH_CONN_TTL);
+    // 显式读空闲截止时刻：仅收到对端入站帧时顺延，防止高频出站事件掩盖半开僵尸连接。
+    let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
     let mut unauth_attempts: u8 = 0;
 
     loop {
@@ -290,7 +322,7 @@ async fn run_loop(
             _ = shutdown_rx.changed() => break,
             revoked = next_broadcast(revocations) => {
                 if handle_revocation(
-                    channel.as_ref().as_ref(),
+                    channel.as_ref(),
                     state,
                     link_id.as_deref(),
                     revoked,
@@ -304,16 +336,23 @@ async fn run_loop(
             }
             _ = wait_unauth_deadline(unauth_deadline) => {
                 let _ = send_frame(
-                    channel.as_ref().as_ref(),
+                    channel.as_ref(),
                     &ServerFrame::Rejected { error: ErrorCode::Timeout.into() },
                 )
                 .await;
                 break;
             }
-            incoming = tokio::time::timeout(CONN_IDLE_TIMEOUT, channel.recv()) => {
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                tracing::debug!(peer, "连接读空闲超时，断开连接");
+                break;
+            }
+            incoming = channel.recv() => {
                 let bytes = match incoming {
-                    Ok(Ok(Some(bytes))) => bytes,
-                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Some(bytes)) => {
+                        idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
+                        bytes
+                    }
+                    Ok(None) | Err(_) => break,
                 };
                 if principal.is_none() && bytes.len() > UNAUTH_MAX_FRAME_BYTES {
                     tracing::warn!("未认证连接发送超大帧，已断开");
@@ -328,7 +367,7 @@ async fn run_loop(
                                 ErrorCode::Unsupported,
                                 err.to_string(),
                             ));
-                            if send_frame(channel.as_ref().as_ref(), &ServerFrame::Response { id, result }).await {
+                            if send_frame(channel.as_ref(), &ServerFrame::Response { id, result }).await {
                                 continue;
                             }
                         } else {
@@ -341,21 +380,21 @@ async fn run_loop(
                     unauth_attempts = unauth_attempts.saturating_add(1);
                     if unauth_attempts > 1 {
                         let _ = send_frame(
-                            channel.as_ref().as_ref(),
+                            channel.as_ref(),
                             &ServerFrame::Rejected { error: ErrorCode::Unauthorized.into() },
                         )
                         .await;
                         break;
                     }
                 }
-                if !handle_client(channel, state, principal.as_ref(), &inflight, cancel_rx, frame).await {
+                if !handle_client(channel, peer, state, principal.as_ref(), &inflight, cancel_rx, frame).await {
                     break;
                 }
             }
             _ = async {}, if catching_up => {
                 let lid = link_id.as_deref().unwrap_or("");
                 let (cursor, alive, done) = catch_up_step(
-                    channel.as_ref().as_ref(),
+                    channel.as_ref(),
                     state,
                     last_sent,
                     lid,
@@ -374,7 +413,7 @@ async fn run_loop(
             event = next_broadcast(events), if !catching_up => {
                 match event {
                     Some(Ok(envelope)) if envelope.seq > last_sent => {
-                        if !send_frame(channel.as_ref().as_ref(), &ServerFrame::Event { envelope: envelope.clone() }).await {
+                        if !send_frame(channel.as_ref(), &ServerFrame::Event { envelope: envelope.clone() }).await {
                             break;
                         }
                         last_sent = envelope.seq;
@@ -431,7 +470,8 @@ async fn handle_revocation(
 }
 
 async fn handle_client(
-    channel: &Arc<Box<dyn Channel>>,
+    channel: &Arc<dyn Channel>,
+    peer: &str,
     state: &Arc<AppState>,
     principal: Option<&Principal>,
     inflight: &Arc<Semaphore>,
@@ -440,7 +480,7 @@ async fn handle_client(
 ) -> bool {
     match frame {
         ClientFrame::Heartbeat { ts } => {
-            send_frame(channel.as_ref().as_ref(), &ServerFrame::HeartbeatAck { ts }).await
+            send_frame(channel.as_ref(), &ServerFrame::HeartbeatAck { ts }).await
         }
         ClientFrame::Request { id, command } => {
             let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
@@ -448,13 +488,10 @@ async fn handle_client(
                     ErrorCode::SessionBusy,
                     "在途并发请求过多，请稍后重试",
                 ));
-                return send_frame(
-                    channel.as_ref().as_ref(),
-                    &ServerFrame::Response { id, result },
-                )
-                .await;
+                return send_frame(channel.as_ref(), &ServerFrame::Response { id, result }).await;
             };
             let channel = Arc::clone(channel);
+            let peer = peer.to_owned();
             let state = Arc::clone(state);
             let principal = principal.cloned();
             let mut cancel = cancel_rx.clone();
@@ -463,16 +500,12 @@ async fn handle_client(
                 let result = tokio::select! {
                     biased;
                     _ = cancel.changed() => return,
-                    res = router::dispatch(&state, principal.as_ref(), command) => res,
+                    res = router::dispatch(&state, principal.as_ref(), &peer, command) => res,
                 };
                 if *cancel.borrow() {
                     return;
                 }
-                let _ = send_frame(
-                    channel.as_ref().as_ref(),
-                    &ServerFrame::Response { id, result },
-                )
-                .await;
+                let _ = send_frame(channel.as_ref(), &ServerFrame::Response { id, result }).await;
             });
             true
         }

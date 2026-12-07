@@ -1,4 +1,4 @@
-//! 本机目录选择与受限文本读取。
+//! 本机目录选择。
 
 use std::path::{Path, PathBuf};
 
@@ -44,7 +44,13 @@ impl FileSystem for LocalFileSystem {
         };
         let current = tokio::fs::canonicalize(&raw)
             .await
-            .map_err(|_| WorkspaceError::NotFound(display_path(&raw)))?;
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => WorkspaceError::NotFound(display_path(&raw)),
+                std::io::ErrorKind::PermissionDenied => {
+                    WorkspaceError::InvalidPath(format!("无权访问路径: {}", display_path(&raw)))
+                }
+                _ => WorkspaceError::Io(err.to_string()),
+            })?;
         let meta = tokio::fs::metadata(&current)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -90,29 +96,6 @@ impl FileSystem for LocalFileSystem {
             entries,
         })
     }
-
-    async fn read_file(&self, path: &Path, max_bytes: usize) -> Result<String, WorkspaceError> {
-        let meta = tokio::fs::metadata(path)
-            .await
-            .map_err(|_| WorkspaceError::NotFound(display_path(path)))?;
-        if !meta.is_file() {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "路径不是文件: {}",
-                display_path(path)
-            )));
-        }
-        let len = usize::try_from(meta.len())
-            .map_err(|_| WorkspaceError::InvalidPath("文件超过大小限制".into()))?;
-        if len > max_bytes {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "文件超过大小限制 {max_bytes} 字节"
-            )));
-        }
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-        String::from_utf8(bytes).map_err(|_| WorkspaceError::Io("文件不是 UTF-8 文本".into()))
-    }
 }
 
 #[cfg(test)]
@@ -120,7 +103,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn lists_dirs_and_limits_reads() -> Result<(), String> {
+    async fn lists_dirs_and_rejects_files() -> Result<(), String> {
         let root = std::env::temp_dir().join(format!("mesh-fs-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(root.join("b"))
             .await
@@ -156,13 +139,6 @@ mod tests {
         assert!(listing.parent.is_some());
 
         let note = root.join("note.txt");
-        let text = fs
-            .read_file(&note, 5)
-            .await
-            .map_err(|err| err.to_string())?;
-        assert_eq!(text, "hello");
-        let too_big = fs.read_file(&note, 4).await;
-        assert!(too_big.is_err());
         assert!(
             fs.list_dirs(Some(note.to_str().ok_or("路径编码失败")?))
                 .await

@@ -108,10 +108,33 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
     assert_eq!(limited[0].seq, second.seq);
     assert!(store.list_events_since(third.seq, 10).await?.is_empty());
 
-    let session_events = store.list_session_events("s1", 10).await?;
+    let session_events = store.list_session_events_before("s1", None, 10).await?;
     assert_eq!(session_events.len(), 2);
     assert_eq!(session_events[0].seq, first.seq);
     assert_eq!(session_events[1].seq, third.seq);
+
+    let turn = store
+        .append_event(
+            Some("s1"),
+            Event::TurnFinished {
+                turn_id: "t1".into(),
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 100,
+                wait_ms: 0,
+                model: None,
+                provider: Some(ProviderKind::Cursor),
+                usage: None,
+            },
+        )
+        .await?;
+    let telemetry = store.list_session_telemetry_events("s1").await?;
+    assert_eq!(telemetry.len(), 1);
+    assert_eq!(telemetry[0].seq, turn.seq);
+    let turns = store.list_turn_events_since(0).await?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].seq, turn.seq);
     Ok(())
 }
 
@@ -138,6 +161,8 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     };
     assert_eq!(found.info.last_seen_at, 99);
     assert_eq!(found.info.name, "工作手机");
+    let by_id = store.get_link("link-1").await?;
+    assert_eq!(by_id.as_ref().map(|l| l.name.as_str()), Some("工作手机"));
     assert_eq!(store.list_links().await?.len(), 1);
     assert!(store.delete_link("link-1").await?);
     assert!(!store.delete_link("link-1").await?);

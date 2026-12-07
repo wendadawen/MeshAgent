@@ -1,6 +1,6 @@
 //! SQLite 行映射、表结构与枚举编解码。
 
-use mesh_protocol::{EventEnvelope, LinkInfo, LinkLevel, Session};
+use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::FromRow;
@@ -21,8 +21,10 @@ pub(super) const SCHEMA: &[&str] = &[
         worktree_branch TEXT, roster_row_id TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
-        session_id TEXT, payload_json TEXT NOT NULL)",
+        session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_events_session_type_seq ON events(session_id, event_type, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(event_type, ts)",
     "CREATE TABLE IF NOT EXISTS links (\
         id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
@@ -96,6 +98,28 @@ pub(super) fn query_err(err: sqlx::Error) -> StoreError {
 
 pub(super) fn codec_err(err: serde_json::Error) -> StoreError {
     StoreError::Codec(err.to_string())
+}
+
+pub(super) fn event_type_name(event: &Event) -> &'static str {
+    match event {
+        Event::HubInvalidated { .. } => "hub_invalidated",
+        Event::SessionUpdated { .. } => "session_updated",
+        Event::UserMessage { .. } => "user_message",
+        Event::QueueUpdated { .. } => "queue_updated",
+        Event::TurnStarted { .. } => "turn_started",
+        Event::TextDelta { .. } => "text_delta",
+        Event::ThinkingDelta { .. } => "thinking_delta",
+        Event::ToolStarted { .. } => "tool_started",
+        Event::ToolFinished { .. } => "tool_finished",
+        Event::ApprovalRequested { .. } => "approval_requested",
+        Event::ApprovalResolved { .. } => "approval_resolved",
+        Event::QuestionRequested { .. } => "question_requested",
+        Event::QuestionResolved { .. } => "question_resolved",
+        Event::SessionCleared => "session_cleared",
+        Event::AgentSwitched { .. } => "agent_switched",
+        Event::ContextUpdated { .. } => "context_updated",
+        Event::TurnFinished { .. } => "turn_finished",
+    }
 }
 
 pub(super) fn enum_token<T: Serialize>(value: &T) -> Result<String, StoreError> {
