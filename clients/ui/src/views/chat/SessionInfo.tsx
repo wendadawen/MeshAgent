@@ -75,7 +75,7 @@ export function SessionInfo(props: { session: Session }) {
     const base = duration(idleMs);
     if (!idleMinutes || idleMinutes <= 0) return base;
     const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
-    return `${base}（${duration(remainMs)}后休眠）`;
+    return remainMs === 0 ? `${base}（即将休眠）` : `${base}（${duration(remainMs)}后休眠）`;
   };
   const hasUsage = timeline.hasUsage;
   const totalIn = timeline.totalUsage.input_tokens;

@@ -221,7 +221,7 @@ async fn on_process_state(
         if alive {
             let now = now_ms();
             state.driver_started_at = Some(now);
-            state.last_active_at = now;
+            state.mark_active(now);
         } else {
             state.driver_started_at = None;
         }
@@ -420,8 +420,9 @@ async fn on_turn_finished(
         } else {
             SessionStatus::Error
         };
-        state.session.updated_at = now_ms();
-        state.last_activity = std::time::Instant::now();
+        let now = now_ms();
+        state.session.updated_at = now;
+        state.mark_active(now);
         let next = if hold || state.session.archived {
             None
         } else {

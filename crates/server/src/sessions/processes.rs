@@ -1,7 +1,7 @@
 //! 后台常驻 CLI 子进程观测与启停：查询 PID / 进程树内存 / 闲置时长，支持手动唤醒与休眠。
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mesh_protocol::{Session, SessionProcessInfo};
 use tokio::process::Command;
@@ -90,8 +90,7 @@ impl SessionManager {
         let session = {
             let mut state = live.inner.lock().await;
             state.session.process_alive = true;
-            state.last_activity = Instant::now();
-            state.last_active_at = now;
+            state.mark_active(now);
             state.driver_started_at.get_or_insert(now);
             state.session.clone()
         };
