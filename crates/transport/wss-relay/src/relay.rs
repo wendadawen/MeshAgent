@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -32,6 +33,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 /// 控制通道保活心跳间隔。
 const PING_INTERVAL: Duration = Duration::from_secs(25);
+/// 中继单次写帧超时，防止半开 TCP 写满后永久卡死协程。
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 已建桥连接最长静默空闲时长，避免僵尸双向转发常驻泄漏。
 const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 中继单进程最大并发 TCP 连接数。
@@ -75,7 +78,7 @@ struct HubEntry {
 
 struct PendingBridge {
     node_id: String,
-    tx: oneshot::Sender<WsStream>,
+    tx: oneshot::Sender<(WsStream, OwnedSemaphorePermit)>,
 }
 
 struct RelayState {
@@ -116,16 +119,40 @@ pub async fn serve(listener: TcpListener, config: RelayConfig) -> std::io::Resul
         };
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(err) = handle_tcp(stream, state).await {
+            if let Err(err) = handle_tcp(stream, state, permit).await {
                 debug!(peer = %peer, error = %err, "中继连接结束");
             }
         });
     }
 }
 
-async fn handle_tcp(stream: TcpStream, state: Arc<RelayState>) -> Result<(), String> {
+async fn handle_tcp(
+    mut stream: TcpStream,
+    state: Arc<RelayState>,
+    permit: OwnedSemaphorePermit,
+) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
+    // 先窥视首行：普通 HTTP `GET /health` 直接返回 200 OK，避免进入 WS 升级头强校验报 400。
+    let mut head = [0u8; 64];
+    let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut head))
+        .await
+        .map_err(|_| "首包读取超时".to_owned())?
+        .map_err(|e| format!("读取请求首行失败: {e}"))?;
+    let head_str = std::str::from_utf8(&head[..peeked]).unwrap_or("");
+    if head_str.starts_with("GET /health ")
+        || head_str.starts_with("GET /health?")
+        || head_str.starts_with("HEAD /health ")
+    {
+        // 先读出已到达的请求字节，避免关闭 socket 时因接收缓冲非空触发 TCP RST。
+        let mut drain = [0u8; 1024];
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read(&mut drain)).await;
+        let resp =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(resp)).await;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
+
     let mut chosen_route: Option<Route> = None;
     let expected_token = state.token.clone();
 
@@ -140,7 +167,6 @@ async fn handle_tcp(stream: TcpStream, state: Arc<RelayState>) -> Result<(), Str
                 let provided = header_token.or_else(|| params.get("token").map(String::as_str));
 
                 match path {
-                    "/health" => Err(http_reply(StatusCode::OK, "ok")),
                     "/hub" => {
                         check_token(expected_token.as_deref(), provided)?;
                         let node_id = require_param(&params, "node_id")?;
@@ -169,9 +195,15 @@ async fn handle_tcp(stream: TcpStream, state: Arc<RelayState>) -> Result<(), Str
     .map_err(|e| format!("WebSocket 握手失败: {e}"))?;
 
     match chosen_route {
-        Some(Route::Hub { node_id }) => handle_hub(ws, node_id, state).await,
-        Some(Route::Link { node_id }) => handle_link(ws, node_id, state).await,
-        Some(Route::Bridge { conn_id }) => handle_bridge(ws, conn_id, state).await,
+        Some(Route::Hub { node_id }) => {
+            let _permit = permit;
+            handle_hub(ws, node_id, state).await
+        }
+        Some(Route::Link { node_id }) => {
+            let _permit = permit;
+            handle_link(ws, node_id, state).await
+        }
+        Some(Route::Bridge { conn_id }) => handle_bridge(ws, conn_id, state, permit).await,
         None => Ok(()),
     }
 }
@@ -190,27 +222,45 @@ async fn handle_hub(ws: WsStream, node_id: String, state: Arc<RelayState>) -> Re
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let mut awaiting_pong = false;
     loop {
         tokio::select! {
             maybe_notice = rx.recv() => {
                 let Some(text) = maybe_notice else { break; };
-                if sink.send(Message::Text(text.into())).await.is_err() {
+                if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(Message::Text(text.into())))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
             _ = ticker.tick() => {
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if awaiting_pong {
+                    debug!(node_id = %node_id, "Hub 控制连接 Pong 超时，强制踢出死连接");
                     break;
                 }
+                if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(Message::Ping(Vec::new().into())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                awaiting_pong = true;
             }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
-                        if sink.send(Message::Pong(payload)).await.is_err() {
+                        awaiting_pong = false;
+                        if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(Message::Pong(payload)))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                        awaiting_pong = false;
+                    }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(Message::Frame(_))) => {}
                 }
@@ -244,7 +294,7 @@ async fn handle_link(
     };
 
     let conn_id = Uuid::new_v4().to_string();
-    let (tx, rx) = oneshot::channel::<WsStream>();
+    let (tx, rx) = oneshot::channel::<(WsStream, OwnedSemaphorePermit)>();
     {
         let mut pending = state.pending.lock().await;
         let hub_pending = pending
@@ -276,8 +326,8 @@ async fn handle_link(
         return Err(format!("Hub 控制通道拥塞或已关闭: {node_id}"));
     }
 
-    let hub_ws = match tokio::time::timeout(BRIDGE_TIMEOUT, rx).await {
-        Ok(Ok(ws)) => ws,
+    let (hub_ws, _bridge_permit) = match tokio::time::timeout(BRIDGE_TIMEOUT, rx).await {
+        Ok(Ok(pair)) => pair,
         Ok(Err(_)) | Err(_) => {
             state.pending.lock().await.remove(&conn_id);
             let _ = link_ws.close(None).await;
@@ -294,11 +344,12 @@ async fn handle_bridge(
     ws: WsStream,
     conn_id: String,
     state: Arc<RelayState>,
+    permit: OwnedSemaphorePermit,
 ) -> Result<(), String> {
     let waiter = state.pending.lock().await.remove(&conn_id);
     match waiter {
         Some(pending) => {
-            if pending.tx.send(ws).is_err() {
+            if pending.tx.send((ws, permit)).is_err() {
                 warn!(conn_id = %conn_id, "Link 在桥接完成前已断开");
             }
             Ok(())
@@ -345,7 +396,10 @@ where
 {
     match msg {
         Message::Binary(_) | Message::Text(_) | Message::Ping(_) | Message::Pong(_) => {
-            sink.send(msg).await.map_err(|_| ())
+            match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(msg)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) | Err(_) => Err(()),
+            }
         }
         Message::Close(_) => Err(()),
         Message::Frame(_) => Ok(()),
@@ -504,6 +558,24 @@ mod tests {
             .expect("hub send");
 
         link_task.await.expect("link join");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_replies_http_200_ok() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(serve(listener, RelayConfig::default()));
+
+        let mut sock = TcpStream::connect(addr).await.expect("connect");
+        sock.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.expect("read");
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.ends_with("\r\n\r\nok"));
         server.abort();
     }
 }

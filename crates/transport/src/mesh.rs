@@ -2,7 +2,6 @@
 
 use async_trait::async_trait;
 
-use crate::crypto::NoiseKeypair;
 use crate::lan::LanTransport;
 use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
 use crate::wss::WssTransport;
@@ -28,14 +27,6 @@ impl MeshTransport {
             wss: WssTransport::client(None),
         }
     }
-
-    /// 使用指定静态密钥对创建客户端传输器。
-    pub fn client_with_keypair(keypair: NoiseKeypair) -> Self {
-        Self {
-            lan: LanTransport::encrypted(Some(keypair.clone())),
-            wss: WssTransport::client(Some(keypair)),
-        }
-    }
 }
 
 #[async_trait]
@@ -51,7 +42,9 @@ impl Transport for MeshTransport {
         }
     }
 
-    async fn listen(&self, bind_addr: &str) -> Result<Box<dyn Listener>, TransportError> {
-        self.lan.listen(bind_addr).await
+    async fn listen(&self, _bind_addr: &str) -> Result<Box<dyn Listener>, TransportError> {
+        Err(TransportError::Bind(
+            "MeshTransport 仅用于客户端拨号，服务端监听请使用 LanTransport 或 WssTransport".into(),
+        ))
     }
 }

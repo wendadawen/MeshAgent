@@ -5,7 +5,7 @@ mod listener;
 
 use async_trait::async_trait;
 
-use crate::crypto::{NoiseKeypair, decode_public_key, handshake_initiator};
+use crate::crypto::{NoiseKeypair, handshake_pinned_initiator, require_pinned_pub_key};
 use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
 use crate::ws::{WsChannel, ws_config};
 
@@ -55,17 +55,7 @@ impl Transport for LanTransport {
                 expected_pub_key,
             } => {
                 let pinned = if self.encrypted {
-                    let key = expected_pub_key
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|k| !k.is_empty())
-                        .ok_or_else(|| {
-                            TransportError::Codec(
-                                "缺少 Hub 公钥指纹，拒绝建立未钉扎的加密通道".into(),
-                            )
-                        })?;
-                    decode_public_key(key)?;
-                    Some(key)
+                    Some(require_pinned_pub_key(expected_pub_key.as_deref())?)
                 } else {
                     None
                 };
@@ -74,15 +64,10 @@ impl Transport for LanTransport {
                         .await
                         .map_err(|err| TransportError::Connect(format!("{url}: {err}")))?;
                 let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(socket, url.clone()));
-                if !self.encrypted {
-                    return Ok(raw);
+                match pinned {
+                    Some(key) => handshake_pinned_initiator(raw, self.keypair.as_ref(), key).await,
+                    None => Ok(raw),
                 }
-                let kp = match &self.keypair {
-                    Some(kp) => kp.clone(),
-                    None => NoiseKeypair::generate()?,
-                };
-                let enc = handshake_initiator(raw, &kp, pinned).await?;
-                Ok(Box::new(enc))
             }
             Endpoint::WssRelay { .. } => Err(TransportError::Connect(
                 "LanTransport 不处理 WSS 中继端点".into(),

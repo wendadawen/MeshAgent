@@ -93,11 +93,21 @@ async fn hub_control_loop(
                 info!(relay = %sanitize_relay_url_for_pairing(&relay_url), "已连接 WSS 中继");
                 backoff = INITIAL_BACKOFF;
 
-                while let Some(item) = ws.next().await {
+                const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(60);
+                const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+                loop {
                     if tx.is_closed() {
                         let _ = ws.close(None).await;
                         return;
                     }
+                    let item = match tokio::time::timeout(CONTROL_READ_TIMEOUT, ws.next()).await {
+                        Ok(Some(item)) => item,
+                        Ok(None) => break,
+                        Err(_) => {
+                            debug!("WSS 中继控制连接心跳超时，准备重连");
+                            break;
+                        }
+                    };
                     match item {
                         Ok(Message::Text(text)) => {
                             if let Ok(notice) = serde_json::from_str::<RelayNotice>(&text)
@@ -118,7 +128,13 @@ async fn hub_control_loop(
                             }
                         }
                         Ok(Message::Ping(payload)) => {
-                            if ws.send(Message::Pong(payload)).await.is_err() {
+                            if tokio::time::timeout(
+                                CONTROL_WRITE_TIMEOUT,
+                                ws.send(Message::Pong(payload)),
+                            )
+                            .await
+                            .is_err()
+                            {
                                 break;
                             }
                         }

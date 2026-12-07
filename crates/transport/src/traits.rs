@@ -17,6 +17,8 @@ pub enum TransportError {
     Io(String),
     #[error("数据帧编解码或加解密失败: {0}")]
     Codec(String),
+    #[error("Hub 公钥指纹不匹配: {0}")]
+    PublicKeyMismatch(String),
     #[error("通道已关闭")]
     Closed,
 }
@@ -37,28 +39,6 @@ pub enum Endpoint {
         /// 期望的 Hub 静态公钥（Base64）；有值时校验防中间人。
         expected_pub_key: Option<String>,
     },
-}
-
-/// 帧级加密抽象（第 1 阶段使用明文实现，第 2 阶段替换为 Noise 端到端加密）。
-pub trait FrameCipher: Send + Sync {
-    /// 加密待发送的明文帧。
-    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError>;
-    /// 解密接收到的密文帧。
-    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError>;
-}
-
-/// 明文透传实现（供本机回环与单元测试使用）。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PlainCipher;
-
-impl FrameCipher for PlainCipher {
-    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
-        Ok(plaintext.to_vec())
-    }
-
-    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
-        Ok(ciphertext.to_vec())
-    }
 }
 
 /// 全双工字节帧通道（一条连接同时承载请求/响应与实时事件推送）。
