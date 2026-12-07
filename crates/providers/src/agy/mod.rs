@@ -85,6 +85,10 @@ impl AcpAdapter for AgyAdapter {
             .ok_or_else(|| ProviderError::Unavailable("未找到 Antigravity CLI (`agy`)".into()))?;
         Ok((bin, vec!["acp".to_string()]))
     }
+
+    fn native_compact(&self) -> bool {
+        true
+    }
 }
 
 async fn probe_agy_cli(extra_env: &[(String, String)]) -> (ProviderInfo, Vec<AcpModel>) {

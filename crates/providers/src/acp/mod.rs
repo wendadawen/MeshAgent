@@ -31,6 +31,10 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     }
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
+    /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时退化为中文摘要提示词。
+    fn native_compact(&self) -> bool {
+        false
+    }
     /// 返回最近一次 CLI 探测缓存的原始模型变体清单，供 `session/load` 冷恢复未返 `availableModels` 时回退解析。
     async fn cached_models(&self) -> Vec<AcpModel> {
         Vec::new()

@@ -174,7 +174,12 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
     }
 
     async fn compact(&self) -> Result<(), ProviderError> {
-        self.send_turn(TurnInput::text(COMPACT_PROMPT)).await
+        let prompt = if self.state.adapter.native_compact() {
+            "/compact"
+        } else {
+            COMPACT_PROMPT
+        };
+        self.send_turn(TurnInput::text(prompt)).await
     }
 
     async fn process_status(&self) -> DriverProcessStatus {
