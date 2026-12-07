@@ -3,4 +3,4 @@
 /**
  * Hub 级控制面变更域：用于多端实时同步共享配置，避免客户端必须退出重进页面才看到变动。
  */
-export type HubScope = "links" | "settings" | "providers";
+export type HubScope = "links" | "settings" | "providers" | "mcps";

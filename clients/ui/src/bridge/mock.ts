@@ -99,6 +99,7 @@ export function createMockBridge(): ClientBridge {
           tool_name: "shell",
           summary: "ls -la",
           detail: "当前为需审批模式",
+          awaiting_parent: false,
           created_at: Date.now(),
         },
       });
@@ -131,6 +132,7 @@ export function createMockBridge(): ClientBridge {
             { id: "a", label: "继续修改" },
             { id: "b", label: "先不改" },
           ],
+          awaiting_parent: false,
           created_at: Date.now(),
         },
       });

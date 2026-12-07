@@ -403,6 +403,7 @@ mod tests {
             archived: false,
             parent_id: None,
             roster_row_id: None,
+            roster: mesh_protocol::SessionRoster::default(),
             external_id: None,
             context_used: None,
             context_limit: 0,

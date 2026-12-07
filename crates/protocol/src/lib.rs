@@ -15,10 +15,11 @@ pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, TurnKind};
 pub use model::{
     ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
-    DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo,
-    LinkLevel, ModelInfo, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
-    QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow,
-    ServerInfo, Session, SessionProcessInfo, SessionStats, SessionStatus, TurnUsage,
+    DEFAULT_SILENT_WAKE_MINUTES, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings,
+    ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PermissionMode, ProviderInfo, ProviderKind,
+    ProviderQuota, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource,
+    QuotaWindow, RosterRow, ServerInfo, Session, SessionProcessInfo, SessionRoster, SessionStats,
+    SessionStatus, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -33,9 +34,9 @@ mod ts_export {
         ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
         ExternalMcpServer, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo,
         PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionOption,
-        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RpcResult,
-        ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionStats, SessionStatus,
-        TurnKind, TurnUsage,
+        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RosterRow,
+        RpcResult, ServerFrame, ServerInfo, Session, SessionProcessInfo, SessionRoster,
+        SessionStats, SessionStatus, TurnKind, TurnUsage,
     };
 
     #[test]
@@ -52,6 +53,8 @@ mod ts_export {
             AutoCompactSpec::export_all_to(&out_dir),
             ProviderInfo::export_all_to(&out_dir),
             Session::export_all_to(&out_dir),
+            RosterRow::export_all_to(&out_dir),
+            SessionRoster::export_all_to(&out_dir),
             SessionProcessInfo::export_all_to(&out_dir),
             ContextResetKind::export_all_to(&out_dir),
             ContextSample::export_all_to(&out_dir),

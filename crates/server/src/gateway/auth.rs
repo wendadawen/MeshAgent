@@ -398,6 +398,30 @@ pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPa
                     "读写权限 Link 不能创建自动放行（Auto）会话，请使用需审批（Ask）模式",
                 ));
             }
+            Command::CreateSession {
+                roster: Some(roster),
+                ..
+            } if roster
+                .rows
+                .iter()
+                .any(|row| row.permission == Some(PermissionMode::Auto)) =>
+            {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "读写权限 Link 不能在子会话编组中配置自动放行（Auto）模式",
+                ));
+            }
+            Command::SetSessionRoster { roster, .. }
+                if roster
+                    .rows
+                    .iter()
+                    .any(|row| row.permission == Some(PermissionMode::Auto)) =>
+            {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "读写权限 Link 不能在子会话编组中配置自动放行（Auto）模式",
+                ));
+            }
             Command::SetSessionPermission {
                 permission: PermissionMode::Auto,
                 ..
@@ -421,6 +445,9 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::UpdateLinkLevel { .. }
         | Command::StopHub
         | Command::UpdateHubSettings { .. }
+        | Command::ListExternalMcps
+        | Command::SaveExternalMcp { .. }
+        | Command::DeleteExternalMcp { .. }
         | Command::SleepIdleSessions => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SwitchSessionAgent { .. }
@@ -432,6 +459,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::RespondQuestion { .. }
         | Command::SetSessionModel { .. }
         | Command::SetSessionPermission { .. }
+        | Command::SetSessionRoster { .. }
         | Command::RenameSession { .. }
         | Command::ArchiveSession { .. }
         | Command::CompactSession { .. }

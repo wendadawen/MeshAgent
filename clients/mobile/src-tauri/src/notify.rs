@@ -335,6 +335,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 summary: "ls".into(),
                 detail: None,
+                awaiting_parent: false,
                 created_at: 0,
             },
         };

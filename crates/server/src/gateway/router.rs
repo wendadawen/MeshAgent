@@ -198,6 +198,7 @@ pub(crate) async fn dispatch(
             cwd,
             title,
             permission,
+            roster: _,
             idempotency_key,
         } => {
             let idem_key = idempotency_key
@@ -430,6 +431,40 @@ pub(crate) async fn dispatch(
         Command::SleepIdleSessions => ok(Reply::Slept {
             count: state.sessions.sleep_idle_sessions().await,
         }),
+        Command::SetSessionRoster { .. } => fail(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "子会话编组引擎正在初始化",
+        )),
+        Command::ListExternalMcps => match state.store.list_external_mcps().await {
+            Ok(servers) => ok(Reply::ExternalMcps { servers }),
+            Err(error) => fail(error),
+        },
+        Command::SaveExternalMcp { server } => {
+            if server.name.trim().is_empty() || server.command.trim().is_empty() {
+                return fail(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "外部 MCP 名称与命令不能为空",
+                ));
+            }
+            if let Err(error) = state.store.save_external_mcp(&server).await {
+                return fail(error);
+            }
+            notify_hub(state, HubScope::Mcps).await;
+            match state.store.list_external_mcps().await {
+                Ok(servers) => ok(Reply::ExternalMcps { servers }),
+                Err(error) => fail(error),
+            }
+        }
+        Command::DeleteExternalMcp { name } => {
+            if let Err(error) = state.store.delete_external_mcp(name.trim()).await {
+                return fail(error);
+            }
+            notify_hub(state, HubScope::Mcps).await;
+            match state.store.list_external_mcps().await {
+                Ok(servers) => ok(Reply::ExternalMcps { servers }),
+                Err(error) => fail(error),
+            }
+        }
         Command::EventsSince { since_seq, limit } => {
             let limit = limit.unwrap_or(DEFAULT_CATCHUP_LIMIT).clamp(1, 2000);
             match state.store.list_events_since(since_seq, limit).await {

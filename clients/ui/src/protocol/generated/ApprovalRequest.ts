@@ -3,4 +3,8 @@
 /**
  * 待确认的工具审批请求。
  */
-export type ApprovalRequest = { id: string, session_id: string, tool_name: string, summary: string, detail: string | null, created_at: number, };
+export type ApprovalRequest = { id: string, session_id: string, tool_name: string, summary: string, detail: string | null, 
+/**
+ * 子会话请求先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
+ */
+awaiting_parent: boolean, created_at: number, };
