@@ -1,6 +1,8 @@
 # Rust / Cargo
 /target/
+.playwright-mcp/
 **/target/
+.playwright-mcp/
 **/*.rs.bk
 
 # Node / Frontend
