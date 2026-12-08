@@ -94,6 +94,10 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
             vec![
                 (
                     "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": x, "y": y }),
+                ),
+                (
+                    "Input.dispatchMouseEvent",
                     json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": 1 }),
                 ),
                 (

@@ -18,16 +18,31 @@ use crate::workspace::web_browser::{
 };
 
 /// 启动默认共享浏览器 MCP 透明桥接进程（stdin/stdout 对接 Agent CLI，下游对接 `@playwright/mcp`）。
-pub async fn run_browser_mcp(data_dir: &Path) -> Result<(), String> {
-    let port = match discover_existing_cdp().await {
-        Some((p, _)) => p,
-        None => pick_cdp_port().map_err(|err| err.to_string())?,
+///
+/// 若传入 Hub 签发的会话专属 `cdp_endpoint`（回环代理），则直接透传给 `@playwright/mcp`，
+/// 由代理按需确保 Chrome 就绪并按根会话隔离标签页；否则回退至旧版端口自动探测模式。
+pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Result<(), String> {
+    let (endpoint, managed_local_port) = match cdp_endpoint.map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(custom) => {
+            if !custom.starts_with("http://127.0.0.1:") && !custom.starts_with("http://localhost:")
+            {
+                return Err(format!("安全策略拒绝非本机回环 CDP 代理地址: {custom}"));
+            }
+            (custom.to_owned(), None)
+        }
+        None => {
+            let port = match discover_existing_cdp().await {
+                Some((p, _)) => p,
+                None => pick_cdp_port().map_err(|err| err.to_string())?,
+            };
+            (format!("http://127.0.0.1:{port}"), Some(port))
+        }
     };
     let enriched_path = build_enriched_path();
     let npx = find_npx_binary(&enriched_path)
         .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
 
-    let endpoint = format!("http://127.0.0.1:{port}");
     let output_dir = data_dir.join("browser-output");
     let _ = tokio::fs::create_dir_all(&output_dir).await;
     let output_dir_str = output_dir.to_string_lossy().into_owned();
@@ -73,7 +88,8 @@ pub async fn run_browser_mcp(data_dir: &Path) -> Result<(), String> {
 
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = stdin_lines.next_line().await {
-        if is_tools_call_line(&line)
+        if let Some(port) = managed_local_port
+            && is_tools_call_line(&line)
             && let Err(err) = ensure_detached_browser_on_port(data_dir, port).await
         {
             eprintln!("mesh-server browser-mcp 拉起宿主机 Chrome 失败: {err}");

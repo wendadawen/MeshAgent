@@ -14,6 +14,7 @@ pub mod workspace;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mesh_protocol::{ExternalMcpServer, ServerInfo};
 use mesh_providers::{
@@ -27,7 +28,8 @@ use crate::sessions::SessionManager;
 use crate::storage::{SqliteStore, Store};
 use crate::team::TeamCoordinator;
 use crate::workspace::{
-    BackgroundTaskManager, BgMcpServer, LocalFileSystem, LocalGitOps, is_safe_bg_tool,
+    BackgroundTaskManager, BgMcpServer, LocalFileSystem, LocalGitOps, WebCdpProxy,
+    WebPreviewManager, is_safe_bg_tool,
 };
 
 /// 服务端启动与运行错误。
@@ -63,6 +65,7 @@ pub struct ServerHandle {
     stop_request: Arc<Notify>,
     team_stop: Option<Arc<Notify>>,
     bg_stop: Option<Arc<Notify>>,
+    web_proxy_stop: Option<Arc<Notify>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
     discovery_path: Option<PathBuf>,
@@ -83,6 +86,9 @@ impl ServerHandle {
         if let Some(stop) = self.bg_stop.take() {
             stop.notify_waiters();
         }
+        if let Some(stop) = self.web_proxy_stop.take() {
+            stop.notify_waiters();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -97,6 +103,9 @@ impl ServerHandle {
             stop.notify_waiters();
         }
         if let Some(stop) = self.bg_stop.take() {
+            stop.notify_waiters();
+        }
+        if let Some(stop) = self.web_proxy_stop.take() {
             stop.notify_waiters();
         }
         if let Some(tx) = self.shutdown_tx.take() {
@@ -179,21 +188,31 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         });
     }
 
+    let web_preview = WebPreviewManager::new(config.data_dir.clone(), ephemeral_tx.clone());
+    let web_proxy = WebCdpProxy::start(web_preview.clone())
+        .await
+        .map_err(|err| ServerError::Runtime(err.to_string()))?;
+    let managed_browser_mcp = Arc::new(AtomicBool::new(
+        has_managed_browser_mcp(store.as_ref()).await,
+    ));
+
     let team_mcp_provider = team.extra_mcp_provider();
     let bg_for_mcp = Arc::clone(&bg_mcp);
+    let proxy_for_mcp = Arc::clone(&web_proxy);
+    let browser_flag_for_mcp = Arc::clone(&managed_browser_mcp);
     let data_dir_for_mcp = config.data_dir.clone();
     let enable_mock = config.enable_mock_provider;
     sessions
         .set_extra_mcp_provider(Arc::new(move |session| {
             let mut list = team_mcp_provider(session);
             if !enable_mock {
+                let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
                 let cwd = session
                     .cwd
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| {
-                        let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
                         data_dir_for_mcp
                             .join("sessions")
                             .join(owner_id)
@@ -201,6 +220,12 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
                     });
                 if let Some(bg_server) = bg_for_mcp.mcp_for_session(&session.id, cwd) {
                     list.push(bg_server);
+                }
+                if browser_flag_for_mcp.load(Ordering::Relaxed)
+                    && let Some(browser_server) =
+                        proxy_for_mcp.mcp_for_owner(owner_id, &data_dir_for_mcp)
+                {
+                    list.push(browser_server);
                 }
             }
             list
@@ -225,11 +250,14 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         providers,
         sessions,
         ephemeral_tx,
+        web_preview,
+        managed_browser_mcp,
         Arc::clone(&bg_tasks),
     )
     .await?;
     handle.team_stop = Some(team.shutdown_handle());
     handle.bg_stop = Some(bg_mcp.shutdown_handle());
+    handle.web_proxy_stop = Some(web_proxy.shutdown_handle());
     Ok(handle)
 }
 
@@ -244,8 +272,20 @@ pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
 }
 
 /// 供 `mesh-server browser-mcp` 子命令调用的统一入口：对外暴露标准 `@playwright/mcp`，按需拉起宿主机共享 Chrome。
-pub async fn run_browser_mcp(data_dir: &Path) -> Result<(), String> {
-    workspace::browser_mcp::run_browser_mcp(data_dir).await
+pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Result<(), String> {
+    workspace::browser_mcp::run_browser_mcp(data_dir, cdp_endpoint).await
+}
+
+async fn has_managed_browser_mcp(store: &dyn Store) -> bool {
+    store
+        .list_external_mcps()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|m| {
+            m.name.eq_ignore_ascii_case("browser")
+                && m.args.first().map(String::as_str) == Some("browser-mcp")
+        })
 }
 
 const DEFAULT_BROWSER_MCP_META_KEY: &str = "default_browser_mcp_v1";

@@ -23,4 +23,4 @@ limit: number, } | { "type": "turn_finished", turn_id: string, ok: boolean, inte
 /**
  * 失败原因；成功或被打断时为空。
  */
-error: ErrorPayload | null, duration_ms: number, wait_ms: number, model: string | null, provider: ProviderKind | null, usage: TurnUsage | null, } | { "type": "terminal_output", terminal_id: string, data_base64: string, } | { "type": "terminal_exited", terminal_id: string, exit_code: number | null, } | { "type": "web_screencast_frame", tab_id: string, target_url: string, title: string, image_base64: string, width: number, height: number, } | { "type": "bg_tasks_changed" };
+error: ErrorPayload | null, duration_ms: number, wait_ms: number, model: string | null, provider: ProviderKind | null, usage: TurnUsage | null, } | { "type": "terminal_output", terminal_id: string, data_base64: string, } | { "type": "terminal_exited", terminal_id: string, exit_code: number | null, } | { "type": "web_screencast_frame", tab_id: string, target_url: string, title: string, image_base64: string, width: number, height: number, } | { "type": "web_targets_changed", owner_id: string, active_target_id: string | null, } | { "type": "bg_tasks_changed" };

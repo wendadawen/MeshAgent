@@ -1,9 +1,8 @@
-// 工作区「网页」标签页：宿主机真实 Chrome 实况（默认与 Agent 共享同一浏览器；桌面端支持直输中英文/粘贴，移动端按需展开键盘条）。
+// 工作区「网页」标签页：宿主机真实 Chrome 实况（按根会话隔离标签并共享登录态，实时跟随 Agent 浏览操作）。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { capabilities } from "../../state/connection";
 import { errorLine, reportError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, Session, WebBrowserInfo } from "../../state/types";
@@ -20,12 +19,11 @@ import {
   resizeCdp,
   sendCdpInput,
 } from "../../state/workspace";
+import { WebStage } from "./WebStage";
 import {
   computeWebViewport,
   dataUrlForFrame,
   isBlankBrowserUrl,
-  mapStagePoint,
-  SPECIAL_CDP_KEYS,
   viewportKey,
   type WebViewportMode,
 } from "./webViewport";
@@ -33,6 +31,7 @@ import styles from "./WebTab.module.css";
 
 export function WebTab(props: { session: Session }) {
   const { session } = props;
+  const rootOwnerId = session.parent_id ?? session.id;
   const [browser, setBrowser] = useState<WebBrowserInfo | null>(null);
   const [targets, setTargets] = useState<CdpTargetInfo[]>([]);
   const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
@@ -55,10 +54,6 @@ export function WebTab(props: { session: Session }) {
   const pendingUrlRef = useRef<string | null>(null);
   const viewportModeRef = useRef<WebViewportMode>("fit");
   const lastViewportKeyRef = useRef("");
-  const lastTouchScrollAtRef = useRef(0);
-  const touchStartRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
-  const imeInputRef = useRef<HTMLInputElement | null>(null);
-  const imeComposingRef = useRef(false);
   const webOpenRequest = useMesh((s) => s.webOpenRequest);
 
   browserRef.current = browser;
@@ -202,7 +197,54 @@ export function WebTab(props: { session: Session }) {
     };
   }, [bootBrowser, detachCurrent]);
 
+  // 订阅实时画面帧与根会话标签页变更（Agent 打开/跳转/切换标签时，右侧面板自动同步并跟进显示）。
   useEffect(() => {
+    let syncInFlight = false;
+    let pendingFollow: string | null = null;
+
+    const syncTargets = async (followId: string | null) => {
+      const liveBrowser = browserRef.current;
+      if (!liveBrowser) return;
+      if (syncInFlight) {
+        if (followId) pendingFollow = followId;
+        return;
+      }
+      syncInFlight = true;
+      try {
+        const next = await listCdpTargets(liveBrowser.port, session.id);
+        if (!mountedRef.current) return;
+        setTargets(next);
+        const targetToFollow = followId ? next.find((t) => t.id === followId) : undefined;
+        if (targetToFollow && targetToFollow.id !== activeTargetIdRef.current) {
+          void connectTarget(targetToFollow);
+        } else if (
+          activeTargetIdRef.current &&
+          !next.some((t) => t.id === activeTargetIdRef.current)
+        ) {
+          if (next[0]) {
+            void connectTarget(next[0]);
+          } else {
+            void detachCurrent();
+            setActiveTargetId(null);
+          }
+        } else {
+          const cur = next.find((t) => t.id === activeTargetIdRef.current);
+          if (cur && cur.url && cur.url !== "about:blank") {
+            setUrlInput(cur.url);
+          }
+        }
+      } catch {
+        // 瞬态刷新失败不打断用户当前画面
+      } finally {
+        syncInFlight = false;
+        if (pendingFollow && mountedRef.current) {
+          const nextFollow = pendingFollow;
+          pendingFollow = null;
+          void syncTargets(nextFollow);
+        }
+      }
+    };
+
     return onWorkspaceEvent((env) => {
       if (
         env.event.type === "web_screencast_frame" &&
@@ -215,9 +257,13 @@ export function WebTab(props: { session: Session }) {
         if (env.event.target_url && env.event.target_url !== "about:blank") {
           setUrlInput(env.event.target_url);
         }
+        return;
+      }
+      if (env.event.type === "web_targets_changed" && env.event.owner_id === rootOwnerId) {
+        void syncTargets(env.event.active_target_id);
       }
     });
-  }, []);
+  }, [connectTarget, detachCurrent, rootOwnerId, session.id]);
 
   const refreshTabs = async () => {
     if (!browser) return;
@@ -234,7 +280,7 @@ export function WebTab(props: { session: Session }) {
     try {
       const created = await createCdpTab(browser.port, null, session.id);
       if (!mountedRef.current) return;
-      setTargets((prev) => [...prev, created]);
+      setTargets((prev) => [...prev.filter((t) => t.id !== created.id), created]);
       await connectTarget(created);
     } catch (err) {
       reportError(err);
@@ -298,111 +344,10 @@ export function WebTab(props: { session: Session }) {
     }
   };
 
-  const handleStageClick = (e: React.MouseEvent<HTMLImageElement>) => {
-    if (Date.now() - lastTouchScrollAtRef.current < 280) return;
-    const id = attachedTabRef.current;
-    if (!id) return;
-    const pt = mapStagePoint(e.currentTarget, e.clientX, e.clientY, frameSize);
-    if (!pt) return;
-    if (capabilities().hasHardwareKeyboard && imeInputRef.current) {
-      imeInputRef.current.focus({ preventScroll: true });
-    } else {
-      e.currentTarget.focus();
-    }
-    void sendCdpInput(id, { kind: "click", x: pt.x, y: pt.y, button: "left" }).catch(reportError);
-  };
-
-  const handleStageWheel = (e: React.WheelEvent<HTMLImageElement>) => {
-    const id = attachedTabRef.current;
-    if (!id) return;
-    const pt = mapStagePoint(e.currentTarget, e.clientX, e.clientY, frameSize);
-    if (!pt) return;
-    void sendCdpInput(id, {
-      kind: "wheel",
-      x: pt.x,
-      y: pt.y,
-      delta_x: Math.round(e.deltaX),
-      delta_y: Math.round(e.deltaY),
-    }).catch(reportError);
-  };
-
-  const handleTouchStart = (e: React.TouchEvent<HTMLImageElement>) => {
-    const t = e.touches[0];
-    if (!t) return;
-    touchStartRef.current = { x: t.clientX, y: t.clientY, moved: false };
-  };
-
-  const handleTouchMove = (e: React.TouchEvent<HTMLImageElement>) => {
-    const id = attachedTabRef.current;
-    const t = e.touches[0];
-    const prev = touchStartRef.current;
-    if (!id || !t || !prev) return;
-    const dx = prev.x - t.clientX;
-    const dy = prev.y - t.clientY;
-    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
-      prev.moved = true;
-      lastTouchScrollAtRef.current = Date.now();
-      prev.x = t.clientX;
-      prev.y = t.clientY;
-      const pt = mapStagePoint(e.currentTarget, t.clientX, t.clientY, frameSize);
-      if (pt) {
-        void sendCdpInput(id, {
-          kind: "wheel",
-          x: pt.x,
-          y: pt.y,
-          delta_x: Math.round(dx * 2),
-          delta_y: Math.round(dy * 2),
-        }).catch(() => undefined);
-      }
-    }
-  };
-
-  const handleTouchEnd = () => {
-    touchStartRef.current = null;
-  };
-
   const sendKey = (key: string) => {
     const id = attachedTabRef.current;
     if (!id) return;
     void sendCdpInput(id, { kind: "key", key }).catch(reportError);
-  };
-
-  const handleImeKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    const id = attachedTabRef.current;
-    if (!id || imeComposingRef.current || e.nativeEvent.isComposing) return;
-    if (e.metaKey || e.ctrlKey) return;
-    if (SPECIAL_CDP_KEYS.has(e.key)) {
-      e.preventDefault();
-      void sendCdpInput(id, { kind: "key", key: e.key }).catch(reportError);
-    }
-  };
-
-  const handleImeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (imeComposingRef.current) return;
-    const text = e.target.value;
-    e.target.value = "";
-    const id = attachedTabRef.current;
-    if (id && text) {
-      void sendCdpInput(id, { kind: "text", text }).catch(reportError);
-    }
-  };
-
-  const handleImeCompositionEnd = (e: React.CompositionEvent<HTMLInputElement>) => {
-    imeComposingRef.current = false;
-    const text = e.currentTarget.value;
-    e.currentTarget.value = "";
-    const id = attachedTabRef.current;
-    if (id && text) {
-      void sendCdpInput(id, { kind: "text", text }).catch(reportError);
-    }
-  };
-
-  const handleImePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    const id = attachedTabRef.current;
-    const text = e.clipboardData.getData("text");
-    if (!id || !text) return;
-    e.preventDefault();
-    void sendCdpInput(id, { kind: "text", text }).catch(reportError);
   };
 
   const submitText = async (withEnter = false) => {
@@ -526,37 +471,12 @@ export function WebTab(props: { session: Session }) {
         </IconButton>
       </div>
 
-      <div className={styles.stageWrap} ref={stageRef}>
-        <input
-          ref={imeInputRef}
-          type="text"
-          aria-hidden="true"
-          tabIndex={-1}
-          className={styles.imeProxy}
-          onKeyDown={handleImeKeyDown}
-          onChange={handleImeChange}
-          onCompositionStart={() => {
-            imeComposingRef.current = true;
-          }}
-          onCompositionEnd={handleImeCompositionEnd}
-          onPaste={handleImePaste}
-        />
-        {frameSrc ? (
-          <img
-            src={frameSrc}
-            alt="浏览器实况"
-            tabIndex={0}
-            className={styles.cdpImg}
-            onClick={handleStageClick}
-            onWheel={handleStageWheel}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={handleTouchEnd}
-          />
-        ) : (
-          <div className={styles.empty}>等待画面…</div>
-        )}
-      </div>
+      <WebStage
+        stageRef={stageRef}
+        attachedTabRef={attachedTabRef}
+        frameSrc={frameSrc}
+        frameSize={frameSize}
+      />
 
       {showKeyboard ? (
         <div className={styles.inputBar}>

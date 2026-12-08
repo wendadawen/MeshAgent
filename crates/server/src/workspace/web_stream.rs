@@ -61,27 +61,30 @@ pub(super) async fn run_cdp_loop<S>(
         )
     };
 
-    let mut pending_shot_id: Option<u64> = Some(next_id + 3);
+    let mut pending_shot_id: Option<u64> = Some(next_id + 4);
     let mut pending_shot_is_png = true;
     let mut has_hi_res = false;
     let mut last_motion_at: Option<tokio::time::Instant> = None;
+    let mut last_front_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     let mut refine_deadline: Option<tokio::time::Instant> = None;
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
+        // 多标签页下必须先置顶激活目标页，否则 headless Chrome 处于 visibility:hidden 会阻塞鼠标/滚轮输入并停推 screencast。
+        send_cmd(next_id + 1, "Page.bringToFront", json!({})),
         send_cmd(
-            next_id + 1,
+            next_id + 2,
             "Emulation.setDeviceMetricsOverride",
             device_metrics_params(vp),
         ),
-        send_cmd(next_id + 2, "Page.startScreencast", screencast_params(vp)),
+        send_cmd(next_id + 3, "Page.startScreencast", screencast_params(vp)),
         // 首帧直接抓无损高分屏 PNG（真正按 2x/3x DPR 输出，绕开 headless screencast 仅 1x 的发糊限制）。
         send_cmd(
-            next_id + 3,
+            next_id + 4,
             "Page.captureScreenshot",
             capture_screenshot_png_params(),
         ),
     ];
-    next_id += 4;
+    next_id += 5;
     for msg in init_msgs {
         if !send_ws_timed(&mut sink, msg).await {
             return;
@@ -127,15 +130,17 @@ pub(super) async fn run_cdp_loop<S>(
                         vp = next_vp;
                         has_hi_res = false;
                         refine_deadline = None;
-                        let shot_id = next_id + 2;
+                        last_front_at = Some(tokio::time::Instant::now());
+                        let shot_id = next_id + 3;
                         pending_shot_id = Some(shot_id);
                         pending_shot_is_png = true;
                         let resize_msgs = [
-                            send_cmd(next_id, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
-                            send_cmd(next_id + 1, "Page.startScreencast", screencast_params(vp)),
+                            send_cmd(next_id, "Page.bringToFront", json!({})),
+                            send_cmd(next_id + 1, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
+                            send_cmd(next_id + 2, "Page.startScreencast", screencast_params(vp)),
                             send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
                         ];
-                        next_id += 3;
+                        next_id += 4;
                         for msg in resize_msgs {
                             if !send_ws_timed(&mut sink, msg).await {
                                 return;
@@ -146,6 +151,17 @@ pub(super) async fn run_cdp_loop<S>(
                         let now = tokio::time::Instant::now();
                         last_motion_at = Some(now);
                         refine_deadline = Some(now + HI_RES_REFINE_DELAY);
+                        let is_wheel = matches!(ev, WebCdpInputEvent::Wheel { .. });
+                        let need_front = !is_wheel
+                            || last_front_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(400));
+                        if need_front {
+                            last_front_at = Some(now);
+                            let msg = send_cmd(next_id, "Page.bringToFront", json!({}));
+                            next_id += 1;
+                            if !send_ws_timed(&mut sink, msg).await {
+                                return;
+                            }
+                        }
                         for (method, params) in cdp_input_messages(ev) {
                             let msg = send_cmd(next_id, method, params);
                             next_id += 1;
@@ -157,7 +173,13 @@ pub(super) async fn run_cdp_loop<S>(
                     Some(CdpControl::Navigate(act)) => {
                         let now = tokio::time::Instant::now();
                         last_motion_at = Some(now);
+                        last_front_at = Some(now);
                         refine_deadline = Some(now + HI_RES_REFINE_DELAY);
+                        let front = send_cmd(next_id, "Page.bringToFront", json!({}));
+                        next_id += 1;
+                        if !send_ws_timed(&mut sink, front).await {
+                            return;
+                        }
                         let (method, params) = match act {
                             WebCdpNavAction::Goto { url } => ("Page.navigate", json!({ "url": url })),
                             WebCdpNavAction::Reload => ("Page.reload", json!({})),
