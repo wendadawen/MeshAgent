@@ -1,16 +1,19 @@
-//! 会话中途无损切换 Agent 的上下文交接模块。
+//! 会话中途无损切换 Agent 的上下文交接模块（对标 T3 Code Portable Handoff）。
 //!
-//! 始终将自最近一次 `/clear` 后的全部对话与工具记录完整直传给新 Agent（不再截断或落盘 `handoff.md`）；
-//! 若上下文过大，由前端切换前与首轮超窗报错向用户明确提示先执行 `/compact`。
+//! - 单条交接消息严守 ≤ 140 KB UTF-8 护栏，杜绝触发 `agy` 等 CLI 的单条消息静默截断；
+//! - 全部用户消息、助手回复、提问与回答优先 100% 原文直传；
+//! - 仅当历次巨型工具 stdout 撑爆预算时自动精简早期工具输出，并将完整原始日志落盘至 `handoff-raw.md` 供按需读取。
 
-use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::handoff_render::{render_budgeted_transcript, wrap_safe_handoff};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::records::resolve_provider_model;
+use crate::storage::secrets::write_private_atomic;
 
 const HANDOFF_BATCH_SIZE: u32 = 2000;
 const HANDOFF_MAX_EVENTS: usize = 50_000;
@@ -62,18 +65,30 @@ async fn load_events_since_clear(
     Ok(all)
 }
 
-/// 生成待交给新 Agent 的完整交接上下文（全量直传，不再截断或写 `handoff.md`）。
+/// 生成待交给新 Agent 的交接上下文（对标 T3 Code：100% 保留对话正文、按单条上限自动精简早期巨型工具输出并归档原文备查）。
 pub(super) async fn build_handoff_context(
     engine: &Engine,
     session_id: &str,
 ) -> Result<Option<(String, Option<String>)>, SessionError> {
     let events = load_events_since_clear(engine, session_id).await?;
-    let transcript = render_transcript(&events);
-    if transcript.trim().is_empty() {
+    let rendered = render_budgeted_transcript(&events);
+    if rendered.inline.trim().is_empty() {
         return Ok(None);
     }
+    let archive_note = if let Some(raw) = rendered.full_raw {
+        match write_raw_archive(engine, session_id, &raw).await {
+            Ok(path) => format!(
+                "\n（说明：所有轮次的对话正文均已完整保留在下方；早期较长的原始工具输出已精简，完整工具日志归档于 `{}`，仅在需要核查旧日志细节时再读取。）",
+                path.display()
+            ),
+            Err(_) => String::new(),
+        }
+    } else {
+        String::new()
+    };
     let prompt = format!(
-        "[会话交接上下文]\n以下为本会话此前与另一位 Agent 的完整对话与工具记录，请无损延续全部上下文继续协助用户，不要重复自我介绍或重做已完成的工作：\n\n{transcript}\n[交接上下文结束]"
+        "[会话交接上下文]\n以下为本会话此前与另一位 Agent 的对话与工具记录，请无损延续上下文并直接回应末尾的 [用户最新消息]，不要重复自我介绍或重做已完成的工作：{archive_note}\n\n{}\n[交接上下文结束]",
+        rendered.inline
     );
     Ok(Some((prompt, None)))
 }
@@ -123,9 +138,9 @@ pub(super) async fn recover_pending_handoff(
     Ok(None)
 }
 
-/// 把交接上下文前置到用户本轮输入前（仅发给底层驱动，不污染前端用户消息气泡）。
+/// 把交接上下文前置到用户本轮输入前（仅发给底层驱动，不污染前端用户消息气泡；严格保底最新消息不被 CLI 单条上限截断）。
 pub(super) fn wrap_with_handoff(handoff: &str, user_text: &str) -> String {
-    format!("{handoff}\n\n[用户最新消息]\n{user_text}")
+    wrap_safe_handoff(handoff, user_text)
 }
 
 /// 执行会话中途切换 Agent（仅空闲或出错态允许）。
@@ -212,79 +227,18 @@ pub(super) async fn switch_agent(
     Ok(updated)
 }
 
-/// 渲染自最近一次 `SessionCleared` 之后的完整对话与工具记录（不做二次截断）。
-fn render_transcript(events: &[EventEnvelope]) -> String {
-    let start = events
-        .iter()
-        .rposition(|e| matches!(e.event, Event::SessionCleared))
-        .map_or(0, |idx| idx + 1);
-    let mut out = String::new();
-    let mut assistant_buf = String::new();
-
-    let flush_assistant = |buf: &mut String, out: &mut String| {
-        let trimmed = buf.trim();
-        if !trimmed.is_empty() {
-            let _ = writeln!(out, "### 助手\n{trimmed}\n");
-        }
-        buf.clear();
-    };
-
-    for env in &events[start..] {
-        match &env.event {
-            Event::UserMessage { text, images } => {
-                flush_assistant(&mut assistant_buf, &mut out);
-                if images.is_empty() {
-                    let _ = writeln!(out, "### 用户\n{}\n", text.trim());
-                } else {
-                    let names: Vec<&str> = images
-                        .iter()
-                        .map(|img| img.name.trim())
-                        .filter(|n| !n.is_empty())
-                        .collect();
-                    let note = if names.is_empty() {
-                        format!("（附带 {} 张图片）", images.len())
-                    } else {
-                        format!("（附带 {} 张图片：{}）", images.len(), names.join("、"))
-                    };
-                    let _ = writeln!(out, "### 用户\n{}\n{note}\n", text.trim());
-                }
-            }
-            Event::TextDelta { text } => assistant_buf.push_str(text),
-            Event::ToolStarted {
-                name,
-                input_summary,
-                ..
-            } => {
-                flush_assistant(&mut assistant_buf, &mut out);
-                let _ = writeln!(out, "- 调用工具 `{name}`: {input_summary}");
-            }
-            Event::ToolFinished {
-                ok, output_summary, ..
-            } => {
-                flush_assistant(&mut assistant_buf, &mut out);
-                let status = if *ok { "成功" } else { "失败" };
-                let _ = writeln!(out, "- 工具结果（{status}）: {output_summary}\n");
-            }
-            Event::ApprovalResolved { decision, .. } => {
-                flush_assistant(&mut assistant_buf, &mut out);
-                let label = match decision {
-                    mesh_protocol::ApprovalDecision::Allow => "已批准",
-                    mesh_protocol::ApprovalDecision::Deny => "已拒绝",
-                };
-                let _ = writeln!(out, "- 工具审批决策：{label}\n");
-            }
-            Event::QuestionRequested { request } => {
-                flush_assistant(&mut assistant_buf, &mut out);
-                let _ = writeln!(out, "- 助手提问：{}", request.prompt);
-            }
-            Event::QuestionResolved { answer, .. } => {
-                flush_assistant(&mut assistant_buf, &mut out);
-                let _ = writeln!(out, "- 用户回答：{answer}\n");
-            }
-            Event::TurnFinished { .. } => flush_assistant(&mut assistant_buf, &mut out),
-            _ => {}
-        }
-    }
-    flush_assistant(&mut assistant_buf, &mut out);
-    out
+async fn write_raw_archive(
+    engine: &Engine,
+    session_id: &str,
+    raw_transcript: &str,
+) -> Result<PathBuf, SessionError> {
+    let dir = engine.data_dir.join("sessions").join(session_id);
+    let path = dir.join("handoff-raw.md");
+    let path_for_write = path.clone();
+    let bytes = raw_transcript.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || write_private_atomic(&path_for_write, &bytes))
+        .await
+        .map_err(|err| SessionError::Storage(format!("写入 handoff-raw.md 任务异常: {err}")))?
+        .map_err(engine::map_store)?;
+    Ok(path)
 }

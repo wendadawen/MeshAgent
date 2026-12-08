@@ -3,6 +3,7 @@
 mod engine;
 mod error;
 mod handoff;
+mod handoff_render;
 mod live;
 pub mod manager;
 mod orchestration;
