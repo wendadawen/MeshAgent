@@ -298,7 +298,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       const suffix = ev.handoff_path
         ? "（超长历史已生成 handoff.md）"
         : hasContext
-          ? "（已延续上下文）"
+          ? "（已完整转接上下文）"
           : "";
       const prevPoint = c.contextHistory[c.contextHistory.length - 1];
       const nextHistory =

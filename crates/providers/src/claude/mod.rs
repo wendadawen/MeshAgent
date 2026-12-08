@@ -100,6 +100,16 @@ async fn probe_claude_cli() -> ProviderInfo {
         ModelInfo {
             id: "opus".into(),
             label: "Claude Opus".into(),
+            efforts: efforts.clone(),
+            default_effort: Some("high".into()),
+            supports_fast: false,
+            supports_thinking: false,
+            default_thinking: false,
+            supports_image: true,
+        },
+        ModelInfo {
+            id: "fable".into(),
+            label: "Claude Fable".into(),
             efforts,
             default_effort: Some("high".into()),
             supports_fast: false,

@@ -24,6 +24,36 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         default_resolve_model("grok-4.7", Some("high"), true, false, &models).as_deref(),
         Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
     );
+    assert_eq!(
+        find_exact_available_model("grok-4.7", Some("medium"), false, false, &models).as_deref(),
+        Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+    );
+    let cursor_models = vec![
+        AcpModel {
+            id: "grok-4.6[effort=high,fast=true]".into(),
+            name: "grok-4.6".into(),
+        },
+        AcpModel {
+            id: "gpt-6.2-sol[context=272k,reasoning=high,fast=false]".into(),
+            name: "gpt-6.2-sol".into(),
+        },
+    ];
+    assert_eq!(
+        find_exact_available_model(
+            "cursor-grok-4.6",
+            Some("medium"),
+            false,
+            false,
+            &cursor_models
+        )
+        .as_deref(),
+        Some("grok-4.6[effort=high,fast=true]")
+    );
+    assert_eq!(
+        default_resolve_model("gpt-6.2-sol", Some("medium"), false, false, &cursor_models)
+            .as_deref(),
+        Some("gpt-6.2-sol[context=272k,reasoning=medium,fast=false]")
+    );
     // 禁止反向包含跨型号错路由：缺失 neon 变体不得静默落到不含 neon 的模型
     let carbon = vec![AcpModel {
         id: "gemini-pro-orchestrator".into(),

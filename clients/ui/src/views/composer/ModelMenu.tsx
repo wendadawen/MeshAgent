@@ -4,12 +4,14 @@ import { useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Segmented, Switch } from "../../components/controls";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
-import { setModel, switchSessionAgent } from "../../state/actions";
-import { modelParams, VENDOR_NAME } from "../../state/format";
+import { compact, setModel, switchSessionAgent } from "../../state/actions";
+import { modelParams, tokens, VENDOR_NAME } from "../../state/format";
 import { filterVisibleModels, useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, ProviderKind, Session } from "../../state/types";
 import styles from "./Composer.module.css";
+
+const LARGE_HANDOFF_TOKENS = 160_000;
 
 export function ModelMenu(props: { session: Session; busy: boolean }) {
   const { session } = props;
@@ -19,6 +21,7 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
   const current = models.find((m) => m.id === session.model) ?? null;
   const [switching, setSwitching] = useState(false);
   const [busyTarget, setBusyTarget] = useState<ProviderKind | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<ProviderKind | null>(null);
 
   const pick = (m: ModelInfo) => {
     const effort =
@@ -35,12 +38,8 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
     void setModel(m.id, effort, session.fast && m.supports_fast, thinking);
   };
 
-  const switchTo = async (provider: ProviderKind) => {
-    if (busyTarget !== null) return;
-    if (provider === session.provider) {
-      setSwitching(false);
-      return;
-    }
+  const executeSwitch = async (provider: ProviderKind) => {
+    setConfirmTarget(null);
     setBusyTarget(provider);
     try {
       const targetInfo = providers.find((p) => p.kind === provider);
@@ -62,36 +61,74 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
     }
   };
 
+  const switchTo = (provider: ProviderKind) => {
+    if (busyTarget !== null) return;
+    if (provider === session.provider) {
+      setSwitching(false);
+      setConfirmTarget(null);
+      return;
+    }
+    if ((session.context_used ?? 0) >= LARGE_HANDOFF_TOKENS) {
+      setConfirmTarget(provider);
+      return;
+    }
+    void executeSwitch(provider);
+  };
+
   const availableProviders = providers.filter((p) => p.available);
 
   return (
     <Popover placement="above-start" className={styles.mpop}>
       <MenuTitle>{VENDOR_NAME[session.provider]}</MenuTitle>
       {switching ? (
-        <div className={styles.mlist}>
-          {availableProviders.map((p) => {
-            const active = p.kind === session.provider;
-            const pending = busyTarget === p.kind;
-            return (
-              <button
-                key={p.kind}
-                type="button"
-                className={styles.mrow}
-                disabled={busyTarget !== null}
-                onClick={() => void switchTo(p.kind)}
+        confirmTarget ? (
+          <div className={styles.mwarn}>
+            <div className={styles.mwarnText}>
+              当前上下文约 {tokens(session.context_used ?? 0)}，完整转接给{" "}
+              {VENDOR_NAME[confirmTarget]} 可能超出其上限。
+            </div>
+            <div className={styles.mwarnActions}>
+              <Button
+                size="xs"
+                onClick={() => {
+                  setConfirmTarget(null);
+                  setSwitching(false);
+                  void compact();
+                }}
               >
-                <span className={styles.mname}>{VENDOR_NAME[p.kind]}</span>
-                <span className={styles.mcheck}>
-                  {pending ? (
-                    <Icon name="spin" size={14} spin />
-                  ) : active ? (
-                    <Icon name="check" size={14} />
-                  ) : null}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                先压缩
+              </Button>
+              <Button size="xs" variant="primary" onClick={() => void executeSwitch(confirmTarget)}>
+                仍完整转接
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className={styles.mlist}>
+            {availableProviders.map((p) => {
+              const active = p.kind === session.provider;
+              const pending = busyTarget === p.kind;
+              return (
+                <button
+                  key={p.kind}
+                  type="button"
+                  className={styles.mrow}
+                  disabled={busyTarget !== null}
+                  onClick={() => switchTo(p.kind)}
+                >
+                  <span className={styles.mname}>{VENDOR_NAME[p.kind]}</span>
+                  <span className={styles.mcheck}>
+                    {pending ? (
+                      <Icon name="spin" size={14} spin />
+                    ) : active ? (
+                      <Icon name="check" size={14} />
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )
       ) : (
         <div className={styles.mlist}>
           {models.map((m) => (
@@ -145,7 +182,14 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
         {props.busy ? (
           <span>下一轮生效</span>
         ) : (
-          <Button size="xs" disabled={busyTarget !== null} onClick={() => setSwitching((v) => !v)}>
+          <Button
+            size="xs"
+            disabled={busyTarget !== null}
+            onClick={() => {
+              setConfirmTarget(null);
+              setSwitching((v) => !v);
+            }}
+          >
             {busyTarget !== null ? "切换中…" : switching ? "返回选模型" : "切换 Agent"}
           </Button>
         )}

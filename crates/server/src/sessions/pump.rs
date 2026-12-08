@@ -437,15 +437,31 @@ async fn on_turn_finished(
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
-    let (finished, drain_system, should_drain_user, should_detach) = {
+    let (finished, had_handoff, drain_system, should_drain_user, should_detach) = {
         let mut state = live.inner.lock().await;
+        let had_handoff = state.in_flight_handoff.is_some();
         let finished = state.finish_turn_state(ok, interrupted);
         let should_detach = state.session.archived;
         let drain_system = !should_detach && !state.system_queue.is_empty();
         let should_drain_user =
             !drain_system && !finished.hold_queue && !should_detach && !state.queue.is_empty();
-        (finished, drain_system, should_drain_user, should_detach)
+        (
+            finished,
+            had_handoff,
+            drain_system,
+            should_drain_user,
+            should_detach,
+        )
     };
+    let error = error.map(|mut err| {
+        if had_handoff && crate::sessions::handoff::is_context_overflow_error(&err.detail) {
+            err.detail = format!(
+                "完整转接上下文超出目标模型上限，建议先切回原 Agent 执行 /compact 压缩后再切换（原始报错：{}）",
+                err.detail
+            );
+        }
+        err
+    });
     engine::persist(engine, &finished.session).await?;
     let session_id = finished.session.id.clone();
     engine::publish_session(engine, &finished.session).await?;

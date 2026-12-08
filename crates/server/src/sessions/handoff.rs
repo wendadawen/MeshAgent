@@ -1,11 +1,9 @@
 //! 会话中途无损切换 Agent 的上下文交接模块。
 //!
-//! - 短历史（≤ 24,000 字符）：直接整理为原文上下文在下一轮首条消息前无损透传；
-//! - 超长历史（> 24,000 字符）：全文落盘至 `~/.meshagent/sessions/<id>/handoff.md`，
-//!   并在首轮交接指令中附最近上下文摘要与交接文件路径，由新 Agent 直接读取。
+//! 始终将自最近一次 `/clear` 后的全部对话与工具记录完整直传给新 Agent（不再截断或落盘 `handoff.md`）；
+//! 若上下文过大，由前端切换前与首轮超窗报错向用户明确提示先执行 `/compact`。
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
 use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session, SessionStatus};
 
@@ -13,11 +11,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::records::resolve_provider_model;
-use crate::storage::secrets::write_private_atomic;
 
-const INLINE_HANDOFF_MAX_CHARS: usize = 24_000;
-const TAIL_SUMMARY_CHARS: usize = 4_000;
-const HANDOFF_TOOL_ENTRY_MAX_CHARS: usize = 8_000;
 const HANDOFF_BATCH_SIZE: u32 = 2000;
 const HANDOFF_MAX_EVENTS: usize = 50_000;
 
@@ -68,7 +62,7 @@ async fn load_events_since_clear(
     Ok(all)
 }
 
-/// 生成待交给新 Agent 的交接上下文，返回 `(首轮前置提示, 可选 handoff.md 路径)`。
+/// 生成待交给新 Agent 的完整交接上下文（全量直传，不再截断或写 `handoff.md`）。
 pub(super) async fn build_handoff_context(
     engine: &Engine,
     session_id: &str,
@@ -78,21 +72,29 @@ pub(super) async fn build_handoff_context(
     if transcript.trim().is_empty() {
         return Ok(None);
     }
-
-    if transcript.chars().count() <= INLINE_HANDOFF_MAX_CHARS {
-        let prompt = format!(
-            "[会话交接上下文]\n以下为本会话此前与另一位 Agent 的完整对话记录，请无损延续上下文继续协助用户，不要重复自我介绍或重做已完成的工作：\n\n{transcript}\n[交接上下文结束]"
-        );
-        return Ok(Some((prompt, None)));
-    }
-
-    let handoff_path = write_handoff_file(engine, session_id, &transcript).await?;
-    let path_str = handoff_path.to_string_lossy().into_owned();
-    let tail = tail_chars(&transcript, TAIL_SUMMARY_CHARS);
     let prompt = format!(
-        "[会话交接上下文]\n本会话此前对话较长，完整原文已保存至 `{path_str}`（需要细节请直接读取该文件）。以下为最近一段记录：\n\n{tail}\n[交接上下文结束]"
+        "[会话交接上下文]\n以下为本会话此前与另一位 Agent 的完整对话与工具记录，请无损延续全部上下文继续协助用户，不要重复自我介绍或重做已完成的工作：\n\n{transcript}\n[交接上下文结束]"
     );
-    Ok(Some((prompt, Some(path_str))))
+    Ok(Some((prompt, None)))
+}
+
+/// 判断首轮完整交接报错是否疑似超出目标模型上下文窗口上限。
+pub(super) fn is_context_overflow_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "context_length",
+        "context length",
+        "context window",
+        "maximum context",
+        "too long",
+        "prompt is too long",
+        "token limit",
+        "max_tokens",
+        "payload too large",
+        "413",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 /// 检查持久化遥测事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次，则重建交接上下文。
@@ -210,28 +212,8 @@ pub(super) async fn switch_agent(
     Ok(updated)
 }
 
-async fn write_handoff_file(
-    engine: &Engine,
-    session_id: &str,
-    transcript: &str,
-) -> Result<PathBuf, SessionError> {
-    let dir = engine.data_dir.join("sessions").join(session_id);
-    let path = dir.join("handoff.md");
-    let path_for_write = path.clone();
-    let bytes = transcript.as_bytes().to_vec();
-    tokio::task::spawn_blocking(move || write_private_atomic(&path_for_write, &bytes))
-        .await
-        .map_err(|err| SessionError::Storage(format!("写入 handoff.md 任务异常: {err}")))?
-        .map_err(engine::map_store)?;
-    Ok(path)
-}
-
-/// 仅截取最近一次 `SessionCleared` 之后的真实对话与工具摘要。
+/// 渲染自最近一次 `SessionCleared` 之后的完整对话与工具记录（不做二次截断）。
 fn render_transcript(events: &[EventEnvelope]) -> String {
-    render_transcript_with_tool_cap(events, HANDOFF_TOOL_ENTRY_MAX_CHARS)
-}
-
-fn render_transcript_with_tool_cap(events: &[EventEnvelope], tool_cap: usize) -> String {
     let start = events
         .iter()
         .rposition(|e| matches!(e.event, Event::SessionCleared))
@@ -274,16 +256,14 @@ fn render_transcript_with_tool_cap(events: &[EventEnvelope], tool_cap: usize) ->
                 ..
             } => {
                 flush_assistant(&mut assistant_buf, &mut out);
-                let body = guard_chars(input_summary, tool_cap);
-                let _ = writeln!(out, "- 调用工具 `{name}`: {body}");
+                let _ = writeln!(out, "- 调用工具 `{name}`: {input_summary}");
             }
             Event::ToolFinished {
                 ok, output_summary, ..
             } => {
                 flush_assistant(&mut assistant_buf, &mut out);
                 let status = if *ok { "成功" } else { "失败" };
-                let body = guard_chars(output_summary, tool_cap);
-                let _ = writeln!(out, "- 工具结果（{status}）: {body}\n");
+                let _ = writeln!(out, "- 工具结果（{status}）: {output_summary}\n");
             }
             Event::ApprovalResolved { decision, .. } => {
                 flush_assistant(&mut assistant_buf, &mut out);
@@ -295,13 +275,11 @@ fn render_transcript_with_tool_cap(events: &[EventEnvelope], tool_cap: usize) ->
             }
             Event::QuestionRequested { request } => {
                 flush_assistant(&mut assistant_buf, &mut out);
-                let body = guard_chars(&request.prompt, tool_cap);
-                let _ = writeln!(out, "- 助手提问：{body}");
+                let _ = writeln!(out, "- 助手提问：{}", request.prompt);
             }
             Event::QuestionResolved { answer, .. } => {
                 flush_assistant(&mut assistant_buf, &mut out);
-                let body = guard_chars(answer, tool_cap);
-                let _ = writeln!(out, "- 用户回答：{body}\n");
+                let _ = writeln!(out, "- 用户回答：{answer}\n");
             }
             Event::TurnFinished { .. } => flush_assistant(&mut assistant_buf, &mut out),
             _ => {}
@@ -309,22 +287,4 @@ fn render_transcript_with_tool_cap(events: &[EventEnvelope], tool_cap: usize) ->
     }
     flush_assistant(&mut assistant_buf, &mut out);
     out
-}
-
-fn guard_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…（单条输出过长已截断）")
-    } else {
-        head
-    }
-}
-
-fn tail_chars(text: &str, max_chars: usize) -> String {
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    text.chars().skip(total - max_chars).collect()
 }
