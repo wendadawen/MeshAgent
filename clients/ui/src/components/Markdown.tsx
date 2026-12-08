@@ -11,7 +11,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import ReactMarkdown, { type Components, type Options } from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type Components, type Options } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
@@ -100,6 +100,20 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
 }
 
 const UNSAFE_HREF_RE = /^(javascript|vbscript|data|blob):/i;
+
+/** 覆盖 react-markdown 默认 URL 清洗：保留 `file://` 本地文件链接与 `file.py:120` 行号链接，同时继续阻断危险脚本协议。 */
+function safeUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed || UNSAFE_HREF_RE.test(trimmed)) return "";
+  if (
+    /^file:\/\//i.test(trimmed) ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    /^[^:/?#]+:\d+(?::\d+)?$/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return defaultUrlTransform(trimmed);
+}
 
 function SafeLink(props: { href?: string; children?: ReactNode }) {
   const { onOpenLink } = useContext(MarkdownCtx);
@@ -225,6 +239,7 @@ export const Markdown = memo(function Markdown(props: {
         <ReactMarkdown
           remarkPlugins={REMARK}
           rehypePlugins={REHYPE}
+          urlTransform={safeUrlTransform}
           components={MARKDOWN_COMPONENTS}
         >
           {source}
