@@ -1,16 +1,19 @@
-// 文件预览渲染器：Markdown 预览、lowlight 语法高亮源码（零 dangerouslySetInnerHTML）、JSON 格式化、图片/SVG 预览与 CSV/TSV 表格。
+// 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
 import { createLowlight, common } from "lowlight";
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
-import { openExternalUrl } from "../../state/connection";
+import { handleMarkdownLink, resolveRelativeWorkspacePath } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
+import { readWorkspaceFile } from "../../state/workspace";
 import styles from "./FilesTab.module.css";
 
 const lowlight = createLowlight(common);
+const MAX_HIGHLIGHT_CHARS = 200_000;
+const MAX_HIGHLIGHT_LINES = 4_000;
 
 const EXT_LANG: Record<string, string> = {
   rs: "rust",
@@ -81,10 +84,24 @@ function fileExt(path: string): string {
   return dot >= 0 ? base.slice(dot + 1) : "";
 }
 
+function fileName(path: string): string {
+  return path.split("/").pop() || "download";
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(b64);
+  const buf = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 function parseDelimited(text: string, sep: string): string[][] {
@@ -157,23 +174,62 @@ function highlightLine(line: string, lang: string | null): ReactNode {
 }
 
 export function FilePreviewPane(props: {
+  sessionId: string;
   file: FileContent;
+  highlightLine?: number;
+  highlightEndLine?: number;
+  canStepBack?: boolean;
   onBack: () => void;
+  onRefresh: () => void;
   onQuote: (ref: string) => void;
 }) {
-  const { file } = props;
+  const { file, sessionId, highlightLine: targetLine, highlightEndLine } = props;
   const ext = fileExt(file.path);
-  const isMarkdown = ext === "md" || ext === "markdown" || ext === "mdx";
+  const isHtml = (ext === "html" || ext === "htm") && !file.binary;
+  const isMarkdown = (ext === "md" || ext === "markdown" || ext === "mdx") && !file.binary;
   const isSvg = ext === "svg" && Boolean(file.data_base64);
-  const isTable = ext === "csv" || ext === "tsv";
-  const isJson = ext === "json";
-  const isImage = Boolean(file.mime_type && file.data_base64 && file.binary);
-  const hasRichPreview = isMarkdown || isSvg || isTable;
+  const isTable = (ext === "csv" || ext === "tsv") && !file.binary;
+  const isJson = ext === "json" && !file.binary;
+  const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
+  const isImage = Boolean(
+    file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && file.binary,
+  );
+  const hasRichPreview = isHtml || isMarkdown || isSvg || isTable;
 
   const [viewMode, setViewMode] = useState<"preview" | "source">(
-    hasRichPreview ? "preview" : "source",
+    hasRichPreview && !targetLine ? "preview" : "source",
   );
   const [prettyJson, setPrettyJson] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const hitLineRef = useRef<HTMLDivElement | null>(null);
+  const imageCacheRef = useRef<Map<string, string | null>>(new Map());
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFullscreen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullscreen]);
+
+  useEffect(() => {
+    if (!isPdf || !file.data_base64) {
+      setPdfUrl(null);
+      return;
+    }
+    const blob = new Blob([base64ToBytes(file.data_base64)], { type: "application/pdf" });
+    const url = URL.createObjectURL(blob);
+    setPdfUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [isPdf, file.data_base64]);
+
+  useEffect(() => {
+    if (viewMode === "source" && targetLine && hitLineRef.current) {
+      hitLineRef.current.scrollIntoView({ block: "center" });
+    }
+  }, [viewMode, targetLine, file.path]);
 
   const displayedSource = useMemo(() => {
     if (!isJson || !prettyJson || file.binary) return file.content;
@@ -189,6 +245,15 @@ export function FilePreviewPane(props: {
     () => (file.binary ? [] : displayedSource.split("\n")),
     [file.binary, displayedSource],
   );
+  const highlightedLines = useMemo(() => {
+    if (file.binary || viewMode !== "source") return [] as ReactNode[];
+    const allowHighlight =
+      Boolean(lang) &&
+      displayedSource.length <= MAX_HIGHLIGHT_CHARS &&
+      lines.length <= MAX_HIGHLIGHT_LINES;
+    return lines.map((line) => (allowHighlight ? highlightLine(line, lang) : line || " "));
+  }, [file.binary, viewMode, lang, displayedSource.length, lines]);
+
   const tableRows = useMemo(
     () =>
       isTable && viewMode === "preview"
@@ -200,16 +265,68 @@ export function FilePreviewPane(props: {
   const imgSrc =
     file.mime_type && file.data_base64 ? `data:${file.mime_type};base64,${file.data_base64}` : null;
 
+  const resolveMdImage = useCallback(
+    async (src: string): Promise<string | null> => {
+      const rel = resolveRelativeWorkspacePath(src, file.path);
+      if (!rel) return null;
+      const cache = imageCacheRef.current;
+      if (cache.has(rel)) return cache.get(rel) ?? null;
+      try {
+        const res = await readWorkspaceFile(sessionId, rel);
+        const url =
+          res.mime_type && res.data_base64 && res.mime_type.startsWith("image/")
+            ? `data:${res.mime_type};base64,${res.data_base64}`
+            : null;
+        cache.set(rel, url);
+        return url;
+      } catch {
+        cache.set(rel, null);
+        return null;
+      }
+    },
+    [sessionId, file.path],
+  );
+
+  const canDownload = !file.binary || Boolean(file.data_base64);
+  const handleDownload = () => {
+    if (!canDownload) return;
+    const blob =
+      file.binary && file.data_base64
+        ? new Blob([base64ToBytes(file.data_base64)], {
+            type: file.mime_type ?? "application/octet-stream",
+          })
+        : new Blob([displayedSource], { type: file.mime_type ?? "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName(file.path);
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const endLine = targetLine ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
+
   return (
-    <div className={styles.root}>
+    <div className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}>
       <div className={styles.previewHead}>
-        <IconButton title="返回文件树" onClick={props.onBack}>
-          <Icon name="back" size={14} />
+        <IconButton
+          title={props.canStepBack ? "返回上一文件" : "返回文件树"}
+          onClick={() => {
+            if (fullscreen) {
+              setFullscreen(false);
+            } else {
+              props.onBack();
+            }
+          }}
+        >
+          <Icon name={fullscreen ? "x" : "back"} size={14} />
         </IconButton>
         <span className={styles.previewPath} title={file.path}>
           {file.path}
         </span>
-        {file.truncated ? <span className={styles.truncChip}>前 256 KB</span> : null}
+        {file.truncated ? <span className={styles.truncChip}>已截断</span> : null}
         {hasRichPreview ? (
           <Button
             size="xs"
@@ -218,22 +335,39 @@ export function FilePreviewPane(props: {
             {viewMode === "preview" ? "源码" : "预览"}
           </Button>
         ) : null}
-        {isJson && !file.binary ? (
+        {isJson ? (
           <Button size="xs" onClick={() => setPrettyJson((v) => !v)}>
             {prettyJson ? "原文" : "格式化"}
           </Button>
+        ) : null}
+        <IconButton title="刷新" onClick={props.onRefresh}>
+          <Icon name="refresh" size={13} />
+        </IconButton>
+        {canDownload ? (
+          <IconButton title="下载文件" onClick={handleDownload}>
+            <Icon name="download" size={13} />
+          </IconButton>
         ) : null}
         {!file.binary ? (
           <IconButton title="复制全文" onClick={() => copyText(displayedSource, "已复制文件内容")}>
             <Icon name="copy" size={13} />
           </IconButton>
         ) : null}
+        <IconButton
+          title={fullscreen ? "退出全屏" : "全屏阅读"}
+          active={fullscreen}
+          onClick={() => setFullscreen((v) => !v)}
+        >
+          <Icon name={fullscreen ? "minimize" : "maximize"} size={13} />
+        </IconButton>
         <Button size="xs" onClick={() => props.onQuote(file.path)}>
           引用
         </Button>
       </div>
 
-      {isImage && imgSrc ? (
+      {isPdf && pdfUrl ? (
+        <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
+      ) : isImage && imgSrc ? (
         <div className={styles.imageStage}>
           <button type="button" className={styles.imageBtn} onClick={() => openLightbox(imgSrc)}>
             <img src={imgSrc} alt={file.path} className={styles.imagePreview} />
@@ -245,12 +379,24 @@ export function FilePreviewPane(props: {
       ) : file.binary ? (
         <div className={styles.empty}>
           {file.mime_type && file.truncated
-            ? `图片超过 4 MB（${formatBytes(file.size)}）`
+            ? `文件超过 20 MB 预览上限（${formatBytes(file.size)}）`
             : `二进制文件 · ${formatBytes(file.size)}`}
         </div>
+      ) : isHtml && viewMode === "preview" ? (
+        <iframe
+          title={file.path}
+          srcDoc={file.content}
+          sandbox="allow-scripts allow-downloads"
+          className={styles.docFrame}
+        />
       ) : isMarkdown && viewMode === "preview" ? (
         <div className={styles.mdWrap}>
-          <Markdown text={file.content} onOpenLink={openExternalUrl} onCopy={writeClipboard} />
+          <Markdown
+            text={file.content}
+            onOpenLink={(url) => handleMarkdownLink(sessionId, url, file.path)}
+            onResolveImage={resolveMdImage}
+            onCopy={writeClipboard}
+          />
         </div>
       ) : isSvg && imgSrc && viewMode === "preview" ? (
         <div className={styles.imageStage}>
@@ -282,10 +428,15 @@ export function FilePreviewPane(props: {
         </div>
       ) : (
         <div className={styles.codeWrap}>
-          {lines.map((line, i) => {
+          {highlightedLines.map((rendered, i) => {
             const no = i + 1;
+            const isHit = Boolean(targetLine && no >= targetLine && no <= endLine);
             return (
-              <div key={no} className={styles.codeLine}>
+              <div
+                key={no}
+                ref={no === targetLine ? hitLineRef : undefined}
+                className={isHit ? `${styles.codeLine} ${styles.codeLineHit}` : styles.codeLine}
+              >
                 <button
                   type="button"
                   className={styles.lineNo}
@@ -294,7 +445,7 @@ export function FilePreviewPane(props: {
                 >
                   {no}
                 </button>
-                <span className={styles.lineText}>{highlightLine(line, lang)}</span>
+                <span className={styles.lineText}>{rendered}</span>
               </div>
             );
           })}

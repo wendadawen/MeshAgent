@@ -5,12 +5,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { reportError } from "../../state/errors";
-import { toast } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
-import { insertToComposer } from "../../state/ui";
+import { clearFileOpenRequest, insertToComposer } from "../../state/ui";
 import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../../state/workspace";
 import { FilePreviewPane } from "./filePreview";
 import styles from "./FilesTab.module.css";
+
+interface PreviewEntry {
+  file: FileContent;
+  line?: number;
+  endLine?: number;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -27,11 +33,13 @@ export function FilesTab(props: { session: Session }) {
   const [contentMode, setContentMode] = useState(false);
   const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [preview, setPreview] = useState<FileContent | null>(null);
+  const [preview, setPreview] = useState<PreviewEntry | null>(null);
+  const [history, setHistory] = useState<PreviewEntry[]>([]);
   const [loadingFile, setLoadingFile] = useState(false);
   const mountedRef = useRef(true);
   const fileReqRef = useRef(0);
   const searchReqRef = useRef(0);
+  const fileOpenRequest = useMesh((s) => s.fileOpenRequest);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -60,6 +68,7 @@ export function FilesTab(props: { session: Session }) {
     setTree({});
     setExpanded({});
     setPreview(null);
+    setHistory([]);
     setMatches(null);
     setQuery("");
     void loadDir("");
@@ -96,17 +105,51 @@ export function FilesTab(props: { session: Session }) {
     if (next && !tree[entry.path]) void loadDir(entry.path);
   };
 
-  const openFile = async (rel: string) => {
-    const seq = (fileReqRef.current += 1);
-    setLoadingFile(true);
-    try {
-      const file = await readWorkspaceFile(session.id, rel);
-      if (mountedRef.current && fileReqRef.current === seq) setPreview(file);
-    } catch (err) {
-      if (mountedRef.current && fileReqRef.current === seq) reportError(err);
-    } finally {
-      if (mountedRef.current && fileReqRef.current === seq) setLoadingFile(false);
-    }
+  const openFile = useCallback(
+    async (rel: string, opts?: { line?: number; endLine?: number; pushHistory?: boolean }) => {
+      const seq = (fileReqRef.current += 1);
+      setLoadingFile(true);
+      try {
+        const file = await readWorkspaceFile(session.id, rel);
+        if (mountedRef.current && fileReqRef.current === seq) {
+          setPreview((prev) => {
+            if (opts?.pushHistory && prev && prev.file.path !== file.path) {
+              setHistory((stack) => [...stack.slice(-19), prev]);
+            } else if (!opts?.pushHistory) {
+              setHistory([]);
+            }
+            return { file, line: opts?.line, endLine: opts?.endLine };
+          });
+        }
+      } catch (err) {
+        if (mountedRef.current && fileReqRef.current === seq) reportError(err);
+      } finally {
+        if (mountedRef.current && fileReqRef.current === seq) setLoadingFile(false);
+      }
+    },
+    [session.id],
+  );
+
+  useEffect(() => {
+    if (!fileOpenRequest || fileOpenRequest.sessionId !== session.id) return;
+    clearFileOpenRequest(fileOpenRequest.tick);
+    void openFile(fileOpenRequest.path, {
+      line: fileOpenRequest.line,
+      endLine: fileOpenRequest.endLine,
+      pushHistory: true,
+    });
+  }, [fileOpenRequest, session.id, openFile]);
+
+  const handlePreviewBack = () => {
+    setHistory((stack) => {
+      if (stack.length === 0) {
+        setPreview(null);
+        return stack;
+      }
+      const prev = stack[stack.length - 1] ?? null;
+      setPreview(prev);
+      return stack.slice(0, -1);
+    });
   };
 
   const quotePath = (ref: string) => {
@@ -129,7 +172,7 @@ export function FilesTab(props: { session: Session }) {
           <button
             type="button"
             className={
-              preview?.path === entry.path ? `${styles.row} ${styles.rowActive}` : styles.row
+              preview?.file.path === entry.path ? `${styles.row} ${styles.rowActive}` : styles.row
             }
             data-depth={d}
             onClick={() => (entry.is_dir ? toggleDir(entry) : void openFile(entry.path))}
@@ -165,9 +208,20 @@ export function FilesTab(props: { session: Session }) {
   if (preview) {
     return (
       <FilePreviewPane
-        key={preview.path}
-        file={preview}
-        onBack={() => setPreview(null)}
+        key={`${preview.file.path}:${preview.line ?? 0}:${preview.endLine ?? 0}`}
+        sessionId={session.id}
+        file={preview.file}
+        highlightLine={preview.line}
+        highlightEndLine={preview.endLine}
+        canStepBack={history.length > 0}
+        onBack={handlePreviewBack}
+        onRefresh={() =>
+          void openFile(preview.file.path, {
+            line: preview.line,
+            endLine: preview.endLine,
+            pushHistory: false,
+          })
+        }
         onQuote={quotePath}
       />
     );

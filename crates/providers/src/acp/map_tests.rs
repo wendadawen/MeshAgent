@@ -13,20 +13,45 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         },
     ];
     assert_eq!(
-        default_resolve_model("gemini-4-neon", Some("high"), false, false, &models).as_deref(),
+        default_resolve_model("gemini-4-neon", Some("high"), false, false, None, &models)
+            .as_deref(),
         Some("gemini-4-neon-high")
     );
     assert_eq!(
-        default_resolve_model("grok-4.7", Some("medium"), false, false, &models).as_deref(),
+        default_resolve_model("grok-4.7", Some("medium"), false, false, None, &models).as_deref(),
         Some("grok-4.7[context=256k,reasoning_effort=medium,fast=false]")
     );
     assert_eq!(
-        default_resolve_model("grok-4.7", Some("high"), true, false, &models).as_deref(),
-        Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+        default_resolve_model("grok-4.7", Some("high"), true, false, Some("500k"), &models)
+            .as_deref(),
+        Some("grok-4.7[context=500k,reasoning_effort=high,fast=true]")
     );
     assert_eq!(
-        find_exact_available_model("grok-4.7", Some("medium"), false, false, &models).as_deref(),
+        find_exact_available_model("grok-4.7", Some("medium"), false, false, None, &models)
+            .as_deref(),
         Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+    );
+    let multi_ctx = vec![
+        AcpModel {
+            id: "grok-4.7[context=256k,reasoning_effort=high,fast=true]".into(),
+            name: "grok-4.7".into(),
+        },
+        AcpModel {
+            id: "grok-4.7[context=500k,reasoning_effort=high,fast=true]".into(),
+            name: "grok-4.7".into(),
+        },
+    ];
+    assert_eq!(
+        find_exact_available_model(
+            "grok-4.7",
+            Some("high"),
+            true,
+            false,
+            Some("500k"),
+            &multi_ctx
+        )
+        .as_deref(),
+        Some("grok-4.7[context=500k,reasoning_effort=high,fast=true]")
     );
     let cursor_models = vec![
         AcpModel {
@@ -44,14 +69,22 @@ fn resolves_family_plus_effort_to_acp_model_id() {
             Some("medium"),
             false,
             false,
+            None,
             &cursor_models
         )
         .as_deref(),
         Some("grok-4.6[effort=high,fast=true]")
     );
     assert_eq!(
-        default_resolve_model("gpt-6.2-sol", Some("medium"), false, false, &cursor_models)
-            .as_deref(),
+        default_resolve_model(
+            "gpt-6.2-sol",
+            Some("medium"),
+            false,
+            false,
+            None,
+            &cursor_models
+        )
+        .as_deref(),
         Some("gpt-6.2-sol[context=272k,reasoning=medium,fast=false]")
     );
     // 禁止反向包含跨型号错路由：缺失 neon 变体不得静默落到不含 neon 的模型
@@ -60,7 +93,14 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         name: "Gemini Pro Orchestrator".into(),
     }];
     assert_eq!(
-        default_resolve_model("gemini-pro-orchestrator-neon", None, false, false, &carbon),
+        default_resolve_model(
+            "gemini-pro-orchestrator-neon",
+            None,
+            false,
+            false,
+            None,
+            &carbon
+        ),
         None
     );
     let thinking_models = vec![
@@ -78,8 +118,15 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         },
     ];
     assert_eq!(
-        default_resolve_model("claude-opus-5", Some("high"), true, true, &thinking_models)
-            .as_deref(),
+        default_resolve_model(
+            "claude-opus-5",
+            Some("high"),
+            true,
+            true,
+            None,
+            &thinking_models
+        )
+        .as_deref(),
         Some("claude-opus-5-thinking-high-fast")
     );
     assert_eq!(
@@ -88,6 +135,7 @@ fn resolves_family_plus_effort_to_acp_model_id() {
             Some("high"),
             false,
             false,
+            None,
             &thinking_models
         )
         .as_deref(),
@@ -99,6 +147,7 @@ fn resolves_family_plus_effort_to_acp_model_id() {
             Some("max"),
             false,
             true,
+            None,
             &thinking_models
         )
         .as_deref(),

@@ -6,8 +6,8 @@ import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard, ToolGroup } from "../../components/ToolCard";
 import { answer, decide } from "../../state/actions";
-import { openExternalUrl } from "../../state/connection";
 import { toolDuration } from "../../state/format";
+import { handleMarkdownLink } from "../../state/linkRouter";
 import type { Part, ToolPart, TurnEntry } from "../../state/types";
 import { useMesh } from "../../state/store";
 import { writeClipboard } from "../../state/ui";
@@ -114,7 +114,7 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
     case "think":
       return <Thinking text={part.text} live={props.live} />;
     case "text":
-      return <LiveMarkdown text={part.text} live={props.live} />;
+      return <LiveMarkdown sessionId={sessionId} text={part.text} live={props.live} />;
     case "tool":
       return (
         <ToolCard
@@ -156,13 +156,13 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
   }
 }
 
-function LiveMarkdown(props: { text: string; live: boolean }) {
+function LiveMarkdown(props: { sessionId: string; text: string; live: boolean }) {
   const shown = useSmoothText(props.text, props.live);
   return (
     <Markdown
       text={shown}
       streaming={props.live || shown !== props.text}
-      onOpenLink={openExternalUrl}
+      onOpenLink={(url) => handleMarkdownLink(props.sessionId, url)}
       onCopy={writeClipboard}
     />
   );

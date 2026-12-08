@@ -21,6 +21,7 @@ export interface LastChoice {
   effort: string | null;
   fast: boolean;
   thinking: boolean;
+  contextTier?: string | null;
   permission: PermissionMode;
   dir: string | null;
 }
@@ -61,6 +62,7 @@ const DEFAULT_LAST: LastChoice = {
   effort: null,
   fast: false,
   thinking: false,
+  contextTier: null,
   permission: "auto",
   dir: null,
 };

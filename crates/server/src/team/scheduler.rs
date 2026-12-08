@@ -304,6 +304,7 @@ async fn launch_reserved_child(
             effort: row.effort.clone(),
             fast: row.fast,
             thinking: row.thinking,
+            context_tier: row.context_tier.clone(),
             cwd,
             worktree_branch,
             worktree_base_branch,

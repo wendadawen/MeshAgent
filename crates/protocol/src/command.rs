@@ -97,6 +97,9 @@ pub enum Command {
         #[serde(default)]
         thinking: bool,
         #[serde(default)]
+        #[ts(optional)]
+        context_tier: Option<String>,
+        #[serde(default)]
         cwd: Option<String>,
         title: Option<String>,
         permission: Option<PermissionMode>,
@@ -119,6 +122,9 @@ pub enum Command {
         fast: bool,
         #[serde(default)]
         thinking: bool,
+        #[serde(default)]
+        #[ts(optional)]
+        context_tier: Option<String>,
     },
     /// 获取单个会话详情与分段历史事件流（`before_seq` 为空取最新一段，`limit` 控制每页事件上限）。
     GetSession {
@@ -174,6 +180,9 @@ pub enum Command {
         fast: Option<bool>,
         #[serde(default)]
         thinking: Option<bool>,
+        #[serde(default)]
+        #[ts(optional)]
+        context_tier: Option<String>,
     },
     /// 切换会话权限档位。
     SetSessionPermission {

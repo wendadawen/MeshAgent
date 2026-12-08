@@ -5,7 +5,9 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { capabilities } from "../../state/connection";
 import { errorLine, reportError } from "../../state/errors";
+import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, Session, WebBrowserInfo } from "../../state/types";
+import { clearWebOpenRequest } from "../../state/ui";
 import {
   attachCdp,
   closeCdpTab,
@@ -46,9 +48,21 @@ export function WebTab(props: { session: Session }) {
   const attachedTabRef = useRef<string | null>(null);
   const attachSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const browserRef = useRef<WebBrowserInfo | null>(null);
+  const targetsRef = useRef<CdpTargetInfo[]>([]);
+  const activeTargetIdRef = useRef<string | null>(null);
+  const pendingUrlRef = useRef<string | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
+  const webOpenRequest = useMesh((s) => s.webOpenRequest);
+
+  browserRef.current = browser;
+  targetsRef.current = targets;
+  activeTargetIdRef.current = activeTargetId;
+
+  const isBlankUrl = (url: string) =>
+    !url || url === "about:blank" || url.startsWith("chrome://newtab");
 
   const detachCurrent = useCallback(async () => {
     attachSeqRef.current += 1;
@@ -59,7 +73,7 @@ export function WebTab(props: { session: Session }) {
   }, []);
 
   const connectTarget = useCallback(
-    async (target: CdpTargetInfo) => {
+    async (target: CdpTargetInfo): Promise<string | null> => {
       await detachCurrent();
       const seq = (attachSeqRef.current += 1);
       const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
@@ -68,27 +82,83 @@ export function WebTab(props: { session: Session }) {
         await attachCdp(session.id, tabId, target.ws_url, 1280, 800);
         if (!mountedRef.current || attachSeqRef.current !== seq) {
           void detachCdp(tabId).catch(() => undefined);
-          return;
+          return null;
         }
         setActiveTargetId(target.id);
         setUrlInput(target.url === "about:blank" ? "" : target.url);
+        return tabId;
       } catch (err) {
         if (attachedTabRef.current === tabId) attachedTabRef.current = null;
         if (mountedRef.current && attachSeqRef.current === seq) reportError(err);
+        return null;
       }
     },
     [detachCurrent, session.id],
   );
 
+  const openUrlInBrowser = useCallback(
+    async (
+      info: WebBrowserInfo,
+      url: string,
+      curTargets: CdpTargetInfo[],
+      curActiveId: string | null,
+    ) => {
+      try {
+        const active = curTargets.find((t) => t.id === curActiveId);
+        if (active && isBlankUrl(active.url) && attachedTabRef.current) {
+          setUrlInput(url);
+          await navigateCdp(attachedTabRef.current, { kind: "goto", url });
+          window.setTimeout(() => {
+            void listCdpTargets(info.port)
+              .then((next) => mountedRef.current && setTargets(next))
+              .catch(() => undefined);
+          }, 900);
+          return;
+        }
+        const blank = !curActiveId ? curTargets.find((t) => isBlankUrl(t.url)) : undefined;
+        if (blank) {
+          const tabId = await connectTarget(blank);
+          if (tabId && mountedRef.current) {
+            setUrlInput(url);
+            await navigateCdp(tabId, { kind: "goto", url });
+            window.setTimeout(() => {
+              void listCdpTargets(info.port)
+                .then((next) => mountedRef.current && setTargets(next))
+                .catch(() => undefined);
+            }, 900);
+          }
+          return;
+        }
+        const created = await createCdpTab(info.port, url);
+        if (!mountedRef.current) return;
+        setTargets((prev) => [...prev.filter((t) => t.id !== created.id), created]);
+        await connectTarget(created);
+      } catch (err) {
+        if (mountedRef.current) reportError(err);
+      }
+    },
+    [connectTarget],
+  );
+
   const bootBrowser = useCallback(async () => {
+    const req = useMesh.getState().webOpenRequest;
+    if (req && req.sessionId === session.id) {
+      pendingUrlRef.current = req.url;
+      clearWebOpenRequest(req.tick);
+    }
     setBooting(true);
     setBootError(null);
     try {
       const info = await ensureWebBrowser();
       if (!mountedRef.current) return;
+      browserRef.current = info;
       setBrowser(info);
       setTargets(info.targets);
-      if (info.targets[0]) {
+      const pendingUrl = pendingUrlRef.current;
+      if (pendingUrl) {
+        pendingUrlRef.current = null;
+        void openUrlInBrowser(info, pendingUrl, info.targets, null);
+      } else if (info.targets[0]) {
         void connectTarget(info.targets[0]);
       }
     } catch (err) {
@@ -98,7 +168,23 @@ export function WebTab(props: { session: Session }) {
     } finally {
       if (mountedRef.current) setBooting(false);
     }
-  }, [connectTarget]);
+  }, [connectTarget, openUrlInBrowser, session.id]);
+
+  useEffect(() => {
+    if (!webOpenRequest || webOpenRequest.sessionId !== session.id) return;
+    clearWebOpenRequest(webOpenRequest.tick);
+    const liveBrowser = browserRef.current;
+    if (liveBrowser) {
+      void openUrlInBrowser(
+        liveBrowser,
+        webOpenRequest.url,
+        targetsRef.current,
+        activeTargetIdRef.current,
+      );
+    } else {
+      pendingUrlRef.current = webOpenRequest.url;
+    }
+  }, [webOpenRequest, session.id, openUrlInBrowser]);
 
   useEffect(() => {
     mountedRef.current = true;

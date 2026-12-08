@@ -53,6 +53,8 @@ const SAMPLE_PROVIDERS: ProviderInfo[] = [
         supports_thinking: true,
         default_thinking: false,
         supports_image: true,
+        context_tiers: [],
+        default_context_tier: null,
       },
     ],
   },

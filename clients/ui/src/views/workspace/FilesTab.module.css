@@ -5,6 +5,21 @@
   min-height: 0;
 }
 
+.fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--color-surface);
+}
+
+.docFrame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: var(--color-surface);
+}
+
 .toolbar {
   display: flex;
   flex: none;
@@ -305,6 +320,11 @@
   display: flex;
   min-width: max-content;
   padding: 0 10px 0 0;
+}
+
+.codeLineHit {
+  background: var(--color-accent-soft);
+  box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
 .lineNo {

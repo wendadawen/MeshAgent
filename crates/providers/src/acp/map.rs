@@ -7,7 +7,8 @@ use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::traits::{DriverEvent, TurnInput};
 
 pub(crate) use crate::acp::models::{
-    AcpModel, default_resolve_model, find_exact_available_model, parse_available_models,
+    AcpModel, default_resolve_model, extract_context_tier, find_exact_available_model,
+    parse_available_models,
 };
 
 /// 解析后的 ACP 工具权限审批请求。

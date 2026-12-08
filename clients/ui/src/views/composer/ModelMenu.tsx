@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, Segmented, Switch } from "../../components/controls";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { compact, setModel, switchSessionAgent } from "../../state/actions";
-import { modelParams, tokens, VENDOR_NAME } from "../../state/format";
+import { formatContextTier, modelParams, tokens, VENDOR_NAME } from "../../state/format";
 import { filterVisibleModels, useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, ProviderKind, Session } from "../../state/types";
@@ -35,7 +35,14 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
         ? session.thinking
         : m.default_thinking
       : false;
-    void setModel(m.id, effort, session.fast && m.supports_fast, thinking);
+    const tiers = m.context_tiers ?? [];
+    const contextTier =
+      tiers.length === 0
+        ? null
+        : session.context_tier && tiers.includes(session.context_tier)
+          ? session.context_tier
+          : (m.default_context_tier ?? null);
+    void setModel(m.id, effort, session.fast && m.supports_fast, thinking, contextTier);
   };
 
   const executeSwitch = async (provider: ProviderKind) => {
@@ -54,6 +61,7 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
         effort: defaultInfo?.default_effort ?? null,
         fast: false,
         thinking: defaultInfo?.default_thinking ?? false,
+        contextTier: defaultInfo?.default_context_tier ?? null,
       });
       if (ok) setSwitching(false);
     } finally {
@@ -131,17 +139,39 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
         )
       ) : (
         <div className={styles.mlist}>
-          {models.map((m) => (
-            <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
-              <span className={styles.mname}>{m.label}</span>
-              <span className={styles.mmeta}>{m.supports_image ? "" : "不收图片"}</span>
-              <span className={styles.mcheck}>
-                {m.id === session.model ? <Icon name="check" size={14} /> : null}
-              </span>
-            </button>
-          ))}
+          {models.map((m) => {
+            const tiers = m.context_tiers ?? [];
+            const metaParts = [
+              tiers.length === 1 ? formatContextTier(tiers[0]) : "",
+              m.supports_image ? "" : "不收图片",
+            ].filter(Boolean);
+            return (
+              <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
+                <span className={styles.mname}>{m.label}</span>
+                <span className={styles.mmeta}>{metaParts.join(" · ")}</span>
+                <span className={styles.mcheck}>
+                  {m.id === session.model ? <Icon name="check" size={14} /> : null}
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
+      {!switching && current && (current.context_tiers?.length ?? 0) > 1 ? (
+        <>
+          <MenuSep />
+          <div className={styles.moptCol}>
+            <span>上下文窗口</span>
+            <Segmented
+              value={session.context_tier ?? current.default_context_tier ?? ""}
+              options={(current.context_tiers ?? []).map((t) => [t, formatContextTier(t)] as const)}
+              onChange={(t) =>
+                void setModel(session.model, session.effort, session.fast, session.thinking, t)
+              }
+            />
+          </div>
+        </>
+      ) : null}
       {!switching && current && current.efforts.length > 1 ? (
         <>
           <MenuSep />
@@ -150,7 +180,15 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
             <Segmented
               value={session.effort ?? current.default_effort ?? ""}
               options={current.efforts.map((e) => [e, e] as const)}
-              onChange={(e) => void setModel(session.model, e, session.fast, session.thinking)}
+              onChange={(e) =>
+                void setModel(
+                  session.model,
+                  e,
+                  session.fast,
+                  session.thinking,
+                  session.context_tier,
+                )
+              }
             />
           </div>
         </>
@@ -161,7 +199,9 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
           <Switch
             on={session.thinking}
             label="Thinking"
-            onChange={(on) => void setModel(session.model, session.effort, session.fast, on)}
+            onChange={(on) =>
+              void setModel(session.model, session.effort, session.fast, on, session.context_tier)
+            }
           />
         </div>
       ) : null}
@@ -171,13 +211,27 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
           <Switch
             on={session.fast}
             label="Fast"
-            onChange={(on) => void setModel(session.model, session.effort, on, session.thinking)}
+            onChange={(on) =>
+              void setModel(
+                session.model,
+                session.effort,
+                on,
+                session.thinking,
+                session.context_tier,
+              )
+            }
           />
         </div>
       ) : null}
       <div className={styles.mfoot}>
         <span className={styles.mparams}>
-          {modelParams(session.model, session.effort, session.fast, session.thinking)}
+          {modelParams(
+            session.model,
+            session.effort,
+            session.fast,
+            session.thinking,
+            session.context_tier,
+          )}
         </span>
         {props.busy ? (
           <span>下一轮生效</span>

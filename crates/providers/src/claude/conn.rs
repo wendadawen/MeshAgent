@@ -48,6 +48,7 @@ pub(super) struct ClaudeState {
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
+    pub context_tier: Mutex<Option<String>>,
     pub effort: Mutex<Option<String>>,
     /// 当前存活进程实际启动时使用的 `--effort`，用于检测运行中修改强度后在下一轮自动重启生效。
     pub applied_effort: Mutex<Option<String>>,
@@ -92,7 +93,10 @@ impl ClaudeState {
         }
 
         let saved_id = self.external_id.lock().await.clone();
-        let desired_model = self.model.lock().await.clone();
+        let desired_model = super::claude_wire_model(
+            &self.model.lock().await,
+            self.context_tier.lock().await.as_deref(),
+        );
         let desired_perm = *self.permission.lock().await;
         let channel = match self
             .spawn_and_init(

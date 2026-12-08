@@ -28,6 +28,7 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
                 effort: None,
                 fast: false,
                 thinking: false,
+                context_tier: None,
                 cwd: None,
                 title: Some("中途切 Agent 会话".into()),
                 permission: None,
@@ -59,6 +60,7 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
                 effort: None,
                 fast: false,
                 thinking: false,
+                context_tier: None,
             },
         )
         .await

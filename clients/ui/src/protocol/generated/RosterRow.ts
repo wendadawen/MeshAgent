@@ -5,7 +5,7 @@ import type { ProviderKind } from "./ProviderKind";
 /**
  * 子会话编组中的单行并发模板（不含角色说明，并发上限 1–8）。
  */
-export type RosterRow = { id: string, provider: ProviderKind, model: string, effort: string | null, fast: boolean, thinking: boolean, 
+export type RosterRow = { id: string, provider: ProviderKind, model: string, effort: string | null, fast: boolean, thinking: boolean, context_tier?: string, 
 /**
  * 可选权限覆盖；为空表示继承父会话权限模式。
  */

@@ -11,7 +11,7 @@ use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::acp::map::{find_exact_available_model, parse_available_models};
+use crate::acp::map::{extract_context_tier, find_exact_available_model, parse_available_models};
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
 use crate::process::{find_binary, probe_cli_version, run_short, strip_noise, utf8_path};
 use crate::stdio::jsonrpc::JsonRpcClient;
@@ -193,7 +193,7 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
     result
 }
 
-/// 以 `agent acp` 真实暴露的模型列表为权威边界过滤 `agent models`，并补齐仅在 ACP 出现的新模型。
+/// 以 `agent acp` 真实暴露的模型列表为权威边界过滤 `agent models`，补齐仅在 ACP 出现的新模型，并聚合各模型的 `context=` 上下文窗口档位。
 fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> Vec<ModelInfo> {
     let mut kept: Vec<ModelInfo> = cli_models
         .into_iter()
@@ -203,6 +203,7 @@ fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> 
                 m.default_effort.as_deref(),
                 false,
                 m.default_thinking,
+                None,
                 acp_models,
             )
             .is_some()
@@ -235,7 +236,36 @@ fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> 
                 supports_thinking: false,
                 default_thinking: false,
                 supports_image: true,
+                context_tiers: Vec::new(),
+                default_context_tier: None,
             });
+        }
+    }
+    for model in &mut kept {
+        let id_low = model.id.to_ascii_lowercase();
+        let alias = id_low.strip_prefix("cursor-");
+        let mut tiers: Vec<String> = Vec::new();
+        for raw in acp_models {
+            let stem = raw
+                .id
+                .split('[')
+                .next()
+                .unwrap_or(&raw.id)
+                .trim()
+                .to_ascii_lowercase();
+            let matched = stem == id_low
+                || alias == Some(stem.as_str())
+                || (id_low == "auto" && stem.starts_with("auto"));
+            if matched
+                && let Some(tier) = extract_context_tier(&raw.id)
+                && !tiers.iter().any(|t| t == &tier)
+            {
+                tiers.push(tier);
+            }
+        }
+        if !tiers.is_empty() {
+            model.default_context_tier = tiers.first().cloned();
+            model.context_tiers = tiers;
         }
     }
     kept
@@ -295,6 +325,15 @@ mod tests {
         assert!(ids.contains(&"auto"));
         assert!(ids.contains(&"glm-5p3"));
         assert!(!ids.contains(&"claude-opus-5-5"));
+        let grok = out.iter().find(|m| m.id == "grok-4.7");
+        assert_eq!(
+            grok.map(|m| m.context_tiers.as_slice()),
+            Some(&["256k".to_string()][..])
+        );
+        assert_eq!(
+            grok.and_then(|m| m.default_context_tier.as_deref()),
+            Some("256k")
+        );
     }
 
     #[tokio::test]
@@ -319,6 +358,7 @@ mod tests {
             effort: Some("medium".into()),
             fast: false,
             thinking: false,
+            context_tier: None,
             permission: mesh_protocol::PermissionMode::Auto,
             external_id: None,
             mcp_servers: Vec::new(),

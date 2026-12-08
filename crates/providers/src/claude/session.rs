@@ -69,6 +69,7 @@ impl ClaudeSession {
             events,
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),
+            context_tier: Mutex::new(spec.context_tier),
             effort: Mutex::new(spec.effort),
             applied_effort: Mutex::new(None),
             permission: Mutex::new(spec.permission),
@@ -179,11 +180,15 @@ impl DriverSession for ClaudeSession {
         effort: Option<&str>,
         _fast: bool,
         _thinking: bool,
+        context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
         let next_effort = effort.map(str::to_string);
+        let next_tier = context_tier.map(str::to_string);
+        let wire_model = super::claude_wire_model(model, next_tier.as_deref());
         let effort_changed = *self.state.effort.lock().await != next_effort;
         if effort_changed && !self.state.turn_active.load(Ordering::SeqCst) {
             *self.state.model.lock().await = model.to_string();
+            *self.state.context_tier.lock().await = next_tier;
             *self.state.effort.lock().await = next_effort;
             let old = self.state.channel.lock().await.take();
             if let Some(ch) = old {
@@ -194,16 +199,14 @@ impl DriverSession for ClaudeSession {
         let ch = self.state.channel.lock().await.clone();
         if let Some(ch) = ch
             && !ch.is_closed()
-            && !model.trim().is_empty()
+            && !wire_model.is_empty()
         {
             self.state
-                .send_control(
-                    &ch,
-                    json!({ "subtype": "set_model", "model": model.trim() }),
-                )
+                .send_control(&ch, json!({ "subtype": "set_model", "model": wire_model }))
                 .await?;
         }
         *self.state.model.lock().await = model.to_string();
+        *self.state.context_tier.lock().await = next_tier;
         *self.state.effort.lock().await = next_effort;
         Ok(())
     }

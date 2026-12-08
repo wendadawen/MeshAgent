@@ -9,7 +9,9 @@ use mesh_protocol::{DirEntryInfo, FileContent, FileEntry, FileSearchMatch};
 
 use crate::workspace::traits::{DirListing, FileSystem, WorkspaceError};
 
-const MAX_READ_BYTES: usize = 256 * 1024;
+const MAX_CODE_READ_BYTES: usize = 1024 * 1024;
+const MAX_RICH_DOC_READ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BINARY_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 120;
 const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 const MAX_WALK_FILES: usize = 6_000;
@@ -103,7 +105,7 @@ async fn resolve_jailed_path(
     Ok((canon_root, canon_target))
 }
 
-fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+fn preview_mime_for_path(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "png" => Some("image/png"),
@@ -113,7 +115,19 @@ fn image_mime_for_path(path: &Path) -> Option<&'static str> {
         "bmp" => Some("image/bmp"),
         "ico" => Some("image/x-icon"),
         "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
         _ => None,
+    }
+}
+
+fn text_read_limit_for_path(path: &Path) -> usize {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("html" | "htm" | "svg" | "md" | "markdown" | "mdx") => MAX_RICH_DOC_READ_BYTES,
+        _ => MAX_CODE_READ_BYTES,
     }
 }
 
@@ -265,12 +279,11 @@ impl FileSystem for LocalFileSystem {
             .map(to_slash_path)
             .unwrap_or_else(|_| rel_path.to_owned());
 
-        let image_mime = image_mime_for_path(&target);
-        if let Some(mime) = image_mime
+        let preview_mime = preview_mime_for_path(&target);
+        if let Some(mime) = preview_mime
             && mime != "image/svg+xml"
         {
-            const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
-            if size <= MAX_IMAGE_BYTES {
+            if size <= MAX_BINARY_PREVIEW_BYTES {
                 let raw = tokio::fs::read(&target)
                     .await
                     .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -297,20 +310,21 @@ impl FileSystem for LocalFileSystem {
             });
         }
 
+        let read_limit = text_read_limit_for_path(&target);
         let mut file = tokio::fs::File::open(&target)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-        let mut buf = Vec::with_capacity((size as usize).min(MAX_READ_BYTES + 1));
+        let mut buf = Vec::with_capacity((size as usize).min(read_limit + 1));
         use tokio::io::AsyncReadExt;
         (&mut file)
-            .take((MAX_READ_BYTES + 1) as u64)
+            .take((read_limit + 1) as u64)
             .read_to_end(&mut buf)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
-        let truncated = buf.len() > MAX_READ_BYTES || size > MAX_READ_BYTES as u64;
-        if buf.len() > MAX_READ_BYTES {
-            buf.truncate(MAX_READ_BYTES);
+        let truncated = buf.len() > read_limit || size > read_limit as u64;
+        if buf.len() > read_limit {
+            buf.truncate(read_limit);
         }
         if is_probably_binary(&buf) {
             return Ok(FileContent {
@@ -324,7 +338,7 @@ impl FileSystem for LocalFileSystem {
                 data_base64: None,
             });
         }
-        let svg_b64 = if image_mime == Some("image/svg+xml") && !truncated {
+        let svg_b64 = if preview_mime == Some("image/svg+xml") && !truncated {
             Some(BASE64.encode(&buf))
         } else {
             None
@@ -338,7 +352,7 @@ impl FileSystem for LocalFileSystem {
             binary: false,
             total_lines,
             size,
-            mime_type: image_mime.map(str::to_owned),
+            mime_type: preview_mime.map(str::to_owned),
             data_base64: svg_b64,
         })
     }
@@ -505,6 +519,18 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(by_content.len(), 1);
         assert_eq!(by_content[0].line, Some(2));
+
+        // PDF 按二进制 Base64 预览返回 application/pdf
+        tokio::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        let pdf = fs
+            .read_file(&root, "paper.pdf")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(pdf.binary && !pdf.truncated);
+        assert_eq!(pdf.mime_type.as_deref(), Some("application/pdf"));
+        assert!(pdf.data_base64.is_some());
 
         let _ = tokio::fs::remove_dir_all(&root).await;
         Ok(())

@@ -35,4 +35,12 @@ default_thinking: boolean,
 /**
  * 是否支持图片输入。
  */
-supports_image: boolean, };
+supports_image: boolean, 
+/**
+ * 支持的上下文窗口档位列表（如 `["200k", "1m"]` 或单档 `["256k"]`；空表示未声明）。
+ */
+context_tiers: Array<string>, 
+/**
+ * 默认上下文窗口档位。
+ */
+default_context_tier: string | null, };

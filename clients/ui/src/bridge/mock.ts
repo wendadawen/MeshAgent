@@ -251,6 +251,7 @@ export function createMockBridge(): ClientBridge {
           effort: command.effort,
           fast: command.fast,
           thinking: command.thinking,
+          context_tier: command.context_tier ?? null,
           cwd: command.cwd,
           permission: command.permission ?? "auto",
           roster: command.roster ?? { rows: [], silent_wake_minutes: 5 },
@@ -273,6 +274,7 @@ export function createMockBridge(): ClientBridge {
           effort: command.effort,
           fast: command.fast,
           thinking: command.thinking,
+          context_tier: command.context_tier ?? null,
           external_id: null,
           context_used: null,
           context_limit: 0,
@@ -336,7 +338,19 @@ export function createMockBridge(): ClientBridge {
         const cur = find(command.session_id);
         const fast = command.fast ?? cur?.fast ?? false;
         const thinking = command.thinking ?? (cur?.model === command.model ? cur.thinking : false);
-        patch(command.session_id, { model: command.model, effort: command.effort, fast, thinking });
+        const context_tier =
+          command.context_tier !== undefined
+            ? command.context_tier || null
+            : cur?.model === command.model
+              ? cur.context_tier
+              : null;
+        patch(command.session_id, {
+          model: command.model,
+          effort: command.effort,
+          fast,
+          thinking,
+          context_tier,
+        });
         return { type: "ok" };
       }
       case "set_session_permission":

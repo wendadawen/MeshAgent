@@ -53,6 +53,7 @@ impl<A: AcpAdapter> AcpSession<A> {
                 effort: spec.effort,
                 fast: spec.fast,
                 thinking: spec.thinking,
+                context_tier: spec.context_tier,
             }),
             known_models: Mutex::new(Vec::new()),
             permission: Mutex::new(spec.permission),
@@ -144,12 +145,14 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
         effort: Option<&str>,
         fast: bool,
         thinking: bool,
+        context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
         *self.state.desired_model.lock().await = DesiredModel {
             model: model.to_string(),
             effort: effort.map(str::to_string),
             fast,
             thinking,
+            context_tier: context_tier.map(str::to_string),
         };
         if !self.state.turn_active.load(Ordering::SeqCst)
             && let Some(live) = self.state.conn.lock().await.clone()

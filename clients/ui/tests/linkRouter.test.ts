@@ -1,0 +1,68 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { makeSession } from "../src/bridge/mockData";
+import {
+  handleMarkdownLink,
+  normalizeRelativePath,
+  resolveRelativeWorkspacePath,
+} from "../src/state/linkRouter";
+import { useMesh } from "../src/state/store";
+
+describe("linkRouter", () => {
+  beforeEach(() => {
+    useMesh.setState({
+      sessions: [
+        makeSession({
+          id: "s1",
+          title: "测试",
+          provider: "cursor",
+          model: "grok-4.7",
+          cwd: "/Users/me/code/AlloBit",
+        }),
+      ],
+      panels: {},
+      fileOpenRequest: null,
+      webOpenRequest: null,
+      toasts: [],
+    });
+  });
+
+  it("网页链接在 Hub 宿主机 Chrome 对应的内部网页标签打开", () => {
+    handleMarkdownLink("s1", "https://arxiv.org/abs/2501.00001");
+    const state = useMesh.getState();
+    expect(state.webOpenRequest?.sessionId).toBe("s1");
+    expect(state.webOpenRequest?.url).toBe("https://arxiv.org/abs/2501.00001");
+    expect(state.panels.s1?.open).toBe(true);
+    expect(state.panels.s1?.tab).toBe("web");
+    expect(state.fileOpenRequest).toBeNull();
+  });
+
+  it("项目内绝对路径、file:// 与中文 URL 编码链接直达文件预览并解析行号", () => {
+    handleMarkdownLink(
+      "s1",
+      "/Users/me/code/AlloBit/docs/%E6%B7%B7%E5%90%88%E4%BD%8D%E5%AE%BD.html",
+    );
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "docs/混合位宽.html",
+      line: undefined,
+    });
+    expect(useMesh.getState().panels.s1?.tab).toBe("files");
+
+    handleMarkdownLink("s1", "file:///Users/me/code/AlloBit/src/lib.rs#L120-L145");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "src/lib.rs",
+      line: 120,
+      endLine: 145,
+    });
+  });
+
+  it("Markdown 相对路径解析支持上级目录且阻断越界逃逸", () => {
+    expect(normalizeRelativePath(["docs", ".", "sub", "..", "a.html"])).toBe("docs/a.html");
+    expect(resolveRelativeWorkspacePath("../README.md", "docs/guide.md")).toBe("README.md");
+    expect(resolveRelativeWorkspacePath("../../etc/passwd", "docs/guide.md")).toBeNull();
+
+    handleMarkdownLink("s1", "/etc/passwd");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+  });
+});

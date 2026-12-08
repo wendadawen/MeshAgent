@@ -5,7 +5,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { Button, Segmented, StatusDot, Switch, Tag } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { createSession } from "../../state/actions";
-import { version, VENDOR_NAME } from "../../state/format";
+import { formatContextTier, version, VENDOR_NAME } from "../../state/format";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -67,6 +67,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
   const [effort, setEffort] = useState<string | null>(last.effort);
   const [fast, setFast] = useState(last.fast);
   const [thinking, setThinking] = useState<boolean | null>(last.thinking);
+  const [contextTier, setContextTier] = useState<string | null>(last.contextTier ?? null);
   const [permission, setPermission] = useState<PermissionMode>(isAdmin ? last.permission : "ask");
   useEffect(() => {
     if (!isAdmin && permission === "auto") setPermission("ask");
@@ -85,6 +86,13 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
         : model.default_effort
       : null;
   const thinkingValue = model?.supports_thinking ? (thinking ?? model.default_thinking) : false;
+  const modelTiers = model?.context_tiers ?? [];
+  const contextTierValue =
+    model && modelTiers.length > 0
+      ? contextTier && modelTiers.includes(contextTier)
+        ? contextTier
+        : (model.default_context_tier ?? null)
+      : null;
 
   const create = async () => {
     if (!model) return;
@@ -95,6 +103,7 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       effort: effortValue,
       fast: model.supports_fast && fast,
       thinking: thinkingValue,
+      contextTier: contextTierValue,
       dir: noDir ? null : dir,
       permission,
       roster,
@@ -164,10 +173,14 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
                   onClick={() => {
                     setModelId(m.id);
                     setThinking(null);
+                    setContextTier(null);
                   }}
                 >
                   <span className={styles.mname}>{m.label}</span>
                   <span className={styles.spacer} />
+                  {(m.context_tiers?.length ?? 0) === 1 ? (
+                    <Tag>{formatContextTier(m.context_tiers?.[0])}</Tag>
+                  ) : null}
                   {m.supports_image ? null : <Tag>不收图片</Tag>}
                   <span className={styles.check}>
                     {m.id === model?.id ? <Icon name="check" size={14} /> : null}
@@ -177,6 +190,16 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
             )}
           </div>
         </>
+      ) : null}
+      {model && modelTiers.length > 1 ? (
+        <div className={styles.effortRow}>
+          <span className={styles.effortTitle}>上下文窗口</span>
+          <Segmented
+            value={contextTierValue ?? ""}
+            options={modelTiers.map((t) => [t, formatContextTier(t)] as const)}
+            onChange={setContextTier}
+          />
+        </div>
       ) : null}
       {model && model.efforts.length > 1 ? (
         <div className={styles.effortRow}>

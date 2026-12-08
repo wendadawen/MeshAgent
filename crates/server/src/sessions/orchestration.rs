@@ -33,6 +33,7 @@ pub struct CreateChildParams {
     pub effort: Option<String>,
     pub fast: bool,
     pub thinking: bool,
+    pub context_tier: Option<String>,
     pub cwd: Option<String>,
     pub worktree_branch: Option<String>,
     pub worktree_base_branch: Option<String>,
@@ -67,13 +68,14 @@ pub(super) async fn validate_and_normalize_roster(
                 trimmed.to_owned()
             }
         };
-        let (model, effort, fast, thinking) = resolve_provider_model(
+        let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
             providers,
             row.provider,
             (!row.model.trim().is_empty()).then_some(row.model),
             row.effort,
             row.fast,
             row.thinking,
+            row.context_tier,
         )
         .await?;
         normalized.push(RosterRow {
@@ -83,6 +85,7 @@ pub(super) async fn validate_and_normalize_roster(
             effort,
             fast,
             thinking,
+            context_tier,
             permission: row.permission,
             count: row.count,
         });
@@ -190,6 +193,7 @@ impl SessionManager {
             effort: params.effort,
             fast: params.fast,
             thinking: params.thinking,
+            context_tier: params.context_tier,
             cwd: params.cwd,
             permission: params.permission,
             status: SessionStatus::Idle,

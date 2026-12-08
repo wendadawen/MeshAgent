@@ -86,6 +86,7 @@ async fn probe_claude_cli() -> ProviderInfo {
         "xhigh".into(),
         "max".into(),
     ];
+    let claude_tiers = vec!["200k".into(), "1m".into()];
     let models = vec![
         ModelInfo {
             id: "sonnet".into(),
@@ -96,6 +97,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             supports_thinking: false,
             default_thinking: false,
             supports_image: true,
+            context_tiers: claude_tiers.clone(),
+            default_context_tier: Some("200k".into()),
         },
         ModelInfo {
             id: "opus".into(),
@@ -106,6 +109,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             supports_thinking: false,
             default_thinking: false,
             supports_image: true,
+            context_tiers: claude_tiers.clone(),
+            default_context_tier: Some("200k".into()),
         },
         ModelInfo {
             id: "fable".into(),
@@ -116,6 +121,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             supports_thinking: false,
             default_thinking: false,
             supports_image: true,
+            context_tiers: claude_tiers,
+            default_context_tier: Some("200k".into()),
         },
         ModelInfo {
             id: "haiku".into(),
@@ -126,6 +133,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             supports_thinking: false,
             default_thinking: false,
             supports_image: true,
+            context_tiers: Vec::new(),
+            default_context_tier: None,
         },
     ];
     ProviderInfo {
@@ -137,5 +146,38 @@ async fn probe_claude_cli() -> ProviderInfo {
         default_model: Some("sonnet".into()),
         models,
         auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
+    }
+}
+
+/// 将基础模型 ID 与上下文窗口档位组合为 Claude CLI 接受的线缆模型名（如 `sonnet` / `sonnet[1m]`）。
+pub(super) fn claude_wire_model(model: &str, context_tier: Option<&str>) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed
+        .split_once('[')
+        .map(|(head, _)| head.trim())
+        .unwrap_or(trimmed);
+    let want_1m = context_tier.is_some_and(|t| t.trim().eq_ignore_ascii_case("1m"));
+    if want_1m && !base.eq_ignore_ascii_case("haiku") {
+        format!("{base}[1m]")
+    } else {
+        base.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_wire_model;
+
+    #[test]
+    fn claude_wire_model_appends_and_strips_1m_tier() {
+        assert_eq!(claude_wire_model("sonnet", None), "sonnet");
+        assert_eq!(claude_wire_model("sonnet", Some("200k")), "sonnet");
+        assert_eq!(claude_wire_model("sonnet", Some("1m")), "sonnet[1m]");
+        assert_eq!(claude_wire_model("opus[1m]", Some("200k")), "opus");
+        assert_eq!(claude_wire_model("opus[1m]", Some("1m")), "opus[1m]");
+        assert_eq!(claude_wire_model("haiku", Some("1m")), "haiku");
     }
 }
