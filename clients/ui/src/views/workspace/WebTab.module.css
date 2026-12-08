@@ -86,6 +86,7 @@
 }
 
 .stageWrap {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -93,6 +94,16 @@
   align-items: flex-start;
   justify-content: center;
   background: var(--color-surface-sub);
+}
+
+.imeProxy {
+  position: fixed;
+  top: 0;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .cdpImg {
@@ -108,6 +119,7 @@
 .inputBar {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   gap: 5px;
   align-items: center;
   padding: 6px 8px;
@@ -115,7 +127,7 @@
 }
 
 .textInput {
-  flex: 1;
+  flex: 1 1 130px;
   min-width: 0;
   height: 28px;
   padding: 0 8px;
@@ -134,26 +146,6 @@
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   color: var(--color-text-2);
-}
-
-.statusBar {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
-  border-top: 1px solid var(--color-line);
-  background: var(--color-surface-sub);
-}
-
-.statusMeta {
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .errorWrap {

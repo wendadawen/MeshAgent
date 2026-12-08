@@ -12,10 +12,10 @@ pub mod storage;
 pub mod team;
 pub mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mesh_protocol::ServerInfo;
+use mesh_protocol::{ExternalMcpServer, ServerInfo};
 use mesh_providers::{
     AgyDriver, ClaudeDriver, CodexDriver, CursorDriver, MockDriver, ProviderRegistry,
 };
@@ -24,7 +24,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::gateway::GatewayConfig;
 use crate::sessions::SessionManager;
-use crate::storage::SqliteStore;
+use crate::storage::{SqliteStore, Store};
 use crate::team::TeamCoordinator;
 use crate::workspace::{LocalFileSystem, LocalGitOps};
 
@@ -109,6 +109,9 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             .await
             .map_err(|err| ServerError::Storage(err.to_string()))?,
     );
+    if !config.enable_mock_provider {
+        seed_default_browser_mcp(store.as_ref(), &config.data_dir).await;
+    }
     let fs = Arc::new(LocalFileSystem::new());
     let git: Arc<dyn workspace::GitOps> = Arc::new(LocalGitOps::new());
     let mut providers = ProviderRegistry::new();
@@ -158,4 +161,58 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
 /// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。
 pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
     team::mcp_bridge::run_mcp_bridge(addr, token).await
+}
+
+/// 供 `mesh-server browser-mcp` 子命令调用的统一入口：对外暴露标准 `@playwright/mcp`，按需拉起宿主机共享 Chrome。
+pub async fn run_browser_mcp(data_dir: &Path) -> Result<(), String> {
+    workspace::browser_mcp::run_browser_mcp(data_dir).await
+}
+
+const DEFAULT_BROWSER_MCP_META_KEY: &str = "default_browser_mcp_v1";
+
+/// 首次启动默认挂载 `browser` 外部 MCP（按需自动拉起宿主机共享 Chrome）；用户手动删除后不再强行恢复，升级时自动修正可执行路径。
+async fn seed_default_browser_mcp(store: &dyn Store, data_dir: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let cmd = exe.to_string_lossy().into_owned();
+    let desired = ExternalMcpServer {
+        name: "browser".to_owned(),
+        command: cmd.clone(),
+        args: vec![
+            "browser-mcp".to_owned(),
+            "--data-dir".to_owned(),
+            data_dir.to_string_lossy().into_owned(),
+        ],
+        env: Vec::new(),
+    };
+    let existing = store.list_external_mcps().await.unwrap_or_default();
+    let existing_browser = existing.iter().find(|m| m.name == "browser");
+    let seeded = store
+        .get_meta(DEFAULT_BROWSER_MCP_META_KEY)
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+
+    if seeded {
+        // 若用户保留了默认 browser MCP，在应用路径变化（如重装/升级）时自动刷新二进制路径。
+        if let Some(cur) = existing_browser
+            && cur.args.first().map(String::as_str) == Some("browser-mcp")
+            && cur != &desired
+        {
+            let _ = store.save_external_mcp(&desired).await;
+        }
+        return;
+    }
+
+    let should_install = match existing_browser {
+        None => true,
+        Some(cur) => cur.args.iter().any(|a| a.contains("@playwright/mcp")),
+    };
+    if should_install {
+        let _ = store.save_external_mcp(&desired).await;
+    }
+    let _ = store.set_meta(DEFAULT_BROWSER_MCP_META_KEY, "1").await;
 }

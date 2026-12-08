@@ -67,12 +67,16 @@ describe("工作区套件、提问卡片与服务日志", () => {
     });
   });
 
-  it("WebTab 自动连接宿主机浏览器并支持一键挂载给 Agent 共控", async () => {
+  it("WebTab 自动连接宿主机浏览器，默认隐藏输入键盘条并可按需展开", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText } = render(<WebTab session={session} />);
+    const { findByText, getByTitle, queryByPlaceholderText, queryByText } = render(
+      <WebTab session={session} />,
+    );
     await findByText("MeshAgent Preview");
-    fireEvent.click(await findByText("供 Agent 共控"));
-    await findByText("Agent 已共控");
+    expect(queryByText("供 Agent 共控")).toBeNull();
+    expect(queryByPlaceholderText("输入文字到页面焦点…")).toBeNull();
+    fireEvent.click(getByTitle("输入键盘"));
+    expect(queryByPlaceholderText("输入文字到页面焦点…")).not.toBeNull();
   });
 
   it("HubServicePage 展示日志弹窗且不含遗留的「第 5 期」占位标签", async () => {
