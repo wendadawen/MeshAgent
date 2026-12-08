@@ -21,7 +21,7 @@ exclude = [
 
 # 所有子模块共用的基础元信息
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.88"
