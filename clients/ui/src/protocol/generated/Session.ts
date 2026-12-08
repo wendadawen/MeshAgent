@@ -21,6 +21,10 @@ fast: boolean,
  */
 thinking: boolean, 
 /**
+ * 当前上下文窗口档位（若模型支持，如 `"200k"` / `"1m"` / `"256k"`）。
+ */
+context_tier: string | null, 
+/**
  * 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
  */
 cwd: string | null, permission: PermissionMode, status: SessionStatus, 

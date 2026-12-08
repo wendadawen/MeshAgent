@@ -217,6 +217,7 @@ export interface NewSession {
   effort: string | null;
   fast: boolean;
   thinking: boolean;
+  contextTier?: string | null;
   dir: string | null;
   permission: PermissionMode;
   roster?: SessionRoster;
@@ -233,6 +234,7 @@ export async function createSession(input: NewSession): Promise<boolean> {
       effort: input.effort,
       fast: input.fast,
       thinking: input.thinking,
+      ...(input.contextTier ? { context_tier: input.contextTier } : {}),
       cwd: input.dir,
       title: null,
       permission: input.permission,
@@ -283,6 +285,7 @@ export interface SwitchAgentInput {
   effort: string | null;
   fast: boolean;
   thinking: boolean;
+  contextTier?: string | null;
 }
 
 /** 会话中途无损切换执行 Agent（仅空闲/出错态可用）。 */
@@ -297,6 +300,7 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
       effort: input.effort,
       fast: input.fast,
       thinking: input.thinking,
+      ...(input.contextTier ? { context_tier: input.contextTier } : {}),
     });
     if (reply.type !== "session") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return false;
@@ -375,7 +379,13 @@ export function answer(sessionId: string, questionId: string, text: string) {
   );
 }
 
-export function setModel(model: string, effort: string | null, fast: boolean, thinking: boolean) {
+export function setModel(
+  model: string,
+  effort: string | null,
+  fast: boolean,
+  thinking: boolean,
+  contextTier?: string | null,
+) {
   return run(async () => {
     const epoch = currentHubEpoch();
     const sessionId = requireActive();
@@ -387,6 +397,7 @@ export function setModel(model: string, effort: string | null, fast: boolean, th
       effort,
       fast,
       thinking,
+      ...(contextTier !== undefined ? { context_tier: contextTier ?? "" } : {}),
     });
     if (provider && isHubEpoch(epoch)) {
       const targetHubId = useMesh.getState().hubId;
@@ -395,7 +406,15 @@ export function setModel(model: string, effort: string | null, fast: boolean, th
         targetHubId ? prefs.lastByHub[targetHubId] : undefined,
         prefs.last,
       );
-      prefs.setLastForHub(targetHubId, { ...prev, provider, model, effort, fast, thinking });
+      prefs.setLastForHub(targetHubId, {
+        ...prev,
+        provider,
+        model,
+        effort,
+        fast,
+        thinking,
+        contextTier: contextTier ?? null,
+      });
     }
   });
 }

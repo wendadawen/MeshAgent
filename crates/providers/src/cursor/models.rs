@@ -67,6 +67,8 @@ pub(crate) fn parse_models_output(raw: &str) -> Vec<ModelInfo> {
                 supports_thinking: false,
                 default_thinking: false,
                 supports_image: true,
+                context_tiers: Vec::new(),
+                default_context_tier: None,
             },
             has_thinking: is_thinking,
             has_non_thinking: !is_thinking,

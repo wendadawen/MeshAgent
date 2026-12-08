@@ -214,6 +214,8 @@ mod tests {
                     supports_thinking: false,
                     default_thinking: false,
                     supports_image: true,
+                    context_tiers: Vec::new(),
+                    default_context_tier: None,
                 }]
             } else {
                 Vec::new()

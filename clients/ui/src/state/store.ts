@@ -65,6 +65,16 @@ export interface MeshState {
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
+  /** 跨组件请求在工作区「文件」标签页直接打开指定文件（可附带行号定位）。 */
+  fileOpenRequest: {
+    sessionId: string;
+    path: string;
+    line?: number;
+    endLine?: number;
+    tick: number;
+  } | null;
+  /** 跨组件请求在工作区「网页」标签页（Hub 宿主机 Chrome）直接打开指定 URL。 */
+  webOpenRequest: { sessionId: string; url: string; tick: number } | null;
   dialog: Dialog | null;
   lightbox: string | null;
   /** 每次递增都让输入框获得焦点。 */
@@ -108,6 +118,8 @@ export const useMesh = create<MeshState>()(() => ({
   drafts: {},
   panels: {},
   composerInsert: null,
+  fileOpenRequest: null,
+  webOpenRequest: null,
   dialog: null,
   lightbox: null,
   focusTick: 0,

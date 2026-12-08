@@ -140,7 +140,13 @@ export function SessionInfo(props: { session: Session }) {
       <Row label="Agent">{VENDOR_NAME[session.provider]}</Row>
       <Row
         label="模型"
-        title={modelParams(session.model, session.effort, session.fast, session.thinking)}
+        title={modelParams(
+          session.model,
+          session.effort,
+          session.fast,
+          session.thinking,
+          session.context_tier,
+        )}
       >
         {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
       </Row>

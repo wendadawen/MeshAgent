@@ -1,0 +1,161 @@
+// 统一链接路由：网页 URL 在 Hub 宿主机 Chrome + MeshAgent 内部「网页」打开；本地文件直达「文件」标签页。
+
+import { toast, useMesh } from "./store";
+import { copyText, openWorkspaceFile, openWorkspaceWeb } from "./ui";
+
+const DANGEROUS_SCHEME_RE = /^(javascript|vbscript|data|blob):/i;
+const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
+
+function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** 规范化相对路径（解析 `.` 与 `..`）；若向上越出工作区根目录则返回 null。 */
+export function normalizeRelativePath(parts: string[]): string | null {
+  const stack: string[] = [];
+  for (const raw of parts) {
+    const seg = raw.trim();
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack.length > 0 ? stack.join("/") : null;
+}
+
+/** 结合当前预览文件路径（如有）把 Markdown 相对路径解析为工作区根相对路径。 */
+export function resolveRelativeWorkspacePath(
+  rawPath: string,
+  baseFilePath?: string,
+): string | null {
+  const cleaned = safeDecode(rawPath.split(/[?#]/)[0] ?? "")
+    .replace(/\\/g, "/")
+    .trim();
+  if (!cleaned || cleaned.startsWith("/") || /^[a-zA-Z]:\//.test(cleaned)) {
+    return null;
+  }
+  const baseParts = baseFilePath ? baseFilePath.replace(/\\/g, "/").split("/").slice(0, -1) : [];
+  return normalizeRelativePath([...baseParts, ...cleaned.split("/")]);
+}
+
+function parseFileTarget(rawHref: string): {
+  path: string;
+  line?: number;
+  endLine?: number;
+} {
+  let text = rawHref.trim();
+  let line: number | undefined;
+  let endLine: number | undefined;
+
+  const hashIdx = text.indexOf("#");
+  if (hashIdx >= 0) {
+    const frag = text.slice(hashIdx + 1);
+    text = text.slice(0, hashIdx);
+    const lineMatch = /^L?(\d+)(?:-L?(\d+))?$/i.exec(frag.trim());
+    if (lineMatch) {
+      const start = Number(lineMatch[1]);
+      if (Number.isFinite(start) && start > 0) {
+        line = start;
+        if (lineMatch[2]) {
+          const end = Number(lineMatch[2]);
+          if (Number.isFinite(end) && end >= start) endLine = end;
+        }
+      }
+    }
+  }
+
+  const queryIdx = text.indexOf("?");
+  if (queryIdx >= 0) {
+    text = text.slice(0, queryIdx);
+  }
+
+  if (/^file:\/\//i.test(text)) {
+    text = text.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
+    if (/^\/[a-zA-Z]:\//.test(text)) {
+      text = text.slice(1);
+    }
+  }
+
+  text = safeDecode(text).replace(/\\/g, "/");
+
+  // 支持 `foo.rs:120` 或 `foo.rs:120:4` 行号后缀（跳过 Windows 盘符 `C:/`）。
+  if (line === undefined) {
+    const colonMatch = /^(.*[^/]):(\d+)(?::\d+)?$/.exec(text);
+    if (colonMatch?.[1] && colonMatch[2]) {
+      const parsed = Number(colonMatch[2]);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        text = colonMatch[1];
+        line = parsed;
+      }
+    }
+  }
+
+  return { path: text.trim(), line, endLine };
+}
+
+/** 统一处理对话或 Markdown 文件预览中的任意链接点击。 */
+export function handleMarkdownLink(sessionId: string, rawHref: string, baseFilePath?: string) {
+  const href = rawHref.trim();
+  if (!href || DANGEROUS_SCHEME_RE.test(href)) return;
+
+  // 纯页内锚点（例如 `#section-1`）暂不跳离当前视图。
+  if (href.startsWith("#")) return;
+
+  if (/^https?:\/\//i.test(href)) {
+    openWorkspaceWeb(sessionId, href);
+    return;
+  }
+
+  if (EXTERNAL_NON_WEB_SCHEME_RE.test(href)) {
+    copyText(href, "已复制链接");
+    return;
+  }
+
+  // 其余未知协议不按文件路径误解析。
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) &&
+    !/^file:/i.test(href) &&
+    !/^[a-zA-Z]:[\\/]/.test(href)
+  ) {
+    copyText(href, "已复制链接");
+    return;
+  }
+
+  const target = parseFileTarget(href);
+  if (!target.path) return;
+
+  const session = useMesh.getState().sessions.find((s) => s.id === sessionId);
+  const cwd = session?.cwd?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
+  const isAbs = target.path.startsWith("/") || /^[a-zA-Z]:\//.test(target.path);
+
+  if (isAbs) {
+    if (cwd && target.path.startsWith(`${cwd}/`)) {
+      const rel = normalizeRelativePath(target.path.slice(cwd.length + 1).split("/"));
+      if (rel) {
+        openWorkspaceFile(sessionId, rel, target.line, target.endLine);
+        return;
+      }
+    }
+    copyText(target.path, "不在当前项目目录，已复制路径");
+    return;
+  }
+
+  if (!cwd) {
+    copyText(target.path, "当前会话未绑定项目目录，已复制路径");
+    return;
+  }
+
+  const rel = resolveRelativeWorkspacePath(target.path, baseFilePath);
+  if (!rel) {
+    toast("路径超出当前项目目录", "alert", "", "error");
+    return;
+  }
+  openWorkspaceFile(sessionId, rel, target.line, target.endLine);
+}

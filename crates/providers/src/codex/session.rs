@@ -179,6 +179,7 @@ impl DriverSession for CodexSession {
         effort: Option<&str>,
         _fast: bool,
         _thinking: bool,
+        _context_tier: Option<&str>,
     ) -> Result<(), ProviderError> {
         *self.state.model.lock().await = model.to_string();
         *self.state.effort.lock().await = effort.map(str::to_string);

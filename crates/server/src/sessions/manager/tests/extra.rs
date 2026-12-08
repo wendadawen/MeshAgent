@@ -13,6 +13,7 @@ fn mock_params(
         effort: None,
         fast: false,
         thinking: false,
+        context_tier: None,
         cwd,
         title,
         permission,
@@ -378,6 +379,7 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
         effort: None,
         fast: false,
         thinking: false,
+        context_tier: None,
     };
     manager
         .switch_session_agent(params)
@@ -392,6 +394,7 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
             effort: None,
             fast: false,
             thinking: false,
+            context_tier: None,
         })
         .await
         .map_err(|err| err.to_string())?;

@@ -187,6 +187,7 @@ async fn verify_daily(
             effort: Some("high".into()),
             fast: Some(false),
             thinking: Some(true),
+            context_tier: Some("1m".into()),
         },
     )
     .await?;

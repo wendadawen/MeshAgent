@@ -153,3 +153,67 @@ export function insertToComposer(sessionId: string, text: string) {
 export function clearComposerInsert(tick: number) {
   useMesh.setState((s) => (s.composerInsert?.tick === tick ? { composerInsert: null } : s));
 }
+
+function isNarrowViewport(): boolean {
+  return (
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 959px)").matches)
+  );
+}
+
+let workspaceReqTick = 0;
+
+/** 在 MeshAgent 内部「文件」标签页打开工作区文件（桌面自动展开右侧工作区，窄屏自动切至面板视图）。 */
+export function openWorkspaceFile(
+  sessionId: string,
+  path: string,
+  line?: number,
+  endLine?: number,
+) {
+  const clean = path.trim();
+  if (!clean) return;
+  const tick = (workspaceReqTick += 1);
+  const narrow = isNarrowViewport();
+  useMesh.setState((s) => {
+    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    return {
+      panels: {
+        ...s.panels,
+        [sessionId]: { ...prev, open: true, tab: "files" },
+      },
+      narrowView: narrow ? "panel" : s.narrowView,
+      fileOpenRequest: { sessionId, path: clean, line, endLine, tick },
+    };
+  });
+}
+
+export function clearFileOpenRequest(tick: number) {
+  useMesh.setState((s) => (s.fileOpenRequest?.tick === tick ? { fileOpenRequest: null } : s));
+}
+
+/** 在 Hub 宿主机 Chrome 上打开网页并在 MeshAgent 内部「网页」标签页展示（绝不跳出到系统浏览器）。 */
+export function openWorkspaceWeb(sessionId: string, url: string) {
+  const clean = url.trim();
+  if (!clean) return;
+  const tick = (workspaceReqTick += 1);
+  const narrow = isNarrowViewport();
+  useMesh.setState((s) => {
+    const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
+    const existingWeb = prev.tabs.find((t) => t.type === "web");
+    const webTabId = existingWeb?.id ?? nextTabId("w");
+    const tabs = existingWeb
+      ? prev.tabs
+      : [...prev.tabs, { id: webTabId, type: "web" as const, title: "新标签页" }];
+    return {
+      panels: {
+        ...s.panels,
+        [sessionId]: { ...prev, open: true, tabs, tab: webTabId },
+      },
+      narrowView: narrow ? "panel" : s.narrowView,
+      webOpenRequest: { sessionId, url: clean, tick },
+    };
+  });
+}
+
+export function clearWebOpenRequest(tick: number) {
+  useMesh.setState((s) => (s.webOpenRequest?.tick === tick ? { webOpenRequest: null } : s));
+}

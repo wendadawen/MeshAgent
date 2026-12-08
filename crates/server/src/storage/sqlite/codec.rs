@@ -18,6 +18,7 @@ pub(super) const SCHEMA: &[&str] = &[
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
+        context_tier TEXT, \
         worktree_branch TEXT, worktree_base_branch TEXT, roster_row_id TEXT, roster_json TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
@@ -33,17 +34,17 @@ pub(super) const SCHEMA: &[&str] = &[
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
 ];
 
-pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, cwd, permission, \
+pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, cwd, permission, \
     status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, unread, pinned_at, \
     context_used, context_limit, created_at, updated_at";
 
-pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, cwd, \
+pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, cwd, \
     permission, status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, \
     archived, unread, pinned_at, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
-    effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, cwd = excluded.cwd, \
+    effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, context_tier = excluded.context_tier, cwd = excluded.cwd, \
     permission = excluded.permission, status = excluded.status, \
     external_id = excluded.external_id, \
     parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
@@ -62,6 +63,7 @@ pub(super) struct SessionRow {
     effort: Option<String>,
     fast: i64,
     thinking: i64,
+    context_tier: Option<String>,
     cwd: String,
     permission: String,
     status: String,
@@ -185,6 +187,7 @@ impl SessionRow {
             effort: self.effort,
             fast: self.fast != 0,
             thinking: self.thinking != 0,
+            context_tier: self.context_tier,
             cwd,
             permission: parse_enum(&self.permission)?,
             status: parse_enum(&self.status)?,

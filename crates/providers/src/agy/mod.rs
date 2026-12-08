@@ -191,6 +191,8 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
             supports_thinking: false,
             default_thinking: false,
             supports_image: true,
+            context_tiers: Vec::new(),
+            default_context_tier: None,
         });
     }
     for model in &mut families {

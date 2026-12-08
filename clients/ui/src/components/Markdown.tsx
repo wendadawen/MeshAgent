@@ -35,6 +35,7 @@ interface HastNode {
 interface MarkdownRuntime {
   streaming: boolean;
   onOpenLink?: (url: string) => void;
+  onResolveImage?: (src: string) => Promise<string | null>;
   onCopy?: (text: string) => Promise<boolean>;
 }
 
@@ -98,29 +99,62 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   );
 }
 
+const UNSAFE_HREF_RE = /^(javascript|vbscript|data|blob):/i;
+
 function SafeLink(props: { href?: string; children?: ReactNode }) {
   const { onOpenLink } = useContext(MarkdownCtx);
   const { href, children } = props;
-  const isHttp = Boolean(href && /^https?:\/\//i.test(href));
+  const clean = href?.trim() ?? "";
+  const isSafe = Boolean(clean && !UNSAFE_HREF_RE.test(clean));
+  const isHttp = Boolean(isSafe && /^https?:\/\//i.test(clean));
   return (
     <a
-      href={isHttp ? href : undefined}
-      target={isHttp ? "_blank" : undefined}
-      rel={isHttp ? "noreferrer" : undefined}
+      href={isSafe ? clean : undefined}
+      title={isSafe ? clean : undefined}
+      target={isHttp && !onOpenLink ? "_blank" : undefined}
+      rel={isHttp && !onOpenLink ? "noreferrer" : undefined}
       onClick={(e) => {
-        if (!isHttp || !href) {
+        if (!isSafe) {
           e.preventDefault();
           return;
         }
         if (onOpenLink) {
           e.preventDefault();
-          onOpenLink(href);
+          onOpenLink(clean);
         }
       }}
     >
       {children}
     </a>
   );
+}
+
+function SafeImage(props: { src?: string; alt?: string }) {
+  const { onResolveImage } = useContext(MarkdownCtx);
+  const raw = props.src?.trim() ?? "";
+  const isDirect = /^(https?:|data:image\/)/i.test(raw);
+  const [resolved, setResolved] = useState<string | null>(isDirect ? raw : null);
+
+  useEffect(() => {
+    if (isDirect) {
+      setResolved(raw);
+      return;
+    }
+    if (!raw || !onResolveImage || UNSAFE_HREF_RE.test(raw)) {
+      setResolved(null);
+      return;
+    }
+    let alive = true;
+    void onResolveImage(raw).then((url) => {
+      if (alive) setResolved(url);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [raw, isDirect, onResolveImage]);
+
+  if (!resolved) return null;
+  return <img src={resolved} alt={props.alt ?? ""} loading="lazy" />;
 }
 
 /** 保持静态稳定引用，杜绝流式输出结束时 React 整棵卸载重挂载代码块、表格与 Mermaid 图表。 */
@@ -134,11 +168,16 @@ const MARKDOWN_COMPONENTS: Components = {
     </div>
   ),
   a: ({ href, children }) => <SafeLink href={href}>{children}</SafeLink>,
+  img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
 };
 
-/** 仅允许安全白名单 HTML（含 `<details>/<summary>` 折叠块）并保留数学与代码语言类名。 */
+/** 仅允许安全白名单 HTML（含 `<details>/<summary>` 折叠块与 `file:` 本地文件链接）并保留数学与代码语言类名。 */
 const SANITIZE_SCHEMA = {
   ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    href: [...(defaultSchema.protocols?.href ?? []), "file"],
+  },
   tagNames: [...(defaultSchema.tagNames ?? []), "details", "summary"],
   attributes: {
     ...defaultSchema.attributes,
@@ -170,13 +209,14 @@ export const Markdown = memo(function Markdown(props: {
   text: string;
   streaming?: boolean;
   onOpenLink?: (url: string) => void;
+  onResolveImage?: (src: string) => Promise<string | null>;
   onCopy?: (text: string) => Promise<boolean>;
 }) {
-  const { onOpenLink, onCopy, streaming = false } = props;
+  const { onOpenLink, onResolveImage, onCopy, streaming = false } = props;
   const source = useMemo(() => normalizeMathDelimiters(props.text), [props.text]);
   const runtime = useMemo<MarkdownRuntime>(
-    () => ({ streaming, onOpenLink, onCopy }),
-    [streaming, onOpenLink, onCopy],
+    () => ({ streaming, onOpenLink, onResolveImage, onCopy }),
+    [streaming, onOpenLink, onResolveImage, onCopy],
   );
 
   return (

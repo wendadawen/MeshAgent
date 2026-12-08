@@ -193,26 +193,29 @@ export function version(raw: string | null): string {
   return v.startsWith("v") ? v : `v${v}`;
 }
 
-/** 「Grok 4.7 · medium · Fast」 */
+/** 「Grok 4.7 · 256K · medium · Fast」 */
 export function modelLabel(
   models: ModelInfo[],
   id: string,
   effort: string | null,
   fast: boolean,
   thinking = false,
+  contextTier?: string | null,
 ): string {
   const parts = [models.find((m) => m.id === id)?.label ?? id];
+  if (contextTier) parts.push(formatContextTier(contextTier));
   if (effort) parts.push(effort);
   if (thinking) parts.push("Thinking");
   if (fast) parts.push("Fast");
   return parts.join(" · ");
 }
 
-/** Hub 记录的实际参数「grok-4.7 · medium · fast」转为展示名。 */
+/** Hub 记录的实际参数「grok-4.7 · 256k · medium · fast」转为展示名。 */
 export function describeModel(models: ModelInfo[], raw: string): string {
   const [id = raw, ...rest] = raw.split(" · ");
-  const effort = rest.find((p) => p !== "fast" && p !== "thinking") ?? null;
-  return modelLabel(models, id, effort, rest.includes("fast"), rest.includes("thinking"));
+  const tier = rest.find((p) => /^\d+[km]$/i.test(p)) ?? null;
+  const effort = rest.find((p) => p !== "fast" && p !== "thinking" && p !== tier) ?? null;
+  return modelLabel(models, id, effort, rest.includes("fast"), rest.includes("thinking"), tier);
 }
 
 /** 内存占用「142 MB / 1.2 GB」 */
@@ -224,14 +227,26 @@ export function memorySize(bytes: number | null): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-/** 驱动下发的参数「grok-4.7 · medium · fast」 */
+/** 上下文窗口档位展示标签（如 `200k` → `200K`，`1m` → `1M`）。 */
+export function formatContextTier(tier: string | null | undefined): string {
+  return tier ? tier.trim().toUpperCase() : "";
+}
+
+/** 驱动下发的参数「grok-4.7 · 256K · medium · fast」 */
 export function modelParams(
   id: string,
   effort: string | null,
   fast: boolean,
   thinking = false,
+  contextTier?: string | null,
 ): string {
-  return [id, effort, thinking ? "thinking" : null, fast ? "fast" : null]
+  return [
+    id,
+    contextTier ? formatContextTier(contextTier) : null,
+    effort,
+    thinking ? "thinking" : null,
+    fast ? "fast" : null,
+  ]
     .filter(Boolean)
     .join(" · ");
 }

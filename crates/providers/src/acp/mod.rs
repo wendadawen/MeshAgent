@@ -43,16 +43,17 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     async fn cached_models(&self) -> Vec<AcpModel> {
         Vec::new()
     }
-    /// 将「模型族 + 推理强度 + 快速档 + 思考模式」映射到 ACP 服务端声明的真实 `modelId`。
+    /// 将「模型族 + 推理强度 + 快速档 + 思考模式 + 上下文窗口档位」映射到 ACP 服务端声明的真实 `modelId`。
     fn resolve_model(
         &self,
         requested: &str,
         effort: Option<&str>,
         fast: bool,
         thinking: bool,
+        context_tier: Option<&str>,
         available: &[AcpModel],
     ) -> Option<String> {
-        map::default_resolve_model(requested, effort, fast, thinking, available)
+        map::default_resolve_model(requested, effort, fast, thinking, context_tier, available)
     }
 }
 

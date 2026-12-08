@@ -23,6 +23,7 @@ pub struct CreateParams {
     pub effort: Option<String>,
     pub fast: bool,
     pub thinking: bool,
+    pub context_tier: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub permission: Option<PermissionMode>,
@@ -53,13 +54,14 @@ impl SessionManager {
                 ));
             }
         }
-        let (model, effort, fast, thinking) = resolve_provider_model(
+        let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
             &self.engine.providers,
             params.provider,
             params.model,
             params.effort,
             params.fast,
             params.thinking,
+            params.context_tier,
         )
         .await?;
         let title = params
@@ -85,6 +87,7 @@ impl SessionManager {
             effort,
             fast,
             thinking,
+            context_tier,
             cwd,
             permission: params.permission.unwrap_or_default(),
             status: SessionStatus::Idle,
@@ -201,6 +204,7 @@ impl SessionManager {
         effort: Option<String>,
         fast: Option<bool>,
         thinking: Option<bool>,
+        context_tier: Option<String>,
     ) -> Result<Session, SessionError> {
         let model = model.trim();
         if model.is_empty() {
@@ -225,16 +229,35 @@ impl SessionManager {
             None if !model_changed => current.effort.clone(),
             None => None,
         };
-        let (next_effort, next_fast, next_thinking) =
+        let raw_tier = match context_tier {
+            Some(ref t) if t.trim().is_empty() => None,
+            Some(t) => Some(t.trim().to_ascii_lowercase()),
+            None if !model_changed => current.context_tier.clone(),
+            None => None,
+        };
+        let (next_effort, next_fast, next_thinking, next_tier) =
             match self.engine.providers.probe_one(current.provider).await {
-                Some(probe) => {
-                    normalize_model_params(&probe, model, raw_effort, raw_fast, raw_thinking, true)
-                }
-                None => (raw_effort, raw_fast, raw_thinking),
+                Some(probe) => normalize_model_params(
+                    &probe,
+                    model,
+                    raw_effort,
+                    raw_fast,
+                    raw_thinking,
+                    raw_tier,
+                    true,
+                ),
+                None => (raw_effort, raw_fast, raw_thinking, raw_tier),
             };
+        let tier_changed = current.context_tier != next_tier;
         if let Some(driver) = driver {
             driver
-                .set_model(model, next_effort.as_deref(), next_fast, next_thinking)
+                .set_model(
+                    model,
+                    next_effort.as_deref(),
+                    next_fast,
+                    next_thinking,
+                    next_tier.as_deref(),
+                )
                 .await
                 .map_err(|err| SessionError::Provider(err.to_string()))?;
         }
@@ -244,7 +267,8 @@ impl SessionManager {
             state.session.effort = next_effort;
             state.session.fast = next_fast;
             state.session.thinking = next_thinking;
-            if model_changed {
+            state.session.context_tier = next_tier;
+            if model_changed || tier_changed {
                 state.session.context_limit = 0;
             }
             state.session.updated_at = now_ms();
@@ -451,7 +475,8 @@ impl SessionManager {
     }
 }
 
-/// 探测厂商可用性并解析规范化后的 `(model, effort, fast, thinking)`，供新建会话与切换 Agent 共享。
+/// 探测厂商可用性并解析规范化后的 `(model, effort, fast, thinking, context_tier)`，供新建会话与切换 Agent 共享。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_provider_model(
     providers: &ProviderRegistry,
     provider: ProviderKind,
@@ -459,7 +484,8 @@ pub(super) async fn resolve_provider_model(
     effort: Option<String>,
     fast: bool,
     thinking: bool,
-) -> Result<(String, Option<String>, bool, bool), SessionError> {
+    context_tier: Option<String>,
+) -> Result<(String, Option<String>, bool, bool, Option<String>), SessionError> {
     let probe = providers
         .probe_one(provider)
         .await
@@ -480,20 +506,28 @@ pub(super) async fn resolve_provider_model(
             .clone()
             .unwrap_or_else(|| "default".to_owned()),
     };
-    let (effort, fast, thinking) =
-        normalize_model_params(&probe, &model, effort, fast, thinking, model_explicit);
-    Ok((model, effort, fast, thinking))
+    let (effort, fast, thinking, context_tier) = normalize_model_params(
+        &probe,
+        &model,
+        effort,
+        fast,
+        thinking,
+        context_tier,
+        model_explicit,
+    );
+    Ok((model, effort, fast, thinking, context_tier))
 }
 
-/// 按目标模型的真实能力清单裁剪 `effort`/`fast`/`thinking`，杜绝跨模型泄漏或落盘驱动不支持的参数。
+/// 按目标模型的真实能力清单裁剪 `effort`/`fast`/`thinking`/`context_tier`，杜绝跨模型泄漏或落盘驱动不支持的参数。
 pub(super) fn normalize_model_params(
     probe: &ProviderInfo,
     model: &str,
     effort: Option<String>,
     fast: bool,
     thinking: bool,
+    context_tier: Option<String>,
     model_explicit: bool,
-) -> (Option<String>, bool, bool) {
+) -> (Option<String>, bool, bool, Option<String>) {
     let matched = probe.models.iter().find(|m| m.id == model);
     let cleaned_effort = effort
         .map(|e| e.trim().to_owned())
@@ -521,7 +555,27 @@ pub(super) fn normalize_model_params(
         Some(info) if !model_explicit => thinking || info.default_thinking,
         _ => thinking,
     };
-    (norm_effort, norm_fast, norm_thinking)
+    let cleaned_tier = context_tier
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty());
+    let norm_tier = match matched {
+        Some(info) => {
+            if info.context_tiers.is_empty() {
+                None
+            } else if let Some(tier) = cleaned_tier
+                && info
+                    .context_tiers
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&tier))
+            {
+                Some(tier)
+            } else {
+                info.default_context_tier.clone()
+            }
+        }
+        None => cleaned_tier,
+    };
+    (norm_effort, norm_fast, norm_thinking, norm_tier)
 }
 
 /// 禁止任意会话将工作目录指向或包含 MeshAgent 内部数据目录（防止直接读取库与密钥文件）。

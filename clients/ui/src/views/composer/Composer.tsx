@@ -300,7 +300,14 @@ export function Composer(props: { session: Session }) {
             >
               <VendorMark kind={session.provider} size="mark" />
               <span className={styles.chipLabel}>
-                {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
+                {modelLabel(
+                  models,
+                  session.model,
+                  session.effort,
+                  session.fast,
+                  session.thinking,
+                  session.context_tier,
+                )}
               </span>
               <Icon name="chevD" size={12} />
             </button>

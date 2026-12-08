@@ -26,6 +26,7 @@ pub struct SwitchAgentParams {
     pub effort: Option<String>,
     pub fast: bool,
     pub thinking: bool,
+    pub context_tier: Option<String>,
 }
 
 /// 通过游标向前分页加载自最近一次 `/clear` 之后的完整会话事件，避免被流式 delta 数量截断。
@@ -161,13 +162,14 @@ pub(super) async fn switch_agent(
         state.session.clone()
     };
 
-    let (model, effort, fast, thinking) = resolve_provider_model(
+    let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
         &engine.providers,
         params.provider,
         params.model,
         params.effort,
         params.fast,
         params.thinking,
+        params.context_tier,
     )
     .await?;
 
@@ -177,6 +179,7 @@ pub(super) async fn switch_agent(
         && prev.effort == effort
         && prev.fast == fast
         && prev.thinking == thinking
+        && prev.context_tier == context_tier
     {
         return Ok(prev);
     }
@@ -202,6 +205,7 @@ pub(super) async fn switch_agent(
         state.session.effort = effort;
         state.session.fast = fast;
         state.session.thinking = thinking;
+        state.session.context_tier = context_tier;
         state.session.external_id = None;
         state.session.context_used = None;
         state.session.context_limit = 0;

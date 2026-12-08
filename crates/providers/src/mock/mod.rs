@@ -42,6 +42,8 @@ impl SessionDriver for MockDriver {
                     supports_thinking: false,
                     default_thinking: false,
                     supports_image: true,
+                    context_tiers: Vec::new(),
+                    default_context_tier: None,
                 },
                 ModelInfo {
                     id: "mock-pro".into(),
@@ -52,6 +54,8 @@ impl SessionDriver for MockDriver {
                     supports_thinking: true,
                     default_thinking: true,
                     supports_image: true,
+                    context_tiers: vec!["200k".into(), "1m".into()],
+                    default_context_tier: Some("200k".into()),
                 },
             ],
             default_model: Some("mock-fast".into()),
@@ -110,6 +114,7 @@ mod tests {
             effort: Some("medium".into()),
             fast: false,
             thinking: false,
+            context_tier: None,
             permission,
             external_id: external_id.map(str::to_string),
             mcp_servers: Vec::new(),
@@ -247,7 +252,7 @@ mod tests {
         assert!(first.contains(&format!("[ext={external_id}]")));
         assert_sent(
             session
-                .set_model("mock-pro", Some("high"), false, true)
+                .set_model("mock-pro", Some("high"), false, true, Some("1m"))
                 .await,
         );
         assert_sent(session.send_turn(TurnInput::text("two")).await);

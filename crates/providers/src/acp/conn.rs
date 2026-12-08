@@ -52,6 +52,7 @@ pub(super) struct DesiredModel {
     pub effort: Option<String>,
     pub fast: bool,
     pub thinking: bool,
+    pub context_tier: Option<String>,
 }
 
 pub(super) struct AcpState<A: AcpAdapter> {
@@ -189,13 +190,14 @@ impl<A: AcpAdapter> AcpState<A> {
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<(), ProviderError> {
-        let (requested, effort, fast, thinking) = {
+        let (requested, effort, fast, thinking, context_tier) = {
             let guard = self.desired_model.lock().await;
             (
                 guard.model.clone(),
                 guard.effort.clone(),
                 guard.fast,
                 guard.thinking,
+                guard.context_tier.clone(),
             )
         };
         let req_trimmed = requested.trim();
@@ -209,6 +211,7 @@ impl<A: AcpAdapter> AcpState<A> {
                 effort.as_deref(),
                 fast,
                 thinking,
+                context_tier.as_deref(),
                 &live.available_models,
             )
             .or_else(|| {
@@ -245,6 +248,7 @@ impl<A: AcpAdapter> AcpState<A> {
                         effort.as_deref(),
                         fast,
                         thinking,
+                        context_tier.as_deref(),
                         &live.available_models,
                     )
                 })

@@ -96,6 +96,12 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
+        if !cols.iter().any(|c| c.1 == "context_tier") {
+            sqlx::query("ALTER TABLE sessions ADD COLUMN context_tier TEXT")
+                .execute(&pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
         if cols.iter().any(|c| c.1 == "side_of") {
             let _ = sqlx::query("DROP INDEX IF EXISTS idx_sessions_active_side_of")
                 .execute(&pool)
@@ -170,6 +176,7 @@ impl Store for SqliteStore {
             .bind(&session.effort)
             .bind(fast)
             .bind(thinking)
+            .bind(&session.context_tier)
             .bind(cwd)
             .bind(permission)
             .bind(status)

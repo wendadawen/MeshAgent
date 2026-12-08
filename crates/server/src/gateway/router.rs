@@ -197,6 +197,7 @@ pub(crate) async fn dispatch(
             effort,
             fast,
             thinking,
+            context_tier,
             cwd,
             title,
             permission,
@@ -227,6 +228,7 @@ pub(crate) async fn dispatch(
                     effort,
                     fast,
                     thinking,
+                    context_tier,
                     cwd,
                     title,
                     permission,
@@ -251,6 +253,7 @@ pub(crate) async fn dispatch(
             effort,
             fast,
             thinking,
+            context_tier,
         } => match state
             .sessions
             .switch_session_agent(SwitchAgentParams {
@@ -260,6 +263,7 @@ pub(crate) async fn dispatch(
                 effort,
                 fast,
                 thinking,
+                context_tier,
             })
             .await
         {
@@ -376,9 +380,10 @@ pub(crate) async fn dispatch(
             effort,
             fast,
             thinking,
+            context_tier,
         } => match state
             .sessions
-            .set_model(&session_id, &model, effort, fast, thinking)
+            .set_model(&session_id, &model, effort, fast, thinking, context_tier)
             .await
         {
             Ok(session) => ok(Reply::Session(Box::new(session))),

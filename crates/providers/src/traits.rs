@@ -54,6 +54,8 @@ pub struct SessionLaunchSpec {
     pub fast: bool,
     /// 是否开启思考模式。
     pub thinking: bool,
+    /// 上下文窗口档位（若模型支持，如 `"200k"` / `"1m"` / `"256k"`）。
+    pub context_tier: Option<String>,
     /// 工具执行权限档位。
     pub permission: PermissionMode,
     /// 若恢复既有会话，携带底层 CLI 的会话 ID。
@@ -147,13 +149,14 @@ pub trait DriverSession: Send + Sync {
     }
     /// 打断当前正在执行的轮次（优先原生协议打断，保留常驻热进程）。
     async fn interrupt(&self) -> Result<(), ProviderError>;
-    /// 切换下一轮使用的模型族、推理强度、快速档与思考模式。
+    /// 切换下一轮使用的模型族、推理强度、快速档、思考模式与上下文窗口档位。
     async fn set_model(
         &self,
         model: &str,
         effort: Option<&str>,
         fast: bool,
         thinking: bool,
+        context_tier: Option<&str>,
     ) -> Result<(), ProviderError>;
     /// 切换下一轮生效的权限档位。
     async fn set_permission(&self, permission: PermissionMode) -> Result<(), ProviderError>;

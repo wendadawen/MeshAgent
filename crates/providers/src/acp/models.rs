@@ -37,20 +37,23 @@ pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
     models
 }
 
-/// 将「模型族 + 推理强度 + 快速档 + 思考模式」映射到 ACP `availableModels` 中的真实 `modelId`。
+/// 将「模型族 + 推理强度 + 快速档 + 思考模式 + 上下文窗口档位」映射到 ACP `availableModels` 中的真实 `modelId`。
 pub(crate) fn default_resolve_model(
     requested: &str,
     effort: Option<&str>,
     fast: bool,
     thinking: bool,
+    context_tier: Option<&str>,
     available: &[AcpModel],
 ) -> Option<String> {
     let effort_lower = normalize_effort(effort);
+    let tier_lower = normalize_effort(context_tier);
     let found = find_matching_available(
         requested,
         effort_lower.as_deref(),
         fast,
         thinking,
+        tier_lower.as_deref(),
         available,
     )?;
     Some(rewrite_bracket_params(
@@ -58,6 +61,7 @@ pub(crate) fn default_resolve_model(
         effort_lower.as_deref(),
         fast,
         thinking,
+        tier_lower.as_deref(),
     ))
 }
 
@@ -67,17 +71,39 @@ pub(crate) fn find_exact_available_model(
     effort: Option<&str>,
     fast: bool,
     thinking: bool,
+    context_tier: Option<&str>,
     available: &[AcpModel],
 ) -> Option<String> {
     let effort_lower = normalize_effort(effort);
+    let tier_lower = normalize_effort(context_tier);
     find_matching_available(
         requested,
         effort_lower.as_deref(),
         fast,
         thinking,
+        tier_lower.as_deref(),
         available,
     )
     .map(|m| m.id.clone())
+}
+
+/// 从参数化模型 ID 中提取 `context=...` 上下文窗口档位（如 `"256k"` / `"300k"` / `"1m"`）。
+pub(crate) fn extract_context_tier(model_id: &str) -> Option<String> {
+    let open = model_id.find('[')?;
+    let close_rel = model_id[open + 1..].find(']')?;
+    let inner = &model_id[open + 1..open + 1 + close_rel];
+    for raw in inner.split(',') {
+        let Some((k, v)) = raw.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("context") {
+            let val = v.trim().to_ascii_lowercase();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 fn normalize_effort(effort: Option<&str>) -> Option<String> {
@@ -92,6 +118,7 @@ fn find_matching_available<'a>(
     effort_lower: Option<&str>,
     fast: bool,
     thinking: bool,
+    tier_lower: Option<&str>,
     available: &'a [AcpModel],
 ) -> Option<&'a AcpModel> {
     let req = requested.trim();
@@ -125,6 +152,14 @@ fn find_matching_available<'a>(
     }
     candidates.push(req_lower.clone());
     for cand in &candidates {
+        if let Some(tier) = tier_lower
+            && let Some(found) = available.iter().find(|m| {
+                (m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
+                    && extract_context_tier(&m.id).as_deref() == Some(tier)
+            })
+        {
+            return Some(found);
+        }
         if let Some(found) = available
             .iter()
             .find(|m| m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
@@ -134,14 +169,22 @@ fn find_matching_available<'a>(
     }
     let base = strip_effort_suffix(&req_lower);
     let alias = base.strip_prefix("cursor-");
-    if let Some(found) = available.iter().find(|m| {
+    let stem_matches = |m: &AcpModel| {
         let stem = model_stem(&m.id);
         stem == req_lower
             || stem == base
             || alias.is_some_and(|a| stem == a || m.name.eq_ignore_ascii_case(a))
             || m.name.eq_ignore_ascii_case(&base)
             || (req_lower == "auto" && stem.starts_with("auto"))
-    }) {
+    };
+    if let Some(tier) = tier_lower
+        && let Some(found) = available
+            .iter()
+            .find(|m| stem_matches(m) && extract_context_tier(&m.id).as_deref() == Some(tier))
+    {
+        return Some(found);
+    }
+    if let Some(found) = available.iter().find(|m| stem_matches(m)) {
         return Some(found);
     }
     let boundary_prefix = format!("{base}-");
@@ -151,12 +194,13 @@ fn find_matching_available<'a>(
     })
 }
 
-/// 按用户指定的 `effort`/`fast`/`thinking` 重写参数化模型 ID 中的 `[k=v,...]` 片段。
+/// 按用户指定的 `effort`/`fast`/`thinking`/`context_tier` 重写参数化模型 ID 中的 `[k=v,...]` 片段。
 fn rewrite_bracket_params(
     template: &str,
     effort: Option<&str>,
     fast: bool,
     thinking: bool,
+    context_tier: Option<&str>,
 ) -> String {
     let Some(open) = template.find('[') else {
         return template.to_owned();
@@ -194,6 +238,14 @@ fn rewrite_bracket_params(
             if key == "thinking" {
                 has_thinking = true;
                 parts.push(format!("thinking={thinking}"));
+                continue;
+            }
+            if key == "context" {
+                if let Some(tier) = context_tier {
+                    parts.push(format!("context={tier}"));
+                } else {
+                    parts.push(item.to_owned());
+                }
                 continue;
             }
         }

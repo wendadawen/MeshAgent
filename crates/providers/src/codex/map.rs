@@ -125,6 +125,8 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
                 supports_thinking: false,
                 default_thinking: false,
                 supports_image,
+                context_tiers: Vec::new(),
+                default_context_tier: None,
             });
         }
     }

@@ -89,6 +89,12 @@ pub struct ModelInfo {
     /// 是否支持图片输入。
     #[serde(default = "default_true")]
     pub supports_image: bool,
+    /// 支持的上下文窗口档位列表（如 `["200k", "1m"]` 或单档 `["256k"]`；空表示未声明）。
+    #[serde(default)]
+    pub context_tiers: Vec<String>,
+    /// 默认上下文窗口档位。
+    #[serde(default)]
+    pub default_context_tier: Option<String>,
 }
 
 /// 厂商自动压缩支持规格（由驱动声明、服务端与前端共同以此为单一事实源）。
@@ -146,6 +152,9 @@ pub struct Session {
     /// 是否开启思考模式。
     #[serde(default)]
     pub thinking: bool,
+    /// 当前上下文窗口档位（若模型支持，如 `"200k"` / `"1m"` / `"256k"`）。
+    #[serde(default)]
+    pub context_tier: Option<String>,
     /// 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
     #[serde(default)]
     pub cwd: Option<String>,
@@ -511,6 +520,9 @@ pub struct RosterRow {
     pub fast: bool,
     #[serde(default)]
     pub thinking: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub context_tier: Option<String>,
     /// 可选权限覆盖；为空表示继承父会话权限模式。
     #[serde(default)]
     pub permission: Option<PermissionMode>,

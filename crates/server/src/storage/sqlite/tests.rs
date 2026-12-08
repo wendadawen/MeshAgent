@@ -10,6 +10,7 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         effort: Some("medium".to_owned()),
         fast: false,
         thinking: false,
+        context_tier: Some("256k".to_owned()),
         cwd: Some(cwd.to_owned()),
         permission: PermissionMode::Ask,
         status: SessionStatus::Idle,
@@ -197,6 +198,7 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         effort: Some("high".into()),
         fast: false,
         thinking: true,
+        context_tier: None,
         permission: Some(PermissionMode::Auto),
         count: 3,
     });
