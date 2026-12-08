@@ -408,7 +408,12 @@ pub(crate) async fn dispatch(
         } => match state.sessions.archive_session(&session_id, archived).await {
             Ok(session) => {
                 if archived {
-                    workspace::cleanup_session_resources(state, &session_id).await;
+                    workspace::cleanup_session_resources(
+                        state,
+                        &session_id,
+                        session.parent_id.is_none(),
+                    )
+                    .await;
                 }
                 ok(Reply::Session(Box::new(session)))
             }

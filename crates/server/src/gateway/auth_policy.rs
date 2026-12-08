@@ -78,7 +78,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::KillSessionProcess { .. }
         | Command::BgTaskStop { .. }
         | Command::ReadServerLog { .. }
-        | Command::WebBrowserEnsure
+        | Command::WebBrowserEnsure { .. }
         | Command::WebCdpTargets { .. }
         | Command::WebCdpNewTab { .. }
         | Command::WebCdpCloseTab { .. }

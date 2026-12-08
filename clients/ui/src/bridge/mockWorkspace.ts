@@ -81,6 +81,14 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   let termSeq = 0;
   let tabSeq = 1;
   const bgStopped = new Set<string>();
+  const tabOwners = new Map<string, string>();
+  const resolveOwner = (sid: string | null | undefined): string | null => {
+    if (!sid) return null;
+    const sess = deps.find(sid);
+    return sess?.parent_id ?? sess?.id ?? sid;
+  };
+  const tabsForOwner = (owner: string | null): CdpTargetInfo[] =>
+    owner ? mockTabs.filter((t) => tabOwners.get(t.id) === owner) : mockTabs;
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel.replace(/^\/+|\/+$/g, "")}/` : "";
@@ -327,17 +335,41 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           truncated: false,
           size_bytes: 68,
         };
-      case "web_browser_ensure":
+      case "web_browser_ensure": {
+        const owner = resolveOwner(command.session_id);
+        let targets = tabsForOwner(owner);
+        if (owner && targets.length === 0) {
+          const unowned = mockTabs.find((t) => !tabOwners.has(t.id));
+          if (unowned) {
+            tabOwners.set(unowned.id, owner);
+            targets = [unowned];
+          } else {
+            tabSeq += 1;
+            const created: CdpTargetInfo = {
+              id: `tab-${tabSeq}`,
+              title: "新标签页",
+              url: "about:blank",
+              ws_url: `ws://127.0.0.1:9222/devtools/page/tab-${tabSeq}`,
+            };
+            mockTabs = [...mockTabs, created];
+            tabOwners.set(created.id, owner);
+            targets = [created];
+          }
+        }
         return {
           type: "web_browser",
           port: 9222,
           cdp_url: "http://127.0.0.1:9222",
           browser_name: "Chrome/135.0",
           managed: true,
-          targets: mockTabs,
+          targets,
         };
+      }
       case "web_cdp_targets":
-        return { type: "web_cdp_targets", targets: mockTabs };
+        return {
+          type: "web_cdp_targets",
+          targets: tabsForOwner(resolveOwner(command.session_id)),
+        };
       case "web_cdp_new_tab": {
         tabSeq += 1;
         const created: CdpTargetInfo = {
@@ -347,9 +379,12 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           ws_url: `ws://127.0.0.1:${command.port}/devtools/page/tab-${tabSeq}`,
         };
         mockTabs = [...mockTabs, created];
+        const owner = resolveOwner(command.session_id);
+        if (owner) tabOwners.set(created.id, owner);
         return { type: "web_cdp_target", ...created };
       }
       case "web_cdp_close_tab":
+        tabOwners.delete(command.target_id);
         mockTabs = mockTabs.filter((t) => t.id !== command.target_id);
         return { type: "ok" };
       case "web_cdp_attach":

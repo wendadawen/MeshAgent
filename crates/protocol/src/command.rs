@@ -293,12 +293,24 @@ pub enum Command {
     BgTaskStop { session_id: String, task_id: String },
     /// 读取 Hub 服务日志尾部内容（仅管理员可调用，桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
-    /// 确保 Hub 宿主机真实浏览器已就绪（自动发现本机 CDP 调试浏览器或按需拉起本机 Chrome）。
-    WebBrowserEnsure,
-    /// 列出 Hub 本机 CDP 调试端口上可附着的浏览器标签页。
-    WebCdpTargets { port: u16 },
-    /// 在 Hub 宿主机浏览器中新建标签页并跳转到指定网址（空则打开空白页）。
-    WebCdpNewTab { port: u16, url: Option<String> },
+    /// 确保 Hub 宿主机真实浏览器已就绪（按根会话隔离标签页列表，同时共享登录态）。
+    WebBrowserEnsure {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// 列出 Hub 本机 CDP 调试端口上归属指定根会话的浏览器标签页（空则返回全部）。
+    WebCdpTargets {
+        port: u16,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// 在 Hub 宿主机浏览器中新建标签页并归属至指定根会话（网址为空则打开空白页）。
+    WebCdpNewTab {
+        port: u16,
+        url: Option<String>,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     /// 关闭 Hub 宿主机浏览器中的指定标签页。
     WebCdpCloseTab { port: u16, target_id: String },
     /// 附着指定 CDP 页面并开启按需 screencast 推流（支持动态视口与高分屏缩放）。

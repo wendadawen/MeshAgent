@@ -230,7 +230,9 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
         Command::ReadServerLog {
             tail_lines: Some(200),
         },
-        Command::WebBrowserEnsure,
+        Command::WebBrowserEnsure {
+            session_id: Some("s1".into()),
+        },
         Command::WebCdpAttach {
             session_id: "s1".into(),
             tab_id: "t1".into(),

@@ -5,17 +5,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
-use chrono::Utc;
-use futures_util::{SinkExt, StreamExt};
 use mesh_protocol::{
-    CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    CdpTargetInfo, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::workspace::traits::WorkspaceError;
@@ -23,34 +19,20 @@ use crate::workspace::web_browser::{
     ManagedBrowser, cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser,
     probe_cdp_port,
 };
-use crate::workspace::web_cdp::{
-    CdpViewport, MAX_HI_RES_PNG_B64_BYTES, capture_screenshot_jpeg_params,
-    capture_screenshot_png_params, cdp_input_messages, device_metrics_params, parse_cdp_target,
-    screencast_params,
-};
+use crate::workspace::web_cdp::{CdpViewport, parse_cdp_target};
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, loopback_http_get, normalize_loopback_ws_url, validate_cdp_navigate_url,
 };
+use crate::workspace::web_stream::{CdpControl, run_cdp_loop};
+use crate::workspace::web_tabs::TabOwnership;
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
-const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// 交互或页面变动静止后补发一帧无损高分屏 PNG 的防抖窗口（消除 Chromium screencast 1x 降采样发糊）。
-const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(150);
-/// 用户交互后的高速运动窗口：窗口内直接推 screencast 保证跟手，静止后锁定高分屏无损帧防光标闪烁回糊。
-const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
-
-enum CdpControl {
-    Input(WebCdpInputEvent),
-    Navigate(WebCdpNavAction),
-    Resize(CdpViewport),
-    Detach,
-}
 
 struct CdpSessionHandle {
     generation: u64,
     session_id: String,
+    owner_id: String,
     ctrl_tx: mpsc::Sender<CdpControl>,
 }
 
@@ -59,7 +41,9 @@ struct CdpSessionHandle {
 pub struct WebPreviewManager {
     data_dir: PathBuf,
     browser: Arc<Mutex<Option<ManagedBrowser>>>,
+    last_port: Arc<AtomicU16>,
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
+    tab_owners: Arc<Mutex<TabOwnership>>,
     next_gen: Arc<AtomicU64>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
@@ -69,14 +53,19 @@ impl WebPreviewManager {
         Self {
             data_dir,
             browser: Arc::new(Mutex::new(None)),
+            last_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
+            tab_owners: Arc::new(Mutex::new(TabOwnership::default())),
             next_gen: Arc::new(AtomicU64::new(1)),
             ephemeral_tx,
         }
     }
 
-    /// 确保宿主机 Chrome 实况浏览器就绪：优先复用已运行实例，否则按需拉起带持久登录目录的本机 Chrome。
-    pub async fn ensure_browser(&self) -> Result<WebBrowserInfo, WorkspaceError> {
+    /// 确保宿主机 Chrome 实况浏览器就绪：复用共享登录态，并按根会话返回隔离后的专属标签页列表。
+    pub async fn ensure_browser(
+        &self,
+        owner_id: Option<&str>,
+    ) -> Result<WebBrowserInfo, WorkspaceError> {
         let mut guard = self.browser.lock().await;
         let (port, browser_name, managed) = if let Some(b) = guard.as_mut()
             && b.is_running()
@@ -97,11 +86,26 @@ impl WebPreviewManager {
             }
         };
         drop(guard);
+        self.last_port.store(port, Ordering::Relaxed);
 
-        let mut targets = self.cdp_targets(port).await?;
+        let all_targets = self.raw_cdp_targets(port).await?;
+        let mut targets = self
+            .tab_owners
+            .lock()
+            .await
+            .sync_and_filter(&all_targets, owner_id);
         if targets.is_empty() {
-            let created = self.cdp_new_tab(port, None).await?;
-            targets.push(created);
+            if let Some(owner) = owner_id
+                && let Some(claimed) = self
+                    .tab_owners
+                    .lock()
+                    .await
+                    .claim_unowned_blank(&all_targets, owner)
+            {
+                targets.push(claimed);
+            } else {
+                targets.push(self.cdp_new_tab(port, None, owner_id).await?);
+            }
         }
         Ok(WebBrowserInfo {
             port,
@@ -112,20 +116,38 @@ impl WebPreviewManager {
         })
     }
 
-    /// 在宿主机浏览器中新建标签页并返回可附着目标。
+    /// 在宿主机浏览器中新建标签页并归属至指定根会话。
     pub async fn cdp_new_tab(
         &self,
         port: u16,
         url: Option<&str>,
+        owner_id: Option<&str>,
     ) -> Result<CdpTargetInfo, WorkspaceError> {
         let item = cdp_create_tab(port, url).await?;
-        parse_cdp_target(&item)
-            .ok_or_else(|| WorkspaceError::Io("新建标签页未返回有效的 CDP 调试地址".into()))
+        let target = parse_cdp_target(&item)
+            .ok_or_else(|| WorkspaceError::Io("新建标签页未返回有效的 CDP 调试地址".into()))?;
+        if let Some(owner) = owner_id {
+            self.tab_owners.lock().await.register(&target.id, owner);
+        }
+        Ok(target)
     }
 
-    /// 关闭宿主机浏览器中的指定标签页。
+    /// 关闭宿主机浏览器中的指定标签页并清理归属记录。
     pub async fn cdp_close_tab(&self, port: u16, target_id: &str) -> Result<(), WorkspaceError> {
+        self.tab_owners.lock().await.remove(target_id);
         cdp_close_tab(port, target_id).await
+    }
+
+    /// 根会话归档时关闭其名下全部标签页（子会话归档不调用此方法，避免影响父会话共享标签）。
+    pub async fn close_tabs_for_owner(&self, owner_id: &str) {
+        let ids = self.tab_owners.lock().await.take_owner_tabs(owner_id);
+        let port = self.last_port.load(Ordering::Relaxed);
+        if port == 0 {
+            return;
+        }
+        for tid in ids {
+            let _ = cdp_close_tab(port, &tid).await;
+        }
     }
 
     /// Hub 退出时优雅关闭由 MeshAgent 托管拉起的浏览器子进程。
@@ -142,8 +164,21 @@ impl WebPreviewManager {
         }
     }
 
-    /// 查询 Hub 本机 CDP 调试端口上的可附着浏览器页面列表。
-    pub async fn cdp_targets(&self, port: u16) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
+    /// 查询 Hub 本机 CDP 调试端口上的页面列表（传入 `owner_id` 时仅返回归属该根会话的标签页）。
+    pub async fn cdp_targets(
+        &self,
+        port: u16,
+        owner_id: Option<&str>,
+    ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
+        let live = self.raw_cdp_targets(port).await?;
+        Ok(self
+            .tab_owners
+            .lock()
+            .await
+            .sync_and_filter(&live, owner_id))
+    }
+
+    async fn raw_cdp_targets(&self, port: u16) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
         if port == 0 {
             return Err(WorkspaceError::InvalidPath("CDP 端口必须大于 0".into()));
         }
@@ -163,6 +198,7 @@ impl WebPreviewManager {
     pub async fn cdp_attach(
         &self,
         session_id: &str,
+        owner_id: &str,
         tab_id: &str,
         ws_url: &str,
         viewport: CdpViewport,
@@ -205,6 +241,7 @@ impl WebPreviewManager {
                 CdpSessionHandle {
                     generation,
                     session_id: session_id.to_owned(),
+                    owner_id: owner_id.to_owned(),
                     ctrl_tx,
                 },
             ) {
@@ -254,12 +291,15 @@ impl WebPreviewManager {
         tab_id: &str,
         input: WebCdpInputEvent,
     ) -> Result<(), WorkspaceError> {
-        let tx = {
+        let (tx, owner_id) = {
             let map = self.cdp_tabs.lock().await;
             map.get(tab_id)
-                .map(|h| h.ctrl_tx.clone())
+                .map(|h| (h.ctrl_tx.clone(), h.owner_id.clone()))
                 .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
         };
+        if matches!(input, WebCdpInputEvent::Click { .. }) {
+            self.tab_owners.lock().await.note_interaction(&owner_id);
+        }
         tx.try_send(CdpControl::Input(input))
             .map_err(|_| WorkspaceError::Io("CDP 输入队列繁忙或已断开".into()))
     }
@@ -295,280 +335,6 @@ impl WebPreviewManager {
         for id in ids {
             if let Some(handle) = map.remove(&id) {
                 let _ = handle.ctrl_tx.try_send(CdpControl::Detach);
-            }
-        }
-    }
-}
-
-async fn send_ws_timed<S>(
-    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
-    msg: Message,
-) -> bool
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    matches!(
-        tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg)).await,
-        Ok(Ok(()))
-    )
-}
-
-async fn run_cdp_loop<S>(
-    ws: tokio_tungstenite::WebSocketStream<S>,
-    mut ctrl_rx: mpsc::Receiver<CdpControl>,
-    ephemeral_tx: broadcast::Sender<EventEnvelope>,
-    session_id: String,
-    tab_id: String,
-    mut vp: CdpViewport,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let (mut sink, mut stream) = ws.split();
-    let mut next_id: u64 = 1;
-    let send_cmd = |id: u64, method: &str, params: Value| {
-        Message::Text(
-            json!({ "id": id, "method": method, "params": params })
-                .to_string()
-                .into(),
-        )
-    };
-
-    let mut pending_shot_id: Option<u64> = Some(next_id + 3);
-    let mut pending_shot_is_png = true;
-    let mut has_hi_res = false;
-    let mut last_motion_at: Option<tokio::time::Instant> = None;
-    let mut refine_deadline: Option<tokio::time::Instant> = None;
-    let init_msgs = [
-        send_cmd(next_id, "Page.enable", json!({})),
-        send_cmd(
-            next_id + 1,
-            "Emulation.setDeviceMetricsOverride",
-            device_metrics_params(vp),
-        ),
-        send_cmd(next_id + 2, "Page.startScreencast", screencast_params(vp)),
-        // 首帧直接抓无损高分屏 PNG（真正按 2x/3x DPR 输出，绕开 headless screencast 仅 1x 的发糊限制）。
-        send_cmd(
-            next_id + 3,
-            "Page.captureScreenshot",
-            capture_screenshot_png_params(),
-        ),
-    ];
-    next_id += 4;
-    for msg in init_msgs {
-        if !send_ws_timed(&mut sink, msg).await {
-            return;
-        }
-    }
-
-    let mut cur_url = String::new();
-    let mut cur_title = String::new();
-
-    loop {
-        let refine_sleep = async {
-            if let Some(at) = refine_deadline {
-                tokio::time::sleep_until(at).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            _ = refine_sleep => {
-                refine_deadline = None;
-                let shot_id = next_id;
-                next_id += 1;
-                pending_shot_id = Some(shot_id);
-                pending_shot_is_png = true;
-                if !send_ws_timed(
-                    &mut sink,
-                    send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
-                ).await {
-                    return;
-                }
-            }
-            ctrl = ctrl_rx.recv() => {
-                match ctrl {
-                    None | Some(CdpControl::Detach) => {
-                        let _ = send_ws_timed(&mut sink, send_cmd(next_id, "Page.stopScreencast", json!({}))).await;
-                        let _ = send_ws_timed(&mut sink, send_cmd(next_id + 1, "Emulation.clearDeviceMetricsOverride", json!({}))).await;
-                        break;
-                    }
-                    Some(CdpControl::Resize(next_vp)) => {
-                        if next_vp == vp {
-                            continue;
-                        }
-                        vp = next_vp;
-                        has_hi_res = false;
-                        refine_deadline = None;
-                        let shot_id = next_id + 2;
-                        pending_shot_id = Some(shot_id);
-                        pending_shot_is_png = true;
-                        let resize_msgs = [
-                            send_cmd(next_id, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
-                            send_cmd(next_id + 1, "Page.startScreencast", screencast_params(vp)),
-                            send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
-                        ];
-                        next_id += 3;
-                        for msg in resize_msgs {
-                            if !send_ws_timed(&mut sink, msg).await {
-                                return;
-                            }
-                        }
-                    }
-                    Some(CdpControl::Input(ev)) => {
-                        let now = tokio::time::Instant::now();
-                        last_motion_at = Some(now);
-                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
-                        for (method, params) in cdp_input_messages(ev) {
-                            let msg = send_cmd(next_id, method, params);
-                            next_id += 1;
-                            if !send_ws_timed(&mut sink, msg).await {
-                                return;
-                            }
-                        }
-                    }
-                    Some(CdpControl::Navigate(act)) => {
-                        let now = tokio::time::Instant::now();
-                        last_motion_at = Some(now);
-                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
-                        let (method, params) = match act {
-                            WebCdpNavAction::Goto { url } => ("Page.navigate", json!({ "url": url })),
-                            WebCdpNavAction::Reload => ("Page.reload", json!({})),
-                            WebCdpNavAction::Back => (
-                                "Runtime.evaluate",
-                                json!({ "expression": "history.back()" }),
-                            ),
-                            WebCdpNavAction::Forward => (
-                                "Runtime.evaluate",
-                                json!({ "expression": "history.forward()" }),
-                            ),
-                        };
-                        let msg = send_cmd(next_id, method, params);
-                        next_id += 1;
-                        if !send_ws_timed(&mut sink, msg).await {
-                            return;
-                        }
-                    }
-                }
-            }
-            frame = stream.next() => {
-                let text = match frame {
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Ping(payload))) => {
-                        if !send_ws_timed(&mut sink, Message::Pong(payload)).await {
-                            break;
-                        }
-                        continue;
-                    }
-                    Some(Ok(Message::Pong(_) | Message::Binary(_))) => continue,
-                    _ => break,
-                };
-                let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if pending_shot_id.is_some()
-                    && val.get("id").and_then(Value::as_u64) == pending_shot_id
-                {
-                    if let Some(data) = val.pointer("/result/data").and_then(Value::as_str) {
-                        if pending_shot_is_png && data.len() > MAX_HI_RES_PNG_B64_BYTES {
-                            // 超大相册页无损 PNG 过重时，自动回退一帧高质量 92 JPEG 保持流畅。
-                            let shot_id = next_id;
-                            next_id += 1;
-                            pending_shot_id = Some(shot_id);
-                            pending_shot_is_png = false;
-                            if !send_ws_timed(
-                                &mut sink,
-                                send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_jpeg_params()),
-                            ).await {
-                                return;
-                            }
-                            continue;
-                        }
-                        if data.len() <= MAX_CDP_FRAME_BYTES {
-                            has_hi_res = true;
-                            let _ = ephemeral_tx.send(EventEnvelope {
-                                seq: 0,
-                                ts: Utc::now().timestamp_millis(),
-                                session_id: Some(session_id.clone()),
-                                event: Event::WebScreencastFrame {
-                                    tab_id: tab_id.clone(),
-                                    target_url: cur_url.clone(),
-                                    title: cur_title.clone(),
-                                    image_base64: data.to_owned(),
-                                    width: vp.width,
-                                    height: vp.height,
-                                },
-                            });
-                        }
-                    }
-                    continue;
-                }
-                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
-                if method == "Page.frameNavigated" {
-                    let is_subframe = val
-                        .pointer("/params/frame/parentId")
-                        .and_then(Value::as_str)
-                        .is_some();
-                    if !is_subframe
-                        && let Some(u) = val.pointer("/params/frame/url").and_then(Value::as_str)
-                    {
-                        cur_url = u.to_owned();
-                        refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
-                    }
-                    continue;
-                }
-                if method == "Page.loadEventFired" {
-                    refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
-                    continue;
-                }
-                if method == "Page.screencastFrame" {
-                    let Some(params) = val.get("params") else {
-                        continue;
-                    };
-                    let sid_num = params.get("sessionId").and_then(Value::as_i64).unwrap_or(0);
-                    let ack = send_cmd(next_id, "Page.screencastFrameAck", json!({ "sessionId": sid_num }));
-                    next_id += 1;
-                    if !send_ws_timed(&mut sink, ack).await {
-                        break;
-                    }
-                    let now = tokio::time::Instant::now();
-                    if refine_deadline.is_none() {
-                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
-                    }
-                    let in_motion = last_motion_at
-                        .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW);
-                    if has_hi_res && !in_motion {
-                        // 静止态（如输入框光标闪烁）不拿 1x screencast 覆盖已锁定的高清无损帧，交由 refine 刷新。
-                        continue;
-                    }
-                    if let Some(data) = params.get("data").and_then(Value::as_str)
-                        && data.len() <= MAX_CDP_FRAME_BYTES
-                    {
-                        let width = params
-                            .pointer("/metadata/deviceWidth")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(vp.width as u64) as u32;
-                        let height = params
-                            .pointer("/metadata/deviceHeight")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(vp.height as u64) as u32;
-                        if cur_title.is_empty() {
-                            cur_title = cur_url.clone();
-                        }
-                        let _ = ephemeral_tx.send(EventEnvelope {
-                            seq: 0,
-                            ts: Utc::now().timestamp_millis(),
-                            session_id: Some(session_id.clone()),
-                            event: Event::WebScreencastFrame {
-                                tab_id: tab_id.clone(),
-                                target_url: cur_url.clone(),
-                                title: cur_title.clone(),
-                                image_base64: data.to_owned(),
-                                width,
-                                height,
-                            },
-                        });
-                    }
-                }
             }
         }
     }

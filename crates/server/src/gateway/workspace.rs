@@ -49,10 +49,29 @@ async fn session_root_dir(
     Ok(dir)
 }
 
-/// 统一释放指定会话关联的终端、CDP 投屏与托管后台任务资源。
-pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str) {
+/// 解析会话对应的根会话归属 ID（父会话及其子会话共享同一标签归属）。
+async fn session_owner_id(
+    state: &AppState,
+    session_id: Option<&str>,
+) -> Result<Option<String>, ErrorPayload> {
+    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let session = state
+        .sessions
+        .get_session(sid)
+        .await
+        .map_err(ErrorPayload::from)?;
+    Ok(Some(session.parent_id.unwrap_or(session.id)))
+}
+
+/// 统一释放指定会话关联的终端、CDP 投屏与托管后台任务资源；仅根会话归档时一并关闭共享浏览器标签页。
+pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str, is_root: bool) {
     state.terminals.close_for_session(session_id);
     state.web_preview.detach_for_session(session_id).await;
+    if is_root {
+        state.web_preview.close_tabs_for_owner(session_id).await;
+    }
     state.bg_tasks.stop_for_session(session_id).await;
 }
 
@@ -263,16 +282,40 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Err(err) => fail(err),
             }
         }
-        Command::WebBrowserEnsure => match state.web_preview.ensure_browser().await {
-            Ok(info) => ok(Reply::WebBrowser(info)),
-            Err(err) => fail(err),
-        },
-        Command::WebCdpTargets { port } => match state.web_preview.cdp_targets(port).await {
-            Ok(targets) => ok(Reply::WebCdpTargets { targets }),
-            Err(err) => fail(err),
-        },
-        Command::WebCdpNewTab { port, url } => {
-            match state.web_preview.cdp_new_tab(port, url.as_deref()).await {
+        Command::WebBrowserEnsure { session_id } => {
+            let owner = match session_owner_id(state, session_id.as_deref()).await {
+                Ok(o) => o,
+                Err(err) => return fail(err),
+            };
+            match state.web_preview.ensure_browser(owner.as_deref()).await {
+                Ok(info) => ok(Reply::WebBrowser(info)),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WebCdpTargets { port, session_id } => {
+            let owner = match session_owner_id(state, session_id.as_deref()).await {
+                Ok(o) => o,
+                Err(err) => return fail(err),
+            };
+            match state.web_preview.cdp_targets(port, owner.as_deref()).await {
+                Ok(targets) => ok(Reply::WebCdpTargets { targets }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WebCdpNewTab {
+            port,
+            url,
+            session_id,
+        } => {
+            let owner = match session_owner_id(state, session_id.as_deref()).await {
+                Ok(o) => o,
+                Err(err) => return fail(err),
+            };
+            match state
+                .web_preview
+                .cdp_new_tab(port, url.as_deref(), owner.as_deref())
+                .await
+            {
                 Ok(target) => ok(Reply::WebCdpTarget(target)),
                 Err(err) => fail(err),
             }
@@ -295,6 +338,11 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             if let Err(err) = session_root_dir(state, &session_id, true).await {
                 return fail(err);
             }
+            let owner = match session_owner_id(state, Some(&session_id)).await {
+                Ok(Some(o)) => o,
+                Ok(None) => session_id.clone(),
+                Err(err) => return fail(err),
+            };
             let viewport = crate::workspace::CdpViewport::from_request(
                 max_width,
                 max_height,
@@ -303,7 +351,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             );
             match state
                 .web_preview
-                .cdp_attach(&session_id, &tab_id, &ws_url, viewport)
+                .cdp_attach(&session_id, &owner, &tab_id, &ws_url, viewport)
                 .await
             {
                 Ok(()) => ok(Reply::Ok),
