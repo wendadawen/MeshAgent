@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
+import { Markdown } from "../src/components/Markdown";
 import {
   handleMarkdownLink,
   normalizeRelativePath,
@@ -26,6 +28,10 @@ describe("linkRouter", () => {
     });
   });
 
+  afterEach(() => {
+    cleanup();
+  });
+
   it("网页链接在 Hub 宿主机 Chrome 对应的内部网页标签打开", () => {
     handleMarkdownLink("s1", "https://arxiv.org/abs/2501.00001");
     const state = useMesh.getState();
@@ -36,7 +42,35 @@ describe("linkRouter", () => {
     expect(state.fileOpenRequest).toBeNull();
   });
 
-  it("项目内绝对路径、file:// 与中文 URL 编码链接直达文件预览并解析行号", () => {
+  it("真实 Markdown 渲染的 file:// 行号链接可直接点击打开并阻断 javascript: 协议", () => {
+    render(
+      <Markdown
+        text={
+          "代码在 [interface.py](file:///Users/me/code/AlloBit/vllm/platforms/interface.py#L999-L1020)，" +
+          "危险 [xss](javascript:alert(1))。"
+        }
+        onOpenLink={(url) => handleMarkdownLink("s1", url)}
+      />,
+    );
+
+    const fileLink = screen.getByText("interface.py");
+    expect(fileLink.getAttribute("href")).toBe(
+      "file:///Users/me/code/AlloBit/vllm/platforms/interface.py#L999-L1020",
+    );
+    fireEvent.click(fileLink);
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "vllm/platforms/interface.py",
+      line: 999,
+      endLine: 1020,
+    });
+    expect(useMesh.getState().panels.s1?.tab).toBe("files");
+
+    const xssLink = screen.getByText("xss");
+    expect(xssLink.getAttribute("href")).toBeNull();
+  });
+
+  it("项目内绝对路径与中文 URL 编码链接直达文件预览并解析行号", () => {
     handleMarkdownLink(
       "s1",
       "/Users/me/code/AlloBit/docs/%E6%B7%B7%E5%90%88%E4%BD%8D%E5%AE%BD.html",
@@ -47,14 +81,6 @@ describe("linkRouter", () => {
       line: undefined,
     });
     expect(useMesh.getState().panels.s1?.tab).toBe("files");
-
-    handleMarkdownLink("s1", "file:///Users/me/code/AlloBit/src/lib.rs#L120-L145");
-    expect(useMesh.getState().fileOpenRequest).toMatchObject({
-      sessionId: "s1",
-      path: "src/lib.rs",
-      line: 120,
-      endLine: 145,
-    });
   });
 
   it("Markdown 相对路径解析支持上级目录且阻断越界逃逸", () => {
