@@ -170,6 +170,12 @@ pub enum Event {
         width: u32,
         height: u32,
     },
+    /// 指定根会话（父会话及子会话共用）的浏览器标签页列表发生变化（`seq = 0` 瞬态帧，驱动前端自动同步并跟随 Agent 操作页）。
+    WebTargetsChanged {
+        owner_id: String,
+        #[serde(default)]
+        active_target_id: Option<String>,
+    },
     /// 当前会话的 Hub 托管后台任务 / 定时器状态发生变化（`seq = 0` 瞬态帧，驱动「进程」页即时刷新）。
     BgTasksChanged,
 }

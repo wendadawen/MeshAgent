@@ -380,7 +380,14 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         };
         mockTabs = [...mockTabs, created];
         const owner = resolveOwner(command.session_id);
-        if (owner) tabOwners.set(created.id, owner);
+        if (owner) {
+          tabOwners.set(created.id, owner);
+          deps.pushEphemeral(owner, {
+            type: "web_targets_changed",
+            owner_id: owner,
+            active_target_id: created.id,
+          });
+        }
         return { type: "web_cdp_target", ...created };
       }
       case "web_cdp_close_tab":

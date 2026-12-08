@@ -13,7 +13,7 @@ pub(crate) mod workspace;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{EventEnvelope, Reply, ServerInfo};
@@ -94,6 +94,7 @@ pub(crate) struct AppState {
     pub git: Arc<dyn GitOps>,
     pub terminals: TerminalManager,
     pub web_preview: WebPreviewManager,
+    pub managed_browser_mcp: Arc<AtomicBool>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
     pub providers: Arc<ProviderRegistry>,
@@ -193,6 +194,8 @@ pub async fn serve(
     providers: Arc<ProviderRegistry>,
     sessions: Arc<SessionManager>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
+    web_preview: WebPreviewManager,
+    managed_browser_mcp: Arc<AtomicBool>,
     bg_tasks: Arc<BackgroundTaskManager>,
 ) -> Result<ServerHandle, ServerError> {
     let GatewayConfig {
@@ -288,13 +291,13 @@ pub async fn serve(
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_request = Arc::new(Notify::new());
     let terminals = TerminalManager::new(ephemeral_tx.clone());
-    let web_preview = WebPreviewManager::new(data_dir.clone(), ephemeral_tx.clone());
     let state = Arc::new(AppState {
         sessions,
         fs,
         git,
         terminals,
         web_preview,
+        managed_browser_mcp,
         bg_tasks,
         ephemeral_tx,
         providers,
@@ -342,6 +345,7 @@ pub async fn serve(
         stop_request,
         team_stop: None,
         bg_stop: None,
+        web_proxy_stop: None,
         shutdown_tx: Some(shutdown_tx),
         done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),

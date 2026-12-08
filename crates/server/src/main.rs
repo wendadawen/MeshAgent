@@ -192,16 +192,22 @@ async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
 
 async fn run_browser_mcp_cli(raw: &[String]) -> Result<(), String> {
     let mut data_dir = default_data_dir();
+    let mut cdp_endpoint: Option<String> = None;
     let mut idx = 0;
     while idx < raw.len() {
-        if raw[idx] == "--data-dir" && idx + 1 < raw.len() {
-            data_dir = PathBuf::from(&raw[idx + 1]);
-            idx += 2;
-        } else {
-            idx += 1;
+        match raw[idx].as_str() {
+            "--data-dir" if idx + 1 < raw.len() => {
+                data_dir = PathBuf::from(&raw[idx + 1]);
+                idx += 2;
+            }
+            "--cdp-endpoint" if idx + 1 < raw.len() => {
+                cdp_endpoint = Some(raw[idx + 1].clone());
+                idx += 2;
+            }
+            _ => idx += 1,
         }
     }
-    mesh_server::run_browser_mcp(&data_dir).await
+    mesh_server::run_browser_mcp(&data_dir, cdp_endpoint.as_deref()).await
 }
 
 async fn run_bg_mcp_cli(raw: &[String]) -> Result<(), String> {

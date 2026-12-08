@@ -12,6 +12,7 @@ export function isEphemeralWorkspaceEvent(env: EventEnvelope): boolean {
     t === "terminal_output" ||
     t === "terminal_exited" ||
     t === "web_screencast_frame" ||
+    t === "web_targets_changed" ||
     t === "bg_tasks_changed"
   );
 }

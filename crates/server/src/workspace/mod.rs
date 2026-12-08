@@ -14,6 +14,7 @@ pub mod web;
 mod web_browser;
 mod web_cdp;
 mod web_http;
+pub mod web_proxy;
 mod web_stream;
 mod web_tabs;
 
@@ -27,3 +28,4 @@ pub use traits::{
 };
 pub use web::WebPreviewManager;
 pub use web_cdp::CdpViewport;
+pub use web_proxy::WebCdpProxy;

@@ -107,6 +107,11 @@ describe("工作区套件、提问卡片与服务日志", () => {
     view.rerender(<WebTab session={rootA} />);
     await view.findByText("MeshAgent Preview");
     expect(view.queryByText("新标签页")).toBeNull();
+
+    // 模拟本会话 Agent 通过 MCP 新开页面（触发 web_targets_changed），右侧面板自动同步显示
+    const { createCdpTab } = await import("../src/state/workspace");
+    await createCdpTab(9222, "https://evolueval.woa.com/", rootA.id);
+    await view.findByText("https://evolueval.woa.com/");
   });
 
   it("HubServicePage 展示日志弹窗且不含遗留的「第 5 期」占位标签", async () => {

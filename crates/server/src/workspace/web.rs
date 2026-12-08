@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
+use chrono::Utc;
 use mesh_protocol::{
-    CdpTargetInfo, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -50,12 +51,13 @@ pub struct WebPreviewManager {
 
 impl WebPreviewManager {
     pub fn new(data_dir: PathBuf, ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
+        let owners = TabOwnership::load(&data_dir);
         Self {
             data_dir,
             browser: Arc::new(Mutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
-            tab_owners: Arc::new(Mutex::new(TabOwnership::default())),
+            tab_owners: Arc::new(Mutex::new(owners)),
             next_gen: Arc::new(AtomicU64::new(1)),
             ephemeral_tx,
         }
@@ -128,14 +130,80 @@ impl WebPreviewManager {
             .ok_or_else(|| WorkspaceError::Io("新建标签页未返回有效的 CDP 调试地址".into()))?;
         if let Some(owner) = owner_id {
             self.tab_owners.lock().await.register(&target.id, owner);
+            self.notify_targets_changed(owner, Some(target.id.clone()));
         }
         Ok(target)
     }
 
     /// 关闭宿主机浏览器中的指定标签页并清理归属记录。
     pub async fn cdp_close_tab(&self, port: u16, target_id: &str) -> Result<(), WorkspaceError> {
-        self.tab_owners.lock().await.remove(target_id);
-        cdp_close_tab(port, target_id).await
+        let prev_owner = self.tab_owners.lock().await.remove(target_id);
+        let res = cdp_close_tab(port, target_id).await;
+        if let Some(owner) = prev_owner {
+            self.notify_targets_changed(&owner, None);
+        }
+        res
+    }
+
+    /// 向前端广播指定根会话的标签页变更（驱动右侧「网页」实时刷新并跟进 Agent 正在操作的页面）。
+    pub(super) fn notify_targets_changed(&self, owner_id: &str, active_target_id: Option<String>) {
+        let _ = self.ephemeral_tx.send(EventEnvelope {
+            seq: 0,
+            ts: Utc::now().timestamp_millis(),
+            session_id: Some(owner_id.to_owned()),
+            event: Event::WebTargetsChanged {
+                owner_id: owner_id.to_owned(),
+                active_target_id,
+            },
+        });
+    }
+
+    pub(super) async fn browser_version_json(&self, port: u16) -> Result<Value, WorkspaceError> {
+        let (status, _, bytes) =
+            loopback_http_get("127.0.0.1", "127.0.0.1", port, "/json/version").await?;
+        if status >= 400 {
+            return Err(WorkspaceError::Io(format!(
+                "CDP /json/version 返回状态码 {status}"
+            )));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|err| WorkspaceError::Io(format!("解析 CDP 版本信息失败: {err}")))
+    }
+
+    pub(super) async fn proxy_owner_of(&self, target_id: &str) -> Option<String> {
+        self.tab_owners
+            .lock()
+            .await
+            .owner_of(target_id)
+            .map(str::to_owned)
+    }
+
+    pub(super) async fn proxy_register_target(&self, target_id: &str, owner_id: &str) {
+        self.tab_owners.lock().await.register(target_id, owner_id);
+    }
+
+    pub(super) async fn proxy_remove_target(&self, target_id: &str) {
+        let _ = self.tab_owners.lock().await.remove(target_id);
+    }
+
+    pub(super) async fn proxy_claim_page(
+        &self,
+        target_id: &str,
+        opener_id: Option<&str>,
+        owner_id: &str,
+        creating: bool,
+    ) -> (bool, bool) {
+        self.tab_owners
+            .lock()
+            .await
+            .claim_proxy_page(target_id, opener_id, owner_id, creating)
+    }
+
+    /// 仅用于真机集成测试：绑定指定隔离 Chrome 端口，避免触碰宿主机正在使用的 9222 浏览器。
+    #[cfg(test)]
+    pub(super) async fn attach_managed_for_test(&self, browser: ManagedBrowser) {
+        self.last_port.store(browser.port, Ordering::Relaxed);
+        *self.browser.lock().await = Some(browser);
     }
 
     /// 根会话归档时关闭其名下全部标签页（子会话归档不调用此方法，避免影响父会话共享标签）。

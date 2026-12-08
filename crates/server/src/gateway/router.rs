@@ -489,6 +489,12 @@ pub(crate) async fn dispatch(
             if let Err(error) = state.store.save_external_mcp(&normalized).await {
                 return fail(error);
             }
+            if normalized.name.eq_ignore_ascii_case("browser") {
+                let managed = normalized.args.first().map(String::as_str) == Some("browser-mcp");
+                state
+                    .managed_browser_mcp
+                    .store(managed, std::sync::atomic::Ordering::Relaxed);
+            }
             state.sessions.mark_all_mcp_dirty().await;
             notify_hub(state, HubScope::Mcps).await;
             match state.store.list_external_mcps().await {
@@ -507,6 +513,11 @@ pub(crate) async fn dispatch(
                     ));
                 }
                 Err(error) => return fail(error),
+            }
+            if trimmed.eq_ignore_ascii_case("browser") {
+                state
+                    .managed_browser_mcp
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
             }
             state.sessions.mark_all_mcp_dirty().await;
             notify_hub(state, HubScope::Mcps).await;

@@ -160,6 +160,36 @@ pub(super) async fn ensure_detached_browser_on_port(
     )))
 }
 
+/// 仅用于真机集成测试：在随机空闲端口拉起独立隔离 Chrome（绝不触碰用户正在运行的 9222 浏览器）。
+#[cfg(test)]
+pub(super) async fn launch_isolated_test_browser(
+    data_dir: &Path,
+) -> Result<ManagedBrowser, WorkspaceError> {
+    let bin =
+        find_chrome_binary().ok_or_else(|| WorkspaceError::NotFound("未找到 Chrome".into()))?;
+    let profile_dir = data_dir.join("test-profile");
+    tokio::fs::create_dir_all(&profile_dir)
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    let listener =
+        TcpListener::bind(("127.0.0.1", 0)).map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?
+        .port();
+    drop(listener);
+    let mut child = spawn_chrome_on_port(&bin, &profile_dir, port, true)?;
+    let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(name) = probe_cdp_port(port).await {
+            return Ok(ManagedBrowser { port, name, child });
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let _ = child.start_kill();
+    Err(WorkspaceError::Io("隔离测试 Chrome 启动超时".into()))
+}
+
 fn spawn_chrome_on_port(
     bin: &Path,
     profile_dir: &Path,
