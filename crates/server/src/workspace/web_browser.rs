@@ -234,3 +234,65 @@ fn find_chrome_binary() -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::web::WebPreviewManager;
+    use mesh_protocol::Event;
+    use tokio::sync::broadcast;
+
+    #[tokio::test]
+    #[ignore = "需要本机安装 Chrome，用于真机冒烟验证"]
+    async fn real_chrome_ensure_attach_receives_frame_and_shuts_down() {
+        let dir = std::env::temp_dir().join(format!("mesh-chrome-smoke-{}", uuid::Uuid::new_v4()));
+        let (tx, mut rx) = broadcast::channel(32);
+        let mgr = WebPreviewManager::new(dir.clone(), tx);
+
+        let t0 = std::time::Instant::now();
+        let info = mgr.ensure_browser().await.expect("ensure_browser");
+        eprintln!(
+            "[smoke] ensure_browser OK in {:?}: {} on port {}, {} target(s)",
+            t0.elapsed(),
+            info.browser_name,
+            info.port,
+            info.targets.len()
+        );
+        let first = info.targets.first().expect("at least one tab");
+        mgr.cdp_attach("s1", "t1", &first.ws_url, 1280, 800)
+            .await
+            .expect("cdp_attach");
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let env = rx.recv().await.expect("event");
+                if let Event::WebScreencastFrame {
+                    image_base64,
+                    width,
+                    height,
+                    ..
+                } = env.event
+                {
+                    return (image_base64.len(), width, height);
+                }
+            }
+        })
+        .await
+        .expect("must receive first JPEG frame within 5s");
+        eprintln!(
+            "[smoke] received JPEG frame in {:?}: {} base64 bytes ({}x{})",
+            t0.elapsed(),
+            frame.0,
+            frame.1,
+            frame.2
+        );
+        assert!(frame.0 > 100);
+
+        let created = mgr.cdp_new_tab(info.port, None).await.expect("new tab");
+        mgr.cdp_close_tab(info.port, &created.id)
+            .await
+            .expect("close tab");
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

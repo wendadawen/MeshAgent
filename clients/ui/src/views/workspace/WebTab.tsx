@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { reportError } from "../../state/errors";
+import { errorLine, reportError } from "../../state/errors";
 import { loadExternalMcps, saveExternalMcp } from "../../state/hubActions";
 import { toast, useMesh } from "../../state/store";
 import type { CdpTargetInfo, Session, WebBrowserInfo } from "../../state/types";
@@ -83,16 +83,18 @@ export function WebTab(props: { session: Session }) {
       if (info.targets[0]) {
         void connectTarget(info.targets[0]);
       }
-      if (isAdmin) void loadExternalMcps();
     } catch (err) {
       if (mountedRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setBootError(msg);
+        setBootError(errorLine(err));
       }
     } finally {
       if (mountedRef.current) setBooting(false);
     }
-  }, [connectTarget, isAdmin]);
+  }, [connectTarget]);
+
+  useEffect(() => {
+    if (isAdmin && browser) void loadExternalMcps();
+  }, [isAdmin, browser]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -306,7 +308,7 @@ export function WebTab(props: { session: Session }) {
   };
 
   if (booting && !browser) {
-    return <div className={styles.empty}>正在连接宿主机浏览器…</div>;
+    return <div className={styles.empty}>正在启动浏览器…</div>;
   }
 
   if (bootError && !browser) {
@@ -357,7 +359,7 @@ export function WebTab(props: { session: Session }) {
       <div className={styles.navBar}>
         <IconButton
           title="后退"
-          disabled={!attachedTabRef.current}
+          disabled={!activeTargetId}
           onClick={() =>
             attachedTabRef.current &&
             void navigateCdp(attachedTabRef.current, { kind: "back" }).catch(reportError)
@@ -367,7 +369,7 @@ export function WebTab(props: { session: Session }) {
         </IconButton>
         <IconButton
           title="前进"
-          disabled={!attachedTabRef.current}
+          disabled={!activeTargetId}
           onClick={() =>
             attachedTabRef.current &&
             void navigateCdp(attachedTabRef.current, { kind: "forward" }).catch(reportError)
@@ -377,7 +379,7 @@ export function WebTab(props: { session: Session }) {
         </IconButton>
         <IconButton
           title="刷新"
-          disabled={!attachedTabRef.current}
+          disabled={!activeTargetId}
           onClick={() =>
             attachedTabRef.current &&
             void navigateCdp(attachedTabRef.current, { kind: "reload" }).catch(reportError)

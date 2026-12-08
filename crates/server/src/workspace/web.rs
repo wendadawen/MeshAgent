@@ -311,6 +311,7 @@ async fn run_cdp_loop<S>(
         )
     };
 
+    let init_shot_id = next_id + 2;
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
         send_cmd(
@@ -324,8 +325,14 @@ async fn run_cdp_loop<S>(
                 "everyNthFrame": 1
             }),
         ),
+        // 静态页或 about:blank 刚附着时 screencast 不会立即出帧，补发一次首帧截图确保秒开显示。
+        send_cmd(
+            init_shot_id,
+            "Page.captureScreenshot",
+            json!({ "format": "jpeg", "quality": 65 }),
+        ),
     ];
-    next_id += 2;
+    next_id += 3;
     for msg in init_msgs {
         if !send_ws_timed(&mut sink, msg).await {
             return;
@@ -388,9 +395,35 @@ async fn run_cdp_loop<S>(
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                if val.get("id").and_then(Value::as_u64) == Some(init_shot_id) {
+                    if let Some(data) = val.pointer("/result/data").and_then(Value::as_str)
+                        && data.len() <= MAX_CDP_FRAME_BYTES
+                    {
+                        let _ = ephemeral_tx.send(EventEnvelope {
+                            seq: 0,
+                            ts: Utc::now().timestamp_millis(),
+                            session_id: Some(session_id.clone()),
+                            event: Event::WebScreencastFrame {
+                                tab_id: tab_id.clone(),
+                                target_url: cur_url.clone(),
+                                title: cur_title.clone(),
+                                image_base64: data.to_owned(),
+                                width: max_width,
+                                height: max_height,
+                            },
+                        });
+                    }
+                    continue;
+                }
                 let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                 if method == "Page.frameNavigated" {
-                    if let Some(u) = val.pointer("/params/frame/url").and_then(Value::as_str) {
+                    let is_subframe = val
+                        .pointer("/params/frame/parentId")
+                        .and_then(Value::as_str)
+                        .is_some();
+                    if !is_subframe
+                        && let Some(u) = val.pointer("/params/frame/url").and_then(Value::as_str)
+                    {
                         cur_url = u.to_owned();
                     }
                     continue;

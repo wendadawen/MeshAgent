@@ -111,7 +111,7 @@ fn collect_tree(agent_pid: Option<u32>, terminal_pids: &[u32]) -> Vec<SessionPro
 #[cfg(unix)]
 fn snapshot_os_processes() -> Vec<RawProc> {
     let Ok(output) = std::process::Command::new("ps")
-        .args(["-eo", "pid=,ppid=,%cpu=,rss=,etime=,command="])
+        .args(["-ww", "-eo", "pid=,ppid=,%cpu=,rss=,etime=,command="])
         .output()
     else {
         return Vec::new();
