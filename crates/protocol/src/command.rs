@@ -14,9 +14,9 @@ use crate::model::{
     SessionRoster, SessionStats,
 };
 use crate::workspace::{
-    CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
-    GitCommitInfo, GitStatusFile, SessionProcessEntry, SessionUsageRank, TerminalInfo,
-    WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    BgTaskInfo, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry, SessionUsageRank,
+    TerminalInfo, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -285,6 +285,12 @@ pub enum Command {
     SessionProcessTree { session_id: String },
     /// 优雅终止当前会话进程树中的指定派生子进程（仅管理员可用，禁止终止根进程）。
     KillSessionProcess { session_id: String, pid: u32 },
+    /// 列出当前会话的 Hub 托管后台任务与定时唤醒（运行中与最近完成）。
+    BgTaskList { session_id: String },
+    /// 读取指定托管后台任务的尾部输出日志。
+    BgTaskLog { session_id: String, task_id: String },
+    /// 停止运行中的托管后台任务或取消待触发定时器（仅管理员可用）。
+    BgTaskStop { session_id: String, task_id: String },
     /// 读取 Hub 服务日志尾部内容（仅管理员可调用，桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
     /// 确保 Hub 宿主机真实浏览器已就绪（自动发现本机 CDP 调试浏览器或按需拉起本机 Chrome）。
@@ -443,6 +449,14 @@ pub enum Reply {
     },
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
+    },
+    BgTasks {
+        tasks: Vec<BgTaskInfo>,
+    },
+    BgTaskLog {
+        task_id: String,
+        log: String,
+        truncated: bool,
     },
     ServerLog {
         path: String,

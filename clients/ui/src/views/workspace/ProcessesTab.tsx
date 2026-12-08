@@ -1,4 +1,4 @@
-// 工作区「进程」标签页：实时观测当前会话 Agent CLI 及终端派生的真实 OS 子进程树，管理员可安全终止非根子进程。
+// 工作区「进程」标签页：统一展示 Hub 托管后台任务/定时器与会话真实 OS 进程树，支持日志查看与安全停止。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
@@ -6,13 +6,51 @@ import { Button, IconButton, Tag } from "../../components/controls";
 import { reportError } from "../../state/errors";
 import { memorySize } from "../../state/format";
 import { useMesh } from "../../state/store";
-import type { Session, SessionProcessEntry } from "../../state/types";
-import { killSessionProcess, listSessionProcessTree } from "../../state/workspace";
+import type { BgTaskInfo, Session, SessionProcessEntry } from "../../state/types";
+import {
+  killSessionProcess,
+  listBgTasks,
+  listSessionProcessTree,
+  onWorkspaceEvent,
+  readBgTaskLog,
+  stopBgTask,
+} from "../../state/workspace";
 import { useConfirmAction } from "../hooks";
 import styles from "./ProcessesTab.module.css";
 
 function cpuText(tenths: number): string {
   return `${(tenths / 10).toFixed(1)}%`;
+}
+
+function formatDurationMs(ms: number): string {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins < 60) return `${mins}m ${String(rem).padStart(2, "0")}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${String(mins % 60).padStart(2, "0")}m`;
+}
+
+function bgStatusMeta(task: BgTaskInfo): { label: string; cls: string | undefined } {
+  if (task.status === "running") {
+    return task.kind === "timer"
+      ? { label: "定时中", cls: styles.badgeTimer }
+      : { label: "运行中", cls: styles.badgeRunning };
+  }
+  if (task.status === "completed") return { label: "已完成", cls: styles.badgeDone };
+  if (task.status === "failed") return { label: "失败", cls: styles.badgeFailed };
+  return { label: "已停止", cls: styles.badgeStopped };
+}
+
+function bgTimingText(task: BgTaskInfo, now: number): string {
+  if (task.status === "running" && task.kind === "timer" && task.fire_at !== null) {
+    const left = task.fire_at - now;
+    return left > 0 ? `剩余 ${formatDurationMs(left)}` : "即将唤醒";
+  }
+  const end = task.finished_at ?? now;
+  const elapsed = formatDurationMs(end - task.started_at);
+  return task.status === "running" ? `已运行 ${elapsed}` : `耗时 ${elapsed}`;
 }
 
 /** 从完整命令行提取易读短进程名（兼容 macOS 含空格 `.app` 路径）。 */
@@ -63,11 +101,21 @@ export function ProcessesTab(props: { session: Session }) {
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const connected = useMesh((s) => s.connection.state === "connected");
   const [list, setList] = useState<SessionProcessEntry[]>([]);
+  const [bgTasks, setBgTasks] = useState<BgTaskInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [killingPid, setKillingPid] = useState<number | null>(null);
+  const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
+  const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
+  const [logText, setLogText] = useState<string>("");
+  const [logTruncated, setLogTruncated] = useState(false);
+  const [logLoading, setLogLoading] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const killConfirm = useConfirmAction();
   const mountedRef = useRef(true);
   const reqRef = useRef(0);
+  const expandedRef = useRef<string | null>(null);
+
+  expandedRef.current = expandedLogId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -76,23 +124,83 @@ export function ProcessesTab(props: { session: Session }) {
     };
   }, []);
 
+  const loadLog = useCallback(
+    async (taskId: string) => {
+      if (!connected) return;
+      setLogLoading(true);
+      try {
+        const res = await readBgTaskLog(session.id, taskId);
+        if (mountedRef.current && expandedRef.current === taskId) {
+          setLogText(res.log);
+          setLogTruncated(res.truncated);
+        }
+      } catch (err) {
+        if (mountedRef.current) reportError(err);
+      } finally {
+        if (mountedRef.current) setLogLoading(false);
+      }
+    },
+    [session.id, connected],
+  );
+
+  const refreshBgOnly = useCallback(async () => {
+    if (!connected) return;
+    try {
+      const items = await listBgTasks(session.id);
+      if (mountedRef.current) {
+        setBgTasks(items);
+        if (expandedRef.current) void loadLog(expandedRef.current);
+      }
+    } catch (err) {
+      if (mountedRef.current) reportError(err);
+    }
+  }, [session.id, connected, loadLog]);
+
   const refresh = useCallback(async () => {
     if (!connected) return;
     const seq = (reqRef.current += 1);
     setLoading(true);
     try {
-      const items = await listSessionProcessTree(session.id);
-      if (mountedRef.current && reqRef.current === seq) setList(items);
+      const [procs, tasks] = await Promise.all([
+        listSessionProcessTree(session.id),
+        listBgTasks(session.id),
+      ]);
+      if (mountedRef.current && reqRef.current === seq) {
+        setList(procs);
+        setBgTasks(tasks);
+        if (expandedRef.current) void loadLog(expandedRef.current);
+      }
     } catch (err) {
       if (mountedRef.current && reqRef.current === seq) reportError(err);
     } finally {
       if (mountedRef.current && reqRef.current === seq) setLoading(false);
     }
-  }, [session.id, connected]);
+  }, [session.id, connected, loadLog]);
 
   useEffect(() => {
+    setExpandedLogId(null);
+    setLogText("");
+    setLogTruncated(false);
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!connected) return;
+    return onWorkspaceEvent((env) => {
+      if (env.session_id === session.id && env.event.type === "bg_tasks_changed") {
+        void refreshBgOnly();
+      }
+    });
+  }, [session.id, connected, refreshBgOnly]);
+
+  const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
+
+  useEffect(() => {
+    if (runningBgCount === 0) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [runningBgCount]);
 
   const handleKill = async (pid: number) => {
     setKillingPid(pid);
@@ -106,61 +214,172 @@ export function ProcessesTab(props: { session: Session }) {
     }
   };
 
+  const handleStopBg = async (taskId: string) => {
+    setStoppingTaskId(taskId);
+    try {
+      await stopBgTask(session.id, taskId);
+      await refresh();
+    } catch (err) {
+      reportError(err);
+    } finally {
+      if (mountedRef.current) setStoppingTaskId(null);
+    }
+  };
+
+  const toggleLog = (taskId: string) => {
+    if (expandedLogId === taskId) {
+      setExpandedLogId(null);
+      return;
+    }
+    setExpandedLogId(taskId);
+    setLogText("");
+    setLogTruncated(false);
+    void loadLog(taskId);
+  };
+
+  const summaryParts: string[] = [];
+  if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个后台任务`);
+  if (list.length > 0) summaryParts.push(`${list.length} 个进程`);
+  const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务与进程";
+
   return (
     <div className={styles.root}>
       <div className={styles.header}>
-        <span className={styles.summary}>
-          {list.length > 0 ? `${list.length} 个运行中进程` : "会话进程树"}
-        </span>
+        <span className={styles.summary}>{summaryText}</span>
         <IconButton title="刷新" disabled={loading || !connected} onClick={() => void refresh()}>
           <Icon name="refresh" size={14} />
         </IconButton>
       </div>
 
       <div className={styles.list}>
-        {loading && list.length === 0 ? (
-          <div className={styles.empty}>正在扫描…</div>
-        ) : list.length === 0 ? (
-          <div className={styles.empty}>暂无活跃进程</div>
-        ) : (
-          (() => {
-            const depths = processDepths(list);
-            return list.map((p) => {
-              const key = String(p.pid);
-              const armed = killConfirm.armed === key;
-              const depth = depths.get(p.pid) ?? 0;
-              const depthCls =
-                depth >= 2 ? styles.grandChildRow : depth === 1 ? styles.childRow : "";
+        {bgTasks.length > 0 ? (
+          <div className={styles.section}>
+            <div className={styles.sectionTitle}>托管后台任务（{bgTasks.length}）</div>
+            {bgTasks.map((task) => {
+              const badge = bgStatusMeta(task);
+              const stopKey = `bg:${task.id}`;
+              const armed = killConfirm.armed === stopKey;
+              const isOpen = expandedLogId === task.id;
+              const isRunning = task.status === "running";
+              const stopLabel = task.kind === "timer" ? "取消" : "停止";
               return (
-                <div key={p.pid} className={depthCls ? `${styles.row} ${depthCls}` : styles.row}>
+                <div key={task.id} className={styles.row}>
                   <div className={styles.rowTop}>
-                    <Tag accent={p.source === "agent"}>
-                      {p.source === "agent" ? "Agent" : "终端"}
-                    </Tag>
-                    <span className={styles.procName}>{shortProcessName(p.command)}</span>
-                    {!p.is_root && isAdmin ? (
-                      <Button
-                        size="xs"
-                        variant={armed ? "danger" : undefined}
-                        disabled={killingPid === p.pid}
-                        onClick={() => killConfirm.trigger(key, () => void handleKill(p.pid))}
-                      >
-                        {killingPid === p.pid ? "终止中…" : armed ? "确认终止" : "终止"}
-                      </Button>
-                    ) : null}
+                    <span className={[styles.badge, badge.cls].filter(Boolean).join(" ")}>
+                      {badge.label}
+                    </span>
+                    <span className={styles.procName} title={task.name}>
+                      {task.name}
+                    </span>
+                    <div className={styles.actions}>
+                      {task.kind === "command" ? (
+                        <Button size="xs" onClick={() => toggleLog(task.id)}>
+                          {isOpen ? "收起日志" : "日志"}
+                        </Button>
+                      ) : null}
+                      {isRunning && isAdmin ? (
+                        <Button
+                          size="xs"
+                          variant={armed ? "danger" : undefined}
+                          disabled={stoppingTaskId === task.id}
+                          onClick={() =>
+                            killConfirm.trigger(stopKey, () => void handleStopBg(task.id))
+                          }
+                        >
+                          {stoppingTaskId === task.id
+                            ? "处理中…"
+                            : armed
+                              ? `确认${stopLabel}`
+                              : stopLabel}
+                        </Button>
+                      ) : null}
+                    </div>
                   </div>
                   <div className={styles.statsRow}>
-                    <span className={styles.pid}>PID {p.pid}</span>
-                    <span className={styles.stat}>CPU {cpuText(p.cpu_percent_tenths)}</span>
-                    <span className={styles.stat}>{memorySize(p.memory_bytes)}</span>
-                    <span className={styles.stat}>{p.elapsed}</span>
+                    <span className={styles.pid}>{task.id}</span>
+                    {task.pid !== null ? <span className={styles.stat}>PID {task.pid}</span> : null}
+                    <span className={styles.stat}>{bgTimingText(task, now)}</span>
+                    {task.exit_code !== null ? (
+                      <span className={styles.stat}>退出码 {task.exit_code}</span>
+                    ) : null}
                   </div>
-                  <div className={styles.cmd}>{p.command}</div>
+                  <div className={styles.cmd}>{task.command}</div>
+                  {!isOpen && task.log_preview ? (
+                    <div className={styles.logPreview}>{task.log_preview}</div>
+                  ) : null}
+                  {isOpen ? (
+                    <div className={styles.logBox}>
+                      <div className={styles.logBar}>
+                        <span className={styles.logMeta}>
+                          {logLoading
+                            ? "读取日志中…"
+                            : logTruncated
+                              ? "尾部日志（已截断）"
+                              : "输出日志"}
+                        </span>
+                        <Button
+                          size="xs"
+                          disabled={logLoading}
+                          onClick={() => void loadLog(task.id)}
+                        >
+                          刷新
+                        </Button>
+                      </div>
+                      <pre className={styles.logPre}>{logText || "（暂无输出）"}</pre>
+                    </div>
+                  ) : null}
                 </div>
               );
-            });
-          })()
-        )}
+            })}
+          </div>
+        ) : null}
+
+        <div className={styles.section}>
+          {bgTasks.length > 0 ? <div className={styles.sectionTitle}>会话进程树</div> : null}
+          {loading && list.length === 0 ? (
+            <div className={styles.empty}>正在扫描…</div>
+          ) : list.length === 0 ? (
+            <div className={styles.empty}>暂无活跃进程</div>
+          ) : (
+            (() => {
+              const depths = processDepths(list);
+              return list.map((p) => {
+                const key = String(p.pid);
+                const armed = killConfirm.armed === key;
+                const depth = depths.get(p.pid) ?? 0;
+                const depthCls =
+                  depth >= 2 ? styles.grandChildRow : depth === 1 ? styles.childRow : "";
+                return (
+                  <div key={p.pid} className={depthCls ? `${styles.row} ${depthCls}` : styles.row}>
+                    <div className={styles.rowTop}>
+                      <Tag accent={p.source === "agent"}>
+                        {p.source === "agent" ? "Agent" : "终端"}
+                      </Tag>
+                      <span className={styles.procName}>{shortProcessName(p.command)}</span>
+                      {!p.is_root && isAdmin ? (
+                        <Button
+                          size="xs"
+                          variant={armed ? "danger" : undefined}
+                          disabled={killingPid === p.pid}
+                          onClick={() => killConfirm.trigger(key, () => void handleKill(p.pid))}
+                        >
+                          {killingPid === p.pid ? "终止中…" : armed ? "确认终止" : "终止"}
+                        </Button>
+                      ) : null}
+                    </div>
+                    <div className={styles.statsRow}>
+                      <span className={styles.pid}>PID {p.pid}</span>
+                      <span className={styles.stat}>CPU {cpuText(p.cpu_percent_tenths)}</span>
+                      <span className={styles.stat}>{memorySize(p.memory_bytes)}</span>
+                      <span className={styles.stat}>{p.elapsed}</span>
+                    </div>
+                    <div className={styles.cmd}>{p.command}</div>
+                  </div>
+                );
+              });
+            })()
+          )}
+        </div>
       </div>
     </div>
   );

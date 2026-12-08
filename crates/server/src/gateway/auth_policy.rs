@@ -76,6 +76,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::TerminalResize { .. }
         | Command::TerminalClose { .. }
         | Command::KillSessionProcess { .. }
+        | Command::BgTaskStop { .. }
         | Command::ReadServerLog { .. }
         | Command::WebBrowserEnsure
         | Command::WebCdpTargets { .. }
@@ -127,6 +128,8 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::TerminalList { .. }
         | Command::TerminalSnapshot { .. }
         | Command::SessionProcessTree { .. }
+        | Command::BgTaskList { .. }
+        | Command::BgTaskLog { .. }
         | Command::SessionUsageRanking { .. } => LinkLevel::Write,
     }
 }

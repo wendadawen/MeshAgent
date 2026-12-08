@@ -67,6 +67,17 @@ describe("工作区套件、提问卡片与服务日志", () => {
     });
   });
 
+  it("ProcessesTab 展示托管后台任务、展开日志并支持两步确认停止", async () => {
+    const session = useMesh.getState().sessions[0]!;
+    const { findByText } = render(<ProcessesTab session={session} />);
+    await findByText("监控发布流水线");
+    fireEvent.click(await findByText("日志"));
+    await findByText(/正在监听 GitHub Actions 流水线/);
+    fireEvent.click(await findByText("停止"));
+    fireEvent.click(await findByText("确认停止"));
+    await findByText("已停止");
+  });
+
   it("WebTab 自动连接宿主机浏览器，默认隐藏输入键盘条并可按需展开", async () => {
     const session = useMesh.getState().sessions[0]!;
     const { findByText, getByTitle, queryByPlaceholderText, queryByText } = render(

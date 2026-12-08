@@ -21,6 +21,13 @@ async fn main() {
         }
         return;
     }
+    if raw_args.first().map(String::as_str) == Some("bg-mcp") {
+        if let Err(err) = run_bg_mcp_cli(&raw_args[1..]).await {
+            eprintln!("mesh-server bg-mcp 失败: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let mut bind_addr = "0.0.0.0:39771".to_owned();
     let mut data_dir = default_data_dir();
@@ -195,4 +202,36 @@ async fn run_browser_mcp_cli(raw: &[String]) -> Result<(), String> {
         }
     }
     mesh_server::run_browser_mcp(&data_dir).await
+}
+
+async fn run_bg_mcp_cli(raw: &[String]) -> Result<(), String> {
+    let mut addr = String::new();
+    let mut token_file = String::new();
+    let mut idx = 0;
+    while idx < raw.len() {
+        match raw[idx].as_str() {
+            "--addr" if idx + 1 < raw.len() => {
+                addr = raw[idx + 1].clone();
+                idx += 2;
+            }
+            "--token-file" if idx + 1 < raw.len() => {
+                token_file = raw[idx + 1].clone();
+                idx += 2;
+            }
+            _ => idx += 1,
+        }
+    }
+    let token = if !token_file.is_empty() {
+        tokio::fs::read_to_string(&token_file)
+            .await
+            .map_err(|err| format!("读取后台任务令牌文件失败: {err}"))?
+            .trim()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    if addr.is_empty() || token.is_empty() {
+        return Err("缺少 --addr 或 --token-file 凭据".into());
+    }
+    mesh_server::run_bg_mcp(&addr, &token).await
 }

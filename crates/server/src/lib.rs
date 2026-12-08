@@ -26,7 +26,9 @@ use crate::gateway::GatewayConfig;
 use crate::sessions::SessionManager;
 use crate::storage::{SqliteStore, Store};
 use crate::team::TeamCoordinator;
-use crate::workspace::{LocalFileSystem, LocalGitOps};
+use crate::workspace::{
+    BackgroundTaskManager, BgMcpServer, LocalFileSystem, LocalGitOps, is_safe_bg_tool,
+};
 
 /// 服务端启动与运行错误。
 #[derive(Debug, Error)]
@@ -60,6 +62,7 @@ pub struct ServerHandle {
     pub info: ServerInfo,
     stop_request: Arc<Notify>,
     team_stop: Option<Arc<Notify>>,
+    bg_stop: Option<Arc<Notify>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
     discovery_path: Option<PathBuf>,
@@ -77,6 +80,9 @@ impl ServerHandle {
         if let Some(stop) = self.team_stop.take() {
             stop.notify_waiters();
         }
+        if let Some(stop) = self.bg_stop.take() {
+            stop.notify_waiters();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -88,6 +94,9 @@ impl ServerHandle {
     /// 异步等待监听关闭与全部常驻 Agent 子进程优雅回收（最多 4 秒）。
     pub async fn shutdown_async(mut self) {
         if let Some(stop) = self.team_stop.take() {
+            stop.notify_waiters();
+        }
+        if let Some(stop) = self.bg_stop.take() {
             stop.notify_waiters();
         }
         if let Some(tx) = self.shutdown_tx.take() {
@@ -134,11 +143,74 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         config.data_dir.clone(),
     )
     .await?;
+    let (ephemeral_tx, _) = tokio::sync::broadcast::channel(512);
+    let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone());
+    let sessions_for_wake = Arc::clone(&sessions);
+    bg_tasks.set_wake_callback(Arc::new(move |notice| {
+        let s = Arc::clone(&sessions_for_wake);
+        tokio::spawn(async move {
+            let _ = s
+                .send_system_message(&notice.session_id, notice.message)
+                .await;
+        });
+    }));
+    let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), config.data_dir.clone())
+        .await
+        .map_err(ServerError::Runtime)?;
+
+    // 会话归档时自动取消其尚未完成的托管后台任务与定时器。
+    {
+        let mut rx = sessions.subscribe();
+        let bg_for_archive = Arc::clone(&bg_tasks);
+        let stop_bg = bg_tasks.shutdown_handle();
+        tokio::spawn(async move {
+            loop {
+                let next = tokio::select! {
+                    _ = stop_bg.notified() => break,
+                    ev = rx.recv() => ev,
+                };
+                if let Ok(env) = next
+                    && let mesh_protocol::Event::SessionUpdated { session } = env.event
+                    && session.archived
+                {
+                    bg_for_archive.stop_for_session(&session.id).await;
+                }
+            }
+        });
+    }
+
+    let team_mcp_provider = team.extra_mcp_provider();
+    let bg_for_mcp = Arc::clone(&bg_mcp);
+    let data_dir_for_mcp = config.data_dir.clone();
+    let enable_mock = config.enable_mock_provider;
     sessions
-        .set_extra_mcp_provider(team.extra_mcp_provider())
+        .set_extra_mcp_provider(Arc::new(move |session| {
+            let mut list = team_mcp_provider(session);
+            if !enable_mock {
+                let cwd = session
+                    .cwd
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
+                        data_dir_for_mcp
+                            .join("sessions")
+                            .join(owner_id)
+                            .join("workspace")
+                    });
+                if let Some(bg_server) = bg_for_mcp.mcp_for_session(&session.id, cwd) {
+                    list.push(bg_server);
+                }
+            }
+            list
+        }))
         .await;
+    let team_auto = team.auto_approve_tool_checker();
     sessions
-        .set_auto_approve_tool(team.auto_approve_tool_checker())
+        .set_auto_approve_tool(Arc::new(move |session, name| {
+            team_auto(session, name) || is_safe_bg_tool(name)
+        }))
         .await;
 
     let mut handle = gateway::serve(
@@ -152,15 +224,23 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         git,
         providers,
         sessions,
+        ephemeral_tx,
+        Arc::clone(&bg_tasks),
     )
     .await?;
     handle.team_stop = Some(team.shutdown_handle());
+    handle.bg_stop = Some(bg_mcp.shutdown_handle());
     Ok(handle)
 }
 
 /// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。
 pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
     team::mcp_bridge::run_mcp_bridge(addr, token).await
+}
+
+/// 供 `mesh-server bg-mcp` 子命令调用的统一入口：向 4 家 Agent 暴露 `mesh_bg` 后台托管与定时唤醒能力。
+pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
+    workspace::run_bg_mcp(addr, token).await
 }
 
 /// 供 `mesh-server browser-mcp` 子命令调用的统一入口：对外暴露标准 `@playwright/mcp`，按需拉起宿主机共享 Chrome。

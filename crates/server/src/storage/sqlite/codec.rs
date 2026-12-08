@@ -131,6 +131,7 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::TerminalOutput { .. } => "terminal_output",
         Event::TerminalExited { .. } => "terminal_exited",
         Event::WebScreencastFrame { .. } => "web_screencast_frame",
+        Event::BgTasksChanged => "bg_tasks_changed",
     }
 }
 

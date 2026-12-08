@@ -8,7 +8,12 @@ const listeners = new Set<WorkspaceEventListener>();
 
 export function isEphemeralWorkspaceEvent(env: EventEnvelope): boolean {
   const t = env.event.type;
-  return t === "terminal_output" || t === "terminal_exited" || t === "web_screencast_frame";
+  return (
+    t === "terminal_output" ||
+    t === "terminal_exited" ||
+    t === "web_screencast_frame" ||
+    t === "bg_tasks_changed"
+  );
 }
 
 export function emitWorkspaceEvent(env: EventEnvelope) {

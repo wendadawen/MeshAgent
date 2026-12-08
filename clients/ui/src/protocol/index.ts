@@ -2,6 +2,9 @@
 export type { ApprovalDecision } from "./generated/ApprovalDecision";
 export type { ApprovalRequest } from "./generated/ApprovalRequest";
 export type { AutoCompactSpec } from "./generated/AutoCompactSpec";
+export type { BgTaskInfo } from "./generated/BgTaskInfo";
+export type { BgTaskKind } from "./generated/BgTaskKind";
+export type { BgTaskStatus } from "./generated/BgTaskStatus";
 export type { ClientFrame } from "./generated/ClientFrame";
 export type { Command } from "./generated/Command";
 export type { ContextResetKind } from "./generated/ContextResetKind";

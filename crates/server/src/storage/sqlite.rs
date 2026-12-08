@@ -304,6 +304,7 @@ impl Store for SqliteStore {
             Event::TerminalOutput { .. }
                 | Event::TerminalExited { .. }
                 | Event::WebScreencastFrame { .. }
+                | Event::BgTasksChanged
         ) {
             return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
         }

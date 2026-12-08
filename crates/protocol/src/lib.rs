@@ -25,9 +25,10 @@ pub use model::{
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
-    CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
-    GitCommitInfo, GitFileChange, GitStatusFile, SessionProcessEntry, SessionUsageRank,
-    TerminalInfo, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch,
+    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
+    SessionProcessEntry, SessionUsageRank, TerminalInfo, WebBrowserInfo, WebCdpInputEvent,
+    WebCdpNavAction,
 };
 
 #[cfg(test)]
@@ -36,16 +37,17 @@ mod ts_export {
     use ts_rs::TS;
 
     use crate::{
-        ApprovalDecision, ApprovalRequest, AutoCompactSpec, CdpTargetInfo, ClientFrame, Command,
-        ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
-        Event, EventEnvelope, ExternalMcpServer, FileContent, FileEntry, FileSearchMatch,
-        GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile, HubScope,
-        HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PairingPayload,
-        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
-        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, QuotaWindow, Reply, RosterRow,
-        RpcResult, ServerFrame, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
-        SessionRoster, SessionStats, SessionStatus, SessionUsageRank, TerminalInfo, TurnKind,
-        TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+        ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
+        CdpTargetInfo, ClientFrame, Command, ContextResetKind, ContextSample, DecisionActor,
+        DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope, ExternalMcpServer,
+        FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo,
+        GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel,
+        ModelInfo, PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
+        QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource,
+        QuotaWindow, Reply, RosterRow, RpcResult, ServerFrame, ServerInfo, Session,
+        SessionProcessEntry, SessionProcessInfo, SessionRoster, SessionStats, SessionStatus,
+        SessionUsageRank, TerminalInfo, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent,
+        WebCdpNavAction,
     };
 
     #[test]
@@ -93,6 +95,9 @@ mod ts_export {
             RpcResult::export_all_to(&out_dir),
             Command::export_all_to(&out_dir),
             Reply::export_all_to(&out_dir),
+            BgTaskKind::export_all_to(&out_dir),
+            BgTaskStatus::export_all_to(&out_dir),
+            BgTaskInfo::export_all_to(&out_dir),
             EventEnvelope::export_all_to(&out_dir),
             HubScope::export_all_to(&out_dir),
             TurnKind::export_all_to(&out_dir),

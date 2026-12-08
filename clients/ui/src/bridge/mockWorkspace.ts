@@ -1,6 +1,7 @@
 // 浏览器模拟桥的工作区、日志与用量排行处理器（文件树、Git、PTY 终端、进程树、宿主机浏览器实况）。
 
 import type {
+  BgTaskInfo,
   CdpTargetInfo,
   Command,
   Event,
@@ -79,6 +80,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   ];
   let termSeq = 0;
   let tabSeq = 1;
+  const bgStopped = new Set<string>();
 
   function listDir(rel: string): FileEntry[] {
     const prefix = rel ? `${rel.replace(/^\/+|\/+$/g, "")}/` : "";
@@ -286,6 +288,36 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       }
       case "kill_session_process":
         procKilled.add(command.pid);
+        return { type: "ok" };
+      case "bg_task_list": {
+        const now = Date.now();
+        const tasks: BgTaskInfo[] = [
+          {
+            id: "bg-demo01",
+            name: "监控发布流水线",
+            kind: "command",
+            command: "gh run watch --exit-status",
+            status: bgStopped.has("bg-demo01") ? "stopped" : "running",
+            pid: 5120,
+            exit_code: null,
+            started_at: now - 45_000,
+            finished_at: bgStopped.has("bg-demo01") ? now : null,
+            fire_at: null,
+            log_preview: "✓ CI passed, waiting for Release macOS...",
+          },
+        ];
+        return { type: "bg_tasks", tasks };
+      }
+      case "bg_task_log":
+        return {
+          type: "bg_task_log",
+          task_id: command.task_id,
+          log: "正在监听 GitHub Actions 流水线...\n✓ CI passed\n⏳ Release build in progress...\n",
+          truncated: false,
+        };
+      case "bg_task_stop":
+        bgStopped.add(command.task_id);
+        deps.pushEphemeral(command.session_id, { type: "bg_tasks_changed" });
         return { type: "ok" };
       case "read_server_log":
         return {
