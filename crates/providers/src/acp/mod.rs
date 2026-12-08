@@ -5,6 +5,7 @@
 
 pub(crate) mod conn;
 pub(crate) mod map;
+pub(crate) mod models;
 pub(crate) mod session;
 
 use std::path::PathBuf;

@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
-    AcpModel, cancelled_outcome, map_mcp_servers, map_session_update_with_state,
-    parse_available_models, parse_permission_request, permission_outcome,
+    AcpModel, cancelled_outcome, find_exact_available_model, map_mcp_servers,
+    map_session_update_with_state, parse_available_models, parse_permission_request,
+    permission_outcome,
 };
 use crate::process::{redact_mcp_secrets, utf8_path};
 use crate::question::{parse_numbered_question_text, parse_structured_questions};
@@ -224,16 +225,53 @@ impl<A: AcpAdapter> AcpState<A> {
         if applied.as_deref() == Some(resolved.as_str()) {
             return Ok(());
         }
-        live.rpc
+        let set_res = live
+            .rpc
             .call(
                 "session/set_model",
                 json!({ "sessionId": live.session_id, "modelId": resolved }),
                 Some(CONTROL_TIMEOUT),
             )
-            .await
-            .map_err(|err| {
-                ProviderError::Process(format!("ACP 切换模型 `{resolved}` 失败: {err}"))
-            })?;
+            .await;
+        if let Err(err) = set_res {
+            let in_whitelist = live
+                .available_models
+                .iter()
+                .any(|m| m.id.eq_ignore_ascii_case(&resolved));
+            let fallback = (!in_whitelist)
+                .then(|| {
+                    find_exact_available_model(
+                        req_trimmed,
+                        effort.as_deref(),
+                        fast,
+                        thinking,
+                        &live.available_models,
+                    )
+                })
+                .flatten()
+                .filter(|exact| !exact.eq_ignore_ascii_case(&resolved));
+            if let Some(exact) = fallback {
+                warn!(
+                    requested = %resolved,
+                    fallback = %exact,
+                    "ACP 服务端拒绝参数重写模型，回退服务端声明原值: {err}"
+                );
+                live.rpc
+                    .call(
+                        "session/set_model",
+                        json!({ "sessionId": live.session_id, "modelId": exact }),
+                        Some(CONTROL_TIMEOUT),
+                    )
+                    .await
+                    .map_err(|retry_err| {
+                        ProviderError::Process(format!("ACP 切换模型 `{exact}` 失败: {retry_err}"))
+                    })?;
+            } else {
+                return Err(ProviderError::Process(format!(
+                    "ACP 切换模型 `{resolved}` 失败: {err}"
+                )));
+            }
+        }
         *applied = Some(resolved);
         Ok(())
     }

@@ -6,12 +6,9 @@ use serde_json::{Value, json};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::traits::{DriverEvent, TurnInput};
 
-/// ACP `session/new` / `session/load` 返回的可选模型条目。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AcpModel {
-    pub id: String,
-    pub name: String,
-}
+pub(crate) use crate::acp::models::{
+    AcpModel, default_resolve_model, find_exact_available_model, parse_available_models,
+};
 
 /// 解析后的 ACP 工具权限审批请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,185 +19,6 @@ pub(crate) struct ParsedPermission {
     pub allow_option_id: Option<String>,
     pub allow_is_always: bool,
     pub deny_option_id: Option<String>,
-}
-
-/// 从 `session/new` 或 `session/load` 的返回结果中提取可用模型清单。
-pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
-    let mut models = collect_model_entries(
-        result
-            .get("models")
-            .and_then(|v| v.get("availableModels"))
-            .and_then(Value::as_array),
-        &["modelId", "id"],
-    );
-    if !models.is_empty() {
-        return models;
-    }
-    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
-        return models;
-    };
-    for opt in options {
-        let is_model = opt.get("category").and_then(Value::as_str) == Some("model")
-            || opt.get("id").and_then(Value::as_str) == Some("model");
-        if is_model {
-            models.extend(collect_model_entries(
-                opt.get("options").and_then(Value::as_array),
-                &["value"],
-            ));
-        }
-    }
-    models
-}
-
-/// 将「模型族 + 推理强度 + 快速档 + 思考模式」映射到 ACP `availableModels` 中的真实 `modelId`。
-pub(crate) fn default_resolve_model(
-    requested: &str,
-    effort: Option<&str>,
-    fast: bool,
-    thinking: bool,
-    available: &[AcpModel],
-) -> Option<String> {
-    let req = requested.trim();
-    if req.is_empty() || available.is_empty() {
-        return None;
-    }
-    let req_lower = req.to_ascii_lowercase();
-    let effort_lower = effort
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(str::to_ascii_lowercase);
-
-    // 1) 优先匹配带思考/强度/快速后缀的精确组合（兼容 `-thinking-high` 与 `-high-thinking` 两种命名）。
-    let mut candidates = Vec::new();
-    if thinking {
-        if let Some(ref eff) = effort_lower {
-            if fast {
-                candidates.push(format!("{req_lower}-thinking-{eff}-fast"));
-                candidates.push(format!("{req_lower}-{eff}-thinking-fast"));
-            }
-            candidates.push(format!("{req_lower}-thinking-{eff}"));
-            candidates.push(format!("{req_lower}-{eff}-thinking"));
-        }
-        if fast {
-            candidates.push(format!("{req_lower}-thinking-fast"));
-        }
-        candidates.push(format!("{req_lower}-thinking"));
-    }
-    if let Some(ref eff) = effort_lower {
-        if fast {
-            candidates.push(format!("{req_lower}-{eff}-fast"));
-        }
-        candidates.push(format!("{req_lower}-{eff}"));
-    }
-    if fast {
-        candidates.push(format!("{req_lower}-fast"));
-    }
-    candidates.push(req_lower.clone());
-    for cand in &candidates {
-        if let Some(found) = available
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(cand) || m.name.eq_ignore_ascii_case(cand))
-        {
-            return Some(rewrite_bracket_params(
-                &found.id,
-                effort_lower.as_deref(),
-                fast,
-                thinking,
-            ));
-        }
-    }
-
-    // 2) 参数化模型 ID（如 Cursor ACP 的 `grok-4.7[context=256k,reasoning_effort=high,fast=true]`）：按基础名匹配并按键重写括号参数。
-    let base = strip_effort_suffix(&req_lower);
-    if let Some(found) = available.iter().find(|m| {
-        let stem = model_stem(&m.id);
-        stem == req_lower
-            || stem == base
-            || m.name.eq_ignore_ascii_case(&base)
-            || (req_lower == "auto" && stem.starts_with("auto"))
-    }) {
-        return Some(rewrite_bracket_params(
-            &found.id,
-            effort_lower.as_deref(),
-            fast,
-            thinking,
-        ));
-    }
-
-    // 3) 受控边界正向后缀匹配（禁止反向包含匹配，防止下线型号静默错路由到其他代际模型）。
-    let boundary_prefix = format!("{base}-");
-    available
-        .iter()
-        .find(|m| {
-            let stem = model_stem(&m.id);
-            stem == base || stem.starts_with(&boundary_prefix)
-        })
-        .map(|m| rewrite_bracket_params(&m.id, effort_lower.as_deref(), fast, thinking))
-}
-
-/// 按用户指定的 `effort`/`fast`/`thinking` 重写参数化模型 ID 中的 `[k=v,...]` 片段。
-fn rewrite_bracket_params(
-    template: &str,
-    effort: Option<&str>,
-    fast: bool,
-    thinking: bool,
-) -> String {
-    let Some(open) = template.find('[') else {
-        return template.to_owned();
-    };
-    let Some(close_rel) = template[open + 1..].find(']') else {
-        return template.to_owned();
-    };
-    let close = open + 1 + close_rel;
-    let inner = &template[open + 1..close];
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_effort = false;
-    let mut has_fast = false;
-    let mut has_thinking = false;
-    for raw in inner.split(',') {
-        let item = raw.trim();
-        if item.is_empty() {
-            continue;
-        }
-        if let Some((k, _)) = item.split_once('=') {
-            let key = k.trim();
-            if key == "reasoning_effort" || key == "effort" {
-                has_effort = true;
-                if let Some(eff) = effort {
-                    parts.push(format!("{key}={eff}"));
-                } else {
-                    parts.push(item.to_owned());
-                }
-                continue;
-            }
-            if key == "fast" {
-                has_fast = true;
-                parts.push(format!("fast={fast}"));
-                continue;
-            }
-            if key == "thinking" {
-                has_thinking = true;
-                parts.push(format!("thinking={thinking}"));
-                continue;
-            }
-        }
-        parts.push(item.to_owned());
-    }
-    if !has_effort && let Some(eff) = effort {
-        parts.push(format!("reasoning_effort={eff}"));
-    }
-    if !has_fast && fast {
-        parts.push("fast=true".into());
-    }
-    if !has_thinking && thinking {
-        parts.push("thinking=true".into());
-    }
-    format!(
-        "{}[{}]{}",
-        &template[..open],
-        parts.join(","),
-        &template[close + 1..]
-    )
 }
 
 /// 构造 ACP `session/prompt` 内容块（支持文本与图片附件）。
@@ -391,28 +209,6 @@ pub(crate) fn cancelled_outcome() -> Value {
     json!({ "outcome": { "outcome": "cancelled" } })
 }
 
-fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<AcpModel> {
-    items
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let id = id_keys
-                .iter()
-                .find_map(|key| item.get(*key).and_then(Value::as_str))
-                .filter(|id| !id.is_empty())?;
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-                .unwrap_or(id);
-            Some(AcpModel {
-                id: id.to_string(),
-                name: name.to_string(),
-            })
-        })
-        .collect()
-}
-
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     let call_id = update
         .get("toolCallId")
@@ -558,37 +354,6 @@ fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String>
             .and_then(|opt| opt.get("optionId").and_then(Value::as_str))
             .map(str::to_string)
     })
-}
-
-fn model_stem(model_id: &str) -> String {
-    model_id
-        .split('[')
-        .next()
-        .unwrap_or(model_id)
-        .trim()
-        .to_ascii_lowercase()
-}
-
-fn strip_effort_suffix(name: &str) -> String {
-    for suffix in [
-        "-extra-high",
-        "-minimal",
-        "-medium",
-        "-xhigh",
-        "-none",
-        "-high",
-        "-low",
-        "-fast",
-        "-max",
-        "-thinking",
-    ] {
-        if let Some(base) = name.strip_suffix(suffix)
-            && !base.is_empty()
-        {
-            return base.to_string();
-        }
-    }
-    name.to_string()
 }
 
 #[cfg(test)]

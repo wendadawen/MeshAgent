@@ -80,6 +80,9 @@ pub(crate) fn parse_model_list(result: &Value) -> Vec<ModelInfo> {
         else {
             continue;
         };
+        if id.to_ascii_lowercase().starts_with("gpt-image-") {
+            continue;
+        }
         let label = item
             .get("displayName")
             .and_then(Value::as_str)

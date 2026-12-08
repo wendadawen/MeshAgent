@@ -3,21 +3,26 @@
 mod models;
 mod quota;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ProviderInfo, ProviderKind};
+use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
+use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
+use crate::acp::map::{find_exact_available_model, parse_available_models};
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
-use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
+use crate::process::{find_binary, probe_cli_version, run_short, strip_noise, utf8_path};
+use crate::stdio::jsonrpc::JsonRpcClient;
+use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
     SessionLaunchSpec,
 };
 
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const CANDIDATES: &[&str] = &["agent", "cursor-agent"];
 
 /// Cursor 厂商驱动（内部委托给标准 ACP 常驻引擎）。
@@ -110,15 +115,23 @@ async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
             Vec::new(),
         );
     };
-    let version = probe_cli_version(&bin, PROBE_CMD_TIMEOUT).await;
-    let (found_models, raw_models) =
-        match run_short(&bin, &["models"], None, PROBE_CMD_TIMEOUT).await {
-            Ok(out) if out.success => (
-                models::parse_models_output(&out.stdout),
-                parse_raw_cursor_models(&out.stdout),
-            ),
-            _ => (Vec::new(), Vec::new()),
-        };
+    let (version, cli_out, acp_models) = tokio::join!(
+        probe_cli_version(&bin, PROBE_CMD_TIMEOUT),
+        run_short(&bin, &["models"], None, PROBE_CMD_TIMEOUT),
+        probe_cursor_acp_models(&bin),
+    );
+    let (cli_models, cli_raw) = match cli_out {
+        Ok(out) if out.success => (
+            models::parse_models_output(&out.stdout),
+            parse_raw_cursor_models(&out.stdout),
+        ),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let (found_models, raw_models) = if acp_models.is_empty() {
+        (cli_models, cli_raw)
+    } else {
+        (reconcile_acp_models(cli_models, &acp_models), acp_models)
+    };
     (
         ProviderInfo {
             kind: ProviderKind::Cursor,
@@ -132,6 +145,100 @@ async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
         },
         raw_models,
     )
+}
+
+/// 探测 `agent acp` 真实暴露的 `availableModels`（避免把仅支持交互 CLI 的模型暴露给 ACP 会话导致切模型必败）。
+async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
+    let cwd = std::env::temp_dir();
+    let Ok(cwd_text) = utf8_path(&cwd) else {
+        return Vec::new();
+    };
+    let args: Vec<String> = ["--sandbox", "disabled", "acp"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let Ok((channel, inbound)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
+        return Vec::new();
+    };
+    let (rpc, _rx) = JsonRpcClient::new(channel, inbound);
+    let result = tokio::time::timeout(ACP_PROBE_TIMEOUT, async {
+        rpc.call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {}
+            }),
+            Some(ACP_PROBE_TIMEOUT),
+        )
+        .await
+        .ok()?;
+        let session = rpc
+            .call(
+                "session/new",
+                json!({
+                    "cwd": cwd_text,
+                    "mcpServers": []
+                }),
+                Some(ACP_PROBE_TIMEOUT),
+            )
+            .await
+            .ok()?;
+        Some(parse_available_models(&session))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    rpc.shutdown().await;
+    result
+}
+
+/// 以 `agent acp` 真实暴露的模型列表为权威边界过滤 `agent models`，并补齐仅在 ACP 出现的新模型。
+fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> Vec<ModelInfo> {
+    let mut kept: Vec<ModelInfo> = cli_models
+        .into_iter()
+        .filter(|m| {
+            find_exact_available_model(
+                &m.id,
+                m.default_effort.as_deref(),
+                false,
+                m.default_thinking,
+                acp_models,
+            )
+            .is_some()
+        })
+        .collect();
+    for raw in acp_models {
+        let stem = raw
+            .id
+            .split('[')
+            .next()
+            .unwrap_or(&raw.id)
+            .trim()
+            .to_ascii_lowercase();
+        if stem.is_empty() {
+            continue;
+        }
+        let already = kept.iter().any(|m| {
+            let id_low = m.id.to_ascii_lowercase();
+            id_low == stem
+                || id_low.strip_prefix("cursor-") == Some(stem.as_str())
+                || (id_low == "auto" && stem.starts_with("auto"))
+        });
+        if !already {
+            kept.push(ModelInfo {
+                id: stem,
+                label: raw.name.clone(),
+                efforts: Vec::new(),
+                default_effort: None,
+                supports_fast: false,
+                supports_thinking: false,
+                default_thinking: false,
+                supports_image: true,
+            });
+        }
+    }
+    kept
 }
 
 fn parse_raw_cursor_models(raw: &str) -> Vec<AcpModel> {
@@ -149,4 +256,79 @@ fn parse_raw_cursor_models(raw: &str) -> Vec<AcpModel> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_acp_models_strips_unsupported_cli_models_and_keeps_aliases() {
+        let cli = models::parse_models_output(
+            "auto - Auto (default)\n\
+             claude-opus-5-5-high - Claude Opus 5.5 1M High\n\
+             grok-4.7-high - Grok 4.7 High\n\
+             cursor-grok-4.6-high - Grok 4.6\n",
+        );
+        let acp = vec![
+            AcpModel {
+                id: "auto-smart[optimize_for=balanced]".into(),
+                name: "Auto Balance".into(),
+            },
+            AcpModel {
+                id: "grok-4.7[context=256k,reasoning_effort=high,fast=true]".into(),
+                name: "grok-4.7".into(),
+            },
+            AcpModel {
+                id: "grok-4.6[effort=high,fast=true]".into(),
+                name: "grok-4.6".into(),
+            },
+            AcpModel {
+                id: "glm-5p3[reasoning=high]".into(),
+                name: "glm-5p3".into(),
+            },
+        ];
+        let out = reconcile_acp_models(cli, &acp);
+        let ids: Vec<&str> = out.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"grok-4.7"));
+        assert!(ids.contains(&"cursor-grok-4.6"));
+        assert!(ids.contains(&"auto"));
+        assert!(ids.contains(&"glm-5p3"));
+        assert!(!ids.contains(&"claude-opus-5-5"));
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本机已登录 Cursor CLI，用于真机探测冒烟"]
+    async fn real_cursor_probe_and_grok_switch_succeed() {
+        let driver = CursorDriver::new();
+        let info = driver.probe().await;
+        eprintln!(
+            "[smoke] Cursor probe: available={}, version={:?}, models={}, default={:?}",
+            info.available,
+            info.version,
+            info.models.len(),
+            info.default_model
+        );
+        assert!(info.available);
+        assert!(!info.models.iter().any(|m| m.id.starts_with("claude-")));
+        assert!(info.models.iter().any(|m| m.id == "grok-4.7"));
+
+        let spec = SessionLaunchSpec {
+            cwd: std::env::temp_dir(),
+            model: "grok-4.7".into(),
+            effort: Some("medium".into()),
+            fast: false,
+            thinking: false,
+            permission: mesh_protocol::PermissionMode::Auto,
+            external_id: None,
+            mcp_servers: Vec::new(),
+            auto_compact: None,
+        };
+        let (sess, _rx) = driver.open(spec).await.expect("open");
+        sess.warm_up().await.expect(
+            "warm_up with grok-4.7 medium/fast=false must fallback to whitelist and succeed",
+        );
+        sess.stop().await.expect("stop");
+        eprintln!("[smoke] Cursor grok-4.7 warm_up + whitelist fallback OK!");
+    }
 }
