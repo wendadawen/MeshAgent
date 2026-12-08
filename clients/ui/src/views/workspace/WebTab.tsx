@@ -22,6 +22,7 @@ import {
 } from "../../state/workspace";
 import {
   computeWebViewport,
+  dataUrlForFrame,
   isBlankBrowserUrl,
   mapStagePoint,
   SPECIAL_CDP_KEYS,
@@ -205,7 +206,7 @@ export function WebTab(props: { session: Session }) {
         env.event.type === "web_screencast_frame" &&
         env.event.tab_id === attachedTabRef.current
       ) {
-        setFrameSrc(`data:image/jpeg;base64,${env.event.image_base64}`);
+        setFrameSrc(dataUrlForFrame(env.event.image_base64));
         if (env.event.width > 0 && env.event.height > 0) {
           setFrameSize({ width: env.event.width, height: env.event.height });
         }

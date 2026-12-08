@@ -18,18 +18,18 @@ export function computeWebViewport(
   const fallbackH = typeof window !== "undefined" ? Math.max(480, window.innerHeight - 140) : 800;
   const rawW = rect && rect.width >= 200 ? rect.width : fallbackW;
   const rawH = rect && rect.height >= 200 ? rect.height : fallbackH;
+  const width = mode === "desktop" ? 1280 : Math.max(320, Math.min(1920, Math.round(rawW)));
+  const maxDpr = width < 640 ? 3 : 2;
   const dpr =
     typeof window !== "undefined"
-      ? Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 2)))
+      ? Math.min(maxDpr, Math.max(1, Math.round(window.devicePixelRatio || 2)))
       : 2;
 
   if (mode === "desktop") {
-    const width = 1280;
     const height = Math.round(Math.min(1400, Math.max(800, (width * rawH) / Math.max(320, rawW))));
     return { width, height, dpr, mobile: false };
   }
 
-  const width = Math.max(320, Math.min(1920, Math.round(rawW)));
   const height = Math.max(320, Math.min(1600, Math.round(rawH)));
   return { width, height, dpr, mobile: width < 640 };
 }
@@ -51,6 +51,15 @@ export const SPECIAL_CDP_KEYS = new Set([
 
 export function isBlankBrowserUrl(url: string): boolean {
   return !url || url === "about:blank" || url.startsWith("chrome://newtab");
+}
+
+export function dataUrlForFrame(base64: string): string {
+  const mime = base64.startsWith("iVBOR")
+    ? "image/png"
+    : base64.startsWith("UklGR")
+      ? "image/webp"
+      : "image/jpeg";
+  return `data:${mime};base64,${base64}`;
 }
 
 export function mapStagePoint(
