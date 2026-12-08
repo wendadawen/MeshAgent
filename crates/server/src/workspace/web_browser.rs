@@ -316,9 +316,14 @@ mod tests {
             info.targets.len()
         );
         let first = info.targets.first().expect("at least one tab");
-        mgr.cdp_attach("s1", "t1", &first.ws_url, 1280, 800)
-            .await
-            .expect("cdp_attach");
+        mgr.cdp_attach(
+            "s1",
+            "t1",
+            &first.ws_url,
+            crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false)),
+        )
+        .await
+        .expect("cdp_attach");
 
         let frame = tokio::time::timeout(Duration::from_secs(5), async {
             loop {

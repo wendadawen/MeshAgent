@@ -9,6 +9,7 @@ pub mod terminal;
 pub mod traits;
 pub mod web;
 mod web_browser;
+mod web_cdp;
 mod web_http;
 
 pub use files::LocalFileSystem;
@@ -18,3 +19,4 @@ pub use traits::{
     DirListing, FileSystem, GitGraphData, GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary,
 };
 pub use web::WebPreviewManager;
+pub use web_cdp::CdpViewport;

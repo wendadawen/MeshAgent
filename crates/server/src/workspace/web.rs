@@ -23,18 +23,23 @@ use crate::workspace::web_browser::{
     ManagedBrowser, cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser,
     probe_cdp_port,
 };
+use crate::workspace::web_cdp::{
+    CdpViewport, capture_screenshot_params, cdp_input_messages, device_metrics_params,
+    parse_cdp_target, screencast_params,
+};
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, loopback_http_get, normalize_loopback_ws_url, validate_cdp_navigate_url,
 };
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
-const MAX_CDP_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum CdpControl {
     Input(WebCdpInputEvent),
     Navigate(WebCdpNavAction),
+    Resize(CdpViewport),
     Detach,
 }
 
@@ -149,14 +154,13 @@ impl WebPreviewManager {
         Ok(list.iter().filter_map(parse_cdp_target).collect())
     }
 
-    /// 附着指定 CDP 页面并开启按需 JPEG screencast 推流（带代际防竞争清理与全局上限）。
+    /// 附着指定 CDP 页面并开启按需高清 screencast 推流（自动按客户端视口重排并带代际防竞争清理）。
     pub async fn cdp_attach(
         &self,
         session_id: &str,
         tab_id: &str,
         ws_url: &str,
-        max_width: u32,
-        max_height: u32,
+        viewport: CdpViewport,
     ) -> Result<(), WorkspaceError> {
         let safe_ws = normalize_loopback_ws_url(ws_url)?;
         self.cdp_detach(tab_id).await;
@@ -207,17 +211,31 @@ impl WebPreviewManager {
         let ephemeral_tx = self.ephemeral_tx.clone();
         let sid = session_id.to_owned();
         let tid = tab_id.to_owned();
-        let w = max_width.clamp(320, 1920);
-        let h = max_height.clamp(240, 1280);
 
         tokio::spawn(async move {
-            run_cdp_loop(ws_stream, ctrl_rx, ephemeral_tx, sid, tid.clone(), w, h).await;
+            run_cdp_loop(ws_stream, ctrl_rx, ephemeral_tx, sid, tid.clone(), viewport).await;
             let mut map = tabs.lock().await;
             if map.get(&tid).is_some_and(|h| h.generation == generation) {
                 map.remove(&tid);
             }
         });
         Ok(())
+    }
+
+    /// 动态调整已附着 CDP 页面的逻辑视口与缩放比（无需重新附着，静态页同步重绘）。
+    pub async fn cdp_resize(
+        &self,
+        tab_id: &str,
+        viewport: CdpViewport,
+    ) -> Result<(), WorkspaceError> {
+        let tx = {
+            let map = self.cdp_tabs.lock().await;
+            map.get(tab_id)
+                .map(|h| h.ctrl_tx.clone())
+                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
+        };
+        tx.try_send(CdpControl::Resize(viewport))
+            .map_err(|_| WorkspaceError::Io("CDP 视口队列繁忙或已断开".into()))
     }
 
     pub async fn cdp_detach(&self, tab_id: &str) {
@@ -296,8 +314,7 @@ async fn run_cdp_loop<S>(
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
     session_id: String,
     tab_id: String,
-    max_width: u32,
-    max_height: u32,
+    mut vp: CdpViewport,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -311,28 +328,23 @@ async fn run_cdp_loop<S>(
         )
     };
 
-    let init_shot_id = next_id + 2;
+    let mut pending_shot_id: Option<u64> = Some(next_id + 3);
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
         send_cmd(
             next_id + 1,
-            "Page.startScreencast",
-            json!({
-                "format": "jpeg",
-                "quality": 65,
-                "maxWidth": max_width,
-                "maxHeight": max_height,
-                "everyNthFrame": 1
-            }),
+            "Emulation.setDeviceMetricsOverride",
+            device_metrics_params(vp),
         ),
-        // 静态页或 about:blank 刚附着时 screencast 不会立即出帧，补发一次首帧截图确保秒开显示。
+        send_cmd(next_id + 2, "Page.startScreencast", screencast_params(vp)),
+        // 静态页或 about:blank 刚附着时 screencast 不会立即出帧，补发一次高清首帧截图确保秒开显示。
         send_cmd(
-            init_shot_id,
+            next_id + 3,
             "Page.captureScreenshot",
-            json!({ "format": "jpeg", "quality": 65 }),
+            capture_screenshot_params(),
         ),
     ];
-    next_id += 3;
+    next_id += 4;
     for msg in init_msgs {
         if !send_ws_timed(&mut sink, msg).await {
             return;
@@ -348,7 +360,27 @@ async fn run_cdp_loop<S>(
                 match ctrl {
                     None | Some(CdpControl::Detach) => {
                         let _ = send_ws_timed(&mut sink, send_cmd(next_id, "Page.stopScreencast", json!({}))).await;
+                        let _ = send_ws_timed(&mut sink, send_cmd(next_id + 1, "Emulation.clearDeviceMetricsOverride", json!({}))).await;
                         break;
+                    }
+                    Some(CdpControl::Resize(next_vp)) => {
+                        if next_vp == vp {
+                            continue;
+                        }
+                        vp = next_vp;
+                        let shot_id = next_id + 2;
+                        pending_shot_id = Some(shot_id);
+                        let resize_msgs = [
+                            send_cmd(next_id, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
+                            send_cmd(next_id + 1, "Page.startScreencast", screencast_params(vp)),
+                            send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_params()),
+                        ];
+                        next_id += 3;
+                        for msg in resize_msgs {
+                            if !send_ws_timed(&mut sink, msg).await {
+                                return;
+                            }
+                        }
                     }
                     Some(CdpControl::Input(ev)) => {
                         for (method, params) in cdp_input_messages(ev) {
@@ -395,7 +427,9 @@ async fn run_cdp_loop<S>(
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                if val.get("id").and_then(Value::as_u64) == Some(init_shot_id) {
+                if pending_shot_id.is_some()
+                    && val.get("id").and_then(Value::as_u64) == pending_shot_id
+                {
                     if let Some(data) = val.pointer("/result/data").and_then(Value::as_str)
                         && data.len() <= MAX_CDP_FRAME_BYTES
                     {
@@ -408,8 +442,8 @@ async fn run_cdp_loop<S>(
                                 target_url: cur_url.clone(),
                                 title: cur_title.clone(),
                                 image_base64: data.to_owned(),
-                                width: max_width,
-                                height: max_height,
+                                width: vp.width,
+                                height: vp.height,
                             },
                         });
                     }
@@ -444,11 +478,11 @@ async fn run_cdp_loop<S>(
                         let width = params
                             .pointer("/metadata/deviceWidth")
                             .and_then(Value::as_u64)
-                            .unwrap_or(max_width as u64) as u32;
+                            .unwrap_or(vp.width as u64) as u32;
                         let height = params
                             .pointer("/metadata/deviceHeight")
                             .and_then(Value::as_u64)
-                            .unwrap_or(max_height as u64) as u32;
+                            .unwrap_or(vp.height as u64) as u32;
                         if cur_title.is_empty() {
                             cur_title = cur_url.clone();
                         }
@@ -470,100 +504,4 @@ async fn run_cdp_loop<S>(
             }
         }
     }
-}
-
-fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
-    match ev {
-        WebCdpInputEvent::Click { x, y, button } => {
-            let btn = match button.as_str() {
-                "right" => "right",
-                "middle" => "middle",
-                _ => "left",
-            };
-            vec![
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": 1 }),
-                ),
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "clickCount": 1 }),
-                ),
-            ]
-        }
-        WebCdpInputEvent::Wheel {
-            x,
-            y,
-            delta_x,
-            delta_y,
-        } => vec![(
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
-        )],
-        WebCdpInputEvent::Key { key } => {
-            let (code, vk, text) = map_cdp_key(&key);
-            let mut down = json!({
-                "type": "keyDown",
-                "key": key,
-                "code": code,
-                "windowsVirtualKeyCode": vk,
-                "nativeVirtualKeyCode": vk,
-            });
-            if let Some(t) = text {
-                down["text"] = Value::String(t.to_owned());
-            }
-            vec![
-                ("Input.dispatchKeyEvent", down),
-                (
-                    "Input.dispatchKeyEvent",
-                    json!({
-                        "type": "keyUp",
-                        "key": key,
-                        "code": code,
-                        "windowsVirtualKeyCode": vk,
-                        "nativeVirtualKeyCode": vk,
-                    }),
-                ),
-            ]
-        }
-        WebCdpInputEvent::Text { text } => vec![("Input.insertText", json!({ "text": text }))],
-    }
-}
-
-fn map_cdp_key(key: &str) -> (&str, u32, Option<&str>) {
-    match key {
-        "Enter" => ("Enter", 13, Some("\r")),
-        "Backspace" => ("Backspace", 8, None),
-        "Tab" => ("Tab", 9, Some("\t")),
-        "Escape" => ("Escape", 27, None),
-        "ArrowUp" => ("ArrowUp", 38, None),
-        "ArrowDown" => ("ArrowDown", 40, None),
-        "ArrowLeft" => ("ArrowLeft", 37, None),
-        "ArrowRight" => ("ArrowRight", 39, None),
-        "Delete" => ("Delete", 46, None),
-        _ => (key, 0, None),
-    }
-}
-
-fn parse_cdp_target(item: &Value) -> Option<CdpTargetInfo> {
-    if item.get("type").and_then(Value::as_str).unwrap_or("") != "page" {
-        return None;
-    }
-    let id = item.get("id").and_then(Value::as_str)?;
-    let raw_ws = item.get("webSocketDebuggerUrl").and_then(Value::as_str)?;
-    let ws_url = normalize_loopback_ws_url(raw_ws).ok()?;
-    Some(CdpTargetInfo {
-        id: id.to_owned(),
-        title: item
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("新标签页")
-            .to_owned(),
-        url: item
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        ws_url,
-    })
 }
