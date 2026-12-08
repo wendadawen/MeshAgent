@@ -28,7 +28,9 @@ use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
 use crate::storage::Store;
-use crate::workspace::{FileSystem, GitOps, TerminalManager, WebPreviewManager};
+use crate::workspace::{
+    BackgroundTaskManager, FileSystem, GitOps, TerminalManager, WebPreviewManager,
+};
 use crate::{ServerError, ServerHandle};
 
 /// 网关启动配置。
@@ -92,6 +94,7 @@ pub(crate) struct AppState {
     pub git: Arc<dyn GitOps>,
     pub terminals: TerminalManager,
     pub web_preview: WebPreviewManager,
+    pub bg_tasks: Arc<BackgroundTaskManager>,
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
     pub providers: Arc<ProviderRegistry>,
     pub auth: Arc<AuthService>,
@@ -181,6 +184,7 @@ pub(crate) fn remove_discovery_if_owned(path: &Path, pid: u32) {
 }
 
 /// 绑定监听、原子写入服务发现文件，并在后台同时接受局域网与动态 WSS 中继连接。
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     config: GatewayConfig,
     store: Arc<dyn Store>,
@@ -188,6 +192,8 @@ pub async fn serve(
     git: Arc<dyn GitOps>,
     providers: Arc<ProviderRegistry>,
     sessions: Arc<SessionManager>,
+    ephemeral_tx: broadcast::Sender<EventEnvelope>,
+    bg_tasks: Arc<BackgroundTaskManager>,
 ) -> Result<ServerHandle, ServerError> {
     let GatewayConfig {
         bind_addr,
@@ -281,7 +287,6 @@ pub async fn serve(
     let (done_tx, done_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_request = Arc::new(Notify::new());
-    let (ephemeral_tx, _) = broadcast::channel(512);
     let terminals = TerminalManager::new(ephemeral_tx.clone());
     let web_preview = WebPreviewManager::new(data_dir.clone(), ephemeral_tx.clone());
     let state = Arc::new(AppState {
@@ -290,6 +295,7 @@ pub async fn serve(
         git,
         terminals,
         web_preview,
+        bg_tasks,
         ephemeral_tx,
         providers,
         auth: Arc::new(auth),
@@ -335,6 +341,7 @@ pub async fn serve(
         info,
         stop_request,
         team_stop: None,
+        bg_stop: None,
         shutdown_tx: Some(shutdown_tx),
         done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),

@@ -49,10 +49,11 @@ async fn session_root_dir(
     Ok(dir)
 }
 
-/// 统一释放指定会话关联的终端与 CDP 投屏资源。
+/// 统一释放指定会话关联的终端、CDP 投屏与托管后台任务资源。
 pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str) {
     state.terminals.close_for_session(session_id);
     state.web_preview.detach_for_session(session_id).await;
+    state.bg_tasks.stop_for_session(session_id).await;
 }
 
 /// 分发全部工作区指令。
@@ -224,6 +225,41 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             let term_pids = state.terminals.pids_for_session(&session_id);
             match proc_tree::kill_session_child_process(agent_pid, &term_pids, pid).await {
                 Ok(()) => ok(Reply::Ok),
+                Err(err) => fail(err),
+            }
+        }
+        Command::BgTaskList { session_id } => {
+            if let Err(err) = state.sessions.get_session(&session_id).await {
+                return fail(err);
+            }
+            let tasks = state.bg_tasks.list(&session_id).await;
+            ok(Reply::BgTasks { tasks })
+        }
+        Command::BgTaskLog {
+            session_id,
+            task_id,
+        } => {
+            if let Err(err) = state.sessions.get_session(&session_id).await {
+                return fail(err);
+            }
+            match state.bg_tasks.read_log(&session_id, &task_id, 16_384).await {
+                Ok((log, truncated)) => ok(Reply::BgTaskLog {
+                    task_id,
+                    log,
+                    truncated,
+                }),
+                Err(err) => fail(err),
+            }
+        }
+        Command::BgTaskStop {
+            session_id,
+            task_id,
+        } => {
+            if let Err(err) = state.sessions.get_session(&session_id).await {
+                return fail(err);
+            }
+            match state.bg_tasks.stop(&session_id, &task_id).await {
+                Ok(_) => ok(Reply::Ok),
                 Err(err) => fail(err),
             }
         }

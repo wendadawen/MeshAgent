@@ -161,7 +161,7 @@ pub enum Event {
         terminal_id: String,
         exit_code: Option<i32>,
     },
-    /// 网页标签 CDP 实时画面帧（JPEG Base64，`seq = 0` 瞬态帧）。
+    /// 网页标签 CDP 实时画面帧（JPEG/PNG Base64，`seq = 0` 瞬态帧）。
     WebScreencastFrame {
         tab_id: String,
         target_url: String,
@@ -170,4 +170,6 @@ pub enum Event {
         width: u32,
         height: u32,
     },
+    /// 当前会话的 Hub 托管后台任务 / 定时器状态发生变化（`seq = 0` 瞬态帧，驱动「进程」页即时刷新）。
+    BgTasksChanged,
 }

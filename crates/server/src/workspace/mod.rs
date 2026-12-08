@@ -1,5 +1,8 @@
 //! 本机项目工作区能力：与 AI 对话内核彻底解耦，仅向上层提供抽象操作。
 
+pub mod bg_mcp;
+pub mod bg_tasks;
+mod bg_util;
 pub mod browser_mcp;
 pub mod files;
 pub mod git;
@@ -12,6 +15,8 @@ mod web_browser;
 mod web_cdp;
 mod web_http;
 
+pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
+pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};
 pub use files::LocalFileSystem;
 pub use git::LocalGitOps;
 pub use terminal::TerminalManager;

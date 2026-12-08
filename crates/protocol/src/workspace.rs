@@ -186,6 +186,44 @@ pub enum WebCdpNavAction {
     Reload,
 }
 
+/// 托管后台任务类型（后台命令或定时唤醒）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BgTaskKind {
+    Command,
+    Timer,
+}
+
+/// 托管后台任务运行态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BgTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// 单个 Hub 托管后台任务 / 定时唤醒快照（展示在「进程」标签页，结束时自动唤醒对应会话）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct BgTaskInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: BgTaskKind,
+    /// 命令正文或定时唤醒提示语。
+    pub command: String,
+    pub status: BgTaskStatus,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    #[ts(type = "number")]
+    pub started_at: i64,
+    #[ts(type = "number | null")]
+    pub finished_at: Option<i64>,
+    #[ts(type = "number | null")]
+    pub fire_at: Option<i64>,
+    pub log_preview: String,
+}
+
 /// 按会话聚合的近 N 天花费与 Token 排行项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SessionUsageRank {

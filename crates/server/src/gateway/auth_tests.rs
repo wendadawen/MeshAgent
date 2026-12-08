@@ -223,6 +223,10 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
             session_id: "s1".into(),
             pid: 99999,
         },
+        Command::BgTaskStop {
+            session_id: "s1".into(),
+            task_id: "bg-12345678".into(),
+        },
         Command::ReadServerLog {
             tail_lines: Some(200),
         },

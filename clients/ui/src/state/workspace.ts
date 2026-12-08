@@ -1,6 +1,7 @@
 // 工作区辅助套件（文件树、Git 视图、远端终端 PTY、进程树观测、宿主机 Chrome 实况与服务日志）的状态操作层。
 
 import type {
+  BgTaskInfo,
   CdpTargetInfo,
   FileContent,
   FileEntry,
@@ -159,6 +160,30 @@ export async function listSessionProcessTree(sessionId: string): Promise<Session
 
 export async function killSessionProcess(sessionId: string, pid: number): Promise<void> {
   const reply = await invoke({ type: "kill_session_process", session_id: sessionId, pid });
+  if (reply.type !== "ok") throw unexpected(reply);
+}
+
+export async function listBgTasks(sessionId: string): Promise<BgTaskInfo[]> {
+  const reply = await invoke({ type: "bg_task_list", session_id: sessionId });
+  if (reply.type !== "bg_tasks") throw unexpected(reply);
+  return reply.tasks;
+}
+
+export async function readBgTaskLog(
+  sessionId: string,
+  taskId: string,
+): Promise<{ task_id: string; log: string; truncated: boolean }> {
+  const reply = await invoke({
+    type: "bg_task_log",
+    session_id: sessionId,
+    task_id: taskId,
+  });
+  if (reply.type !== "bg_task_log") throw unexpected(reply);
+  return { task_id: reply.task_id, log: reply.log, truncated: reply.truncated };
+}
+
+export async function stopBgTask(sessionId: string, taskId: string): Promise<void> {
+  const reply = await invoke({ type: "bg_task_stop", session_id: sessionId, task_id: taskId });
   if (reply.type !== "ok") throw unexpected(reply);
 }
 
