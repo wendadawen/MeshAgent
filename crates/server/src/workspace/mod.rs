@@ -14,6 +14,8 @@ pub mod web;
 mod web_browser;
 mod web_cdp;
 mod web_http;
+mod web_stream;
+mod web_tabs;
 
 pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
 pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};

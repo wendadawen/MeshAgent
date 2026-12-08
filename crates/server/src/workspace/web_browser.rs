@@ -308,7 +308,7 @@ mod tests {
         let mgr = WebPreviewManager::new(dir.clone(), tx);
 
         let t0 = std::time::Instant::now();
-        let info = mgr.ensure_browser().await.expect("ensure_browser");
+        let info = mgr.ensure_browser(None).await.expect("ensure_browser");
         eprintln!(
             "[smoke] ensure_browser OK in {:?}: {} on port {}, {} target(s)",
             t0.elapsed(),
@@ -318,6 +318,7 @@ mod tests {
         );
         let first = info.targets.first().expect("at least one tab");
         mgr.cdp_attach(
+            "s1",
             "s1",
             "t1",
             &first.ws_url,
@@ -351,7 +352,10 @@ mod tests {
         );
         assert!(frame.0 > 100);
 
-        let created = mgr.cdp_new_tab(info.port, None).await.expect("new tab");
+        let created = mgr
+            .cdp_new_tab(info.port, None, None)
+            .await
+            .expect("new tab");
         mgr.cdp_close_tab(info.port, &created.id)
             .await
             .expect("close tab");

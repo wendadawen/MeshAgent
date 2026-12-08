@@ -187,15 +187,15 @@ export async function stopBgTask(sessionId: string, taskId: string): Promise<voi
   if (reply.type !== "ok") throw unexpected(reply);
 }
 
-export async function ensureWebBrowser(): Promise<WebBrowserInfo> {
-  const reply = await invoke({ type: "web_browser_ensure" });
+export async function ensureWebBrowser(sessionId: string): Promise<WebBrowserInfo> {
+  const reply = await invoke({ type: "web_browser_ensure", session_id: sessionId });
   if (reply.type !== "web_browser") throw unexpected(reply);
   const { type: _, ...info } = reply;
   return info;
 }
 
-export async function listCdpTargets(port: number): Promise<CdpTargetInfo[]> {
-  const reply = await invoke({ type: "web_cdp_targets", port });
+export async function listCdpTargets(port: number, sessionId: string): Promise<CdpTargetInfo[]> {
+  const reply = await invoke({ type: "web_cdp_targets", port, session_id: sessionId });
   if (reply.type !== "web_cdp_targets") throw unexpected(reply);
   return reply.targets;
 }
@@ -203,8 +203,9 @@ export async function listCdpTargets(port: number): Promise<CdpTargetInfo[]> {
 export async function createCdpTab(
   port: number,
   url: string | null = null,
+  sessionId: string | null = null,
 ): Promise<CdpTargetInfo> {
-  const reply = await invoke({ type: "web_cdp_new_tab", port, url });
+  const reply = await invoke({ type: "web_cdp_new_tab", port, url, session_id: sessionId });
   if (reply.type !== "web_cdp_target") throw unexpected(reply);
   const { type: _, ...target } = reply;
   return target;

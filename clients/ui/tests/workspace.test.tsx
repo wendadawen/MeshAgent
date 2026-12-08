@@ -90,6 +90,25 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(queryByPlaceholderText("输入文字到页面焦点…")).not.toBeNull();
   });
 
+  it("WebTab 按根会话隔离标签页：不同顶层会话互不串台且切换回来保留各自标签", async () => {
+    const sessions = useMesh.getState().sessions;
+    const rootA = sessions[0]!;
+    const rootB = sessions.find((s) => s.id !== rootA.id && !s.parent_id && !s.archived)!;
+
+    const view = render(<WebTab session={rootA} />);
+    await view.findByText("MeshAgent Preview");
+
+    // 切到另一顶层会话 rootB：看不到 rootA 的 MeshAgent Preview，自动分配专属空白页
+    view.rerender(<WebTab session={rootB} />);
+    await view.findByText("新标签页");
+    expect(view.queryByText("MeshAgent Preview")).toBeNull();
+
+    // 切回 rootA：依然只看到 rootA 自己的标签页
+    view.rerender(<WebTab session={rootA} />);
+    await view.findByText("MeshAgent Preview");
+    expect(view.queryByText("新标签页")).toBeNull();
+  });
+
   it("HubServicePage 展示日志弹窗且不含遗留的「第 5 期」占位标签", async () => {
     const { findByText, queryByText } = render(<HubServicePage />);
     expect(queryByText(/第\s*5\s*期/)).toBeNull();

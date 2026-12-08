@@ -114,7 +114,7 @@ export function WebTab(props: { session: Session }) {
           setUrlInput(url);
           await navigateCdp(attachedTabRef.current, { kind: "goto", url });
           window.setTimeout(() => {
-            void listCdpTargets(info.port)
+            void listCdpTargets(info.port, session.id)
               .then((next) => mountedRef.current && setTargets(next))
               .catch(() => undefined);
           }, 900);
@@ -127,14 +127,14 @@ export function WebTab(props: { session: Session }) {
             setUrlInput(url);
             await navigateCdp(tabId, { kind: "goto", url });
             window.setTimeout(() => {
-              void listCdpTargets(info.port)
+              void listCdpTargets(info.port, session.id)
                 .then((next) => mountedRef.current && setTargets(next))
                 .catch(() => undefined);
             }, 900);
           }
           return;
         }
-        const created = await createCdpTab(info.port, url);
+        const created = await createCdpTab(info.port, url, session.id);
         if (!mountedRef.current) return;
         setTargets((prev) => [...prev.filter((t) => t.id !== created.id), created]);
         await connectTarget(created);
@@ -142,7 +142,7 @@ export function WebTab(props: { session: Session }) {
         if (mountedRef.current) reportError(err);
       }
     },
-    [connectTarget],
+    [connectTarget, session.id],
   );
 
   const bootBrowser = useCallback(async () => {
@@ -151,10 +151,12 @@ export function WebTab(props: { session: Session }) {
       pendingUrlRef.current = req.url;
       clearWebOpenRequest(req.tick);
     }
+    setTargets([]);
+    setActiveTargetId(null);
     setBooting(true);
     setBootError(null);
     try {
-      const info = await ensureWebBrowser();
+      const info = await ensureWebBrowser(session.id);
       if (!mountedRef.current) return;
       browserRef.current = info;
       setBrowser(info);
@@ -220,7 +222,7 @@ export function WebTab(props: { session: Session }) {
   const refreshTabs = async () => {
     if (!browser) return;
     try {
-      const next = await listCdpTargets(browser.port);
+      const next = await listCdpTargets(browser.port, session.id);
       if (mountedRef.current) setTargets(next);
     } catch (err) {
       reportError(err);
@@ -230,7 +232,7 @@ export function WebTab(props: { session: Session }) {
   const handleNewTab = async () => {
     if (!browser) return;
     try {
-      const created = await createCdpTab(browser.port, null);
+      const created = await createCdpTab(browser.port, null, session.id);
       if (!mountedRef.current) return;
       setTargets((prev) => [...prev, created]);
       await connectTarget(created);
