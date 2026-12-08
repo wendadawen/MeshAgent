@@ -1,0 +1,197 @@
+//! CDP 视口参数、键鼠映射与目标列表解析辅助（纯函数，便于单测）。
+
+use mesh_protocol::{CdpTargetInfo, WebCdpInputEvent};
+use serde_json::{Value, json};
+
+use crate::workspace::web_http::normalize_loopback_ws_url;
+
+/// CDP 高清截图 JPEG 质量（文字边缘锐利且单帧可控）。
+pub(super) const CDP_JPEG_QUALITY: u8 = 90;
+
+/// 客户端请求的浏览器逻辑视口（CSS 尺寸、设备像素比与移动端布局开关）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CdpViewport {
+    pub width: u32,
+    pub height: u32,
+    pub dpr: u8,
+    pub mobile: bool,
+}
+
+impl CdpViewport {
+    pub fn from_request(
+        width: u32,
+        height: u32,
+        device_scale_factor: Option<u8>,
+        mobile: Option<bool>,
+    ) -> Self {
+        let w = width.clamp(320, 1920);
+        let h = height.clamp(320, 1600);
+        let dpr = device_scale_factor.unwrap_or(2).clamp(1, 2);
+        let is_mobile = mobile.unwrap_or(w < 640);
+        Self {
+            width: w,
+            height: h,
+            dpr,
+            mobile: is_mobile,
+        }
+    }
+
+    /// 推流物理像素上限（按 2x 高分屏放大并设合理护栏，确保竖屏手机字迹锐利）。
+    pub fn screencast_pixels(self) -> (u32, u32) {
+        let scale = u32::from(self.dpr);
+        let pw = self.width.saturating_mul(scale).clamp(320, 1920);
+        let ph = self.height.saturating_mul(scale).clamp(320, 2400);
+        (pw, ph)
+    }
+}
+
+/// 构造 `Emulation.setDeviceMetricsOverride` 参数（让宿主机 Chrome 按客户端真实宽高自适应重排）。
+pub(super) fn device_metrics_params(vp: CdpViewport) -> Value {
+    json!({
+        "width": vp.width,
+        "height": vp.height,
+        "deviceScaleFactor": vp.dpr,
+        "mobile": vp.mobile,
+    })
+}
+
+/// 构造 `Page.startScreencast` 参数（按 2x 物理分辨率 + 高画质推流）。
+pub(super) fn screencast_params(vp: CdpViewport) -> Value {
+    let (max_w, max_h) = vp.screencast_pixels();
+    json!({
+        "format": "jpeg",
+        "quality": CDP_JPEG_QUALITY,
+        "maxWidth": max_w,
+        "maxHeight": max_h,
+        "everyNthFrame": 1,
+    })
+}
+
+pub(super) fn capture_screenshot_params() -> Value {
+    json!({
+        "format": "jpeg",
+        "quality": CDP_JPEG_QUALITY,
+    })
+}
+
+pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
+    match ev {
+        WebCdpInputEvent::Click { x, y, button } => {
+            let btn = match button.as_str() {
+                "right" => "right",
+                "middle" => "middle",
+                _ => "left",
+            };
+            vec![
+                (
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": 1 }),
+                ),
+                (
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "clickCount": 1 }),
+                ),
+            ]
+        }
+        WebCdpInputEvent::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => vec![(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y }),
+        )],
+        WebCdpInputEvent::Key { key } => {
+            let (code, vk, text) = map_cdp_key(&key);
+            let mut down = json!({
+                "type": "keyDown",
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            });
+            if let Some(t) = text {
+                down["text"] = Value::String(t.to_owned());
+            }
+            vec![
+                ("Input.dispatchKeyEvent", down),
+                (
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": key,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                    }),
+                ),
+            ]
+        }
+        WebCdpInputEvent::Text { text } => vec![("Input.insertText", json!({ "text": text }))],
+    }
+}
+
+fn map_cdp_key(key: &str) -> (&str, u32, Option<&str>) {
+    match key {
+        "Enter" => ("Enter", 13, Some("\r")),
+        "Backspace" => ("Backspace", 8, None),
+        "Tab" => ("Tab", 9, Some("\t")),
+        "Escape" => ("Escape", 27, None),
+        "ArrowUp" => ("ArrowUp", 38, None),
+        "ArrowDown" => ("ArrowDown", 40, None),
+        "ArrowLeft" => ("ArrowLeft", 37, None),
+        "ArrowRight" => ("ArrowRight", 39, None),
+        "Delete" => ("Delete", 46, None),
+        _ => (key, 0, None),
+    }
+}
+
+pub(super) fn parse_cdp_target(item: &Value) -> Option<CdpTargetInfo> {
+    if item.get("type").and_then(Value::as_str).unwrap_or("") != "page" {
+        return None;
+    }
+    let id = item.get("id").and_then(Value::as_str)?;
+    let raw_ws = item.get("webSocketDebuggerUrl").and_then(Value::as_str)?;
+    let ws_url = normalize_loopback_ws_url(raw_ws).ok()?;
+    Some(CdpTargetInfo {
+        id: id.to_owned(),
+        title: item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("新标签页")
+            .to_owned(),
+        url: item
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("about:blank")
+            .to_owned(),
+        ws_url,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portrait_phone_viewport_uses_2x_dpr_and_mobile_emulation() {
+        let vp = CdpViewport::from_request(390, 760, Some(3), None);
+        assert_eq!(vp.width, 390);
+        assert_eq!(vp.height, 760);
+        assert_eq!(vp.dpr, 2);
+        assert!(vp.mobile);
+        assert_eq!(vp.screencast_pixels(), (780, 1520));
+        let sc = screencast_params(vp);
+        assert_eq!(sc["quality"], 90);
+        assert_eq!(sc["maxWidth"], 780);
+        assert_eq!(sc["maxHeight"], 1520);
+    }
+
+    #[test]
+    fn desktop_viewport_disables_mobile_and_clamps_pixels() {
+        let vp = CdpViewport::from_request(1280, 900, Some(2), Some(false));
+        assert!(!vp.mobile);
+        assert_eq!(vp.screencast_pixels(), (1920, 1800));
+    }
+}

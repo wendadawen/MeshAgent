@@ -321,6 +321,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         mockTabs = mockTabs.filter((t) => t.id !== command.target_id);
         return { type: "ok" };
       case "web_cdp_attach":
+      case "web_cdp_resize":
       case "web_cdp_detach":
       case "web_cdp_input":
       case "web_cdp_navigate":

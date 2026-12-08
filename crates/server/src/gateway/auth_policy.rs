@@ -82,6 +82,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::WebCdpNewTab { .. }
         | Command::WebCdpCloseTab { .. }
         | Command::WebCdpAttach { .. }
+        | Command::WebCdpResize { .. }
         | Command::WebCdpDetach { .. }
         | Command::WebCdpInput { .. }
         | Command::WebCdpNavigate { .. } => LinkLevel::Admin,

@@ -17,20 +17,18 @@ import {
   listCdpTargets,
   navigateCdp,
   onWorkspaceEvent,
+  resizeCdp,
   sendCdpInput,
 } from "../../state/workspace";
+import {
+  computeWebViewport,
+  isBlankBrowserUrl,
+  mapStagePoint,
+  SPECIAL_CDP_KEYS,
+  viewportKey,
+  type WebViewportMode,
+} from "./webViewport";
 import styles from "./WebTab.module.css";
-
-const SPECIAL_KEYS = new Set([
-  "Enter",
-  "Backspace",
-  "Tab",
-  "Escape",
-  "ArrowUp",
-  "ArrowDown",
-  "ArrowLeft",
-  "ArrowRight",
-]);
 
 export function WebTab(props: { session: Session }) {
   const { session } = props;
@@ -42,9 +40,11 @@ export function WebTab(props: { session: Session }) {
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [frameSize, setFrameSize] = useState({ width: 1280, height: 800 });
   const [urlInput, setUrlInput] = useState("");
+  const [viewportMode, setViewportMode] = useState<WebViewportMode>("fit");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
 
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const attachedTabRef = useRef<string | null>(null);
   const attachSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -52,6 +52,9 @@ export function WebTab(props: { session: Session }) {
   const targetsRef = useRef<CdpTargetInfo[]>([]);
   const activeTargetIdRef = useRef<string | null>(null);
   const pendingUrlRef = useRef<string | null>(null);
+  const viewportModeRef = useRef<WebViewportMode>("fit");
+  const lastViewportKeyRef = useRef("");
+  const lastTouchScrollAtRef = useRef(0);
   const touchStartRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
@@ -60,9 +63,7 @@ export function WebTab(props: { session: Session }) {
   browserRef.current = browser;
   targetsRef.current = targets;
   activeTargetIdRef.current = activeTargetId;
-
-  const isBlankUrl = (url: string) =>
-    !url || url === "about:blank" || url.startsWith("chrome://newtab");
+  viewportModeRef.current = viewportMode;
 
   const detachCurrent = useCallback(async () => {
     attachSeqRef.current += 1;
@@ -79,7 +80,10 @@ export function WebTab(props: { session: Session }) {
       const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
       attachedTabRef.current = tabId;
       try {
-        await attachCdp(session.id, tabId, target.ws_url, 1280, 800);
+        const vp = computeWebViewport(stageRef.current, viewportModeRef.current);
+        lastViewportKeyRef.current = viewportKey(vp);
+        setFrameSize({ width: vp.width, height: vp.height });
+        await attachCdp(session.id, tabId, target.ws_url, vp.width, vp.height, vp.dpr, vp.mobile);
         if (!mountedRef.current || attachSeqRef.current !== seq) {
           void detachCdp(tabId).catch(() => undefined);
           return null;
@@ -105,7 +109,7 @@ export function WebTab(props: { session: Session }) {
     ) => {
       try {
         const active = curTargets.find((t) => t.id === curActiveId);
-        if (active && isBlankUrl(active.url) && attachedTabRef.current) {
+        if (active && isBlankBrowserUrl(active.url) && attachedTabRef.current) {
           setUrlInput(url);
           await navigateCdp(attachedTabRef.current, { kind: "goto", url });
           window.setTimeout(() => {
@@ -115,7 +119,7 @@ export function WebTab(props: { session: Session }) {
           }, 900);
           return;
         }
-        const blank = !curActiveId ? curTargets.find((t) => isBlankUrl(t.url)) : undefined;
+        const blank = !curActiveId ? curTargets.find((t) => isBlankBrowserUrl(t.url)) : undefined;
         if (blank) {
           const tabId = await connectTarget(blank);
           if (tabId && mountedRef.current) {
@@ -254,6 +258,31 @@ export function WebTab(props: { session: Session }) {
     }
   };
 
+  useEffect(() => {
+    const syncViewport = () => {
+      const id = attachedTabRef.current;
+      if (!id) return;
+      const vp = computeWebViewport(stageRef.current, viewportModeRef.current);
+      const key = viewportKey(vp);
+      if (key === lastViewportKeyRef.current) return;
+      lastViewportKeyRef.current = key;
+      void resizeCdp(id, vp.width, vp.height, vp.dpr, vp.mobile).catch(() => undefined);
+    };
+    syncViewport();
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let timer = 0;
+    const ro = new ResizeObserver(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(syncViewport, 220);
+    });
+    ro.observe(el);
+    return () => {
+      window.clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, [viewportMode, activeTargetId]);
+
   const goToUrl = async () => {
     const id = attachedTabRef.current;
     const raw = urlInput.trim();
@@ -266,19 +295,11 @@ export function WebTab(props: { session: Session }) {
     }
   };
 
-  const mapPoint = (el: HTMLImageElement, clientX: number, clientY: number) => {
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    return {
-      x: Math.round(((clientX - rect.left) / rect.width) * frameSize.width),
-      y: Math.round(((clientY - rect.top) / rect.height) * frameSize.height),
-    };
-  };
-
   const handleStageClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (Date.now() - lastTouchScrollAtRef.current < 280) return;
     const id = attachedTabRef.current;
     if (!id) return;
-    const pt = mapPoint(e.currentTarget, e.clientX, e.clientY);
+    const pt = mapStagePoint(e.currentTarget, e.clientX, e.clientY, frameSize);
     if (!pt) return;
     if (capabilities().hasHardwareKeyboard && imeInputRef.current) {
       imeInputRef.current.focus({ preventScroll: true });
@@ -291,7 +312,7 @@ export function WebTab(props: { session: Session }) {
   const handleStageWheel = (e: React.WheelEvent<HTMLImageElement>) => {
     const id = attachedTabRef.current;
     if (!id) return;
-    const pt = mapPoint(e.currentTarget, e.clientX, e.clientY);
+    const pt = mapStagePoint(e.currentTarget, e.clientX, e.clientY, frameSize);
     if (!pt) return;
     void sendCdpInput(id, {
       kind: "wheel",
@@ -317,9 +338,10 @@ export function WebTab(props: { session: Session }) {
     const dy = prev.y - t.clientY;
     if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
       prev.moved = true;
+      lastTouchScrollAtRef.current = Date.now();
       prev.x = t.clientX;
       prev.y = t.clientY;
-      const pt = mapPoint(e.currentTarget, t.clientX, t.clientY);
+      const pt = mapStagePoint(e.currentTarget, t.clientX, t.clientY, frameSize);
       if (pt) {
         void sendCdpInput(id, {
           kind: "wheel",
@@ -346,7 +368,7 @@ export function WebTab(props: { session: Session }) {
     const id = attachedTabRef.current;
     if (!id || imeComposingRef.current || e.nativeEvent.isComposing) return;
     if (e.metaKey || e.ctrlKey) return;
-    if (SPECIAL_KEYS.has(e.key)) {
+    if (SPECIAL_CDP_KEYS.has(e.key)) {
       e.preventDefault();
       void sendCdpInput(id, { kind: "key", key: e.key }).catch(reportError);
     }
@@ -486,6 +508,13 @@ export function WebTab(props: { session: Session }) {
           前往
         </Button>
         <IconButton
+          title={viewportMode === "fit" ? "切到桌面宽屏" : "切回自适应视口"}
+          active={viewportMode === "desktop"}
+          onClick={() => setViewportMode((m) => (m === "fit" ? "desktop" : "fit"))}
+        >
+          <Icon name={viewportMode === "desktop" ? "monitor" : "phone"} size={14} />
+        </IconButton>
+        <IconButton
           title="输入键盘"
           active={showKeyboard}
           onClick={() => setShowKeyboard((v) => !v)}
@@ -494,7 +523,7 @@ export function WebTab(props: { session: Session }) {
         </IconButton>
       </div>
 
-      <div className={styles.stageWrap}>
+      <div className={styles.stageWrap} ref={stageRef}>
         <input
           ref={imeInputRef}
           type="text"

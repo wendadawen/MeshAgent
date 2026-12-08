@@ -233,6 +233,15 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
             ws_url: "ws://127.0.0.1:9222/devtools/page/1".into(),
             max_width: 1024,
             max_height: 640,
+            device_scale_factor: Some(2),
+            mobile: Some(false),
+        },
+        Command::WebCdpResize {
+            tab_id: "t1".into(),
+            width: 390,
+            height: 760,
+            device_scale_factor: Some(2),
+            mobile: Some(true),
         },
     ] {
         assert!(authorize(&writer, &cmd).is_err(), "write link 应被拒绝");

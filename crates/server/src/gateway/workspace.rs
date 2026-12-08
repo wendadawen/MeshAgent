@@ -253,15 +253,41 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             ws_url,
             max_width,
             max_height,
+            device_scale_factor,
+            mobile,
         } => {
             if let Err(err) = session_root_dir(state, &session_id, true).await {
                 return fail(err);
             }
+            let viewport = crate::workspace::CdpViewport::from_request(
+                max_width,
+                max_height,
+                device_scale_factor,
+                mobile,
+            );
             match state
                 .web_preview
-                .cdp_attach(&session_id, &tab_id, &ws_url, max_width, max_height)
+                .cdp_attach(&session_id, &tab_id, &ws_url, viewport)
                 .await
             {
+                Ok(()) => ok(Reply::Ok),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WebCdpResize {
+            tab_id,
+            width,
+            height,
+            device_scale_factor,
+            mobile,
+        } => {
+            let viewport = crate::workspace::CdpViewport::from_request(
+                width,
+                height,
+                device_scale_factor,
+                mobile,
+            );
+            match state.web_preview.cdp_resize(&tab_id, viewport).await {
                 Ok(()) => ok(Reply::Ok),
                 Err(err) => fail(err),
             }

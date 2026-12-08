@@ -295,13 +295,31 @@ pub enum Command {
     WebCdpNewTab { port: u16, url: Option<String> },
     /// 关闭 Hub 宿主机浏览器中的指定标签页。
     WebCdpCloseTab { port: u16, target_id: String },
-    /// 附着指定 CDP 页面并开启按需 screencast 推流。
+    /// 附着指定 CDP 页面并开启按需 screencast 推流（支持动态视口与高分屏缩放）。
     WebCdpAttach {
         session_id: String,
         tab_id: String,
         ws_url: String,
         max_width: u32,
         max_height: u32,
+        #[serde(default)]
+        #[ts(optional)]
+        device_scale_factor: Option<u8>,
+        #[serde(default)]
+        #[ts(optional)]
+        mobile: Option<bool>,
+    },
+    /// 动态调整已附着 CDP 页面的视口尺寸、缩放比与移动端模式（零重连即时重排）。
+    WebCdpResize {
+        tab_id: String,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        #[ts(optional)]
+        device_scale_factor: Option<u8>,
+        #[serde(default)]
+        #[ts(optional)]
+        mobile: Option<bool>,
     },
     /// 断开指定网页标签的 CDP 推流。
     WebCdpDetach { tab_id: String },

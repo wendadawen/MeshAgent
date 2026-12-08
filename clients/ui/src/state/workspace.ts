@@ -196,6 +196,8 @@ export async function attachCdp(
   wsUrl: string,
   maxWidth = 1280,
   maxHeight = 800,
+  deviceScaleFactor = 2,
+  mobile?: boolean,
 ): Promise<void> {
   const reply = await invoke({
     type: "web_cdp_attach",
@@ -204,6 +206,26 @@ export async function attachCdp(
     ws_url: wsUrl,
     max_width: maxWidth,
     max_height: maxHeight,
+    device_scale_factor: deviceScaleFactor,
+    ...(mobile !== undefined ? { mobile } : {}),
+  });
+  if (reply.type !== "ok") throw unexpected(reply);
+}
+
+export async function resizeCdp(
+  tabId: string,
+  width: number,
+  height: number,
+  deviceScaleFactor = 2,
+  mobile?: boolean,
+): Promise<void> {
+  const reply = await invoke({
+    type: "web_cdp_resize",
+    tab_id: tabId,
+    width,
+    height,
+    device_scale_factor: deviceScaleFactor,
+    ...(mobile !== undefined ? { mobile } : {}),
   });
   if (reply.type !== "ok") throw unexpected(reply);
 }
