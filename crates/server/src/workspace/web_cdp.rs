@@ -5,8 +5,10 @@ use serde_json::{Value, json};
 
 use crate::workspace::web_http::normalize_loopback_ws_url;
 
-/// CDP 高清截图 JPEG 质量（文字边缘锐利且单帧可控）。
-pub(super) const CDP_JPEG_QUALITY: u8 = 90;
+/// CDP 高清截图 JPEG 质量（实时滚动流与超大图降级用）。
+pub(super) const CDP_JPEG_QUALITY: u8 = 92;
+/// 无损 Retina PNG 单帧 Base64 上限（约 1.35 MB 原始图；超限自动切 JPEG 92 防大相册卡顿）。
+pub(super) const MAX_HI_RES_PNG_B64_BYTES: usize = 1_800_000;
 
 /// 客户端请求的浏览器逻辑视口（CSS 尺寸、设备像素比与移动端布局开关）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +28,8 @@ impl CdpViewport {
     ) -> Self {
         let w = width.clamp(320, 1920);
         let h = height.clamp(320, 1600);
-        let dpr = device_scale_factor.unwrap_or(2).clamp(1, 2);
+        let max_dpr = if w < 640 { 3 } else { 2 };
+        let dpr = device_scale_factor.unwrap_or(2).clamp(1, max_dpr);
         let is_mobile = mobile.unwrap_or(w < 640);
         Self {
             width: w,
@@ -36,11 +39,11 @@ impl CdpViewport {
         }
     }
 
-    /// 推流物理像素上限（按 2x 高分屏放大并设合理护栏，确保竖屏手机字迹锐利）。
+    /// 推流物理像素上限（按高分屏 DPR 放大并设合理护栏）。
     pub fn screencast_pixels(self) -> (u32, u32) {
         let scale = u32::from(self.dpr);
         let pw = self.width.saturating_mul(scale).clamp(320, 1920);
-        let ph = self.height.saturating_mul(scale).clamp(320, 2400);
+        let ph = self.height.saturating_mul(scale).clamp(320, 2600);
         (pw, ph)
     }
 }
@@ -67,7 +70,13 @@ pub(super) fn screencast_params(vp: CdpViewport) -> Value {
     })
 }
 
-pub(super) fn capture_screenshot_params() -> Value {
+pub(super) fn capture_screenshot_png_params() -> Value {
+    json!({
+        "format": "png",
+    })
+}
+
+pub(super) fn capture_screenshot_jpeg_params() -> Value {
     json!({
         "format": "jpeg",
         "quality": CDP_JPEG_QUALITY,
@@ -175,17 +184,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn portrait_phone_viewport_uses_2x_dpr_and_mobile_emulation() {
+    fn portrait_phone_viewport_uses_3x_dpr_and_mobile_emulation() {
         let vp = CdpViewport::from_request(390, 760, Some(3), None);
         assert_eq!(vp.width, 390);
         assert_eq!(vp.height, 760);
-        assert_eq!(vp.dpr, 2);
+        assert_eq!(vp.dpr, 3);
         assert!(vp.mobile);
-        assert_eq!(vp.screencast_pixels(), (780, 1520));
+        assert_eq!(vp.screencast_pixels(), (1170, 2280));
         let sc = screencast_params(vp);
-        assert_eq!(sc["quality"], 90);
-        assert_eq!(sc["maxWidth"], 780);
-        assert_eq!(sc["maxHeight"], 1520);
+        assert_eq!(sc["quality"], 92);
+        assert_eq!(sc["maxWidth"], 1170);
+        assert_eq!(sc["maxHeight"], 2280);
     }
 
     #[test]

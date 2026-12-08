@@ -24,8 +24,9 @@ use crate::workspace::web_browser::{
     probe_cdp_port,
 };
 use crate::workspace::web_cdp::{
-    CdpViewport, capture_screenshot_params, cdp_input_messages, device_metrics_params,
-    parse_cdp_target, screencast_params,
+    CdpViewport, MAX_HI_RES_PNG_B64_BYTES, capture_screenshot_jpeg_params,
+    capture_screenshot_png_params, cdp_input_messages, device_metrics_params, parse_cdp_target,
+    screencast_params,
 };
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, loopback_http_get, normalize_loopback_ws_url, validate_cdp_navigate_url,
@@ -35,6 +36,10 @@ const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// 交互或页面变动静止后补发一帧无损高分屏 PNG 的防抖窗口（消除 Chromium screencast 1x 降采样发糊）。
+const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(150);
+/// 用户交互后的高速运动窗口：窗口内直接推 screencast 保证跟手，静止后锁定高分屏无损帧防光标闪烁回糊。
+const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
 
 enum CdpControl {
     Input(WebCdpInputEvent),
@@ -329,6 +334,10 @@ async fn run_cdp_loop<S>(
     };
 
     let mut pending_shot_id: Option<u64> = Some(next_id + 3);
+    let mut pending_shot_is_png = true;
+    let mut has_hi_res = false;
+    let mut last_motion_at: Option<tokio::time::Instant> = None;
+    let mut refine_deadline: Option<tokio::time::Instant> = None;
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
         send_cmd(
@@ -337,11 +346,11 @@ async fn run_cdp_loop<S>(
             device_metrics_params(vp),
         ),
         send_cmd(next_id + 2, "Page.startScreencast", screencast_params(vp)),
-        // 静态页或 about:blank 刚附着时 screencast 不会立即出帧，补发一次高清首帧截图确保秒开显示。
+        // 首帧直接抓无损高分屏 PNG（真正按 2x/3x DPR 输出，绕开 headless screencast 仅 1x 的发糊限制）。
         send_cmd(
             next_id + 3,
             "Page.captureScreenshot",
-            capture_screenshot_params(),
+            capture_screenshot_png_params(),
         ),
     ];
     next_id += 4;
@@ -355,7 +364,27 @@ async fn run_cdp_loop<S>(
     let mut cur_title = String::new();
 
     loop {
+        let refine_sleep = async {
+            if let Some(at) = refine_deadline {
+                tokio::time::sleep_until(at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
+            _ = refine_sleep => {
+                refine_deadline = None;
+                let shot_id = next_id;
+                next_id += 1;
+                pending_shot_id = Some(shot_id);
+                pending_shot_is_png = true;
+                if !send_ws_timed(
+                    &mut sink,
+                    send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
+                ).await {
+                    return;
+                }
+            }
             ctrl = ctrl_rx.recv() => {
                 match ctrl {
                     None | Some(CdpControl::Detach) => {
@@ -368,12 +397,15 @@ async fn run_cdp_loop<S>(
                             continue;
                         }
                         vp = next_vp;
+                        has_hi_res = false;
+                        refine_deadline = None;
                         let shot_id = next_id + 2;
                         pending_shot_id = Some(shot_id);
+                        pending_shot_is_png = true;
                         let resize_msgs = [
                             send_cmd(next_id, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
                             send_cmd(next_id + 1, "Page.startScreencast", screencast_params(vp)),
-                            send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_params()),
+                            send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
                         ];
                         next_id += 3;
                         for msg in resize_msgs {
@@ -383,6 +415,9 @@ async fn run_cdp_loop<S>(
                         }
                     }
                     Some(CdpControl::Input(ev)) => {
+                        let now = tokio::time::Instant::now();
+                        last_motion_at = Some(now);
+                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
                         for (method, params) in cdp_input_messages(ev) {
                             let msg = send_cmd(next_id, method, params);
                             next_id += 1;
@@ -392,6 +427,9 @@ async fn run_cdp_loop<S>(
                         }
                     }
                     Some(CdpControl::Navigate(act)) => {
+                        let now = tokio::time::Instant::now();
+                        last_motion_at = Some(now);
+                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
                         let (method, params) = match act {
                             WebCdpNavAction::Goto { url } => ("Page.navigate", json!({ "url": url })),
                             WebCdpNavAction::Reload => ("Page.reload", json!({})),
@@ -430,22 +468,37 @@ async fn run_cdp_loop<S>(
                 if pending_shot_id.is_some()
                     && val.get("id").and_then(Value::as_u64) == pending_shot_id
                 {
-                    if let Some(data) = val.pointer("/result/data").and_then(Value::as_str)
-                        && data.len() <= MAX_CDP_FRAME_BYTES
-                    {
-                        let _ = ephemeral_tx.send(EventEnvelope {
-                            seq: 0,
-                            ts: Utc::now().timestamp_millis(),
-                            session_id: Some(session_id.clone()),
-                            event: Event::WebScreencastFrame {
-                                tab_id: tab_id.clone(),
-                                target_url: cur_url.clone(),
-                                title: cur_title.clone(),
-                                image_base64: data.to_owned(),
-                                width: vp.width,
-                                height: vp.height,
-                            },
-                        });
+                    if let Some(data) = val.pointer("/result/data").and_then(Value::as_str) {
+                        if pending_shot_is_png && data.len() > MAX_HI_RES_PNG_B64_BYTES {
+                            // 超大相册页无损 PNG 过重时，自动回退一帧高质量 92 JPEG 保持流畅。
+                            let shot_id = next_id;
+                            next_id += 1;
+                            pending_shot_id = Some(shot_id);
+                            pending_shot_is_png = false;
+                            if !send_ws_timed(
+                                &mut sink,
+                                send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_jpeg_params()),
+                            ).await {
+                                return;
+                            }
+                            continue;
+                        }
+                        if data.len() <= MAX_CDP_FRAME_BYTES {
+                            has_hi_res = true;
+                            let _ = ephemeral_tx.send(EventEnvelope {
+                                seq: 0,
+                                ts: Utc::now().timestamp_millis(),
+                                session_id: Some(session_id.clone()),
+                                event: Event::WebScreencastFrame {
+                                    tab_id: tab_id.clone(),
+                                    target_url: cur_url.clone(),
+                                    title: cur_title.clone(),
+                                    image_base64: data.to_owned(),
+                                    width: vp.width,
+                                    height: vp.height,
+                                },
+                            });
+                        }
                     }
                     continue;
                 }
@@ -459,7 +512,12 @@ async fn run_cdp_loop<S>(
                         && let Some(u) = val.pointer("/params/frame/url").and_then(Value::as_str)
                     {
                         cur_url = u.to_owned();
+                        refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
                     }
+                    continue;
+                }
+                if method == "Page.loadEventFired" {
+                    refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
                     continue;
                 }
                 if method == "Page.screencastFrame" {
@@ -471,6 +529,16 @@ async fn run_cdp_loop<S>(
                     next_id += 1;
                     if !send_ws_timed(&mut sink, ack).await {
                         break;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if refine_deadline.is_none() {
+                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
+                    }
+                    let in_motion = last_motion_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW);
+                    if has_hi_res && !in_motion {
+                        // 静止态（如输入框光标闪烁）不拿 1x screencast 覆盖已锁定的高清无损帧，交由 refine 刷新。
+                        continue;
                     }
                     if let Some(data) = params.get("data").and_then(Value::as_str)
                         && data.len() <= MAX_CDP_FRAME_BYTES

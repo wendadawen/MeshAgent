@@ -175,6 +175,7 @@ fn spawn_chrome_on_port(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
+        "--force-device-scale-factor=2",
         "--window-size=1280,800",
         "about:blank",
     ])
