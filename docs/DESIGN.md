@@ -104,7 +104,7 @@ MeshAgent 只围绕两件核心需求构建：
   - **文件**：基于 Symbols 图标库的项目目录树与搜索，支持 Markdown 预览/源码切换、语法高亮源码、JSON 格式化、图片/SVG 预览与灯箱、CSV/TSV 表格预览及行号引用插入；
   - **Git**：只读增强视图，支持本地/远程分支切换与领先/落后计数、未提交改动与 diff、提交搜索、拓扑提交图与逐文件 diff；
   - **进程**：实时扫描当前会话 Agent 与终端派生的真实操作系统进程树（PID / CPU / 内存 / 时长 / 命令），管理员可二次确认结束子进程；
-  - **网页**：自动发现或按需拉起宿主机真实 Chrome（持久化登录态），通过 CDP 实况投屏与输入转发让桌面端与手机 App 均可自由浏览登录任意网址，并支持一键挂载外部 `@playwright/mcp` 供 Agent 共控；
+  - **网页**：自动发现或按需拉起宿主机真实 Chrome（持久化登录态），通过 CDP 实况投屏与输入转发让桌面端与手机 App 均可自由浏览登录任意网址，并默认通过 `mesh-server browser-mcp` 挂载外部 `@playwright/mcp` 供 Agent 随时按需共控；
   - **终端**：远程 PTY 交互终端（含移动端快捷按键栏）。
 
 ---
@@ -229,4 +229,4 @@ MeshAgent/
 - **第 4 阶段：任意会话按编组调度子会话与通用外部 MCP（已完成）**
   - 完成 `workspace/git` 隔离 worktree（创建、改动摘要、安全合并与归档保分支清理）、`server/team` 并发模板槽位调度（单层子会话、1–8 并发排队、`send_to_child` 原上下文续聊）、`mesh-server mcp-bridge` 全 4 家统一 stdio 总控 MCP（含 Codex 裸键与合规注解修复）、`ask` 模式先路由父会话裁决与 90 秒自动升级、事件唤醒与无输出看门狗、父会话归档级联清理，以及前端子会话编组编辑器与外部 stdio MCP 管理页。
 - **第 5 阶段：工作区能力升级、四家提问卡片与部署完善（已完成）**
-  - 落地会话级远端交互终端 PTY（`workspace/terminal` + `xterm.js` + 移动端快捷按键栏）、真实操作系统进程树观测与安全结束（`workspace/proc_tree`）、只读增强 Git 视图（本地/远程分支、未提交改动 diff、提交搜索与逐文件 diff，`workspace/git_graph`）、文件图标与多格式预览（Markdown / 语法高亮 / JSON / 图片灯箱 / SVG / CSV，`workspace/files`）、宿主机真实 Chrome 实况浏览与一键外部 Playwright MCP 共控（`workspace/web` + `web_browser`）、四家 CLI 统一可点击提问卡片、Hub 服务端日志查看与桌面打开数据目录、单文件 `mesh-wss-relay` Linux 发布与一键部署脚本，以及「设置 → 用量」会话花费与 Token 排行。
+  - 落地会话级远端交互终端 PTY（`workspace/terminal` + `xterm.js` + 移动端快捷按键栏）、真实操作系统进程树观测与安全结束（`workspace/proc_tree`）、只读增强 Git 视图（本地/远程分支、未提交改动 diff、提交搜索与逐文件 diff，`workspace/git_graph`）、文件图标与多格式预览（Markdown / 语法高亮 / JSON / 图片灯箱 / SVG / CSV，`workspace/files`）、宿主机真实 Chrome 实况浏览与默认按需拉起外部 Playwright MCP 共控（`workspace/web` + `web_browser` + `browser_mcp`）、四家 CLI 统一可点击提问卡片、Hub 服务端日志查看与桌面打开数据目录、单文件 `mesh-wss-relay` Linux 发布与一键部署脚本，以及「设置 → 用量」会话花费与 Token 排行。

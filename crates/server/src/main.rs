@@ -14,6 +14,13 @@ async fn main() {
         }
         return;
     }
+    if raw_args.first().map(String::as_str) == Some("browser-mcp") {
+        if let Err(err) = run_browser_mcp_cli(&raw_args[1..]).await {
+            eprintln!("mesh-server browser-mcp 失败: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let mut bind_addr = "0.0.0.0:39771".to_owned();
     let mut data_dir = default_data_dir();
@@ -174,4 +181,18 @@ async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
         return Err("缺少 --addr 参数或 --token-file / MESHAGENT_TEAM_TOKEN 凭据".into());
     }
     mesh_server::run_mcp_bridge(&addr, &token).await
+}
+
+async fn run_browser_mcp_cli(raw: &[String]) -> Result<(), String> {
+    let mut data_dir = default_data_dir();
+    let mut idx = 0;
+    while idx < raw.len() {
+        if raw[idx] == "--data-dir" && idx + 1 < raw.len() {
+            data_dir = PathBuf::from(&raw[idx + 1]);
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    mesh_server::run_browser_mcp(&data_dir).await
 }

@@ -1,11 +1,10 @@
-// 工作区「网页」标签页：宿主机真实 Chrome 浏览器实况（自动拉起/发现、任意网址、持久登录态、多标签、手机触控+输入、一键挂载给 Agent 共控）。
+// 工作区「网页」标签页：宿主机真实 Chrome 实况（默认与 Agent 共享同一浏览器；桌面端支持直输中英文/粘贴，移动端按需展开键盘条）。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
+import { capabilities } from "../../state/connection";
 import { errorLine, reportError } from "../../state/errors";
-import { loadExternalMcps, saveExternalMcp } from "../../state/hubActions";
-import { toast, useMesh } from "../../state/store";
 import type { CdpTargetInfo, Session, WebBrowserInfo } from "../../state/types";
 import {
   attachCdp,
@@ -20,27 +19,36 @@ import {
 } from "../../state/workspace";
 import styles from "./WebTab.module.css";
 
-const BROWSER_MCP_NAME = "browser";
+const SPECIAL_KEYS = new Set([
+  "Enter",
+  "Backspace",
+  "Tab",
+  "Escape",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+]);
 
 export function WebTab(props: { session: Session }) {
   const { session } = props;
-  const externalMcps = useMesh((s) => s.externalMcps);
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const [browser, setBrowser] = useState<WebBrowserInfo | null>(null);
   const [targets, setTargets] = useState<CdpTargetInfo[]>([]);
   const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
   const [booting, setBooting] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [mountingMcp, setMountingMcp] = useState(false);
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [frameSize, setFrameSize] = useState({ width: 1280, height: 800 });
   const [urlInput, setUrlInput] = useState("");
+  const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
 
   const attachedTabRef = useRef<string | null>(null);
   const attachSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const touchStartRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  const imeInputRef = useRef<HTMLInputElement | null>(null);
+  const imeComposingRef = useRef(false);
 
   const detachCurrent = useCallback(async () => {
     attachSeqRef.current += 1;
@@ -91,10 +99,6 @@ export function WebTab(props: { session: Session }) {
       if (mountedRef.current) setBooting(false);
     }
   }, [connectTarget]);
-
-  useEffect(() => {
-    if (isAdmin && browser) void loadExternalMcps();
-  }, [isAdmin, browser]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -190,7 +194,11 @@ export function WebTab(props: { session: Session }) {
     if (!id) return;
     const pt = mapPoint(e.currentTarget, e.clientX, e.clientY);
     if (!pt) return;
-    e.currentTarget.focus();
+    if (capabilities().hasHardwareKeyboard && imeInputRef.current) {
+      imeInputRef.current.focus({ preventScroll: true });
+    } else {
+      e.currentTarget.focus();
+    }
     void sendCdpInput(id, { kind: "click", x: pt.x, y: pt.y, button: "left" }).catch(reportError);
   };
 
@@ -242,27 +250,48 @@ export function WebTab(props: { session: Session }) {
     touchStartRef.current = null;
   };
 
-  const handleStageKeyDown = (e: React.KeyboardEvent<HTMLImageElement>) => {
+  const sendKey = (key: string) => {
     const id = attachedTabRef.current;
-    if (!id || e.metaKey || e.ctrlKey) return;
-    if (
-      [
-        "Enter",
-        "Backspace",
-        "Tab",
-        "Escape",
-        "ArrowUp",
-        "ArrowDown",
-        "ArrowLeft",
-        "ArrowRight",
-      ].includes(e.key)
-    ) {
+    if (!id) return;
+    void sendCdpInput(id, { kind: "key", key }).catch(reportError);
+  };
+
+  const handleImeKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const id = attachedTabRef.current;
+    if (!id || imeComposingRef.current || e.nativeEvent.isComposing) return;
+    if (e.metaKey || e.ctrlKey) return;
+    if (SPECIAL_KEYS.has(e.key)) {
       e.preventDefault();
       void sendCdpInput(id, { kind: "key", key: e.key }).catch(reportError);
-    } else if (e.key.length === 1) {
-      e.preventDefault();
-      void sendCdpInput(id, { kind: "text", text: e.key }).catch(reportError);
     }
+  };
+
+  const handleImeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (imeComposingRef.current) return;
+    const text = e.target.value;
+    e.target.value = "";
+    const id = attachedTabRef.current;
+    if (id && text) {
+      void sendCdpInput(id, { kind: "text", text }).catch(reportError);
+    }
+  };
+
+  const handleImeCompositionEnd = (e: React.CompositionEvent<HTMLInputElement>) => {
+    imeComposingRef.current = false;
+    const text = e.currentTarget.value;
+    e.currentTarget.value = "";
+    const id = attachedTabRef.current;
+    if (id && text) {
+      void sendCdpInput(id, { kind: "text", text }).catch(reportError);
+    }
+  };
+
+  const handleImePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const id = attachedTabRef.current;
+    const text = e.clipboardData.getData("text");
+    if (!id || !text) return;
+    e.preventDefault();
+    void sendCdpInput(id, { kind: "text", text }).catch(reportError);
   };
 
   const submitText = async (withEnter = false) => {
@@ -275,35 +304,6 @@ export function WebTab(props: { session: Session }) {
     }
     if (withEnter) {
       await sendCdpInput(id, { kind: "key", key: "Enter" }).catch(reportError);
-    }
-  };
-
-  const sendKey = (key: string) => {
-    const id = attachedTabRef.current;
-    if (!id) return;
-    void sendCdpInput(id, { kind: "key", key }).catch(reportError);
-  };
-
-  const browserMcpMounted = Boolean(
-    browser &&
-    externalMcps.some(
-      (m) => m.name === BROWSER_MCP_NAME && m.args.some((a) => a.includes(browser.cdp_url)),
-    ),
-  );
-
-  const mountForAgent = async () => {
-    if (!browser || mountingMcp) return;
-    setMountingMcp(true);
-    try {
-      const ok = await saveExternalMcp({
-        name: BROWSER_MCP_NAME,
-        command: "npx",
-        args: ["-y", "@playwright/mcp@latest", "--cdp-endpoint", browser.cdp_url],
-        env: [],
-      });
-      if (ok) toast("已挂载给 Agent 共控");
-    } finally {
-      if (mountedRef.current) setMountingMcp(false);
     }
   };
 
@@ -399,9 +399,30 @@ export function WebTab(props: { session: Session }) {
         <Button size="xs" variant="primary" onClick={() => void goToUrl()}>
           前往
         </Button>
+        <IconButton
+          title="输入键盘"
+          active={showKeyboard}
+          onClick={() => setShowKeyboard((v) => !v)}
+        >
+          <Icon name="keyboard" size={14} />
+        </IconButton>
       </div>
 
       <div className={styles.stageWrap}>
+        <input
+          ref={imeInputRef}
+          type="text"
+          aria-hidden="true"
+          tabIndex={-1}
+          className={styles.imeProxy}
+          onKeyDown={handleImeKeyDown}
+          onChange={handleImeChange}
+          onCompositionStart={() => {
+            imeComposingRef.current = true;
+          }}
+          onCompositionEnd={handleImeCompositionEnd}
+          onPaste={handleImePaste}
+        />
         {frameSrc ? (
           <img
             src={frameSrc}
@@ -413,51 +434,35 @@ export function WebTab(props: { session: Session }) {
             onTouchStart={handleTouchStart}
             onTouchMove={handleTouchMove}
             onTouchEnd={handleTouchEnd}
-            onKeyDown={handleStageKeyDown}
           />
         ) : (
           <div className={styles.empty}>等待画面…</div>
         )}
       </div>
 
-      <div className={styles.inputBar}>
-        <input
-          className={styles.textInput}
-          value={textInput}
-          placeholder="输入文字到页面焦点…"
-          onChange={(e) => setTextInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) void submitText(true);
-          }}
-        />
-        <Button size="xs" onClick={() => void submitText(false)}>
-          输入
-        </Button>
-        <button type="button" className={styles.keyPill} onClick={() => sendKey("Enter")}>
-          ↵
-        </button>
-        <button type="button" className={styles.keyPill} onClick={() => sendKey("Backspace")}>
-          ⌫
-        </button>
-        <button type="button" className={styles.keyPill} onClick={() => sendKey("Tab")}>
-          Tab
-        </button>
-      </div>
-
-      {browser ? (
-        <div className={styles.statusBar}>
-          <span className={styles.statusMeta}>
-            {browser.browser_name} · 127.0.0.1:{browser.port}
-          </span>
-          {isAdmin ? (
-            <Button
-              size="xs"
-              disabled={browserMcpMounted || mountingMcp}
-              onClick={() => void mountForAgent()}
-            >
-              {browserMcpMounted ? "Agent 已共控" : mountingMcp ? "挂载中…" : "供 Agent 共控"}
-            </Button>
-          ) : null}
+      {showKeyboard ? (
+        <div className={styles.inputBar}>
+          <input
+            className={styles.textInput}
+            value={textInput}
+            placeholder="输入文字到页面焦点…"
+            onChange={(e) => setTextInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) void submitText(true);
+            }}
+          />
+          <Button size="xs" onClick={() => void submitText(false)}>
+            输入
+          </Button>
+          <button type="button" className={styles.keyPill} onClick={() => sendKey("Enter")}>
+            ↵
+          </button>
+          <button type="button" className={styles.keyPill} onClick={() => sendKey("Backspace")}>
+            ⌫
+          </button>
+          <button type="button" className={styles.keyPill} onClick={() => sendKey("Tab")}>
+            Tab
+          </button>
         </div>
       ) : null}
     </div>

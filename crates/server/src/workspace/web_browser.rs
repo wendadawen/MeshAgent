@@ -89,26 +89,7 @@ pub(super) async fn launch_managed_browser(
     }
 
     let port = pick_cdp_port()?;
-    let mut cmd = Command::new(&bin);
-    cmd.args([
-        "--headless=new",
-        "--remote-debugging-address=127.0.0.1",
-        &format!("--remote-debugging-port={port}"),
-        &format!("--user-data-dir={}", profile_dir.display()),
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-background-networking",
-        "--window-size=1280,800",
-        "about:blank",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| WorkspaceError::Io(format!("启动宿主机浏览器失败: {err}")))?;
+    let mut child = spawn_chrome_on_port(&bin, &profile_dir, port, true)?;
 
     let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
@@ -127,6 +108,82 @@ pub(super) async fn launch_managed_browser(
     Err(WorkspaceError::Io(format!(
         "等待宿主机浏览器在端口 {port} 就绪超时"
     )))
+}
+
+/// 供 `mesh-server browser-mcp` 按需确保宿主机共享 Chrome 在目标端口运行（独立托管不随单会话退出而杀掉）。
+pub(super) async fn ensure_detached_browser_on_port(
+    data_dir: &Path,
+    port: u16,
+) -> Result<(), WorkspaceError> {
+    if probe_cdp_port(port).await.is_some() {
+        return Ok(());
+    }
+    let bin = find_chrome_binary().ok_or_else(|| {
+        WorkspaceError::NotFound(
+            "未在 Hub 机器上找到 Chrome / Chromium / Edge，请安装 Chrome 后重试（或设置 MESHAGENT_CHROME_BIN）"
+                .into(),
+        )
+    })?;
+    let profile_dir = data_dir.join("browser-profile");
+    tokio::fs::create_dir_all(&profile_dir)
+        .await
+        .map_err(|err| WorkspaceError::Io(format!("创建浏览器配置目录失败: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut child = spawn_chrome_on_port(&bin, &profile_dir, port, false)?;
+    let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        if probe_cdp_port(port).await.is_some() {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // 并发会话同时触发拉起时，后启动实例会因 SingletonLock 退出；宽限探测若已有实例就绪则直接放行。
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if probe_cdp_port(port).await.is_some() {
+                    return Ok(());
+                }
+            }
+            return Err(WorkspaceError::Io(format!(
+                "宿主机浏览器启动后立即退出（状态: {status}）"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let _ = child.start_kill();
+    Err(WorkspaceError::Io(format!(
+        "等待宿主机浏览器在端口 {port} 就绪超时"
+    )))
+}
+
+fn spawn_chrome_on_port(
+    bin: &Path,
+    profile_dir: &Path,
+    port: u16,
+    kill_on_drop: bool,
+) -> Result<Child, WorkspaceError> {
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--headless=new",
+        "--remote-debugging-address=127.0.0.1",
+        &format!("--remote-debugging-port={port}"),
+        &format!("--user-data-dir={}", profile_dir.display()),
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--window-size=1280,800",
+        "about:blank",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(kill_on_drop);
+    cmd.spawn()
+        .map_err(|err| WorkspaceError::Io(format!("启动宿主机浏览器失败: {err}")))
 }
 
 /// 在指定 CDP 端口的浏览器中新建标签页（兼容新版 Chrome `PUT /json/new` 与旧版 `GET /json/new`）。
@@ -171,7 +228,7 @@ pub(super) async fn cdp_close_tab(port: u16, target_id: &str) -> Result<(), Work
     Ok(())
 }
 
-fn pick_cdp_port() -> Result<u16, WorkspaceError> {
+pub(super) fn pick_cdp_port() -> Result<u16, WorkspaceError> {
     if TcpListener::bind(("127.0.0.1", 9222)).is_ok() {
         return Ok(9222);
     }
