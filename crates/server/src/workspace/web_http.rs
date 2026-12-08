@@ -173,21 +173,30 @@ pub(super) async fn loopback_http_request(
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
     let mut raw = Vec::new();
-    tokio::time::timeout(
-        timeout,
-        (&mut stream)
-            .take((MAX_HTTP_BODY_BYTES + 64 * 1024) as u64)
-            .read_to_end(&mut raw),
-    )
-    .await
-    .map_err(|_| WorkspaceError::Io("读取本机 HTTP 响应超时".into()))?
-    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() >= 64 * 1024 {
+            return Err(WorkspaceError::Io("本机 HTTP 响应头过大".into()));
+        }
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Err(WorkspaceError::Io("读取本机 HTTP 响应头超时".into()));
+        }
+        let mut buf = [0u8; 4096];
+        let n = tokio::time::timeout(remain, stream.read(&mut buf))
+            .await
+            .map_err(|_| WorkspaceError::Io("读取本机 HTTP 响应头超时".into()))?
+            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+        if n == 0 {
+            return Err(WorkspaceError::Io("无效的 HTTP 响应头".into()));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    };
 
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| WorkspaceError::Io("无效的 HTTP 响应头".into()))?;
-    let header_text = String::from_utf8_lossy(&raw[..split]);
+    let header_text = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = header_text.lines();
     let status = lines
         .next()
@@ -197,24 +206,97 @@ pub(super) async fn loopback_http_request(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
     let mut content_type = "text/plain; charset=utf-8".to_owned();
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
     for (k, v) in lines.filter_map(|line| line.split_once(':')) {
+        let key = k.trim();
         let val = v.trim();
-        if k.trim().eq_ignore_ascii_case("content-type") {
+        if key.eq_ignore_ascii_case("content-type") {
             content_type = val.to_owned();
-        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if let Ok(n) = val.parse::<usize>() {
+                content_length = Some(n.min(MAX_HTTP_BODY_BYTES));
+            }
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
             && val.to_ascii_lowercase().contains("chunked")
         {
             chunked = true;
         }
     }
-    let mut body = if chunked {
-        decode_chunked(&raw[split + 4..])
-    } else {
-        raw[split + 4..].to_vec()
-    };
+
+    let body_start = header_end + 4;
+    let mut body = raw[body_start..].to_vec();
+    let no_body = status == 204 || status == 304 || method.eq_ignore_ascii_case("HEAD");
+
+    if !no_body {
+        if let Some(expected) = content_length {
+            while body.len() < expected {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain.is_zero() {
+                    return Err(WorkspaceError::Io("读取本机 HTTP 响应超时".into()));
+                }
+                let mut buf = [0u8; 8192];
+                let n = tokio::time::timeout(remain, stream.read(&mut buf))
+                    .await
+                    .map_err(|_| WorkspaceError::Io("读取本机 HTTP 响应超时".into()))?
+                    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            body.truncate(expected);
+        } else if chunked {
+            while !is_chunked_complete(&body) && body.len() < MAX_HTTP_BODY_BYTES {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain.is_zero() {
+                    return Err(WorkspaceError::Io("读取本机 HTTP 分块响应超时".into()));
+                }
+                let mut buf = [0u8; 8192];
+                let n = tokio::time::timeout(remain, stream.read(&mut buf))
+                    .await
+                    .map_err(|_| WorkspaceError::Io("读取本机 HTTP 分块响应超时".into()))?
+                    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            body = decode_chunked(&body);
+        } else {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let mut rest = Vec::new();
+            let _ = tokio::time::timeout(
+                remain,
+                (&mut stream)
+                    .take(MAX_HTTP_BODY_BYTES.saturating_sub(body.len()) as u64)
+                    .read_to_end(&mut rest),
+            )
+            .await;
+            body.extend_from_slice(&rest);
+        }
+    }
     body.truncate(MAX_HTTP_BODY_BYTES);
     Ok((status, content_type, body))
+}
+
+fn is_chunked_complete(mut data: &[u8]) -> bool {
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&data[..pos]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        data = &data[pos + 2..];
+        if size == 0 {
+            return data.len() >= 2;
+        }
+        if data.len() < size + 2 {
+            return false;
+        }
+        data = &data[size + 2..];
+    }
+    false
 }
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
@@ -285,5 +367,42 @@ mod tests {
         assert!(validate_cdp_navigate_url("chrome://settings").is_err());
         assert!(validate_target_id("ABC-123_def").is_ok());
         assert!(validate_target_id("../bad").is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_http_returns_immediately_on_keepalive_content_length() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let body = br#"{"Browser":"Chrome/158.0"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write head");
+            sock.write_all(body).await.expect("write body");
+            // 模拟 Chrome CDP HTTP/1.1 keep-alive：发完响应体后保持 TCP 连接不主动关闭。
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let (status, ct, bytes) = loopback_http_request(
+            "GET",
+            "127.0.0.1",
+            "127.0.0.1",
+            port,
+            "/json/version",
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("must not wait for EOF");
+        assert_eq!(status, 200);
+        assert!(ct.contains("application/json"));
+        assert_eq!(bytes, br#"{"Browser":"Chrome/158.0"}"#);
+        server.abort();
     }
 }

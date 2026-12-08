@@ -41,10 +41,32 @@
 }
 
 .childRow {
-  margin-left: 14px;
+  margin-left: 12px;
+}
+
+.grandChildRow {
+  margin-left: 24px;
 }
 
 .rowTop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.procName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statsRow {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -54,8 +76,8 @@
 .pid {
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  font-weight: 600;
-  color: var(--color-text);
+  font-weight: 560;
+  color: var(--color-text-2);
 }
 
 .stat {
@@ -65,16 +87,18 @@
 }
 
 .rowTop button {
+  flex: none;
   margin-left: auto;
 }
 
 .cmd {
-  overflow: hidden;
   font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--fs-2xs);
+  line-height: 1.4;
+  color: var(--color-text-3);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
 }
 
 .empty {
