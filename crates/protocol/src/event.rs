@@ -82,11 +82,14 @@ pub enum Event {
         name: String,
         input_summary: String,
     },
-    /// 工具调用完成（输出原文落盘）。
+    /// 工具调用完成（输出原文落盘；若启动时缺少真实入参摘要，可在完成态回填）。
     ToolFinished {
         call_id: String,
         ok: bool,
         output_summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        input_summary: Option<String>,
     },
     /// 请求确认工具执行。
     ApprovalRequested { request: ApprovalRequest },

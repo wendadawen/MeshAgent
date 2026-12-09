@@ -430,6 +430,7 @@ mod tests {
                     call_id: format!("c{turn}"),
                     ok: true,
                     output_summary: "巨型工具日志内容".repeat(2500),
+                    input_summary: None,
                 },
             ));
             seq += 1;
@@ -479,6 +480,7 @@ mod tests {
                     call_id: "c1".into(),
                     ok: true,
                     output_summary: "version = 0.5.6".into(),
+                    input_summary: None,
                 },
             ),
             env(

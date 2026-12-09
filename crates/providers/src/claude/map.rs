@@ -194,6 +194,7 @@ impl ClaudeTurnParser {
                 call_id,
                 ok,
                 output_summary: output,
+                input_summary: None,
             });
         }
         out

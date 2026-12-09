@@ -494,8 +494,19 @@ async fn collect_agent_texts_from_store(
                 Event::ToolStarted { input_summary, .. } if !input_summary.is_empty() => {
                     texts.push(input_summary);
                 }
-                Event::ToolFinished { output_summary, .. } if !output_summary.is_empty() => {
-                    texts.push(output_summary);
+                Event::ToolFinished {
+                    output_summary,
+                    input_summary,
+                    ..
+                } => {
+                    if let Some(inp) = input_summary
+                        && !inp.is_empty()
+                    {
+                        texts.push(inp);
+                    }
+                    if !output_summary.is_empty() {
+                        texts.push(output_summary);
+                    }
                 }
                 _ => {}
             }

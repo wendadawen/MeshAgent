@@ -1,0 +1,383 @@
+//! Codex 工具调用（commandExecution / fileChange / mcpToolCall / webSearch）事件解析。
+//!
+//! 对照 `codex app-server generate-json-schema` 真实 `ThreadItem` 定义：
+//! - `webSearch` 在 `item/started` 阶段常下发 `"query": ""`，真实搜索词与 `action`/`results` 在 `item/completed` 到达；
+//! - `fileChange` 通过 `changes[].path` 与 `changes[].diff` 描述改动文件与补丁；
+//! - `mcpToolCall` 输出字段在 `result.content[].text` / `result.structuredContent` / `error.message`。
+
+use serde_json::Value;
+
+use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
+use crate::traits::DriverEvent;
+
+pub(crate) fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
+    let Some(item) = params.get("item") else {
+        return Vec::new();
+    };
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let call_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("item")
+        .to_string();
+    let (name, summary) = match kind {
+        "commandExecution" => (
+            "shell",
+            trimmed_str(item, "command").unwrap_or_else(|| "执行命令".to_string()),
+        ),
+        "fileChange" => ("edit", file_change_summary(item).unwrap_or_default()),
+        "mcpToolCall" => ("mcp", mcp_tool_summary(item)),
+        "webSearch" => ("search", web_search_summary(item).unwrap_or_default()),
+        _ => return Vec::new(),
+    };
+    vec![DriverEvent::ToolStarted {
+        call_id,
+        name: name.into(),
+        input_summary: truncate_chars(&summary, TOOL_PAYLOAD_GUARD_CHARS),
+    }]
+}
+
+pub(crate) fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
+    let Some(item) = params.get("item") else {
+        return Vec::new();
+    };
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(
+        kind,
+        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch"
+    ) {
+        return Vec::new();
+    }
+    let call_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("item")
+        .to_string();
+    let status = item
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let ok = !matches!(status, "failed" | "declined" | "error" | "cancelled")
+        && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0;
+
+    let backfill_input = match kind {
+        "webSearch" => web_search_summary(item),
+        "fileChange" => file_change_summary(item),
+        "commandExecution" => trimmed_str(item, "command"),
+        _ => None,
+    }
+    .map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS));
+
+    let raw_output = match kind {
+        "webSearch" => web_search_output(item),
+        "fileChange" => file_change_output(item),
+        "mcpToolCall" => mcp_tool_output(item),
+        _ => generic_tool_output(item),
+    };
+    let output_summary = raw_output
+        .map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS))
+        .unwrap_or_default();
+
+    vec![DriverEvent::ToolFinished {
+        call_id,
+        ok,
+        output_summary,
+        input_summary: backfill_input,
+    }]
+}
+
+fn trimmed_str(obj: &Value, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn mcp_tool_summary(item: &Value) -> String {
+    let tool = trimmed_str(item, "tool").unwrap_or_else(|| "mcp".to_string());
+    let server = trimmed_str(item, "server").unwrap_or_default();
+    if server.is_empty() {
+        tool
+    } else {
+        format!("{server}:{tool}")
+    }
+}
+
+fn web_search_summary(item: &Value) -> Option<String> {
+    if let Some(q) = trimmed_str(item, "query") {
+        return Some(q);
+    }
+    let action = item.get("action")?;
+    match action.get("type").and_then(Value::as_str).unwrap_or("") {
+        "search" => {
+            if let Some(q) = trimmed_str(action, "query") {
+                return Some(q);
+            }
+            let queries: Vec<&str> = action
+                .get("queries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!queries.is_empty()).then(|| queries.join(" / "))
+        }
+        "openPage" => trimmed_str(action, "url"),
+        "findInPage" => match (trimmed_str(action, "pattern"), trimmed_str(action, "url")) {
+            (Some(p), Some(u)) => Some(format!("{p} @ {u}")),
+            (Some(p), None) => Some(p),
+            (None, Some(u)) => Some(u),
+            (None, None) => None,
+        },
+        _ => None,
+    }
+}
+
+fn web_search_output(item: &Value) -> Option<String> {
+    if let Some(results) = item.get("results").and_then(Value::as_array) {
+        let lines: Vec<String> = results
+            .iter()
+            .filter_map(|entry| {
+                let title = trimmed_str(entry, "title");
+                let url = trimmed_str(entry, "url");
+                let snippet = trimmed_str(entry, "snippet").or_else(|| trimmed_str(entry, "text"));
+                match (title, url, snippet) {
+                    (Some(t), Some(u), Some(s)) => Some(format!("{t}\n{u}\n{s}")),
+                    (Some(t), Some(u), None) => Some(format!("{t} — {u}")),
+                    (Some(t), None, Some(s)) => Some(format!("{t}: {s}")),
+                    (Some(t), None, None) => Some(t),
+                    (None, Some(u), Some(s)) => Some(format!("{u}\n{s}")),
+                    (None, Some(u), None) => Some(u),
+                    (None, None, Some(s)) => Some(s),
+                    (None, None, None) => {
+                        let raw = entry.to_string();
+                        (raw != "null" && raw != "{}").then_some(raw)
+                    }
+                }
+            })
+            .collect();
+        if !lines.is_empty() {
+            return Some(lines.join("\n\n"));
+        }
+    }
+    let action = item.get("action")?;
+    match action.get("type").and_then(Value::as_str).unwrap_or("") {
+        "openPage" => trimmed_str(action, "url").map(|u| format!("打开网页: {u}")),
+        "findInPage" => match (trimmed_str(action, "pattern"), trimmed_str(action, "url")) {
+            (Some(p), Some(u)) => Some(format!("页内查找「{p}」@ {u}")),
+            (Some(p), None) => Some(format!("页内查找「{p}」")),
+            _ => None,
+        },
+        "search" => {
+            let queries: Vec<&str> = action
+                .get("queries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if queries.len() > 1 {
+                Some(queries.join("\n"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn file_change_summary(item: &Value) -> Option<String> {
+    let changes = item.get("changes").and_then(Value::as_array)?;
+    let mut paths: Vec<&str> = Vec::new();
+    for ch in changes {
+        if let Some(p) = ch
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !paths.contains(&p)
+        {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    if paths.len() <= 3 {
+        Some(paths.join("、"))
+    } else {
+        Some(format!(
+            "{} 等 {} 个文件",
+            paths[..3].join("、"),
+            paths.len()
+        ))
+    }
+}
+
+fn file_change_output(item: &Value) -> Option<String> {
+    let changes = item.get("changes").and_then(Value::as_array)?;
+    let sections: Vec<String> = changes
+        .iter()
+        .filter_map(|ch| {
+            let path = trimmed_str(ch, "path")?;
+            let diff = trimmed_str(ch, "diff");
+            Some(match diff {
+                Some(d) => format!("--- {path}\n{d}"),
+                None => path,
+            })
+        })
+        .collect();
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+fn mcp_tool_output(item: &Value) -> Option<String> {
+    if let Some(result) = item.get("result") {
+        if let Some(content) = result.get("content").and_then(Value::as_array) {
+            let parts: Vec<&str> = content
+                .iter()
+                .filter_map(|c| {
+                    c.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| c.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .collect();
+            if !parts.is_empty() {
+                return Some(parts.join("\n"));
+            }
+        }
+        if let Some(structured) = result.get("structuredContent")
+            && !structured.is_null()
+        {
+            let raw = structured.to_string();
+            if raw != "{}" && raw != "[]" {
+                return Some(raw);
+            }
+        }
+    }
+    generic_tool_output(item)
+}
+
+fn generic_tool_output(item: &Value) -> Option<String> {
+    item.get("aggregatedOutput")
+        .or_else(|| item.get("output"))
+        .or_else(|| item.get("error").and_then(|e| e.get("message")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn web_search_backfills_real_query_and_results_from_completed_item() {
+        // 真实 codex app-server 在 item/started 常下发 query: ""，在 item/completed 才给出真实搜索词与结果
+        let started = map_tool_started(&json!({
+            "item": { "type": "webSearch", "id": "ws-1", "query": "", "action": null }
+        }));
+        assert!(matches!(
+            started.as_slice(),
+            [DriverEvent::ToolStarted { call_id, name, input_summary }]
+                if call_id == "ws-1" && name == "search" && input_summary.is_empty()
+        ));
+
+        let completed = map_tool_completed(&json!({
+            "item": {
+                "type": "webSearch",
+                "id": "ws-1",
+                "query": "",
+                "action": {
+                    "type": "search",
+                    "query": "vllm rocm aiter mla sparse",
+                    "queries": ["vllm rocm aiter mla sparse"]
+                },
+                "results": [
+                    { "title": "vLLM ROCm MLA", "url": "https://example.com/mla" }
+                ]
+            }
+        }));
+        assert!(matches!(
+            completed.as_slice(),
+            [DriverEvent::ToolFinished {
+                call_id,
+                ok: true,
+                input_summary: Some(q),
+                output_summary,
+            }] if call_id == "ws-1"
+                && q == "vllm rocm aiter mla sparse"
+                && output_summary.contains("vLLM ROCm MLA")
+        ));
+    }
+
+    #[test]
+    fn web_search_open_page_and_file_change_and_mcp_extract_real_fields() {
+        let open_page = map_tool_completed(&json!({
+            "item": {
+                "type": "webSearch",
+                "id": "ws-2",
+                "query": "",
+                "action": { "type": "openPage", "url": "https://docs.vllm.ai/en/latest/" }
+            }
+        }));
+        assert!(matches!(
+            open_page.as_slice(),
+            [DriverEvent::ToolFinished {
+                input_summary: Some(url),
+                output_summary,
+                ..
+            }] if url == "https://docs.vllm.ai/en/latest/"
+                && output_summary.contains("https://docs.vllm.ai/en/latest/")
+        ));
+
+        let fc = map_tool_completed(&json!({
+            "item": {
+                "type": "fileChange",
+                "id": "fc-1",
+                "status": "completed",
+                "changes": [
+                    { "path": "src/main.rs", "kind": "update", "diff": "+println!(\"hi\");" }
+                ]
+            }
+        }));
+        assert!(matches!(
+            fc.as_slice(),
+            [DriverEvent::ToolFinished {
+                input_summary: Some(paths),
+                output_summary,
+                ..
+            }] if paths == "src/main.rs" && output_summary.contains("+println!")
+        ));
+
+        let mcp = map_tool_completed(&json!({
+            "item": {
+                "type": "mcpToolCall",
+                "id": "mcp-1",
+                "server": "mesh_bg",
+                "tool": "mesh_bg_list",
+                "status": "completed",
+                "result": {
+                    "content": [{ "type": "text", "text": "2 tasks running" }]
+                }
+            }
+        }));
+        assert!(matches!(
+            mcp.as_slice(),
+            [DriverEvent::ToolFinished {
+                output_summary,
+                ok: true,
+                ..
+            }] if output_summary == "2 tasks running"
+        ));
+    }
+}
