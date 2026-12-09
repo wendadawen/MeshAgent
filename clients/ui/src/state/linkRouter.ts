@@ -30,7 +30,13 @@ export function normalizeRelativePath(parts: string[]): string | null {
   return stack.length > 0 ? stack.join("/") : null;
 }
 
-/** 结合当前预览文件路径（如有）把 Markdown 相对路径解析为工作区根相对路径。 */
+/** 判断路径是否为宿主机绝对路径或 `~/` 主目录路径。 */
+export function isAbsoluteFilePath(path: string): boolean {
+  const s = path.trim();
+  return s.startsWith("/") || s.startsWith("~/") || /^[a-zA-Z]:\//.test(s);
+}
+
+/** 结合当前预览文件路径（如有）把 Markdown 相对路径解析为工作区根相对路径（外部绝对基路径下则解析为绝对路径）。 */
 export function resolveRelativeWorkspacePath(
   rawPath: string,
   baseFilePath?: string,
@@ -38,10 +44,24 @@ export function resolveRelativeWorkspacePath(
   const cleaned = safeDecode(rawPath.split(/[?#]/)[0] ?? "")
     .replace(/\\/g, "/")
     .trim();
-  if (!cleaned || cleaned.startsWith("/") || /^[a-zA-Z]:\//.test(cleaned)) {
+  if (!cleaned) return null;
+  if (isAbsoluteFilePath(cleaned)) {
     return null;
   }
-  const baseParts = baseFilePath ? baseFilePath.replace(/\\/g, "/").split("/").slice(0, -1) : [];
+  const baseNorm = baseFilePath?.replace(/\\/g, "/").trim() ?? "";
+  if (baseNorm && isAbsoluteFilePath(baseNorm)) {
+    const driveMatch = /^([a-zA-Z]:)\/(.*)$/.exec(baseNorm);
+    const prefix = driveMatch?.[1] ? `${driveMatch[1]}/` : baseNorm.startsWith("~/") ? "~/" : "/";
+    const body = driveMatch?.[2]
+      ? driveMatch[2]
+      : baseNorm.startsWith("~/")
+        ? baseNorm.slice(2)
+        : baseNorm.slice(1);
+    const dirParts = body.split("/").slice(0, -1);
+    const resolved = normalizeRelativePath([...dirParts, ...cleaned.split("/")]);
+    return resolved ? `${prefix}${resolved}` : null;
+  }
+  const baseParts = baseNorm ? baseNorm.split("/").slice(0, -1) : [];
   return normalizeRelativePath([...baseParts, ...cleaned.split("/")]);
 }
 
@@ -133,7 +153,7 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
 
   const session = useMesh.getState().sessions.find((s) => s.id === sessionId);
   const cwd = session?.cwd?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
-  const isAbs = target.path.startsWith("/") || /^[a-zA-Z]:\//.test(target.path);
+  const isAbs = isAbsoluteFilePath(target.path);
 
   if (isAbs) {
     if (cwd && target.path.startsWith(`${cwd}/`)) {
@@ -143,8 +163,17 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
         return;
       }
     }
-    copyText(target.path, "不在当前项目目录，已复制路径");
+    // 项目外绝对路径（如 Agy 报告、计划文档或会话提及文件）直交 Hub 受控只读鉴权与预览。
+    openWorkspaceFile(sessionId, target.path, target.line, target.endLine);
     return;
+  }
+
+  if (baseFilePath && isAbsoluteFilePath(baseFilePath)) {
+    const extTarget = resolveRelativeWorkspacePath(target.path, baseFilePath);
+    if (extTarget) {
+      openWorkspaceFile(sessionId, extTarget, target.line, target.endLine);
+      return;
+    }
   }
 
   if (!cwd) {

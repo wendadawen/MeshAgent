@@ -56,6 +56,9 @@ pub trait FileSystem: Send + Sync {
     /// 只读读取项目根目录内的指定文件（大文件自动截断，二进制文件安全标记）。
     async fn read_file(&self, root: &Path, rel_path: &str) -> Result<FileContent, WorkspaceError>;
 
+    /// 只读读取已通过安全鉴权的宿主机绝对路径文件（与 `read_file` 共享大小限制与预览格式规则）。
+    async fn read_external_file(&self, abs_path: &Path) -> Result<FileContent, WorkspaceError>;
+
     /// 在项目根目录内按文件名或文本内容搜索（自动跳过 `.git`/`node_modules`/`target`）。
     async fn search_files(
         &self,

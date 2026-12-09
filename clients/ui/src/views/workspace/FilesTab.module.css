@@ -211,6 +211,16 @@
   color: var(--color-text-3);
 }
 
+.extChip {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--color-accent-soft);
+  font-size: var(--fs-2xs);
+  font-weight: 560;
+  color: var(--color-accent);
+}
+
 .mdWrap {
   flex: 1;
   min-height: 0;
