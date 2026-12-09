@@ -25,6 +25,7 @@ BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 
 # 获取本机系统与芯片架构标识（例如 aarch64-apple-darwin），打包内嵌程序时需要拼在文件名后面
 HOST = $(shell rustc --print host-tuple)
+UPDATER_ARCH = $(if $(filter aarch64-apple-darwin,$(HOST)),darwin-aarch64,$(if $(filter x86_64-apple-darwin,$(HOST)),darwin-x86_64,$(HOST)))
 
 # 正式发版的更新包下载目录前缀（用于生成 latest.json，可通过环境变量覆盖）
 RELEASE_BASE_URL ?= https://github.com/wendadawen/MeshAgent/releases/latest/download/
@@ -81,8 +82,7 @@ release:
 # 仅认 Tauri 标准环境变量 TAURI_SIGNING_PRIVATE_KEY（可填密钥内容或文件路径）
 	@if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
 		TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
-		UPDATER_ARCH=$$(case "$(HOST)" in aarch64-apple-darwin) echo "darwin-aarch64";; x86_64-apple-darwin) echo "darwin-x86_64";; *) echo "$(HOST)";; esac); \
-		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "$${UPDATER_ARCH}=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
+		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "$(UPDATER_ARCH)=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
 	else \
 		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次打未签名安装包"; \
 		npm --prefix clients/desktop run build -- --config '{"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
