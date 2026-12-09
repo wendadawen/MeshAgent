@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import { capabilities } from "../../state/connection";
 import { errorLine, reportError } from "../../state/errors";
 import { useMesh } from "../../state/store";
@@ -60,7 +61,18 @@ export function WebTab(props: { session: Session }) {
   const pendingUrlRef = useRef<string | null>(null);
   const viewportModeRef = useRef<WebViewportMode>("fit");
   const lastViewportKeyRef = useRef("");
+  const urlEditingRef = useRef(false);
+  const readerSeqRef = useRef(0);
+  const timersRef = useRef<number[]>([]);
   const webOpenRequest = useMesh((s) => s.webOpenRequest);
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id);
+      if (mountedRef.current) fn();
+    }, ms);
+    timersRef.current.push(id);
+  }, []);
 
   browserRef.current = browser;
   targetsRef.current = targets;
@@ -119,7 +131,7 @@ export function WebTab(props: { session: Session }) {
         if (active && isBlankBrowserUrl(active.url) && attachedTabRef.current) {
           setUrlInput(url);
           await navigateCdp(attachedTabRef.current, { kind: "goto", url });
-          window.setTimeout(() => {
+          scheduleTimer(() => {
             void listCdpTargets(info.port, session.id)
               .then((next) => mountedRef.current && setTargets(next))
               .catch(() => undefined);
@@ -132,7 +144,7 @@ export function WebTab(props: { session: Session }) {
           if (tabId && mountedRef.current) {
             setUrlInput(url);
             await navigateCdp(tabId, { kind: "goto", url });
-            window.setTimeout(() => {
+            scheduleTimer(() => {
               void listCdpTargets(info.port, session.id)
                 .then((next) => mountedRef.current && setTargets(next))
                 .catch(() => undefined);
@@ -148,7 +160,7 @@ export function WebTab(props: { session: Session }) {
         if (mountedRef.current) reportError(err);
       }
     },
-    [connectTarget, session.id],
+    [connectTarget, scheduleTimer, session.id],
   );
 
   const bootBrowser = useCallback(async () => {
@@ -204,6 +216,8 @@ export function WebTab(props: { session: Session }) {
     void bootBrowser();
     return () => {
       mountedRef.current = false;
+      for (const id of timersRef.current) window.clearTimeout(id);
+      timersRef.current = [];
       void detachCurrent();
     };
   }, [bootBrowser, detachCurrent]);
@@ -240,7 +254,7 @@ export function WebTab(props: { session: Session }) {
           }
         } else {
           const cur = next.find((t) => t.id === activeTargetIdRef.current);
-          if (cur && cur.url && cur.url !== "about:blank") {
+          if (!urlEditingRef.current && cur && cur.url && cur.url !== "about:blank") {
             setUrlInput(cur.url);
           }
         }
@@ -265,7 +279,7 @@ export function WebTab(props: { session: Session }) {
         if (env.event.width > 0 && env.event.height > 0) {
           setFrameSize({ width: env.event.width, height: env.event.height });
         }
-        if (env.event.target_url && env.event.target_url !== "about:blank") {
+        if (!urlEditingRef.current && env.event.target_url && env.event.target_url !== "about:blank") {
           setUrlInput(env.event.target_url);
         }
         return;
@@ -303,9 +317,10 @@ export function WebTab(props: { session: Session }) {
     try {
       await closeCdpTab(browser.port, target.id);
       if (!mountedRef.current) return;
-      const remain = targets.filter((t) => t.id !== target.id);
+      const remain = targetsRef.current.filter((t) => t.id !== target.id);
+      targetsRef.current = remain;
       setTargets(remain);
-      if (activeTargetId === target.id) {
+      if (activeTargetIdRef.current === target.id) {
         if (remain[0]) {
           await connectTarget(remain[0]);
         } else {
@@ -353,7 +368,7 @@ export function WebTab(props: { session: Session }) {
     if (!id || !raw) return;
     try {
       await navigateCdp(id, { kind: "goto", url: raw });
-      window.setTimeout(() => void refreshTabs(), 800);
+      scheduleTimer(() => void refreshTabs(), 800);
     } catch (err) {
       reportError(err);
     }
@@ -381,18 +396,21 @@ export function WebTab(props: { session: Session }) {
   const openTextReader = async () => {
     const id = attachedTabRef.current;
     if (!id) return;
+    const seq = (readerSeqRef.current += 1);
     setReaderOpen(true);
     setReaderLoading(true);
     try {
       const text = await extractCdpText(id, false);
-      if (mountedRef.current) setReaderText(text);
+      if (mountedRef.current && readerSeqRef.current === seq && attachedTabRef.current === id) {
+        setReaderText(text);
+      }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && readerSeqRef.current === seq) {
         setReaderOpen(false);
         reportError(err);
       }
     } finally {
-      if (mountedRef.current) setReaderLoading(false);
+      if (mountedRef.current && readerSeqRef.current === seq) setReaderLoading(false);
     }
   };
 
@@ -480,9 +498,19 @@ export function WebTab(props: { session: Session }) {
           className={styles.urlInput}
           value={urlInput}
           placeholder="输入任意网址…"
+          onFocus={() => {
+            urlEditingRef.current = true;
+          }}
+          onBlur={() => {
+            urlEditingRef.current = false;
+          }}
           onChange={(e) => setUrlInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) void goToUrl();
+            if (e.key === "Enter" && !isComposing(e)) {
+              urlEditingRef.current = false;
+              e.currentTarget.blur();
+              void goToUrl();
+            }
           }}
         />
         <Button size="xs" variant="primary" onClick={() => void goToUrl()}>
@@ -537,7 +565,7 @@ export function WebTab(props: { session: Session }) {
             placeholder="输入文字到页面焦点…"
             onChange={(e) => setTextInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) void submitText(true);
+              if (e.key === "Enter" && !isComposing(e)) void submitText(true);
             }}
           />
           <Button size="xs" onClick={() => void submitText(false)}>

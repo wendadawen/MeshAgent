@@ -105,21 +105,28 @@ export function FilesTab(props: { session: Session }) {
     if (next && !tree[entry.path]) void loadDir(entry.path);
   };
 
+  const previewRef = useRef<{ file: FileContent; line?: number; endLine?: number } | null>(null);
+  previewRef.current = preview;
+  const historyRef = useRef<{ file: FileContent; line?: number; endLine?: number }[]>([]);
+  historyRef.current = history;
+
   const openFile = useCallback(
-    async (rel: string, opts?: { line?: number; endLine?: number; pushHistory?: boolean }) => {
+    async (
+      rel: string,
+      opts?: { line?: number; endLine?: number; pushHistory?: boolean; keepHistory?: boolean },
+    ) => {
       const seq = (fileReqRef.current += 1);
       setLoadingFile(true);
       try {
         const file = await readWorkspaceFile(session.id, rel);
         if (mountedRef.current && fileReqRef.current === seq) {
-          setPreview((prev) => {
-            if (opts?.pushHistory && prev && prev.file.path !== file.path) {
-              setHistory((stack) => [...stack.slice(-19), prev]);
-            } else if (!opts?.pushHistory) {
-              setHistory([]);
-            }
-            return { file, line: opts?.line, endLine: opts?.endLine };
-          });
+          const prev = previewRef.current;
+          if (opts?.pushHistory && prev && prev.file.path !== file.path) {
+            setHistory((stack) => [...stack.slice(-19), prev]);
+          } else if (!opts?.pushHistory && !opts?.keepHistory) {
+            setHistory([]);
+          }
+          setPreview({ file, line: opts?.line, endLine: opts?.endLine });
         }
       } catch (err) {
         if (mountedRef.current && fileReqRef.current === seq) reportError(err);
@@ -141,15 +148,14 @@ export function FilesTab(props: { session: Session }) {
   }, [fileOpenRequest, session.id, openFile]);
 
   const handlePreviewBack = () => {
-    setHistory((stack) => {
-      if (stack.length === 0) {
-        setPreview(null);
-        return stack;
-      }
-      const prev = stack[stack.length - 1] ?? null;
-      setPreview(prev);
-      return stack.slice(0, -1);
-    });
+    const stack = historyRef.current;
+    if (stack.length === 0) {
+      setPreview(null);
+      return;
+    }
+    const prev = stack[stack.length - 1] ?? null;
+    setHistory(stack.slice(0, -1));
+    setPreview(prev);
   };
 
   const quotePath = (ref: string) => {
@@ -219,7 +225,7 @@ export function FilesTab(props: { session: Session }) {
           void openFile(preview.file.path, {
             line: preview.line,
             endLine: preview.endLine,
-            pushHistory: false,
+            keepHistory: true,
           })
         }
         onQuote={quotePath}
@@ -274,7 +280,7 @@ export function FilesTab(props: { session: Session }) {
                 key={`${m.path}-${m.line ?? 0}-${i}`}
                 type="button"
                 className={styles.matchRow}
-                onClick={() => void openFile(m.path)}
+                onClick={() => void openFile(m.path, { line: m.line ?? undefined })}
               >
                 <span className={styles.matchPath}>
                   <span className={styles.fileIco}>

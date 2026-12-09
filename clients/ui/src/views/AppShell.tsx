@@ -105,13 +105,15 @@ export function AppShell() {
     sign: -1,
     get: () => usePrefs.getState().panelWidth,
     apply: (w) => {
-      const max = Math.max(SIZE.panel.min, window.innerWidth - usePrefs.getState().sideWidth - 420);
+      const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
+      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 420);
       setPrefs({ panelWidth: clamp(w, SIZE.panel.min, max) });
     },
   });
 
   const modalOpen = dialog !== null || lightbox !== null;
-  const panelShown = !modalOpen && (narrow ? view === "panel" : mode === "chat" && panelOpen);
+  const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
+  const panelShown = !modalOpen && (narrow ? view === "panel" : panelLayoutOpen);
   const sideShown = !modalOpen && (narrow ? view === "list" : !sideCollapsed);
   const mainShown = !modalOpen && (!narrow || view === "chat");
 
@@ -121,7 +123,7 @@ export function AppShell() {
       data-narrow={narrow || undefined}
       data-view={narrow ? view : undefined}
       data-collapsed={sideCollapsed || undefined}
-      data-panel={(!narrow && panelShown) || undefined}
+      data-panel={panelLayoutOpen || undefined}
     >
       <aside className={styles.side} inert={!sideShown}>
         <div className={styles.sideIn}>

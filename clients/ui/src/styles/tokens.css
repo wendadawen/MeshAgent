@@ -61,6 +61,7 @@
   --color-accent-soft: rgba(10, 108, 240, 0.09);
   --color-accent-ring: rgba(10, 108, 240, 0.42);
   --color-ok: #1f9d55;
+  --color-ok-soft: rgba(31, 157, 85, 0.1);
   --color-warn: #cf8a06;
   --color-warn-soft: rgba(207, 138, 6, 0.075);
   --color-warn-ring: rgba(207, 138, 6, 0.35);
@@ -107,6 +108,7 @@
   --color-accent-soft: rgba(59, 139, 255, 0.13);
   --color-accent-ring: rgba(59, 139, 255, 0.5);
   --color-ok: #3fb871;
+  --color-ok-soft: rgba(63, 184, 113, 0.13);
   --color-warn: #e3a32b;
   --color-warn-soft: rgba(227, 163, 43, 0.08);
   --color-warn-ring: rgba(227, 163, 43, 0.38);

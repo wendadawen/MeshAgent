@@ -49,12 +49,15 @@ export function ToolCard(props: {
   const kind = kindOf(props.name);
   const command = commandOf(props.input);
   const output = props.output ?? "";
-  const firstOutputLine = output
-    .split("\n")
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
+  const commandFirst = command.split("\n", 1)[0] ?? "";
   const headSummary =
-    command.split("\n")[0] || (props.ok === null ? "执行中…" : (firstOutputLine ?? ""));
+    commandFirst ||
+    (props.ok === null
+      ? "执行中…"
+      : (output
+          .split("\n")
+          .map((line) => line.trim())
+          .find((line) => line.length > 0) ?? ""));
   const long = output.length > PREVIEW_CHARS;
   const shown = long && !full ? `${output.slice(0, PREVIEW_CHARS)}…` : output;
   const status =

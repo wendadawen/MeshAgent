@@ -138,8 +138,10 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
     return;
   }
 
-  // 其余未知协议不按文件路径误解析。
+  // 其余未知协议不按文件路径误解析，但允许 `README.md:42` / `foo.rs:10-20` 这类无斜杠文件行号写法。
+  const looksLikeFileLine = /^[^:/\\]+\.[a-zA-Z0-9]{1,12}:\d+(?::\d+)?(?:-L?\d+)?$/i.test(href);
   if (
+    !looksLikeFileLine &&
     /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) &&
     !/^file:/i.test(href) &&
     !/^[a-zA-Z]:[\\/]/.test(href)

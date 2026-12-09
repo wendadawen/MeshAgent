@@ -88,7 +88,7 @@ function filterDiffByFile(diff: string, filePath: string | null): string {
   const sections = diff.split(/(?=^diff --git )/m);
   const matched = sections.filter((sec) => {
     const first = sec.split("\n", 1)[0] ?? "";
-    return first.includes(` b/${filePath}`) || first.includes(` a/${filePath}`);
+    return first.endsWith(` b/${filePath}`) || first.includes(` a/${filePath} b/`);
   });
   return matched.length > 0 ? matched.join("") : diff;
 }

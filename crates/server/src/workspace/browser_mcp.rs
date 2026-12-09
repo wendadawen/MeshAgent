@@ -60,6 +60,8 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Res
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
@@ -103,6 +105,13 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Res
     }
 
     drop(child_stdin);
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status()
+            .await;
+    }
     let _ = child.kill().await;
     stdout_task.abort();
     Ok(())

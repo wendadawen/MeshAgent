@@ -99,13 +99,17 @@ function formatBytes(bytes: number): string {
 }
 
 function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(b64);
-  const buf = new ArrayBuffer(binary.length);
-  const bytes = new Uint8Array(buf);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
+  try {
+    const binary = atob(b64);
+    const buf = new ArrayBuffer(binary.length);
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return new Uint8Array(new ArrayBuffer(0));
   }
-  return bytes;
 }
 
 function parseDelimited(text: string, sep: string): string[][] {
@@ -318,6 +322,10 @@ export function FilePreviewPane(props: {
   };
 
   const endLine = targetLine ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
+  const openMdLink = useCallback(
+    (url: string) => handleMarkdownLink(sessionId, url, file.path),
+    [sessionId, file.path],
+  );
 
   return (
     <div className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}>
@@ -405,7 +413,7 @@ export function FilePreviewPane(props: {
         <div className={styles.mdWrap}>
           <Markdown
             text={file.content}
-            onOpenLink={(url) => handleMarkdownLink(sessionId, url, file.path)}
+            onOpenLink={openMdLink}
             onResolveImage={resolveMdImage}
             onCopy={writeClipboard}
           />

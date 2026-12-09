@@ -1,8 +1,9 @@
 // 网页实况视网膜画布：离屏解码零闪烁渲染、Mac 键鼠拖拽/悬停/快捷键/IME 跟随、移动端双指缩放平移与 60Hz 跟手滚动。
 
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
-import { copyText } from "../../state/ui";
+import { copyAsyncText } from "../../state/ui";
 import { extractCdpText, sendCdpInput } from "../../state/workspace";
 import {
   clampStageZoom,
@@ -29,7 +30,7 @@ interface ActiveDrag {
 }
 
 interface TouchGesture {
-  mode: "tap-or-scroll" | "pan" | "pinch";
+  mode: "tap-or-scroll" | "pan" | "pinch" | "pinch-settled";
   startX: number;
   startY: number;
   lastX: number;
@@ -274,6 +275,10 @@ export function WebStage(props: WebStageProps) {
       }
       const t = e.touches[0];
       if (!t || !gesture) return;
+      if (gesture.mode === "pinch" || gesture.mode === "pinch-settled") {
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
       const stepX = t.clientX - gesture.lastX;
       const stepY = t.clientY - gesture.lastY;
       if (
@@ -300,14 +305,19 @@ export function WebStage(props: WebStageProps) {
     };
 
     const onTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length > 0) return;
+      if (e.touches.length > 0) {
+        if (gesture?.mode === "pinch") {
+          gesture.mode = "pinch-settled";
+        }
+        return;
+      }
       const g = gesture;
       gesture = null;
       if (rafId) {
         window.cancelAnimationFrame(rafId);
         flushWheel();
       }
-      if (!g || g.moved || g.mode === "pinch") return;
+      if (!g || g.moved || g.mode === "pinch" || g.mode === "pinch-settled") return;
       if (e.cancelable) e.preventDefault();
       const now = Date.now();
       if (zoomRef.current.scale > 1.02 && now - lastTapAtRef.current < 300) {
@@ -325,18 +335,26 @@ export function WebStage(props: WebStageProps) {
       void sendCdpInput(id, { kind: "click", x: pt.x, y: pt.y, button: "left" }).catch(reportError);
     };
 
+    const onTouchCancel = () => {
+      gesture = null;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        flushWheel();
+      }
+    };
+
     canvas.addEventListener("wheel", onWheel, { passive: false });
     canvas.addEventListener("touchstart", onTouchStart, { passive: true });
     canvas.addEventListener("touchmove", onTouchMove, { passive: false });
     canvas.addEventListener("touchend", onTouchEnd, { passive: false });
-    canvas.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    canvas.addEventListener("touchcancel", onTouchCancel, { passive: true });
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       canvas.removeEventListener("wheel", onWheel);
       canvas.removeEventListener("touchstart", onTouchStart);
       canvas.removeEventListener("touchmove", onTouchMove);
       canvas.removeEventListener("touchend", onTouchEnd);
-      canvas.removeEventListener("touchcancel", onTouchEnd);
+      canvas.removeEventListener("touchcancel", onTouchCancel);
     };
   }, [attachedTabRef, hasFrame, drawFrame]);
 
@@ -448,7 +466,7 @@ export function WebStage(props: WebStageProps) {
 
   const handleImeKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     const id = attachedTabRef.current;
-    if (!id || imeComposingRef.current || e.nativeEvent.isComposing) return;
+    if (!id || imeComposingRef.current || isComposing(e)) return;
     if (e.metaKey || e.ctrlKey) {
       const lower = e.key.toLowerCase();
       const modifiers =
@@ -459,21 +477,25 @@ export function WebStage(props: WebStageProps) {
       }
       if (lower === "c" && !e.altKey && !e.shiftKey) {
         e.preventDefault();
-        void extractCdpText(id, true)
-          .then((text) => {
-            if (text) copyText(text, "已复制选中内容");
-          })
-          .catch(reportError);
+        copyAsyncText(
+          extractCdpText(id, true).catch((err) => {
+            reportError(err);
+            return "";
+          }),
+          "已复制选中内容",
+        );
         return;
       }
       if (lower === "x" && !e.altKey && !e.shiftKey) {
         e.preventDefault();
-        void extractCdpText(id, true)
-          .then((text) => {
-            if (text) copyText(text, "已剪切选中内容");
-            return sendCdpInput(id, { kind: "shortcut", key: "x", modifiers });
-          })
-          .catch(reportError);
+        const extracted = extractCdpText(id, true).catch((err) => {
+          reportError(err);
+          return "";
+        });
+        copyAsyncText(extracted, "已剪切选中内容");
+        void extracted.then(() =>
+          sendCdpInput(id, { kind: "shortcut", key: "x", modifiers }).catch(reportError),
+        );
         return;
       }
       if (lower === "a" || lower === "z" || lower === "y") {
@@ -517,36 +539,38 @@ export function WebStage(props: WebStageProps) {
   };
 
   return (
-    <div className={styles.stageWrap} ref={stageRef}>
-      <input
-        ref={imeInputRef}
-        type="text"
-        aria-hidden="true"
-        tabIndex={-1}
-        className={styles.imeProxy}
-        onKeyDown={handleImeKeyDown}
-        onChange={handleImeChange}
-        onCompositionStart={() => {
-          imeComposingRef.current = true;
-        }}
-        onCompositionEnd={handleImeCompositionEnd}
-        onPaste={handleImePaste}
-      />
-      {hasFrame ? (
-        <canvas
-          ref={canvasRef}
-          aria-label="浏览器实况"
-          tabIndex={0}
-          className={styles.cdpCanvas}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={finishPointerDrag}
-          onPointerCancel={finishPointerDrag}
-          onContextMenu={(e) => e.preventDefault()}
+    <div className={styles.stageBox}>
+      <div className={styles.stageWrap} ref={stageRef}>
+        <input
+          ref={imeInputRef}
+          type="text"
+          aria-hidden="true"
+          tabIndex={-1}
+          className={styles.imeProxy}
+          onKeyDown={handleImeKeyDown}
+          onChange={handleImeChange}
+          onCompositionStart={() => {
+            imeComposingRef.current = true;
+          }}
+          onCompositionEnd={handleImeCompositionEnd}
+          onPaste={handleImePaste}
         />
-      ) : (
-        <div className={styles.empty}>等待画面…</div>
-      )}
+        {hasFrame ? (
+          <canvas
+            ref={canvasRef}
+            aria-label="浏览器实况"
+            tabIndex={0}
+            className={styles.cdpCanvas}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishPointerDrag}
+            onPointerCancel={finishPointerDrag}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+        ) : (
+          <div className={styles.empty}>等待画面…</div>
+        )}
+      </div>
       {zoomPercent > 100 ? (
         <button
           type="button"

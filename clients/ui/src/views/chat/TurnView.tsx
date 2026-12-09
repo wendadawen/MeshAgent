@@ -1,6 +1,6 @@
 // 助手回答：按发生顺序渲染思考、正文、工具、审批与提问，末尾是回合页脚。
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
@@ -158,11 +158,15 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
 
 function LiveMarkdown(props: { sessionId: string; text: string; live: boolean }) {
   const shown = useSmoothText(props.text, props.live);
+  const openLink = useCallback(
+    (url: string) => handleMarkdownLink(props.sessionId, url),
+    [props.sessionId],
+  );
   return (
     <Markdown
       text={shown}
       streaming={props.live || shown !== props.text}
-      onOpenLink={(url) => handleMarkdownLink(props.sessionId, url)}
+      onOpenLink={openLink}
       onCopy={writeClipboard}
     />
   );

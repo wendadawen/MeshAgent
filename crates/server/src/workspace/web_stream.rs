@@ -21,6 +21,8 @@ const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// 交互或页面变动静止后补发一帧无损高分屏 PNG 的防抖窗口（消除 Chromium screencast 1x 降采样发糊）。
 const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(90);
+/// 持续动画/闪烁页面上两次高分 PNG 补帧的最小间隔，防止每 90ms 连拍打爆带宽与广播通道。
+const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(400);
 /// 用户交互后的高速运动窗口：窗口内直接推 screencast 保证跟手，静止后锁定高分屏无损帧防光标闪烁回糊。
 const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
 
@@ -75,6 +77,7 @@ pub(super) async fn run_cdp_loop<S>(
     let mut has_hi_res = false;
     let mut last_motion_at: Option<tokio::time::Instant> = None;
     let mut last_front_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
+    let mut last_refine_sent_at: Option<tokio::time::Instant> = None;
     let mut refine_deadline: Option<tokio::time::Instant> = None;
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
@@ -114,10 +117,14 @@ pub(super) async fn run_cdp_loop<S>(
         tokio::select! {
             _ = refine_sleep => {
                 refine_deadline = None;
+                if pending_shot_id.is_some() {
+                    continue;
+                }
                 let shot_id = next_id;
                 next_id += 1;
                 pending_shot_id = Some(shot_id);
                 pending_shot_is_png = true;
+                last_refine_sent_at = Some(tokio::time::Instant::now());
                 if !send_ws_timed(
                     &mut sink,
                     send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
@@ -269,6 +276,7 @@ pub(super) async fn run_cdp_loop<S>(
                 if pending_shot_id.is_some()
                     && val.get("id").and_then(Value::as_u64) == pending_shot_id
                 {
+                    pending_shot_id = None;
                     if let Some(data) = val.pointer("/result/data").and_then(Value::as_str) {
                         if pending_shot_is_png && data.len() > MAX_HI_RES_PNG_B64_BYTES {
                             // 超大相册页无损 PNG 过重时，自动回退一帧高质量 92 JPEG 保持流畅。
@@ -332,8 +340,11 @@ pub(super) async fn run_cdp_loop<S>(
                         break;
                     }
                     let now = tokio::time::Instant::now();
-                    if refine_deadline.is_none() {
-                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
+                    if refine_deadline.is_none() && pending_shot_id.is_none() {
+                        let earliest = last_refine_sent_at
+                            .map(|t| t + MIN_ANIM_REFINE_INTERVAL)
+                            .unwrap_or(now);
+                        refine_deadline = Some((now + HI_RES_REFINE_DELAY).max(earliest));
                     }
                     let in_motion = last_motion_at
                         .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW);

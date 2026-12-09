@@ -258,7 +258,7 @@ export function reconcilePending(
     lastStreamAt: null,
     streamSamples: [],
   };
-  return { ...tl, entries: [...tl.entries, synthetic], open: tl.entries.length };
+  return { ...base, entries: [...base.entries, synthetic], open: base.entries.length };
 }
 
 type TimeRange = [number, number];
