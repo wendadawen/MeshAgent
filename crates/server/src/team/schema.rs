@@ -94,19 +94,20 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_read_child",
-            "description": "读取子会话的最新正文输出、状态、待裁决请求与错误摘要",
+            "description": "读取子会话的最新正文输出、状态、待裁决请求与错误摘要；对已完成且无需续聊的一次性子会话可传 archive=true 一步读完并归档",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id"],
                 "properties": {
-                    "child_id": { "type": "string" }
+                    "child_id": { "type": "string" },
+                    "archive": { "type": "boolean", "description": "若子会话已空闲且无待裁决请求，读取完成后顺手归档（默认 false）" }
                 }
             },
             "annotations": safe_annotations()
         },
         {
             "name": "mesh_team_stop_child",
-            "description": "打断正在运行的子会话，或将其停止并归档",
+            "description": "打断正在运行的子会话，或将已完成/不再需要的子会话归档（传 archive=true）",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id"],

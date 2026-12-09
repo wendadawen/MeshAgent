@@ -258,3 +258,65 @@ async fn auto_child_skips_parent_routing_and_projectless_child_shares_parent_dir
     let _ = tokio::fs::remove_dir_all(&base).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn read_child_with_archive_flag_archives_idle_child_in_one_step() -> Result<(), String> {
+    let (_, sessions, coord, _, repo_dir, base) = make_harness(Duration::from_secs(5)).await?;
+    let mut rx = sessions.subscribe();
+    let parent = sessions
+        .create_session(CreateSessionParams {
+            provider: ProviderKind::Mock,
+            model: Some("mock-fast".into()),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: Some(repo_dir.to_string_lossy().into_owned()),
+            title: Some("读完即归档父会话".into()),
+            permission: Some(PermissionMode::Auto),
+            roster: Some(mock_roster(2, Some(PermissionMode::Auto), 5)),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let spawned: serde_json::Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_spawn_child",
+                &json!({ "row_id": "worker", "title": "一次性巡检", "task": "hello-once" }),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    let child_id = spawned["child_id"].as_str().unwrap_or("").to_owned();
+    wait_ev(&mut rx, |e| {
+        e.session_id.as_deref() == Some(child_id.as_str())
+            && matches!(e.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+
+    let read_res: serde_json::Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_read_child",
+                &json!({ "child_id": child_id, "archive": true }),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(read_res["archived"], true);
+    let stored = sessions
+        .get_session(&child_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        stored.archived,
+        "read_child(archive=true) 应同步归档空闲子会话"
+    );
+
+    coord.shutdown();
+    let _ = tokio::fs::remove_dir_all(&base).await;
+    Ok(())
+}

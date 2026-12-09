@@ -260,7 +260,7 @@ async fn on_child_turn_finished(
             "\n隔离分支：{branch}（可调用 `mesh_team_worktree_summary` 查看改动并决定合并或丢弃）"
         ));
     }
-    note.push_str("\n请调用 `mesh_team_read_child` 读取详细结果并向用户汇总或继续调度。");
+    note.push_str("\n请调用 `mesh_team_read_child` 读取详细结果并向用户汇总或继续调度；若该一次性子任务已收尾且无需后续追问，可直接传 `archive: true`（或调用 `mesh_team_stop_child(archive: true)`）及时归档，避免侧栏堆积。");
     if let Err(err) = coord.sessions.send_system_message(&parent.id, note).await {
         debug!(parent_id = %parent.id, "子会话完成后唤醒父会话失败: {err}");
     }
