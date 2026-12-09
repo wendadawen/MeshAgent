@@ -77,7 +77,6 @@ class ApkUpdater(
 
     fun destroy() {
         destroyed = true
-        pendingApkPath = null
     }
 
     private fun resolveAllowedApk(rawPath: String): File {
