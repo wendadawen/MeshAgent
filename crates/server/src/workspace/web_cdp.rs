@@ -83,28 +83,104 @@ pub(super) fn capture_screenshot_jpeg_params() -> Value {
     })
 }
 
+fn normalize_mouse_button(button: &str) -> &'static str {
+    match button {
+        "right" => "right",
+        "middle" => "middle",
+        _ => "left",
+    }
+}
+
+fn mouse_button_mask(button: &str) -> u8 {
+    match button {
+        "right" => 2,
+        "middle" => 4,
+        _ => 1,
+    }
+}
+
 pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Value)> {
     match ev {
         WebCdpInputEvent::Click { x, y, button } => {
-            let btn = match button.as_str() {
-                "right" => "right",
-                "middle" => "middle",
-                _ => "left",
-            };
+            let btn = normalize_mouse_button(&button);
+            let mask = mouse_button_mask(btn);
             vec![
                 (
                     "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": x, "y": y }),
+                    json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0 }),
                 ),
                 (
                     "Input.dispatchMouseEvent",
-                    json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": 1 }),
+                    json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "buttons": mask, "clickCount": 1 }),
                 ),
                 (
                     "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "clickCount": 1 }),
+                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "buttons": 0, "clickCount": 1 }),
                 ),
             ]
+        }
+        WebCdpInputEvent::MouseDown {
+            x,
+            y,
+            button,
+            click_count,
+        } => {
+            let btn = normalize_mouse_button(&button);
+            let mask = mouse_button_mask(btn);
+            let count = click_count.clamp(1, 3);
+            vec![(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mousePressed",
+                    "x": x,
+                    "y": y,
+                    "button": btn,
+                    "buttons": mask,
+                    "clickCount": count,
+                }),
+            )]
+        }
+        WebCdpInputEvent::MouseMove { x, y, buttons } => {
+            // Chrome 拖拽选区要求 mouseMoved 同时携带 button 与 buttons 位掩码。
+            let btn = if buttons & 1 != 0 {
+                "left"
+            } else if buttons & 2 != 0 {
+                "right"
+            } else if buttons & 4 != 0 {
+                "middle"
+            } else {
+                "none"
+            };
+            vec![(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y,
+                    "button": btn,
+                    "buttons": buttons,
+                }),
+            )]
+        }
+        WebCdpInputEvent::MouseUp {
+            x,
+            y,
+            button,
+            click_count,
+        } => {
+            let btn = normalize_mouse_button(&button);
+            let count = click_count.clamp(1, 3);
+            vec![(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased",
+                    "x": x,
+                    "y": y,
+                    "button": btn,
+                    "buttons": 0,
+                    "clickCount": count,
+                }),
+            )]
         }
         WebCdpInputEvent::Wheel {
             x,
@@ -141,8 +217,105 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
                 ),
             ]
         }
+        WebCdpInputEvent::Shortcut { key, modifiers } => {
+            let (code, vk, commands) = map_cdp_shortcut(&key, modifiers);
+            let mut down = json!({
+                "type": "keyDown",
+                "key": key,
+                "code": code,
+                "modifiers": modifiers,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            });
+            if !commands.is_empty() {
+                down["commands"] = json!(commands);
+            }
+            vec![
+                ("Input.dispatchKeyEvent", down),
+                (
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": key,
+                        "code": code,
+                        "modifiers": modifiers,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                    }),
+                ),
+            ]
+        }
         WebCdpInputEvent::Text { text } => vec![("Input.insertText", json!({ "text": text }))],
     }
+}
+
+/// 生成页面选区或全文提取脚本（经 `Runtime.evaluate` 以 `returnByValue: true` 安全读取纯文本）。
+pub(super) fn extract_text_expression(selection_only: bool) -> &'static str {
+    if selection_only {
+        r#"(() => {
+  const readEl = (el) => {
+    if (!el) return '';
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+      const s = el.selectionStart, e = el.selectionEnd;
+      if (typeof s === 'number' && typeof e === 'number' && e > s) {
+        return String(el.value || '').slice(s, e);
+      }
+    }
+    if (el.tagName === 'IFRAME') {
+      try {
+        const cw = el.contentWindow;
+        const inner = cw && cw.document ? readEl(cw.document.activeElement) : '';
+        if (inner) return inner;
+        const isel = cw && cw.getSelection ? cw.getSelection() : null;
+        if (isel) return String(isel.toString() || '');
+      } catch (_) {}
+    }
+    return '';
+  };
+  const fromEl = readEl(document.activeElement);
+  if (fromEl) return fromEl;
+  const sel = window.getSelection ? window.getSelection() : null;
+  return sel ? String(sel.toString() || '') : '';
+})()"#
+    } else {
+        r#"(() => {
+  const text = (document.body && document.body.innerText) ? document.body.innerText : '';
+  return text.slice(0, 200000);
+})()"#
+    }
+}
+
+fn map_cdp_shortcut(key: &str, modifiers: u8) -> (String, u32, Vec<&'static str>) {
+    let lower = key.to_ascii_lowercase();
+    let has_primary = (modifiers & (2 | 4)) != 0;
+    let has_shift = (modifiers & 8) != 0;
+    let commands = if has_primary {
+        match lower.as_str() {
+            "a" => vec!["selectAll"],
+            "c" => vec!["copy"],
+            "x" => vec!["cut"],
+            "v" => vec!["paste"],
+            "z" if has_shift => vec!["redo"],
+            "z" => vec!["undo"],
+            "y" => vec!["redo"],
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    if lower.len() == 1
+        && let Some(ch) = lower.chars().next()
+    {
+        if ch.is_ascii_alphabetic() {
+            let upper = ch.to_ascii_uppercase();
+            return (format!("Key{upper}"), u32::from(upper as u8), commands);
+        }
+        if ch.is_ascii_digit() {
+            return (format!("Digit{ch}"), u32::from(ch as u8), commands);
+        }
+    }
+    let (code, vk, _) = map_cdp_key(key);
+    (code.to_owned(), vk, commands)
 }
 
 fn map_cdp_key(key: &str) -> (&str, u32, Option<&str>) {
@@ -151,10 +324,15 @@ fn map_cdp_key(key: &str) -> (&str, u32, Option<&str>) {
         "Backspace" => ("Backspace", 8, None),
         "Tab" => ("Tab", 9, Some("\t")),
         "Escape" => ("Escape", 27, None),
-        "ArrowUp" => ("ArrowUp", 38, None),
-        "ArrowDown" => ("ArrowDown", 40, None),
+        " " => ("Space", 32, Some(" ")),
+        "PageUp" => ("PageUp", 33, None),
+        "PageDown" => ("PageDown", 34, None),
+        "End" => ("End", 35, None),
+        "Home" => ("Home", 36, None),
         "ArrowLeft" => ("ArrowLeft", 37, None),
+        "ArrowUp" => ("ArrowUp", 38, None),
         "ArrowRight" => ("ArrowRight", 39, None),
+        "ArrowDown" => ("ArrowDown", 40, None),
         "Delete" => ("Delete", 46, None),
         _ => (key, 0, None),
     }
@@ -206,5 +384,40 @@ mod tests {
         let vp = CdpViewport::from_request(1280, 900, Some(2), Some(false));
         assert!(!vp.mobile);
         assert_eq!(vp.screencast_pixels(), (1920, 1800));
+    }
+
+    #[test]
+    fn drag_and_shortcut_messages_include_required_cdp_fields() {
+        let move_drag = cdp_input_messages(WebCdpInputEvent::MouseMove {
+            x: 120,
+            y: 54,
+            buttons: 1,
+        });
+        assert_eq!(move_drag.len(), 1);
+        assert_eq!(move_drag[0].1["button"], "left");
+        assert_eq!(move_drag[0].1["buttons"], 1);
+
+        let hover = cdp_input_messages(WebCdpInputEvent::MouseMove {
+            x: 80,
+            y: 40,
+            buttons: 0,
+        });
+        assert_eq!(hover[0].1["button"], "none");
+        assert_eq!(hover[0].1["buttons"], 0);
+
+        let select_all = cdp_input_messages(WebCdpInputEvent::Shortcut {
+            key: "a".into(),
+            modifiers: 4,
+        });
+        assert_eq!(select_all.len(), 2);
+        assert_eq!(select_all[0].1["code"], "KeyA");
+        assert_eq!(select_all[0].1["modifiers"], 4);
+        assert_eq!(select_all[0].1["commands"], json!(["selectAll"]));
+
+        let redo = cdp_input_messages(WebCdpInputEvent::Shortcut {
+            key: "z".into(),
+            modifiers: 4 | 8,
+        });
+        assert_eq!(redo[0].1["commands"], json!(["redo"]));
     }
 }

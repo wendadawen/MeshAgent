@@ -86,7 +86,8 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::WebCdpResize { .. }
         | Command::WebCdpDetach { .. }
         | Command::WebCdpInput { .. }
-        | Command::WebCdpNavigate { .. } => LinkLevel::Admin,
+        | Command::WebCdpNavigate { .. }
+        | Command::WebCdpExtractText { .. } => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SwitchSessionAgent { .. }
         | Command::SendMessage { .. }

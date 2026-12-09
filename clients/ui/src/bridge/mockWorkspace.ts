@@ -400,6 +400,13 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       case "web_cdp_input":
       case "web_cdp_navigate":
         return { type: "ok" };
+      case "web_cdp_extract_text":
+        return {
+          type: "web_cdp_text",
+          text: command.selection_only
+            ? "MeshAgent Preview"
+            : "MeshAgent Preview\nhttps://github.com/wendadawen/MeshAgent",
+        };
       case "session_usage_ranking":
         return {
           type: "session_usage_ranking",

@@ -1,4 +1,4 @@
-// 网页标签视口与坐标映射：按容器真实 CSS 尺寸自适应（手机竖屏自动移动排版 + 2x 高分屏），并支持一键切桌面宽屏。
+// 网页标签视口与坐标映射：桌面侧栏始终保持桌面排版避免被缩成移动端微字，触屏窄屏自动启用高分移动排版。
 
 export type WebViewportMode = "fit" | "desktop";
 
@@ -9,9 +9,16 @@ export interface WebViewportSpec {
   mobile: boolean;
 }
 
+export interface StageZoomState {
+  scale: number;
+  tx: number;
+  ty: number;
+}
+
 export function computeWebViewport(
   stage: HTMLElement | null,
   mode: WebViewportMode,
+  isDesktop: boolean,
 ): WebViewportSpec {
   const rect = stage?.getBoundingClientRect();
   const fallbackW = typeof window !== "undefined" ? Math.min(window.innerWidth, 1280) : 1280;
@@ -31,7 +38,8 @@ export function computeWebViewport(
   }
 
   const height = Math.max(320, Math.min(1600, Math.round(rawH)));
-  return { width, height, dpr, mobile: width < 640 };
+  // 桌面端即使侧栏宽度 < 640px 也严禁切入 mobile 仿真，否则内部 PC 后台系统会被缩放成极小字号。
+  return { width, height, dpr, mobile: !isDesktop && width < 640 };
 }
 
 export function viewportKey(vp: WebViewportSpec): string {
@@ -43,6 +51,11 @@ export const SPECIAL_CDP_KEYS = new Set([
   "Backspace",
   "Tab",
   "Escape",
+  "Delete",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
   "ArrowUp",
   "ArrowDown",
   "ArrowLeft",
@@ -62,16 +75,40 @@ export function dataUrlForFrame(base64: string): string {
   return `data:${mime};base64,${base64}`;
 }
 
+export function clampStageZoom(
+  rect: { width: number; height: number },
+  scale: number,
+  tx: number,
+  ty: number,
+): StageZoomState {
+  const s = Math.max(1, Math.min(3.5, scale));
+  if (s <= 1.01) {
+    return { scale: 1, tx: 0, ty: 0 };
+  }
+  const minTx = rect.width * (1 - s);
+  const minTy = rect.height * (1 - s);
+  return {
+    scale: s,
+    tx: Math.max(minTx, Math.min(0, tx)),
+    ty: Math.max(minTy, Math.min(0, ty)),
+  };
+}
+
 export function mapStagePoint(
-  el: HTMLImageElement,
+  el: HTMLElement,
   clientX: number,
   clientY: number,
   frameSize: { width: number; height: number },
+  zoom: StageZoomState = { scale: 1, tx: 0, ty: 0 },
 ): { x: number; y: number } | null {
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
+  const localX = (clientX - rect.left - zoom.tx) / zoom.scale;
+  const localY = (clientY - rect.top - zoom.ty) / zoom.scale;
+  const clampedX = Math.max(0, Math.min(rect.width, localX));
+  const clampedY = Math.max(0, Math.min(rect.height, localY));
   return {
-    x: Math.round(((clientX - rect.left) / rect.width) * frameSize.width),
-    y: Math.round(((clientY - rect.top) / rect.height) * frameSize.height),
+    x: Math.round((clampedX / rect.width) * frameSize.width),
+    y: Math.round((clampedY / rect.height) * frameSize.height),
   };
 }

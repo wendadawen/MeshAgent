@@ -1,23 +1,26 @@
 //! CDP 实况推流循环：混合 screencast 与静止无损高分屏 PNG 补帧（交互跟手 + 静止锐利防回糊）。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_cdp::{
     CdpViewport, MAX_HI_RES_PNG_B64_BYTES, capture_screenshot_jpeg_params,
-    capture_screenshot_png_params, cdp_input_messages, device_metrics_params, screencast_params,
+    capture_screenshot_png_params, cdp_input_messages, device_metrics_params,
+    extract_text_expression, screencast_params,
 };
 
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// 交互或页面变动静止后补发一帧无损高分屏 PNG 的防抖窗口（消除 Chromium screencast 1x 降采样发糊）。
-const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(150);
+const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(90);
 /// 用户交互后的高速运动窗口：窗口内直接推 screencast 保证跟手，静止后锁定高分屏无损帧防光标闪烁回糊。
 const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
 
@@ -25,6 +28,10 @@ pub(super) enum CdpControl {
     Input(WebCdpInputEvent),
     Navigate(WebCdpNavAction),
     Resize(CdpViewport),
+    ExtractText {
+        selection_only: bool,
+        reply: oneshot::Sender<Result<String, WorkspaceError>>,
+    },
     Detach,
 }
 
@@ -63,6 +70,8 @@ pub(super) async fn run_cdp_loop<S>(
 
     let mut pending_shot_id: Option<u64> = Some(next_id + 4);
     let mut pending_shot_is_png = true;
+    let mut pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>> =
+        HashMap::new();
     let mut has_hi_res = false;
     let mut last_motion_at: Option<tokio::time::Instant> = None;
     let mut last_front_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
@@ -149,11 +158,16 @@ pub(super) async fn run_cdp_loop<S>(
                     }
                     Some(CdpControl::Input(ev)) => {
                         let now = tokio::time::Instant::now();
+                        let is_hover = matches!(ev, WebCdpInputEvent::MouseMove { buttons: 0, .. });
+                        let is_continuous =
+                            matches!(ev, WebCdpInputEvent::Wheel { .. } | WebCdpInputEvent::MouseMove { .. });
                         last_motion_at = Some(now);
-                        refine_deadline = Some(now + HI_RES_REFINE_DELAY);
-                        let is_wheel = matches!(ev, WebCdpInputEvent::Wheel { .. });
-                        let need_front = !is_wheel
-                            || last_front_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(400));
+                        if !is_hover {
+                            refine_deadline = Some(now + HI_RES_REFINE_DELAY);
+                        }
+                        let need_front = !is_continuous
+                            || last_front_at
+                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(400));
                         if need_front {
                             last_front_at = Some(now);
                             let msg = send_cmd(next_id, "Page.bringToFront", json!({}));
@@ -168,6 +182,28 @@ pub(super) async fn run_cdp_loop<S>(
                             if !send_ws_timed(&mut sink, msg).await {
                                 return;
                             }
+                        }
+                    }
+                    Some(CdpControl::ExtractText {
+                        selection_only,
+                        reply,
+                    }) => {
+                        let eval_id = next_id;
+                        next_id += 1;
+                        pending_evals.insert(eval_id, reply);
+                        let msg = send_cmd(
+                            eval_id,
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": extract_text_expression(selection_only),
+                                "returnByValue": true,
+                            }),
+                        );
+                        if !send_ws_timed(&mut sink, msg).await {
+                            if let Some(tx) = pending_evals.remove(&eval_id) {
+                                let _ = tx.send(Err(WorkspaceError::Io("CDP 连接已断开".into())));
+                            }
+                            return;
                         }
                     }
                     Some(CdpControl::Navigate(act)) => {
@@ -215,6 +251,21 @@ pub(super) async fn run_cdp_loop<S>(
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                if let Some(id) = val.get("id").and_then(Value::as_u64)
+                    && let Some(reply) = pending_evals.remove(&id)
+                {
+                    if val.get("error").is_some() || val.pointer("/result/exceptionDetails").is_some() {
+                        let _ = reply.send(Err(WorkspaceError::Io("提取页面文本失败".into())));
+                    } else {
+                        let extracted = val
+                            .pointer("/result/result/value")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let _ = reply.send(Ok(extracted));
+                    }
+                    continue;
+                }
                 if pending_shot_id.is_some()
                     && val.get("id").and_then(Value::as_u64) == pending_shot_id
                 {

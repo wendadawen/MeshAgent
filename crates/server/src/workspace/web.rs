@@ -12,7 +12,7 @@ use mesh_protocol::{
     CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::workspace::traits::WorkspaceError;
@@ -300,7 +300,7 @@ impl WebPreviewManager {
         .map_err(|_| WorkspaceError::Io("连接 CDP WebSocket 超时".into()))?
         .map_err(|err| WorkspaceError::Io(format!("连接 CDP WebSocket 失败: {err}")))?;
 
-        let (ctrl_tx, ctrl_rx) = mpsc::channel(64);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(128);
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         {
             let mut map = self.cdp_tabs.lock().await;
@@ -365,11 +365,38 @@ impl WebPreviewManager {
                 .map(|h| (h.ctrl_tx.clone(), h.owner_id.clone()))
                 .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
         };
-        if matches!(input, WebCdpInputEvent::Click { .. }) {
+        if matches!(
+            input,
+            WebCdpInputEvent::Click { .. } | WebCdpInputEvent::MouseDown { .. }
+        ) {
             self.tab_owners.lock().await.note_interaction(&owner_id);
         }
         tx.try_send(CdpControl::Input(input))
             .map_err(|_| WorkspaceError::Io("CDP 输入队列繁忙或已断开".into()))
+    }
+
+    /// 提取已附着 CDP 页面的当前选中文本或全文纯文本（供桌面剪贴板复制与移动端正文阅读）。
+    pub async fn cdp_extract_text(
+        &self,
+        tab_id: &str,
+        selection_only: bool,
+    ) -> Result<String, WorkspaceError> {
+        let tx = {
+            let map = self.cdp_tabs.lock().await;
+            map.get(tab_id)
+                .map(|h| h.ctrl_tx.clone())
+                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(CdpControl::ExtractText {
+            selection_only,
+            reply: reply_tx,
+        })
+        .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx)
+            .await
+            .map_err(|_| WorkspaceError::Io("提取页面文本超时".into()))?
+            .map_err(|_| WorkspaceError::Io("CDP 实况流已断开".into()))?
     }
 
     pub async fn cdp_navigate(

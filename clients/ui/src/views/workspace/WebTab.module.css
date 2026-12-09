@@ -85,6 +85,13 @@
   color: var(--color-text);
 }
 
+.stageShell {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
 .stageWrap {
   position: relative;
   flex: 1;
@@ -98,22 +105,89 @@
 
 .imeProxy {
   position: fixed;
-  top: 0;
-  left: -9999px;
+  top: var(--ime-y, 0px);
+  left: var(--ime-x, -9999px);
   width: 1px;
   height: 1px;
   opacity: 0;
   pointer-events: none;
 }
 
-.cdpImg {
+.cdpCanvas {
   display: block;
   width: 100%;
   height: auto;
-  cursor: pointer;
+  aspect-ratio: var(--frame-w, 16) / var(--frame-h, 10);
+  cursor: default;
   user-select: none;
   touch-action: none;
   outline: none;
+}
+
+.zoomBadge {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 4;
+  padding: 4px 10px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text);
+  box-shadow: var(--shadow-1);
+}
+
+.textReader {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+}
+
+.textReaderBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sub);
+}
+
+.textReaderTitle {
+  font-size: var(--fs-xs);
+  font-weight: 560;
+  color: var(--color-text-2);
+}
+
+.textReaderActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.textReaderScroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 14px;
+}
+
+.textReaderBody {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  color: var(--color-text);
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .inputBar {

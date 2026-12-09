@@ -385,6 +385,17 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Err(err) => fail(err),
             }
         }
+        Command::WebCdpExtractText {
+            tab_id,
+            selection_only,
+        } => match state
+            .web_preview
+            .cdp_extract_text(&tab_id, selection_only)
+            .await
+        {
+            Ok(text) => ok(Reply::WebCdpText { text }),
+            Err(err) => fail(err),
+        },
         _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
     }
 }

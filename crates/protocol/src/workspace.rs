@@ -162,6 +162,23 @@ pub enum WebCdpInputEvent {
         y: i32,
         button: String,
     },
+    MouseDown {
+        x: i32,
+        y: i32,
+        button: String,
+        click_count: u8,
+    },
+    MouseMove {
+        x: i32,
+        y: i32,
+        buttons: u8,
+    },
+    MouseUp {
+        x: i32,
+        y: i32,
+        button: String,
+        click_count: u8,
+    },
     Wheel {
         x: i32,
         y: i32,
@@ -170,6 +187,10 @@ pub enum WebCdpInputEvent {
     },
     Key {
         key: String,
+    },
+    Shortcut {
+        key: String,
+        modifiers: u8,
     },
     Text {
         text: String,

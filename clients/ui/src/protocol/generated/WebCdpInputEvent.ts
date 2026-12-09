@@ -3,4 +3,4 @@
 /**
  * 网页标签 CDP 远程键鼠输入事件（人与 Agent 同屏无锁协作）。
  */
-export type WebCdpInputEvent = { "kind": "click", x: number, y: number, button: string, } | { "kind": "wheel", x: number, y: number, delta_x: number, delta_y: number, } | { "kind": "key", key: string, } | { "kind": "text", text: string, };
+export type WebCdpInputEvent = { "kind": "click", x: number, y: number, button: string, } | { "kind": "mouse_down", x: number, y: number, button: string, click_count: number, } | { "kind": "mouse_move", x: number, y: number, buttons: number, } | { "kind": "mouse_up", x: number, y: number, button: string, click_count: number, } | { "kind": "wheel", x: number, y: number, delta_x: number, delta_y: number, } | { "kind": "key", key: string, } | { "kind": "shortcut", key: string, modifiers: number, } | { "kind": "text", text: string, };

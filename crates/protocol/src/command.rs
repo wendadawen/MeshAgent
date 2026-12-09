@@ -351,6 +351,12 @@ pub enum Command {
         tab_id: String,
         action: WebCdpNavAction,
     },
+    /// 提取已附着 CDP 页面的当前选中文本（`selection_only = true`）或整页可见正文（供复制与手机阅读）。
+    WebCdpExtractText {
+        tab_id: String,
+        #[serde(default)]
+        selection_only: bool,
+    },
     /// 按会话统计近 N 天花费与 Token 排行。
     SessionUsageRanking {
         limit: Option<u32>,
@@ -482,6 +488,9 @@ pub enum Reply {
         targets: Vec<CdpTargetInfo>,
     },
     WebCdpTarget(CdpTargetInfo),
+    WebCdpText {
+        text: String,
+    },
     SessionUsageRanking {
         items: Vec<SessionUsageRank>,
     },
