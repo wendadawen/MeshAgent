@@ -1,9 +1,10 @@
-// 右侧工作区（每个会话独立）：文件、Git、进程树观测、远端终端与宿主机真实浏览器实况。
+// 右侧工作区（每个会话独立）：文件、Git、进程树观测、远端终端与宿主机真实浏览器实况（单层统一顶栏）。
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
+import { reportError } from "../../state/errors";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PanelState, PanelTabItem, Session } from "../../state/types";
@@ -13,9 +14,17 @@ import {
   DEFAULT_PANEL,
   selectTab,
   setNarrowView,
+  syncWebTabs,
   togglePanel,
 } from "../../state/ui";
-import { closeTerminal } from "../../state/workspace";
+import {
+  closeCdpTab,
+  closeTerminal,
+  createCdpTab,
+  ensureWebBrowser,
+  listCdpTargets,
+  onWorkspaceEvent,
+} from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
@@ -36,10 +45,15 @@ export function Workspace(props: { narrow: boolean }) {
 
 function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) {
   const { session, panel } = props;
+  const rootOwnerId = session.parent_id ?? session.id;
   const [adding, setAdding] = useState(false);
   const addRef = useRef<HTMLDivElement>(null);
+  const activeDynRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef(panel);
+  panelRef.current = panel;
   const closeAdd = useCallback(() => setAdding(false), []);
   useDismiss(addRef, adding, closeAdd);
+
   const fixed: [string, string][] = [
     ["files", "文件"],
     ...(session.cwd ? [["git", "Git"] as [string, string]] : []),
@@ -49,52 +63,155 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
     panel.tab === "bg" ? "proc" : panel.tab === "git" && !session.cwd ? "files" : panel.tab;
   const dynamic = panel.tabs.find((t) => t.id === tab);
 
+  useEffect(() => {
+    activeDynRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [tab]);
+
+  // 订阅根会话 Chrome 页面变更事件：Agent 后台打开/跳转/关闭网页时直接同步到工作区顶栏。
+  useEffect(() => {
+    let alive = true;
+    let inFlight = false;
+    let pendingFollow: string | null | undefined;
+
+    const syncFromHub = async (followId: string | null) => {
+      if (inFlight) {
+        pendingFollow = followId;
+        return;
+      }
+      inFlight = true;
+      try {
+        const cur = panelRef.current;
+        const knownPort = cur.tabs.find((t) => t.cdpPort)?.cdpPort;
+        let port: number;
+        let targets;
+        if (knownPort) {
+          port = knownPort;
+          targets = await listCdpTargets(knownPort, session.id);
+        } else {
+          const info = await ensureWebBrowser(session.id);
+          port = info.port;
+          targets = info.targets;
+        }
+        if (!alive) return;
+        const viewingWeb = panelRef.current.tabs.some(
+          (t) => t.id === panelRef.current.tab && t.type === "web",
+        );
+        syncWebTabs(session.id, port, targets, viewingWeb ? followId : null);
+      } catch {
+        // 瞬态刷新失败不打断用户当前页面
+      } finally {
+        inFlight = false;
+        if (pendingFollow !== undefined && alive) {
+          const nextFollow = pendingFollow;
+          pendingFollow = undefined;
+          void syncFromHub(nextFollow);
+        }
+      }
+    };
+
+    const off = onWorkspaceEvent((env) => {
+      if (env.event.type === "web_targets_changed" && env.event.owner_id === rootOwnerId) {
+        void syncFromHub(env.event.active_target_id);
+      }
+    });
+    return () => {
+      alive = false;
+      off();
+    };
+  }, [rootOwnerId, session.id]);
+
   const handleCloseTab = (item: PanelTabItem) => {
     if (item.type === "term" && item.terminalId) {
       void closeTerminal(item.terminalId).catch(() => undefined);
     }
+    if (item.type === "web" && item.cdpPort && item.cdpTarget) {
+      void closeCdpTab(item.cdpPort, item.cdpTarget.id).catch(() => undefined);
+    }
     closeTab(session.id, item.id);
+  };
+
+  const handleAddWebTab = () => {
+    closeAdd();
+    const curTabs = panelRef.current.tabs;
+    const knownPort = curTabs.find((t) => t.cdpPort)?.cdpPort;
+    if (knownPort) {
+      void (async () => {
+        try {
+          const created = await createCdpTab(knownPort, null, session.id);
+          const latest = await listCdpTargets(knownPort, session.id).catch(() => [created]);
+          const merged = latest.some((t) => t.id === created.id) ? latest : [...latest, created];
+          syncWebTabs(session.id, knownPort, merged, created.id);
+        } catch (err) {
+          reportError(err);
+        }
+      })();
+      return;
+    }
+    const placeholder = curTabs.find((t) => t.type === "web" && !t.cdpTarget);
+    if (placeholder) {
+      selectTab(session.id, placeholder.id);
+    } else {
+      addTab(session.id, "web");
+    }
   };
 
   return (
     <div className={styles.panel}>
       <div className={styles.tabBar}>
-        <div className={styles.tabs}>
-          {props.narrow ? (
-            <IconButton title="返回" onClick={() => setNarrowView("chat")}>
-              <Icon name="back" size={15} />
-            </IconButton>
-          ) : null}
-          {fixed.map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
-              onClick={() => selectTab(session.id, id)}
-            >
-              {label}
-            </button>
-          ))}
-          {panel.tabs.map((t) => (
-            <div key={t.id} className={tab === t.id ? `${styles.tab} ${styles.tabOn}` : styles.tab}>
+        {props.narrow ? (
+          <IconButton title="返回" onClick={() => setNarrowView("chat")}>
+            <Icon name="back" size={15} />
+          </IconButton>
+        ) : null}
+        <div className={styles.tabStrip}>
+          <div className={styles.fixedTabs}>
+            {fixed.map(([id, label]) => (
               <button
+                key={id}
                 type="button"
-                className={styles.tabBtn}
-                onClick={() => selectTab(session.id, t.id)}
+                className={tab === id ? `${styles.tab} ${styles.tabOn}` : styles.tab}
+                onClick={() => selectTab(session.id, id)}
               >
-                <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
-                {t.title}
+                {label}
               </button>
-              <button
-                type="button"
-                className={styles.tabClose}
-                aria-label={`关闭 ${t.title}`}
-                onClick={() => handleCloseTab(t)}
-              >
-                <Icon name="x" size={11} />
-              </button>
+            ))}
+          </div>
+          {panel.tabs.length > 0 ? (
+            <div className={styles.dynTabs}>
+              {panel.tabs.map((t) => {
+                const isActive = tab === t.id;
+                return (
+                  <div
+                    key={t.id}
+                    ref={isActive ? activeDynRef : null}
+                    className={
+                      isActive
+                        ? `${styles.tab} ${styles.dynTab} ${styles.tabOn}`
+                        : `${styles.tab} ${styles.dynTab}`
+                    }
+                  >
+                    <button
+                      type="button"
+                      className={styles.tabBtn}
+                      title={t.title}
+                      onClick={() => selectTab(session.id, t.id)}
+                    >
+                      <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
+                      <span className={styles.tabLabel}>{t.title}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.tabClose}
+                      aria-label={`关闭 ${t.title}`}
+                      onClick={() => handleCloseTab(t)}
+                    >
+                      <Icon name="x" size={11} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
-          ))}
+          ) : null}
           <div className={styles.anchor} ref={addRef}>
             <IconButton title="新建标签" onClick={() => setAdding((v) => !v)}>
               <Icon name="plus" size={15} />
@@ -109,14 +226,7 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
                     addTab(session.id, "term");
                   }}
                 />
-                <MenuItem
-                  icon="globe"
-                  label="网页"
-                  onClick={() => {
-                    closeAdd();
-                    addTab(session.id, "web");
-                  }}
-                />
+                <MenuItem icon="globe" label="网页" onClick={handleAddWebTab} />
               </Popover>
             ) : null}
           </div>
@@ -137,7 +247,7 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
               siblingTabs={panel.tabs}
             />
           ) : (
-            <WebTab key={`${session.id}:${dynamic.id}`} session={session} />
+            <WebTab key={session.id} session={session} tab={dynamic} />
           )
         ) : tab === "git" ? (
           <GitTab key={session.id} session={session} />

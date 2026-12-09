@@ -443,11 +443,11 @@ export function GitTab(props: { session: Session }) {
                   <div className={styles.commitBody}>
                     <div className={styles.commitMsg}>
                       {r.commit.refs.slice(0, 2).map((ref) => (
-                        <span key={ref} className={styles.refPill}>
+                        <span key={ref} className={styles.refPill} title={ref}>
                           {ref}
                         </span>
                       ))}
-                      <span>{r.commit.message}</span>
+                      <span className={styles.commitText}>{r.commit.message}</span>
                     </div>
                     <div className={styles.commitMeta}>
                       <span className={styles.sha}>{r.commit.short_sha}</span>

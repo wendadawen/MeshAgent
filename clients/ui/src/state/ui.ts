@@ -1,7 +1,7 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
 import { toast, useMesh, type Dialog } from "./store";
-import type { Draft, NarrowView, PanelState, PanelTab } from "./types";
+import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
 
 const EMPTY_DRAFT: Draft = { text: "", images: [] };
 
@@ -16,15 +16,36 @@ export function setDraft(sessionId: string, draft: Draft) {
 let tabSeq = 0;
 const nextTabId = (prefix: string) => `${prefix}${(tabSeq += 1)}`;
 
-/** 每个会话的工作区初始状态（默认一个新标签页和一个终端）。 */
+/** 每个会话的工作区初始状态（默认一个网页入口与一个终端）。 */
 export const DEFAULT_PANEL: PanelState = {
   open: false,
   tab: "files",
   tabs: [
-    { id: "web", type: "web", title: "新标签页" },
+    { id: "web", type: "web", title: "网页" },
     { id: "term", type: "term", title: "终端" },
   ],
 };
+
+/** 顶栏网页标签稳定 ID（直接 1 对 1 绑定 Chrome CDP target）。 */
+export function webTabIdForTarget(targetId: string): string {
+  return `web:${targetId}`;
+}
+
+/** 从真实 Chrome 页面目标提取顶栏展示标题。 */
+export function formatWebTabTitle(target: Pick<CdpTargetInfo, "title" | "url">): string {
+  const rawTitle = target.title.trim();
+  if (rawTitle && rawTitle !== "about:blank") return rawTitle;
+  const rawUrl = target.url.trim();
+  if (rawUrl && rawUrl !== "about:blank" && !rawUrl.startsWith("chrome://newtab")) {
+    try {
+      const parsed = new URL(rawUrl);
+      return parsed.host || rawUrl;
+    } catch {
+      return rawUrl;
+    }
+  }
+  return "新标签页";
+}
 
 function updatePanel(sessionId: string, update: (p: PanelState) => PanelState) {
   useMesh.setState((s) => ({
@@ -57,8 +78,79 @@ export function closeTab(sessionId: string, tabId: string) {
   updatePanel(sessionId, (p) => {
     const index = p.tabs.findIndex((t) => t.id === tabId);
     const tabs = p.tabs.filter((t) => t.id !== tabId);
-    const fallback = tabs[Math.max(0, index - 1)]?.id ?? "bg";
+    const fallback = tabs[Math.max(0, index - 1)]?.id ?? "proc";
     return { ...p, tabs, tab: p.tab === tabId ? fallback : p.tab };
+  });
+}
+
+/** 将 Hub 上当前根会话的真实 Chrome 页面列表直接同步到工作区顶栏（1 对 1 映射，不套双层标签栏）。 */
+export function syncWebTabs(
+  sessionId: string,
+  port: number,
+  targets: CdpTargetInfo[],
+  activateTargetId?: string | null,
+) {
+  updatePanel(sessionId, (p) => {
+    const targetById = new Map(targets.map((t) => [t.id, t]));
+    const seenTargetIds = new Set<string>();
+    const nextTabs: PanelTabItem[] = [];
+    let placeholderAt = -1;
+    let activeWasPlaceholder = false;
+    let activeWasRemovedWeb = false;
+
+    for (const item of p.tabs) {
+      if (item.type !== "web") {
+        nextTabs.push(item);
+        continue;
+      }
+      const tid = item.cdpTarget?.id;
+      if (!tid) {
+        if (placeholderAt < 0) placeholderAt = nextTabs.length;
+        if (p.tab === item.id) activeWasPlaceholder = true;
+        continue;
+      }
+      const live = targetById.get(tid);
+      if (live) {
+        seenTargetIds.add(tid);
+        nextTabs.push({
+          ...item,
+          title: formatWebTabTitle(live),
+          cdpTarget: live,
+          cdpPort: port,
+        });
+      } else if (p.tab === item.id) {
+        activeWasRemovedWeb = true;
+      }
+    }
+
+    const addedWebTabs: PanelTabItem[] = targets
+      .filter((t) => !seenTargetIds.has(t.id))
+      .map((t) => ({
+        id: webTabIdForTarget(t.id),
+        type: "web",
+        title: formatWebTabTitle(t),
+        cdpTarget: t,
+        cdpPort: port,
+      }));
+
+    if (addedWebTabs.length > 0) {
+      if (placeholderAt >= 0) {
+        nextTabs.splice(placeholderAt, 0, ...addedWebTabs);
+      } else {
+        nextTabs.push(...addedWebTabs);
+      }
+    }
+
+    let nextTab = p.tab;
+    const activateId = activateTargetId ? webTabIdForTarget(activateTargetId) : null;
+    if (activateId && nextTabs.some((t) => t.id === activateId)) {
+      nextTab = activateId;
+    } else if (activeWasPlaceholder || activeWasRemovedWeb) {
+      const firstWeb = nextTabs.find((t) => t.type === "web");
+      nextTab = firstWeb ? firstWeb.id : "proc";
+    }
+
+    return { ...p, tabs: nextTabs, tab: nextTab };
   });
 }
 
@@ -226,11 +318,12 @@ export function openWorkspaceWeb(sessionId: string, url: string) {
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
     const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
-    const existingWeb = prev.tabs.find((t) => t.type === "web");
+    const activeWeb = prev.tabs.find((t) => t.id === prev.tab && t.type === "web");
+    const existingWeb = activeWeb ?? prev.tabs.find((t) => t.type === "web");
     const webTabId = existingWeb?.id ?? nextTabId("w");
     const tabs = existingWeb
       ? prev.tabs
-      : [...prev.tabs, { id: webTabId, type: "web" as const, title: "新标签页" }];
+      : [...prev.tabs, { id: webTabId, type: "web" as const, title: "网页" }];
     return {
       panels: {
         ...s.panels,

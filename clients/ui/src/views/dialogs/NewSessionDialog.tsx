@@ -151,7 +151,11 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
                 {p.available ? version(p.version) : "未安装"}
               </span>
             </span>
-            {p.protocol ? <Tag>{p.protocol}</Tag> : null}
+            {p.protocol ? (
+              <span className={styles.vproto}>
+                <Tag>{p.protocol}</Tag>
+              </span>
+            ) : null}
           </button>
         ))}
       </div>

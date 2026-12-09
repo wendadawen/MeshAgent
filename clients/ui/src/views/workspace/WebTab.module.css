@@ -5,79 +5,27 @@
   min-height: 0;
 }
 
-.browserTabs {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--color-line);
-  background: var(--color-surface-sub);
-}
-
-.tabStrip {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  gap: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .tabStrip::-webkit-scrollbar {
-    display: none;
-  }
-}
-
-.bTab {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 160px;
-  padding: 3px 6px 3px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-.bTabOn {
-  color: var(--color-text);
-  box-shadow: 0 0 0 1px var(--color-line-strong);
-  font-weight: 560;
-}
-
-.bTabBtn {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.bTabClose {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 3px;
-  color: var(--color-text-4);
-}
-
 .navBar {
   display: flex;
   flex: none;
-  gap: 5px;
+  gap: 4px;
   align-items: center;
-  padding: 6px 8px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--color-line);
+}
+
+.urlForm {
+  display: flex;
+  flex: 1;
+  min-width: 0;
 }
 
 .urlInput {
   flex: 1;
+  width: 100%;
   min-width: 0;
   height: 28px;
-  padding: 0 8px;
+  padding: 0 9px;
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
   font-family: var(--font-mono);
