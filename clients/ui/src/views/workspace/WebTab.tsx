@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
+import { capabilities } from "../../state/connection";
 import { errorLine, reportError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, Session, WebBrowserInfo } from "../../state/types";
@@ -13,6 +14,7 @@ import {
   createCdpTab,
   detachCdp,
   ensureWebBrowser,
+  extractCdpText,
   listCdpTargets,
   navigateCdp,
   onWorkspaceEvent,
@@ -20,6 +22,7 @@ import {
   sendCdpInput,
 } from "../../state/workspace";
 import { WebStage } from "./WebStage";
+import { WebTextReader } from "./WebTextReader";
 import {
   computeWebViewport,
   dataUrlForFrame,
@@ -43,6 +46,9 @@ export function WebTab(props: { session: Session }) {
   const [viewportMode, setViewportMode] = useState<WebViewportMode>("fit");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
+  const [readerOpen, setReaderOpen] = useState(false);
+  const [readerLoading, setReaderLoading] = useState(false);
+  const [readerText, setReaderText] = useState("");
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const attachedTabRef = useRef<string | null>(null);
@@ -75,8 +81,13 @@ export function WebTab(props: { session: Session }) {
       const seq = (attachSeqRef.current += 1);
       const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
       attachedTabRef.current = tabId;
+      setReaderOpen(false);
       try {
-        const vp = computeWebViewport(stageRef.current, viewportModeRef.current);
+        const vp = computeWebViewport(
+          stageRef.current,
+          viewportModeRef.current,
+          capabilities().hasHardwareKeyboard,
+        );
         lastViewportKeyRef.current = viewportKey(vp);
         setFrameSize({ width: vp.width, height: vp.height });
         await attachCdp(session.id, tabId, target.ws_url, vp.width, vp.height, vp.dpr, vp.mobile);
@@ -311,7 +322,11 @@ export function WebTab(props: { session: Session }) {
     const syncViewport = () => {
       const id = attachedTabRef.current;
       if (!id) return;
-      const vp = computeWebViewport(stageRef.current, viewportModeRef.current);
+      const vp = computeWebViewport(
+        stageRef.current,
+        viewportModeRef.current,
+        capabilities().hasHardwareKeyboard,
+      );
       const key = viewportKey(vp);
       if (key === lastViewportKeyRef.current) return;
       lastViewportKeyRef.current = key;
@@ -360,6 +375,24 @@ export function WebTab(props: { session: Session }) {
     }
     if (withEnter) {
       await sendCdpInput(id, { kind: "key", key: "Enter" }).catch(reportError);
+    }
+  };
+
+  const openTextReader = async () => {
+    const id = attachedTabRef.current;
+    if (!id) return;
+    setReaderOpen(true);
+    setReaderLoading(true);
+    try {
+      const text = await extractCdpText(id, false);
+      if (mountedRef.current) setReaderText(text);
+    } catch (err) {
+      if (mountedRef.current) {
+        setReaderOpen(false);
+        reportError(err);
+      }
+    } finally {
+      if (mountedRef.current) setReaderLoading(false);
     }
   };
 
@@ -456,6 +489,14 @@ export function WebTab(props: { session: Session }) {
           前往
         </Button>
         <IconButton
+          title="提取页面正文（便于划选复制）"
+          disabled={!activeTargetId}
+          active={readerOpen}
+          onClick={() => (readerOpen ? setReaderOpen(false) : void openTextReader())}
+        >
+          <Icon name="file" size={14} />
+        </IconButton>
+        <IconButton
           title={viewportMode === "fit" ? "切到桌面宽屏" : "切回自适应视口"}
           active={viewportMode === "desktop"}
           onClick={() => setViewportMode((m) => (m === "fit" ? "desktop" : "fit"))}
@@ -471,12 +512,22 @@ export function WebTab(props: { session: Session }) {
         </IconButton>
       </div>
 
-      <WebStage
-        stageRef={stageRef}
-        attachedTabRef={attachedTabRef}
-        frameSrc={frameSrc}
-        frameSize={frameSize}
-      />
+      <div className={styles.stageShell}>
+        <WebStage
+          stageRef={stageRef}
+          attachedTabRef={attachedTabRef}
+          frameSrc={frameSrc}
+          frameSize={frameSize}
+        />
+        {readerOpen ? (
+          <WebTextReader
+            text={readerText}
+            loading={readerLoading}
+            onRefresh={() => void openTextReader()}
+            onClose={() => setReaderOpen(false)}
+          />
+        ) : null}
+      </div>
 
       {showKeyboard ? (
         <div className={styles.inputBar}>

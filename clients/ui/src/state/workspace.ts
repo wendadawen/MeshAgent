@@ -271,6 +271,16 @@ export async function navigateCdp(tabId: string, action: WebCdpNavAction): Promi
   if (reply.type !== "ok") throw unexpected(reply);
 }
 
+export async function extractCdpText(tabId: string, selectionOnly: boolean): Promise<string> {
+  const reply = await invoke({
+    type: "web_cdp_extract_text",
+    tab_id: tabId,
+    selection_only: selectionOnly,
+  });
+  if (reply.type !== "web_cdp_text") throw unexpected(reply);
+  return reply.text;
+}
+
 export async function readServerLog(
   tailLines = 400,
 ): Promise<{ path: string; content: string; truncated: boolean; size_bytes: number }> {

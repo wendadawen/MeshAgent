@@ -108,7 +108,7 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
         .map_err(|e| e.to_string())?
         .port();
     tokio::spawn(async move {
-        let body = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>SmokePage</title><body style='margin:0;height:3000px;background:linear-gradient(red,blue)'><button id=b style='position:fixed;top:40px;left:40px;width:200px;height:80px' onclick='this.dataset.clicked=String((+(this.dataset.clicked||0))+1)'>GO</button></body>";
+        let body = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>SmokePage</title><body style='margin:0;height:3000px;background:linear-gradient(red,blue)'><button id=b style='position:fixed;top:40px;left:40px;width:200px;height:80px' onclick='this.dataset.clicked=String((+(this.dataset.clicked||0))+1)'>GO</button><div id=txt style='position:fixed;top:140px;left:20px;font:18px/1.4 monospace;color:#fff'>Hello MeshAgent Copyable</div><input id=inp value='MeshAgent123' style='position:fixed;top:200px;left:20px;width:240px;height:36px' /></body>";
         while let Ok((mut s, _)) = page_listener.accept().await {
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -193,10 +193,94 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
         scroll_y.as_f64().unwrap_or(0.0) >= 300.0,
         "滚轮未生效 scrollY={scroll_y}"
     );
+
+    // 验证真实拖拽划选文本 + 选区/全文提取 + Cmd+A 全选输入框
+    for ev in [
+        WebCdpInputEvent::MouseDown {
+            x: 20,
+            y: 152,
+            button: "left".into(),
+            click_count: 1,
+        },
+        WebCdpInputEvent::MouseMove {
+            x: 120,
+            y: 152,
+            buttons: 1,
+        },
+        WebCdpInputEvent::MouseMove {
+            x: 220,
+            y: 152,
+            buttons: 1,
+        },
+        WebCdpInputEvent::MouseUp {
+            x: 220,
+            y: 152,
+            button: "left".into(),
+            click_count: 1,
+        },
+    ] {
+        web.cdp_input("stream-a", ev)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let dragged = web
+        .cdp_extract_text("stream-a", true)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        dragged.contains("MeshAgent"),
+        "真实拖拽选区提取失败，实际={dragged:?}"
+    );
+
+    let full_text = web
+        .cdp_extract_text("stream-a", false)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        full_text.contains("Hello MeshAgent Copyable"),
+        "全文提取缺少目标文本，实际={full_text:?}"
+    );
+
+    // 聚焦输入框并发送 Cmd+A (modifiers=4)，验证原生编辑快捷键选区提取
+    for ev in [
+        WebCdpInputEvent::MouseDown {
+            x: 80,
+            y: 218,
+            button: "left".into(),
+            click_count: 1,
+        },
+        WebCdpInputEvent::MouseUp {
+            x: 80,
+            y: 218,
+            button: "left".into(),
+            click_count: 1,
+        },
+        WebCdpInputEvent::Shortcut {
+            key: "a".into(),
+            modifiers: 4,
+        },
+    ] {
+        web.cdp_input("stream-a", ev)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let selected_input = web
+        .cdp_extract_text("stream-a", true)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        selected_input, "MeshAgent123",
+        "Cmd+A 全选输入框后提取选区不匹配"
+    );
+
     web.cdp_detach("stream-a").await;
 
     // 3. 用真实 @playwright/mcp 连接 root-a 的薄 CDP 代理：验证完全看不到 root-b 且新开页实时广播事件
     let endpoint_a = proxy.endpoint_for_owner("root-a");
+    let pw_out_dir = tmp.join("pw-out");
+    let pw_out_str = pw_out_dir.to_string_lossy().into_owned();
     let npx = if std::path::Path::new("/opt/homebrew/bin/npx").is_file() {
         "/opt/homebrew/bin/npx"
     } else {
@@ -208,6 +292,8 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
             "@playwright/mcp@latest",
             "--cdp-endpoint",
             &endpoint_a,
+            "--output-dir",
+            &pw_out_str,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
