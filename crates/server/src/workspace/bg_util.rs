@@ -26,7 +26,11 @@ impl LogBuf {
         }
         self.data.extend_from_slice(chunk);
         if self.data.len() > MAX_LOG_BYTES {
-            let excess = self.data.len() - MAX_LOG_BYTES;
+            let mut excess = self.data.len() - MAX_LOG_BYTES;
+            // 对齐 UTF-8 字符首字节，避免截断把多字节中文切半产生乱码。
+            while excess < self.data.len() && (self.data[excess] & 0b1100_0000) == 0b1000_0000 {
+                excess += 1;
+            }
             self.data.drain(..excess);
             self.truncated = true;
         }
@@ -89,6 +93,14 @@ pub(super) async fn terminate_child(child: &mut tokio::process::Child, pid: Opti
             .status()
             .await;
         tokio::time::sleep(Duration::from_millis(120)).await;
+        // 宽限期满后向整棵进程组发送 SIGKILL，杜绝抗 SIGTERM 孙进程变孤儿泄漏。
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{p}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
     }
     let _ = child.kill().await;
     let _ = child.wait().await;

@@ -79,6 +79,11 @@ impl SessionManager {
     pub async fn wake_session(&self, session_id: &str) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
+        if live.inner.lock().await.session.archived {
+            return Err(SessionError::InvalidInput(
+                "已归档会话不支持唤醒，请先取消归档".into(),
+            ));
+        }
         live.ensure_driver(&self.engine).await?;
         let driver = live.inner.lock().await.driver.clone();
         let Some(driver) = driver else {

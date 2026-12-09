@@ -121,6 +121,9 @@ async fn on_turn_started(coord: &Arc<TeamCoordinator>, sid: &str) {
     let Ok(session) = coord.sessions.get_session(sid).await else {
         return;
     };
+    if session.archived || session.status != SessionStatus::Running {
+        return;
+    }
     let (Some(parent_id), Some(row_id)) = (session.parent_id, session.roster_row_id) else {
         return;
     };
@@ -384,13 +387,45 @@ async fn reconcile_after_lag(coord: &Arc<TeamCoordinator>) {
     };
     let mut rows_to_drain: HashSet<(String, String)> = HashSet::new();
     for (child_id, parent_id, row_id) in tracked {
-        let stale = match coord.sessions.get_session(&child_id).await {
-            Ok(s) => s.archived || matches!(s.status, SessionStatus::Idle | SessionStatus::Error),
-            Err(_) => true,
-        };
-        if stale {
-            coord.state.lock().await.running_children.remove(&child_id);
-            rows_to_drain.insert((parent_id, row_id));
+        match coord.sessions.get_session(&child_id).await {
+            Ok(s)
+                if s.archived || matches!(s.status, SessionStatus::Idle | SessionStatus::Error) =>
+            {
+                coord.state.lock().await.running_children.remove(&child_id);
+                rows_to_drain.insert((parent_id, row_id));
+            }
+            Ok(s) if matches!(s.status, SessionStatus::WaitingApproval) => {
+                // 广播溢出可能漏掉子会话待审批/提问事件：补扫未登记升级定时器的请求并直接上报给人防死锁。
+                if let Ok(detail) = coord
+                    .sessions
+                    .get_session_detail(&child_id, None, Some(1))
+                    .await
+                {
+                    let tracked_ids: HashSet<String> = coord
+                        .state
+                        .lock()
+                        .await
+                        .pending_escalations
+                        .keys()
+                        .cloned()
+                        .collect();
+                    for req in detail.pending_approvals {
+                        if req.awaiting_parent && !tracked_ids.contains(&req.id) {
+                            let _ = coord.sessions.escalate_request(&child_id, &req.id).await;
+                        }
+                    }
+                    for req in detail.pending_questions {
+                        if req.awaiting_parent && !tracked_ids.contains(&req.id) {
+                            let _ = coord.sessions.escalate_request(&child_id, &req.id).await;
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                coord.state.lock().await.running_children.remove(&child_id);
+                rows_to_drain.insert((parent_id, row_id));
+            }
         }
     }
     for (parent_id, row_id) in rows_to_drain {

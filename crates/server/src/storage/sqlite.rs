@@ -139,7 +139,11 @@ impl Store for SqliteStore {
     }
 
     async fn set_meta_batch(&self, pairs: &[(&str, &str)]) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(query_err)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
         for (key, value) in pairs {
             sqlx::query(
                 "INSERT INTO meta (key, value) VALUES (?, ?) \
@@ -272,7 +276,11 @@ impl Store for SqliteStore {
     }
 
     async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(query_err)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT id FROM sessions \
              WHERE status IN ('running', 'waiting_approval', 'waiting_question', 'queued')",

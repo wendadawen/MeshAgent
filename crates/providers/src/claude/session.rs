@@ -127,8 +127,8 @@ impl DriverSession for ClaudeSession {
             let frame = build_user_frame(&input);
             if let Err(err) = channel.send(&frame).await {
                 let cancelled = state.cancelled.load(Ordering::SeqCst);
-                let error = (!cancelled)
-                    .then(|| ErrorPayload::new(ErrorCode::TurnFailed, err.to_string()));
+                let error =
+                    (!cancelled).then(|| ErrorPayload::new(ErrorCode::TurnFailed, err.to_string()));
                 state.finish_turn(false, cancelled, error, None).await;
             }
         });

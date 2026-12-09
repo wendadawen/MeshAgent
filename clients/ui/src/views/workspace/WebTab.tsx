@@ -279,7 +279,11 @@ export function WebTab(props: { session: Session }) {
         if (env.event.width > 0 && env.event.height > 0) {
           setFrameSize({ width: env.event.width, height: env.event.height });
         }
-        if (!urlEditingRef.current && env.event.target_url && env.event.target_url !== "about:blank") {
+        if (
+          !urlEditingRef.current &&
+          env.event.target_url &&
+          env.event.target_url !== "about:blank"
+        ) {
           setUrlInput(env.event.target_url);
         }
         return;

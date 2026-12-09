@@ -282,10 +282,12 @@ pub fn mesh_open_local_path(state: State<'_, DesktopState>, path: String) -> Com
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = std::process::Command::new("explorer.exe");
+        let raw = canon_target.to_string_lossy();
+        let display_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         if canon_target.is_file() {
-            c.arg(format!("/select,{}", canon_target.display()));
+            c.arg(format!("/select,{display_path}"));
         } else {
-            c.arg(&canon_target);
+            c.arg(display_path);
         }
         c
     };
