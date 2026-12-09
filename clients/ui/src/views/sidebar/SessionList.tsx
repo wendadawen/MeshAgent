@@ -13,6 +13,7 @@ import { SessionRow } from "./SessionRow";
 import styles from "./Sidebar.module.css";
 
 const PREVIEW = 3;
+const KID_PREVIEW = 2;
 
 interface Group {
   key: string;
@@ -46,6 +47,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [kidsClosed, setKidsClosed] = useState<Record<string, boolean>>({});
+  const [kidsAllShown, setKidsAllShown] = useState<Record<string, boolean>>({});
   const { armed, trigger } = useConfirmAction();
 
   const archiveGroup = (group: Group) => {
@@ -58,6 +60,18 @@ export function SessionList(props: { query: string; narrow: boolean }) {
   const row = (s: Session, flat = false) => {
     const kids = flat ? [] : kidsOf(s.id);
     const open = !kidsClosed[s.id];
+    const idleKids = kids.filter((k) => !busy(k));
+    const isPriorityKid = (k: Session) => busy(k) || k.unread || k.id === activeId;
+    const quietIdle = kids.filter((k) => !isPriorityKid(k));
+    const showAllKids = Boolean(kidsAllShown[s.id]);
+    const hiddenIdleCount = showAllKids ? 0 : Math.max(0, quietIdle.length - KID_PREVIEW);
+    const visibleQuietIds = new Set(
+      (showAllKids ? quietIdle : quietIdle.slice(0, KID_PREVIEW)).map((k) => k.id),
+    );
+    const visibleKids = kids.filter((k) => isPriorityKid(k) || visibleQuietIds.has(k.id));
+    const archiveIdleKids = () => {
+      void Promise.allSettled(idleKids.map((k) => archive(k.id, true)));
+    };
     const rowProps = {
       active: !props.narrow && s.id === activeId,
       unread: s.unread,
@@ -76,24 +90,39 @@ export function SessionList(props: { query: string; narrow: boolean }) {
           kids={{
             running: kids.filter(busy).length,
             total: kids.length,
+            idle: idleKids.length,
             open,
             onToggle: () => setKidsClosed((m) => ({ ...m, [s.id]: open })),
+            onArchiveIdle: archiveIdleKids,
           }}
         />
-        {open
-          ? kids.map((k) => (
+        {open ? (
+          <>
+            {visibleKids.map((k) => (
               <SessionRow
                 key={k.id}
                 session={k}
                 kid
-                {...rowProps}
                 active={!props.narrow && k.id === activeId}
                 unread={k.unread}
+                pinned={false}
                 runStartedAt={runStartedAt[k.id] ?? null}
                 onSelect={() => selectSession(k.id)}
+                onPin={() => undefined}
+                onArchive={() => void archive(k.id, !k.archived)}
               />
-            ))
-          : null}
+            ))}
+            {quietIdle.length > KID_PREVIEW ? (
+              <button
+                type="button"
+                className={styles.kidMore}
+                onClick={() => setKidsAllShown((m) => ({ ...m, [s.id]: !showAllKids }))}
+              >
+                {showAllKids ? "收起已完成子会话" : `其余 ${hiddenIdleCount} 个已完成子会话`}
+              </button>
+            ) : null}
+          </>
+        ) : null}
       </div>
     );
   };

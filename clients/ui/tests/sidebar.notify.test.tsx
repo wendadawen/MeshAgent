@@ -286,4 +286,52 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(view3.container.textContent).toContain("按量75%");
     view3.unmount();
   });
+
+  it("SessionList 智能折叠超出 2 个的已完成子会话，支持单条子会话归档与父会话一键清理已完成子会话", async () => {
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const parent = makeSession({ id: "p1", title: "Hy-Decision 开发" });
+    const runningKid = makeSession({
+      id: "k-run",
+      parent_id: "p1",
+      title: "正在盯守任务",
+      status: "running",
+    });
+    const idleKids = [1, 2, 3, 4].map((n) =>
+      makeSession({ id: `k-idle-${n}`, parent_id: "p1", title: `历史子任务${n}` }),
+    );
+    useMesh.setState({ sessions: [parent, runningKid, ...idleKids] });
+
+    const view = render(<SessionList query="" narrow={false} />);
+    // 运行中子会话 + 前 2 个历史子会话直接展示，其余 2 个自动折叠
+    expect(view.container.textContent).toContain("正在盯守任务");
+    expect(view.container.textContent).toContain("历史子任务1");
+    expect(view.container.textContent).toContain("历史子任务2");
+    expect(view.container.textContent).not.toContain("历史子任务3");
+    const expandBtn = view.getByText("其余 2 个已完成子会话");
+    fireEvent.click(expandBtn);
+    expect(view.container.textContent).toContain("历史子任务3");
+    expect(view.container.textContent).toContain("历史子任务4");
+
+    // 单条子会话归档按钮绑定到子会话自身 ID（非父会话）
+    const kidRow = view.getByTitle("历史子任务1");
+    const kidArchiveBtn = kidRow.querySelector('button[title="归档"]');
+    expect(kidArchiveBtn).not.toBeNull();
+    if (kidArchiveBtn) fireEvent.click(kidArchiveBtn);
+    await waitFor(() => expect(archiveSpy).toHaveBeenCalledWith("k-idle-1", true));
+    archiveSpy.mockClear();
+
+    // 父会话更多菜单提供「清理已完成子会话（4）」，仅归档已完成项、不触碰运行中子会话
+    const parentRow = view.getByTitle("Hy-Decision 开发");
+    const parentMore = parentRow.querySelector('button[title="更多操作"]');
+    expect(parentMore).not.toBeNull();
+    if (parentMore) fireEvent.click(parentMore);
+    const cleanBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "清理已完成子会话（4）",
+    );
+    expect(cleanBtn).toBeDefined();
+    if (cleanBtn) fireEvent.click(cleanBtn);
+    await waitFor(() => expect(archiveSpy).toHaveBeenCalledTimes(4));
+    expect(archiveSpy).not.toHaveBeenCalledWith("k-run", true);
+    expect(archiveSpy).not.toHaveBeenCalledWith("p1", true);
+  });
 });
