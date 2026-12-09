@@ -98,7 +98,7 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
         return true;
     };
     let lower = file_name.to_ascii_lowercase();
-    if lower == ".env"
+    lower == ".env"
         || lower.starts_with(".env.")
         || matches!(
             lower.as_str(),
@@ -117,10 +117,6 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
         || lower.ends_with(".p12")
         || lower.ends_with(".pfx")
         || lower.ends_with(".kdbx")
-    {
-        return true;
-    }
-    false
 }
 
 /// 已知 Agent 报告与计划产物目录白名单（跨角色直接可预览）。
