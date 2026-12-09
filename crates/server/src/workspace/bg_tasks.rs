@@ -10,7 +10,8 @@ use std::time::Duration;
 use chrono::Utc;
 use mesh_protocol::{BgTaskInfo, BgTaskKind, BgTaskStatus, Event, EventEnvelope};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
+use tokio::task::JoinHandle;
 
 use crate::workspace::bg_util::{
     LogBuf, build_shell_command, clean_name, format_elapsed, short_task_id, terminate_child,
@@ -48,7 +49,7 @@ struct ManagedTask {
     fire_at: Option<i64>,
     state: StdMutex<TaskState>,
     stopped: AtomicBool,
-    cancel: Arc<Notify>,
+    cancel: watch::Sender<bool>,
 }
 
 impl ManagedTask {
@@ -149,28 +150,25 @@ impl BackgroundTaskManager {
                 log: LogBuf::default(),
             }),
             stopped: AtomicBool::new(false),
-            cancel: Arc::new(Notify::new()),
+            cancel: watch::channel(false).0,
         });
 
         self.insert_task(session_id, Arc::clone(&task)).await;
         let info = task.snapshot();
         self.emit_changed(session_id);
 
-        if let Some(out) = stdout {
-            spawn_log_pump(out, Arc::clone(&task));
-        }
-        if let Some(err) = stderr {
-            spawn_log_pump(err, Arc::clone(&task));
-        }
+        let out_pump = stdout.map(|out| spawn_log_pump(out, Arc::clone(&task)));
+        let err_pump = stderr.map(|err| spawn_log_pump(err, Arc::clone(&task)));
 
         let mgr = Arc::clone(self);
         let sid = session_id.to_owned();
         let task_run = Arc::clone(&task);
+        let mut cancel_rx = task.cancel.subscribe();
         let shutdown = Arc::clone(&self.shutdown);
         tokio::spawn(async move {
             let status_res = tokio::select! {
                 res = child.wait() => Some(res),
-                _ = task_run.cancel.notified() => {
+                _ = wait_cancelled(&mut cancel_rx) => {
                     terminate_child(&mut child, pid).await;
                     None
                 }
@@ -180,8 +178,16 @@ impl BackgroundTaskManager {
                     None
                 }
             };
-            // 给 stdout/stderr 泵短暂刷完缓冲区的时间（最多 80ms）。
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            // 等待日志泵自然读到 EOF（带 500ms 有界护栏，避免固定 sleep 截断末尾报错输出）。
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                if let Some(h) = out_pump {
+                    let _ = h.await;
+                }
+                if let Some(h) = err_pump {
+                    let _ = h.await;
+                }
+            })
+            .await;
 
             let finished_at = Utc::now().timestamp_millis();
             let manually_stopped = task_run.stopped.load(Ordering::SeqCst);
@@ -282,7 +288,7 @@ impl BackgroundTaskManager {
                 log: LogBuf::default(),
             }),
             stopped: AtomicBool::new(false),
-            cancel: Arc::new(Notify::new()),
+            cancel: watch::channel(false).0,
         });
 
         self.insert_task(session_id, Arc::clone(&task)).await;
@@ -292,11 +298,12 @@ impl BackgroundTaskManager {
         let mgr = Arc::clone(self);
         let sid = session_id.to_owned();
         let task_run = Arc::clone(&task);
+        let mut cancel_rx = task.cancel.subscribe();
         let shutdown = Arc::clone(&self.shutdown);
         tokio::spawn(async move {
             let fired = tokio::select! {
                 _ = tokio::time::sleep(delay) => true,
-                _ = task_run.cancel.notified() => false,
+                _ = wait_cancelled(&mut cancel_rx) => false,
                 _ = shutdown.notified() => {
                     task_run.stopped.store(true, Ordering::SeqCst);
                     false
@@ -369,20 +376,20 @@ impl BackgroundTaskManager {
                 guard.finished_at = Some(Utc::now().timestamp_millis());
             }
         }
-        task.cancel.notify_waiters();
+        let _ = task.cancel.send(true);
         self.emit_changed(session_id);
         Ok(task.snapshot())
     }
 
-    /// 停止并取消指定会话下的全部活跃后台任务与定时器（用于会话归档清理）。
+    /// 停止并取消指定会话下的全部活跃后台任务与定时器，并回收任务表释放日志内存。
     pub async fn stop_for_session(&self, session_id: &str) {
         let running: Vec<Arc<ManagedTask>> = {
-            let guard = self.tasks.lock().await;
-            guard.get(session_id).cloned().unwrap_or_default()
+            let mut guard = self.tasks.lock().await;
+            guard.remove(session_id).unwrap_or_default()
         };
         for task in running {
             task.stopped.store(true, Ordering::SeqCst);
-            task.cancel.notify_waiters();
+            let _ = task.cancel.send(true);
         }
         self.emit_changed(session_id);
     }
@@ -467,7 +474,21 @@ impl BackgroundTaskManager {
     }
 }
 
-fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(mut reader: R, task: Arc<ManagedTask>) {
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    task: Arc<ManagedTask>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         while let Ok(n) = reader.read(&mut buf).await {
@@ -477,7 +498,7 @@ fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(mut reader: R, task: Ar
             let mut guard = task.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.log.append(&buf[..n]);
         }
-    });
+    })
 }
 
 #[cfg(test)]

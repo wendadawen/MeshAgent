@@ -90,7 +90,11 @@ fn spawn_notifier_listener(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<Mob
             let event = match rx.recv().await {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "移动端原生通知事件流滞后，跳过旧帧继续监听");
+                    tracing::warn!(
+                        skipped,
+                        "移动端原生通知事件流滞后，结算已暂存补齐通知并继续监听"
+                    );
+                    notifier.flush_all_catchups(&app);
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

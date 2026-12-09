@@ -53,7 +53,7 @@ function stripRustTestSection(content) {
 function checkCrateDag() {
   const allowedDeps = {
     "crates/protocol/Cargo.toml": [],
-    "crates/transport/Cargo.toml": ["mesh-protocol"],
+    "crates/transport/Cargo.toml": [],
     "crates/transport/wss-relay/Cargo.toml": [],
     "crates/providers/Cargo.toml": ["mesh-protocol"],
     "crates/connector/Cargo.toml": ["mesh-protocol", "mesh-transport"],
@@ -225,8 +225,12 @@ function checkFrontendRules() {
     if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
 
     const content = fs.readFileSync(file, "utf8");
-    if (/\bany\b/.test(content.replace(/\/\/.*$/gm, ""))) {
-      const hasTypeAny = /:\s*any\b|\bas\s+any\b|<any>/.test(content);
+    const noComments = content.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    if (/\bany\b/.test(noComments)) {
+      const hasTypeAny =
+        /:\s*any\b|\bas\s+any\b|<[^>]*\bany\b[^>]*>|=>\s*any\b|type\s+\w+\s*=\s*any\b/.test(
+          noComments,
+        );
       if (hasTypeAny) {
         fail("ts-no-any", `${r} 禁止使用 any 类型`);
       }
@@ -243,8 +247,8 @@ function checkFrontendRules() {
 
     // 层级依赖检查
     if (r.startsWith("clients/ui/src/components/")) {
-      if (/from\s+["'][^"']*\/(state|bridge)\b/.test(content)) {
-        fail("ui-layer", `${r} 纯展示组件禁止引用 state/ 或 bridge/`);
+      if (/from\s+["'][^"']*\/(state|bridge|views)\b/.test(content)) {
+        fail("ui-layer", `${r} 纯展示组件禁止引用 state/、bridge/ 或 views/`);
       }
     }
     if (r.startsWith("clients/ui/src/state/")) {
@@ -252,7 +256,11 @@ function checkFrontendRules() {
         fail("ui-layer", `${r} 状态层禁止反向引用 components/ 或 views/`);
       }
     }
-    if (r.startsWith("clients/ui/src/state/") || r.startsWith("clients/ui/src/views/")) {
+    if (
+      r.startsWith("clients/ui/src/components/") ||
+      r.startsWith("clients/ui/src/state/") ||
+      r.startsWith("clients/ui/src/views/")
+    ) {
       if (/from\s+["']@tauri-apps\//.test(content) || /\bnew\s+WebSocket\s*\(/.test(content)) {
         fail("ui-layer", `${r} 禁止直接调用 Tauri API 或原生 WebSocket，必须经由 bridge/interface.ts`);
       }

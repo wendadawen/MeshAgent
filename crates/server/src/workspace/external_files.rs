@@ -135,10 +135,7 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
 
     if let Ok(home) = home_dir() {
         let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
-        for blocked in BLOCKED_HOME_DIRS
-            .iter()
-            .chain(BLOCKED_HOME_FILES.iter())
-        {
+        for blocked in BLOCKED_HOME_DIRS.iter().chain(BLOCKED_HOME_FILES.iter()) {
             if path_starts_with_safe(canon_path, &canon_home.join(blocked)) {
                 return true;
             }

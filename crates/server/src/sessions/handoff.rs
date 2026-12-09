@@ -13,7 +13,6 @@ use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::handoff_render::{render_budgeted_transcript, wrap_safe_handoff};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::records::resolve_provider_model;
-use crate::storage::secrets::write_private_atomic;
 
 const HANDOFF_BATCH_SIZE: u32 = 2000;
 const HANDOFF_MAX_EVENTS: usize = 50_000;
@@ -238,11 +237,20 @@ async fn write_raw_archive(
 ) -> Result<PathBuf, SessionError> {
     let dir = engine.data_dir.join("sessions").join(session_id);
     let path = dir.join("handoff-raw.md");
-    let path_for_write = path.clone();
-    let bytes = raw_transcript.as_bytes().to_vec();
-    tokio::task::spawn_blocking(move || write_private_atomic(&path_for_write, &bytes))
+    let tmp = dir.join("handoff-raw.md.tmp");
+    tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|err| SessionError::Storage(format!("写入 handoff-raw.md 任务异常: {err}")))?
-        .map_err(engine::map_store)?;
+        .map_err(|err| SessionError::Storage(format!("创建交接目录失败: {err}")))?;
+    tokio::fs::write(&tmp, raw_transcript.as_bytes())
+        .await
+        .map_err(|err| SessionError::Storage(format!("写入临时 handoff-raw.md 失败: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+    }
+    tokio::fs::rename(&tmp, &path)
+        .await
+        .map_err(|err| SessionError::Storage(format!("保存 handoff-raw.md 失败: {err}")))?;
     Ok(path)
 }

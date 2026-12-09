@@ -275,7 +275,7 @@ impl TerminalManager {
         if let Some(entry) = removed
             && let Ok(mut guard) = entry.lock()
         {
-            let _ = guard.child.kill();
+            kill_pty_child(&mut guard.child);
         }
         Ok(())
     }
@@ -298,7 +298,7 @@ impl TerminalManager {
         };
         for entry in all {
             if let Ok(mut guard) = entry.lock() {
-                let _ = guard.child.kill();
+                kill_pty_child(&mut guard.child);
             }
         }
     }
@@ -386,6 +386,19 @@ fn pump_pty_reader(
             exit_code,
         },
     });
+}
+
+fn kill_pty_child(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
+    #[cfg(unix)]
+    if let Some(pid) = child.process_id() {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-HUP", "--", &format!("-{pid}")])
+            .status();
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.kill();
 }
 
 #[cfg(test)]

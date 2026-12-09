@@ -71,7 +71,9 @@ pub(super) async fn run_cdp_loop<S>(
     };
 
     let mut pending_shot_id: Option<u64> = Some(next_id + 4);
+    let mut pending_shot_sent_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     let mut pending_shot_is_png = true;
+    let mut pending_refine_after_shot = false;
     let mut pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>> =
         HashMap::new();
     let mut has_hi_res = false;
@@ -117,14 +119,23 @@ pub(super) async fn run_cdp_loop<S>(
         tokio::select! {
             _ = refine_sleep => {
                 refine_deadline = None;
-                if pending_shot_id.is_some() {
+                let now = tokio::time::Instant::now();
+                if pending_shot_id.is_some()
+                    && let Some(sent_at) = pending_shot_sent_at
+                    && now.saturating_duration_since(sent_at) < Duration::from_millis(1500)
+                {
+                    pending_refine_after_shot = true;
+                    // 绝不把定时器置空导致永久沉睡：若旧截屏卡住，宽限满 1.5s 后必定兜底重拍。
+                    refine_deadline = Some(sent_at + Duration::from_millis(1500));
                     continue;
                 }
+                pending_refine_after_shot = false;
                 let shot_id = next_id;
                 next_id += 1;
                 pending_shot_id = Some(shot_id);
+                pending_shot_sent_at = Some(now);
                 pending_shot_is_png = true;
-                last_refine_sent_at = Some(tokio::time::Instant::now());
+                last_refine_sent_at = Some(now);
                 if !send_ws_timed(
                     &mut sink,
                     send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
@@ -217,6 +228,8 @@ pub(super) async fn run_cdp_loop<S>(
                         let now = tokio::time::Instant::now();
                         last_motion_at = Some(now);
                         last_front_at = Some(now);
+                        pending_shot_id = None;
+                        pending_shot_sent_at = None;
                         refine_deadline = Some(now + HI_RES_REFINE_DELAY);
                         let front = send_cmd(next_id, "Page.bringToFront", json!({}));
                         next_id += 1;
@@ -277,12 +290,14 @@ pub(super) async fn run_cdp_loop<S>(
                     && val.get("id").and_then(Value::as_u64) == pending_shot_id
                 {
                     pending_shot_id = None;
+                    pending_shot_sent_at = None;
                     if let Some(data) = val.pointer("/result/data").and_then(Value::as_str) {
                         if pending_shot_is_png && data.len() > MAX_HI_RES_PNG_B64_BYTES {
                             // 超大相册页无损 PNG 过重时，自动回退一帧高质量 92 JPEG 保持流畅。
                             let shot_id = next_id;
                             next_id += 1;
                             pending_shot_id = Some(shot_id);
+                            pending_shot_sent_at = Some(tokio::time::Instant::now());
                             pending_shot_is_png = false;
                             if !send_ws_timed(
                                 &mut sink,
@@ -309,6 +324,10 @@ pub(super) async fn run_cdp_loop<S>(
                             });
                         }
                     }
+                    if pending_refine_after_shot {
+                        pending_refine_after_shot = false;
+                        refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
+                    }
                     continue;
                 }
                 let method = val.get("method").and_then(Value::as_str).unwrap_or("");
@@ -326,6 +345,8 @@ pub(super) async fn run_cdp_loop<S>(
                     continue;
                 }
                 if method == "Page.loadEventFired" {
+                    pending_shot_id = None;
+                    pending_shot_sent_at = None;
                     refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
                     continue;
                 }

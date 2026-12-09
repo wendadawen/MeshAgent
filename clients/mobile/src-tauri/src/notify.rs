@@ -227,6 +227,23 @@ impl MobileNotifier {
         }
     }
 
+    /// 广播通道溢出跳帧时结算所有未完结补齐窗口，防止目标 seq 被跳过导致待审批汇总永不触发。
+    pub fn flush_all_catchups(&self, app: &AppHandle) {
+        let hubs: Vec<String> = self
+            .catchup_until
+            .lock()
+            .ok()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        if hubs.is_empty() {
+            return;
+        }
+        let prefs = self.prefs.lock().map(|g| *g).unwrap_or_default();
+        for hub_id in hubs {
+            self.finish_catchup(app, &hub_id, prefs);
+        }
+    }
+
     fn finish_catchup(&self, app: &AppHandle, hub_id: &str, prefs: NotifyPrefs) {
         if let Ok(mut catchup) = self.catchup_until.lock() {
             catchup.remove(hub_id);

@@ -19,9 +19,7 @@ pub(crate) async fn authorize_write_target(
         Command::CreateSession { cwd: Some(dir), .. } if !dir.trim().is_empty() => {
             let expanded = external_files::expand_tilde_path(dir)
                 .unwrap_or_else(|_| std::path::PathBuf::from(dir.trim()));
-            let canon = tokio::fs::canonicalize(&expanded)
-                .await
-                .unwrap_or(expanded);
+            let canon = tokio::fs::canonicalize(&expanded).await.unwrap_or(expanded);
             if external_files::is_sensitive_dir(&canon, Path::new(&state.meta.data_dir)) {
                 return Err(ErrorPayload::new(
                     ErrorCode::Forbidden,

@@ -11,6 +11,9 @@ import android.webkit.JavascriptInterface
 import androidx.core.content.FileProvider
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Android 极简本地 APK 安装器：
@@ -20,11 +23,20 @@ import java.security.MessageDigest
 class ApkUpdater(
     private val activity: Activity,
 ) {
-    @Volatile
-    private var pendingApkPath: String? = null
+    private val prefs by lazy {
+        activity.getSharedPreferences("mesh_apk_updater", Activity.MODE_PRIVATE)
+    }
 
     @Volatile
     private var destroyed = false
+
+    private fun savePendingApk(path: String?) {
+        prefs.edit().apply {
+            if (path.isNullOrEmpty()) remove("pending_apk_path") else putString("pending_apk_path", path)
+        }.apply()
+    }
+
+    private fun loadPendingApk(): String? = prefs.getString("pending_apk_path", null)
 
     @JavascriptInterface
     fun installLocalApk(filePath: String?): String {
@@ -41,18 +53,18 @@ class ApkUpdater(
             return verifyErr
         }
         if (!canInstallPackages()) {
-            pendingApkPath = apk.path
+            savePendingApk(apk.path)
             openUnknownSourcesSettings()
             return "请在系统设置中允许 MeshAgent 安装应用，授权后返回将自动继续"
         }
-        pendingApkPath = null
+        savePendingApk(null)
         return launchSystemInstaller(apk)
     }
 
     fun onHostResume() {
-        val pending = pendingApkPath ?: return
+        val pending = loadPendingApk() ?: return
         if (destroyed || !canInstallPackages()) return
-        pendingApkPath = null
+        savePendingApk(null)
         val apk = try {
             resolveAllowedApk(pending)
         } catch (_: Exception) {
@@ -123,9 +135,9 @@ class ApkUpdater(
             if (signingInfo == null) {
                 emptyArray()
             } else if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
+                signingInfo.apkContentsSigners ?: emptyArray()
             } else {
-                signingInfo.signingCertificateHistory
+                signingInfo.signingCertificateHistory ?: emptyArray()
             }
         } else {
             info.signatures ?: emptyArray()
@@ -139,10 +151,14 @@ class ApkUpdater(
 
     private fun launchSystemInstaller(apk: File): String {
         if (destroyed) return "页面已关闭"
-        var error = ""
+        val error = AtomicReference("")
+        val latch = CountDownLatch(1)
         activity.runOnUiThread {
-            if (destroyed || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
             try {
+                if (destroyed || activity.isFinishing || activity.isDestroyed) {
+                    error.set("页面已关闭")
+                    return@runOnUiThread
+                }
                 val authority = "${activity.packageName}.apkupdate.fileprovider"
                 val uri = FileProvider.getUriForFile(activity, authority, apk)
                 val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -151,10 +167,17 @@ class ApkUpdater(
                 }
                 activity.startActivity(intent)
             } catch (err: Exception) {
-                error = "无法调起系统安装器：${err.message ?: "未知错误"}"
+                error.set("无法调起系统安装器：${err.message ?: "未知错误"}")
+            } finally {
+                latch.countDown()
             }
         }
-        return error
+        val completed = try {
+            latch.await(5, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        return if (completed) error.get() else "调起系统安装器超时"
     }
 
     private fun canInstallPackages(): Boolean =
