@@ -172,7 +172,7 @@ fn maps_acp_session_updates_and_permission_requests() {
     }));
     assert!(matches!(
         done.as_slice(),
-        [DriverEvent::ToolFinished { call_id, ok: true, output_summary }] if call_id == "c1" && output_summary == "Cargo.toml"
+        [DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. }] if call_id == "c1" && output_summary == "Cargo.toml"
     ));
 
     let ctx = map_session_update(&json!({
@@ -226,7 +226,7 @@ fn extracts_output_field_and_synthesizes_orphan_tool_started_while_filtering_hoo
     ));
     assert!(matches!(
         &orphan[1],
-        DriverEvent::ToolFinished { call_id, ok: false, output_summary }
+        DriverEvent::ToolFinished { call_id, ok: false, output_summary, .. }
             if call_id == "c-orphan" && output_summary == "The tool's output was truncated."
     ));
 

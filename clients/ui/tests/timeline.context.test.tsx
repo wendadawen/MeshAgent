@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ContextChart } from "../src/components/ContextChart";
+import { ToolCard } from "../src/components/ToolCard";
 import type { Event, EventEnvelope } from "../src/protocol";
 import {
   EMPTY_TIMELINE,
@@ -296,5 +297,46 @@ describe("timeline contextHistory & cross-page stitching", () => {
       ],
     };
     expect(calcLiveTokRate(steadyStream, 2_001_000)).toBeCloseTo(80, 1);
+  });
+
+  it("tool_finished 回填启动时为空的搜索词，且 ToolCard 正确剥离双引号外壳与展示运行占位", () => {
+    const timeline = foldEvents(
+      [
+        env(1, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+        env(2, { type: "tool_started", call_id: "ws-1", name: "search", input_summary: "" }),
+        env(3, {
+          type: "tool_finished",
+          call_id: "ws-1",
+          ok: true,
+          output_summary: "Rust Tokio Select",
+          input_summary: "rust tokio channel select",
+        }),
+      ],
+      EMPTY_TIMELINE,
+    );
+    const turn = timeline.entries[0];
+    expect(turn?.kind).toBe("turn");
+    if (turn?.kind === "turn") {
+      const part = turn.parts[0];
+      expect(part?.kind).toBe("tool");
+      if (part?.kind === "tool") {
+        expect(part.input).toBe("rust tokio channel select");
+        expect(part.output).toBe("Rust Tokio Select");
+      }
+    }
+
+    const { rerender } = render(
+      <ToolCard
+        name="shell"
+        input={`/bin/zsh -lc "git show 1a2b3c4d5e:src/ops.py | sed -n '1,120p'"`}
+        output="ok"
+        ok={true}
+        duration="0.1s"
+      />,
+    );
+    expect(screen.getByText("git show 1a2b3c4d5e:src/ops.py | sed -n '1,120p'")).toBeTruthy();
+
+    rerender(<ToolCard name="search" input="" output={null} ok={null} duration={null} />);
+    expect(screen.getByText("执行中…")).toBeTruthy();
   });
 });

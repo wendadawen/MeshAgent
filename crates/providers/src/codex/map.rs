@@ -4,6 +4,7 @@ use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode, QuestionItem, Q
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::codex::tools::{map_tool_completed, map_tool_started};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
 use crate::question::parse_structured_questions;
 use crate::traits::{DriverEvent, TurnInput};
@@ -322,91 +323,6 @@ pub(crate) fn approval_cancel_reply(style: ApprovalStyle) -> Value {
         ApprovalStyle::ItemV2 => json!({ "decision": "cancel" }),
         ApprovalStyle::LegacyV1 => json!({ "decision": "abort" }),
     }
-}
-
-fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
-    let Some(item) = params.get("item") else {
-        return Vec::new();
-    };
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let call_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("item")
-        .to_string();
-    let (name, summary) = match kind {
-        "commandExecution" => (
-            "shell",
-            item.get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("执行命令")
-                .to_string(),
-        ),
-        "fileChange" => ("edit", "修改文件".to_string()),
-        "mcpToolCall" => {
-            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("mcp");
-            let server = item.get("server").and_then(Value::as_str).unwrap_or("");
-            (
-                "mcp",
-                if server.is_empty() {
-                    tool.to_string()
-                } else {
-                    format!("{server}:{tool}")
-                },
-            )
-        }
-        "webSearch" => (
-            "search",
-            item.get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("搜索")
-                .to_string(),
-        ),
-        _ => return Vec::new(),
-    };
-    vec![DriverEvent::ToolStarted {
-        call_id,
-        name: name.into(),
-        input_summary: truncate_chars(&summary, TOOL_PAYLOAD_GUARD_CHARS),
-    }]
-}
-
-fn map_tool_completed(params: &Value) -> Vec<DriverEvent> {
-    let Some(item) = params.get("item") else {
-        return Vec::new();
-    };
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    if !matches!(
-        kind,
-        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch"
-    ) {
-        return Vec::new();
-    }
-    let call_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("item")
-        .to_string();
-    let status = item
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed");
-    let ok = !matches!(status, "failed" | "declined" | "error" | "cancelled")
-        && item.get("exitCode").and_then(Value::as_i64).unwrap_or(0) == 0;
-    let output = item
-        .get("aggregatedOutput")
-        .or_else(|| item.get("output"))
-        .or_else(|| item.get("error").and_then(|e| e.get("message")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS))
-        .unwrap_or_default();
-    vec![DriverEvent::ToolFinished {
-        call_id,
-        ok,
-        output_summary: output,
-    }]
 }
 
 fn map_token_usage(params: &Value) -> Option<DriverEvent> {

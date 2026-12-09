@@ -21,13 +21,18 @@ function kindOf(name: string) {
   return KINDS.find((k) => k.match.test(trimmed)) ?? { label: trimmed, prompt: "›" };
 }
 
-/** 去掉各家标题里与类别重复的英文动词、反引号与 `zsh -lc '…'` 外壳，只留命令本身。 */
+/** 去掉各家标题里与类别重复的英文动词、反引号与 `zsh -lc '…' / "…"` 外壳，只留命令本身。 */
 function commandOf(input: string): string {
-  const unwrapped = input
-    .trim()
-    .replace(/^`([^`]*)`$/s, "$1")
-    .replace(/^\/bin\/(?:zsh|bash|sh) -l?c (.+)$/s, "$1")
-    .replace(/^'([^']*)'$/s, "$1");
+  let unwrapped = input.trim().replace(/^`([^`]*)`$/s, "$1");
+  const shellMatch = /^\/bin\/(?:zsh|bash|sh) -l?c ([\s\S]+)$/.exec(unwrapped);
+  if (shellMatch?.[1]) {
+    unwrapped = shellMatch[1].trim();
+  }
+  if (unwrapped.length >= 2 && unwrapped.startsWith("'") && unwrapped.endsWith("'")) {
+    unwrapped = unwrapped.slice(1, -1);
+  } else if (unwrapped.length >= 2 && unwrapped.startsWith('"') && unwrapped.endsWith('"')) {
+    unwrapped = unwrapped.slice(1, -1).replace(/\\"/g, '"');
+  }
   const rest = unwrapped.replace(/^(?:Read|Edit|Write|Delete|Move|Find|Grep|Search|Fetch)\s+/, "");
   return rest || unwrapped;
 }
@@ -44,6 +49,12 @@ export function ToolCard(props: {
   const kind = kindOf(props.name);
   const command = commandOf(props.input);
   const output = props.output ?? "";
+  const firstOutputLine = output
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  const headSummary =
+    command.split("\n")[0] || (props.ok === null ? "执行中…" : (firstOutputLine ?? ""));
   const long = output.length > PREVIEW_CHARS;
   const shown = long && !full ? `${output.slice(0, PREVIEW_CHARS)}…` : output;
   const status =
@@ -60,7 +71,7 @@ export function ToolCard(props: {
       <button type="button" className={styles.head} onClick={() => setOpen((v) => !v)}>
         {status}
         <span className={styles.kind}>{kind.label}</span>
-        <span className={styles.cmd}>{command.split("\n")[0]}</span>
+        <span className={styles.cmd}>{headSummary}</span>
         {props.duration ? <span className={styles.dur}>{props.duration}</span> : null}
         <Icon name="chevR" size={13} className={styles.chev} />
       </button>

@@ -190,6 +190,7 @@ async fn handle_event(
             call_id,
             ok,
             output_summary,
+            input_summary,
         } => {
             relay(
                 engine,
@@ -198,6 +199,7 @@ async fn handle_event(
                     call_id,
                     ok,
                     output_summary,
+                    input_summary,
                 },
             )
             .await

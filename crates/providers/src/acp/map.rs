@@ -210,6 +210,22 @@ pub(crate) fn cancelled_outcome() -> Value {
     json!({ "outcome": { "outcome": "cancelled" } })
 }
 
+fn extract_tool_input_summary(update: &Value) -> Option<String> {
+    update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
+        .or_else(|| {
+            update
+                .get("rawInput")
+                .map(brief_value)
+                .filter(|s| !s.is_empty())
+                .map(|raw| truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS))
+        })
+}
+
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     let call_id = update
         .get("toolCallId")
@@ -225,18 +241,7 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
     if kind.starts_with("hook") {
         return Vec::new();
     }
-    let input_summary = update
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|text| truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS))
-        .or_else(|| {
-            update
-                .get("rawInput")
-                .map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS))
-        })
-        .unwrap_or_default();
+    let input_summary = extract_tool_input_summary(update).unwrap_or_default();
     vec![DriverEvent::ToolStarted {
         call_id,
         name: kind.to_string(),
@@ -274,10 +279,14 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
     if !tool_already_started {
         events.extend(map_tool_started(update));
     }
+    let backfill_input = tool_already_started
+        .then(|| extract_tool_input_summary(update))
+        .flatten();
     events.push(DriverEvent::ToolFinished {
         call_id,
         ok,
         output_summary,
+        input_summary: backfill_input,
     });
     events
 }
@@ -328,7 +337,19 @@ fn brief_value(value: &Value) -> String {
         return trimmed.to_string();
     }
     for key in [
-        "stdout", "output", "command", "path", "content", "message", "stderr", "error",
+        "stdout",
+        "output",
+        "command",
+        "query",
+        "pattern",
+        "url",
+        "file_path",
+        "filePath",
+        "path",
+        "content",
+        "message",
+        "stderr",
+        "error",
     ] {
         if let Some(text) = value
             .get(key)

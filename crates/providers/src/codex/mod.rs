@@ -4,6 +4,7 @@ mod conn;
 mod map;
 mod quota;
 mod session;
+mod tools;
 mod usage;
 
 use std::path::{Path, PathBuf};

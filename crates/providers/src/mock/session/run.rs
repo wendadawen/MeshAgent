@@ -155,6 +155,7 @@ async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome 
                     call_id,
                     ok: true,
                     output_summary: "已允许".into(),
+                    input_summary: None,
                 },
                 DriverEvent::TextDelta {
                     text: format!("{marker}已允许"),
@@ -196,6 +197,7 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
             call_id: "mock-echo".into(),
             ok: true,
             output_summary: "完成".into(),
+            input_summary: None,
         },
     ];
     for event in tools {

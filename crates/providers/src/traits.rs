@@ -92,11 +92,12 @@ pub enum DriverEvent {
         name: String,
         input_summary: String,
     },
-    /// 工具调用结束（原文输出，防异常 64KB 护栏）。
+    /// 工具调用结束（原文输出，防异常 64KB 护栏；若启动时缺入参摘要可在此回填）。
     ToolFinished {
         call_id: String,
         ok: bool,
         output_summary: String,
+        input_summary: Option<String>,
     },
     /// 请求确认工具执行。
     ApprovalRequested {

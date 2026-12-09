@@ -87,6 +87,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
         if (part.kind === "tool" && replacement.kind === "tool" && !replacement.name) {
           merged.push({
             ...part,
+            input: replacement.input.trim() ? replacement.input : part.input,
             ok: replacement.ok,
             output: replacement.output,
             durationMs: Math.max(0, replacement.startedAt - part.startedAt),

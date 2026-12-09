@@ -174,8 +174,10 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         const next = parts.map((p) => {
           if (p.kind !== "tool" || p.id !== ev.call_id) return p;
           matched = true;
+          const nextInput = ev.input_summary?.trim() ? ev.input_summary : p.input;
           return {
             ...p,
+            input: nextInput,
             ok: ev.ok,
             output: ev.output_summary,
             durationMs: Math.max(0, env.ts - p.startedAt),
@@ -189,7 +191,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
             kind: "tool",
             id: ev.call_id,
             name: "",
-            input: "",
+            input: ev.input_summary ?? "",
             output: ev.output_summary,
             ok: ev.ok,
             startedAt: env.ts,
