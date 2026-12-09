@@ -67,12 +67,18 @@ export function SessionRow(props: {
       {relShort(session.updated_at, now)}
     </span>
   );
+  const hasIdleKids = !props.kid && Boolean(kids && kids.idle > 0);
   const cls = [styles.row, props.kid ? styles.kid : "", props.active ? styles.rowOn : ""]
     .filter(Boolean)
     .join(" ");
 
   return (
-    <div className={cls} title={session.title}>
+    <div
+      className={cls}
+      title={session.title}
+      data-menu-open={menuOpen ? "true" : undefined}
+      data-has-idle-kids={hasIdleKids ? "true" : undefined}
+    >
       {kids && kids.total > 0 ? (
         <button
           type="button"

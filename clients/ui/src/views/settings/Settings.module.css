@@ -442,7 +442,8 @@
     display: block;
   }
 
-  .row {
+  .row,
+  .hstat {
     flex-wrap: wrap;
   }
 

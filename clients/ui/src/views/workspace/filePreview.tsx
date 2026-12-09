@@ -5,6 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
+import { MenuItem, Popover } from "../../components/overlays";
+import { registerBackHandler } from "../../state/back";
 import {
   handleMarkdownLink,
   isAbsoluteFilePath,
@@ -13,6 +15,7 @@ import {
 import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
+import { useDismiss } from "../hooks";
 import styles from "./FilesTab.module.css";
 
 const lowlight = createLowlight(common);
@@ -209,9 +212,13 @@ export function FilePreviewPane(props: {
   );
   const [prettyJson, setPrettyJson] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const hitLineRef = useRef<HTMLDivElement | null>(null);
+  const moreRef = useRef<HTMLDivElement | null>(null);
   const imageCacheRef = useRef<Map<string, string | null>>(new Map());
+  const closeMore = useCallback(() => setMoreOpen(false), []);
+  useDismiss(moreRef, moreOpen, closeMore);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -219,7 +226,14 @@ export function FilePreviewPane(props: {
       if (e.key === "Escape") setFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const offBack = registerBackHandler(() => {
+      setFullscreen(false);
+      return true;
+    });
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      offBack();
+    };
   }, [fullscreen]);
 
   useEffect(() => {
@@ -331,7 +345,7 @@ export function FilePreviewPane(props: {
     <div className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}>
       <div className={styles.previewHead}>
         <IconButton
-          title={props.canStepBack ? "返回上一文件" : "返回文件树"}
+          title={fullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
           onClick={() => {
             if (fullscreen) {
               setFullscreen(false);
@@ -360,29 +374,51 @@ export function FilePreviewPane(props: {
             {prettyJson ? "原文" : "格式化"}
           </Button>
         ) : null}
-        <IconButton title="刷新" onClick={props.onRefresh}>
-          <Icon name="refresh" size={13} />
-        </IconButton>
-        {canDownload ? (
-          <IconButton title="下载文件" onClick={handleDownload}>
-            <Icon name="download" size={13} />
+        {fullscreen ? null : (
+          <IconButton title="全屏阅读" onClick={() => setFullscreen(true)}>
+            <Icon name="maximize" size={13} />
           </IconButton>
-        ) : null}
-        {!file.binary ? (
-          <IconButton title="复制全文" onClick={() => copyText(displayedSource, "已复制文件内容")}>
-            <Icon name="copy" size={13} />
-          </IconButton>
-        ) : null}
-        <IconButton
-          title={fullscreen ? "退出全屏" : "全屏阅读"}
-          active={fullscreen}
-          onClick={() => setFullscreen((v) => !v)}
-        >
-          <Icon name={fullscreen ? "minimize" : "maximize"} size={13} />
-        </IconButton>
+        )}
         <Button size="xs" onClick={() => props.onQuote(file.path)}>
           引用
         </Button>
+        <div className={styles.moreAnchor} ref={moreRef}>
+          <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
+            <Icon name="more" size={14} />
+          </IconButton>
+          {moreOpen ? (
+            <Popover placement="below-end">
+              <MenuItem
+                icon="refresh"
+                label="刷新"
+                onClick={() => {
+                  closeMore();
+                  props.onRefresh();
+                }}
+              />
+              {canDownload ? (
+                <MenuItem
+                  icon="download"
+                  label="下载文件"
+                  onClick={() => {
+                    closeMore();
+                    handleDownload();
+                  }}
+                />
+              ) : null}
+              {!file.binary ? (
+                <MenuItem
+                  icon="copy"
+                  label="复制全文"
+                  onClick={() => {
+                    closeMore();
+                    copyText(displayedSource, "已复制文件内容");
+                  }}
+                />
+              ) : null}
+            </Popover>
+          ) : null}
+        </div>
       </div>
 
       {isPdf && pdfUrl ? (

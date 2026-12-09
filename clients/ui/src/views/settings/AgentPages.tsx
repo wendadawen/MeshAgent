@@ -54,7 +54,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   );
 }
 
-export function AgentDetail(props: { kind: string; onBack: () => void }) {
+export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
   const enabledMap = useMesh((s) => s.enabledModels);
   const currentLink = useMesh((s) => s.currentLink);
@@ -89,14 +89,16 @@ export function AgentDetail(props: { kind: string; onBack: () => void }) {
 
   return (
     <>
-      <div className={styles.detailHead}>
-        <IconButton title="返回" onClick={props.onBack}>
-          <Icon name="back" />
-        </IconButton>
-        <VendorMark kind={provider.kind} size="tile" />
-        {VENDOR_NAME[provider.kind]}
-        {provider.protocol ? <Tag>{provider.protocol}</Tag> : null}
-      </div>
+      {props.narrow ? null : (
+        <div className={styles.detailHead}>
+          <IconButton title="返回" onClick={props.onBack}>
+            <Icon name="back" />
+          </IconButton>
+          <VendorMark kind={provider.kind} size="tile" />
+          {VENDOR_NAME[provider.kind]}
+          {provider.protocol ? <Tag>{provider.protocol}</Tag> : null}
+        </div>
+      )}
       <Group
         title={`模型显示（${enabledCount}/${provider.models.length}）`}
         extra={

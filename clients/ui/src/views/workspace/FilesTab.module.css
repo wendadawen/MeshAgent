@@ -9,6 +9,8 @@
   position: fixed;
   inset: 0;
   z-index: 60;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   background: var(--color-surface);
 }
 
@@ -185,10 +187,15 @@
 .previewHead {
   display: flex;
   flex: none;
-  gap: 6px;
+  gap: 5px;
   align-items: center;
   padding: 6px 8px;
   border-bottom: 1px solid var(--color-line);
+}
+
+.moreAnchor {
+  position: relative;
+  flex: none;
 }
 
 .previewPath {

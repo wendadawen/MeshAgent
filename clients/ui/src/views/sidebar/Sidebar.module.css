@@ -421,12 +421,19 @@
 }
 
 @media (min-width: 960px) and (hover: hover) and (pointer: fine) {
-  .row:not(.kid):hover .meta {
+  .row:hover .meta,
+  .row[data-menu-open] .meta {
     display: none;
   }
 
-  .row:not(.kid):hover .acts {
+  .row:hover .acts,
+  .row[data-menu-open] .acts {
     display: flex;
+  }
+
+  .row[data-has-idle-kids]:hover .moreWrap,
+  .row[data-menu-open] .moreWrap {
+    display: inline-flex;
   }
 }
 
@@ -528,7 +535,7 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .row:not(.kid) .moreWrap {
+  .row .moreWrap {
     display: inline-flex;
   }
 

@@ -12,12 +12,14 @@ import { UsagePage } from "../src/views/settings/UsagePage";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { ProcessesTab } from "../src/views/workspace/ProcessesTab";
-import { WebTab } from "../src/views/workspace/WebTab";
+import { Workspace } from "../src/views/workspace/Workspace";
+import { selectTab, togglePanel } from "../src/state/ui";
 
 describe("工作区套件、提问卡片与服务日志", () => {
   let stopBoot: (() => void) | null = null;
 
   beforeEach(async () => {
+    useMesh.setState({ panels: {}, mode: "chat" });
     const bridge = createMockBridge();
     stopBoot = startConnection(bridge);
     await waitFor(() => {
@@ -38,6 +40,12 @@ describe("工作区套件、提问卡片与服务日志", () => {
     fireEvent.click(await findByText("README.md"));
     await findByText("多端同步的 AI Agent 协作桌面与移动工作台。");
     expect(queryByText(/点击左侧行号可快速插入/)).toBeNull();
+    // 顶部工具栏保持精简：全屏后仅保留唯一退出按钮，刷新/下载/复制归入「更多操作」
+    fireEvent.click(getByTitle("全屏阅读"));
+    expect(getByTitle("退出全屏")).toBeTruthy();
+    fireEvent.click(getByTitle("退出全屏"));
+    fireEvent.click(getByTitle("更多操作"));
+    await findByText("复制全文");
     fireEvent.click(await findByText("源码"));
     const line1 = await waitFor(() => getByTitle("README.md:L1"));
     fireEvent.click(line1);
@@ -78,37 +86,55 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await findByText("已停止");
   });
 
-  it("WebTab 自动连接宿主机浏览器，默认隐藏输入键盘条并可按需展开", async () => {
+  it("Workspace 单层顶栏直连宿主机浏览器：真实标题上移顶栏、桌面端隐藏多余前往/键盘按钮", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText, getByTitle, queryByPlaceholderText, queryByText } = render(
-      <WebTab session={session} />,
+    useMesh.setState({ activeId: session.id, mode: "chat" });
+    togglePanel(session.id, false);
+    selectTab(session.id, "web");
+    const { findByText, queryByText, queryByTitle, getByTitle } = render(
+      <Workspace narrow={false} />,
     );
     await findByText("MeshAgent Preview");
     expect(queryByText("供 Agent 共控")).toBeNull();
-    expect(queryByPlaceholderText("输入文字到页面焦点…")).toBeNull();
-    fireEvent.click(getByTitle("输入键盘"));
-    expect(queryByPlaceholderText("输入文字到页面焦点…")).not.toBeNull();
+    expect(queryByText("前往")).toBeNull();
+    expect(queryByTitle("输入键盘")).toBeNull();
+
+    // 通过顶栏「+ → 网页」直接新建第二个真实 Chrome 标签页并挂到顶栏
+    fireEvent.click(getByTitle("新建标签"));
+    fireEvent.click(await findByText("网页"));
+    await findByText("新标签页");
+    // 关闭新建标签后自动退回已有标签
+    fireEvent.click(getByTitle("新标签页").nextElementSibling as HTMLElement);
+    await waitFor(() => {
+      expect(queryByText("新标签页")).toBeNull();
+    });
+    expect(queryByText("MeshAgent Preview")).not.toBeNull();
   });
 
-  it("WebTab 按根会话隔离标签页：不同顶层会话互不串台且切换回来保留各自标签", async () => {
+  it("Workspace 顶栏按根会话隔离网页标签：切换顶层会话互不串台且同步 Agent 新开页面", async () => {
     const sessions = useMesh.getState().sessions;
     const rootA = sessions[0]!;
     const rootB = sessions.find((s) => s.id !== rootA.id && !s.parent_id && !s.archived)!;
 
-    const view = render(<WebTab session={rootA} />);
+    useMesh.setState({ activeId: rootA.id, mode: "chat" });
+    togglePanel(rootA.id, false);
+    selectTab(rootA.id, "web");
+    const view = render(<Workspace narrow={false} />);
     await view.findByText("MeshAgent Preview");
 
     // 切到另一顶层会话 rootB：看不到 rootA 的 MeshAgent Preview，自动分配专属空白页
-    view.rerender(<WebTab session={rootB} />);
+    useMesh.setState({ activeId: rootB.id, mode: "chat" });
+    togglePanel(rootB.id, false);
+    selectTab(rootB.id, "web");
     await view.findByText("新标签页");
     expect(view.queryByText("MeshAgent Preview")).toBeNull();
 
     // 切回 rootA：依然只看到 rootA 自己的标签页
-    view.rerender(<WebTab session={rootA} />);
+    useMesh.setState({ activeId: rootA.id, mode: "chat" });
     await view.findByText("MeshAgent Preview");
     expect(view.queryByText("新标签页")).toBeNull();
 
-    // 模拟本会话 Agent 通过 MCP 新开页面（触发 web_targets_changed），右侧面板自动同步显示
+    // 模拟本会话 Agent 通过 MCP 新开页面（触发 web_targets_changed），顶栏自动同步显示
     const { createCdpTab } = await import("../src/state/workspace");
     await createCdpTab(9222, "https://evolueval.woa.com/", rootA.id);
     await view.findByText("https://evolueval.woa.com/");

@@ -249,7 +249,7 @@ function ServerLogModal(props: {
           </Button>
           {props.canOpenLocal && props.logPath ? (
             <Button size="xs" onClick={() => openLocalPath(props.logPath!)}>
-              访达显示
+              {capabilities().platform === "macos" ? "访达显示" : "打开目录"}
             </Button>
           ) : null}
         </div>

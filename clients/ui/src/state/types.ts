@@ -2,6 +2,7 @@
 
 import type {
   ApprovalDecision,
+  CdpTargetInfo,
   ContextSample,
   DecisionActor,
   ErrorPayload,
@@ -236,6 +237,10 @@ export interface PanelTabItem {
   title: string;
   /** 绑定到 Hub 的真实远端 PTY 终端 ID（按需创建后持久化在标签页上）。 */
   terminalId?: string;
+  /** 绑定到 Hub 宿主机 Chrome 的真实页面目标（与工作区顶栏网页标签一一对应）。 */
+  cdpTarget?: CdpTargetInfo;
+  /** 该网页标签所在的 Chrome CDP 调试端口。 */
+  cdpPort?: number;
 }
 
 export interface PanelState {

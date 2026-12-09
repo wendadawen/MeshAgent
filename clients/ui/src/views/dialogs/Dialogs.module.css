@@ -322,6 +322,14 @@
   color: var(--color-ok);
 }
 
+.fsFoot .mono {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .mono {
   font-family: var(--font-mono);
   color: var(--color-text);
@@ -399,8 +407,7 @@
     padding: 8px 10px;
   }
 
-  .vcard > span:last-child,
-  .vacct {
+  .vproto {
     display: none;
   }
 }

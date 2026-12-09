@@ -5,6 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../../components/controls";
+import { capabilities } from "../../state/connection";
 import { reportError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { PanelTabItem, Session } from "../../state/types";
@@ -69,6 +70,7 @@ export function TerminalTab(props: {
 }) {
   const { session, tab, siblingTabs } = props;
   const connected = useMesh((s) => s.connection.state === "connected");
+  const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
   const hostRef = useRef<HTMLDivElement>(null);
   const termIdRef = useRef<string | null>(tab.terminalId ?? null);
   const siblingTabsRef = useRef(siblingTabs);
@@ -248,20 +250,22 @@ export function TerminalTab(props: {
       ) : null}
       <div className={styles.viewport} ref={hostRef} data-terminal-id={termId ?? ""} />
       {booting && connected ? <div className={styles.bootHint}>正在连接 Hub 终端…</div> : null}
-      <div className={styles.keybar}>
-        {TOUCH_KEYS.map((k) => (
-          <button
-            key={k.label}
-            type="button"
-            className={styles.keyBtn}
-            disabled={!termId || Boolean(exited)}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => sendRaw(k.seq)}
-          >
-            {k.label}
-          </button>
-        ))}
-      </div>
+      {hasHardwareKeyboard ? null : (
+        <div className={styles.keybar}>
+          {TOUCH_KEYS.map((k) => (
+            <button
+              key={k.label}
+              type="button"
+              className={styles.keyBtn}
+              disabled={!termId || Boolean(exited)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => sendRaw(k.seq)}
+            >
+              {k.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

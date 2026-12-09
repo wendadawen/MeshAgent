@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { registerBackHandler } from "../../state/back";
+import { VENDOR_NAME } from "../../state/format";
 import { refreshLinks, refreshProcesses } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import { setNarrowView } from "../../state/ui";
@@ -114,7 +115,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
 
   const content = () => {
     if (current === "agents" && agent)
-      return <AgentDetail kind={agent} onBack={() => setAgent(null)} />;
+      return <AgentDetail kind={agent} narrow={props.narrow} onBack={() => setAgent(null)} />;
     switch (current) {
       case "general":
         return <GeneralPage />;
@@ -151,7 +152,13 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
             <Icon name="sidebar" />
           </IconButton>
         ) : null}
-        <span className={styles.topTitle}>{props.narrow && page ? TITLES[current] : "设置"}</span>
+        <span className={styles.topTitle}>
+          {props.narrow && page
+            ? current === "agents" && agent
+              ? (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
+              : TITLES[current]
+            : "设置"}
+        </span>
       </header>
       <div className={props.narrow && page ? `${styles.body} ${styles.sub}` : styles.body}>
         <nav className={styles.nav}>
