@@ -136,6 +136,95 @@ fn is_probably_binary(bytes: &[u8]) -> bool {
     sample.contains(&0)
 }
 
+async fn read_file_content(
+    target: &Path,
+    display_path_str: String,
+) -> Result<FileContent, WorkspaceError> {
+    let meta = tokio::fs::metadata(target)
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    if !meta.is_file() {
+        return Err(WorkspaceError::InvalidPath("目标不是普通文件".into()));
+    }
+    let size = meta.len();
+    let preview_mime = preview_mime_for_path(target);
+    if let Some(mime) = preview_mime
+        && mime != "image/svg+xml"
+    {
+        if size <= MAX_BINARY_PREVIEW_BYTES {
+            let raw = tokio::fs::read(target)
+                .await
+                .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+            return Ok(FileContent {
+                path: display_path_str,
+                content: String::new(),
+                truncated: false,
+                binary: true,
+                total_lines: 0,
+                size,
+                mime_type: Some(mime.to_owned()),
+                data_base64: Some(BASE64.encode(&raw)),
+            });
+        }
+        return Ok(FileContent {
+            path: display_path_str,
+            content: String::new(),
+            truncated: true,
+            binary: true,
+            total_lines: 0,
+            size,
+            mime_type: Some(mime.to_owned()),
+            data_base64: None,
+        });
+    }
+
+    let read_limit = text_read_limit_for_path(target);
+    let mut file = tokio::fs::File::open(target)
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    let mut buf = Vec::with_capacity((size as usize).min(read_limit + 1));
+    use tokio::io::AsyncReadExt;
+    (&mut file)
+        .take((read_limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+
+    let truncated = buf.len() > read_limit || size > read_limit as u64;
+    if buf.len() > read_limit {
+        buf.truncate(read_limit);
+    }
+    if is_probably_binary(&buf) {
+        return Ok(FileContent {
+            path: display_path_str,
+            content: String::new(),
+            truncated: false,
+            binary: true,
+            total_lines: 0,
+            size,
+            mime_type: None,
+            data_base64: None,
+        });
+    }
+    let svg_b64 = if preview_mime == Some("image/svg+xml") && !truncated {
+        Some(BASE64.encode(&buf))
+    } else {
+        None
+    };
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    let total_lines = content.lines().count() as u32;
+    Ok(FileContent {
+        path: display_path_str,
+        content,
+        truncated,
+        binary: false,
+        total_lines,
+        size,
+        mime_type: preview_mime.map(str::to_owned),
+        data_base64: svg_b64,
+    })
+}
+
 #[async_trait]
 impl FileSystem for LocalFileSystem {
     async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
@@ -267,94 +356,19 @@ impl FileSystem for LocalFileSystem {
 
     async fn read_file(&self, root: &Path, rel_path: &str) -> Result<FileContent, WorkspaceError> {
         let (canon_root, target) = resolve_jailed_path(root, Some(rel_path)).await?;
-        let meta = tokio::fs::metadata(&target)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-        if !meta.is_file() {
-            return Err(WorkspaceError::InvalidPath("目标不是普通文件".into()));
-        }
-        let size = meta.len();
         let display_rel = target
             .strip_prefix(&canon_root)
             .map(to_slash_path)
             .unwrap_or_else(|_| rel_path.to_owned());
+        read_file_content(&target, display_rel).await
+    }
 
-        let preview_mime = preview_mime_for_path(&target);
-        if let Some(mime) = preview_mime
-            && mime != "image/svg+xml"
-        {
-            if size <= MAX_BINARY_PREVIEW_BYTES {
-                let raw = tokio::fs::read(&target)
-                    .await
-                    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-                return Ok(FileContent {
-                    path: display_rel,
-                    content: String::new(),
-                    truncated: false,
-                    binary: true,
-                    total_lines: 0,
-                    size,
-                    mime_type: Some(mime.to_owned()),
-                    data_base64: Some(BASE64.encode(&raw)),
-                });
-            }
-            return Ok(FileContent {
-                path: display_rel,
-                content: String::new(),
-                truncated: true,
-                binary: true,
-                total_lines: 0,
-                size,
-                mime_type: Some(mime.to_owned()),
-                data_base64: None,
-            });
-        }
-
-        let read_limit = text_read_limit_for_path(&target);
-        let mut file = tokio::fs::File::open(&target)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-        let mut buf = Vec::with_capacity((size as usize).min(read_limit + 1));
-        use tokio::io::AsyncReadExt;
-        (&mut file)
-            .take((read_limit + 1) as u64)
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-
-        let truncated = buf.len() > read_limit || size > read_limit as u64;
-        if buf.len() > read_limit {
-            buf.truncate(read_limit);
-        }
-        if is_probably_binary(&buf) {
-            return Ok(FileContent {
-                path: display_rel,
-                content: String::new(),
-                truncated: false,
-                binary: true,
-                total_lines: 0,
-                size,
-                mime_type: None,
-                data_base64: None,
-            });
-        }
-        let svg_b64 = if preview_mime == Some("image/svg+xml") && !truncated {
-            Some(BASE64.encode(&buf))
-        } else {
-            None
-        };
-        let content = String::from_utf8_lossy(&buf).into_owned();
-        let total_lines = content.lines().count() as u32;
-        Ok(FileContent {
-            path: display_rel,
-            content,
-            truncated,
-            binary: false,
-            total_lines,
-            size,
-            mime_type: preview_mime.map(str::to_owned),
-            data_base64: svg_b64,
-        })
+    async fn read_external_file(&self, abs_path: &Path) -> Result<FileContent, WorkspaceError> {
+        let target = tokio::fs::canonicalize(abs_path).await.map_err(|err| {
+            WorkspaceError::NotFound(format!("{}: {err}", display_path(abs_path)))
+        })?;
+        let shown = display_path(&target).replace('\\', "/");
+        read_file_content(&target, shown).await
     }
 
     async fn search_files(

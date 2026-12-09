@@ -1,11 +1,11 @@
 //! 工作区 RPC 分发：将文件浏览、Git 视图、远程 PTY、进程树观测与宿主机浏览器实况路由至 `workspace` 底座。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, Event, Reply, RpcResult};
 
 use crate::gateway::AppState;
-use crate::workspace::proc_tree;
+use crate::workspace::{external_files, proc_tree};
 
 fn ok(reply: Reply) -> RpcResult {
     RpcResult::Ok(Box::new(reply))
@@ -89,14 +89,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WorkspaceReadFile { session_id, path } => {
-            let root = match session_root_dir(state, &session_id, false).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            match state.fs.read_file(&root, &path).await {
-                Ok(file) => ok(Reply::WorkspaceFile(file)),
-                Err(err) => fail(err),
-            }
+            read_workspace_file_scoped(state, &session_id, &path).await
         }
         Command::WorkspaceSearchFiles {
             session_id,
@@ -393,5 +386,169 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
+    }
+}
+
+/// 统一处理工作区文件与受控项目外文件只读预览（不分 Admin/Write）：
+/// 1. 相对路径严格限定在当前会话项目目录内；
+/// 2. 绝对/主目录路径：先过敏感凭据硬黑名单，再依次放行「项目内 / Agent 产物目录 / 本会话 Agent 提及过的文件」。
+async fn read_workspace_file_scoped(state: &AppState, session_id: &str, path: &str) -> RpcResult {
+    let root = match session_root_dir(state, session_id, false).await {
+        Ok(dir) => dir,
+        Err(err) => return fail(err),
+    };
+    if !external_files::is_absolute_path_str(path) {
+        return match state.fs.read_file(&root, path).await {
+            Ok(file) => ok(Reply::WorkspaceFile(file)),
+            Err(err) => fail(err),
+        };
+    }
+
+    let expanded = match external_files::expand_tilde_path(path) {
+        Ok(p) => p,
+        Err(err) => return fail(err),
+    };
+    let canon = match tokio::fs::canonicalize(&expanded).await {
+        Ok(p) => p,
+        Err(err) => {
+            return fail(ErrorPayload::new(
+                ErrorCode::NotFound,
+                format!("文件不存在: {path} ({err})"),
+            ));
+        }
+    };
+    if external_files::is_sensitive_path(&canon, Path::new(&state.meta.data_dir)) {
+        return fail(ErrorPayload::new(
+            ErrorCode::Forbidden,
+            "禁止预览受保护的敏感凭据路径",
+        ));
+    }
+    if let Ok(canon_root) = tokio::fs::canonicalize(&root).await
+        && let Ok(rel) = canon.strip_prefix(&canon_root)
+    {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        return match state.fs.read_file(&root, &rel_str).await {
+            Ok(file) => ok(Reply::WorkspaceFile(file)),
+            Err(err) => fail(err),
+        };
+    }
+
+    let allowed = if external_files::is_agent_artifact_path(&canon) {
+        true
+    } else {
+        let texts = collect_agent_mentioned_texts(state, session_id).await;
+        external_files::is_path_mentioned_in_texts(&canon, path, &texts)
+    };
+    if !allowed {
+        return fail(ErrorPayload::new(
+            ErrorCode::Forbidden,
+            "仅允许预览当前项目目录、Agent 报告目录或本会话中提及的文件",
+        ));
+    }
+    match state.fs.read_external_file(&canon).await {
+        Ok(file) => ok(Reply::WorkspaceFile(file)),
+        Err(err) => fail(err),
+    }
+}
+
+/// 仅提取本会话（及其父会话，若有）中由 Agent 产出的文本与工具记录，严禁采集用户输入防提权盲扫。
+async fn collect_agent_mentioned_texts(state: &AppState, session_id: &str) -> Vec<String> {
+    let mut ids = vec![session_id.to_owned()];
+    if let Ok(session) = state.sessions.get_session(session_id).await
+        && let Some(pid) = session.parent_id
+    {
+        ids.push(pid);
+    }
+    collect_agent_texts_from_store(state.store.as_ref(), &ids).await
+}
+
+async fn collect_agent_texts_from_store(
+    store: &dyn crate::storage::Store,
+    session_ids: &[String],
+) -> Vec<String> {
+    let mut texts = Vec::new();
+    for sid in session_ids {
+        let Ok(events) = store.list_session_events_before(sid, None, 2000).await else {
+            continue;
+        };
+        let mut turn_buf = String::new();
+        for env in events {
+            match env.event {
+                Event::TurnStarted { .. } => {
+                    if !turn_buf.is_empty() {
+                        texts.push(std::mem::take(&mut turn_buf));
+                    }
+                }
+                Event::TextDelta { text } => turn_buf.push_str(&text),
+                Event::ToolStarted { input_summary, .. } if !input_summary.is_empty() => {
+                    texts.push(input_summary);
+                }
+                Event::ToolFinished { output_summary, .. } if !output_summary.is_empty() => {
+                    texts.push(output_summary);
+                }
+                _ => {}
+            }
+        }
+        if !turn_buf.is_empty() {
+            texts.push(turn_buf);
+        }
+    }
+    texts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{SqliteStore, Store};
+
+    #[tokio::test]
+    async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages()
+    -> Result<(), String> {
+        let store = SqliteStore::open_in_memory()
+            .await
+            .map_err(|e| e.to_string())?;
+        // 模拟低权限用户试图在提问里注入路径：绝不能进入放行集合
+        store
+            .append_event(
+                Some("s1"),
+                Event::UserMessage {
+                    text: "请帮我看 /Users/me/private/injected.txt".into(),
+                    images: Vec::new(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        // 模拟 Agent 跨多段流式分片输出真实报告路径
+        store
+            .append_event(
+                Some("s1"),
+                Event::TextDelta {
+                    text: "分析完成，见 /Users/me/code/".into(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        store
+            .append_event(
+                Some("s1"),
+                Event::TextDelta {
+                    text: "sglang/triage_report.md".into(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let texts = collect_agent_texts_from_store(&store, &["s1".to_owned()]).await;
+        assert!(external_files::is_path_mentioned_in_texts(
+            Path::new("/Users/me/code/sglang/triage_report.md"),
+            "/Users/me/code/sglang/triage_report.md",
+            &texts
+        ));
+        assert!(!external_files::is_path_mentioned_in_texts(
+            Path::new("/Users/me/private/injected.txt"),
+            "/Users/me/private/injected.txt",
+            &texts
+        ));
+        Ok(())
     }
 }

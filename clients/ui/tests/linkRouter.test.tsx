@@ -83,12 +83,25 @@ describe("linkRouter", () => {
     expect(useMesh.getState().panels.s1?.tab).toBe("files");
   });
 
-  it("Markdown 相对路径解析支持上级目录且阻断越界逃逸", () => {
+  it("Markdown 相对路径解析阻断工作区逃逸，同时允许项目外报告与相对插图直达文件预览", () => {
     expect(normalizeRelativePath(["docs", ".", "sub", "..", "a.html"])).toBe("docs/a.html");
     expect(resolveRelativeWorkspacePath("../README.md", "docs/guide.md")).toBe("README.md");
     expect(resolveRelativeWorkspacePath("../../etc/passwd", "docs/guide.md")).toBeNull();
+    expect(
+      resolveRelativeWorkspacePath(
+        "./chart.png",
+        "/Users/me/.gemini/antigravity-cli/brain/c1/report.md",
+      ),
+    ).toBe("/Users/me/.gemini/antigravity-cli/brain/c1/chart.png");
 
-    handleMarkdownLink("s1", "/etc/passwd");
-    expect(useMesh.getState().fileOpenRequest).toBeNull();
+    handleMarkdownLink(
+      "s1",
+      "file:///Users/me/.gemini/antigravity-cli/brain/c1/kunlun_commit_triage.md",
+    );
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "/Users/me/.gemini/antigravity-cli/brain/c1/kunlun_commit_triage.md",
+    });
+    expect(useMesh.getState().panels.s1?.tab).toBe("files");
   });
 });

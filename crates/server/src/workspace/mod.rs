@@ -4,6 +4,7 @@ pub mod bg_mcp;
 pub mod bg_tasks;
 mod bg_util;
 pub mod browser_mcp;
+pub mod external_files;
 pub mod files;
 pub mod git;
 pub mod git_graph;

@@ -5,7 +5,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
-import { handleMarkdownLink, resolveRelativeWorkspacePath } from "../../state/linkRouter";
+import {
+  handleMarkdownLink,
+  isAbsoluteFilePath,
+  resolveRelativeWorkspacePath,
+} from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
@@ -267,20 +271,27 @@ export function FilePreviewPane(props: {
 
   const resolveMdImage = useCallback(
     async (src: string): Promise<string | null> => {
-      const rel = resolveRelativeWorkspacePath(src, file.path);
-      if (!rel) return null;
+      const stripped = src
+        .trim()
+        .replace(/^file:\/\/localhost/i, "")
+        .replace(/^file:\/\//i, "")
+        .replace(/\\/g, "/");
+      const targetPath = isAbsoluteFilePath(stripped)
+        ? stripped
+        : resolveRelativeWorkspacePath(src, file.path);
+      if (!targetPath) return null;
       const cache = imageCacheRef.current;
-      if (cache.has(rel)) return cache.get(rel) ?? null;
+      if (cache.has(targetPath)) return cache.get(targetPath) ?? null;
       try {
-        const res = await readWorkspaceFile(sessionId, rel);
+        const res = await readWorkspaceFile(sessionId, targetPath);
         const url =
           res.mime_type && res.data_base64 && res.mime_type.startsWith("image/")
             ? `data:${res.mime_type};base64,${res.data_base64}`
             : null;
-        cache.set(rel, url);
+        cache.set(targetPath, url);
         return url;
       } catch {
-        cache.set(rel, null);
+        cache.set(targetPath, null);
         return null;
       }
     },
@@ -323,8 +334,9 @@ export function FilePreviewPane(props: {
         >
           <Icon name={fullscreen ? "x" : "back"} size={14} />
         </IconButton>
+        {isAbsoluteFilePath(file.path) ? <span className={styles.extChip}>外部</span> : null}
         <span className={styles.previewPath} title={file.path}>
-          {file.path}
+          {isAbsoluteFilePath(file.path) ? fileName(file.path) : file.path}
         </span>
         {file.truncated ? <span className={styles.truncChip}>已截断</span> : null}
         {hasRichPreview ? (
