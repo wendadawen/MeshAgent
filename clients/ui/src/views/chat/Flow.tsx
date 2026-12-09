@@ -35,7 +35,9 @@ export function Flow(props: { session: Session }) {
   const models = useModels(session.provider);
   const now = useNow(60_000);
   const entries = timeline.entries;
-  if (entries.length === 0) return <EmptyChat session={session} models={models} />;
+  if (entries.length === 0) {
+    return timeline.loaded ? <EmptyChat session={session} models={models} /> : null;
+  }
   const last = entries.length - 1;
   return (
     <>

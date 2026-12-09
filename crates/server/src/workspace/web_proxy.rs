@@ -302,6 +302,18 @@ async fn run_filtered_relay(
                         let id = val.get("id").and_then(Value::as_u64);
                         let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                         match method {
+                            "Browser.close" => {
+                                if let Some(mid) = id {
+                                    let err = json!({
+                                        "id": mid,
+                                        "error": { "code": -32000, "message": "closing shared browser is not allowed" }
+                                    });
+                                    if c_sink.send(Message::Text(err.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
                             "Target.createTarget" => {
                                 if let Some(mid) = id {
                                     pending_creates.insert(mid);
@@ -331,10 +343,22 @@ async fn run_filtered_relay(
                                     web.notify_targets_changed(&owner_id, None);
                                 }
                             }
-                            "Target.activateTarget" => {
-                                if let Some(tid) = val.pointer("/params/targetId").and_then(Value::as_str)
-                                    && web.proxy_owner_of(tid).await.as_deref() == Some(owner_id.as_str())
-                                {
+                            "Target.attachToTarget" | "Target.activateTarget" => {
+                                let tid = val.pointer("/params/targetId").and_then(Value::as_str).unwrap_or("");
+                                let owner = if tid.is_empty() { None } else { web.proxy_owner_of(tid).await };
+                                if owner.is_some() && owner.as_deref() != Some(owner_id.as_str()) {
+                                    if let Some(mid) = id {
+                                        let err = json!({
+                                            "id": mid,
+                                            "error": { "code": -32000, "message": "target does not belong to this session" }
+                                        });
+                                        if c_sink.send(Message::Text(err.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if method == "Target.activateTarget" && owner.as_deref() == Some(owner_id.as_str()) {
                                     web.notify_targets_changed(&owner_id, Some(tid.to_owned()));
                                 }
                             }
@@ -454,13 +478,19 @@ async fn run_filtered_relay(
                                 if (is_page || owner.is_some()) && owner.as_deref() != Some(owner_id.as_str()) {
                                     continue;
                                 }
-                                if is_page && owner.as_deref() == Some(owner_id.as_str()) {
+                                let is_destroyed = method == "Target.targetDestroyed";
+                                if (is_page || is_destroyed)
+                                    && owner.as_deref() == Some(owner_id.as_str())
+                                {
+                                    if is_destroyed && !tid.is_empty() {
+                                        web.proxy_remove_target(tid).await;
+                                    }
                                     let now = Instant::now();
-                                    let allow = method == "Target.targetDestroyed"
+                                    let allow = is_destroyed
                                         || last_info_notify.is_none_or(|t| now.duration_since(t) >= NOTIFY_DEBOUNCE);
                                     if allow {
                                         last_info_notify = Some(now);
-                                        let active = (method != "Target.targetDestroyed").then(|| tid.to_owned());
+                                        let active = (!is_destroyed).then(|| tid.to_owned());
                                         web.notify_targets_changed(&owner_id, active);
                                     }
                                 }

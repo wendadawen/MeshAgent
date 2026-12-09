@@ -290,8 +290,8 @@ impl WebPreviewManager {
         }
 
         let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(4 * 1024 * 1024);
-        ws_cfg.max_frame_size = Some(4 * 1024 * 1024);
+        ws_cfg.max_message_size = Some(16 * 1024 * 1024);
+        ws_cfg.max_frame_size = Some(16 * 1024 * 1024);
         let (ws_stream, _) = tokio::time::timeout(
             HTTP_TIMEOUT,
             tokio_tungstenite::connect_async_with_config(&safe_ws, Some(ws_cfg), false),

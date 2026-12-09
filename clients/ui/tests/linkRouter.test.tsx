@@ -103,5 +103,12 @@ describe("linkRouter", () => {
       path: "/Users/me/.gemini/antigravity-cli/brain/c1/kunlun_commit_triage.md",
     });
     expect(useMesh.getState().panels.s1?.tab).toBe("files");
+
+    handleMarkdownLink("s1", "README.md:42");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "README.md",
+      line: 42,
+    });
   });
 });

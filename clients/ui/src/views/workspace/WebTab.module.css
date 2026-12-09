@@ -92,6 +92,13 @@
   min-height: 0;
 }
 
+.stageBox {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
 .stageWrap {
   position: relative;
   flex: 1;

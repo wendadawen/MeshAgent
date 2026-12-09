@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import { tokens, version, VENDOR_NAME } from "../../state/format";
 import {
   refreshProviders,
@@ -293,7 +294,7 @@ function AutoCompactSection(props: {
               placeholder={placeholder}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing && dirty) void commit(draft);
+                if (e.key === "Enter" && !isComposing(e) && dirty) void commit(draft);
               }}
             />
             <Button

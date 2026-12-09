@@ -22,7 +22,7 @@
 .dirtyChip {
   flex: none;
   padding: 2px 8px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-full);
   background: var(--color-warn-soft);
   font-size: var(--fs-2xs);
   color: var(--color-warn);

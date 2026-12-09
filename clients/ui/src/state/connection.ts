@@ -237,6 +237,8 @@ function clearHubState() {
     drafts: {},
     panels: {},
     composerInsert: null,
+    fileOpenRequest: null,
+    webOpenRequest: null,
     lastSeq: 0,
     lightbox: null,
     settingsPage: null,
@@ -404,7 +406,7 @@ function onStreamLagged() {
   if (!useMesh.getState().hubId) return;
   clearPendingBatch();
   loadingBuffers.clear();
-  useMesh.setState({ timelines: {} });
+  useMesh.setState({ timelines: {}, runStartedAt: {}, queues: {} });
   void refreshHub();
 }
 

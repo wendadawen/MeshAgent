@@ -1,6 +1,6 @@
 // 侧栏会话行：外层纯布局容器，展开按钮、主选择按钮与右侧操作按钮彼此平行无嵌套。
 
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -54,7 +54,8 @@ export function SessionRow(props: {
   const tone = toneOf(session, props.unread);
   const [menuOpen, setMenuOpen] = useState(false);
   const moreRef = useRef<HTMLSpanElement>(null);
-  useDismiss(moreRef, menuOpen, () => setMenuOpen(false));
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
+  useDismiss(moreRef, menuOpen, closeMenu);
   const running = session.status === "running" && props.runStartedAt !== null;
   const now = useNow(running ? 1000 : 30_000);
   const time = running ? (
