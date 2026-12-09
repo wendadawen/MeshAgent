@@ -160,7 +160,8 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
     let Ok((channel, inbound)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
         return Vec::new();
     };
-    let (rpc, _rx) = JsonRpcClient::new(channel, inbound);
+    let (rpc, rx) = JsonRpcClient::new(channel, inbound);
+    drop(rx);
     let result = tokio::time::timeout(ACP_PROBE_TIMEOUT, async {
         rpc.call(
             "initialize",

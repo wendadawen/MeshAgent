@@ -255,7 +255,11 @@ pub async fn save_config(path: &Path, cfg: &UpdaterConfig) -> Result<(), String>
             .map_err(|err| format!("创建配置目录失败: {err}"))?;
     }
     let body = serde_json::to_string_pretty(cfg).map_err(|err| err.to_string())?;
-    tokio::fs::write(path, body)
+    let tmp = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp, body)
+        .await
+        .map_err(|err| format!("写入临时更新配置失败: {err}"))?;
+    tokio::fs::rename(&tmp, path)
         .await
         .map_err(|err| format!("保存更新配置失败: {err}"))
 }

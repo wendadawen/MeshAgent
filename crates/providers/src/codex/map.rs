@@ -327,17 +327,25 @@ pub(crate) fn approval_cancel_reply(style: ApprovalStyle) -> Value {
 
 fn map_token_usage(params: &Value) -> Option<DriverEvent> {
     let usage = params.get("tokenUsage")?;
-    // `total` 是整条线程累计消耗，`last` 才是最近一次模型调用的真实当前上下文窗口占用。
+    // `total` 是整条线程累计消耗，`last` 才是最近一次模型调用的真实当前上下文窗口占用（注意 `"last": null` 需回退 `total`）。
     let current = usage
         .get("last")
-        .or_else(|| usage.get("total"))
+        .filter(|v| v.is_object())
+        .or_else(|| usage.get("total").filter(|v| v.is_object()))
         .unwrap_or(usage);
     let used = current
         .get("totalTokens")
+        .or_else(|| current.get("total_tokens"))
         .and_then(Value::as_u64)
-        .or_else(|| current.get("inputTokens").and_then(Value::as_u64))?;
+        .or_else(|| {
+            current
+                .get("inputTokens")
+                .or_else(|| current.get("input_tokens"))
+                .and_then(Value::as_u64)
+        })?;
     let limit = usage
         .get("modelContextWindow")
+        .or_else(|| usage.get("model_context_window"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
     Some(DriverEvent::ContextUpdated { used, limit })

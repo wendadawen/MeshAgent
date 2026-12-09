@@ -39,6 +39,8 @@ pub(super) struct PendingQuestion {
     pub input: Value,
 }
 
+type ControlWaiter = (usize, oneshot::Sender<Result<Value, ProviderError>>);
+
 pub(super) struct ClaudeState {
     pub bin: PathBuf,
     pub cwd: PathBuf,
@@ -58,7 +60,7 @@ pub(super) struct ClaudeState {
     pub ready_gate: Mutex<()>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub questions: Mutex<HashMap<String, PendingQuestion>>,
-    pub control_waiters: Mutex<HashMap<String, oneshot::Sender<Result<Value, ProviderError>>>>,
+    pub control_waiters: Mutex<HashMap<String, ControlWaiter>>,
     pub parser: Mutex<ClaudeTurnParser>,
     pub quota_cache: Arc<ClaudeQuotaCache>,
     pub turn_active: AtomicBool,
@@ -192,8 +194,12 @@ impl ClaudeState {
         request: Value,
     ) -> Result<Value, ProviderError> {
         let req_id = Uuid::new_v4().to_string();
+        let owner_ptr = Arc::as_ptr(channel) as usize;
         let (tx, rx) = oneshot::channel();
-        self.control_waiters.lock().await.insert(req_id.clone(), tx);
+        self.control_waiters
+            .lock()
+            .await
+            .insert(req_id.clone(), (owner_ptr, tx));
         let frame = build_control_request(&req_id, request);
         if let Err(err) = channel.send(&frame).await {
             self.control_waiters.lock().await.remove(&req_id);
@@ -353,25 +359,33 @@ async fn pump_claude(
     }
 
     let stderr = redact_mcp_secrets(&channel.stderr_snapshot().await, &state.mcp_servers);
-    // 校验当前退出通道是否仍是活跃通道；若尚处于初始化握手期（guard 为 None），同样必须立刻唤醒等待中的 initialize 控制请求，避免白等 10s 并吞掉 stderr。
-    let (is_current, wake_waiters) = {
+    // 仅唤醒归属当前退出通道的控制请求，杜绝旧通道退出误杀新通道正在进行的 initialize 握手。
+    let owner_ptr = Arc::as_ptr(&channel) as usize;
+    let is_current = {
         let mut guard = state.channel.lock().await;
         if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &channel)) {
             *guard = None;
-            (true, true)
+            true
         } else {
-            (false, guard.is_none())
+            false
         }
     };
-    if wake_waiters {
+    {
         let reason = if stderr.is_empty() {
             "Claude 常驻进程已退出".to_string()
         } else {
             format!("Claude 常驻进程退出: {stderr}")
         };
         let mut waiters = state.control_waiters.lock().await;
-        for (_, waiter) in waiters.drain() {
-            let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
+        let matching: Vec<String> = waiters
+            .iter()
+            .filter(|(_, (ptr, _))| *ptr == owner_ptr)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in matching {
+            if let Some((_, waiter)) = waiters.remove(&key) {
+                let _ = waiter.send(Err(ProviderError::Process(reason.clone())));
+            }
         }
     }
     if !is_current {
@@ -402,7 +416,7 @@ async fn resolve_control_response(state: &ClaudeState, msg: &Value) {
     else {
         return;
     };
-    let Some(waiter) = state.control_waiters.lock().await.remove(req_id) else {
+    let Some((_, waiter)) = state.control_waiters.lock().await.remove(req_id) else {
         return;
     };
     if resp.get("subtype").and_then(Value::as_str) == Some("error") {

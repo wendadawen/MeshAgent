@@ -110,15 +110,26 @@ impl DriverSession for ClaudeSession {
             let channel = match state.ensure_channel().await {
                 Ok(ch) => ch,
                 Err(err) => {
-                    let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
-                    state.finish_turn(false, false, Some(error), None).await;
+                    if state.cancelled.load(Ordering::SeqCst) {
+                        state.finish_turn(false, true, None, None).await;
+                    } else {
+                        let error =
+                            ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
+                        state.finish_turn(false, false, Some(error), None).await;
+                    }
                     return;
                 }
             };
+            if state.cancelled.load(Ordering::SeqCst) {
+                state.finish_turn(false, true, None, None).await;
+                return;
+            }
             let frame = build_user_frame(&input);
             if let Err(err) = channel.send(&frame).await {
-                let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
-                state.finish_turn(false, false, Some(error), None).await;
+                let cancelled = state.cancelled.load(Ordering::SeqCst);
+                let error = (!cancelled)
+                    .then(|| ErrorPayload::new(ErrorCode::TurnFailed, err.to_string()));
+                state.finish_turn(false, cancelled, error, None).await;
             }
         });
         Ok(())

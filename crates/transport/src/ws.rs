@@ -108,7 +108,10 @@ impl Channel for WsChannel {
         let message = Self::encode(payload);
         let mut writer = tokio::time::timeout(WS_WRITE_TIMEOUT, self.writer.lock())
             .await
-            .map_err(|_| TransportError::Io("等待 WebSocket 写锁超时".into()))?;
+            .map_err(|_| {
+                self.closed.store(true, Ordering::Release);
+                TransportError::Io("等待 WebSocket 写锁超时".into())
+            })?;
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }

@@ -89,8 +89,12 @@ pub async fn check_android_update(
                 continue;
             }
         };
-        let sig_text = String::from_utf8(sig_bytes)
-            .map_err(|_| "更新签名文件不是有效 UTF-8 文本".to_owned())?;
+        let Ok(sig_text) = String::from_utf8(sig_bytes) else {
+            let err = "更新签名文件不是有效 UTF-8 文本".to_owned();
+            tracing::warn!(prefix = ?prefix, error = %err, "更新源签名解码失败，切换下一个源");
+            last_error = Some(err);
+            continue;
+        };
         if let Err(err) = verify_minisign(pubkey_base64, &manifest_bytes, &sig_text) {
             tracing::warn!(prefix = ?prefix, error = %err, "更新源签名校验失败，拒绝该源并切换下一个");
             last_error = Some(err);
@@ -378,9 +382,19 @@ where
 }
 
 async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
-    let Ok(bytes) = tokio::fs::read(path).await else {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
         return false;
     };
-    let actual = hex::encode(Sha256::digest(&bytes));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let actual = hex::encode(hasher.finalize());
     actual.eq_ignore_ascii_case(expected_hex)
 }

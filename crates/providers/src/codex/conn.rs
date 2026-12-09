@@ -349,6 +349,7 @@ async fn pump_inbound(
 ) {
     let mut streamed_item_ids = std::collections::HashSet::<String>::new();
     let mut streamed_any_delta = false;
+    let mut saw_item_id = false;
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
@@ -364,6 +365,7 @@ async fn pump_inbound(
                 if method == "turn/completed" {
                     streamed_item_ids.clear();
                     streamed_any_delta = false;
+                    saw_item_id = false;
                     let (ok, interrupted, err) = parse_turn_completed(&params);
                     let cancelled = state.cancelled.load(Ordering::SeqCst) || interrupted;
                     let error = err
@@ -376,6 +378,7 @@ async fn pump_inbound(
                     if state.compacting.load(Ordering::SeqCst) {
                         streamed_item_ids.clear();
                         streamed_any_delta = false;
+                        saw_item_id = false;
                         state.finish_turn(true, false, None).await;
                     }
                     continue;
@@ -387,6 +390,7 @@ async fn pump_inbound(
                         .or_else(|| params.get("item_id"))
                         .and_then(Value::as_str)
                     {
+                        saw_item_id = true;
                         streamed_item_ids.insert(item_id.to_owned());
                     }
                 }
@@ -396,7 +400,7 @@ async fn pump_inbound(
                         .and_then(|i| i.get("id"))
                         .and_then(Value::as_str);
                     let already_streamed = match item_id {
-                        Some(id) if !streamed_item_ids.is_empty() => streamed_item_ids.remove(id),
+                        Some(id) if saw_item_id => streamed_item_ids.remove(id),
                         _ => streamed_any_delta,
                     };
                     for event in map_agent_message_completed(&params, already_streamed) {

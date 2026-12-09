@@ -218,8 +218,7 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
     let outcome = execute_turn(&state, &input).await;
     state.forward_updates.store(false, Ordering::SeqCst);
     state.cancel_pending_approvals().await;
-    state.turn_active.store(false, Ordering::SeqCst);
-    // 若轮次运行期间用户从 Auto 切回 Ask，轮次结束后立刻清掉曾放行 allow_always 的连接。
+    // 若轮次运行期间用户从 Auto 切回 Ask，必须在释放 turn_active 之前清掉曾放行 allow_always 的连接，防止与下一轮竞争。
     state.reset_if_ask_after_allow_always().await;
 
     let (ok, interrupted, error, usage) = match outcome {
@@ -243,6 +242,7 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
         error,
         usage,
     });
+    state.turn_active.store(false, Ordering::SeqCst);
 }
 
 async fn execute_turn<A: AcpAdapter>(

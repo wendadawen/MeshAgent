@@ -58,12 +58,22 @@ pub(super) async fn probe_claude_quota(cache: &ClaudeQuotaCache) -> ProviderQuot
     let Ok(bin) = find_claude_bin() else {
         return ProviderQuotaSnapshot::default();
     };
-    let (logged_in, plan_label) =
-        match run_short(&bin, &["auth", "status", "--json"], None, STATUS_TIMEOUT).await {
-            Ok(out) if out.success => parse_auth_status(&out.stdout),
-            _ => (false, None),
-        };
-    let buckets = cache.snapshot(logged_in);
+    let auth_probe = run_short(&bin, &["auth", "status", "--json"], None, STATUS_TIMEOUT).await;
+    let (logged_in, plan_label, clear_on_logout) = match auth_probe {
+        Ok(out) if out.success => {
+            let (ok, plan) = parse_auth_status(&out.stdout);
+            (ok, plan, !ok)
+        }
+        // 探测超时或瞬态失败时不清空已缓存的 5h/7d 官方限额窗口。
+        _ => (false, None, false),
+    };
+    let buckets = if clear_on_logout {
+        cache.snapshot(false)
+    } else if logged_in {
+        cache.snapshot(true)
+    } else {
+        Vec::new()
+    };
     ProviderQuotaSnapshot {
         logged_in,
         plan_label,

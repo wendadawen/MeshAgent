@@ -62,8 +62,8 @@ impl ConnIo {
         let channel: Arc<dyn Channel> = Arc::from(channel);
         let reader_ch = Arc::clone(&channel);
         let writer_ch = channel;
-        let (in_tx, incoming) = mpsc::channel(32);
-        let (outgoing, mut out_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (in_tx, incoming) = mpsc::channel(64);
+        let (outgoing, mut out_rx) = mpsc::channel::<Vec<u8>>(MAX_PENDING_RPCS);
         let reader = tokio::spawn(async move {
             loop {
                 let item = reader_ch.recv().await;
@@ -322,10 +322,12 @@ impl ConnMachine {
         let hub_id = self.args.slot_id.clone();
         let mut last_wall = std::time::SystemTime::now();
         let end = loop {
-            // 检测 Android Doze / 系统休眠导致的壁钟跳变，立即缩短探活窗口避免 45 秒假在线盲区。
+            // 检测 Android Doze / 系统休眠导致的壁钟跳变，立即缩短探活窗口避免假在线盲区；
+            // 已处于主动 5s Probe 态时绝不覆写，防止把刚发出的快速探活冲回普通慢超时。
             let now_wall = std::time::SystemTime::now();
             if let Ok(delta) = now_wall.duration_since(last_wall)
                 && delta > self.args.timing.heartbeat_interval
+                && !matches!(beat, Beat::Probe { .. })
             {
                 beat = Beat::Idle {
                     next: Instant::now(),
@@ -337,17 +339,19 @@ impl ConnMachine {
                 Beat::Idle { next } => next,
                 Beat::WaitAck { deadline } | Beat::Probe { deadline, .. } => deadline,
             };
+            // 控制面优先于高频入站流，防止持续推流饿死心跳与打断指令。
             let wake = tokio::select! {
                 biased;
                 _ = until_cancelled(&mut cancel_rx) => Wake::Cancel,
                 _ = self.args.wake.notified() => Wake::ProbeNow,
-                incoming = io.incoming.recv() => Wake::Incoming(incoming),
-                rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
                 _ = tokio::time::sleep_until(deadline) => Wake::Timer,
+                rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
+                incoming = io.incoming.recv() => Wake::Incoming(incoming),
             };
             match wake {
                 Wake::Cancel => break SessionEnd::Cancelled,
                 Wake::ProbeNow => {
+                    last_wall = std::time::SystemTime::now();
                     let token_ts = chrono::Utc::now().timestamp_millis();
                     let frame = ClientFrame::Heartbeat { ts: token_ts };
                     if let Err(end) = send_client(&io.outgoing, &frame) {

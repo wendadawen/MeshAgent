@@ -270,7 +270,9 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
         .to_string();
     let output_summary = update
         .get("rawOutput")
-        .map(|raw| truncate_chars(&brief_value(raw), TOOL_PAYLOAD_GUARD_CHARS))
+        .map(brief_value)
+        .filter(|s| !s.is_empty())
+        .map(|raw| truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS))
         .or_else(|| {
             extract_tool_content_text(update).map(|t| truncate_chars(&t, TOOL_PAYLOAD_GUARD_CHARS))
         })
@@ -361,7 +363,7 @@ fn brief_value(value: &Value) -> String {
         }
     }
     let raw = value.to_string();
-    if raw == "null" || raw == "{}" {
+    if raw == "null" || raw == "{}" || raw == "[]" {
         String::new()
     } else {
         raw
