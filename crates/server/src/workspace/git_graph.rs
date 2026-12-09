@@ -318,26 +318,42 @@ pub(super) async fn load_git_diff(
     if !raw.trim().is_empty() {
         return Ok(truncate_diff(raw));
     }
-    // 若指定单文件无 tracked diff，尝试按未跟踪文本文件生成新增 diff 预览。
+    // 若指定单文件无 tracked diff，尝试按未跟踪常规文本文件生成新增 diff 预览（严格校验软链接逃逸与读取上限）。
     if !staged && let Some(p) = clean_path {
         let full = dir.join(p);
-        if let Ok(bytes) = tokio::fs::read(&full).await
-            && !bytes[..bytes.len().min(4096)].contains(&0)
+        if let Ok(meta) = tokio::fs::symlink_metadata(&full).await
+            && meta.file_type().is_file()
+            && let (Ok(canon_dir), Ok(canon_full)) = (
+                tokio::fs::canonicalize(dir).await,
+                tokio::fs::canonicalize(&full).await,
+            )
+            && canon_full.starts_with(&canon_dir)
+            && let Ok(file) = tokio::fs::File::open(&canon_full).await
         {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut synthetic = format!(
-                "--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
-                text.lines().count()
-            );
-            for line in text.lines() {
-                synthetic.push('+');
-                synthetic.push_str(line);
-                synthetic.push('\n');
-                if synthetic.len() > MAX_DIFF_BYTES {
-                    break;
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            if file
+                .take((MAX_DIFF_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .is_ok()
+                && !bytes[..bytes.len().min(4096)].contains(&0)
+            {
+                let text = String::from_utf8_lossy(&bytes);
+                let mut synthetic = format!(
+                    "--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{} @@\n",
+                    text.lines().count()
+                );
+                for line in text.lines() {
+                    synthetic.push('+');
+                    synthetic.push_str(line);
+                    synthetic.push('\n');
+                    if synthetic.len() > MAX_DIFF_BYTES {
+                        break;
+                    }
                 }
+                return Ok(truncate_diff(synthetic));
             }
-            return Ok(truncate_diff(synthetic));
         }
     }
     Ok((String::new(), false))

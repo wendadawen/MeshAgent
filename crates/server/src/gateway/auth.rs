@@ -430,6 +430,10 @@ fn rate_limit_bucket(peer: &str) -> String {
     if let Ok(sock) = trimmed.parse::<SocketAddr>() {
         return sock.ip().to_string();
     }
+    // 中继每次建连都会分配新的 `relay:<uuid>`，必须归一到固定中继桶防止无限换桶绕过限流。
+    if trimmed.starts_with("relay:") {
+        return "relay".to_owned();
+    }
     if trimmed.is_empty() {
         "unknown".to_owned()
     } else {

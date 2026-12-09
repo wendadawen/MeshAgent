@@ -48,15 +48,75 @@ fn to_slash_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// 硬安全黑名单：任何角色、哪怕会话里提到过，也绝不允许通过预览接口读取宿主机凭据/私钥/数据库。
+/// 跨大小写不敏感文件系统（macOS/Windows）安全的路径前缀判断。
+fn path_starts_with_safe(path: &Path, prefix: &Path) -> bool {
+    let p = to_slash_string(path);
+    let pre = to_slash_string(prefix);
+    let pre = pre.trim_end_matches('/');
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let pl = p.to_ascii_lowercase();
+        let prel = pre.to_ascii_lowercase();
+        pl == prel || pl.starts_with(&format!("{prel}/"))
+    } else {
+        p == pre || p.starts_with(&format!("{pre}/"))
+    }
+}
+
+const BLOCKED_HOME_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".config/gh",
+    ".config/gcloud",
+    "Library/Keychains",
+    "Library/Application Support/Google/Chrome",
+];
+
+const BLOCKED_HOME_FILES: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".bash_history",
+    ".zsh_history",
+    ".bashrc",
+    ".zshrc",
+    ".claude.json",
+    ".codex/config.toml",
+];
+
+/// 判断目标目录是否指向 Hub 数据目录或宿主机敏感凭据目录（禁止非管理员绑定为会话 cwd）。
+pub fn is_sensitive_dir(canon_dir: &Path, data_dir: &Path) -> bool {
+    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if path_starts_with_safe(canon_dir, &canon_data)
+        || path_starts_with_safe(&canon_data, canon_dir)
+    {
+        return true;
+    }
+    if let Ok(home) = home_dir() {
+        let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
+        for blocked in BLOCKED_HOME_DIRS {
+            let target = canon_home.join(blocked);
+            if path_starts_with_safe(canon_dir, &target) {
+                return true;
+            }
+        }
+    }
+    path_starts_with_safe(canon_dir, Path::new("/etc"))
+        || path_starts_with_safe(canon_dir, Path::new("/private/etc"))
+}
+
+/// 硬安全黑名单：任何角色、无论相对路径还是绝对路径，绝不允许通过预览接口读取宿主机凭据/私钥/数据库。
 pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
     let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
-        if canon_path.starts_with(canon_data.join(sub)) {
+        if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
             return true;
         }
     }
-    if canon_path.starts_with(&canon_data)
+    if path_starts_with_safe(canon_path, &canon_data)
         && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
     {
         let lower = name.to_ascii_lowercase();
@@ -65,6 +125,9 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
             || lower.ends_with(".db-shm")
             || lower.ends_with(".key")
             || lower == "server.json"
+            || lower == "pairing.code"
+            || lower == "server.log"
+            || lower.starts_with("server.log.")
         {
             return true;
         }
@@ -72,25 +135,26 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
 
     if let Ok(home) = home_dir() {
         let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
-        for blocked in [
-            ".ssh",
-            ".gnupg",
-            ".aws",
-            ".kube",
-            ".docker",
-            ".config/gh",
-            ".config/gcloud",
-            "Library/Keychains",
-            ".netrc",
-            ".git-credentials",
-            ".npmrc",
-            ".pypirc",
-            ".bash_history",
-            ".zsh_history",
-        ] {
-            if canon_path.starts_with(canon_home.join(blocked)) {
+        for blocked in BLOCKED_HOME_DIRS
+            .iter()
+            .chain(BLOCKED_HOME_FILES.iter())
+        {
+            if path_starts_with_safe(canon_path, &canon_home.join(blocked)) {
                 return true;
             }
+        }
+    }
+
+    for sys_secret in [
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/sudoers",
+        "/private/etc/passwd",
+        "/private/etc/shadow",
+        "/private/etc/sudoers",
+    ] {
+        if path_starts_with_safe(canon_path, Path::new(sys_secret)) {
+            return true;
         }
     }
 
@@ -98,8 +162,11 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
         return true;
     };
     let lower = file_name.to_ascii_lowercase();
-    lower == ".env"
-        || lower.starts_with(".env.")
+    let is_env_template = matches!(
+        lower.as_str(),
+        ".env.example" | ".env.sample" | ".env.template"
+    );
+    (!is_env_template && (lower == ".env" || lower.starts_with(".env.")))
         || matches!(
             lower.as_str(),
             "id_rsa"
@@ -133,7 +200,7 @@ pub fn is_agent_artifact_path(canon_path: &Path) -> bool {
     roots.iter().any(|root| {
         std::fs::canonicalize(root)
             .ok()
-            .is_some_and(|canon_root| canon_path.starts_with(canon_root))
+            .is_some_and(|canon_root| path_starts_with_safe(canon_path, &canon_root))
     })
 }
 
@@ -149,6 +216,46 @@ fn is_preview_image_ext(path: &Path) -> bool {
     )
 }
 
+fn is_path_body_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\')
+}
+
+/// 要求目标路径在正文里前后处于完整边界，避免 `/tmp/a` 误命中 `/tmp/app/x` 或 `/etc/passwd` 误命中 `/etc/passwd.sample`。
+fn contains_path_with_boundary(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let prev_ok = text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_path_body_char(c) || c == '/');
+        let prev_not_slash_parent = if needle.starts_with('/') {
+            text[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_path_body_char(c))
+        } else {
+            prev_ok
+        };
+        let next_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_path_body_char(c));
+        if prev_not_slash_parent && next_ok {
+            return true;
+        }
+        start = idx + needle.len().min(1);
+        while !text.is_char_boundary(start) && start < text.len() {
+            start += 1;
+        }
+    }
+    false
+}
+
 fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |s: String| {
@@ -162,7 +269,7 @@ fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
         push_unique(format!("/{stripped}"));
     }
     let raw_norm = raw_path.trim().replace('\\', "/");
-    if !raw_norm.is_empty() {
+    if !raw_norm.is_empty() && !raw_norm.contains("..") {
         push_unique(raw_norm);
     }
     if let Ok(home) = home_dir() {
@@ -175,12 +282,12 @@ fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
 }
 
 /// 校验外部绝对路径是否真实出现在本会话 Agent 输出或工具记录中；
-/// 若目标为图片且同目录下有被本会话提及的 Markdown/HTML 文档，亦放行以便文档内相对插图正常加载。
+/// 若目标为图片且**精确同目录**下有被本会话提及的 Markdown/HTML 文档，亦放行以便文档内相对插图正常加载。
 pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[String]) -> bool {
     let needles = candidate_path_needles(canon_path, raw_path);
     if texts
         .iter()
-        .any(|text| needles.iter().any(|n| text.contains(n.as_str())))
+        .any(|text| needles.iter().any(|n| contains_path_with_boundary(text, n)))
     {
         return true;
     }
@@ -193,23 +300,29 @@ pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[St
         }
         for text in texts {
             for prefix in &dir_prefixes {
-                if let Some(idx) = text.find(prefix.as_str()) {
+                let mut offset = 0;
+                while let Some(rel) = text[offset..].find(prefix.as_str()) {
+                    let idx = offset + rel;
                     let rest = &text[idx + prefix.len()..];
                     let token: String = rest
                         .chars()
                         .take_while(|c| {
-                            !c.is_whitespace() && !matches!(c, ')' | ']' | '"' | '\'' | '>')
+                            !c.is_whitespace() && !matches!(c, ')' | ']' | '"' | '\'' | '>' | '#')
                         })
                         .collect();
+                    // 严禁跨子目录匹配（防止提及 /a/b/doc.md 时放行祖先目录 /a/secret.png）
                     let lower = token.to_ascii_lowercase();
-                    if lower.ends_with(".md")
-                        || lower.ends_with(".markdown")
-                        || lower.ends_with(".mdx")
-                        || lower.ends_with(".html")
-                        || lower.ends_with(".htm")
+                    if !token.contains('/')
+                        && !token.contains('\\')
+                        && (lower.ends_with(".md")
+                            || lower.ends_with(".markdown")
+                            || lower.ends_with(".mdx")
+                            || lower.ends_with(".html")
+                            || lower.ends_with(".htm"))
                     {
                         return true;
                     }
+                    offset = idx + prefix.len();
                 }
             }
         }
@@ -229,11 +342,23 @@ mod tests {
             &data_dir
         ));
         assert!(is_sensitive_path(
+            Path::new("/tmp/mesh-data/pairing.code"),
+            &data_dir
+        ));
+        assert!(is_sensitive_path(
+            Path::new("/tmp/mesh-data/server.log"),
+            &data_dir
+        ));
+        assert!(is_sensitive_path(
             Path::new("/tmp/mesh-data/mesh.db"),
             &data_dir
         ));
         assert!(is_sensitive_path(
             Path::new("/Users/me/project/.env"),
+            &data_dir
+        ));
+        assert!(!is_sensitive_path(
+            Path::new("/Users/me/project/.env.example"),
             &data_dir
         ));
         assert!(is_sensitive_path(
@@ -244,6 +369,7 @@ mod tests {
             Path::new("/Users/me/.codex/auth.json"),
             &data_dir
         ));
+        assert!(is_sensitive_path(Path::new("/etc/passwd"), &data_dir));
         assert!(!is_sensitive_path(
             Path::new("/Users/me/code/sglang/report.md"),
             &data_dir
@@ -251,28 +377,36 @@ mod tests {
     }
 
     #[test]
-    fn session_mention_matches_exact_path_and_sibling_md_image_only() {
+    fn session_mention_enforces_exact_boundary_and_same_dir_image_only() {
         let texts = vec![
-            "分析完成，详见 [报告](file:///Users/me/notes/triage.md) 与 /Users/me/code/sglang/core.py".to_owned(),
+            "分析完成，详见 [报告](file:///Users/me/notes/sub/triage.md) 与 /Users/me/code/sglang/core.py".to_owned(),
         ];
         assert!(is_path_mentioned_in_texts(
             Path::new("/Users/me/code/sglang/core.py"),
             "/Users/me/code/sglang/core.py",
             &texts
         ));
+        // 前缀子串不可误命中
         assert!(!is_path_mentioned_in_texts(
-            Path::new("/Users/me/code/sglang/other.py"),
-            "/Users/me/code/sglang/other.py",
+            Path::new("/Users/me/code/sglang/core"),
+            "/Users/me/code/sglang/core",
             &texts
         ));
+        // 精确同目录插图放行
         assert!(is_path_mentioned_in_texts(
-            Path::new("/Users/me/notes/chart.png"),
-            "/Users/me/notes/chart.png",
+            Path::new("/Users/me/notes/sub/chart.png"),
+            "/Users/me/notes/sub/chart.png",
+            &texts
+        ));
+        // 祖先目录图片绝不可放行
+        assert!(!is_path_mentioned_in_texts(
+            Path::new("/Users/me/notes/secret.png"),
+            "/Users/me/notes/secret.png",
             &texts
         ));
         assert!(!is_path_mentioned_in_texts(
-            Path::new("/Users/me/notes/secret.txt"),
-            "/Users/me/notes/secret.txt",
+            Path::new("/Users/me/notes/sub/secret.txt"),
+            "/Users/me/notes/sub/secret.txt",
             &texts
         ));
     }

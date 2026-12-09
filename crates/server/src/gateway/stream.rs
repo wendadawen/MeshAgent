@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
-    ServerInfo,
+    ClientFrame, ErrorCode, ErrorPayload, Event, EventEnvelope, LinkLevel, PROTOCOL_VERSION,
+    RpcResult, ServerFrame, ServerInfo,
 };
 use mesh_transport::Channel;
 use serde::Deserialize;
@@ -440,6 +440,20 @@ async fn run_loop(
             live_frame = next_broadcast(ephemeral), if !catching_up => {
                 match live_frame {
                     Some(Ok(envelope)) => {
+                        let admin_only = matches!(
+                            envelope.event,
+                            Event::TerminalOutput { .. }
+                                | Event::TerminalExited { .. }
+                                | Event::WebScreencastFrame { .. }
+                                | Event::WebTargetsChanged { .. }
+                        );
+                        if admin_only
+                            && !principal
+                                .as_ref()
+                                .is_some_and(|p| p.level == LinkLevel::Admin)
+                        {
+                            continue;
+                        }
                         if !send_frame(channel.as_ref(), &ServerFrame::Event { envelope }).await {
                             break;
                         }

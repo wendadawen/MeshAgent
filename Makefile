@@ -81,7 +81,8 @@ release:
 # 仅认 Tauri 标准环境变量 TAURI_SIGNING_PRIVATE_KEY（可填密钥内容或文件路径）
 	@if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
 		TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
-		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "darwin-aarch64=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
+		UPDATER_ARCH=$$(case "$(HOST)" in aarch64-apple-darwin) echo "darwin-aarch64";; x86_64-apple-darwin) echo "darwin-x86_64";; *) echo "$(HOST)";; esac); \
+		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "$${UPDATER_ARCH}=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
 	else \
 		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次打未签名安装包"; \
 		npm --prefix clients/desktop run build -- --config '{"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
@@ -108,6 +109,7 @@ test:
 # 3. 导出协议类型，并用 git diff 检查仓库里的前端类型文件是否已同步
 	TS_RS_EXPORT_DIR="$(PROTOCOL_TS_DIR)" cargo test -p mesh-protocol
 	git diff --exit-code clients/ui/src/protocol/generated
+	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)
 # 4. clippy 静态代码检查；--all-targets 包含测试代码，-D warnings 将所有警告视为错误
 	cargo clippy --workspace --all-targets -- -D warnings
 # 5. 运行工作区全部单元测试与端到端测试
@@ -132,4 +134,4 @@ test:
 # 清理全部编译产物与缓存
 clean:
 # rm -rf 递归强制删除目录
-	rm -rf "$(TARGET_DIR)" "$(ROOT_DIR)/clients/ui/dist" "$(ROOT_DIR)/clients/desktop/src-tauri/target"
+	rm -rf "$(TARGET_DIR)" "$(ROOT_DIR)/clients/ui/dist" "$(ROOT_DIR)/clients/desktop/src-tauri/target" "$(ROOT_DIR)/clients/mobile/src-tauri/target"

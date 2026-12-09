@@ -408,7 +408,16 @@ async fn read_workspace_file_scoped(state: &AppState, session_id: &str, path: &s
         Ok(dir) => dir,
         Err(err) => return fail(err),
     };
+    let data_dir = Path::new(&state.meta.data_dir);
     if !external_files::is_absolute_path_str(path) {
+        if let Ok(canon) = tokio::fs::canonicalize(root.join(path)).await
+            && external_files::is_sensitive_path(&canon, data_dir)
+        {
+            return fail(ErrorPayload::new(
+                ErrorCode::Forbidden,
+                "禁止预览受保护的敏感凭据路径",
+            ));
+        }
         return match state.fs.read_file(&root, path).await {
             Ok(file) => ok(Reply::WorkspaceFile(file)),
             Err(err) => fail(err),
@@ -419,16 +428,22 @@ async fn read_workspace_file_scoped(state: &AppState, session_id: &str, path: &s
         Ok(p) => p,
         Err(err) => return fail(err),
     };
+    if external_files::is_sensitive_path(&expanded, data_dir) {
+        return fail(ErrorPayload::new(
+            ErrorCode::Forbidden,
+            "禁止预览受保护的敏感凭据路径",
+        ));
+    }
     let canon = match tokio::fs::canonicalize(&expanded).await {
         Ok(p) => p,
-        Err(err) => {
+        Err(_) => {
             return fail(ErrorPayload::new(
-                ErrorCode::NotFound,
-                format!("文件不存在: {path} ({err})"),
+                ErrorCode::Forbidden,
+                "仅允许预览当前项目目录、Agent 报告目录或本会话中提及的文件",
             ));
         }
     };
-    if external_files::is_sensitive_path(&canon, Path::new(&state.meta.data_dir)) {
+    if external_files::is_sensitive_path(&canon, data_dir) {
         return fail(ErrorPayload::new(
             ErrorCode::Forbidden,
             "禁止预览受保护的敏感凭据路径",
