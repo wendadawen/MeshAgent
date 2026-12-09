@@ -17,15 +17,18 @@ pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<Pars
     let mut items = Vec::new();
     let mut keys = Vec::new();
     for (q_idx, q) in raw_questions.iter().enumerate() {
-        let prompt = q
+        let Some(prompt) = q
             .get("question")
             .or_else(|| q.get("title"))
             .or_else(|| q.get("prompt"))
             .or_else(|| q.get("header"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_owned();
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
         let multi_select = q
             .get("multiSelect")
             .or_else(|| q.get("multi_select"))

@@ -14,7 +14,6 @@ workspace = true
 async-trait.workspace = true        # 异步接口
 base64.workspace = true             # 公私钥 Base64 编解码
 futures-util.workspace = true       # 异步流读写
-mesh-protocol = { path = "../protocol" } # 共享消息与帧格式
 serde.workspace = true              # 序列化支持
 serde_json.workspace = true         # JSON 编解码
 snow.workspace = true               # Noise XX 端到端加密

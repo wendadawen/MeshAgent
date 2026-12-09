@@ -134,9 +134,9 @@ impl HubPool {
                 return;
             }
         }
-        self.stop_hub_locked(&slot_id, false).await;
         let conn_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         lock(&self.active_gens).insert(slot_id.clone(), conn_gen);
+        self.stop_hub_locked(&slot_id, false).await;
         let (initial_seq, initial_synced) = lock(&self.cursors)
             .get(&slot_id)
             .copied()

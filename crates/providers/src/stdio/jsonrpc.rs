@@ -107,13 +107,16 @@ impl JsonRpcClient {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, ProviderError> {
-        if self.is_closed() {
-            return Err(ProviderError::Process("JSON-RPC 通道已关闭".into()));
-        }
         let id_num = self.next_id.fetch_add(1, Ordering::SeqCst);
         let key = id_num.to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(key.clone(), tx);
+        {
+            let mut guard = self.pending.lock().await;
+            if self.is_closed() {
+                return Err(ProviderError::Process("JSON-RPC 通道已关闭".into()));
+            }
+            guard.insert(key.clone(), tx);
+        }
 
         let frame = json!({
             "jsonrpc": "2.0",
@@ -224,7 +227,7 @@ async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sen
     let Some(waiter) = waiter else {
         return;
     };
-    if let Some(err) = msg.get("error") {
+    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
         let _ = waiter.send(Err(ProviderError::Process(format_rpc_error(err))));
     } else {
         let result = msg.get("result").cloned().unwrap_or(Value::Null);

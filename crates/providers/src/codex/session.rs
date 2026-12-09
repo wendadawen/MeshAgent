@@ -156,19 +156,25 @@ impl DriverSession for CodexSession {
         }
         self.state.cancelled.store(true, Ordering::SeqCst);
         self.state.cancel_pending_requests().await;
+        if self.state.compacting.load(Ordering::SeqCst) {
+            self.state.finish_turn(false, true, None).await;
+            return Ok(());
+        }
         let conn = self.state.conn.lock().await.clone();
         let turn_id = self.state.active_turn_id.lock().await.clone();
         if let (Some(live), Some(turn_id)) = (conn, turn_id)
             && !live.rpc.is_closed()
-        {
-            let _ = live
+            && live
                 .rpc
                 .call(
                     "turn/interrupt",
                     json!({ "threadId": live.thread_id, "turnId": turn_id }),
                     Some(Duration::from_secs(5)),
                 )
-                .await;
+                .await
+                .is_err()
+        {
+            self.state.finish_turn(false, true, None).await;
         }
         Ok(())
     }
@@ -292,10 +298,11 @@ async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), Pr
         .rpc
         .call("turn/start", params, Some(TURN_START_TIMEOUT))
         .await?;
-    if let Some(tid) = res
-        .get("turn")
-        .and_then(|t| t.get("id"))
-        .and_then(Value::as_str)
+    if state.turn_active.load(Ordering::SeqCst)
+        && let Some(tid) = res
+            .get("turn")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
     {
         *state.active_turn_id.lock().await = Some(tid.to_string());
         // 若在 `turn/start` 往返期间用户已触发打断，拿到 turnId 后立刻补发原生打断。

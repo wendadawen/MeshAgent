@@ -386,8 +386,8 @@ async fn pipe_bidirectional(a: WsStream, b: WsStream) {
             }
         }
     }
-    let _ = b_tx.close().await;
-    let _ = a_tx.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), b_tx.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), a_tx.close()).await;
 }
 
 async fn forward_msg<S, E>(sink: &mut S, msg: Message) -> Result<(), ()>

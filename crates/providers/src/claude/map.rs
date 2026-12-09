@@ -37,6 +37,13 @@ impl ClaudeTurnParser {
     }
 
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
+        // 忽略 Claude Code 子代理（Task/Agent）透传的内部事件，避免其小上下文覆盖主会话水位或混入正文。
+        if msg
+            .get("parent_tool_use_id")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            return (Vec::new(), None);
+        }
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "system" => (self.on_system(msg), None),
@@ -73,6 +80,11 @@ impl ClaudeTurnParser {
             return Vec::new();
         };
         match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "message_start" => {
+                // 每条新的 assistant 消息重置流式标记，防止同轮多步工具调用后吞掉非流式正文。
+                self.streamed_text = false;
+                Vec::new()
+            }
             "content_block_delta" => {
                 let Some(delta) = event.get("delta") else {
                     return Vec::new();
@@ -222,7 +234,10 @@ impl ClaudeTurnParser {
             });
         }
         let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
-            || msg.get("subtype").and_then(Value::as_str) == Some("error");
+            || msg
+                .get("subtype")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "error" || s.starts_with("error_"));
         let text = msg
             .get("result")
             .and_then(Value::as_str)
@@ -314,7 +329,12 @@ fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
         Value::Array(items) => {
             let parts: Vec<&str> = items
                 .iter()
-                .filter_map(|item| item.get("text").and_then(Value::as_str).map(str::trim))
+                .filter_map(|item| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.as_str())
+                        .map(str::trim)
+                })
                 .filter(|s| !s.is_empty())
                 .collect();
             (!parts.is_empty()).then(|| parts.join("\n"))

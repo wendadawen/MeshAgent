@@ -124,8 +124,8 @@ impl NdjsonChannel {
                 match read_bounded_line(&mut buf_reader, &mut raw, MAX_LINE_BYTES).await {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Oversized) => {
-                        debug!("跳过超过上限的 NDJSON 单行输出");
-                        continue;
+                        tracing::warn!("NDJSON 单行超过 {MAX_LINE_BYTES} 字节上限，断开通道防协议永久挂起");
+                        break;
                     }
                     Ok(LineRead::Line) => {}
                 }

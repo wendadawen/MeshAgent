@@ -1096,7 +1096,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures-util",
- "mesh-protocol",
  "serde",
  "serde_json",
  "snow",
