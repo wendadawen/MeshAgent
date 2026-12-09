@@ -219,6 +219,12 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
             cols: 80,
             rows: 24,
         },
+        Command::TerminalList {
+            session_id: "s1".into(),
+        },
+        Command::TerminalSnapshot {
+            terminal_id: "t1".into(),
+        },
         Command::KillSessionProcess {
             session_id: "s1".into(),
             pid: 99999,

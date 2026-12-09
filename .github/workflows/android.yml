@@ -199,11 +199,24 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
-          RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release -name "*.apk" 2>/dev/null | sort | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK=$(find clients/mobile/src-tauri/gen/android/app/build/outputs/apk -path "*release*" -name "*.apk" | sort | head -n 1)
+          fi
           test -f "$RAW_APK"
 
           VERSION=$(node -p "require('./clients/mobile/package.json').version")
           TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
+          if [ -n "$TAG" ]; then
+            if [ "$TAG" != "v${VERSION}" ]; then
+              echo "::error::发布标签 ${TAG} 与 clients/mobile/package.json 版本 v${VERSION} 不一致"
+              exit 1
+            fi
+            if [ -z "$KEYSTORE_B64" ] || [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+              echo "::error::正式发版缺少 ANDROID_KEYSTORE_BASE64 或 TAURI_SIGNING_PRIVATE_KEY，拒绝发布损坏的升级包"
+              exit 1
+            fi
+          fi
           LABEL="${TAG:-v${VERSION}}"
           mkdir -p dist-apk
           ALIGNED="dist-apk/aligned.apk"
@@ -289,8 +302,7 @@ jobs:
           if [ -s "$MANIFEST_SIG" ]; then
             assets+=("$MANIFEST_SIG")
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
-          else
-            gh release create "$TAG" "${assets[@]}" --title "$TAG" --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes || true
           fi
+          gh release upload "$TAG" "${assets[@]}" --clobber

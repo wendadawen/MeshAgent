@@ -8,6 +8,7 @@ use mesh_transport::sanitize_relay_url_for_pairing;
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{self, Principal};
+use crate::gateway::auth_policy;
 use crate::gateway::mcp::validate_and_normalize_mcp;
 use crate::gateway::quotas;
 use crate::gateway::settings;
@@ -33,6 +34,11 @@ pub(crate) async fn dispatch(
             level: info.level,
         };
         if let Err(payload) = auth::authorize(&fresh, &command) {
+            return RpcResult::Err(payload);
+        }
+        if fresh.level < LinkLevel::Admin
+            && let Err(payload) = auth_policy::authorize_write_target(state, &command).await
+        {
             return RpcResult::Err(payload);
         }
         Some(info)
