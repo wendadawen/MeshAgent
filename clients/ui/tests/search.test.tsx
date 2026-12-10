@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import { SearchableSelect } from "../src/components/SearchableSelect";
+import { ToolCard } from "../src/components/ToolCard";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { Entry, ModelInfo } from "../src/state/types";
@@ -255,5 +256,18 @@ describe("搜索与筛选能力", () => {
     expect(getByText("Gemini · 7 天")).toBeTruthy();
     expect(getByText("剩余 100%")).toBeTruthy();
     expect(getByText(/6 天 23 小时后重置/)).toBeTruthy();
+  });
+
+  it("ToolCard 截断超长单行命令顶栏摘要与展开预览，防止 WebKit ellipsis 溢出空白", () => {
+    const hugeCmd = `TAIJI_NO_HOT_RELOAD=1 uv run ${"A".repeat(40_000)}`;
+    const { getByRole, getByText } = render(
+      <ToolCard name="bash" input={hugeCmd} output="ok" ok={true} duration="1.4s" />,
+    );
+    const headBtn = getByRole("button");
+    expect(headBtn.textContent).toContain("TAIJI_NO_HOT_RELOAD=1 uv run");
+    expect((headBtn.textContent ?? "").length).toBeLessThan(300);
+
+    fireEvent.click(headBtn);
+    expect(getByText(/展开完整命令（共 40029 字）/)).toBeTruthy();
   });
 });
