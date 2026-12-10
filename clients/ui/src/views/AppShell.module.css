@@ -34,14 +34,26 @@
   top: 0;
   right: 0;
   bottom: 0;
-  z-index: 3;
-  width: 5px;
+  z-index: 20;
+  width: 10px;
   cursor: col-resize;
+  touch-action: none;
+}
+
+.sideDrag::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.16s var(--ease-spring);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sideDrag:hover {
-    background: var(--color-accent-soft);
+  .sideDrag:hover::after {
+    background: var(--color-accent-ring);
   }
 }
 
@@ -88,11 +100,13 @@
 
 .app[data-panel] .panel {
   width: var(--panel-w);
+  max-width: calc(100% - 300px);
   border-left-color: var(--color-line);
 }
 
 .panelIn {
-  width: var(--panel-w);
+  width: 100%;
+  min-width: 280px;
   height: 100%;
   opacity: 0;
   transform: translateX(12px);
@@ -110,20 +124,33 @@
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -3px;
-  z-index: 3;
-  width: 6px;
+  left: 0;
+  z-index: 20;
+  width: 10px;
   cursor: col-resize;
+  touch-action: none;
+}
+
+.panelDrag::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.16s var(--ease-spring);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .panelDrag:hover {
-    background: var(--color-accent-soft);
+  .panelDrag:hover::after {
+    background: var(--color-accent-ring);
   }
 }
 
 :global(body[data-dragging]) .side,
-:global(body[data-dragging]) .panel {
+:global(body[data-dragging]) .panel,
+:global(body[data-dragging]) .panelIn {
   transition: none;
 }
 

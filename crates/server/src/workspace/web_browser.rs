@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::Value;
+use futures_util::SinkExt;
+use serde_json::{Value, json};
 use tokio::process::{Child, Command};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, PROBE_TIMEOUT, loopback_http_request, percent_encode_query,
-    validate_cdp_navigate_url, validate_target_id,
+    HTTP_TIMEOUT, PROBE_TIMEOUT, loopback_http_request, normalize_loopback_ws_url,
+    percent_encode_query, validate_cdp_navigate_url, validate_target_id,
 };
 
 const COMMON_CDP_PORTS: &[u16] = &[9222, 9223, 9224, 9229, 9333];
@@ -34,8 +36,14 @@ impl ManagedBrowser {
     }
 }
 
-/// 探测指定回环端口是否存在活跃 CDP 浏览器，返回其浏览器标识（如 `Chrome/135.0`）。
-pub(super) async fn probe_cdp_port(port: u16) -> Option<String> {
+pub(super) struct CdpBrowserProbe {
+    pub(super) name: String,
+    pub(super) is_headless: bool,
+    pub(super) browser_ws_url: Option<String>,
+}
+
+/// 探测指定回环端口的 CDP 版本元数据（区分无界面托管 Chrome 与用户自行打开的可见浏览器）。
+pub(super) async fn probe_cdp_info(port: u16) -> Option<CdpBrowserProbe> {
     let (status, _, bytes) = loopback_http_request(
         "GET",
         "127.0.0.1",
@@ -50,12 +58,91 @@ pub(super) async fn probe_cdp_port(port: u16) -> Option<String> {
         return None;
     }
     let val: Value = serde_json::from_slice(&bytes).ok()?;
-    let browser = val
+    let name = val
         .get("Browser")
         .and_then(Value::as_str)
         .unwrap_or("Chrome")
         .to_owned();
-    Some(browser)
+    let ua = val.get("User-Agent").and_then(Value::as_str).unwrap_or("");
+    let is_headless = ua.contains("HeadlessChrome") || name.contains("HeadlessChrome");
+    let browser_ws_url = val
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(CdpBrowserProbe {
+        name,
+        is_headless,
+        browser_ws_url,
+    })
+}
+
+/// 探测指定回环端口是否存在活跃 CDP 浏览器，返回其浏览器标识（如 `Chrome/135.0`）。
+pub(super) async fn probe_cdp_port(port: u16) -> Option<String> {
+    probe_cdp_info(port).await.map(|p| p.name)
+}
+
+/// 从 Chrome `SingletonLock` 符号链接目标（格式 `<host>-<pid>`）提取托管 Chrome 进程号。
+#[cfg(unix)]
+fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
+    let pid_str = target.rsplit('-').next()?;
+    let pid: u32 = pid_str.parse().ok()?;
+    (pid > 1).then_some(pid)
+}
+
+/// 优雅关闭卡死的无界面托管 Chrome：先发 CDP `Browser.close`；若因 GPU 合成器卡死无响应，
+/// 则仅对 `data_dir/browser-profile/SingletonLock` 指向的自有托管进程发送 `SIGTERM`（绝不触碰用户可见 Chrome）。
+pub(super) async fn close_headless_browser_gracefully(port: u16, data_dir: &Path) -> bool {
+    let Some(info) = probe_cdp_info(port).await else {
+        return true;
+    };
+    if !info.is_headless {
+        return false;
+    }
+    if let Some(raw_ws) = info.browser_ws_url
+        && let Ok(ws_url) = normalize_loopback_ws_url(&raw_ws)
+        && let Ok(Ok((mut ws, _))) =
+            tokio::time::timeout(HTTP_TIMEOUT, tokio_tungstenite::connect_async(&ws_url)).await
+    {
+        let close_msg = Message::Text(
+            json!({ "id": 1, "method": "Browser.close", "params": {} })
+                .to_string()
+                .into(),
+        );
+        let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.send(close_msg)).await;
+        let _ = ws.close(None).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while tokio::time::Instant::now() < deadline {
+            if probe_cdp_port(port).await.is_none() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let lock_path = data_dir.join("browser-profile").join("SingletonLock");
+        if let Ok(link) = std::fs::read_link(&lock_path)
+            && let Some(pid) = link.to_str().and_then(parse_singleton_lock_pid)
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+            while tokio::time::Instant::now() < deadline {
+                if probe_cdp_port(port).await.is_none() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    probe_cdp_port(port).await.is_none()
 }
 
 /// 并发探测常用回环调试端口，优先复用用户或外部浏览器 MCP 已经打开的 Chrome。
@@ -199,6 +286,8 @@ fn spawn_chrome_on_port(
     let mut cmd = Command::new(bin);
     cmd.args([
         "--headless=new",
+        // 避免 macOS 休眠唤醒后 headless GPU 进程崩溃导致 Page.captureScreenshot 永久 -32603 Internal error。
+        "--disable-gpu",
         "--remote-debugging-address=127.0.0.1",
         &format!("--remote-debugging-port={port}"),
         &format!("--user-data-dir={}", profile_dir.display()),
@@ -329,6 +418,17 @@ mod tests {
     use crate::workspace::web::WebPreviewManager;
     use mesh_protocol::Event;
     use tokio::sync::broadcast;
+
+    #[cfg(unix)]
+    #[test]
+    fn parses_singleton_lock_pid_safely() {
+        assert_eq!(
+            parse_singleton_lock_pid("MacBook-Pro-2.local-86584"),
+            Some(86584)
+        );
+        assert_eq!(parse_singleton_lock_pid("host-1"), None);
+        assert_eq!(parse_singleton_lock_pid("invalid"), None);
+    }
 
     #[tokio::test]
     #[ignore = "需要本机安装 Chrome，用于真机冒烟验证"]

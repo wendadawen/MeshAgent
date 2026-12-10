@@ -1,6 +1,6 @@
 // 应用骨架：宽屏「侧栏 + 主区 + 右侧工作区」三栏，窄屏三页滑动切换；全局快捷键与拖动调宽。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Lightbox, Toasts } from "../components/overlays";
 import { markSessionRead } from "../state/actions";
@@ -22,6 +22,7 @@ import styles from "./AppShell.module.css";
 export function AppShell() {
   const narrow = useNarrow();
   const [collapsed, setCollapsed] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
   const hubId = useMesh((s) => s.hubId);
   const activeId = useMesh((s) => s.activeId);
   const activeUnread = useMesh((s) =>
@@ -103,10 +104,13 @@ export function AppShell() {
   const dragPanel = useDragSize({
     axis: "x",
     sign: -1,
-    get: () => usePrefs.getState().panelWidth,
+    get: () => {
+      const actual = panelRef.current?.getBoundingClientRect().width ?? 0;
+      return actual >= SIZE.panel.min ? Math.round(actual) : usePrefs.getState().panelWidth;
+    },
     apply: (w) => {
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
-      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 420);
+      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 300);
       setPrefs({ panelWidth: clamp(w, SIZE.panel.min, max) });
     },
   });
@@ -162,7 +166,7 @@ export function AppShell() {
           )}
         </div>
       </main>
-      <aside className={styles.panel} inert={!panelShown}>
+      <aside ref={panelRef} className={styles.panel} inert={!panelShown}>
         <div
           className={styles.panelDrag}
           title="拖动调整宽度，双击还原"

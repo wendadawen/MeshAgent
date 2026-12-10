@@ -66,6 +66,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   const portRef = useRef<number | null>(port);
   const targetRef = useRef<CdpTargetInfo | null>(target);
   const pendingUrlRef = useRef<string | null>(null);
+  const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
   const viewportModeRef = useRef<WebViewportMode>("fit");
   const lastViewportKeyRef = useRef("");
   const urlEditingRef = useRef(false);
@@ -137,6 +138,13 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           void detachCdp(tabId).catch(() => undefined);
           return null;
         }
+        const queuedNav = pendingNavRef.current;
+        if (queuedNav && queuedNav.targetId === nextTarget.id) {
+          pendingNavRef.current = null;
+          setUrlInput(queuedNav.url);
+          await navigateCdp(tabId, { kind: "goto", url: queuedNav.url });
+          scheduleTimer(() => void refreshTargets(), 900);
+        }
         return tabId;
       } catch (err) {
         if (attachedTabRef.current === tabId) {
@@ -147,7 +155,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         return null;
       }
     },
-    [detachCurrent, session.id],
+    [detachCurrent, refreshTargets, scheduleTimer, session.id],
   );
 
   const openUrlInBrowser = useCallback(
@@ -190,13 +198,9 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         pendingUrlRef.current = null;
         const blank = info.targets.find((t) => isBlankBrowserUrl(t.url));
         if (blank) {
+          // 交由 target 监听 effect 单一入口执行 attach + goto，彻底消除重复 attach 竞态。
+          pendingNavRef.current = { targetId: blank.id, url: pendingUrl };
           syncWebTabs(session.id, info.port, info.targets, blank.id);
-          const tabId = await connectTarget(blank);
-          if (tabId && mountedRef.current) {
-            setUrlInput(pendingUrl);
-            await navigateCdp(tabId, { kind: "goto", url: pendingUrl });
-            scheduleTimer(() => void refreshTargets(), 900);
-          }
           return;
         }
         const created = await createCdpTab(info.port, pendingUrl, session.id);
@@ -213,7 +217,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     } finally {
       if (mountedRef.current) setBooting(false);
     }
-  }, [connectTarget, refreshTargets, scheduleTimer, session.id]);
+  }, [session.id]);
 
   // 挂载/卸载生命周期：首次进入未绑定占位标签时拉起并同步 Chrome 标签。
   useEffect(() => {

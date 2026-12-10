@@ -85,8 +85,15 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
         let port: number;
         let targets;
         if (knownPort) {
-          port = knownPort;
-          targets = await listCdpTargets(knownPort, session.id);
+          try {
+            port = knownPort;
+            targets = await listCdpTargets(knownPort, session.id);
+          } catch {
+            // 浏览器自愈重启后可能更换端口，自动回退重新发现。
+            const info = await ensureWebBrowser(session.id);
+            port = info.port;
+            targets = info.targets;
+          }
         } else {
           const info = await ensureWebBrowser(session.id);
           port = info.port;
@@ -238,7 +245,7 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
         )}
       </div>
       <div className={styles.body}>
-        <div key={tab} className={styles.tabPane}>
+        <div key={dynamic?.type === "web" ? "web" : tab} className={styles.tabPane}>
           {dynamic ? (
             dynamic.type === "term" ? (
               <TerminalTab

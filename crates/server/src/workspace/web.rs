@@ -17,18 +17,19 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{
-    ManagedBrowser, cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser,
-    probe_cdp_port,
+    ManagedBrowser, cdp_close_tab, cdp_create_tab, close_headless_browser_gracefully,
+    discover_existing_cdp, launch_managed_browser, probe_cdp_port,
 };
 use crate::workspace::web_cdp::{CdpViewport, parse_cdp_target};
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, loopback_http_get, normalize_loopback_ws_url, validate_cdp_navigate_url,
 };
-use crate::workspace::web_stream::{CdpControl, run_cdp_loop};
+use crate::workspace::web_stream::{CdpControl, CdpLoopExit, run_cdp_loop};
 use crate::workspace::web_tabs::TabOwnership;
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
+const BROWSER_RECOVER_COOLDOWN_MS: u64 = 15_000;
 
 struct CdpSessionHandle {
     generation: u64,
@@ -46,6 +47,7 @@ pub struct WebPreviewManager {
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
     tab_owners: Arc<Mutex<TabOwnership>>,
     next_gen: Arc<AtomicU64>,
+    last_recover_ms: Arc<AtomicU64>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
 }
 
@@ -59,6 +61,7 @@ impl WebPreviewManager {
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
             tab_owners: Arc::new(Mutex::new(owners)),
             next_gen: Arc::new(AtomicU64::new(1)),
+            last_recover_ms: Arc::new(AtomicU64::new(0)),
             ephemeral_tx,
         }
     }
@@ -317,19 +320,73 @@ impl WebPreviewManager {
             }
         }
 
+        let mgr = self.clone();
         let tabs = Arc::clone(&self.cdp_tabs);
         let ephemeral_tx = self.ephemeral_tx.clone();
         let sid = session_id.to_owned();
+        let oid = owner_id.to_owned();
         let tid = tab_id.to_owned();
 
         tokio::spawn(async move {
-            run_cdp_loop(ws_stream, ctrl_rx, ephemeral_tx, sid, tid.clone(), viewport).await;
-            let mut map = tabs.lock().await;
-            if map.get(&tid).is_some_and(|h| h.generation == generation) {
-                map.remove(&tid);
+            let exit =
+                run_cdp_loop(ws_stream, ctrl_rx, ephemeral_tx, sid, tid.clone(), viewport).await;
+            {
+                let mut map = tabs.lock().await;
+                if map.get(&tid).is_some_and(|h| h.generation == generation) {
+                    map.remove(&tid);
+                }
+            }
+            if matches!(exit, CdpLoopExit::CompositorFailed) {
+                mgr.recover_unhealthy_headless_browser(&oid).await;
             }
         });
         Ok(())
+    }
+
+    /// 检测到无界面托管 Chrome 渲染合成器卡死（如 macOS 休眠后 GPU 崩溃导致截屏永久 -32603）时自动优雅重启自愈。
+    async fn recover_unhealthy_headless_browser(&self, owner_id: &str) {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let prev = self.last_recover_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < BROWSER_RECOVER_COOLDOWN_MS {
+            return;
+        }
+        if self
+            .last_recover_ms
+            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
+        let mut guard = self.browser.lock().await;
+        let port = self.last_port.load(Ordering::Relaxed);
+        let closed = if let Some(mut managed) = guard.take() {
+            managed.shutdown().await;
+            true
+        } else if port > 0 {
+            close_headless_browser_gracefully(port, &self.data_dir).await
+        } else {
+            false
+        };
+        if !closed {
+            return;
+        }
+        tracing::warn!(
+            port,
+            owner_id,
+            "已优雅关闭卡死的无界面 Chrome，正在重新拉起新实例"
+        );
+        match launch_managed_browser(&self.data_dir).await {
+            Ok(launched) => {
+                self.last_port.store(launched.port, Ordering::Relaxed);
+                *guard = Some(launched);
+                drop(guard);
+                self.notify_targets_changed(owner_id, None);
+            }
+            Err(err) => {
+                tracing::error!("自愈重启无界面 Chrome 失败: {err}");
+            }
+        }
     }
 
     /// 动态调整已附着 CDP 页面的逻辑视口与缩放比（无需重新附着，静态页同步重绘）。
