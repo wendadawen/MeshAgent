@@ -5,6 +5,15 @@ import { Icon } from "./Icon";
 import styles from "./ToolCard.module.css";
 
 const PREVIEW_CHARS = 2000;
+const PREVIEW_CMD_CHARS = 2000;
+/** 折叠顶栏单行摘要上限：避免超长单行命令（如 base64 上传脚本）触发 macOS WebKit ellipsis 布局溢出变空白。 */
+const HEAD_SUMMARY_CHARS = 240;
+
+function clipHeadSummary(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= HEAD_SUMMARY_CHARS) return flat;
+  return `${flat.slice(0, HEAD_SUMMARY_CHARS)}…`;
+}
 
 /** 各家驱动的工具名归一为五类展示。 */
 const KINDS: { match: RegExp; label: string; prompt: string }[] = [
@@ -46,11 +55,12 @@ export function ToolCard(props: {
 }) {
   const [open, setOpen] = useState(false);
   const [full, setFull] = useState(false);
+  const [fullCmd, setFullCmd] = useState(false);
   const kind = kindOf(props.name);
   const command = commandOf(props.input);
   const output = props.output ?? "";
   const commandFirst = command.split("\n", 1)[0] ?? "";
-  const headSummary =
+  const rawHeadSummary =
     commandFirst ||
     (props.ok === null
       ? "执行中…"
@@ -58,6 +68,9 @@ export function ToolCard(props: {
           .split("\n")
           .map((line) => line.trim())
           .find((line) => line.length > 0) ?? ""));
+  const headSummary = clipHeadSummary(rawHeadSummary);
+  const longCmd = command.length > PREVIEW_CMD_CHARS;
+  const shownCmd = longCmd && !fullCmd ? `${command.slice(0, PREVIEW_CMD_CHARS)}…` : command;
   const long = output.length > PREVIEW_CHARS;
   const shown = long && !full ? `${output.slice(0, PREVIEW_CHARS)}…` : output;
   const status =
@@ -83,8 +96,13 @@ export function ToolCard(props: {
           {command ? (
             <div className={styles.line}>
               <span className={styles.prompt}>{kind.prompt}</span>
-              {command}
+              {shownCmd}
             </div>
+          ) : null}
+          {longCmd ? (
+            <button type="button" className={styles.more} onClick={() => setFullCmd((v) => !v)}>
+              {fullCmd ? "收起命令" : `展开完整命令（共 ${command.length} 字）`}
+            </button>
           ) : null}
           <pre className={styles.out}>
             {props.ok === null ? "执行中…" : colorize(shown || "(无输出)")}
