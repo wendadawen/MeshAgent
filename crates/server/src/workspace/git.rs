@@ -34,11 +34,19 @@ const STRIPPED_GIT_ENV: &[&str] = &[
 #[derive(Debug, Default, Clone)]
 pub struct LocalGitOps {
     repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    data_dir: Option<PathBuf>,
 }
 
 impl LocalGitOps {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self {
+            repo_locks: Arc::new(Mutex::new(HashMap::new())),
+            data_dir: Some(data_dir),
+        }
     }
 
     async fn lock_repo(&self, repo_root: &Path) -> Arc<Mutex<()>> {
@@ -325,6 +333,7 @@ impl GitOps for LocalGitOps {
                 "commit.gpgsign=false",
                 "merge",
                 "--no-edit",
+                "--no-verify",
                 "--",
                 branch,
             ],
@@ -369,7 +378,8 @@ impl GitOps for LocalGitOps {
         branch: Option<&str>,
         search: Option<&str>,
     ) -> Result<GitGraphData, WorkspaceError> {
-        git_graph::load_git_graph(dir, limit, branch, search).await
+        let data_dir = self.data_dir.as_deref().unwrap_or(Path::new(""));
+        git_graph::load_git_graph(dir, data_dir, limit, branch, search).await
     }
 
     async fn git_diff(
@@ -378,7 +388,8 @@ impl GitOps for LocalGitOps {
         path: Option<&str>,
         staged: bool,
     ) -> Result<(String, bool), WorkspaceError> {
-        git_graph::load_git_diff(dir, path, staged).await
+        let data_dir = self.data_dir.as_deref().unwrap_or(Path::new(""));
+        git_graph::load_git_diff(dir, data_dir, path, staged).await
     }
 
     async fn git_commit_detail(
@@ -386,7 +397,8 @@ impl GitOps for LocalGitOps {
         dir: &Path,
         sha: &str,
     ) -> Result<GitCommitDetail, WorkspaceError> {
-        git_graph::load_git_commit_detail(dir, sha).await
+        let data_dir = self.data_dir.as_deref().unwrap_or(Path::new(""));
+        git_graph::load_git_commit_detail(dir, data_dir, sha).await
     }
 }
 
@@ -530,6 +542,22 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
+        ])
         .arg("-C")
         .arg(dir)
         .args(args)

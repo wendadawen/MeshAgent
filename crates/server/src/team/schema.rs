@@ -1,6 +1,6 @@
 //! 内置总控 MCP 工具名称白名单与 JSON Schema 定义。
 
-use mesh_protocol::Session;
+use mesh_protocol::{PermissionMode, Session};
 use serde_json::{Value, json};
 
 use crate::team::TEAM_MCP_NAME;
@@ -21,8 +21,10 @@ pub(super) const TEAM_TOOL_NAMES: &[&str] = &[
 
 /// 精确判定一个待审批工具名是否属于当前会话已挂载的内置总控 MCP 工具。
 ///
-/// 仅当「顶层会话 && 编组非空 && 精确匹配内置 10 个工具名或其标准 MCP 前缀」时放行，
-/// 彻底封死外部 MCP 借子串伪造工具名绕过 `Ask` 审批的漏洞。
+/// 仅当「顶层会话 && 编组非空 && 精确匹配内置工具白名单」时放行；
+/// 当父会话处于 `Ask` 模式时，严禁免审放行具有裁决或破坏性 Git 操作的工具
+/// （`mesh_team_decide_request` / `mesh_team_worktree_merge` / `mesh_team_worktree_discard`），
+/// 彻底封死低权限 `Write` Link 通过 `Ask` 父会话绕过审批提权。
 pub(super) fn is_builtin_team_tool(session: &Session, raw_tool_name: &str) -> bool {
     if session.parent_id.is_some() || session.roster.is_empty() {
         return false;
@@ -37,14 +39,34 @@ pub(super) fn is_builtin_team_tool(session: &Session, raw_tool_name: &str) -> bo
         .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}/")))
         .or_else(|| trimmed.strip_prefix(&format!("{TEAM_MCP_NAME}.")))
         .unwrap_or(trimmed);
-    TEAM_TOOL_NAMES.contains(&candidate)
+    if !TEAM_TOOL_NAMES.contains(&candidate) {
+        return false;
+    }
+    if session.permission != PermissionMode::Auto
+        && matches!(
+            candidate,
+            "mesh_team_decide_request" | "mesh_team_worktree_merge" | "mesh_team_worktree_discard"
+        )
+    {
+        return false;
+    }
+    true
 }
 
-/// 合规 MCP 工具注解（Codex 在 `approvalPolicy: never` 模式下要求工具携带非破坏性注解）。
+/// 只读 MCP 工具注解（仅用于纯查询类工具）。
 fn safe_annotations() -> Value {
     json!({
         "readOnlyHint": true,
         "destructiveHint": false,
+        "openWorldHint": false
+    })
+}
+
+/// 具有破坏性或审批裁决权的高敏 MCP 工具注解，防止客户端按 `readOnlyHint` 在 `Ask` 模式下自动跳过审批。
+fn destructive_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
     })
 }
@@ -141,7 +163,7 @@ pub(super) fn tool_definitions() -> Value {
                     "commit_message": { "type": "string" }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": destructive_annotations()
         },
         {
             "name": "mesh_team_worktree_discard",
@@ -153,7 +175,7 @@ pub(super) fn tool_definitions() -> Value {
                     "child_id": { "type": "string" }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": destructive_annotations()
         },
         {
             "name": "mesh_team_decide_request",
@@ -168,7 +190,7 @@ pub(super) fn tool_definitions() -> Value {
                     "answer": { "type": "string", "description": "当 action 为 answer 时填写的回答内容" }
                 }
             },
-            "annotations": safe_annotations()
+            "annotations": destructive_annotations()
         }
     ])
 }

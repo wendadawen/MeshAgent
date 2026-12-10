@@ -2,73 +2,93 @@
 //!
 //! 路径约定：
 //! - `GET /health`：健康检查（返回 HTTP 200）。
-//! - `WS  /hub?node_id=<id>[&token=<secret>]`：Hub 长连接控制通道，接收新连接通知。
-//! - `WS  /link?node_id=<id>`：Link 发起远端接入，等待 Hub 建桥后透明转发密文。
-//! - `WS  /bridge?conn_id=<id>[&token=<secret>]`：Hub 按通知建立单次桥接通道。
+//! - `WS  /hub?node_id=<id>`（`Authorization: Bearer <secret>`）：Hub 控制通道（16 KiB 单帧上限），
+//!   下行推送 `accept` 建桥通知，上行接收已认证 Hub 的 `unlock` 大帧放行指令。
+//! - `WS  /link?node_id=<id>`：Link 发起远端接入（拒绝浏览器 Origin，读限额 48 KiB 直到目标 Hub 鉴权后显式 `unlock`）。
+//! - `WS  /bridge?conn_id=<id>`（`Authorization: Bearer <secret>`）：Hub 按通知建立单次桥接通道。
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-/// 等待 Hub 建桥的超时时间。
+use crate::guard::{
+    IpConnPermit, IpGuard, LimitedStream, PRE_BRIDGE_READ_LIMIT, PrefixedStream,
+    RawHandshakePermit, UnauthLease, bearer_token, check_token, http_reply, parse_query,
+    read_request_line, require_param, resolve_client_ip,
+};
+use crate::pipe::{
+    MAX_WS_FRAME_BYTES, RELAY_WRITE_TIMEOUT, WsStream, close_quietly, forward_msg,
+    pipe_bidirectional,
+};
+
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(10);
-/// WebSocket HTTP 升级握手超时时间，防 Slowloris 占满文件描述符。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// accept 遇瞬时错误（如 EMFILE）时的退避等待时间。
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
-/// 控制通道保活心跳间隔。
 const PING_INTERVAL: Duration = Duration::from_secs(25);
-/// 中继单次写帧超时，防止半开 TCP 写满后永久卡死协程。
-const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-/// 已建桥连接最长静默空闲时长，避免僵尸双向转发常驻泄漏。
-const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-/// 中继单进程最大并发 TCP 连接数。
-const MAX_RELAY_CONNS: usize = 1024;
-/// 单个 Hub 控制通道待发通知队列上限。
+/// 三类并发槽彻底隔离：预握手（256）、未认证/已认证 `/link`（640）、已认证 `/hub` + `/bridge`（384）。
+const MAX_PRE_HANDSHAKE_CONNS: usize = 256;
+const MAX_LINK_CONNS: usize = 640;
+const MAX_HUB_BRIDGE_CONNS: usize = 384;
 const HUB_NOTICE_QUEUE: usize = 64;
-/// 全局与单 Hub 待配对桥接槽位上限，防止未认证 `/link` 放大打爆受害 Hub。
 const MAX_PENDING_GLOBAL: usize = 256;
 const MAX_PENDING_PER_HUB: usize = 32;
-/// 中继单帧上限（覆盖 32 MiB 明文与 Noise 分片开销）。
+/// 单消息上限（36 MiB），单帧上限硬锁 64 KiB（防 14 字节帧头触发 36 MiB 堆分配）。
 const MAX_WS_MESSAGE_BYTES: usize = 36 * 1024 * 1024;
+const CONTROL_WS_MESSAGE_BYTES: usize = 16 * 1024;
 
 fn relay_ws_config() -> WebSocketConfig {
     let mut cfg = WebSocketConfig::default();
     cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
-    cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    cfg.max_write_buffer_size = MAX_WS_MESSAGE_BYTES;
     cfg
 }
 
-type WsStream = WebSocketStream<TcpStream>;
+fn control_ws_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(CONTROL_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(CONTROL_WS_MESSAGE_BYTES);
+    cfg.write_buffer_size = 16 * 1024;
+    cfg.max_write_buffer_size = 64 * 1024;
+    cfg
+}
 
 /// 中继运行配置。
 #[derive(Debug, Clone, Default)]
 pub struct RelayConfig {
-    /// 可选 Hub 注册口令；设置后 `/hub` 与 `/bridge` 必须携带相同 `token`。
+    /// 可选 Hub 注册口令；设置后 `/hub` 与 `/bridge` 必须经 `Authorization: Bearer` 校验。
     pub token: Option<String>,
+    /// 除本机回环外可信反向代理 IP 列表（仅对可信反代信任 `X-Forwarded-For` / `X-Real-IP`）。
+    pub trusted_proxies: Vec<IpAddr>,
 }
 
-/// 发往 Hub 控制通道的新连接通知。
 #[derive(Serialize)]
 struct AcceptNotice {
     #[serde(rename = "type")]
     kind: &'static str,
     conn_id: String,
+}
+
+#[derive(Deserialize)]
+struct HubCommand {
+    #[serde(rename = "type")]
+    kind: String,
+    conn_id: Option<String>,
 }
 
 struct HubEntry {
@@ -81,11 +101,22 @@ struct PendingBridge {
     tx: oneshot::Sender<(WsStream, OwnedSemaphorePermit)>,
 }
 
+struct ActiveLink {
+    node_id: String,
+    budget: Arc<AtomicUsize>,
+    unauth: UnauthLease,
+}
+
 struct RelayState {
     token: Option<String>,
+    trusted_proxies: Vec<IpAddr>,
     next_gen: AtomicU64,
     hubs: Mutex<HashMap<String, HubEntry>>,
     pending: Mutex<HashMap<String, PendingBridge>>,
+    active_links: Mutex<HashMap<String, ActiveLink>>,
+    link_slots: Arc<Semaphore>,
+    hub_slots: Arc<Semaphore>,
+    ip_guard: Arc<IpGuard>,
 }
 
 enum Route {
@@ -98,11 +129,16 @@ enum Route {
 pub async fn serve(listener: TcpListener, config: RelayConfig) -> std::io::Result<()> {
     let state = Arc::new(RelayState {
         token: config.token.filter(|t| !t.trim().is_empty()),
+        trusted_proxies: config.trusted_proxies,
         next_gen: AtomicU64::new(1),
         hubs: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
+        active_links: Mutex::new(HashMap::new()),
+        link_slots: Arc::new(Semaphore::new(MAX_LINK_CONNS)),
+        hub_slots: Arc::new(Semaphore::new(MAX_HUB_BRIDGE_CONNS)),
+        ip_guard: Arc::new(IpGuard::default()),
     });
-    let conns = Arc::new(Semaphore::new(MAX_RELAY_CONNS));
+    let pre_handshake_slots = Arc::new(Semaphore::new(MAX_PRE_HANDSHAKE_CONNS));
 
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -113,13 +149,24 @@ pub async fn serve(listener: TcpListener, config: RelayConfig) -> std::io::Resul
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&conns).try_acquire_owned() else {
-            warn!(peer = %peer, "中继并发连接数已达上限，拒绝新连接");
+        let raw_ip_permit = match state
+            .ip_guard
+            .try_enter_raw_handshake(peer.ip(), &state.trusted_proxies)
+        {
+            Ok(p) => p,
+            Err(_) => {
+                debug!(peer = %peer, "单 IP 预握手并发超限，拒绝新连接");
+                continue;
+            }
+        };
+        let Ok(handshake_permit) = Arc::clone(&pre_handshake_slots).try_acquire_owned() else {
+            warn!(peer = %peer, "中继预握手队列已满，拒绝新连接");
             continue;
         };
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Err(err) = handle_tcp(stream, state, permit).await {
+            if let Err(err) = handle_tcp(stream, peer, state, handshake_permit, raw_ip_permit).await
+            {
                 debug!(peer = %peer, error = %err, "中继连接结束");
             }
         });
@@ -128,82 +175,152 @@ pub async fn serve(listener: TcpListener, config: RelayConfig) -> std::io::Resul
 
 async fn handle_tcp(
     mut stream: TcpStream,
+    peer: SocketAddr,
     state: Arc<RelayState>,
-    permit: OwnedSemaphorePermit,
+    handshake_permit: OwnedSemaphorePermit,
+    raw_ip_permit: Option<RawHandshakePermit>,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
-    // 先窥视首行：普通 HTTP `GET /health` 直接返回 200 OK，避免进入 WS 升级头强校验报 400。
-    let mut head = [0u8; 64];
-    let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut head))
-        .await
-        .map_err(|_| "首包读取超时".to_owned())?
-        .map_err(|e| format!("读取请求首行失败: {e}"))?;
-    let head_str = std::str::from_utf8(&head[..peeked]).unwrap_or("");
-    if head_str.starts_with("GET /health ")
-        || head_str.starts_with("GET /health?")
-        || head_str.starts_with("HEAD /health ")
-    {
-        // 先读出已到达的请求字节，避免关闭 socket 时因接收缓冲非空触发 TCP RST。
-        let mut drain = [0u8; 1024];
-        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read(&mut drain)).await;
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let remain = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (prefix, line) = read_request_line(&mut stream, remain).await?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    if matches!(method, "GET" | "HEAD") && (target == "/health" || target.starts_with("/health?")) {
         let resp =
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
         let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(resp)).await;
         let _ = stream.shutdown().await;
         return Ok(());
     }
+    // 仅接受 origin-form 路径（以 `/` 开头），拦截 `GET http://host/hub` 绕过控制通道帧限额。
+    if !target.starts_with('/') {
+        let resp = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+        let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(resp)).await;
+        let _ = stream.shutdown().await;
+        return Err("拒绝非 origin-form 请求目标".to_owned());
+    }
+
+    let is_hub_route = target == "/hub" || target.starts_with("/hub?");
+    let ws_cfg = if is_hub_route {
+        control_ws_config()
+    } else {
+        relay_ws_config()
+    };
+    let init_budget = PRE_BRIDGE_READ_LIMIT.saturating_sub(prefix.len());
+    let (limited, read_budget) = LimitedStream::new(stream, init_budget);
+    let prefixed = PrefixedStream::new(prefix, limited);
 
     let mut chosen_route: Option<Route> = None;
-    let expected_token = state.token.clone();
+    let mut ip_permit: Option<IpConnPermit> = None;
+    let mut route_permit: Option<OwnedSemaphorePermit> = None;
+    let state_cb = Arc::clone(&state);
 
+    let remain = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
     let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
+        remain,
         tokio_tungstenite::accept_hdr_async_with_config(
-            stream,
+            prefixed,
             |req: &Request, resp: Response| {
                 let path = req.uri().path();
+                if is_hub_route != (path == "/hub") {
+                    return Err(http_reply(StatusCode::BAD_REQUEST, "route mismatch"));
+                }
                 let params = parse_query(req.uri().query().unwrap_or(""));
-                let header_token = bearer_token(req);
-                let provided = header_token.or_else(|| params.get("token").map(String::as_str));
+                let client_ip = resolve_client_ip(peer.ip(), req, &state_cb.trusted_proxies);
+                let provided = bearer_token(req);
 
                 match path {
                     "/hub" => {
-                        check_token(expected_token.as_deref(), provided)?;
+                        // 先检查暴力猜口令封禁再校验 RELAY_TOKEN，杜绝超限后仍可继续试探口令。
+                        if state_cb.token.is_some() && state_cb.ip_guard.is_auth_blocked(client_ip)
+                        {
+                            return Err(http_reply(StatusCode::TOO_MANY_REQUESTS, "rate limited"));
+                        }
+                        if let Err(err) = check_token(state_cb.token.as_deref(), provided) {
+                            state_cb.ip_guard.record_auth_fail(client_ip);
+                            return Err(err);
+                        }
                         let node_id = require_param(&params, "node_id")?;
+                        let slot = Arc::clone(&state_cb.hub_slots)
+                            .try_acquire_owned()
+                            .map_err(|_| http_reply(StatusCode::SERVICE_UNAVAILABLE, "hub busy"))?;
+                        route_permit = Some(slot);
                         chosen_route = Some(Route::Hub { node_id });
                         Ok(resp)
                     }
                     "/link" => {
+                        if req.headers().contains_key(ORIGIN) {
+                            return Err(http_reply(StatusCode::FORBIDDEN, "origin forbidden"));
+                        }
                         let node_id = require_param(&params, "node_id")?;
+                        let slot = Arc::clone(&state_cb.link_slots)
+                            .try_acquire_owned()
+                            .map_err(|_| {
+                                http_reply(StatusCode::SERVICE_UNAVAILABLE, "links busy")
+                            })?;
+                        let ip_p = state_cb
+                            .ip_guard
+                            .try_enter_link(client_ip)
+                            .map_err(|msg| http_reply(StatusCode::TOO_MANY_REQUESTS, msg))?;
+                        route_permit = Some(slot);
+                        ip_permit = Some(ip_p);
                         chosen_route = Some(Route::Link { node_id });
                         Ok(resp)
                     }
                     "/bridge" => {
-                        check_token(expected_token.as_deref(), provided)?;
+                        if state_cb.token.is_some() && state_cb.ip_guard.is_auth_blocked(client_ip)
+                        {
+                            return Err(http_reply(StatusCode::TOO_MANY_REQUESTS, "rate limited"));
+                        }
+                        if let Err(err) = check_token(state_cb.token.as_deref(), provided) {
+                            state_cb.ip_guard.record_auth_fail(client_ip);
+                            return Err(err);
+                        }
                         let conn_id = require_param(&params, "conn_id")?;
+                        let slot = Arc::clone(&state_cb.hub_slots)
+                            .try_acquire_owned()
+                            .map_err(|_| http_reply(StatusCode::SERVICE_UNAVAILABLE, "hub busy"))?;
+                        route_permit = Some(slot);
                         chosen_route = Some(Route::Bridge { conn_id });
                         Ok(resp)
                     }
                     _ => Err(http_reply(StatusCode::NOT_FOUND, "not found")),
                 }
             },
-            Some(relay_ws_config()),
+            Some(ws_cfg),
         ),
     )
     .await
     .map_err(|_| "WebSocket 握手超时".to_owned())?
     .map_err(|e| format!("WebSocket 握手失败: {e}"))?;
 
+    // 握手与路由归类完成，立即释放预握手槽位，避免已建链连接占用预握手并发配额。
+    drop(handshake_permit);
+    drop(raw_ip_permit);
+
+    let Some(permit) = route_permit else {
+        return Ok(());
+    };
     match chosen_route {
         Some(Route::Hub { node_id }) => {
+            read_budget.store(usize::MAX, Ordering::Release);
             let _permit = permit;
             handle_hub(ws, node_id, state).await
         }
         Some(Route::Link { node_id }) => {
+            let Some(ip_p) = ip_permit else {
+                return Ok(());
+            };
             let _permit = permit;
-            handle_link(ws, node_id, state).await
+            handle_link(ws, read_budget, ip_p, node_id, state).await
         }
-        Some(Route::Bridge { conn_id }) => handle_bridge(ws, conn_id, state, permit).await,
+        Some(Route::Bridge { conn_id }) => {
+            read_budget.store(usize::MAX, Ordering::Release);
+            handle_bridge(ws, conn_id, state, permit).await
+        }
         None => Ok(()),
     }
 }
@@ -213,6 +330,9 @@ async fn handle_hub(ws: WsStream, node_id: String, state: Arc<RelayState>) -> Re
     let generation = state.next_gen.fetch_add(1, Ordering::Relaxed);
     {
         let mut hubs = state.hubs.lock().await;
+        if hubs.contains_key(&node_id) {
+            warn!(node_id = %node_id, "同 node_id 新 Hub 控制连接接入，将替换旧连接");
+        }
         hubs.insert(node_id.clone(), HubEntry { generation, tx });
     }
     info!(node_id = %node_id, "Hub 已接入中继");
@@ -249,17 +369,37 @@ async fn handle_hub(ws: WsStream, node_id: String, state: Arc<RelayState>) -> Re
             }
             incoming = stream.next() => {
                 match incoming {
-                    Some(Ok(Message::Ping(payload))) => {
+                    Some(Ok(Message::Ping(_))) => {
                         awaiting_pong = false;
-                        if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(Message::Pong(payload)))
+                        if tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.flush())
                             .await
                             .is_err()
                         {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                    Some(Ok(Message::Pong(_))) => awaiting_pong = false,
+                    Some(Ok(Message::Text(ref t))) if t.len() <= CONTROL_WS_MESSAGE_BYTES => {
                         awaiting_pong = false;
+                        if let Ok(cmd) = serde_json::from_str::<HubCommand>(t)
+                            && cmd.kind == "unlock"
+                            && let Some(cid) = cmd.conn_id
+                        {
+                            let links = state.active_links.lock().await;
+                            if let Some(active) = links.get(&cid)
+                                && active.node_id == node_id
+                            {
+                                active.budget.store(usize::MAX, Ordering::Release);
+                                active.unauth.release();
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(ref b))) if b.len() <= CONTROL_WS_MESSAGE_BYTES => {
+                        awaiting_pong = false;
+                    }
+                    Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                        warn!(node_id = %node_id, "Hub 控制连接收到超限帧，断开");
+                        break;
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(Message::Frame(_))) => {}
@@ -281,6 +421,8 @@ async fn handle_hub(ws: WsStream, node_id: String, state: Arc<RelayState>) -> Re
 
 async fn handle_link(
     mut link_ws: WsStream,
+    link_budget: Arc<AtomicUsize>,
+    ip_permit: IpConnPermit,
     node_id: String,
     state: Arc<RelayState>,
 ) -> Result<(), String> {
@@ -289,29 +431,34 @@ async fn handle_link(
         hubs.get(&node_id).map(|e| e.tx.clone())
     };
     let Some(hub_tx) = hub_tx else {
-        let _ = link_ws.close(None).await;
+        close_quietly(&mut link_ws).await;
         return Err(format!("目标 Hub 未在线: {node_id}"));
     };
 
     let conn_id = Uuid::new_v4().to_string();
-    let (tx, rx) = oneshot::channel::<(WsStream, OwnedSemaphorePermit)>();
-    {
+    let (tx, mut rx) = oneshot::channel::<(WsStream, OwnedSemaphorePermit)>();
+    let queued = {
         let mut pending = state.pending.lock().await;
         let hub_pending = pending
             .values()
             .filter(|entry| entry.node_id == node_id)
             .count();
         if pending.len() >= MAX_PENDING_GLOBAL || hub_pending >= MAX_PENDING_PER_HUB {
-            let _ = link_ws.close(None).await;
-            return Err(format!("待建桥队列已满: {node_id}"));
+            false
+        } else {
+            pending.insert(
+                conn_id.clone(),
+                PendingBridge {
+                    node_id: node_id.clone(),
+                    tx,
+                },
+            );
+            true
         }
-        pending.insert(
-            conn_id.clone(),
-            PendingBridge {
-                node_id: node_id.clone(),
-                tx,
-            },
-        );
+    };
+    if !queued {
+        close_quietly(&mut link_ws).await;
+        return Err(format!("待建桥队列已满: {node_id}"));
     }
 
     let notice = serde_json::to_string(&AcceptNotice {
@@ -320,23 +467,65 @@ async fn handle_link(
     })
     .map_err(|e| format!("序列化通知失败: {e}"))?;
 
+    // 在发出 AcceptNotice 前即登记 active_links，彻底消除早到的 unlock 通知被丢弃的竞态窗口。
+    state.active_links.lock().await.insert(
+        conn_id.clone(),
+        ActiveLink {
+            node_id: node_id.clone(),
+            budget: link_budget,
+            unauth: ip_permit.unauth_lease(),
+        },
+    );
+
     if hub_tx.try_send(notice).is_err() {
         state.pending.lock().await.remove(&conn_id);
-        let _ = link_ws.close(None).await;
+        state.active_links.lock().await.remove(&conn_id);
+        close_quietly(&mut link_ws).await;
         return Err(format!("Hub 控制通道拥塞或已关闭: {node_id}"));
     }
 
-    let (hub_ws, _bridge_permit) = match tokio::time::timeout(BRIDGE_TIMEOUT, rx).await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(_)) | Err(_) => {
+    let (hub_ws, _bridge_permit) = {
+        let deadline = tokio::time::sleep(BRIDGE_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut buffered_early = Vec::<Message>::new();
+        let bridged = loop {
+            tokio::select! {
+                res = &mut rx => break res.ok(),
+                _ = &mut deadline => break None,
+                early = link_ws.next() => {
+                    match early {
+                        Some(Ok(msg @ (Message::Binary(_) | Message::Text(_))))
+                            if buffered_early.len() < 4 =>
+                        {
+                            buffered_early.push(msg);
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                        _ => break None,
+                    }
+                }
+            }
+        };
+        let Some((mut hub_ws, bp)) = bridged else {
             state.pending.lock().await.remove(&conn_id);
-            let _ = link_ws.close(None).await;
-            return Err(format!("等待 Hub 建桥超时: {conn_id}"));
+            state.active_links.lock().await.remove(&conn_id);
+            close_quietly(&mut link_ws).await;
+            return Err(format!("等待 Hub 建桥超时或 Link 提前断开: {conn_id}"));
+        };
+        for msg in buffered_early {
+            if forward_msg(&mut hub_ws, msg).await.is_err() {
+                state.active_links.lock().await.remove(&conn_id);
+                close_quietly(&mut link_ws).await;
+                close_quietly(&mut hub_ws).await;
+                return Err(format!("转发早期帧失败: {conn_id}"));
+            }
         }
+        (hub_ws, bp)
     };
 
     debug!(node_id = %node_id, conn_id = %conn_id, "中继桥接已建立");
     pipe_bidirectional(link_ws, hub_ws).await;
+    state.active_links.lock().await.remove(&conn_id);
+    drop(ip_permit);
     Ok(())
 }
 
@@ -358,224 +547,6 @@ async fn handle_bridge(
     }
 }
 
-async fn pipe_bidirectional(a: WsStream, b: WsStream) {
-    let (mut a_tx, mut a_rx) = a.split();
-    let (mut b_tx, mut b_rx) = b.split();
-
-    loop {
-        tokio::select! {
-            item = a_rx.next() => match item {
-                Some(Ok(msg)) => {
-                    if forward_msg(&mut b_tx, msg).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            },
-            item = b_rx.next() => match item {
-                Some(Ok(msg)) => {
-                    if forward_msg(&mut a_tx, msg).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            },
-            _ = tokio::time::sleep(BRIDGE_IDLE_TIMEOUT) => {
-                debug!("中继桥接空闲超时，已自动关闭");
-                break;
-            }
-        }
-    }
-    let _ = tokio::time::timeout(Duration::from_secs(2), b_tx.close()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), a_tx.close()).await;
-}
-
-async fn forward_msg<S, E>(sink: &mut S, msg: Message) -> Result<(), ()>
-where
-    S: SinkExt<Message, Error = E> + Unpin,
-{
-    match msg {
-        Message::Binary(_) | Message::Text(_) | Message::Ping(_) | Message::Pong(_) => {
-            match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sink.send(msg)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) | Err(_) => Err(()),
-            }
-        }
-        Message::Close(_) => Err(()),
-        Message::Frame(_) => Ok(()),
-    }
-}
-
-fn bearer_token(req: &Request) -> Option<&str> {
-    req.headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|v| !v.is_empty())
-}
-
-fn check_token(expected: Option<&str>, actual: Option<&str>) -> Result<(), ErrorResponse> {
-    if let Some(secret) = expected
-        && !actual.is_some_and(|candidate| ct_eq(candidate, secret))
-    {
-        return Err(http_reply(StatusCode::UNAUTHORIZED, "unauthorized"));
-    }
-    Ok(())
-}
-
-fn ct_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-fn require_param(params: &HashMap<String, String>, key: &str) -> Result<String, ErrorResponse> {
-    match params.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
-        Some(val) if val.len() <= 128 => Ok(val.to_string()),
-        _ => Err(http_reply(StatusCode::BAD_REQUEST, "invalid query param")),
-    }
-}
-
-fn parse_query(query: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_string(), percent_decode(v));
-        }
-    }
-    map
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn http_reply(status: StatusCode, body: &str) -> ErrorResponse {
-    let mut resp = ErrorResponse::new(Some(body.to_string()));
-    *resp.status_mut() = status;
-    resp
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio_tungstenite::connect_async;
-
-    #[tokio::test]
-    async fn relay_bridges_binary_frames_between_hub_and_link() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let _ = serve(
-                listener,
-                RelayConfig {
-                    token: Some("secret123".to_string()),
-                },
-            )
-            .await;
-        });
-
-        let (mut hub_ctrl, _) =
-            connect_async(format!("ws://{addr}/hub?node_id=hub-1&token=secret123"))
-                .await
-                .expect("hub connect");
-
-        let link_task = tokio::spawn(async move {
-            // 等待 Hub 控制连接在服务端完成注册后建立链路（无需固定 sleep）
-            let mut link_ws = loop {
-                match connect_async(format!("ws://{addr}/link?node_id=hub-1")).await {
-                    Ok((mut ws, _)) => {
-                        if ws
-                            .send(Message::Binary(b"hello-from-link".to_vec().into()))
-                            .await
-                            .is_ok()
-                        {
-                            break ws;
-                        }
-                    }
-                    Err(_) => tokio::task::yield_now().await,
-                }
-            };
-            let reply = link_ws.next().await.expect("reply").expect("ok");
-            assert_eq!(reply, Message::Binary(b"hello-from-hub".to_vec().into()));
-        });
-
-        // Hub 收到建桥通知（忽略心跳帧）后建立 /bridge 并完成双向通信
-        let text = loop {
-            match hub_ctrl.next().await.expect("notice").expect("ok") {
-                Message::Text(t) => break t,
-                Message::Ping(_) | Message::Pong(_) => continue,
-                other => panic!("收到意外控制帧: {other:?}"),
-            }
-        };
-        let parsed: serde_json::Value = serde_json::from_str(&text).expect("json");
-        let conn_id = parsed["conn_id"].as_str().expect("conn_id");
-
-        let (mut bridge_ws, _) = connect_async(format!(
-            "ws://{addr}/bridge?conn_id={conn_id}&token=secret123"
-        ))
-        .await
-        .expect("bridge connect");
-        let from_link = bridge_ws.next().await.expect("msg").expect("ok");
-        assert_eq!(
-            from_link,
-            Message::Binary(b"hello-from-link".to_vec().into())
-        );
-        bridge_ws
-            .send(Message::Binary(b"hello-from-hub".to_vec().into()))
-            .await
-            .expect("hub send");
-
-        link_task.await.expect("link join");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn health_endpoint_replies_http_200_ok() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(serve(listener, RelayConfig::default()));
-
-        let mut sock = TcpStream::connect(addr).await.expect("connect");
-        sock.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .expect("write");
-        let mut resp = Vec::new();
-        sock.read_to_end(&mut resp).await.expect("read");
-        let text = String::from_utf8_lossy(&resp);
-        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(text.ends_with("\r\n\r\nok"));
-        server.abort();
-    }
-}
+#[path = "relay_tests.rs"]
+mod tests;

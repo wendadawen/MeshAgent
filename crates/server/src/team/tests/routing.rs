@@ -21,7 +21,7 @@ async fn ask_approval_question_escalation_guard_and_watchdog() -> Result<(), Str
             context_tier: None,
             cwd: Some(repo_dir.to_string_lossy().into_owned()),
             title: Some("审批与看门狗".into()),
-            permission: Some(PermissionMode::Ask),
+            permission: Some(PermissionMode::Auto),
             roster: Some(mock_roster(4, Some(PermissionMode::Ask), 1)),
         })
         .await
@@ -111,6 +111,64 @@ async fn ask_approval_question_escalation_guard_and_watchdog() -> Result<(), Str
             )
     })
     .await?;
+
+    // 1.5 Ask 模式父会话严禁批准子会话工具审批，子会话审批必须立即上报给人处理。
+    let ask_parent = sessions
+        .create_session(CreateSessionParams {
+            provider: ProviderKind::Mock,
+            model: Some("mock-fast".into()),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: Some(repo_dir.to_string_lossy().into_owned()),
+            title: Some("Ask 父会话安全边界".into()),
+            permission: Some(PermissionMode::Ask),
+            roster: Some(mock_roster(2, Some(PermissionMode::Ask), 1)),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let ask_child_res: serde_json::Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &ask_parent.id,
+                "mesh_team_spawn_child",
+                &json!({ "row_id": "worker", "title": "Ask子", "task": "[need_approval] check" }),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    let ask_child = ask_child_res["child_id"].as_str().unwrap_or("").to_owned();
+    let ask_esc = wait_ev(&mut rx, |e| {
+        e.session_id.as_deref() == Some(ask_child.as_str())
+            && matches!(
+                &e.event,
+                Event::RequestEscalated {
+                    is_question: false,
+                    ..
+                }
+            )
+    })
+    .await?;
+    let ask_req_id = match ask_esc.event {
+        Event::RequestEscalated { request_id, .. } => request_id,
+        _ => return Err("预期 Ask 父会话子审批立即升级".into()),
+    };
+    assert!(
+        coord
+            .call_tool(
+                &ask_parent.id,
+                "mesh_team_decide_request",
+                &json!({ "child_id": ask_child, "request_id": ask_req_id, "action": "allow" }),
+            )
+            .await
+            .is_err(),
+        "Ask 模式父会话必须被禁止执行 allow"
+    );
+    sessions
+        .respond_approval(&ask_child, &ask_req_id, ApprovalDecision::Deny)
+        .await
+        .map_err(|e| e.to_string())?;
 
     // 2. 子会话提问：父会话直接 answer 成功并标记 ParentSession。
     let r2: serde_json::Value = serde_json::from_str(

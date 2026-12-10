@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{TempDir, server_config, wait_connected};
 use mesh_connector::{ConnectionState, ConnectionVia, ConnectorError, HubConnector, HubPool};
-use mesh_protocol::{Command, ErrorCode, LinkLevel, PairingPayload, Reply};
+use mesh_protocol::{Command, ErrorCode, LinkLevel, PairingPayload, ProviderKind, Reply};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::start_server;
 use mesh_transport::{MeshTransport, NoiseKeypair, Transport};
@@ -29,6 +29,7 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
             relay_listener,
             RelayConfig {
                 token: Some("relay-secret".into()),
+                trusted_proxies: Vec::new(),
             },
         )
         .await;
@@ -74,7 +75,11 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
         )
         .await
         .map_err(|e| format!("设置中继地址失败: {e}"))?;
-    assert!(matches!(reply, Reply::HubSettings(ref s) if s.relay_url.is_some()));
+    assert!(matches!(
+        reply,
+        Reply::HubSettings(ref s)
+            if s.relay_url.as_deref() == Some(format!("ws://{relay_addr}").as_str())
+    ));
 
     let Reply::PairingCode {
         code: mobile_code, ..
@@ -144,6 +149,46 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
         return Err("CurrentLink 返回类型不符".into());
     };
     assert_eq!(mobile_info.level, LinkLevel::Write);
+
+    // 4.5 验证经 WSS 中继双向传输 > 64 KiB 大帧（覆盖 /hub 显式 unlock 放行与 RFC 6455 64 KiB 分片重组）
+    let work_dir = TempDir::create()?;
+    let Reply::Session(session) = mobile_pool
+        .send_command(
+            &hub_node_id,
+            Command::CreateSession {
+                provider: ProviderKind::Mock,
+                model: None,
+                effort: None,
+                fast: false,
+                thinking: false,
+                context_tier: None,
+                cwd: Some(work_dir.path().display().to_string()),
+                title: Some("relay-large-frame".into()),
+                permission: None,
+                roster: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .map_err(|e| format!("经中继创建会话失败: {e}"))?
+    else {
+        return Err("经中继创建会话返回类型不符".into());
+    };
+    let large_text = "R".repeat(96 * 1024);
+    let large_reply = mobile_pool
+        .send_command(
+            &hub_node_id,
+            Command::SendMessage {
+                session_id: session.id.clone(),
+                text: large_text,
+                images: Vec::new(),
+                steer: false,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .map_err(|e| format!("经中继发送 96 KiB 大帧失败: {e}"))?;
+    assert!(matches!(large_reply, Reply::MessageAccepted { .. }));
 
     // 5. 公钥钉扎防中间人校验：伪造期望公钥时连接必须被拒绝
     let fake_key = NoiseKeypair::generate()

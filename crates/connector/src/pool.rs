@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{Command, PairingPayload, Reply};
-use mesh_transport::{MeshTransport, Transport, decode_public_key, lan_url};
+use mesh_transport::{
+    MeshTransport, Transport, decode_public_key, lan_url, sanitize_relay_url_for_pairing,
+    validate_relay_url,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -86,11 +89,22 @@ impl HubPool {
         decode_public_key(&pub_key).map_err(|err| {
             ConnectorError::InvalidPairingCode(format!("配对码中的 Hub 公钥无效: {err}"))
         })?;
+        let sanitized_relay = match payload
+            .relay_url
+            .as_deref()
+            .map(sanitize_relay_url_for_pairing)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => Some(validate_relay_url(&url).map_err(|err| {
+                ConnectorError::InvalidPairingCode(format!("配对码中的中继地址无效: {err}"))
+            })?),
+            None => None,
+        };
         let mut hub = HubConfig {
             hub_id: payload.node_id,
             name: payload.name,
             lan_urls: payload.lan_addrs.iter().map(|addr| lan_url(addr)).collect(),
-            relay_url: payload.relay_url,
+            relay_url: sanitized_relay,
             hub_pub_key: Some(pub_key),
             token: None,
             lan_first: true,

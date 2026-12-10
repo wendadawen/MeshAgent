@@ -36,6 +36,11 @@ impl FileHubStore {
 
 impl HubStore for FileHubStore {
     fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
+        #[cfg(unix)]
+        if self.path.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
         match std::fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(store_err),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -80,7 +85,8 @@ fn write_private(path: &Path, hubs: &[HubConfig]) -> Result<(), ConnectorError> 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(store_err)?;
         }
     }
     let bytes = serde_json::to_vec_pretty(hubs).map_err(store_err)?;

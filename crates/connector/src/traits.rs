@@ -4,6 +4,8 @@
 
 use std::sync::Mutex;
 
+use std::fmt;
+
 use async_trait::async_trait;
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply, ServerInfo};
 use serde::{Deserialize, Serialize};
@@ -61,7 +63,7 @@ pub enum ConnectionVia {
 }
 
 /// 单台 Hub 的连接配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubConfig {
     pub hub_id: String,
     pub name: String,
@@ -80,6 +82,21 @@ pub struct HubConfig {
     /// 局域网不可达时允许回退到 WSS 中继（默认开启）。
     #[serde(default = "default_true")]
     pub use_relay: bool,
+}
+
+impl fmt::Debug for HubConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubConfig")
+            .field("hub_id", &self.hub_id)
+            .field("name", &self.name)
+            .field("lan_urls", &self.lan_urls)
+            .field("relay_url", &self.relay_url)
+            .field("hub_pub_key", &self.hub_pub_key)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("lan_first", &self.lan_first)
+            .field("use_relay", &self.use_relay)
+            .finish()
+    }
 }
 
 /// 面向前端与原生壳的脱敏 Hub 视图（绝不暴露 `token` 与内部私钥）。

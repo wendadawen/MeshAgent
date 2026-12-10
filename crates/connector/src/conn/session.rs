@@ -298,6 +298,10 @@ impl ConnMachine {
                             });
                         }
                         ServerFrame::Rejected { error } => {
+                            // 瞬态传输/限流类拒绝走指数退避重连，绝不永久终止自动重连。
+                            if matches!(error.code, ErrorCode::Transport | ErrorCode::Timeout) {
+                                return Err(SessionEnd::Lost(error.detail));
+                            }
                             return Err(SessionEnd::Rejected(error));
                         }
                         _ => return Err(SessionEnd::Lost("握手响应无效".into())),
@@ -548,17 +552,15 @@ fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<(), Se
 
 pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Endpoint)> {
     let pub_key = cfg.hub_pub_key.clone();
-    let lan: Vec<(ConnectionVia, Endpoint)> = cfg
+    let lan: Vec<_> = cfg
         .lan_urls
         .iter()
         .map(|url| {
-            (
-                ConnectionVia::Lan,
-                Endpoint::LanWs {
-                    url: url.clone(),
-                    expected_pub_key: pub_key.clone(),
-                },
-            )
+            let ep = Endpoint::LanWs {
+                url: url.clone(),
+                expected_pub_key: pub_key.clone(),
+            };
+            (ConnectionVia::Lan, ep)
         })
         .collect();
     let relay = cfg
@@ -568,14 +570,12 @@ pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Endpoint)>
         .map(str::trim)
         .filter(|u| !u.is_empty())
         .map(|relay_url| {
-            (
-                ConnectionVia::Relay,
-                Endpoint::WssRelay {
-                    relay_url: relay_url.to_string(),
-                    node_id: cfg.hub_id.clone(),
-                    expected_pub_key: pub_key,
-                },
-            )
+            let ep = Endpoint::WssRelay {
+                relay_url: relay_url.to_string(),
+                node_id: cfg.hub_id.clone(),
+                expected_pub_key: pub_key,
+            };
+            (ConnectionVia::Relay, ep)
         });
     let mut list = Vec::with_capacity(lan.len() + usize::from(relay.is_some()));
     if cfg.lan_first {

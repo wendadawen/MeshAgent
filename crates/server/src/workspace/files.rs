@@ -7,6 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use mesh_protocol::{DirEntryInfo, FileContent, FileEntry, FileSearchMatch};
 
+use crate::workspace::external_files;
 use crate::workspace::traits::{DirListing, FileSystem, WorkspaceError};
 
 const MAX_CODE_READ_BYTES: usize = 1024 * 1024;
@@ -31,11 +32,19 @@ const IGNORED_DIRS: &[&str] = &[
 
 /// 本机文件系统实现。
 #[derive(Debug, Default, Clone)]
-pub struct LocalFileSystem;
+pub struct LocalFileSystem {
+    data_dir: Option<PathBuf>,
+}
 
 impl LocalFileSystem {
     pub fn new() -> Self {
-        Self
+        Self { data_dir: None }
+    }
+
+    pub fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+        }
     }
 }
 
@@ -382,13 +391,21 @@ impl FileSystem for LocalFileSystem {
             return Ok(Vec::new());
         }
         let (canon_root, _) = resolve_jailed_path(root, None).await?;
-        tokio::task::spawn_blocking(move || search_blocking(&canon_root, &needle, search_content))
-            .await
-            .map_err(|err| WorkspaceError::Io(err.to_string()))
+        let data_dir = self.data_dir.clone().unwrap_or_default();
+        tokio::task::spawn_blocking(move || {
+            search_blocking(&canon_root, &data_dir, &needle, search_content)
+        })
+        .await
+        .map_err(|err| WorkspaceError::Io(err.to_string()))
     }
 }
 
-fn search_blocking(root: &Path, needle: &str, search_content: bool) -> Vec<FileSearchMatch> {
+fn search_blocking(
+    root: &Path,
+    data_dir: &Path,
+    needle: &str,
+    search_content: bool,
+) -> Vec<FileSearchMatch> {
     let mut matches = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
@@ -423,6 +440,10 @@ fn search_blocking(root: &Path, needle: &str, search_content: bool) -> Vec<FileS
                 continue;
             }
             if !meta.is_file() {
+                continue;
+            }
+            // 硬拦截敏感凭据/密钥文件，杜绝经工作区全文检索（WorkspaceSearchFiles）外泄 .env / *.key / auth.json 等。
+            if external_files::is_sensitive_path(&path, data_dir) {
                 continue;
             }
             visited += 1;
@@ -493,6 +514,12 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         tokio::fs::write(root.join("node_modules/pkg/a.js"), "hello_mesh")
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join(".env"), "API_KEY=hello_mesh_secret")
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("server.key"), "hello_mesh_private_key")
             .await
             .map_err(|e| e.to_string())?;
 

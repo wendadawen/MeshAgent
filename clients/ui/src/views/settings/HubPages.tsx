@@ -417,7 +417,7 @@ export function NetworkPage() {
           <>
             <Row
               label="中继地址"
-              hint="填写自建 WSS 中继地址（支持 ?token=口令），留空保存则关闭远程中继。"
+              hint="填写自建 WSS 中继地址（支持 ?token=口令；保存后口令只写不回显），留空保存则关闭远程中继。"
             >
               <Value tone={relayUrl ? undefined : "off"}>{relayUrl ? "已启用" : "未配置"}</Value>
             </Row>

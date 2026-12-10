@@ -2381,6 +2381,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures-util",
+ "rustls",
  "serde",
  "serde_json",
  "snow",
@@ -2388,6 +2389,8 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "webpki-roots 0.26.11",
+ "zeroize",
 ]
 
 [[package]]

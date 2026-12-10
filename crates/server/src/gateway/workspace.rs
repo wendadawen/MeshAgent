@@ -76,7 +76,7 @@ pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str
 }
 
 /// 分发全部工作区指令。
-pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
+pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command) -> RpcResult {
     match command {
         Command::WorkspaceListFiles { session_id, path } => {
             let root = match session_root_dir(state, &session_id, false).await {
@@ -89,7 +89,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WorkspaceReadFile { session_id, path } => {
-            read_workspace_file_scoped(state, &session_id, &path).await
+            read_workspace_file_scoped(state, is_admin, &session_id, &path).await
         }
         Command::WorkspaceSearchFiles {
             session_id,
@@ -144,6 +144,18 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
+            if let Some(raw_p) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let rel = raw_p.trim_start_matches('/');
+                let data_dir = Path::new(&state.meta.data_dir);
+                let joined = root.join(rel);
+                let check = tokio::fs::canonicalize(&joined).await.unwrap_or(joined);
+                if external_files::is_sensitive_path(&check, data_dir) {
+                    return fail(ErrorPayload::new(
+                        ErrorCode::Forbidden,
+                        "禁止查看受保护的敏感凭据文件差异",
+                    ));
+                }
+            }
             match state.git.git_diff(&root, path.as_deref(), staged).await {
                 Ok((diff, truncated)) => ok(Reply::WorkspaceGitDiff { diff, truncated }),
                 Err(err) => fail(err),
@@ -400,31 +412,73 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
     }
 }
 
-/// 统一处理工作区文件与受控项目外文件只读预览（不分 Admin/Write）：
-/// 1. 相对路径严格限定在当前会话项目目录内；
-/// 2. 绝对/主目录路径：先过敏感凭据硬黑名单，再依次放行「项目内 / Agent 产物目录 / 本会话 Agent 提及过的文件」。
-async fn read_workspace_file_scoped(state: &AppState, session_id: &str, path: &str) -> RpcResult {
+/// 统一处理工作区文件与受控项目外文件只读预览：
+/// 1. 相对路径统一先去首尾空白再做规范化与越界/敏感凭据硬拦截（失败即拒，绝不放行）；
+/// 2. 绝对/主目录路径：先过敏感凭据硬黑名单，再依次放行「项目内 / Agent 产物目录 / 本会话提及文件（非管理员仅采信真实工具记录）」。
+async fn read_workspace_file_scoped(
+    state: &AppState,
+    is_admin: bool,
+    session_id: &str,
+    path: &str,
+) -> RpcResult {
     let root = match session_root_dir(state, session_id, false).await {
         Ok(dir) => dir,
         Err(err) => return fail(err),
     };
     let data_dir = Path::new(&state.meta.data_dir);
-    if !external_files::is_absolute_path_str(path) {
-        if let Ok(canon) = tokio::fs::canonicalize(root.join(path)).await
-            && external_files::is_sensitive_path(&canon, data_dir)
-        {
+    let trimmed = path.trim();
+    if !external_files::is_absolute_path_str(trimmed) {
+        let rel = trimmed.trim_start_matches('/');
+        if rel.is_empty() {
+            return fail(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                "文件路径不能为空",
+            ));
+        }
+        if Path::new(rel).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return fail(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                format!("禁止越界访问路径: {rel}"),
+            ));
+        }
+        let Ok(canon_root) = tokio::fs::canonicalize(&root).await else {
+            return fail(ErrorPayload::new(ErrorCode::NotFound, "工作目录不存在"));
+        };
+        let canon = match tokio::fs::canonicalize(canon_root.join(rel)).await {
+            Ok(p) => p,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return fail(ErrorPayload::new(ErrorCode::NotFound, rel));
+            }
+            Err(err) => {
+                return fail(ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()));
+            }
+        };
+        if !canon.starts_with(&canon_root) {
+            return fail(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                format!("路径超出项目根目录范围: {rel}"),
+            ));
+        }
+        if external_files::is_sensitive_path(&canon, data_dir) {
             return fail(ErrorPayload::new(
                 ErrorCode::Forbidden,
                 "禁止预览受保护的敏感凭据路径",
             ));
         }
-        return match state.fs.read_file(&root, path).await {
+        return match state.fs.read_file(&root, rel).await {
             Ok(file) => ok(Reply::WorkspaceFile(file)),
             Err(err) => fail(err),
         };
     }
 
-    let expanded = match external_files::expand_tilde_path(path) {
+    let expanded = match external_files::expand_tilde_path(trimmed) {
         Ok(p) => p,
         Err(err) => return fail(err),
     };
@@ -459,11 +513,14 @@ async fn read_workspace_file_scoped(state: &AppState, session_id: &str, path: &s
         };
     }
 
+    // 非管理员仅允许访问工作区内文件或受控 Agent 产物目录，严禁借免审工具/文本提及越狱读取宿主机任意文件。
     let allowed = if external_files::is_agent_artifact_path(&canon) {
         true
-    } else {
+    } else if is_admin {
         let texts = collect_agent_mentioned_texts(state, session_id).await;
-        external_files::is_path_mentioned_in_texts(&canon, path, &texts)
+        external_files::is_path_mentioned_in_texts(&canon, trimmed, &texts)
+    } else {
+        false
     };
     if !allowed {
         return fail(ErrorPayload::new(
@@ -477,7 +534,7 @@ async fn read_workspace_file_scoped(state: &AppState, session_id: &str, path: &s
     }
 }
 
-/// 仅提取本会话（及其父会话，若有）中由 Agent 产出的文本与工具记录，严禁采集用户输入防提权盲扫。
+/// 仅提取本会话（及其父会话，若有）中由 Agent 产出的文本与工具记录（仅供管理员预览提及路径，严禁采集用户输入）。
 async fn collect_agent_mentioned_texts(state: &AppState, session_id: &str) -> Vec<String> {
     let mut ids = vec![session_id.to_owned()];
     if let Ok(session) = state.sessions.get_session(session_id).await
@@ -534,58 +591,5 @@ async fn collect_agent_texts_from_store(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::{SqliteStore, Store};
-
-    #[tokio::test]
-    async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages()
-    -> Result<(), String> {
-        let store = SqliteStore::open_in_memory()
-            .await
-            .map_err(|e| e.to_string())?;
-        // 模拟低权限用户试图在提问里注入路径：绝不能进入放行集合
-        store
-            .append_event(
-                Some("s1"),
-                Event::UserMessage {
-                    text: "请帮我看 /Users/me/private/injected.txt".into(),
-                    images: Vec::new(),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        // 模拟 Agent 跨多段流式分片输出真实报告路径
-        store
-            .append_event(
-                Some("s1"),
-                Event::TextDelta {
-                    text: "分析完成，见 /Users/me/code/".into(),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        store
-            .append_event(
-                Some("s1"),
-                Event::TextDelta {
-                    text: "sglang/triage_report.md".into(),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let texts = collect_agent_texts_from_store(&store, &["s1".to_owned()]).await;
-        assert!(external_files::is_path_mentioned_in_texts(
-            Path::new("/Users/me/code/sglang/triage_report.md"),
-            "/Users/me/code/sglang/triage_report.md",
-            &texts
-        ));
-        assert!(!external_files::is_path_mentioned_in_texts(
-            Path::new("/Users/me/private/injected.txt"),
-            "/Users/me/private/injected.txt",
-            &texts
-        ));
-        Ok(())
-    }
-}
+#[path = "workspace_tests.rs"]
+mod tests;

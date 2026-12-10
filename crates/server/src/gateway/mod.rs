@@ -8,6 +8,7 @@ pub(crate) mod quotas;
 pub mod router;
 pub(crate) mod settings;
 pub mod stream;
+mod stream_sync;
 pub(crate) mod workspace;
 
 use std::collections::VecDeque;
@@ -106,7 +107,9 @@ pub(crate) struct AppState {
     pub listen_addr: String,
     /// 管理员 Link 发出「停止 Hub」时通知进程入口走优雅停机。
     pub stop_request: Arc<Notify>,
-    /// 未认证连接并发上限，防止未配对连接占满文件描述符。
+    /// 预握手读 Hello 并发上限（独立于未认证配对槽，防止配对占满锁死合法 Link 登录）。
+    pub pre_hello_conns: Arc<Semaphore>,
+    /// 未认证配对连接并发上限，防止未配对连接占满文件描述符。
     pub unauth_conns: Arc<Semaphore>,
     /// 服务停机广播信号，通知所有在途连接立刻结束并取消在途 RPC。
     pub shutdown_rx: watch::Receiver<bool>,
@@ -308,6 +311,7 @@ pub async fn serve(
         meta,
         listen_addr: listen_addr.clone(),
         stop_request: Arc::clone(&stop_request),
+        pre_hello_conns: Arc::new(Semaphore::new(64)),
         unauth_conns: Arc::new(Semaphore::new(16)),
         shutdown_rx: stop_rx.clone(),
         idempotency: IdempotencyCache::new(),

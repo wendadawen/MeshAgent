@@ -17,9 +17,12 @@ pub fn is_absolute_path_str(raw: &str) -> bool {
         && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
-/// 展开 `~/` 前缀为宿主机用户主目录。
+/// 展开 `~` / `~/` 前缀为宿主机用户主目录。
 pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, WorkspaceError> {
     let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home_dir();
+    }
     if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
@@ -66,12 +69,25 @@ const BLOCKED_HOME_DIRS: &[&str] = &[
     ".ssh",
     ".gnupg",
     ".aws",
+    ".azure",
     ".kube",
     ".docker",
+    ".cargo",
+    ".terraform.d",
+    ".codex",
+    ".claude",
+    ".gemini",
+    ".cursor",
     ".config/gh",
     ".config/gcloud",
+    "Documents",
+    "Desktop",
+    "Downloads",
     "Library/Keychains",
-    "Library/Application Support/Google/Chrome",
+    "Library/Messages",
+    "Library/Mail",
+    "Library/Cookies",
+    "Library/Application Support",
 ];
 
 const BLOCKED_HOME_FILES: &[&str] = &[
@@ -83,16 +99,19 @@ const BLOCKED_HOME_FILES: &[&str] = &[
     ".zsh_history",
     ".bashrc",
     ".zshrc",
+    ".profile",
+    ".bash_profile",
+    ".zprofile",
     ".claude.json",
     ".codex/config.toml",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
 ];
 
-/// 判断目标目录是否指向 Hub 数据目录或宿主机敏感凭据目录（禁止非管理员绑定为会话 cwd）。
-pub fn is_sensitive_dir(canon_dir: &Path, data_dir: &Path) -> bool {
+/// 判断目标目录是否位于 Hub 数据目录或宿主机敏感凭据目录内部（用于拦截 `ListDirs` 探测，允许浏览 `~` 本身以挑选项目目录）。
+pub fn is_inside_sensitive_dir(canon_dir: &Path, data_dir: &Path) -> bool {
     let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    if path_starts_with_safe(canon_dir, &canon_data)
-        || path_starts_with_safe(&canon_data, canon_dir)
-    {
+    if !data_dir.as_os_str().is_empty() && path_starts_with_safe(canon_dir, &canon_data) {
         return true;
     }
     if let Ok(home) = home_dir() {
@@ -104,38 +123,97 @@ pub fn is_sensitive_dir(canon_dir: &Path, data_dir: &Path) -> bool {
             }
         }
     }
-    path_starts_with_safe(canon_dir, Path::new("/etc"))
-        || path_starts_with_safe(canon_dir, Path::new("/private/etc"))
-}
-
-/// 硬安全黑名单：任何角色、无论相对路径还是绝对路径，绝不允许通过预览接口读取宿主机凭据/私钥/数据库。
-pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
-    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
-        if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
+    // 双向拦截系统配置目录（覆盖 macOS `/private` 挂载点与 Linux `/etc` / `/root`，不误伤 `/private/var/folders` 临时目录）。
+    for sys_dir in [
+        "/etc",
+        "/private/etc",
+        "/root",
+        "/var/root",
+        "/private/var/root",
+    ] {
+        let target = Path::new(sys_dir);
+        if path_starts_with_safe(canon_dir, target) || path_starts_with_safe(target, canon_dir) {
             return true;
         }
     }
-    if path_starts_with_safe(canon_path, &canon_data)
-        && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
+    false
+}
+
+/// 判断目标目录是否指向 Hub 数据目录或宿主机敏感凭据目录（禁止非管理员绑定为会话 cwd）。
+pub fn is_sensitive_dir(canon_dir: &Path, data_dir: &Path) -> bool {
+    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if !data_dir.as_os_str().is_empty()
+        && (path_starts_with_safe(canon_dir, &canon_data)
+            || path_starts_with_safe(&canon_data, canon_dir))
     {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".db")
-            || lower.ends_with(".db-wal")
-            || lower.ends_with(".db-shm")
-            || lower.ends_with(".key")
-            || lower == "server.json"
-            || lower == "pairing.code"
-            || lower == "server.log"
-            || lower.starts_with("server.log.")
-        {
+        return true;
+    }
+    if let Ok(home) = home_dir() {
+        let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
+        for blocked in BLOCKED_HOME_DIRS {
+            let target = canon_home.join(blocked);
+            // 双向拦截：既禁止直接绑定敏感目录或其子目录，也禁止绑定包含敏感目录的父目录（如 ~ 或 ~/.config）。
+            if path_starts_with_safe(canon_dir, &target)
+                || path_starts_with_safe(&target, canon_dir)
+            {
+                return true;
+            }
+        }
+    }
+    // 双向拦截系统配置目录（覆盖 macOS `/private` 挂载点与 Linux `/etc` / `/root`，不误伤 `/private/var/folders` 临时目录）。
+    for sys_dir in [
+        "/etc",
+        "/private/etc",
+        "/root",
+        "/var/root",
+        "/private/var/root",
+    ] {
+        let target = Path::new(sys_dir);
+        if path_starts_with_safe(canon_dir, target) || path_starts_with_safe(target, canon_dir) {
             return true;
+        }
+    }
+    false
+}
+
+/// 硬安全黑名单：任何角色、无论相对路径还是绝对路径，绝不允许通过预览/搜索接口读取宿主机凭据/私钥/数据库。
+pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
+    if !data_dir.as_os_str().is_empty() {
+        let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
+            if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
+                return true;
+            }
+        }
+        if path_starts_with_safe(canon_path, &canon_data)
+            && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
+        {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".db")
+                || lower.ends_with(".db-wal")
+                || lower.ends_with(".db-shm")
+                || lower.ends_with(".key")
+                || lower == "server.json"
+                || lower == "pairing.code"
+                || lower == "server.log"
+                || lower.starts_with("server.log.")
+            {
+                return true;
+            }
         }
     }
 
     if let Ok(home) = home_dir() {
         let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
-        for blocked in BLOCKED_HOME_DIRS.iter().chain(BLOCKED_HOME_FILES.iter()) {
+        // Agent 报告/计划白名单目录（如 ~/.gemini/antigravity-cli/brain、~/.claude/plans）豁免父目录黑名单，
+        // 但仍必须通过下方所有敏感文件名与私钥后缀校验（如 .env / *.key / auth.json）。
+        let in_artifact_dir = is_agent_artifact_path(canon_path);
+        for blocked in BLOCKED_HOME_DIRS {
+            if !in_artifact_dir && path_starts_with_safe(canon_path, &canon_home.join(blocked)) {
+                return true;
+            }
+        }
+        for blocked in BLOCKED_HOME_FILES {
             if path_starts_with_safe(canon_path, &canon_home.join(blocked)) {
                 return true;
             }

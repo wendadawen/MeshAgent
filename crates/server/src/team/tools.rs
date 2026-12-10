@@ -166,6 +166,11 @@ async fn handle_send_to_child(
     if child.archived {
         return Err("子会话已归档，无法续聊".into());
     }
+    if parent.permission != mesh_protocol::PermissionMode::Auto
+        && child.permission == mesh_protocol::PermissionMode::Auto
+    {
+        return Err("Ask 模式父会话无权向 Auto 模式子会话派发指令".into());
+    }
     let row = child
         .roster_row_id
         .as_deref()
@@ -332,6 +337,11 @@ async fn handle_worktree_merge(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
+    if parent.permission != mesh_protocol::PermissionMode::Auto {
+        return Err(
+            "Ask 模式父会话无权自动合并工作区分支，请由管理员在 Auto 模式或手动确认执行".into(),
+        );
+    }
     let (child, root, branch, wt_dir) = resolve_child_worktree(coord, parent, args).await?;
     if matches!(
         child.status,
@@ -374,6 +384,9 @@ async fn handle_worktree_discard(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
+    if parent.permission != mesh_protocol::PermissionMode::Auto {
+        return Err("Ask 模式父会话无权自动丢弃工作区分支，请由管理员确认执行".into());
+    }
     let (child, root, branch, wt_dir) = resolve_child_worktree(coord, parent, args).await?;
     if matches!(
         child.status,
@@ -405,6 +418,12 @@ async fn handle_decide_request(
     // 严格在校验与执行成功后再移除超时升级记录，避免一次参数错误杀掉 90 秒保底升级定时器。
     let reply = match action {
         "allow" => {
+            if parent.permission != mesh_protocol::PermissionMode::Auto {
+                return Err(
+                    "Ask 模式父会话无权批准子会话工具执行，请使用 action=\"escalate\" 上报给管理员"
+                        .into(),
+                );
+            }
             coord
                 .sessions
                 .respond_approval_as(

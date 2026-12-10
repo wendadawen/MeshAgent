@@ -3,11 +3,16 @@
 pub mod addrs;
 mod listener;
 
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use tokio_tungstenite::tungstenite::http::Uri;
 
 use crate::crypto::{NoiseKeypair, handshake_pinned_initiator, require_pinned_pub_key};
 use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
-use crate::ws::{WsChannel, ws_config};
+use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws, ws_config};
+use crate::wss::sanitize_relay_url_for_pairing;
 
 pub use addrs::detect_lan_addrs;
 use listener::LanListener;
@@ -17,11 +22,74 @@ pub fn lan_url(addr: &str) -> String {
     format!("ws://{addr}/ws")
 }
 
-/// 局域网 WebSocket 传输实现。
-#[derive(Debug, Default, Clone)]
+/// 校验局域网直连 WebSocket 地址：仅允许 `ws://<lan_ip>:<port>` 或 `/ws`，杜绝 SSRF、路径注入与凭据注入。
+fn validate_lan_ws_url(raw: &str) -> Result<String, TransportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('#') || trimmed.contains('?') {
+        return Err(TransportError::Connect("局域网连接地址包含非法参数".into()));
+    }
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|err| TransportError::Connect(format!("局域网连接地址格式非法: {err}")))?;
+    if uri.scheme_str() != Some("ws") {
+        return Err(TransportError::Connect(
+            "局域网直连地址仅允许 ws:// 协议".into(),
+        ));
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| TransportError::Connect("局域网连接地址缺少主机与端口".into()))?;
+    if authority.as_str().contains('@') {
+        return Err(TransportError::Connect(
+            "局域网连接地址不允许包含用户信息".into(),
+        ));
+    }
+    let sock: SocketAddr = authority
+        .as_str()
+        .parse()
+        .map_err(|_| TransportError::Connect("局域网连接地址必须使用合法 IP:端口".into()))?;
+    if sock.port() == 0 || matches!(sock, SocketAddr::V6(v6) if v6.scope_id() != 0) {
+        return Err(TransportError::Connect(
+            "局域网连接地址端口或 IPv6 作用域非法".into(),
+        ));
+    }
+    let ip = sock.ip();
+    let allowed = match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+                && (v4.is_loopback()
+                    || v4.is_private()
+                    || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                    || (v4.octets()[0] == 198 && (v4.octets()[1] == 18 || v4.octets()[1] == 19)))
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00)
+        }
+    };
+    if !allowed {
+        return Err(TransportError::Connect(
+            "局域网连接地址仅允许局域网私网或本机回环 IP".into(),
+        ));
+    }
+    let path = uri.path();
+    if !matches!(path, "" | "/" | "/ws") {
+        return Err(TransportError::Connect(
+            "局域网连接地址路径仅允许 /ws".into(),
+        ));
+    }
+    Ok(format!("ws://{sock}{path}"))
+}
+
+/// 局域网 WebSocket 传输实现（`Default` 默认为端到端加密模式，`new()` 仅供底层明文单测使用）。
+#[derive(Debug, Clone)]
 pub struct LanTransport {
     encrypted: bool,
-    keypair: Option<NoiseKeypair>,
+    keypair: Option<Arc<NoiseKeypair>>,
 }
 
 impl LanTransport {
@@ -37,8 +105,14 @@ impl LanTransport {
     pub fn encrypted(keypair: Option<NoiseKeypair>) -> Self {
         Self {
             encrypted: true,
-            keypair,
+            keypair: keypair.map(Arc::new),
         }
+    }
+}
+
+impl Default for LanTransport {
+    fn default() -> Self {
+        Self::encrypted(None)
     }
 }
 
@@ -54,18 +128,36 @@ impl Transport for LanTransport {
                 url,
                 expected_pub_key,
             } => {
+                let normalized = validate_lan_ws_url(url)?;
                 let pinned = if self.encrypted {
                     Some(require_pinned_pub_key(expected_pub_key.as_deref())?)
                 } else {
                     None
                 };
-                let (socket, _) =
-                    tokio_tungstenite::connect_async_with_config(url, Some(ws_config()), false)
-                        .await
-                        .map_err(|err| TransportError::Connect(format!("{url}: {err}")))?;
-                let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(socket, url.clone()));
+                let display = sanitize_relay_url_for_pairing(&normalized);
+                let init_limit = if self.encrypted {
+                    PRE_AUTH_READ_LIMIT
+                } else {
+                    usize::MAX
+                };
+                let (socket, budget) = connect_client_ws(
+                    normalized.as_str(),
+                    ws_config(),
+                    None,
+                    init_limit,
+                    false,
+                    &display,
+                )
+                .await?;
+                let raw: Box<dyn Channel> =
+                    Box::new(WsChannel::from_client(socket, display, budget));
                 match pinned {
-                    Some(key) => handshake_pinned_initiator(raw, self.keypair.as_ref(), key).await,
+                    Some(key) => {
+                        let ch =
+                            handshake_pinned_initiator(raw, self.keypair.as_deref(), key).await?;
+                        ch.unlock_large_frames();
+                        Ok(ch)
+                    }
                     None => Ok(raw),
                 }
             }
@@ -78,8 +170,8 @@ impl Transport for LanTransport {
     async fn listen(&self, bind_addr: &str) -> Result<Box<dyn Listener>, TransportError> {
         let kp = if self.encrypted {
             Some(match &self.keypair {
-                Some(kp) => kp.clone(),
-                None => NoiseKeypair::generate()?,
+                Some(kp) => Arc::clone(kp),
+                None => Arc::new(NoiseKeypair::generate()?),
             })
         } else {
             None
@@ -95,6 +187,27 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[test]
+    fn validate_lan_ws_url_blocks_ssrf_and_injection() {
+        assert!(validate_lan_ws_url("ws://127.0.0.1:39771/ws").is_ok());
+        assert!(validate_lan_ws_url("ws://192.168.1.10:39771/ws").is_ok());
+        assert!(validate_lan_ws_url("ws://[::1]:39771/ws").is_ok());
+        for bad in [
+            "ws://169.254.169.254:80/ws",
+            "ws://127.0.0.1:8080/internal?confirm=1",
+            "ws://user:pass@127.0.0.1:8080/ws",
+            "ws://8.8.8.8:80/ws",
+            "ws://example.com:80/ws",
+            "wss://127.0.0.1:39771/ws",
+            "ws://127.0.0.1:39771/other",
+        ] {
+            assert!(
+                validate_lan_ws_url(bad).is_err(),
+                "必须拒绝非法局域网地址: {bad}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn listen_connect_exchange_and_close() {
@@ -182,9 +295,62 @@ mod tests {
             .expect("connect");
 
         let payload = vec![42u8; 96 * 1024];
+        server.unlock_large_frames();
         client.send(payload.clone()).await.expect("send");
         let got = server.recv().await.expect("recv").expect("some");
         assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn encrypted_lan_blocks_oversized_frame_before_unlock_and_rejects_browser_origin() {
+        let hub_kp = NoiseKeypair::generate().expect("hub kp");
+        let hub_pub = hub_kp.public_base64();
+        let server_t = LanTransport::encrypted(Some(hub_kp));
+        let client_t = LanTransport::encrypted(None);
+
+        let listener = server_t.listen("127.0.0.1:0").await.expect("监听");
+        let addr = listener.local_addr();
+        let url = format!("ws://{addr}/ws");
+
+        // 1. 浏览器 Origin 头必须被 403 拒绝（阻断网页 CSWSH）
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = url.as_str().into_client_request().expect("req");
+        req.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::header::ORIGIN,
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_static("https://evil.example"),
+        );
+        let origin_res = tokio_tungstenite::connect_async(req).await;
+        assert!(
+            origin_res.is_err(),
+            "带浏览器 Origin 头的局域网 WS 必须被拒绝"
+        );
+
+        // 2. 未调用 unlock_large_frames() 前，超过 64 KiB 的大帧必须被底层读限额拦截
+        let ct = client_t.clone();
+        let u2 = url.clone();
+        let client_task = tokio::spawn(async move {
+            ct.connect(&Endpoint::LanWs {
+                url: u2,
+                expected_pub_key: Some(hub_pub),
+            })
+            .await
+            .expect("加密连接")
+        });
+        let server = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept");
+        let client = timeout(Duration::from_secs(3), client_task)
+            .await
+            .expect("join")
+            .expect("connect");
+
+        let oversized = vec![7u8; 96 * 1024];
+        let _ = client.send(oversized).await;
+        let recv_res = timeout(Duration::from_secs(3), server.recv())
+            .await
+            .expect("recv timeout");
+        assert!(recv_res.is_err(), "未解锁大帧前超过 64 KiB 必须拒绝");
     }
 
     #[tokio::test]

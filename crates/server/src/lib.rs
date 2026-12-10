@@ -130,8 +130,9 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     if !config.enable_mock_provider {
         seed_default_browser_mcp(store.as_ref(), &config.data_dir).await;
     }
-    let fs = Arc::new(LocalFileSystem::new());
-    let git: Arc<dyn workspace::GitOps> = Arc::new(LocalGitOps::new());
+    let fs = Arc::new(LocalFileSystem::with_data_dir(config.data_dir.clone()));
+    let git: Arc<dyn workspace::GitOps> =
+        Arc::new(LocalGitOps::with_data_dir(config.data_dir.clone()));
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(CursorDriver::new()));
     providers.register(Arc::new(CodexDriver::new()));

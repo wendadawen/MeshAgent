@@ -1,10 +1,12 @@
 //! 工作区只读 Git 视图查询：本地与远程分支、未提交文件与 diff、按分支/关键词筛选的拓扑提交图、单次提交详情。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile};
 
+use crate::workspace::external_files;
 use crate::workspace::git::run_git_stdout as run_git;
+use crate::workspace::git_diff_filter::{filter_sensitive_diff, is_repo_path_sensitive};
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
@@ -42,6 +44,7 @@ fn validate_rel_path(path: &str) -> Result<&str, WorkspaceError> {
     if trimmed.is_empty()
         || trimmed.starts_with('-')
         || trimmed.starts_with('/')
+        || trimmed.starts_with(':')
         || trimmed.contains("..")
         || trimmed.contains('\0')
     {
@@ -50,6 +53,16 @@ fn validate_rel_path(path: &str) -> Result<&str, WorkspaceError> {
         )));
     }
     Ok(trimmed)
+}
+
+async fn resolve_repo_root(dir: &Path) -> PathBuf {
+    run_git(dir, &["rev-parse", "--show-toplevel"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.to_path_buf())
 }
 
 fn truncate_diff(raw: String) -> (String, bool) {
@@ -127,14 +140,19 @@ fn parse_status_files(status_out: &str) -> Vec<GitStatusFile> {
 /// 读取当前目录所在仓库的分支列表（含本地/远程）、未提交改动与拓扑提交图。
 pub(super) async fn load_git_graph(
     dir: &Path,
+    data_dir: &Path,
     limit: u32,
     branch: Option<&str>,
     search: Option<&str>,
 ) -> Result<GitGraphData, WorkspaceError> {
     let max_n = limit.clamp(1, MAX_COMMITS_LIMIT).to_string();
+    let repo_root = resolve_repo_root(dir).await;
 
     let status_out = run_git(dir, &["status", "--porcelain", "-uall"]).await?;
-    let dirty_files = parse_status_files(&status_out);
+    let dirty_files: Vec<GitStatusFile> = parse_status_files(&status_out)
+        .into_iter()
+        .filter(|item| !is_repo_path_sensitive(&repo_root, data_dir, &item.path))
+        .collect();
     let dirty_count = dirty_files.len() as u32;
 
     let branch_out = run_git(
@@ -296,9 +314,10 @@ fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
     commits
 }
 
-/// 读取工作区未提交改动（已暂存或未暂存）的有界 diff；对未跟踪新文件自动拼出新增预览。
+/// 读取工作区未提交改动（已暂存或未暂存）的有界 diff；对未跟踪新文件自动拼出新增预览（严禁读取敏感凭据）。
 pub(super) async fn load_git_diff(
     dir: &Path,
+    data_dir: &Path,
     path: Option<&str>,
     staged: bool,
 ) -> Result<(String, bool), WorkspaceError> {
@@ -306,7 +325,19 @@ pub(super) async fn load_git_diff(
         Some(p) => Some(validate_rel_path(p)?),
         None => None,
     };
-    let mut args = vec!["diff"];
+    let repo_root = resolve_repo_root(dir).await;
+    if let Some(p) = clean_path {
+        for base in [dir, repo_root.as_path()] {
+            let joined = base.join(p);
+            let check_path = tokio::fs::canonicalize(&joined).await.unwrap_or(joined);
+            if external_files::is_sensitive_path(&check_path, data_dir) {
+                return Err(WorkspaceError::InvalidPath(
+                    "禁止查看受保护的敏感凭据文件差异".into(),
+                ));
+            }
+        }
+    }
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
     if staged {
         args.push("--cached");
     }
@@ -316,10 +347,17 @@ pub(super) async fn load_git_diff(
     }
     let raw = run_git(dir, &args).await.unwrap_or_default();
     if !raw.trim().is_empty() {
-        return Ok(truncate_diff(raw));
+        return Ok(truncate_diff(filter_sensitive_diff(
+            &repo_root, data_dir, raw,
+        )));
     }
-    // 若指定单文件无 tracked diff，尝试按未跟踪常规文本文件生成新增 diff 预览（严格校验软链接逃逸与读取上限）。
-    if !staged && let Some(p) = clean_path {
+    // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（严格校验软链接逃逸、敏感黑名单与读取上限）。
+    if !staged
+        && let Some(p) = clean_path
+        && run_git(dir, &["rev-parse", "--is-inside-work-tree"])
+            .await
+            .is_ok()
+    {
         let full = dir.join(p);
         if let Ok(meta) = tokio::fs::symlink_metadata(&full).await
             && meta.file_type().is_file()
@@ -328,6 +366,7 @@ pub(super) async fn load_git_diff(
                 tokio::fs::canonicalize(&full).await,
             )
             && canon_full.starts_with(&canon_dir)
+            && !external_files::is_sensitive_path(&canon_full, data_dir)
             && let Ok(file) = tokio::fs::File::open(&canon_full).await
         {
             use tokio::io::AsyncReadExt;
@@ -362,6 +401,7 @@ pub(super) async fn load_git_diff(
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
 pub(super) async fn load_git_commit_detail(
     dir: &Path,
+    data_dir: &Path,
     sha: &str,
 ) -> Result<GitCommitDetail, WorkspaceError> {
     let sha = validate_sha(sha)?;
@@ -391,6 +431,7 @@ pub(super) async fn load_git_commit_detail(
         }
     }
 
+    let repo_root = resolve_repo_root(dir).await;
     let numstat_out = run_git(dir, &["show", "--numstat", "--format=", sha])
         .await
         .unwrap_or_default();
@@ -403,6 +444,9 @@ pub(super) async fn load_git_commit_detail(
         let additions = parts[0].trim().parse::<u32>().unwrap_or(0);
         let deletions = parts[1].trim().parse::<u32>().unwrap_or(0);
         let path = parts[2].trim().to_owned();
+        if is_repo_path_sensitive(&repo_root, data_dir, &path) {
+            continue;
+        }
         let status = status_map
             .get(&path)
             .cloned()
@@ -415,10 +459,20 @@ pub(super) async fn load_git_commit_detail(
         });
     }
 
-    let raw_diff = run_git(dir, &["show", "--format=", "--patch", sha])
-        .await
-        .unwrap_or_default();
-    let (diff, truncated) = truncate_diff(raw_diff);
+    let raw_diff = run_git(
+        dir,
+        &[
+            "show",
+            "--format=",
+            "--patch",
+            "--no-ext-diff",
+            "--no-textconv",
+            sha,
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    let (diff, truncated) = truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw_diff));
 
     Ok(GitCommitDetail {
         sha: full_sha,

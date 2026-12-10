@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{Event, EventEnvelope, Session, SessionStatus};
+use mesh_protocol::{Event, EventEnvelope, PermissionMode, Session, SessionStatus};
 use tokio::sync::Notify;
 use tracing::{debug, warn};
 
@@ -286,7 +286,11 @@ async fn on_child_request(
         let _ = coord.sessions.escalate_request(child_id, &request_id).await;
         return;
     };
-    if parent.archived || parent.status == SessionStatus::Error {
+    if parent.archived
+        || parent.status == SessionStatus::Error
+        || (kind == "approval" && parent.permission != PermissionMode::Auto)
+    {
+        // 非 Auto 模式的父会话无权替管理员审批子会话工具，收到工具审批请求立刻升级给人处理。
         let _ = coord.sessions.escalate_request(child_id, &request_id).await;
         return;
     }

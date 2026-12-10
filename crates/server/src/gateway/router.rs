@@ -57,12 +57,9 @@ pub(crate) async fn dispatch(
         }),
         Command::ServerInfo => ok(Reply::ServerInfo(state.server_info().await)),
         Command::GetHubSettings => {
-            let settings = state.settings.get().await;
-            ok(Reply::HubSettings(if is_admin {
-                settings
-            } else {
-                sanitize_settings_for_write(settings)
-            }))
+            // 中继注册口令（?token=...）严格只写不回显，防止管理员设备失窃或被撤销后仍持有私有中继口令。
+            let settings = sanitize_settings_for_write(state.settings.get().await);
+            ok(Reply::HubSettings(settings))
         }
         Command::UpdateHubSettings {
             name,
@@ -82,7 +79,7 @@ pub(crate) async fn dispatch(
         {
             Ok(settings) => {
                 notify_hub(state, HubScope::Settings).await;
-                ok(Reply::HubSettings(settings))
+                ok(Reply::HubSettings(sanitize_settings_for_write(settings)))
             }
             Err(error) => fail(error),
         },
@@ -566,7 +563,7 @@ pub(crate) async fn dispatch(
                 Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
             }
         }
-        other => workspace::dispatch(state, other).await,
+        other => workspace::dispatch(state, is_admin, other).await,
     }
 }
 

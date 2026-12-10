@@ -121,6 +121,19 @@ pub async fn mesh_update_hub_network(
     hub_id: String,
     patch: HubNetworkPatch,
 ) -> CommandResult<HubEntry> {
+    let next_relay = match patch.relay_url.as_deref() {
+        Some(raw) => {
+            let clean = mesh_connector::sanitize_relay_url_for_pairing(raw);
+            if clean.is_empty() {
+                Some(None)
+            } else {
+                let valid = mesh_connector::validate_relay_url(&clean)
+                    .map_err(|err| ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()))?;
+                Some(Some(valid))
+            }
+        }
+        None => None,
+    };
     let hub = state
         .hubs
         .mutate_hub(
@@ -132,9 +145,8 @@ pub async fn mesh_update_hub_network(
                 if let Some(use_relay) = patch.use_relay {
                     hub.use_relay = use_relay;
                 }
-                if let Some(ref relay_url) = patch.relay_url {
-                    let trimmed = relay_url.trim();
-                    hub.relay_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                if let Some(relay_url) = next_relay {
+                    hub.relay_url = relay_url;
                 }
                 true
             }),

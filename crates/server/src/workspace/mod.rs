@@ -7,6 +7,7 @@ pub mod browser_mcp;
 pub mod external_files;
 pub mod files;
 pub mod git;
+mod git_diff_filter;
 pub mod git_graph;
 pub mod proc_tree;
 pub mod terminal;

@@ -14,6 +14,7 @@ workspace = true
 async-trait.workspace = true        # 异步接口
 base64.workspace = true             # 公私钥 Base64 编解码
 futures-util.workspace = true       # 异步流读写
+rustls.workspace = true             # 显式 ring TLS 配置
 serde.workspace = true              # 序列化支持
 serde_json.workspace = true         # JSON 编解码
 snow.workspace = true               # Noise XX 端到端加密
@@ -21,3 +22,9 @@ thiserror.workspace = true          # 错误定义
 tokio.workspace = true              # 异步网络与定时
 tokio-tungstenite.workspace = true  # WebSocket 与 TLS 实现
 tracing.workspace = true            # 运行日志
+webpki-roots.workspace = true       # 根证书集合
+zeroize.workspace = true            # 私钥与明文安全擦除
+
+[dev-dependencies]
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] } # 真 TLS 端到端单测
+rcgen = "0.13"                      # 单测生成本地自签证书
