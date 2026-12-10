@@ -139,26 +139,28 @@ export function AppShell() {
       <main className={styles.main} inert={!mainShown}>
         <ConnBanner />
         <UpdateBanner />
-        {mode === "settings" ? (
-          <ErrorBoundary
-            onReset={() =>
-              useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
-            }
-          >
-            <SettingsView
-              key={hubId ?? "none"}
+        <div key={mode} className={styles.stageEnter}>
+          {mode === "settings" ? (
+            <ErrorBoundary
+              onReset={() =>
+                useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
+              }
+            >
+              <SettingsView
+                key={hubId ?? "none"}
+                narrow={narrow}
+                collapsed={sideCollapsed}
+                onExpand={() => setCollapsed(false)}
+              />
+            </ErrorBoundary>
+          ) : (
+            <ChatView
               narrow={narrow}
               collapsed={sideCollapsed}
               onExpand={() => setCollapsed(false)}
             />
-          </ErrorBoundary>
-        ) : (
-          <ChatView
-            narrow={narrow}
-            collapsed={sideCollapsed}
-            onExpand={() => setCollapsed(false)}
-          />
-        )}
+          )}
+        </div>
       </main>
       <aside className={styles.panel} inert={!panelShown}>
         <div

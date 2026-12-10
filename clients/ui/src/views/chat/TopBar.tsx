@@ -40,6 +40,8 @@ export function TopBar(props: {
   narrow: boolean;
   collapsed: boolean;
   onExpand: () => void;
+  searchOpen?: boolean;
+  onToggleSearch?: () => void;
 }) {
   const { session } = props;
   const [infoOpen, setInfoOpen] = useState(false);
@@ -173,6 +175,15 @@ export function TopBar(props: {
           </Popover>
         ) : null}
       </div>
+      {props.onToggleSearch ? (
+        <IconButton
+          title="搜索当前会话 (⌘F)"
+          active={Boolean(props.searchOpen)}
+          onClick={props.onToggleSearch}
+        >
+          <Icon name="search" size={15} />
+        </IconButton>
+      ) : null}
       {props.narrow || !panelOpen ? (
         <IconButton title="展开工作区" onClick={() => togglePanel(session.id, props.narrow)}>
           <Icon name="panelR" />

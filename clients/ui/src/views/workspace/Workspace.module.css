@@ -56,6 +56,7 @@
   font-size: var(--fs-ui);
   color: var(--color-text-3);
   white-space: nowrap;
+  transition: color 0.16s var(--ease-spring);
 }
 
 .dynTab {
@@ -103,6 +104,14 @@
   height: 2px;
   border-radius: 2px;
   background: var(--color-accent);
+  animation: tab-bar-in 0.2s var(--ease-spring);
+}
+
+@keyframes tab-bar-in {
+  from {
+    opacity: 0.4;
+    transform: scaleX(0.55);
+  }
 }
 
 .tabClose {
@@ -135,6 +144,21 @@
   flex-direction: column;
   min-height: 0;
   overflow: auto;
+}
+
+.tabPane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  animation: tab-pane-in 0.18s var(--ease-spring);
+}
+
+@keyframes tab-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
 }
 
 .pad {

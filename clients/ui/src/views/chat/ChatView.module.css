@@ -11,6 +11,44 @@
   display: flex;
   flex: 1;
   min-height: 0;
+  animation: chat-stage-in 0.2s var(--ease-spring);
+}
+
+@keyframes chat-stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+
+.searchBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface);
+}
+
+.searchIco {
+  flex: none;
+  color: var(--color-text-3);
+}
+
+.searchBar input {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
+.searchCount {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  font-variant-numeric: tabular-nums;
 }
 
 .welcomeBar {

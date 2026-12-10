@@ -59,6 +59,14 @@
   border-radius: var(--radius-md);
   font-size: var(--fs-md);
   color: var(--color-text-2);
+  transition:
+    background 0.16s var(--ease-spring),
+    color 0.16s var(--ease-spring),
+    transform 0.12s var(--ease);
+}
+
+.navBtn:active {
+  transform: scale(0.985);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -102,6 +110,14 @@
 .contentIn {
   max-width: 680px;
   margin: 0 auto;
+  animation: settings-page-in 0.22s var(--ease-spring);
+}
+
+@keyframes settings-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
 }
 
 .heading {
@@ -442,6 +458,17 @@
     display: block;
   }
 
+  .sub .contentIn {
+    animation: settings-push-in 0.26s var(--ease-spring);
+  }
+
+  @keyframes settings-push-in {
+    from {
+      opacity: 0;
+      transform: translateX(16px);
+    }
+  }
+
   .row,
   .hstat {
     flex-wrap: wrap;
@@ -470,6 +497,44 @@
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.logFilter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin-bottom: 8px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  box-shadow: 0 0 0 1px var(--color-line);
+  color: var(--color-text-3);
+}
+
+.logFilter:focus-within {
+  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
+}
+
+.logFilter input {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.logFilter input::placeholder {
+  color: var(--color-text-4);
+}
+
+.logFilterClear {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-3);
 }
 
 .logPre {

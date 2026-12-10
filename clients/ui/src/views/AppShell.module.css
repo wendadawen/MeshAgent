@@ -15,8 +15,8 @@
   border-right: 1px solid var(--color-line);
   background: var(--color-bg-side);
   transition:
-    width 0.28s var(--ease),
-    border-color 0.28s;
+    width 0.3s var(--ease-spring),
+    border-color 0.24s var(--ease-spring);
 }
 
 .sideIn {
@@ -58,6 +58,22 @@
   background: var(--color-bg);
 }
 
+.stageEnter {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  animation: stage-in 0.22s var(--ease-spring);
+}
+
+@keyframes stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.996);
+  }
+}
+
 .panel {
   position: relative;
   flex: none;
@@ -66,8 +82,8 @@
   border-left: 1px solid transparent;
   background: var(--color-bg);
   transition:
-    width 0.28s var(--ease),
-    border-color 0.28s;
+    width 0.3s var(--ease-spring),
+    border-color 0.24s var(--ease-spring);
 }
 
 .app[data-panel] .panel {
@@ -78,6 +94,16 @@
 .panelIn {
   width: var(--panel-w);
   height: 100%;
+  opacity: 0;
+  transform: translateX(12px);
+  transition:
+    opacity 0.24s var(--ease-spring),
+    transform 0.3s var(--ease-spring);
+}
+
+.app[data-panel] .panelIn {
+  opacity: 1;
+  transform: none;
 }
 
 .panelDrag {
@@ -109,13 +135,15 @@
   width: 100%;
   border: 0;
   transition:
-    transform 0.32s var(--ease),
-    opacity 0.32s;
+    transform 0.34s var(--ease-spring),
+    opacity 0.3s var(--ease-spring);
 }
 
 .app[data-narrow] .sideIn,
 .app[data-narrow] .panelIn {
   width: 100%;
+  opacity: 1;
+  transform: none;
 }
 
 .app[data-narrow] .sideDrag,
@@ -128,7 +156,7 @@
   inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
     env(safe-area-inset-left);
   z-index: 2;
-  transition: transform 0.32s var(--ease);
+  transition: transform 0.34s var(--ease-spring);
 }
 
 .app[data-view="list"] .main {
@@ -149,7 +177,7 @@
   width: 100%;
   border: 0;
   transform: translateX(100%);
-  transition: transform 0.32s var(--ease);
+  transition: transform 0.34s var(--ease-spring);
 }
 
 .app[data-view="panel"] .panel {

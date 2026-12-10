@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { Button, IconButton } from "../../components/controls";
 import { errorText } from "../../state/errors";
 import { baseName, homePath } from "../../state/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
@@ -16,6 +16,7 @@ export function DirPicker(props: {
   const { onChange } = props;
   const [listing, setListing] = useState<DirListing | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
   const sessions = useMesh((s) => s.sessions);
   const recent = useMemo(
     () =>
@@ -31,6 +32,7 @@ export function DirPicker(props: {
   const enter = (path: string | null) => {
     const reqId = (reqIdRef.current += 1);
     setError(null);
+    setFilter("");
     listDirs(path)
       .then((next) => {
         if (reqId !== reqIdRef.current) return;
@@ -89,6 +91,22 @@ export function DirPicker(props: {
     return [{ label: "/", path: "/" }, ...rest];
   }, [listing]);
 
+  const trimmedFilter = filter.trim();
+  const isJumpPath =
+    trimmedFilter.startsWith("/") ||
+    trimmedFilter.startsWith("~") ||
+    /^[A-Za-z]:[\\/]/.test(trimmedFilter);
+
+  const visibleEntries = useMemo(() => {
+    const entries = listing?.entries ?? [];
+    if (!trimmedFilter || isJumpPath) return entries;
+    const tokens = trimmedFilter.toLowerCase().split(/\s+/).filter(Boolean);
+    return entries.filter((e) => {
+      const name = e.name.toLowerCase();
+      return tokens.every((t) => name.includes(t));
+    });
+  }, [listing?.entries, trimmedFilter, isJumpPath]);
+
   return (
     <>
       {recent.length > 0 ? (
@@ -129,12 +147,46 @@ export function DirPicker(props: {
             ))}
           </span>
         </div>
+        <div className={styles.fsSearch}>
+          <Icon name="search" size={13} />
+          <input
+            value={filter}
+            placeholder="筛选子目录，或粘贴路径回车跳转…"
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              if (isJumpPath) {
+                e.preventDefault();
+                enter(trimmedFilter);
+              } else if (visibleEntries.length === 1 && visibleEntries[0]) {
+                e.preventDefault();
+                enter(visibleEntries[0].path);
+              }
+            }}
+          />
+          {isJumpPath ? (
+            <Button size="xs" onClick={() => enter(trimmedFilter)}>
+              跳转
+            </Button>
+          ) : filter ? (
+            <button
+              type="button"
+              className={styles.fsClear}
+              aria-label="清空目录筛选"
+              onClick={() => setFilter("")}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          ) : null}
+        </div>
         <div className={styles.fsList}>
           {error ? <div className={styles.fsEmpty}>{error}</div> : null}
           {listing && listing.entries.length === 0 ? (
             <div className={styles.fsEmpty}>无子目录</div>
+          ) : listing && visibleEntries.length === 0 ? (
+            <div className={styles.fsEmpty}>没有匹配的子目录</div>
           ) : null}
-          {listing?.entries.map((e) => (
+          {visibleEntries.map((e) => (
             <button
               key={e.path}
               type="button"

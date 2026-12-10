@@ -313,6 +313,45 @@
   width: 320px;
 }
 
+.msearch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin: 0 6px 6px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  color: var(--color-text-3);
+}
+
+.msearch input {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.msearch input::placeholder {
+  color: var(--color-text-4);
+}
+
+.msearchClear {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--color-text-3);
+}
+
+.mempty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: var(--fs-xs);
+  color: var(--color-text-4);
+}
+
 .mlist {
   max-height: 320px;
   overflow-y: auto;

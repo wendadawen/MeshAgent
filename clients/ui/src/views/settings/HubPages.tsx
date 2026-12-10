@@ -1,6 +1,6 @@
 // 「Hub」设置：Hub 服务、Link 配对与授权、网络与中继。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { QrCode } from "../../components/QrCode";
@@ -203,6 +203,7 @@ function ServerLogModal(props: {
   const [content, setContent] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [sizeBytes, setSizeBytes] = useState(0);
+  const [filter, setFilter] = useState("");
   const preRef = useRef<HTMLPreElement>(null);
 
   const load = useCallback(async () => {
@@ -226,6 +227,19 @@ function ServerLogModal(props: {
     void load();
   }, [load]);
 
+  const filterResult = useMemo(() => {
+    const tokens = filter.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0 || !content) {
+      return { active: false, text: content, matched: 0, total: 0 };
+    }
+    const lines = content.split("\n");
+    const kept = lines.filter((line) => {
+      const lower = line.toLowerCase();
+      return tokens.every((tok) => lower.includes(tok));
+    });
+    return { active: true, text: kept.join("\n"), matched: kept.length, total: lines.length };
+  }, [content, filter]);
+
   const sizeText =
     sizeBytes >= 1024 * 1024
       ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`
@@ -233,18 +247,32 @@ function ServerLogModal(props: {
         ? `${(sizeBytes / 1024).toFixed(1)} KB`
         : `${sizeBytes} B`;
 
+  const displayContent =
+    loading && !content
+      ? "正在读取日志…"
+      : !content
+        ? "暂无日志"
+        : filterResult.active && filterResult.matched === 0
+          ? "无匹配日志行"
+          : filterResult.text;
+
   return (
     <Dialog title="Hub 服务日志" onClose={props.onClose}>
       <div className={styles.logBar}>
         <span className={styles.logMeta}>
           {sizeText}
           {truncated ? " · 仅显示末尾 500 行" : ""}
+          {filterResult.active ? ` · 匹配 ${filterResult.matched} / ${filterResult.total} 行` : ""}
         </span>
         <div className={styles.logActs}>
           <Button size="xs" disabled={loading} onClick={() => void load()}>
             {loading ? "读取中…" : "刷新"}
           </Button>
-          <Button size="xs" disabled={!content} onClick={() => copyText(content, "已复制日志")}>
+          <Button
+            size="xs"
+            disabled={!filterResult.text}
+            onClick={() => copyText(filterResult.text, "已复制日志")}
+          >
             复制
           </Button>
           {props.canOpenLocal && props.logPath ? (
@@ -254,8 +282,34 @@ function ServerLogModal(props: {
           ) : null}
         </div>
       </div>
+      <div className={styles.logFilter}>
+        <Icon name="search" size={13} />
+        <input
+          type="text"
+          value={filter}
+          placeholder="筛选日志（多关键词用空格分隔）…"
+          aria-label="筛选 Hub 服务日志"
+          onChange={(e) => setFilter(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && filter) {
+              e.stopPropagation();
+              setFilter("");
+            }
+          }}
+        />
+        {filter ? (
+          <button
+            type="button"
+            className={styles.logFilterClear}
+            aria-label="清空筛选"
+            onClick={() => setFilter("")}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        ) : null}
+      </div>
       <pre ref={preRef} className={styles.logPre}>
-        {loading && !content ? "正在读取日志…" : content || "暂无日志"}
+        {displayContent}
       </pre>
     </Dialog>
   );

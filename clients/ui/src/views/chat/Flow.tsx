@@ -29,7 +29,11 @@ const SUGGESTIONS = [
   "为核心模块补充单元测试",
 ];
 
-export function Flow(props: { session: Session }) {
+export function Flow(props: {
+  session: Session;
+  matchedKeys?: ReadonlySet<string>;
+  activeMatchKey?: string | null;
+}) {
   const { session } = props;
   const timeline = useTimeline(session.id);
   const models = useModels(session.provider);
@@ -52,8 +56,14 @@ export function Flow(props: { session: Session }) {
       {entries.map((entry, i) => {
         const prev = entries[i - 1];
         const divider = !prev || entry.ts - prev.ts >= DIVIDER_GAP;
+        const isMatch = Boolean(props.matchedKeys?.has(entry.key));
+        const isActiveMatch = props.activeMatchKey === entry.key;
         return (
-          <div key={entry.key} data-entry-key={entry.key}>
+          <div
+            key={entry.key}
+            data-entry-key={entry.key}
+            className={isActiveMatch ? styles.searchActive : isMatch ? styles.searchHit : undefined}
+          >
             {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
             <EntryView sessionId={session.id} entry={entry} isLast={i === last} />
           </div>

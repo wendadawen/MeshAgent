@@ -76,14 +76,19 @@
   flex: none;
   color: var(--color-text-3);
   transition:
-    background 0.15s,
-    color 0.15s;
+    background 0.16s var(--ease-spring),
+    color 0.16s var(--ease-spring),
+    transform 0.12s var(--ease);
 }
 
 .ibOn,
 .ib:active:not(:disabled) {
   background: var(--color-hover);
   color: var(--color-text);
+}
+
+.ib:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 @media (hover: hover) and (pointer: fine) {

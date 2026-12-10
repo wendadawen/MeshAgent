@@ -56,6 +56,25 @@
   color: var(--color-text);
 }
 
+.inlineFilter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  color: var(--color-text-3);
+}
+
+.inlineFilter input {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
 .clearBtn {
   display: grid;
   place-items: center;
