@@ -52,6 +52,8 @@ pub trait Channel: Send + Sync {
     async fn close(&self) -> Result<(), TransportError>;
     /// 返回对端可读地址，便于日志排查。
     fn peer_label(&self) -> String;
+    /// 鉴权完成后解除握手期小流量读限额，允许传输大文件与实况画面帧。
+    fn unlock_large_frames(&self) {}
 }
 
 /// 服务端连接监听器。

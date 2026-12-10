@@ -1,19 +1,21 @@
 //! Noise XX 端到端加密通道（`Noise_XX_25519_ChaChaPoly_BLAKE2s`）。
 //!
-//! - 3 步 XX 握手完成双向密钥协商与 Hub 静态公钥校验，中继节点无法窥探或篡改任何明文。
+//! - 3 步 XX 握手完成双向密钥协商与 Hub 静态公钥校验，严格拒绝所有 Curve25519 低阶点与全零 DH 共享密钥。
 //! - 支持大帧自动分片（单帧上限 32 MiB），每片含结束标记并受 AEAD 完整性保护。
-//! - 发送与接收使用独立 nonce 与独立门控锁，保持全双工收发互不阻塞。
+//! - 发送与接收使用独立 nonce 与独立门控锁；任一异常或发送取消均永久置毒并关闭底层通道，杜绝 nonce 失步或回绕。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use snow::params::{DHChoice, NoiseParams};
+use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
+use snow::types::{Cipher, Dh, Hash, Random};
 use snow::{Builder, StatelessTransportState};
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::traits::{Channel, TransportError};
 
@@ -26,24 +28,83 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 每片明文上限（留足 1 字节分片标记与 16 字节 AEAD 认证标签，严守 Noise 65535 上限）。
 const CHUNK_PLAIN_MAX: usize = 60 * 1024;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-/// 正常大帧所需最大分片数（预留 1 片余量），防止攻击者塞入数百万个空分片饿死工作线程。
 const MAX_CHUNKS: usize = MAX_FRAME_BYTES.div_ceil(CHUNK_PLAIN_MAX) + 1;
 const CHUNK_OVERHEAD: usize = 2 + 1 + NOISE_TAG_LEN;
 const MAX_CIPHER_FRAME_BYTES: usize = MAX_FRAME_BYTES + MAX_CHUNKS * CHUNK_OVERHEAD;
 const FLAG_MORE: u8 = 0x00;
 const FLAG_FINAL: u8 = 0x01;
+/// Noise 规范保留 `u64::MAX` 不可用；提前终止会话并拒绝回绕，杜绝同密钥 nonce 复用。
+const MAX_NOISE_NONCE: u64 = u64::MAX - 1;
 
-/// Curve25519 静态密钥对（Hub 持久化于 SQLite，Link 按连接或设备持有）。
-#[derive(Clone)]
-pub struct NoiseKeypair {
-    private: Vec<u8>,
-    public: Vec<u8>,
+/// 严格 DH 包装器：依据 RFC 7748 §6.1 以常量时间拒绝全零共享密钥（拦截所有 12 个 Curve25519 低阶点）。
+struct StrictDh {
+    inner: Box<dyn Dh>,
 }
 
-impl Drop for NoiseKeypair {
-    fn drop(&mut self) {
-        self.private.fill(0);
+impl Dh for StrictDh {
+    fn name(&self) -> &'static str {
+        self.inner.name()
     }
+    fn pub_len(&self) -> usize {
+        self.inner.pub_len()
+    }
+    fn priv_len(&self) -> usize {
+        self.inner.priv_len()
+    }
+    fn set(&mut self, privkey: &[u8]) {
+        self.inner.set(privkey);
+    }
+    fn generate(&mut self, rng: &mut dyn Random) {
+        self.inner.generate(rng);
+    }
+    fn pubkey(&self) -> &[u8] {
+        self.inner.pubkey()
+    }
+    fn privkey(&self) -> &[u8] {
+        self.inner.privkey()
+    }
+    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
+        self.inner.dh(pubkey, out)?;
+        let len = self.inner.pub_len().min(out.len());
+        let acc = out[..len].iter().fold(0u8, |a, &b| a | b);
+        if acc == 0 {
+            return Err(snow::Error::Dh);
+        }
+        Ok(())
+    }
+}
+
+struct StrictCryptoResolver;
+
+impl CryptoResolver for StrictCryptoResolver {
+    fn resolve_rng(&self) -> Option<Box<dyn Random>> {
+        DefaultResolver.resolve_rng()
+    }
+    fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
+        DefaultResolver
+            .resolve_dh(choice)
+            .map(|inner| Box::new(StrictDh { inner }) as Box<dyn Dh>)
+    }
+    fn resolve_hash(&self, choice: &HashChoice) -> Option<Box<dyn Hash>> {
+        DefaultResolver.resolve_hash(choice)
+    }
+    fn resolve_cipher(&self, choice: &CipherChoice) -> Option<Box<dyn Cipher>> {
+        DefaultResolver.resolve_cipher(choice)
+    }
+}
+
+fn noise_builder() -> Result<Builder<'static>, TransportError> {
+    Ok(Builder::with_resolver(
+        noise_params()?,
+        Box::new(StrictCryptoResolver),
+    ))
+}
+
+/// Curve25519 静态密钥对（Hub 持久化于 `secrets/noise.key`，Link 按连接或设备持有）。
+#[derive(Clone)]
+pub struct NoiseKeypair {
+    private: Zeroizing<Vec<u8>>,
+    public: Vec<u8>,
 }
 
 impl std::fmt::Debug for NoiseKeypair {
@@ -57,28 +118,29 @@ impl std::fmt::Debug for NoiseKeypair {
 impl NoiseKeypair {
     /// 生成新的随机 Curve25519 静态密钥对。
     pub fn generate() -> Result<Self, TransportError> {
-        let params = noise_params()?;
-        let kp = Builder::new(params)
+        let kp = noise_builder()?
             .generate_keypair()
             .map_err(|e| TransportError::Codec(format!("生成 Noise 密钥对失败: {e}")))?;
         Ok(Self {
-            private: kp.private,
+            private: Zeroizing::new(kp.private),
             public: kp.public,
         })
     }
 
     /// 从 Base64 编码的 32 字节私钥恢复完整密钥对（自动推导公钥）。
     pub fn from_private_base64(encoded: &str) -> Result<Self, TransportError> {
-        let private = STANDARD
-            .decode(encoded.trim())
-            .map_err(|e| TransportError::Codec(format!("解析 Noise 私钥 Base64 失败: {e}")))?;
+        let private = Zeroizing::new(
+            STANDARD
+                .decode(encoded.trim())
+                .map_err(|e| TransportError::Codec(format!("解析 Noise 私钥 Base64 失败: {e}")))?,
+        );
         if private.len() != NOISE_KEY_LEN {
             return Err(TransportError::Codec(format!(
                 "Noise 私钥长度非法: 期望 {NOISE_KEY_LEN} 字节，实际 {} 字节",
                 private.len()
             )));
         }
-        let mut dh = DefaultResolver
+        let mut dh = StrictCryptoResolver
             .resolve_dh(&DHChoice::Curve25519)
             .ok_or_else(|| TransportError::Codec("缺少 Curve25519 算法实现".into()))?;
         dh.set(&private);
@@ -86,9 +148,9 @@ impl NoiseKeypair {
         Ok(Self { private, public })
     }
 
-    /// 导出 Base64 私钥用于安全持久化。
-    pub fn private_base64(&self) -> String {
-        STANDARD.encode(&self.private)
+    /// 导出 Base64 私钥用于安全持久化（返回 `Zeroizing<String>`，释放时自动覆写清零）。
+    pub fn private_base64(&self) -> Zeroizing<String> {
+        Zeroizing::new(STANDARD.encode(self.private.as_slice()))
     }
 
     /// 导出 Base64 公钥用于配对码与公钥钉扎校验。
@@ -97,7 +159,7 @@ impl NoiseKeypair {
     }
 }
 
-/// 解析 Base64 编码的 32 字节 Hub 静态公钥。
+/// 解析 Base64 编码的 32 字节 Hub 静态公钥（拒绝非规范编码与全部低阶弱公钥）。
 pub fn decode_public_key(encoded: &str) -> Result<Vec<u8>, TransportError> {
     let bytes = STANDARD
         .decode(encoded.trim())
@@ -108,6 +170,21 @@ pub fn decode_public_key(encoded: &str) -> Result<Vec<u8>, TransportError> {
             bytes.len()
         )));
     }
+    // 拒绝非规范 Curve25519 u 坐标（最高位为 1 或 u >= 2^255 - 19），防止钉扎校验出现歧义。
+    let non_canonical = (bytes[31] & 0x80) != 0
+        || (bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed);
+    if non_canonical {
+        return Err(TransportError::Codec(
+            "拒绝非规范编码的 Curve25519 公钥".into(),
+        ));
+    }
+    let mut dh = StrictCryptoResolver
+        .resolve_dh(&DHChoice::Curve25519)
+        .ok_or_else(|| TransportError::Codec("缺少 Curve25519 算法实现".into()))?;
+    dh.set(&[9u8; NOISE_KEY_LEN]);
+    let mut probe = Zeroizing::new([0u8; NOISE_KEY_LEN]);
+    dh.dh(&bytes, probe.as_mut_slice())
+        .map_err(|_| TransportError::Codec("拒绝低阶或无效的 Curve25519 公钥".into()))?;
     Ok(bytes)
 }
 
@@ -135,9 +212,15 @@ impl NoiseCipher {
             )));
         }
         let chunk_count = plaintext.len().div_ceil(CHUNK_PLAIN_MAX).max(1);
+        let cur_nonce = self.send_nonce.load(Ordering::Relaxed);
+        let next_nonce = cur_nonce
+            .checked_add(chunk_count as u64)
+            .filter(|&n| n <= MAX_NOISE_NONCE)
+            .ok_or(TransportError::Closed)?;
+
         let max_plain = plaintext.len().min(CHUNK_PLAIN_MAX);
         let mut out = Vec::with_capacity(plaintext.len() + chunk_count * (2 + 1 + NOISE_TAG_LEN));
-        let mut plain_buf = Vec::with_capacity(max_plain + 1);
+        let mut plain_buf = Zeroizing::new(Vec::with_capacity(max_plain + 1));
         let mut cipher_buf = vec![0u8; max_plain + 1 + NOISE_TAG_LEN];
 
         for idx in 0..chunk_count {
@@ -152,7 +235,7 @@ impl NoiseCipher {
             plain_buf.push(flag);
             plain_buf.extend_from_slice(&plaintext[start..end]);
 
-            let nonce = self.send_nonce.fetch_add(1, Ordering::Relaxed);
+            let nonce = cur_nonce + idx as u64;
             let len = self
                 .state
                 .write_message(nonce, &plain_buf, &mut cipher_buf)
@@ -162,6 +245,7 @@ impl NoiseCipher {
             out.extend_from_slice(&len_u16.to_be_bytes());
             out.extend_from_slice(&cipher_buf[..len]);
         }
+        self.send_nonce.store(next_nonce, Ordering::Release);
         Ok(out)
     }
 
@@ -173,8 +257,9 @@ impl NoiseCipher {
         let mut chunks = 0usize;
         let mut out = Vec::new();
         let buf_cap = ciphertext.len().min(CHUNK_PLAIN_MAX + 1 + NOISE_TAG_LEN);
-        let mut plain_buf = vec![0u8; buf_cap];
+        let mut plain_buf = Zeroizing::new(vec![0u8; buf_cap]);
         let mut finished = false;
+        let mut next_nonce = self.recv_nonce.load(Ordering::Relaxed);
 
         while cursor < ciphertext.len() {
             if finished {
@@ -196,7 +281,11 @@ impl NoiseCipher {
             {
                 return Err(TransportError::Codec("密文分片体不完整".into()));
             }
-            let nonce = self.recv_nonce.fetch_add(1, Ordering::Relaxed);
+            if next_nonce >= MAX_NOISE_NONCE {
+                return Err(TransportError::Closed);
+            }
+            let nonce = next_nonce;
+            next_nonce += 1;
             let plain_len = self
                 .state
                 .read_message(
@@ -230,6 +319,7 @@ impl NoiseCipher {
         if !finished {
             return Err(TransportError::Codec("密文帧不完整或被截断".into()));
         }
+        self.recv_nonce.store(next_nonce, Ordering::Release);
         Ok(out)
     }
 }
@@ -240,31 +330,95 @@ pub struct EncryptedChannel {
     cipher: NoiseCipher,
     send_gate: Mutex<()>,
     recv_gate: Mutex<()>,
+    poisoned: AtomicBool,
+}
+
+struct PoisonOnDrop<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for PoisonOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 #[async_trait]
 impl Channel for EncryptedChannel {
     async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-        // 串行化加密与底层发送，保证对端按严格递增 nonce 收到分片，同时不阻塞 recv。
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        // 在加密与置毒前先校验帧大小，避免误伤健康会话。
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(TransportError::Codec(format!(
+                "待加密帧超出大小上限（{} > {MAX_FRAME_BYTES}）",
+                payload.len()
+            )));
+        }
         let _guard = self.send_gate.lock().await;
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        let mut poison = PoisonOnDrop {
+            flag: &self.poisoned,
+            armed: true,
+        };
         let sealed = self.cipher.seal(&payload)?;
-        self.inner.send(sealed).await
+        if let Err(err) = self.inner.send(sealed).await {
+            let _ = self.inner.close().await;
+            return Err(err);
+        }
+        poison.armed = false;
+        Ok(())
     }
 
     async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
         let _guard = self.recv_gate.lock().await;
-        match self.inner.recv().await? {
-            None => Ok(None),
-            Some(bytes) => self.cipher.open(&bytes).map(Some),
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        match self.inner.recv().await {
+            Ok(None) => Ok(None),
+            Ok(Some(bytes)) => {
+                if self.poisoned.load(Ordering::Acquire) {
+                    let _ = self.inner.close().await;
+                    return Err(TransportError::Closed);
+                }
+                match self.cipher.open(&bytes) {
+                    Ok(plain) => Ok(Some(plain)),
+                    Err(err) => {
+                        self.poisoned.store(true, Ordering::Release);
+                        let _ = self.inner.close().await;
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => {
+                self.poisoned.store(true, Ordering::Release);
+                let _ = self.inner.close().await;
+                Err(err)
+            }
         }
     }
 
     async fn close(&self) -> Result<(), TransportError> {
+        self.poisoned.store(true, Ordering::Release);
         self.inner.close().await
     }
 
     fn peer_label(&self) -> String {
         self.inner.peer_label()
+    }
+
+    fn unlock_large_frames(&self) {
+        self.inner.unlock_large_frames();
     }
 }
 
@@ -316,19 +470,17 @@ async fn run_initiator(
     local_keypair: &NoiseKeypair,
     expected_remote: Option<&[u8]>,
 ) -> Result<EncryptedChannel, TransportError> {
-    let mut state = Builder::new(noise_params()?)
+    let mut state = noise_builder()?
         .local_private_key(&local_keypair.private)
         .build_initiator()
         .map_err(|e| TransportError::Codec(format!("构建 Noise 发起方失败: {e}")))?;
 
     let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
-    // 步骤 1: -> e
     let n = state
         .write_message(&[], &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 1 步失败: {e}")))?;
     inner.send(buf[..n].to_vec()).await?;
 
-    // 步骤 2: <- e, ee, s, es
     let msg2 = inner
         .recv()
         .await?
@@ -353,7 +505,6 @@ async fn run_initiator(
         ));
     }
 
-    // 步骤 3: -> s, se
     let n = state
         .write_message(&[], &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 3 步失败: {e}")))?;
@@ -367,6 +518,7 @@ async fn run_initiator(
         cipher: NoiseCipher::new(transport),
         send_gate: Mutex::new(()),
         recv_gate: Mutex::new(()),
+        poisoned: AtomicBool::new(false),
     })
 }
 
@@ -384,13 +536,12 @@ async fn run_responder(
     inner: Box<dyn Channel>,
     local_keypair: &NoiseKeypair,
 ) -> Result<EncryptedChannel, TransportError> {
-    let mut state = Builder::new(noise_params()?)
+    let mut state = noise_builder()?
         .local_private_key(&local_keypair.private)
         .build_responder()
         .map_err(|e| TransportError::Codec(format!("构建 Noise 响应方失败: {e}")))?;
 
     let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
-    // 步骤 1: <- e
     let msg1 = inner
         .recv()
         .await?
@@ -402,13 +553,11 @@ async fn run_responder(
         .read_message(&msg1, &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 1 步读取失败: {e}")))?;
 
-    // 步骤 2: -> e, ee, s, es
     let n = state
         .write_message(&[], &mut buf)
         .map_err(|e| TransportError::Codec(format!("Noise 握手第 2 步发送失败: {e}")))?;
     inner.send(buf[..n].to_vec()).await?;
 
-    // 步骤 3: <- s, se
     let msg3 = inner
         .recv()
         .await?
@@ -428,6 +577,7 @@ async fn run_responder(
         cipher: NoiseCipher::new(transport),
         send_gate: Mutex::new(()),
         recv_gate: Mutex::new(()),
+        poisoned: AtomicBool::new(false),
     })
 }
 
@@ -438,99 +588,5 @@ fn noise_params() -> Result<NoiseParams, TransportError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::sync::mpsc;
-
-    struct MemChannel {
-        tx: mpsc::UnboundedSender<Vec<u8>>,
-        rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-        label: &'static str,
-    }
-
-    fn mem_pair() -> (Box<dyn Channel>, Box<dyn Channel>) {
-        let (a_tx, b_rx) = mpsc::unbounded_channel();
-        let (b_tx, a_rx) = mpsc::unbounded_channel();
-        (
-            Box::new(MemChannel {
-                tx: a_tx,
-                rx: Mutex::new(a_rx),
-                label: "a",
-            }),
-            Box::new(MemChannel {
-                tx: b_tx,
-                rx: Mutex::new(b_rx),
-                label: "b",
-            }),
-        )
-    }
-
-    #[async_trait]
-    impl Channel for MemChannel {
-        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
-            self.tx.send(payload).map_err(|_| TransportError::Closed)
-        }
-        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-            Ok(self.rx.lock().await.recv().await)
-        }
-        async fn close(&self) -> Result<(), TransportError> {
-            Ok(())
-        }
-        fn peer_label(&self) -> String {
-            self.label.into()
-        }
-    }
-
-    #[test]
-    fn keypair_private_roundtrip_derives_same_public_key() {
-        let kp = NoiseKeypair::generate().expect("generate");
-        let restored = NoiseKeypair::from_private_base64(&kp.private_base64()).expect("restore");
-        assert_eq!(kp.public_base64(), restored.public_base64());
-    }
-
-    #[tokio::test]
-    async fn noise_xx_roundtrip_small_empty_and_large_multichunk() {
-        let hub_kp = NoiseKeypair::generate().expect("hub kp");
-        let link_kp = NoiseKeypair::generate().expect("link kp");
-        let hub_pub = hub_kp.public_base64();
-        let (c_raw, s_raw) = mem_pair();
-
-        let (client, server) = tokio::join!(
-            handshake_initiator(c_raw, &link_kp, Some(&hub_pub)),
-            handshake_responder(s_raw, &hub_kp)
-        );
-        let client = client.expect("client handshake");
-        let server = server.expect("server handshake");
-
-        // 空帧、短帧、跨多片 256KB 大帧（模拟 Base64 图片）均应精确往返
-        let payloads = vec![
-            Vec::new(),
-            b"hello noise xx".to_vec(),
-            vec![0xAB; 256 * 1024 + 17],
-        ];
-        for p in payloads {
-            client.send(p.clone()).await.expect("send");
-            let got = server.recv().await.expect("recv").expect("some");
-            assert_eq!(got, p);
-        }
-    }
-
-    #[tokio::test]
-    async fn wrong_expected_hub_pub_key_is_rejected() {
-        let hub_kp = NoiseKeypair::generate().expect("hub kp");
-        let fake_kp = NoiseKeypair::generate().expect("fake kp");
-        let link_kp = NoiseKeypair::generate().expect("link kp");
-        let (c_raw, s_raw) = mem_pair();
-
-        let fake_pub = fake_kp.public_base64();
-        let (client, _server) = tokio::join!(
-            handshake_initiator(c_raw, &link_kp, Some(&fake_pub)),
-            handshake_responder(s_raw, &hub_kp)
-        );
-        let err = match client {
-            Err(e) => e,
-            Ok(_) => panic!("公钥不匹配必须拒绝连接"),
-        };
-        assert!(matches!(err, TransportError::PublicKeyMismatch(_)));
-    }
-}
+#[path = "crypto_tests.rs"]
+mod tests;

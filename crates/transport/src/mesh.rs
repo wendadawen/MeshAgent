@@ -27,6 +27,13 @@ impl MeshTransport {
             wss: WssTransport::client(None),
         }
     }
+
+    /// 附加受信任的 DER 根证书（供本地自签 TLS 端到端测试使用，绝不跳过证书链校验）。
+    #[doc(hidden)]
+    pub fn with_extra_tls_root_der(mut self, cert_der: Vec<u8>) -> Self {
+        self.wss = self.wss.with_extra_tls_root_der(cert_der);
+        self
+    }
 }
 
 #[async_trait]

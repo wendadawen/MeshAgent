@@ -28,18 +28,23 @@ on:
         required: false
         type: boolean
         default: false
+      force_relay:
+        description: "即使 Release 里已有 WSS 中继包也强制重打"
+        required: false
+        type: boolean
+        default: false
 
 # 允许工作流创建 Release 并上传安装包
 permissions:
   contents: write
 
-# 同一个标签重复触发时，自动取消旧任务
+# 同一标签发版排队执行，禁止中途取消导致 Release 产物与校验文件错配
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  # 第一步（Linux 秒跑）：校验版本号，并检查 Release 是否已由本机提前上传过 Mac 包
+  # 第一步（Linux 秒跑）：校验版本号，并检查 Release 是否已由本机或先前任务上传过产物
   prepare:
     name: 校验版本与检查已有产物
     runs-on: ubuntu-latest
@@ -47,29 +52,45 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       need_mac: ${{ steps.meta.outputs.need_mac }}
+      need_relay: ${{ steps.meta.outputs.need_relay }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: 校验版本号并检测 Mac 包是否已上传
+      - name: 校验版本号并检测已有产物
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          FORCE_MAC: ${{ inputs.force_mac }}
+          FORCE_RELAY: ${{ inputs.force_relay }}
         run: |
           version=$(node -p "require('./clients/desktop/src-tauri/tauri.conf.json').version")
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            tag="${{ github.ref_name }}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
             test "v${version}" = "${tag}" || { echo "配置版本是 v${version}，但标签是 ${tag}"; exit 1; }
           else
             tag="v${version}"
           fi
+          existing_assets=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
           need_mac="true"
-          if [ "${{ inputs.force_mac }}" != "true" ] && gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'MeshAgent.app.tar.gz'; then
+          if [ "$FORCE_MAC" != "true" ] && printf '%s\n' "$existing_assets" | grep -F -qx 'MeshAgent.app.tar.gz'; then
             echo "检测到 Release $tag 已包含本机上传的 MeshAgent.app.tar.gz，自动跳过云端 Mac 打包"
             need_mac="false"
+          fi
+          need_relay="true"
+          relay_tarball="mesh-wss-relay-v${version}-linux-x86_64.tar.gz"
+          if [ "$FORCE_RELAY" != "true" ] && printf '%s\n' "$existing_assets" | grep -F -qx "$relay_tarball"; then
+            echo "检测到 Release $tag 已包含 ${relay_tarball}，自动跳过重复构建（防止覆盖已发布历史标签）"
+            need_relay="false"
+          fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "MeshAgent $tag" --generate-notes
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "need_mac=${need_mac}" >> "$GITHUB_OUTPUT"
+          echo "need_relay=${need_relay}" >> "$GITHUB_OUTPUT"
 
   # 第二步（默认执行）：在云端 Mac 打包并上传；本机已提前上传时自动跳过
   release-macos:
@@ -134,29 +155,36 @@ jobs:
   release-wss-relay:
     name: 打包 Linux x86_64 WSS 中继并发布
     needs: prepare
+    if: needs.prepare.outputs.need_relay == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
 
-      - name: 编译并打包 mesh-wss-relay（Linux x86_64）
+      - name: 安装 musl 静态链接工具
+        run: sudo apt-get update -y && sudo apt-get install -y musl-tools
+
+      - name: 编译并打包 mesh-wss-relay（Linux x86_64 静态二进制）
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          cargo build --release -p mesh-wss-relay
-          test -x target/release/mesh-wss-relay
-          strip target/release/mesh-wss-relay || true
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p mesh-wss-relay
+          bin="target/x86_64-unknown-linux-musl/release/mesh-wss-relay"
+          test -x "$bin"
+          strip "$bin" || true
           out_dir="target/release/bundle/wss-relay"
           mkdir -p "$out_dir"
           tarball="mesh-wss-relay-v${VERSION}-linux-x86_64.tar.gz"
-          tar -C target/release -czf "${out_dir}/${tarball}" mesh-wss-relay
+          tar -C target/x86_64-unknown-linux-musl/release -czf "${out_dir}/${tarball}" mesh-wss-relay
           (cd "$out_dir" && sha256sum "$tarball" > "${tarball}.sha256")
           ls -lh "$out_dir"
 

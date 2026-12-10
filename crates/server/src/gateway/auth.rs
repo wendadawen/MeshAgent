@@ -1,6 +1,6 @@
 //! 一次性配对码（含首次配对码）、Link 凭证签发与分级鉴权。所有 Link 一律平等，没有本机特权身份。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use mesh_protocol::{LinkInfo, LinkLevel, PairingPayload};
 use mesh_transport::{NoiseKeypair, sanitize_relay_url_for_pairing};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 use uuid::Uuid;
 
 use crate::ServerError;
@@ -35,6 +36,13 @@ pub struct Principal {
     pub level: LinkLevel,
 }
 
+/// Link 权限或存活状态变更广播（用于实时切断被撤销或被降级连接）。
+#[derive(Debug, Clone)]
+pub enum LinkChange {
+    Revoked(String),
+    LevelChanged { link_id: String, level: LinkLevel },
+}
+
 /// 配对与鉴权错误。
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -44,6 +52,8 @@ pub enum AuthError {
     PairingExpired,
     #[error("待使用的配对码已达上限")]
     PairingLimit,
+    #[error("认证失败次数过多，请稍后再试")]
+    RateLimited,
     #[error("{0}")]
     Invalid(String),
     #[error("未找到指定 Link: {0}")]
@@ -78,8 +88,9 @@ pub struct AuthService {
     first_code_path: PathBuf,
     pending: Mutex<VecDeque<PendingCode>>,
     auth_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
+    valid_token_hashes: RwLock<HashSet<String>>,
     write_lock: Mutex<()>,
-    revoked_tx: broadcast::Sender<String>,
+    revoked_tx: broadcast::Sender<LinkChange>,
 }
 
 impl AuthService {
@@ -104,6 +115,7 @@ impl AuthService {
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
             pending: Mutex::new(VecDeque::new()),
             auth_failures: Mutex::new(HashMap::new()),
+            valid_token_hashes: RwLock::new(HashSet::new()),
             write_lock: Mutex::new(()),
             revoked_tx,
         })
@@ -198,20 +210,30 @@ impl AuthService {
     }
 
     /// 核销配对码并签发 Link 凭证。明文凭证只返回这一次，库中仅存哈希。
+    ///
+    /// 超限时施加 100ms 焦油坑退避但仍允许核销内存中的合法 244-bit 一次性配对码，
+    /// 防止共享 `"pair:relay"` 桶被恶意探测永久锁死远端正常配对。
     pub async fn redeem_pairing_code(
         &self,
         peer: &str,
         code: &str,
         link_name: &str,
     ) -> Result<(LinkInfo, String), AuthError> {
-        let bucket = rate_limit_bucket(peer);
-        self.check_rate_limit(&bucket).await?;
+        let bucket = format!("pair:{}", rate_limit_bucket(peer));
+        let limited = self.check_rate_limit(&bucket).await.is_err();
+        if limited {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let link_name = valid_name(link_name)?;
         let payload = match PairingPayload::decode(code) {
             Ok(p) if p.node_id == self.node_id => p,
             _ => {
                 self.record_auth_failure(&bucket).await;
-                return Err(AuthError::PairingInvalid);
+                return Err(if limited {
+                    AuthError::RateLimited
+                } else {
+                    AuthError::PairingInvalid
+                });
             }
         };
         let now = now_secs();
@@ -223,12 +245,20 @@ impl AuthService {
             let Some(item) = index.and_then(|i| pending.remove(i)) else {
                 drop(pending);
                 self.record_auth_failure(&bucket).await;
-                return Err(AuthError::PairingInvalid);
+                return Err(if limited {
+                    AuthError::RateLimited
+                } else {
+                    AuthError::PairingInvalid
+                });
             };
             if item.expires_at <= now {
                 drop(pending);
                 self.record_auth_failure(&bucket).await;
-                return Err(AuthError::PairingExpired);
+                return Err(if limited {
+                    AuthError::RateLimited
+                } else {
+                    AuthError::PairingExpired
+                });
             }
             item
         };
@@ -241,11 +271,12 @@ impl AuthService {
             paired_at: seen,
             last_seen_at: seen,
         };
+        let hash = token_hash(&token);
         if let Err(err) = self
             .store
             .save_link(&StoredLink {
                 info: info.clone(),
-                token_hash: token_hash(&token),
+                token_hash: hash.clone(),
             })
             .await
         {
@@ -253,26 +284,51 @@ impl AuthService {
             self.pending.lock().await.push_front(consumed);
             return Err(err.into());
         }
+        self.valid_token_hashes.write().await.insert(hash);
         remove_quietly(&self.first_code_path);
         Ok((info, token))
     }
 
-    /// 按凭证哈希查找已配对 Link。
+    /// 按凭证哈希查找已配对 Link：
+    /// - 先做 64 位十六进制格式校验（零 SHA-256 / 零 SQLite 拦截任意畸形大串）；
+    /// - 命中内存有效哈希集合的合法设备永远直通；
+    /// - 未命中且限流桶已满时施加 100ms 焦油坑退避，避免 SQLite 洪水同时不误杀冷重启后的合法设备。
     pub async fn authenticate(&self, peer: &str, token: &str) -> Result<Principal, AuthError> {
-        let bucket = rate_limit_bucket(peer);
-        self.check_rate_limit(&bucket).await?;
-        let Some(link) = self
-            .store
-            .find_link_by_token_hash(&token_hash(token))
-            .await?
-        else {
+        let bucket = format!("auth:{}", rate_limit_bucket(peer));
+        let valid_shape = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_shape {
+            let limited = self.check_rate_limit(&bucket).await.is_err();
             self.record_auth_failure(&bucket).await;
-            return Err(AuthError::Unauthorized);
-        };
-        self.store.touch_link(&link.info.id, now_ms()).await?;
-        Ok(Principal {
-            link_id: link.info.id,
-            level: link.info.level,
+            return Err(if limited {
+                AuthError::RateLimited
+            } else {
+                AuthError::Unauthorized
+            });
+        }
+        let hash = token_hash(token);
+        let in_cache = self.valid_token_hashes.read().await.contains(&hash);
+        let limited = !in_cache && self.check_rate_limit(&bucket).await.is_err();
+        if limited {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(link) = self.store.find_link_by_token_hash(&hash).await? {
+            if !in_cache {
+                self.valid_token_hashes.write().await.insert(hash);
+            }
+            self.store.touch_link(&link.info.id, now_ms()).await?;
+            return Ok(Principal {
+                link_id: link.info.id,
+                level: link.info.level,
+            });
+        }
+        if in_cache {
+            self.valid_token_hashes.write().await.remove(&hash);
+        }
+        self.record_auth_failure(&bucket).await;
+        Err(if limited {
+            AuthError::RateLimited
+        } else {
+            AuthError::Unauthorized
         })
     }
 
@@ -284,7 +340,7 @@ impl AuthService {
             .get(bucket)
             .is_some_and(|queue| queue.len() >= AUTH_FAIL_LIMIT)
         {
-            return Err(AuthError::Invalid("认证失败次数过多，请稍后再试".into()));
+            return Err(AuthError::RateLimited);
         }
         Ok(())
     }
@@ -302,7 +358,10 @@ impl AuthService {
         {
             guard.remove(&oldest_key);
         }
-        guard.entry(bucket.to_owned()).or_default().push_back(now);
+        let q = guard.entry(bucket.to_owned()).or_default();
+        if q.len() < AUTH_FAIL_LIMIT {
+            q.push_back(now);
+        }
     }
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, AuthError> {
@@ -343,7 +402,12 @@ impl AuthService {
             }
         }
         self.store.update_link_level(link_id, level).await?;
-        self.link(link_id).await
+        let updated = self.link(link_id).await?;
+        let _ = self.revoked_tx.send(LinkChange::LevelChanged {
+            link_id: updated.id.clone(),
+            level: updated.level,
+        });
+        Ok(updated)
     }
 
     /// 撤销 Link 凭证；禁止撤销当前自身 Link 或最后一个管理员，避免误锁死 Hub。
@@ -369,13 +433,16 @@ impl AuthService {
         }
         let removed = self.store.delete_link(link_id).await?;
         if removed {
-            let _ = self.revoked_tx.send(link_id.to_owned());
+            self.valid_token_hashes.write().await.clear();
+            let _ = self
+                .revoked_tx
+                .send(LinkChange::Revoked(link_id.to_owned()));
         }
         Ok(removed)
     }
 
-    /// 订阅 Link 撤销通知，使在线的被踢 Link 立刻断开。
-    pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
+    /// 订阅 Link 撤销与权限变更通知，使在线连接即时同步生效。
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<LinkChange> {
         self.revoked_tx.subscribe()
     }
 }
@@ -413,16 +480,7 @@ fn token_hash(token: &str) -> String {
 }
 
 fn ct_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
 fn rate_limit_bucket(peer: &str) -> String {

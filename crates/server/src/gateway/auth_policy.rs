@@ -27,23 +27,81 @@ pub(crate) async fn authorize_write_target(
                 ));
             }
         }
-        Command::SendMessage { session_id, .. }
-        | Command::PromoteQueuedMessage { session_id, .. }
-        | Command::ArchiveSession { session_id, .. }
-        | Command::SwitchSessionAgent { session_id, .. }
-        | Command::SetSessionRoster { session_id, .. } => {
-            if let Ok(session) = state.sessions.get_session(session_id).await
-                && session.permission == PermissionMode::Auto
-            {
+        Command::ListDirs { path: Some(dir) } if !dir.trim().is_empty() => {
+            let expanded = external_files::expand_tilde_path(dir)
+                .unwrap_or_else(|_| std::path::PathBuf::from(dir.trim()));
+            let canon = tokio::fs::canonicalize(&expanded).await.unwrap_or(expanded);
+            if external_files::is_inside_sensitive_dir(&canon, Path::new(&state.meta.data_dir)) {
                 return Err(ErrorPayload::new(
                     ErrorCode::Forbidden,
-                    "读写权限 Link 不能操控自动放行（Auto）会话，请联系管理员处理",
+                    "读写权限 Link 禁止浏览受保护的敏感凭据目录",
+                ));
+            }
+        }
+        Command::SendMessage { session_id, .. }
+        | Command::PromoteQueuedMessage { session_id, .. }
+        | Command::CancelQueuedMessage { session_id, .. }
+        | Command::RespondQuestion { session_id, .. }
+        | Command::SetSessionPermission { session_id, .. }
+        | Command::CompactSession { session_id }
+        | Command::RenameSession { session_id, .. }
+        | Command::ArchiveSession { session_id, .. }
+        | Command::ClearSession { session_id, .. }
+        | Command::SwitchSessionAgent { session_id, .. }
+        | Command::SetSessionModel { session_id, .. }
+        | Command::SetSessionRoster { session_id, .. }
+        | Command::WakeSession { session_id, .. }
+        | Command::SleepSession { session_id, .. }
+        | Command::InterruptSession { session_id, .. }
+        | Command::WorkspaceGitCommit { session_id, .. } => {
+            let blocked = session_family_has_auto(state, session_id).await;
+            if blocked {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "读写权限 Link 不能操控自动放行（Auto）或其关联父子编组会话，请联系管理员处理",
                 ));
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// 检查目标会话及其整棵父子家族树是否包含任意 `Auto` 权限会话或 `Auto` 编组行，
+/// 彻底封死低权限 `Write` Link 借 `Ask` 子会话唤醒 `Auto` 父会话或借 `Ask` 父会话驱使 `Auto` 子会话。
+async fn session_family_has_auto(state: &AppState, session_id: &str) -> bool {
+    let Ok(session) = state.sessions.get_session(session_id).await else {
+        return false;
+    };
+    if session.permission == PermissionMode::Auto
+        || session
+            .roster
+            .rows
+            .iter()
+            .any(|row| row.permission == Some(PermissionMode::Auto))
+    {
+        return true;
+    }
+    if let Some(ref pid) = session.parent_id {
+        if let Ok(parent) = state.sessions.get_session(pid).await
+            && (parent.permission == PermissionMode::Auto
+                || parent
+                    .roster
+                    .rows
+                    .iter()
+                    .any(|row| row.permission == Some(PermissionMode::Auto)))
+        {
+            return true;
+        }
+    } else if let Ok(all) = state.store.list_sessions(false, None).await
+        && all.iter().any(|child| {
+            child.parent_id.as_deref() == Some(session_id)
+                && child.permission == PermissionMode::Auto
+        })
+    {
+        return true;
+    }
+    false
 }
 
 /// 按 Link 权限级别与细粒度策略校验指令。未持有凭证的连接不走这里。
@@ -122,6 +180,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::KillSessionProcess { .. }
         | Command::BgTaskStop { .. }
         | Command::ReadServerLog { .. }
+        | Command::RespondApproval { .. }
         | Command::WebBrowserEnsure { .. }
         | Command::WebCdpTargets { .. }
         | Command::WebCdpNewTab { .. }
@@ -138,7 +197,6 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::PromoteQueuedMessage { .. }
         | Command::CancelQueuedMessage { .. }
         | Command::InterruptSession { .. }
-        | Command::RespondApproval { .. }
         | Command::RespondQuestion { .. }
         | Command::SetSessionModel { .. }
         | Command::SetSessionPermission { .. }

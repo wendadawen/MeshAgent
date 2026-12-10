@@ -23,6 +23,7 @@ serde.workspace = true                   # 序列化支持
 serde_json.workspace = true              # JSON 编解码
 sha2.workspace = true                    # 凭证哈希校验
 sqlx.workspace = true                    # 本地 SQLite 数据库
+subtle.workspace = true                  # 常量时间凭证校验
 thiserror.workspace = true               # 错误定义
 tokio.workspace = true                   # 异步运行时
 tokio-tungstenite.workspace = true       # 第 5 期本机 CDP WebSocket 客户端

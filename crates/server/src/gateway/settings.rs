@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mesh_protocol::{HubSettings, ProviderKind};
 use mesh_providers::normalize_auto_compact;
-use mesh_transport::validate_relay_url;
+use mesh_transport::{sanitize_relay_url_for_pairing, validate_relay_url};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, watch};
 
@@ -122,10 +122,19 @@ impl SettingsService {
             next.relay_url = if trimmed.is_empty() {
                 None
             } else {
-                Some(
-                    validate_relay_url(trimmed)
-                        .map_err(|err| SettingsError::Invalid(err.to_string()))?,
-                )
+                let validated = validate_relay_url(trimmed)
+                    .map_err(|err| SettingsError::Invalid(err.to_string()))?;
+                // 若前端提交的是同域名的脱敏地址（未携带 ?token=），保留已存口令防止微调设置时误清空。
+                let same_base_without_token = !validated.contains('?')
+                    && prev.relay_url.as_deref().is_some_and(|old| {
+                        sanitize_relay_url_for_pairing(old)
+                            == sanitize_relay_url_for_pairing(&validated)
+                    });
+                if same_base_without_token {
+                    prev.relay_url.clone()
+                } else {
+                    Some(validated)
+                }
             };
         }
         if let Some(map) = auto_compact {
