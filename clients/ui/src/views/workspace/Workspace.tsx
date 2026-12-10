@@ -238,24 +238,26 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
         )}
       </div>
       <div className={styles.body}>
-        {dynamic ? (
-          dynamic.type === "term" ? (
-            <TerminalTab
-              key={`${session.id}:${dynamic.id}`}
-              session={session}
-              tab={dynamic}
-              siblingTabs={panel.tabs}
-            />
+        <div key={tab} className={styles.tabPane}>
+          {dynamic ? (
+            dynamic.type === "term" ? (
+              <TerminalTab
+                key={`${session.id}:${dynamic.id}`}
+                session={session}
+                tab={dynamic}
+                siblingTabs={panel.tabs}
+              />
+            ) : (
+              <WebTab key={session.id} session={session} tab={dynamic} />
+            )
+          ) : tab === "git" ? (
+            <GitTab key={session.id} session={session} />
+          ) : tab === "proc" ? (
+            <ProcessesTab key={session.id} session={session} />
           ) : (
-            <WebTab key={session.id} session={session} tab={dynamic} />
-          )
-        ) : tab === "git" ? (
-          <GitTab key={session.id} session={session} />
-        ) : tab === "proc" ? (
-          <ProcessesTab key={session.id} session={session} />
-        ) : (
-          <FilesTab key={session.id} session={session} />
-        )}
+            <FilesTab key={session.id} session={session} />
+          )}
+        </div>
       </div>
     </div>
   );

@@ -11,19 +11,20 @@
   max-width: calc(100vw - 16px);
   max-height: var(--pop-max-h, calc(100vh - 24px));
   padding: 5px;
+  overflow-x: hidden;
   overflow-y: auto;
   border-radius: var(--radius-xl);
   background: var(--color-surface);
   box-shadow:
     var(--shadow-pop),
     0 0 0 1px var(--color-line);
-  animation: pop-in 0.15s var(--ease);
+  animation: pop-in 0.18s var(--ease-spring);
 }
 
 @keyframes pop-in {
   from {
     opacity: 0;
-    transform: scale(0.97);
+    transform: translateY(-4px) scale(0.975);
   }
 }
 
@@ -98,7 +99,8 @@
   justify-content: center;
   padding: 24px;
   background: var(--color-scrim);
-  animation: fade 0.2s ease;
+  backdrop-filter: blur(4px);
+  animation: fade 0.22s var(--ease-spring);
 }
 
 @keyframes fade {
@@ -118,7 +120,7 @@
   box-shadow:
     var(--shadow-pop),
     0 0 0 1px var(--color-line);
-  animation: dlg-in 0.25s var(--ease);
+  animation: dlg-in 0.24s var(--ease-spring);
 }
 
 .dlgNarrow {
@@ -128,7 +130,7 @@
 @keyframes dlg-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.98);
+    transform: translateY(8px) scale(0.975);
   }
 }
 

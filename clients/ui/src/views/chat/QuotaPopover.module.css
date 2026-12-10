@@ -2,7 +2,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: min(320px, calc(100vw - 32px));
+  width: min(336px, calc(100vw - 26px));
+  max-width: 100%;
   padding: 10px 12px 8px;
 }
 
@@ -30,7 +31,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 320px;
+  max-height: 340px;
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
@@ -38,6 +40,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
   padding: 8px 10px;
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
@@ -77,15 +80,22 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   font-size: var(--fs-xs);
 }
 
 .bucketLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   color: var(--color-text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bucketMeta {
   display: inline-flex;
+  flex: none;
   align-items: baseline;
   gap: 6px;
   font-family: var(--font-mono);
@@ -108,8 +118,11 @@
 }
 
 .reset {
+  font-family: var(--font-mono);
   font-size: var(--fs-2xs);
+  line-height: 1.3;
   color: var(--color-text-4);
+  text-align: right;
 }
 
 .fallback {

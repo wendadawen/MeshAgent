@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { QrScanner } from "../../components/QrScanner";
+import { SearchableSelect } from "../../components/SearchableSelect";
 import { Button, IconButton, Select, Switch, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
@@ -153,9 +154,12 @@ export function RosterEditor(props: {
                   onChange={(v) => changeProvider(idx, v as ProviderKind)}
                 />
                 {models.length > 0 ? (
-                  <Select
+                  <SearchableSelect
                     value={curModel?.id ?? row.model}
                     title="模型"
+                    searchThreshold={8}
+                    searchPlaceholder="搜索模型…"
+                    emptyText="无匹配模型"
                     groups={[{ options: models.map((m) => ({ value: m.id, label: m.label })) }]}
                     onChange={(v) => changeModel(idx, row.provider, v)}
                   />

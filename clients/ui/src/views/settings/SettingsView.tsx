@@ -171,7 +171,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
         </nav>
         <div className={styles.content}>
           {showContent ? (
-            <div className={styles.contentIn}>
+            <div key={`${current}:${agent ?? ""}`} className={styles.contentIn}>
               {props.narrow || (current === "agents" && agent) ? null : (
                 <h1 className={styles.heading}>{TITLES[current]}</h1>
               )}

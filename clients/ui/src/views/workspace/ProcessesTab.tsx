@@ -1,6 +1,6 @@
 // 工作区「进程」标签页：统一展示 Hub 托管后台任务/定时器与会话真实 OS 进程树，支持日志查看与安全停止。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { reportError } from "../../state/errors";
@@ -109,6 +109,7 @@ export function ProcessesTab(props: { session: Session }) {
   const [logText, setLogText] = useState<string>("");
   const [logTruncated, setLogTruncated] = useState(false);
   const [logLoading, setLogLoading] = useState(false);
+  const [logFilter, setLogFilter] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const killConfirm = useConfirmAction();
   const mountedRef = useRef(true);
@@ -181,6 +182,7 @@ export function ProcessesTab(props: { session: Session }) {
     setExpandedLogId(null);
     setLogText("");
     setLogTruncated(false);
+    setLogFilter("");
     void refresh();
   }, [refresh]);
 
@@ -229,13 +231,28 @@ export function ProcessesTab(props: { session: Session }) {
   const toggleLog = (taskId: string) => {
     if (expandedLogId === taskId) {
       setExpandedLogId(null);
+      setLogFilter("");
       return;
     }
     setExpandedLogId(taskId);
     setLogText("");
     setLogTruncated(false);
+    setLogFilter("");
     void loadLog(taskId);
   };
+
+  const filteredLog = useMemo(() => {
+    const tokens = logFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0 || !logText) {
+      return { active: false, text: logText, matched: 0, total: 0 };
+    }
+    const lines = logText.split("\n");
+    const kept = lines.filter((line) => {
+      const lower = line.toLowerCase();
+      return tokens.every((tok) => lower.includes(tok));
+    });
+    return { active: true, text: kept.join("\n"), matched: kept.length, total: lines.length };
+  }, [logText, logFilter]);
 
   const summaryParts: string[] = [];
   if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个后台任务`);
@@ -316,6 +333,9 @@ export function ProcessesTab(props: { session: Session }) {
                             : logTruncated
                               ? "尾部日志（已截断）"
                               : "输出日志"}
+                          {filteredLog.active
+                            ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行`
+                            : ""}
                         </span>
                         <Button
                           size="xs"
@@ -325,7 +345,39 @@ export function ProcessesTab(props: { session: Session }) {
                           刷新
                         </Button>
                       </div>
-                      <pre className={styles.logPre}>{logText || "（暂无输出）"}</pre>
+                      <div className={styles.logFilter}>
+                        <Icon name="search" size={12} />
+                        <input
+                          type="text"
+                          value={logFilter}
+                          placeholder="筛选日志…"
+                          aria-label="筛选后台任务日志"
+                          onChange={(e) => setLogFilter(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape" && logFilter) {
+                              e.stopPropagation();
+                              setLogFilter("");
+                            }
+                          }}
+                        />
+                        {logFilter ? (
+                          <button
+                            type="button"
+                            className={styles.logFilterClear}
+                            aria-label="清空筛选"
+                            onClick={() => setLogFilter("")}
+                          >
+                            <Icon name="x" size={11} />
+                          </button>
+                        ) : null}
+                      </div>
+                      <pre className={styles.logPre}>
+                        {!logText
+                          ? "（暂无输出）"
+                          : filteredLog.active && filteredLog.matched === 0
+                            ? "（无匹配日志行）"
+                            : filteredLog.text}
+                      </pre>
                     </div>
                   ) : null}
                 </div>

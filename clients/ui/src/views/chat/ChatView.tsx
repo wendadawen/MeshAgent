@@ -1,14 +1,15 @@
 // 对话页：顶栏 + 消息流 + 底部悬浮输入舱；不在底部时显示「回到底部 / 新消息」胶囊。
 
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded, loadEarlier } from "../../state/actions";
-import { useActiveSession } from "../../state/selectors";
+import { useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { openDialog, setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
+import { ChatSearchBar, findMatchingEntryKeys } from "./ChatSearchBar";
 import { Flow } from "./Flow";
 import { TopBar } from "./TopBar";
 import { useChatScroll } from "./useChatScroll";
@@ -59,21 +60,99 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     );
   }
   return (
-    <section key={session.id} className={styles.chat}>
+    <ActiveChatView
+      key={session.id}
+      session={session}
+      narrow={props.narrow}
+      collapsed={props.collapsed}
+      onExpand={props.onExpand}
+    />
+  );
+}
+
+function ActiveChatView(props: {
+  session: Session;
+  narrow: boolean;
+  collapsed: boolean;
+  onExpand: () => void;
+}) {
+  const { session } = props;
+  const timeline = useTimeline(session.id);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const matchedKeys = useMemo(
+    () => (searchOpen ? findMatchingEntryKeys(timeline.entries, searchQuery) : []),
+    [searchOpen, timeline.entries, searchQuery],
+  );
+  const matchedSet = useMemo(() => new Set(matchedKeys), [matchedKeys]);
+  const safeIdx = matchedKeys.length > 0 ? Math.min(activeIdx, matchedKeys.length - 1) : 0;
+  const activeMatchKey = matchedKeys[safeIdx] ?? null;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
+        // 对话框打开时不抢焦点；普通对话页拦截浏览器默认查找改用内置会话搜索。
+        if (document.querySelector('[role="dialog"]')) return;
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const stepMatch = useCallback(
+    (delta: number) => {
+      if (matchedKeys.length === 0) return;
+      setActiveIdx((cur) => (cur + delta + matchedKeys.length) % matchedKeys.length);
+    },
+    [matchedKeys.length],
+  );
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+    setActiveIdx(0);
+  }, []);
+
+  return (
+    <section className={styles.chat}>
       <TopBar
         session={session}
         narrow={props.narrow}
         collapsed={props.collapsed}
         onExpand={props.onExpand}
+        searchOpen={searchOpen}
+        onToggleSearch={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
       />
+      {searchOpen ? (
+        <ChatSearchBar
+          query={searchQuery}
+          matchCount={matchedKeys.length}
+          activeIndex={safeIdx}
+          onChange={(q) => {
+            setSearchQuery(q);
+            setActiveIdx(0);
+          }}
+          onPrev={() => stepMatch(-1)}
+          onNext={() => stepMatch(1)}
+          onClose={closeSearch}
+        />
+      ) : null}
       <div className={styles.stage}>
-        <ChatScroll session={session} />
+        <ChatScroll session={session} matchedKeys={matchedSet} activeMatchKey={activeMatchKey} />
       </div>
     </section>
   );
 }
 
-function ChatScroll(props: { session: Session }) {
+function ChatScroll(props: {
+  session: Session;
+  matchedKeys: ReadonlySet<string>;
+  activeMatchKey: string | null;
+}) {
   const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
   const lastSeq = useMesh((s) => s.timelines[props.session.id]?.lastSeq ?? 0);
   const hasMore = useMesh((s) => s.timelines[props.session.id]?.hasMore ?? false);
@@ -87,11 +166,23 @@ function ChatScroll(props: { session: Session }) {
     onLoadEarlier,
   });
 
+  useEffect(() => {
+    if (!props.activeMatchKey || !flow.current) return;
+    const target = flow.current.querySelector(
+      `[data-entry-key="${CSS.escape(props.activeMatchKey)}"]`,
+    );
+    target?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [props.activeMatchKey, flow]);
+
   return (
     <div className={styles.scroll} ref={scroll} onScroll={onScroll}>
       <div className={styles.column}>
         <div className={styles.flow} ref={flow}>
-          <Flow session={props.session} />
+          <Flow
+            session={props.session}
+            matchedKeys={props.matchedKeys}
+            activeMatchKey={props.activeMatchKey}
+          />
         </div>
         <div className={styles.dock} ref={dock}>
           <div className={styles.dockIn}>

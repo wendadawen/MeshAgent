@@ -7,6 +7,10 @@ pub mod updater;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 
 use mesh_connector::{
     ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool,
@@ -110,14 +114,8 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // macOS 关窗只隐藏，保持连接与通知；点 Dock 图标时再显示。
             #[cfg(target_os = "macos")]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == MAIN_WINDOW
-            {
-                api.prevent_close();
-                let _ = window.hide();
-            }
+            handle_macos_window_event(window, event);
             #[cfg(not(target_os = "macos"))]
             let _ = (window, event);
         })
@@ -164,9 +162,60 @@ pub fn run() {
 #[cfg(target_os = "macos")]
 const MAIN_WINDOW: &str = "main";
 
+/// macOS 全屏下点红叉关窗时先退出全屏、退出完成后再隐藏，避免直接 `hide()` 把系统锁死在空白黑屏 Space。
+#[cfg(target_os = "macos")]
+static HIDE_AFTER_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    if window.label() != MAIN_WINDOW {
+        return;
+    }
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if window.is_fullscreen().unwrap_or(false) {
+                let already_waiting = HIDE_AFTER_FULLSCREEN.swap(true, Ordering::SeqCst);
+                let _ = window.set_fullscreen(false);
+                if !already_waiting {
+                    let win = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        let mut tick = tokio::time::interval(Duration::from_millis(50));
+                        while HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst)
+                            && Instant::now() < deadline
+                        {
+                            tick.tick().await;
+                            if !win.is_fullscreen().unwrap_or(false) {
+                                if HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst) {
+                                    let _ = win.hide();
+                                }
+                                return;
+                            }
+                        }
+                        HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
+                    });
+                }
+            } else {
+                HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
+                let _ = window.hide();
+            }
+        }
+        tauri::WindowEvent::Resized(_)
+            if HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst)
+                && !window.is_fullscreen().unwrap_or(false)
+                && HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst) =>
+        {
+            let _ = window.hide();
+        }
+        _ => {}
+    }
+}
+
 /// 重新显示主窗口；若窗口已被销毁则按配置重建。
 #[cfg(target_os = "macos")]
 fn reveal_main_window(handle: &AppHandle) {
+    HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
     if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
         let _ = window.unminimize();
         let _ = window.show();

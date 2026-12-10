@@ -1,6 +1,6 @@
 // 模型弹层：当前 Agent 可用的模型、推理强度、Thinking 与 Fast 开关；底部支持空闲时跨 Agent 切换。
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Segmented, Switch } from "../../components/controls";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
@@ -12,6 +12,7 @@ import type { ModelInfo, ProviderKind, Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
 const LARGE_HANDOFF_TOKENS = 160_000;
+const MODEL_SEARCH_THRESHOLD = 8;
 
 export function ModelMenu(props: { session: Session; busy: boolean }) {
   const { session } = props;
@@ -22,6 +23,21 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
   const [switching, setSwitching] = useState(false);
   const [busyTarget, setBusyTarget] = useState<ProviderKind | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<ProviderKind | null>(null);
+  const [query, setQuery] = useState("");
+
+  useEffect(() => {
+    setQuery("");
+  }, [session.provider, switching]);
+
+  const showSearch = models.length >= MODEL_SEARCH_THRESHOLD;
+  const filteredModels = useMemo(() => {
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!showSearch || tokens.length === 0) return models;
+    return models.filter((m) => {
+      const hay = `${m.label} ${m.id}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+  }, [models, query, showSearch]);
 
   const pick = (m: ModelInfo) => {
     const effort =
@@ -138,24 +154,58 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
           </div>
         )
       ) : (
-        <div className={styles.mlist}>
-          {models.map((m) => {
-            const tiers = m.context_tiers ?? [];
-            const metaParts = [
-              tiers.length === 1 ? formatContextTier(tiers[0]) : "",
-              m.supports_image ? "" : "不收图片",
-            ].filter(Boolean);
-            return (
-              <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
-                <span className={styles.mname}>{m.label}</span>
-                <span className={styles.mmeta}>{metaParts.join(" · ")}</span>
-                <span className={styles.mcheck}>
-                  {m.id === session.model ? <Icon name="check" size={14} /> : null}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <>
+          {showSearch ? (
+            <div className={styles.msearch}>
+              <Icon name="search" size={13} />
+              <input
+                type="text"
+                value={query}
+                placeholder="搜索模型…"
+                aria-label="搜索模型"
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && query) {
+                    e.stopPropagation();
+                    setQuery("");
+                  }
+                }}
+              />
+              {query ? (
+                <button
+                  type="button"
+                  className={styles.msearchClear}
+                  aria-label="清空搜索"
+                  onClick={() => setQuery("")}
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          <div className={styles.mlist}>
+            {filteredModels.length === 0 ? (
+              <div className={styles.mempty}>无匹配模型</div>
+            ) : (
+              filteredModels.map((m) => {
+                const tiers = m.context_tiers ?? [];
+                const metaParts = [
+                  tiers.length === 1 ? formatContextTier(tiers[0]) : "",
+                  m.supports_image ? "" : "不收图片",
+                ].filter(Boolean);
+                return (
+                  <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
+                    <span className={styles.mname}>{m.label}</span>
+                    <span className={styles.mmeta}>{metaParts.join(" · ")}</span>
+                    <span className={styles.mcheck}>
+                      {m.id === session.model ? <Icon name="check" size={14} /> : null}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </>
       )}
       {!switching && current && (current.context_tiers?.length ?? 0) > 1 ? (
         <>

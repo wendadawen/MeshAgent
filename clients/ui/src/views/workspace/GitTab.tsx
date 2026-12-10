@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Select, Tag } from "../../components/controls";
+import { Button, IconButton, Tag } from "../../components/controls";
+import { SearchableSelect } from "../../components/SearchableSelect";
 import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
 import type { GitCommitDetail, GitCommitInfo, GitStatusFile, Session } from "../../state/types";
@@ -93,12 +94,11 @@ function filterDiffByFile(diff: string, filePath: string | null): string {
   return matched.length > 0 ? matched.join("") : diff;
 }
 
-function branchLabel(b: { name: string; current: boolean; ahead: number; behind: number }): string {
+function branchTrackMeta(b: { ahead: number; behind: number }): string | undefined {
   const track = [b.ahead > 0 ? `↑${b.ahead}` : "", b.behind > 0 ? `↓${b.behind}` : ""]
     .filter(Boolean)
     .join(" ");
-  const base = b.current ? `* ${b.name}` : b.name;
-  return track ? `${base} (${track})` : base;
+  return track || undefined;
 }
 
 export function GitTab(props: { session: Session }) {
@@ -110,6 +110,7 @@ export function GitTab(props: { session: Session }) {
   const [searchText, setSearchText] = useState("");
   const [limit, setLimit] = useState(80);
   const [dirtyOpen, setDirtyOpen] = useState(false);
+  const [dirtyFilter, setDirtyFilter] = useState("");
   const [dirtyDiff, setDirtyDiff] = useState<{
     title: string;
     path: string | null;
@@ -118,6 +119,7 @@ export function GitTab(props: { session: Session }) {
   } | null>(null);
   const [detail, setDetail] = useState<GitCommitDetail | null>(null);
   const [detailFile, setDetailFile] = useState<string | null>(null);
+  const [detailFileFilter, setDetailFileFilter] = useState("");
   const [loadingDetail, setLoadingDetail] = useState(false);
   const mountedRef = useRef(true);
   const graphReqRef = useRef(0);
@@ -199,9 +201,14 @@ export function GitTab(props: { session: Session }) {
 
   const branchGroups = useMemo(() => {
     const branches = graph?.branches ?? [];
-    const local = branches.filter((b) => !b.remote);
+    const local = [...branches.filter((b) => !b.remote)].sort((a, b) =>
+      a.current === b.current ? 0 : a.current ? -1 : 1,
+    );
     const remote = branches.filter((b) => b.remote);
-    const groups = [
+    const groups: {
+      label: string;
+      options: { value: string; label: string; meta?: string }[];
+    }[] = [
       {
         label: "范围",
         options: [{ value: "", label: "全部分支" }],
@@ -209,18 +216,36 @@ export function GitTab(props: { session: Session }) {
     ];
     if (local.length > 0) {
       groups.push({
-        label: "本地分支",
-        options: local.map((b) => ({ value: b.name, label: branchLabel(b) })),
+        label: `本地分支 (${local.length})`,
+        options: local.map((b) => ({
+          value: b.name,
+          label: b.current ? `* ${b.name}` : b.name,
+          meta: branchTrackMeta(b),
+        })),
       });
     }
     if (remote.length > 0) {
       groups.push({
-        label: "远程分支",
+        label: `远程分支 (${remote.length})`,
         options: remote.map((b) => ({ value: b.name, label: b.name })),
       });
     }
     return groups;
   }, [graph?.branches]);
+
+  const dirtyKeyword = dirtyFilter.trim().toLowerCase();
+  const visibleDirtyFiles = useMemo(() => {
+    const files = graph?.dirty_files ?? [];
+    if (!dirtyKeyword) return files;
+    return files.filter((f) => f.path.toLowerCase().includes(dirtyKeyword));
+  }, [graph?.dirty_files, dirtyKeyword]);
+
+  const detailFileKeyword = detailFileFilter.trim().toLowerCase();
+  const visibleDetailFiles = useMemo(() => {
+    const files = detail?.files ?? [];
+    if (!detailFileKeyword) return files;
+    return files.filter((f) => f.path.toLowerCase().includes(detailFileKeyword));
+  }, [detail?.files, detailFileKeyword]);
 
   const rows = useMemo(() => computeGraphRows(graph?.commits ?? []), [graph?.commits]);
 
@@ -267,7 +292,13 @@ export function GitTab(props: { session: Session }) {
     return (
       <div className={styles.root}>
         <div className={styles.header}>
-          <IconButton title="返回" onClick={() => setDetail(null)}>
+          <IconButton
+            title="返回"
+            onClick={() => {
+              setDetail(null);
+              setDetailFileFilter("");
+            }}
+          >
             <Icon name="back" size={14} />
           </IconButton>
           <button
@@ -296,8 +327,28 @@ export function GitTab(props: { session: Session }) {
               </button>
             ) : null}
           </div>
+          {detail.files.length >= 6 ? (
+            <div className={styles.inlineFilter}>
+              <Icon name="search" size={12} />
+              <input
+                value={detailFileFilter}
+                placeholder="筛选变更文件…"
+                onChange={(e) => setDetailFileFilter(e.target.value)}
+              />
+              {detailFileFilter ? (
+                <button
+                  type="button"
+                  className={styles.clearBtn}
+                  aria-label="清空文件筛选"
+                  onClick={() => setDetailFileFilter("")}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <div className={styles.fileList}>
-            {detail.files.map((f) => (
+            {visibleDetailFiles.map((f) => (
               <button
                 key={f.path}
                 type="button"
@@ -333,9 +384,13 @@ export function GitTab(props: { session: Session }) {
     <div className={styles.root}>
       <div className={styles.header}>
         <div className={styles.branchSelect}>
-          <Select
+          <SearchableSelect
             value={selectedBranch}
             groups={branchGroups}
+            icon="branch"
+            wide
+            searchPlaceholder="搜索分支（支持多关键词）…"
+            emptyText="没有匹配的分支"
             onChange={(v) => {
               setSelectedBranch(v);
               setLimit(80);
@@ -388,7 +443,27 @@ export function GitTab(props: { session: Session }) {
                 全部 Diff
               </Button>
             </div>
-            {graph.dirty_files.map((f, i) => (
+            {graph.dirty_files.length >= 6 ? (
+              <div className={styles.inlineFilter}>
+                <Icon name="search" size={12} />
+                <input
+                  value={dirtyFilter}
+                  placeholder="筛选未提交文件…"
+                  onChange={(e) => setDirtyFilter(e.target.value)}
+                />
+                {dirtyFilter ? (
+                  <button
+                    type="button"
+                    className={styles.clearBtn}
+                    aria-label="清空未提交文件筛选"
+                    onClick={() => setDirtyFilter("")}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {visibleDirtyFiles.map((f, i) => (
               <button
                 key={`${f.path}-${f.staged ? "s" : "u"}-${i}`}
                 type="button"

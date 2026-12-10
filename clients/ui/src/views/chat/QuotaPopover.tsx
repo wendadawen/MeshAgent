@@ -196,7 +196,10 @@ export function QuotaPopover(props: {
                   <VendorMark kind={q.provider} size="mark" />
                   <span className={styles.vendor}>{VENDOR_NAME[q.provider]}</span>
                   {active ? <Tag accent>当前</Tag> : null}
-                  {q.plan_label ? <Tag>{q.plan_label}</Tag> : null}
+                  {q.plan_label &&
+                  q.plan_label.trim().toLowerCase() !== VENDOR_NAME[q.provider].toLowerCase() ? (
+                    <Tag>{q.plan_label}</Tag>
+                  ) : null}
                 </div>
                 {official.length > 0 ? (
                   <div className={styles.buckets}>
@@ -206,13 +209,15 @@ export function QuotaPopover(props: {
                       return (
                         <div key={b.label} className={styles.bucket}>
                           <div className={styles.bucketRow}>
-                            <span className={styles.bucketLabel}>{b.label}</span>
+                            <span className={styles.bucketLabel} title={b.label}>
+                              {b.label}
+                            </span>
                             <span className={styles.bucketMeta}>
                               <span className={pctTone(rem)}>剩余 {rem}%</span>
-                              {reset ? <span className={styles.reset}>{reset}</span> : null}
                             </span>
                           </div>
                           <ProgressBar percent={rem} variant="meter" tone="remaining" warnAt={20} />
+                          {reset ? <div className={styles.reset}>{reset}</div> : null}
                         </div>
                       );
                     })}

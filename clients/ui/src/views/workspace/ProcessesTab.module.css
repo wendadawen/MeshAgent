@@ -193,6 +193,42 @@
   color: var(--color-text-3);
 }
 
+.logFilter {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
+  color: var(--color-text-3);
+}
+
+.logFilter:focus-within {
+  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
+}
+
+.logFilter input {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-2xs);
+  color: var(--color-text);
+}
+
+.logFilter input::placeholder {
+  color: var(--color-text-4);
+}
+
+.logFilterClear {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--color-text-3);
+}
+
 .logPre {
   margin: 0;
   max-height: 220px;

@@ -378,3 +378,15 @@
     opacity: 1;
   }
 }
+
+.searchHit {
+  border-radius: var(--radius-lg);
+  background: var(--color-warn-soft);
+  box-shadow: 0 0 0 1px var(--color-warn-ring);
+}
+
+.searchActive {
+  border-radius: var(--radius-lg);
+  background: var(--color-accent-soft);
+  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
+}

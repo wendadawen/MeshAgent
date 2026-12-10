@@ -28,17 +28,19 @@ export function Popover(props: {
       const rect = anchor.getBoundingClientRect();
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const popRect = pop.getBoundingClientRect();
-      const w = Math.min(popRect.width, vw - POP_MARGIN * 2);
+      // 使用 offsetWidth/offsetHeight 避免 pop-in 缩放动画首帧导致尺寸低估而越界。
+      const rawW = pop.offsetWidth || pop.getBoundingClientRect().width;
+      const rawH = pop.offsetHeight || pop.getBoundingClientRect().height;
+      const w = Math.min(rawW, vw - POP_MARGIN * 2);
       const rawLeft = placement === "below-end" ? rect.right - w : rect.left;
       const left = Math.max(POP_MARGIN, Math.min(rawLeft, vw - w - POP_MARGIN));
 
       const spaceBelow = vh - rect.bottom - POP_GAP - POP_MARGIN;
       const spaceAbove = rect.top - POP_GAP - POP_MARGIN;
       const openAbove =
-        placement === "above-start" || (popRect.height > spaceBelow && spaceAbove > spaceBelow);
+        placement === "above-start" || (rawH > spaceBelow && spaceAbove > spaceBelow);
       const maxH = Math.max(120, openAbove ? spaceAbove : spaceBelow);
-      const h = Math.min(popRect.height, maxH);
+      const h = Math.min(rawH, maxH);
       const top = openAbove
         ? Math.max(POP_MARGIN, rect.top - POP_GAP - h)
         : Math.min(vh - h - POP_MARGIN, rect.bottom + POP_GAP);
@@ -49,9 +51,13 @@ export function Popover(props: {
     };
 
     place();
+    const pop = popRef.current;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
+    if (pop && ro) ro.observe(pop);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
+      ro?.disconnect();
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };

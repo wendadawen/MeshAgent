@@ -260,6 +260,9 @@
   margin: 1px 0;
   padding: 0 6px 0 22px;
   border-radius: var(--radius-md);
+  transition:
+    background 0.16s var(--ease-spring),
+    color 0.16s var(--ease-spring);
 }
 
 .rowMain {

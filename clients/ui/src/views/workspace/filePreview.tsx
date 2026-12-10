@@ -16,6 +16,7 @@ import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
+import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
 import styles from "./FilesTab.module.css";
 
 const lowlight = createLowlight(common);
@@ -213,9 +214,14 @@ export function FilePreviewPane(props: {
   const [prettyJson, setPrettyJson] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const hitLineRef = useRef<HTMLDivElement | null>(null);
+  const searchHitRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const prevPathRef = useRef(file.path);
   const imageCacheRef = useRef<Map<string, string | null>>(new Map());
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
@@ -223,7 +229,7 @@ export function FilePreviewPane(props: {
   useEffect(() => {
     if (!fullscreen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setFullscreen(false);
+      if (e.key === "Escape" && !searchOpen) setFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
     const offBack = registerBackHandler(() => {
@@ -234,7 +240,7 @@ export function FilePreviewPane(props: {
       window.removeEventListener("keydown", onKey);
       offBack();
     };
-  }, [fullscreen]);
+  }, [fullscreen, searchOpen]);
 
   useEffect(() => {
     if (!isPdf || !file.data_base64) {
@@ -249,7 +255,7 @@ export function FilePreviewPane(props: {
 
   useEffect(() => {
     if (viewMode === "source" && targetLine && hitLineRef.current) {
-      hitLineRef.current.scrollIntoView({ block: "center" });
+      hitLineRef.current.scrollIntoView?.({ block: "center" });
     }
   }, [viewMode, targetLine, file.path]);
 
@@ -267,6 +273,31 @@ export function FilePreviewPane(props: {
     () => (file.binary ? [] : displayedSource.split("\n")),
     [file.binary, displayedSource],
   );
+  const matchedLineNos = useMemo(
+    () => (searchOpen && !file.binary ? findMatchingLineNumbers(lines, searchQuery) : []),
+    [searchOpen, file.binary, lines, searchQuery],
+  );
+  const matchedLineSet = useMemo(() => new Set(matchedLineNos), [matchedLineNos]);
+  const safeHitIdx = matchedLineNos.length > 0 ? activeHitIdx % matchedLineNos.length : 0;
+  const activeSearchLine = matchedLineNos[safeHitIdx] ?? null;
+
+  useEffect(() => {
+    if (prevPathRef.current === file.path) return;
+    prevPathRef.current = file.path;
+    setSearchOpen(false);
+    setSearchQuery("");
+    setActiveHitIdx(0);
+  }, [file.path]);
+
+  useEffect(() => {
+    setActiveHitIdx(0);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (viewMode === "source" && activeSearchLine && searchHitRef.current) {
+      searchHitRef.current.scrollIntoView?.({ block: "center" });
+    }
+  }, [viewMode, activeSearchLine, safeHitIdx]);
   const highlightedLines = useMemo(() => {
     if (file.binary || viewMode !== "source") return [] as ReactNode[];
     const allowHighlight =
@@ -374,6 +405,22 @@ export function FilePreviewPane(props: {
             {prettyJson ? "原文" : "格式化"}
           </Button>
         ) : null}
+        {!file.binary ? (
+          <IconButton
+            title="文件内搜索"
+            active={searchOpen}
+            onClick={() => {
+              if (searchOpen) {
+                setSearchOpen(false);
+              } else {
+                if (viewMode === "preview") setViewMode("source");
+                setSearchOpen(true);
+              }
+            }}
+          >
+            <Icon name="search" size={13} />
+          </IconButton>
+        ) : null}
         {fullscreen ? null : (
           <IconButton title="全屏阅读" onClick={() => setFullscreen(true)}>
             <Icon name="maximize" size={13} />
@@ -420,6 +467,23 @@ export function FilePreviewPane(props: {
           ) : null}
         </div>
       </div>
+
+      {searchOpen && !file.binary ? (
+        <FileSearchBar
+          query={searchQuery}
+          onQueryChange={setSearchQuery}
+          total={matchedLineNos.length}
+          activeIndex={safeHitIdx}
+          onPrev={() =>
+            setActiveHitIdx((i) => (i - 1 + matchedLineNos.length) % matchedLineNos.length)
+          }
+          onNext={() => setActiveHitIdx((i) => (i + 1) % matchedLineNos.length)}
+          onClose={() => {
+            setSearchOpen(false);
+            setSearchQuery("");
+          }}
+        />
+      ) : null}
 
       {isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
@@ -486,12 +550,23 @@ export function FilePreviewPane(props: {
         <div className={styles.codeWrap}>
           {highlightedLines.map((rendered, i) => {
             const no = i + 1;
-            const isHit = Boolean(targetLine && no >= targetLine && no <= endLine);
+            const isSearchActive = activeSearchLine === no;
+            const isSearchMatch = matchedLineSet.has(no);
+            const isTargetHit = Boolean(targetLine && no >= targetLine && no <= endLine);
+            const lineCls =
+              isSearchActive || isTargetHit
+                ? `${styles.codeLine} ${styles.codeLineHit}`
+                : isSearchMatch
+                  ? `${styles.codeLine} ${styles.codeLineMatch}`
+                  : styles.codeLine;
             return (
               <div
                 key={no}
-                ref={no === targetLine ? hitLineRef : undefined}
-                className={isHit ? `${styles.codeLine} ${styles.codeLineHit}` : styles.codeLine}
+                ref={(el) => {
+                  if (no === targetLine) hitLineRef.current = el;
+                  if (isSearchActive) searchHitRef.current = el;
+                }}
+                className={lineCls}
               >
                 <button
                   type="button"
