@@ -167,6 +167,13 @@ export function useDragSize(opts: {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     event.preventDefault();
     stopRef.current?.();
+    const target = event.currentTarget instanceof Element ? event.currentTarget : null;
+    const pointerId = event.pointerId;
+    try {
+      target?.setPointerCapture?.(pointerId);
+    } catch {
+      // 忽略虚拟/不支持 capture 的指针
+    }
     const start = opts.axis === "x" ? event.clientX : event.clientY;
     const base = opts.get();
     const onMove = (e: PointerEvent) => {
@@ -178,6 +185,11 @@ export function useDragSize(opts: {
       document.removeEventListener("pointerup", finish);
       document.removeEventListener("pointercancel", finish);
       window.removeEventListener("blur", finish);
+      try {
+        target?.releasePointerCapture?.(pointerId);
+      } catch {
+        // 忽略已释放的指针
+      }
       delete document.body.dataset.dragging;
       stopRef.current = null;
     };

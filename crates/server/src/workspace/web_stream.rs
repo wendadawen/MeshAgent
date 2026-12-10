@@ -26,6 +26,14 @@ const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(400);
 /// 用户交互后的高速运动窗口：窗口内直接推 screencast 保证跟手，静止后锁定高分屏无损帧防光标闪烁回糊。
 const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
 
+/// 首帧截屏无任何响应时的合成器卡死判定超时（超过即触发无界面 Chrome 自愈重启）。
+const FIRST_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) enum CdpLoopExit {
+    Normal,
+    CompositorFailed,
+}
+
 pub(super) enum CdpControl {
     Input(WebCdpInputEvent),
     Navigate(WebCdpNavAction),
@@ -57,7 +65,8 @@ pub(super) async fn run_cdp_loop<S>(
     session_id: String,
     tab_id: String,
     mut vp: CdpViewport,
-) where
+) -> CdpLoopExit
+where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (mut sink, mut stream) = ws.split();
@@ -77,10 +86,13 @@ pub(super) async fn run_cdp_loop<S>(
     let mut pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>> =
         HashMap::new();
     let mut has_hi_res = false;
+    let mut ever_emitted_frame = false;
+    let mut consecutive_shot_errors: u8 = 0;
     let mut last_motion_at: Option<tokio::time::Instant> = None;
     let mut last_front_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     let mut last_refine_sent_at: Option<tokio::time::Instant> = None;
-    let mut refine_deadline: Option<tokio::time::Instant> = None;
+    let mut refine_deadline: Option<tokio::time::Instant> =
+        Some(tokio::time::Instant::now() + FIRST_FRAME_STALL_TIMEOUT);
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
         // 多标签页下必须先置顶激活目标页，否则 headless Chrome 处于 visibility:hidden 会阻塞鼠标/滚轮输入并停推 screencast。
@@ -101,7 +113,7 @@ pub(super) async fn run_cdp_loop<S>(
     next_id += 5;
     for msg in init_msgs {
         if !send_ws_timed(&mut sink, msg).await {
-            return;
+            return CdpLoopExit::Normal;
         }
     }
 
@@ -120,6 +132,17 @@ pub(super) async fn run_cdp_loop<S>(
             _ = refine_sleep => {
                 refine_deadline = None;
                 let now = tokio::time::Instant::now();
+                if !ever_emitted_frame
+                    && pending_shot_id.is_some()
+                    && pending_shot_sent_at
+                        .is_some_and(|t| now.saturating_duration_since(t) >= FIRST_FRAME_STALL_TIMEOUT)
+                {
+                    tracing::error!(
+                        tab_id = %tab_id,
+                        "CDP 首帧截屏超时且无任何画面输出，判定无界面浏览器合成器卡死"
+                    );
+                    return CdpLoopExit::CompositorFailed;
+                }
                 if pending_shot_id.is_some()
                     && let Some(sent_at) = pending_shot_sent_at
                     && now.saturating_duration_since(sent_at) < Duration::from_millis(1500)
@@ -140,7 +163,7 @@ pub(super) async fn run_cdp_loop<S>(
                     &mut sink,
                     send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_png_params()),
                 ).await {
-                    return;
+                    return CdpLoopExit::Normal;
                 }
             }
             ctrl = ctrl_rx.recv() => {
@@ -170,7 +193,7 @@ pub(super) async fn run_cdp_loop<S>(
                         next_id += 4;
                         for msg in resize_msgs {
                             if !send_ws_timed(&mut sink, msg).await {
-                                return;
+                                return CdpLoopExit::Normal;
                             }
                         }
                     }
@@ -191,14 +214,14 @@ pub(super) async fn run_cdp_loop<S>(
                             let msg = send_cmd(next_id, "Page.bringToFront", json!({}));
                             next_id += 1;
                             if !send_ws_timed(&mut sink, msg).await {
-                                return;
+                                return CdpLoopExit::Normal;
                             }
                         }
                         for (method, params) in cdp_input_messages(ev) {
                             let msg = send_cmd(next_id, method, params);
                             next_id += 1;
                             if !send_ws_timed(&mut sink, msg).await {
-                                return;
+                                return CdpLoopExit::Normal;
                             }
                         }
                     }
@@ -221,11 +244,12 @@ pub(super) async fn run_cdp_loop<S>(
                             if let Some(tx) = pending_evals.remove(&eval_id) {
                                 let _ = tx.send(Err(WorkspaceError::Io("CDP 连接已断开".into())));
                             }
-                            return;
+                            return CdpLoopExit::Normal;
                         }
                     }
                     Some(CdpControl::Navigate(act)) => {
                         let now = tokio::time::Instant::now();
+                        has_hi_res = false;
                         last_motion_at = Some(now);
                         last_front_at = Some(now);
                         pending_shot_id = None;
@@ -234,7 +258,7 @@ pub(super) async fn run_cdp_loop<S>(
                         let front = send_cmd(next_id, "Page.bringToFront", json!({}));
                         next_id += 1;
                         if !send_ws_timed(&mut sink, front).await {
-                            return;
+                            return CdpLoopExit::Normal;
                         }
                         let (method, params) = match act {
                             WebCdpNavAction::Goto { url } => ("Page.navigate", json!({ "url": url })),
@@ -251,7 +275,7 @@ pub(super) async fn run_cdp_loop<S>(
                         let msg = send_cmd(next_id, method, params);
                         next_id += 1;
                         if !send_ws_timed(&mut sink, msg).await {
-                            return;
+                            return CdpLoopExit::Normal;
                         }
                     }
                 }
@@ -291,7 +315,22 @@ pub(super) async fn run_cdp_loop<S>(
                 {
                     pending_shot_id = None;
                     pending_shot_sent_at = None;
-                    if let Some(data) = val.pointer("/result/data").and_then(Value::as_str) {
+                    if let Some(err) = val.get("error") {
+                        // 截屏失败（如 GPU 合成器异常返回 -32603）时释放高分锁；连续失败直接触发无界面 Chrome 自愈重启。
+                        has_hi_res = false;
+                        consecutive_shot_errors = consecutive_shot_errors.saturating_add(1);
+                        tracing::warn!(
+                            tab_id = %tab_id,
+                            consecutive = consecutive_shot_errors,
+                            error = %err,
+                            "CDP Page.captureScreenshot 失败"
+                        );
+                        if consecutive_shot_errors >= 2 || !ever_emitted_frame {
+                            return CdpLoopExit::CompositorFailed;
+                        }
+                        refine_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                    } else if let Some(data) = val.pointer("/result/data").and_then(Value::as_str) {
+                        consecutive_shot_errors = 0;
                         if pending_shot_is_png && data.len() > MAX_HI_RES_PNG_B64_BYTES {
                             // 超大相册页无损 PNG 过重时，自动回退一帧高质量 92 JPEG 保持流畅。
                             let shot_id = next_id;
@@ -303,12 +342,13 @@ pub(super) async fn run_cdp_loop<S>(
                                 &mut sink,
                                 send_cmd(shot_id, "Page.captureScreenshot", capture_screenshot_jpeg_params()),
                             ).await {
-                                return;
+                                return CdpLoopExit::Normal;
                             }
                             continue;
                         }
                         if data.len() <= MAX_CDP_FRAME_BYTES {
                             has_hi_res = true;
+                            ever_emitted_frame = true;
                             let _ = ephemeral_tx.send(EventEnvelope {
                                 seq: 0,
                                 ts: Utc::now().timestamp_millis(),
@@ -340,11 +380,13 @@ pub(super) async fn run_cdp_loop<S>(
                         && let Some(u) = val.pointer("/params/frame/url").and_then(Value::as_str)
                     {
                         cur_url = u.to_owned();
+                        has_hi_res = false;
                         refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
                     }
                     continue;
                 }
                 if method == "Page.loadEventFired" {
+                    has_hi_res = false;
                     pending_shot_id = None;
                     pending_shot_sent_at = None;
                     refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
@@ -387,6 +429,7 @@ pub(super) async fn run_cdp_loop<S>(
                         if cur_title.is_empty() {
                             cur_title = cur_url.clone();
                         }
+                        ever_emitted_frame = true;
                         let _ = ephemeral_tx.send(EventEnvelope {
                             seq: 0,
                             ts: Utc::now().timestamp_millis(),
@@ -405,4 +448,5 @@ pub(super) async fn run_cdp_loop<S>(
             }
         }
     }
+    CdpLoopExit::Normal
 }

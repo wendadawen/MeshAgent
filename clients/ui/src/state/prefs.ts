@@ -46,7 +46,7 @@ interface Prefs {
 
 export const SIZE = {
   side: { def: 268, min: 220, max: 440 },
-  panel: { def: 420, min: 320 },
+  panel: { def: 420, min: 280 },
 } as const;
 
 const DEFAULT_NOTIFY: NotifyPrefs = {
