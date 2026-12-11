@@ -1,6 +1,15 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
@@ -32,6 +41,8 @@ import {
 } from "./filePreviewHelpers";
 import styles from "./FilesTab.module.css";
 
+const PdfPreview = lazy(() => import("./PdfPreview"));
+
 export function FilePreviewPane(props: {
   sessionId: string;
   file: FileContent;
@@ -50,6 +61,7 @@ export function FilePreviewPane(props: {
   const isTable = (ext === "csv" || ext === "tsv") && !file.binary;
   const isJson = ext === "json" && !file.binary;
   const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
+  const inlinePdf = isPdf && capabilities().platform === "android";
   const isImage = Boolean(
     file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && file.binary,
   );
@@ -118,7 +130,7 @@ export function FilePreviewPane(props: {
   }, [fullscreen, searchOpen, file.binary, closeSearch]);
 
   useEffect(() => {
-    if (!isPdf || !file.data_base64) {
+    if (!isPdf || inlinePdf || !file.data_base64) {
       setPdfUrl(null);
       return;
     }
@@ -126,7 +138,7 @@ export function FilePreviewPane(props: {
     const url = URL.createObjectURL(blob);
     setPdfUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [isPdf, file.data_base64]);
+  }, [isPdf, inlinePdf, file.data_base64]);
 
   useEffect(() => {
     if (viewMode === "source" && targetLine && hitLineRef.current) {
@@ -363,16 +375,10 @@ export function FilePreviewPane(props: {
         />
       ) : null}
 
-      {isPdf && Boolean(file.data_base64) && capabilities().platform === "android" ? (
-        <div className={styles.imageStage}>
-          <span className={styles.imageMeta}>
-            PDF · {formatBytes(file.size)}（Android 暂不支持内嵌预览）
-          </span>
-          <Button size="sm" variant="primary" onClick={handleDownload}>
-            <Icon name="download" size={14} />
-            保存到手机「下载」
-          </Button>
-        </div>
+      {inlinePdf && file.data_base64 ? (
+        <Suspense fallback={<div className={styles.empty}>正在加载 PDF…</div>}>
+          <PdfPreview base64={file.data_base64} onDownload={handleDownload} />
+        </Suspense>
       ) : isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
       ) : isImage && imgSrc ? (
