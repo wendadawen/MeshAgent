@@ -28,6 +28,11 @@ async fn main() {
         }
         return;
     }
+    if matches!(raw_args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        println!("用法：mesh-server [--bind 地址] [--data-dir 目录] [--name 名称] [--enable-mock]");
+        println!("子命令：mcp-bridge、browser-mcp、bg-mcp");
+        return;
+    }
 
     let mut bind_addr = "0.0.0.0:39771".to_owned();
     let mut data_dir = default_data_dir();
@@ -37,25 +42,16 @@ async fn main() {
     let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--bind" => {
-                if let Some(value) = args.next() {
-                    bind_addr = value;
-                }
-            }
-            "--data-dir" => {
-                if let Some(value) = args.next() {
-                    data_dir = PathBuf::from(value);
-                }
-            }
-            "--name" => {
-                if let Some(value) = args.next() {
-                    node_name = value;
-                }
-            }
+            "--bind" => bind_addr = required_value(&arg, &mut args),
+            "--data-dir" => data_dir = PathBuf::from(required_value(&arg, &mut args)),
+            "--name" => node_name = required_value(&arg, &mut args),
             "--enable-mock" => {
                 enable_mock_provider = true;
             }
-            _ => {}
+            _ => {
+                eprintln!("未知参数：{arg}，请运行 mesh-server --help");
+                std::process::exit(2);
+            }
         }
     }
 
@@ -85,6 +81,16 @@ async fn main() {
         Err(err) => {
             tracing::error!("MeshAgent 后台服务启动失败: {err}");
             std::process::exit(1);
+        }
+    }
+}
+
+fn required_value(flag: &str, args: &mut impl Iterator<Item = String>) -> String {
+    match args.next().filter(|value| !value.starts_with("--")) {
+        Some(value) => value,
+        None => {
+            eprintln!("{flag} 缺少参数值，请运行 mesh-server --help");
+            std::process::exit(2);
         }
     }
 }

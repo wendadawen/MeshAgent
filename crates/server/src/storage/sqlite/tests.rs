@@ -257,6 +257,9 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     busy_child.worktree_branch = Some("mesh/p-c".into());
     busy_child.worktree_base_branch = Some("main".into());
     busy_child.status = SessionStatus::Running;
+    busy_child.external_id = Some("交接中的原生线程".into());
+    busy_child.handoff_after_seq = Some(80);
+    busy_child.context_used = Some(15_000);
     reopened.save_session(&busy_child).await?;
     reopened
         .save_external_mcp(&ExternalMcpServer {
@@ -279,6 +282,9 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     assert_eq!(c_loaded.worktree_branch.as_deref(), Some("mesh/p-c"));
     assert_eq!(c_loaded.worktree_base_branch.as_deref(), Some("main"));
     assert_eq!(c_loaded.status, SessionStatus::Idle);
+    assert_eq!(c_loaded.external_id, None);
+    assert_eq!(c_loaded.context_used, None);
+    assert_eq!(c_loaded.handoff_after_seq, Some(0));
     assert_eq!(after_restart.list_external_mcps().await?.len(), 1);
     drop(after_restart);
     let _ = tokio::fs::remove_dir_all(&dir).await;

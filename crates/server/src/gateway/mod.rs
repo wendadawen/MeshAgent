@@ -229,6 +229,11 @@ pub async fn serve(
         data_dir: meta.data_dir.clone(),
         log_path: meta.log_path.clone(),
     };
+    let transport: Arc<dyn Transport> = Arc::new(LanTransport::encrypted(Some(keypair.clone())));
+    let listener = transport
+        .listen(&bind_addr)
+        .await
+        .map_err(|err| ServerError::Transport(err.to_string()))?;
     let now = chrono::Utc::now().timestamp_millis();
     let reset_ids = store
         .reset_busy_sessions(now)
@@ -262,11 +267,6 @@ pub async fn serve(
             "已复位上次异常退出遗留的忙碌会话状态并闭合未结回合"
         );
     }
-    let transport: Arc<dyn Transport> = Arc::new(LanTransport::encrypted(Some(keypair.clone())));
-    let listener = transport
-        .listen(&bind_addr)
-        .await
-        .map_err(|err| ServerError::Transport(err.to_string()))?;
     let listen_addr = listener.local_addr();
     let ws_url = lan_url(&local_connect_addr(&listen_addr));
     let lan_addrs = detect_lan_addrs(&listen_addr);
