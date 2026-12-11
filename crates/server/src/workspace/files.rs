@@ -237,9 +237,12 @@ async fn read_file_content(
 #[async_trait]
 impl FileSystem for LocalFileSystem {
     async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
-        let raw = match path {
-            Some(value) if !value.trim().is_empty() => PathBuf::from(value),
-            _ => home_dir()?,
+        let raw = match path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) if value == "~" || value.starts_with("~/") || value.starts_with("~\\") => {
+                crate::workspace::external_files::expand_tilde_path(value)?
+            }
+            Some(value) => PathBuf::from(value),
+            None => home_dir()?,
         };
         let current = tokio::fs::canonicalize(&raw)
             .await
@@ -572,6 +575,10 @@ mod tests {
         assert!(pdf.binary && !pdf.truncated);
         assert_eq!(pdf.mime_type.as_deref(), Some("application/pdf"));
         assert!(pdf.data_base64.is_some());
+
+        // `~` 路径跳转应正确展开到用户主目录
+        let home_list = fs.list_dirs(Some("~")).await.map_err(|e| e.to_string())?;
+        assert!(!home_list.current.is_empty() && !home_list.current.contains('~'));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
         Ok(())

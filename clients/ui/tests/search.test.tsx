@@ -2,14 +2,18 @@
 
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { saveAndroidFile } from "../src/bridge/androidNative";
 import { createMockBridge } from "../src/bridge/mock";
+import { Markdown } from "../src/components/Markdown";
 import { SearchableSelect } from "../src/components/SearchableSelect";
 import { ToolCard } from "../src/components/ToolCard";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
+import { downloadFile } from "../src/state/ui";
 import type { Entry, ModelInfo } from "../src/state/types";
 import { findMatchingEntryKeys } from "../src/views/chat/ChatSearchBar";
 import { QuotaPopover } from "../src/views/chat/QuotaPopover";
+import { resolveImageMime } from "../src/views/composer/ComposerParts";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { HubServicePage } from "../src/views/settings/HubPages";
@@ -269,5 +273,141 @@ describe("搜索与筛选能力", () => {
 
     fireEvent.click(headBtn);
     expect(getByText(/展开完整命令（共 40029 字）/)).toBeTruthy();
+  });
+
+  it("Android 原生分片保存桥与 downloadFile 能将文件写入系统下载并弹成功提示", async () => {
+    const chunks: string[] = [];
+    const finishSpy = vi.fn(() => "ok:report.md");
+    const abortSpy = vi.fn();
+    const w = window as unknown as {
+      MeshAndroidHost?: {
+        requestCameraPermission: () => void;
+        beginSaveFile: (name: string, mime: string) => string;
+        writeSaveFileChunk: (token: string, chunk: string) => string;
+        finishSaveFile: (token: string) => string;
+        abortSaveFile: (token: string) => void;
+      };
+    };
+    w.MeshAndroidHost = {
+      requestCameraPermission: () => {},
+      beginSaveFile: () => "ok:tok-1",
+      writeSaveFileChunk: (_tok, chunk) => {
+        // 每片长度必须为 4 的倍数，保证原生 Base64.decode 不会截断出错
+        expect(chunk.length % 4).toBe(0);
+        chunks.push(chunk);
+        return "";
+      },
+      finishSaveFile: finishSpy,
+      abortSaveFile: abortSpy,
+    };
+    try {
+      // 超过 512KB 分片阈值以验证多分片写入
+      const bigB64 = "QUJD".repeat(140_000);
+      const saved = saveAndroidFile({
+        fileName: "report.md",
+        mimeType: "text/markdown",
+        base64: bigB64,
+      });
+      expect(saved).toBe("report.md");
+      expect(chunks.length).toBeGreaterThan(1);
+      expect(chunks.join("")).toBe(bigB64);
+      expect(finishSpy).toHaveBeenCalledWith("tok-1");
+      expect(abortSpy).not.toHaveBeenCalled();
+    } finally {
+      delete w.MeshAndroidHost;
+    }
+
+    // 验证 bridge.saveFile 接通 downloadFile 后会弹出保存成功提示
+    const saveFile = vi.fn(async () => "README.md");
+    const customBridge = { ...createMockBridge(), saveFile };
+    stopBoot?.();
+    stopBoot = startConnection(customBridge);
+    await downloadFile({ fileName: "README.md", mimeType: "text/markdown", text: "# Hi" });
+    expect(saveFile).toHaveBeenCalledTimes(1);
+    expect(useMesh.getState().toasts.some((t) => t.text.includes("已保存到「下载」：README.md"))).toBe(
+      true,
+    );
+  });
+
+  it("Markdown 保留本地文件路径行号链接与 file:// 图片并拦截 javascript: 协议", async () => {
+    const opened: string[] = [];
+    const resolvedImages: string[] = [];
+    const md = [
+      "[Rust源码](src/main.rs:120)",
+      "[Win路径](C:/proj/app.ts:12)",
+      "[XSS](javascript:alert(1))",
+      "![截图](file:///Users/me/pic.png)",
+    ].join("\n\n");
+    const { getByText } = render(
+      <Markdown
+        text={md}
+        onOpenLink={(url) => opened.push(url)}
+        onResolveImage={async (src) => {
+          resolvedImages.push(src);
+          return "data:image/png;base64,iVBORw0KGgo=";
+        }}
+      />,
+    );
+    fireEvent.click(getByText("Rust源码"));
+    fireEvent.click(getByText("Win路径"));
+    fireEvent.click(getByText("XSS"));
+    expect(opened).toEqual(["src/main.rs:120", "C:/proj/app.ts:12"]);
+    await waitFor(() => {
+      expect(resolvedImages).toEqual(["file:///Users/me/pic.png"]);
+    });
+  });
+
+  it("SearchableSelect 无搜索框时支持方向键选区，按 Esc 仅关闭自身不冒泡", () => {
+    const onChange = vi.fn();
+    const onParentEsc = vi.fn();
+    const groups = [
+      {
+        options: [
+          { value: "a", label: "选项 A" },
+          { value: "b", label: "选项 B" },
+        ],
+      },
+    ];
+    const { getByRole, queryByRole } = render(
+      <div
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onParentEsc();
+        }}
+      >
+        <SearchableSelect value="a" groups={groups} searchThreshold={8} onChange={onChange} />
+      </div>,
+    );
+    const trigger = getByRole("button");
+    fireEvent.click(trigger);
+    expect(queryByRole("listbox")).toBeTruthy();
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(queryByRole("listbox")).toBeNull();
+    expect(onParentEsc).not.toHaveBeenCalled();
+
+    fireEvent.click(trigger);
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith("b");
+  });
+
+  it("Hub 服务日志筛选按 Esc 仅清空筛选不关闭弹窗", async () => {
+    const { findByText, getByPlaceholderText, queryByText } = render(<HubServicePage />);
+    fireEvent.click(await findByText("查看"));
+    await findByText(/MeshAgent Hub 已启动/);
+    const filterInput = getByPlaceholderText("筛选日志（多关键词用空格分隔）…");
+    fireEvent.change(filterInput, { target: { value: "INFO" } });
+    fireEvent.keyDown(filterInput, { key: "Escape" });
+    expect((filterInput as HTMLInputElement).value).toBe("");
+    // 弹窗仍保持打开
+    expect(queryByText("Hub 服务日志")).toBeTruthy();
+  });
+
+  it("resolveImageMime 兼容 Android 空 MIME 图片并拦截 HEIC", () => {
+    const emptyMimeJpg = new File(["abc"], "photo.JPG", { type: "" });
+    expect(resolveImageMime(emptyMimeJpg)).toEqual({ kind: "ok", mime: "image/jpeg" });
+    const heic = new File(["abc"], "IMG_001.heic", { type: "image/heic" });
+    expect(resolveImageMime(heic)).toEqual({ kind: "unsupported" });
+    const pdf = new File(["abc"], "doc.pdf", { type: "application/pdf" });
+    expect(resolveImageMime(pdf)).toEqual({ kind: "ignore" });
   });
 });

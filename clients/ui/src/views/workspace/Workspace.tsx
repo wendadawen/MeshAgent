@@ -144,10 +144,19 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
     if (knownPort) {
       void (async () => {
         try {
-          const created = await createCdpTab(knownPort, null, session.id);
-          const latest = await listCdpTargets(knownPort, session.id).catch(() => [created]);
+          let targetPort = knownPort;
+          let created;
+          try {
+            created = await createCdpTab(targetPort, null, session.id);
+          } catch {
+            // 浏览器重启后端口可能变化，自动重新发现并创建新标签。
+            const info = await ensureWebBrowser(session.id);
+            targetPort = info.port;
+            created = await createCdpTab(targetPort, null, session.id);
+          }
+          const latest = await listCdpTargets(targetPort, session.id).catch(() => [created]);
           const merged = latest.some((t) => t.id === created.id) ? latest : [...latest, created];
-          syncWebTabs(session.id, knownPort, merged, created.id);
+          syncWebTabs(session.id, targetPort, merged, created.id);
         } catch (err) {
           reportError(err);
         }

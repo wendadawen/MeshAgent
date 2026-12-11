@@ -96,6 +96,7 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
 
     override fun onDestroy() {
         meshUpdater?.destroy()
+        meshHost?.destroy()
         meshUpdater = null
         meshHost = null
         meshWebView = null

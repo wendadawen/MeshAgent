@@ -7,6 +7,11 @@ export function isComposing(e: KeyboardEvent): boolean {
   return e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process";
 }
 
+/** 原生 DOM `window`/`document` keydown 监听器的输入法组词态判断。 */
+export function isNativeImeEvent(e: globalThis.KeyboardEvent): boolean {
+  return e.isComposing || e.keyCode === 229 || e.key === "Process";
+}
+
 /** 不在输入法组词中的 Enter。 */
 export function isPlainEnter(e: KeyboardEvent): boolean {
   return e.key === "Enter" && !isComposing(e);

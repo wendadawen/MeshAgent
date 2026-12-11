@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Segmented, Switch } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
 import { compact, setModel, switchSessionAgent } from "../../state/actions";
 import { formatContextTier, modelParams, tokens, VENDOR_NAME } from "../../state/format";
@@ -165,7 +166,8 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
                 aria-label="搜索模型"
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Escape" && query) {
+                  if (e.key === "Escape" && !isComposing(e) && query) {
+                    e.preventDefault();
                     e.stopPropagation();
                     setQuery("");
                   }

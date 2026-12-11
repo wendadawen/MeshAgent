@@ -226,10 +226,18 @@ pub async fn mesh_update_install(
         }
     };
 
-    // 保留 pending 句柄以便用户在系统安装器取消或授权未知来源后无需重新检查即可再次安装。
+    // 保留 pending 句柄并回到 Available 状态：系统安装器由 Android 原生接管，若用户取消安装或去开未知来源权限，返回应用后可随时重试，不会永久卡在 Installing。
+    let notes = release.notes.clone();
     if let Ok(mut slot) = state.pending.lock() {
         *slot = Some(release);
     }
-    state.publish(&app, UpdateStateDto::Installing { current, version });
+    state.publish(
+        &app,
+        UpdateStateDto::Available {
+            current,
+            version,
+            notes,
+        },
+    );
     Ok(Some(path.to_string_lossy().into_owned()))
 }

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { memorySize } from "../../state/format";
 import { useMesh } from "../../state/store";
@@ -114,6 +115,7 @@ export function ProcessesTab(props: { session: Session }) {
   const killConfirm = useConfirmAction();
   const mountedRef = useRef(true);
   const reqRef = useRef(0);
+  const logReqRef = useRef(0);
   const expandedRef = useRef<string | null>(null);
 
   expandedRef.current = expandedLogId;
@@ -128,17 +130,18 @@ export function ProcessesTab(props: { session: Session }) {
   const loadLog = useCallback(
     async (taskId: string) => {
       if (!connected) return;
+      const seq = (logReqRef.current += 1);
       setLogLoading(true);
       try {
         const res = await readBgTaskLog(session.id, taskId);
-        if (mountedRef.current && expandedRef.current === taskId) {
+        if (mountedRef.current && logReqRef.current === seq && expandedRef.current === taskId) {
           setLogText(res.log);
           setLogTruncated(res.truncated);
         }
       } catch (err) {
-        if (mountedRef.current) reportError(err);
+        if (mountedRef.current && logReqRef.current === seq) reportError(err);
       } finally {
-        if (mountedRef.current) setLogLoading(false);
+        if (mountedRef.current && logReqRef.current === seq) setLogLoading(false);
       }
     },
     [session.id, connected],
@@ -230,10 +233,14 @@ export function ProcessesTab(props: { session: Session }) {
 
   const toggleLog = (taskId: string) => {
     if (expandedLogId === taskId) {
+      expandedRef.current = null;
+      logReqRef.current += 1;
       setExpandedLogId(null);
+      setLogLoading(false);
       setLogFilter("");
       return;
     }
+    expandedRef.current = taskId;
     setExpandedLogId(taskId);
     setLogText("");
     setLogTruncated(false);
@@ -354,7 +361,8 @@ export function ProcessesTab(props: { session: Session }) {
                           aria-label="筛选后台任务日志"
                           onChange={(e) => setLogFilter(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === "Escape" && logFilter) {
+                            if (e.key === "Escape" && !isComposing(e) && logFilter) {
+                              e.preventDefault();
                               e.stopPropagation();
                               setLogFilter("");
                             }

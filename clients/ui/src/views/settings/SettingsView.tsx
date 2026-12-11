@@ -7,7 +7,6 @@ import { registerBackHandler } from "../../state/back";
 import { VENDOR_NAME } from "../../state/format";
 import { refreshLinks, refreshProcesses } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
-import { setNarrowView } from "../../state/ui";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
@@ -96,7 +95,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   const back = () => {
     if (agent) setAgent(null);
     else if (props.narrow && page) setPage(null);
-    else setNarrowView("list");
+    else useMesh.setState({ mode: "chat", narrowView: "list" });
   };
   const navButton = ([key, label, icon]: [Page, string, IconName]) => (
     <button

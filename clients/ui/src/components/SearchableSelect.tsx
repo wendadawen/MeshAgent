@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
+import { isComposing, isNativeImeEvent } from "./keys";
 import { MenuTitle, Popover } from "./overlays";
 import styles from "./SearchableSelect.module.css";
 
@@ -103,24 +104,27 @@ export function SearchableSelect(props: {
 
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (wrapRef.current?.contains(target)) return;
       const pop = document.querySelector(`[data-ss-pop="${CSS.escape(popId)}"]`);
       if (pop?.contains(target)) return;
+      // 阻止点击穿透到外层 Dialog 遮罩导致整窗被关闭
+      e.stopPropagation();
       setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !isNativeImeEvent(e)) {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
       }
     };
-    document.addEventListener("mousedown", onPointerDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("mousedown", onPointerDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open, popId]);
@@ -140,6 +144,7 @@ export function SearchableSelect(props: {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isComposing(e)) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       moveActive(1);
@@ -167,6 +172,7 @@ export function SearchableSelect(props: {
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
+        onKeyDown={open && !showSearch ? handleKeyDown : undefined}
       >
         {icon ? <Icon name={icon} size={13} className={styles.leadIcon} /> : null}
         <span className={styles.triggerText}>{selectedOption?.label ?? placeholder}</span>

@@ -262,7 +262,18 @@ export function FilesTab(props: { session: Session }) {
         >
           {contentMode ? "内容" : "文件名"}
         </button>
-        <IconButton title="刷新目录" onClick={() => void loadDir("")}>
+        <IconButton
+          title="刷新目录"
+          onClick={() => {
+            const dirs = [
+              "",
+              ...Object.entries(expanded)
+                .filter(([, open]) => open)
+                .map(([p]) => p),
+            ];
+            for (const dir of dirs) void loadDir(dir);
+          }}
+        >
           <Icon name="refresh" size={14} />
         </IconButton>
       </div>
@@ -291,8 +302,10 @@ export function FilesTab(props: { session: Session }) {
                       height={14}
                     />
                   </span>
-                  {m.path}
-                  {m.line ? `:L${m.line}` : ""}
+                  <span className={styles.matchPathText}>
+                    {m.path}
+                    {m.line ? `:L${m.line}` : ""}
+                  </span>
                 </span>
                 {m.preview ? <span className={styles.matchPreview}>{m.preview}</span> : null}
               </button>

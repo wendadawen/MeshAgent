@@ -86,8 +86,36 @@ export function Attachments(props: {
   );
 }
 
+const EXT_IMAGE_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+const SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+/** 解析可上传图片 MIME；兼容 Android 空 type 文件，拦截 HEIC 等不支持格式。 */
+export function resolveImageMime(file: File): {
+  kind: "ok" | "unsupported" | "ignore";
+  mime?: string;
+} {
+  const raw = file.type.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (raw === "image/jpg") return { kind: "ok", mime: "image/jpeg" };
+  if (SUPPORTED_IMAGE_MIMES.has(raw)) return { kind: "ok", mime: raw };
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  if ((!raw || raw === "application/octet-stream") && ext in EXT_IMAGE_MIME) {
+    return { kind: "ok", mime: EXT_IMAGE_MIME[ext] };
+  }
+  if (raw.startsWith("image/") || ext === "heic" || ext === "heif" || ext === "avif") {
+    return { kind: "unsupported" };
+  }
+  return { kind: "ignore" };
+}
+
 /** 读取图片文件为 base64（不含 data: 前缀）。 */
-export function readImage(file: File): Promise<ImageAttachment | null> {
+export function readImage(file: File, mimeOverride?: string): Promise<ImageAttachment | null> {
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -98,7 +126,7 @@ export function readImage(file: File): Promise<ImageAttachment | null> {
           ? null
           : {
               name: file.name || "粘贴的图片.png",
-              mime_type: file.type,
+              mime_type: mimeOverride || file.type || "image/png",
               data_base64: url.slice(comma + 1),
             },
       );

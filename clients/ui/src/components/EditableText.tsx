@@ -1,7 +1,7 @@
 // 点击即改的单行文字：回车或失焦提交，Esc 取消；外观由调用方的样式类决定。
 
 import { useState } from "react";
-import { isPlainEnter } from "./keys";
+import { isComposing, isPlainEnter } from "./keys";
 
 export function EditableText(props: {
   value: string;
@@ -30,7 +30,11 @@ export function EditableText(props: {
         onBlur={commit}
         onKeyDown={(e) => {
           if (isPlainEnter(e)) commit();
-          if (e.key === "Escape") setDraft(null);
+          if (e.key === "Escape" && !isComposing(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            setDraft(null);
+          }
         }}
       />
     );

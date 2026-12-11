@@ -31,7 +31,7 @@ import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment, QueuedMessage, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
-import { Attachments, QueueBar, readImage, SlashMenu } from "./ComposerParts";
+import { Attachments, QueueBar, readImage, resolveImageMime, SlashMenu } from "./ComposerParts";
 import { ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
 
@@ -109,14 +109,20 @@ export function Composer(props: { session: Session }) {
       return;
     }
     if (!hasInput || !connected) return;
-    const text = draft.text.trim();
+    const rawText = draft.text;
+    const text = rawText.trim();
     if (draft.images.length === 0 && runCommand(text)) return;
     const images = draft.images;
     sendingRef.current = true;
     setSending(true);
     try {
       const ok = await send(text, images);
-      if (ok) setDraft(sid, { text: "", images: [] });
+      if (ok) {
+        const latest = draftOf(sid);
+        if (latest.text === rawText && latest.images === images) {
+          setDraft(sid, { text: "", images: [] });
+        }
+      }
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -149,21 +155,31 @@ export function Composer(props: { session: Session }) {
   };
 
   const addImages = async (files: File[]) => {
-    const images = files.filter((f) => f.type.startsWith("image/"));
-    if (images.length === 0) return;
+    const resolved = files.map((f) => ({ file: f, info: resolveImageMime(f) }));
+    const supported = resolved.filter(
+      (x): x is { file: File; info: { kind: "ok"; mime: string } } =>
+        x.info.kind === "ok" && Boolean(x.info.mime),
+    );
+    const hasUnsupported = resolved.some((x) => x.info.kind === "unsupported");
+    if (hasUnsupported) {
+      toast("暂不支持该图片格式（如 HEIC），请转换为 PNG/JPG/WebP/GIF", "alert");
+    }
+    if (supported.length === 0) return;
     if (!imagesOk) {
       toast(`${model?.label ?? session.model} 不支持图片`, "alert");
       return;
     }
-    const valid = images.filter((f) => f.size <= MAX_IMAGE_BYTES);
-    if (valid.length < images.length) {
+    const valid = supported.filter((x) => x.file.size <= MAX_IMAGE_BYTES);
+    if (valid.length < supported.length) {
       toast("单张图片不能超过 10 MB", "alert");
     }
     if (valid.length === 0) return;
     const currentCount = draftOf(sid).images.length;
     if (currentCount + valid.length > MAX_IMAGES) toast("一次最多 6 张图片", "alert");
     const read = await Promise.all(
-      valid.slice(0, Math.max(0, MAX_IMAGES - currentCount)).map(readImage),
+      valid
+        .slice(0, Math.max(0, MAX_IMAGES - currentCount))
+        .map(({ file: f, info }) => readImage(f, info.mime)),
     );
     const added = read.filter((x): x is ImageAttachment => x !== null);
     if (added.length === 0) return;
@@ -174,7 +190,7 @@ export function Composer(props: { session: Session }) {
   const onPaste = (e: ClipboardEvent) => {
     if (archived) return;
     const files = Array.from(e.clipboardData.files);
-    if (files.some((f) => f.type.startsWith("image/"))) {
+    if (files.some((f) => resolveImageMime(f).kind !== "ignore")) {
       e.preventDefault();
       void addImages(files);
     }

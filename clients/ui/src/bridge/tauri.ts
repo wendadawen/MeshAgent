@@ -4,10 +4,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Command, Reply } from "../protocol";
 import {
+  copyAndroidText,
   createAndroidKeepAliveTracker,
   getAndroidDeviceModel,
   hasAndroidApkInstaller,
   hasAndroidBatteryOptControl,
+  hasAndroidClipboard,
+  hasAndroidFileSaver,
   installAndroidLocalApk,
   isAndroidIgnoringBatteryOptimizations,
   openAndroidExternal,
@@ -15,6 +18,7 @@ import {
   registerHostResume,
   requestAndroidCamera,
   requestAndroidIgnoreBatteryOptimizations,
+  saveAndroidFile,
 } from "./androidNative";
 import type {
   BridgeEvent,
@@ -25,6 +29,7 @@ import type {
   HubNetworkPatch,
   LocalHubStatus,
   NotifySyncPrefs,
+  SaveFileInput,
   SetUpdateConfigInput,
   UpdateConfig,
   UpdateState,
@@ -123,14 +128,38 @@ export function createTauriBridge(): ClientBridge {
     openExternal: (url: string) =>
       openAndroidExternal(url) ? Promise.resolve() : invoke("mesh_open_external", { url }),
     ...(isMobile
-      ? {}
-      : { openLocalPath: (path: string) => invoke("mesh_open_local_path", { path }) }),
+      ? hasAndroidFileSaver()
+        ? {
+            saveFile: (input: SaveFileInput) =>
+              new Promise<string>((resolve, reject) => {
+                try {
+                  resolve(saveAndroidFile(input));
+                } catch (err) {
+                  reject(err);
+                }
+              }),
+          }
+        : {}
+      : {
+          openLocalPath: (path: string) => invoke("mesh_open_local_path", { path }),
+          saveFile: (input: SaveFileInput) =>
+            invoke<string>("mesh_save_file", {
+              fileName: input.fileName,
+              base64: input.base64,
+            }),
+        }),
+    ...(hasAndroidClipboard()
+      ? {
+          writeClipboard: (text: string) => Promise.resolve(copyAndroidText(text)),
+        }
+      : {}),
     getUpdateState: () => invoke<UpdateState>("mesh_update_state"),
     checkUpdate: () => invoke<UpdateState>("mesh_update_check"),
-    async installUpdate(): Promise<void> {
+    async installUpdate(): Promise<string | void> {
       const localApk = await invoke<string | null>("mesh_update_install");
       if (typeof localApk === "string" && localApk.trim()) {
-        installAndroidLocalApk(localApk);
+        const notice = installAndroidLocalApk(localApk);
+        if (notice) return notice;
       }
     },
     getUpdateConfig: () => invoke<UpdateConfig>("mesh_update_config"),

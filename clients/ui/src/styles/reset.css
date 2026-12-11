@@ -59,6 +59,7 @@ kbd {
 /* 拖动调整尺寸期间禁止选中文字，光标保持拖动样式。 */
 body[data-dragging] {
   user-select: none;
+  -webkit-user-select: none;
 }
 
 body[data-dragging="x"] {

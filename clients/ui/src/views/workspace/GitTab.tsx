@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
+import { registerBackHandler } from "../../state/back";
 import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
 import type { GitCommitDetail, GitCommitInfo, GitStatusFile, Session } from "../../state/types";
@@ -233,7 +234,28 @@ export function GitTab(props: { session: Session }) {
     return groups;
   }, [graph?.branches]);
 
-  const dirtyKeyword = dirtyFilter.trim().toLowerCase();
+  useEffect(() => {
+    if (!dirtyDiff && !detail) return;
+    return registerBackHandler(() => {
+      if (dirtyDiff) {
+        setDirtyDiff(null);
+        return true;
+      }
+      if (detail) {
+        setDetail(null);
+        setDetailFileFilter("");
+        return true;
+      }
+      return false;
+    });
+  }, [dirtyDiff, detail]);
+
+  const dirtyCount = graph?.dirty_files.length ?? 0;
+  useEffect(() => {
+    if (dirtyCount < 6 && dirtyFilter) setDirtyFilter("");
+  }, [dirtyCount, dirtyFilter]);
+
+  const dirtyKeyword = dirtyCount >= 6 ? dirtyFilter.trim().toLowerCase() : "";
   const visibleDirtyFiles = useMemo(() => {
     const files = graph?.dirty_files ?? [];
     if (!dirtyKeyword) return files;

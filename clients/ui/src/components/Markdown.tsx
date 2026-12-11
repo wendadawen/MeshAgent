@@ -28,7 +28,7 @@ interface HastNode {
   type: string;
   value?: string;
   tagName?: string;
-  properties?: { className?: unknown };
+  properties?: { className?: unknown; href?: unknown };
   children?: HastNode[];
 }
 
@@ -100,16 +100,35 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
 }
 
 const UNSAFE_HREF_RE = /^(javascript|vbscript|data|blob):/i;
+const LOCAL_HREF_PREFIX = "file://mesh-local/";
+const LOCAL_HREF_RE = /^(?:[a-zA-Z]:[\\/]|[^:/?#]+:\d+(?::\d+)?$)/;
+
+/** 在 rehypeSanitize 之前为 `file.rs:120` 与 `C:/...` 本地路径临时加上合法 `file:` 前缀，避免被误判为未知协议剥离。 */
+function rehypeProtectLocalLinks() {
+  return (tree: HastNode) => {
+    const visit = (node: HastNode) => {
+      if (node.type === "element" && node.tagName === "a") {
+        const href = node.properties?.href;
+        if (typeof href === "string") {
+          const trimmed = href.trim();
+          if (trimmed && !UNSAFE_HREF_RE.test(trimmed) && LOCAL_HREF_RE.test(trimmed)) {
+            node.properties = { ...node.properties, href: `${LOCAL_HREF_PREFIX}${trimmed}` };
+          }
+        }
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
 
 /** 覆盖 react-markdown 默认 URL 清洗：保留 `file://` 本地文件链接与 `file.py:120` 行号链接，同时继续阻断危险脚本协议。 */
 function safeUrlTransform(url: string): string {
   const trimmed = url.trim();
   if (!trimmed || UNSAFE_HREF_RE.test(trimmed)) return "";
-  if (
-    /^file:\/\//i.test(trimmed) ||
-    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
-    /^[^:/?#]+:\d+(?::\d+)?$/.test(trimmed)
-  ) {
+  if (/^file:\/\//i.test(trimmed) || LOCAL_HREF_RE.test(trimmed)) {
     return trimmed;
   }
   return defaultUrlTransform(trimmed);
@@ -118,7 +137,8 @@ function safeUrlTransform(url: string): string {
 function SafeLink(props: { href?: string; children?: ReactNode }) {
   const { onOpenLink } = useContext(MarkdownCtx);
   const { href, children } = props;
-  const clean = href?.trim() ?? "";
+  const raw = href?.trim() ?? "";
+  const clean = raw.startsWith(LOCAL_HREF_PREFIX) ? raw.slice(LOCAL_HREF_PREFIX.length) : raw;
   const isSafe = Boolean(clean && !UNSAFE_HREF_RE.test(clean));
   const isHttp = Boolean(isSafe && /^https?:\/\//i.test(clean));
   return (
@@ -185,12 +205,13 @@ const MARKDOWN_COMPONENTS: Components = {
   img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
 };
 
-/** 仅允许安全白名单 HTML（含 `<details>/<summary>` 折叠块与 `file:` 本地文件链接）并保留数学与代码语言类名。 */
+/** 仅允许安全白名单 HTML（含 `<details>/<summary>` 折叠块与 `file:` 本地文件链接/图片）并保留数学与代码语言类名。 */
 const SANITIZE_SCHEMA = {
   ...defaultSchema,
   protocols: {
     ...defaultSchema.protocols,
     href: [...(defaultSchema.protocols?.href ?? []), "file"],
+    src: [...(defaultSchema.protocols?.src ?? []), "file"],
   },
   tagNames: [...(defaultSchema.tagNames ?? []), "details", "summary"],
   attributes: {
@@ -214,6 +235,7 @@ const REMARK: Options["remarkPlugins"] = [
 ];
 const REHYPE: Options["rehypePlugins"] = [
   rehypeRaw,
+  rehypeProtectLocalLinks,
   [rehypeSanitize, SANITIZE_SCHEMA],
   [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit" }],
   [rehypeHighlight, { detect: false, ignoreMissing: true }],

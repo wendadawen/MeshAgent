@@ -296,15 +296,22 @@
   box-shadow: var(--shadow-pop);
 }
 
-.lbClose {
+.lbActs {
   position: absolute;
   top: calc(14px + env(safe-area-inset-top, 0px));
   right: calc(14px + env(safe-area-inset-right, 0px));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lbBtn {
   display: grid;
   place-items: center;
   width: 34px;
   height: 34px;
   border-radius: var(--radius-md);
+  background: var(--color-scrim);
   color: var(--color-on-accent);
 }
 

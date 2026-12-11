@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import type { Entry } from "../../state/types";
 import styles from "./ChatView.module.css";
 
@@ -81,8 +82,10 @@ export function ChatSearchBar(props: {
         aria-label="搜索当前会话"
         onChange={(e) => props.onChange(e.target.value)}
         onKeyDown={(e) => {
+          if (isComposing(e)) return;
           if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation();
             props.onClose();
           } else if (e.key === "Enter") {
             e.preventDefault();

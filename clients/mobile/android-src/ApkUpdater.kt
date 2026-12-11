@@ -55,7 +55,7 @@ class ApkUpdater(
         if (!canInstallPackages()) {
             savePendingApk(apk.path)
             openUnknownSourcesSettings()
-            return "请在系统设置中允许 MeshAgent 安装应用，授权后返回将自动继续"
+            return "permission:请在系统设置中允许 MeshAgent 安装应用，授权后返回将自动继续"
         }
         savePendingApk(null)
         return launchSystemInstaller(apk)

@@ -22,6 +22,7 @@ unimplemented = "deny"
 tauri-build = { version = "2", features = [] } # 构建期生成应用配置与图标资源
 
 [dependencies]
+base64 = "0.22"                                         # 桌面端原生文件下载 Base64 解码
 mesh-connector = { path = "../../../crates/connector" } # 客户端连接管理
 mesh-protocol = { path = "../../../crates/protocol" }   # 通信协议
 mesh-updater = { path = "../../../crates/updater" }     # 共享更新路由与配置引擎

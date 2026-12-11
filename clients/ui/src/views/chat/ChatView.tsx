@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded, loadEarlier } from "../../state/actions";
+import { registerBackHandler } from "../../state/back";
 import { useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -93,15 +94,16 @@ function ActiveChatView(props: {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
-        // 对话框打开时不抢焦点；普通对话页拦截浏览器默认查找改用内置会话搜索。
-        if (document.querySelector('[role="dialog"]')) return;
+        // 对话框或全屏覆盖层打开、以及窄屏未在对话页时不抢焦点。
+        if (document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
+        if (props.narrow && useMesh.getState().narrowView !== "chat") return;
         e.preventDefault();
         setSearchOpen(true);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [props.narrow]);
 
   const stepMatch = useCallback(
     (delta: number) => {
@@ -116,6 +118,14 @@ function ActiveChatView(props: {
     setSearchQuery("");
     setActiveIdx(0);
   }, []);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    return registerBackHandler(() => {
+      closeSearch();
+      return true;
+    });
+  }, [searchOpen, closeSearch]);
 
   return (
     <section className={styles.chat}>

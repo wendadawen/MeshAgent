@@ -6,6 +6,7 @@ import type {
   HubConnectionState,
   HubEntry,
   HubNetworkPatch,
+  SaveFileInput,
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { dispatchBack } from "./back";
@@ -54,6 +55,10 @@ export const subscribeHostResume = (handler: () => void) =>
   bridge ? bridge.onHostResume(handler) : () => undefined;
 export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.resolve(true));
 export const canOpenLocalPath = () => Boolean(bridge?.openLocalPath);
+export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
+  bridge?.saveFile ? bridge.saveFile(input) : Promise.resolve(null);
+export const writeNativeClipboard = (text: string): Promise<boolean | null> =>
+  bridge?.writeClipboard ? bridge.writeClipboard(text) : Promise.resolve(null);
 
 /** 同步当前 Hub 名称到标题与已保存 Hub 列表，避免改名后侧栏/设置列表仍残留旧名。 */
 export function applyHubName(hubId: string | null, name: string) {
