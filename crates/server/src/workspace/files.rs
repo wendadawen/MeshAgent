@@ -130,6 +130,13 @@ fn preview_mime_for_path(path: &Path) -> Option<&'static str> {
 }
 
 fn text_read_limit_for_path(path: &Path) -> usize {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".canvas.data.json"))
+    {
+        return MAX_RICH_DOC_READ_BYTES;
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

@@ -28,6 +28,20 @@ async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() 
         )
         .await
         .map_err(|e| e.to_string())?;
+    for _ in 0..2050 {
+        store
+            .append_event(
+                Some("s1"),
+                Event::ToolFinished {
+                    call_id: "other".into(),
+                    ok: true,
+                    input_summary: None,
+                    output_summary: "完成".into(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     store
         .append_event(
             Some("s1"),
@@ -50,21 +64,14 @@ async fn mentioned_texts_reassemble_streaming_deltas_and_ignore_user_messages() 
         .await
         .map_err(|e| e.to_string())?;
 
-    let texts = collect_agent_texts_from_store(&store, &["s1".to_owned()]).await;
-    assert!(external_files::is_path_mentioned_in_texts(
-        Path::new("/Users/me/code/sglang/triage_report.md"),
+    let ids = ["s1".to_owned()];
+    for path in [
         "/Users/me/code/sglang/triage_report.md",
-        &texts
-    ));
-    assert!(external_files::is_path_mentioned_in_texts(
-        Path::new("/Users/me/code/sglang/tool_verified.md"),
         "/Users/me/code/sglang/tool_verified.md",
-        &texts
-    ));
-    assert!(!external_files::is_path_mentioned_in_texts(
-        Path::new("/Users/me/private/injected.txt"),
-        "/Users/me/private/injected.txt",
-        &texts
-    ));
+    ] {
+        assert!(agent_path_mentioned(&store, &ids, Path::new(path), path).await);
+    }
+    let injected = "/Users/me/private/injected.txt";
+    assert!(!agent_path_mentioned(&store, &ids, Path::new(injected), injected).await);
     Ok(())
 }

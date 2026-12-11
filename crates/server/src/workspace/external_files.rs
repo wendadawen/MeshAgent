@@ -279,6 +279,58 @@ pub fn is_agent_artifact_path(canon_path: &Path) -> bool {
     })
 }
 
+/// Cursor 画布仅由所属项目的会话显式引用后读取。只识别固定目录中的单个画布源文件及其数据文件。
+/// 返回规范化后的候选文件路径和对应的源文件；不把整个编辑器目录加入通用产物白名单。
+pub fn cursor_canvas_artifact(requested: &Path, project_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    cursor_canvas_artifact_in(requested, project_root, &home_dir().ok()?)
+}
+
+fn cursor_canvas_artifact_in(
+    requested: &Path,
+    project_root: &Path,
+    home: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let name = requested.file_name()?.to_str()?;
+    let source_name = if name.ends_with(".canvas.tsx") {
+        name.to_owned()
+    } else {
+        format!("{}.canvas.tsx", name.strip_suffix(".canvas.data.json")?)
+    };
+    let home = std::fs::canonicalize(home).ok()?;
+    let project = std::fs::canonicalize(project_root).ok()?;
+    // Cursor 使用工作区路径的目录键（分隔符与版本号中的点转换为连字符）。
+    let key: String = to_slash_string(&project)
+        .trim_start_matches('/')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let directory = home.join(".cursor/projects").join(key).join("canvases");
+    let canonical_directory = std::fs::canonicalize(&directory).ok()?;
+    if canonical_directory != directory
+        || std::fs::canonicalize(requested.parent()?).ok()? != canonical_directory
+    {
+        return None;
+    }
+    let source = directory.join(source_name);
+    if std::fs::canonicalize(&source).ok()? != source || !source.is_file() {
+        return None;
+    }
+    let target = directory.join(name);
+    // 允许合法画布的数据文件尚未创建；若存在则必须是原目录中的普通文件。
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() && std::fs::canonicalize(&target).ok()? == target => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    Some((target, source))
+}
+
 fn is_preview_image_ext(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -292,7 +344,7 @@ fn is_preview_image_ext(path: &Path) -> bool {
 }
 
 fn is_path_body_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\')
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '%' | '~')
 }
 
 /// 要求目标路径在正文里前后处于完整边界，避免 `/tmp/a` 误命中 `/tmp/app/x` 或 `/etc/passwd` 误命中 `/etc/passwd.sample`。
@@ -307,20 +359,12 @@ fn contains_path_with_boundary(text: &str, needle: &str) -> bool {
         let prev_ok = text[..idx]
             .chars()
             .next_back()
-            .is_none_or(|c| !is_path_body_char(c) || c == '/');
-        let prev_not_slash_parent = if needle.starts_with('/') {
-            text[..idx]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !is_path_body_char(c))
-        } else {
-            prev_ok
-        };
+            .is_none_or(|c| !is_path_body_char(c));
         let next_ok = text[end..]
             .chars()
             .next()
             .is_none_or(|c| !is_path_body_char(c));
-        if prev_not_slash_parent && next_ok {
+        if prev_ok && next_ok {
             return true;
         }
         start = idx + needle.len().min(1);
@@ -333,24 +377,45 @@ fn contains_path_with_boundary(text: &str, needle: &str) -> bool {
 
 fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut push_unique = |s: String| {
+    let push_unique = |out: &mut Vec<String>, s: String| {
         if !s.is_empty() && !out.contains(&s) {
             out.push(s);
         }
     };
     let canon_str = to_slash_string(canon_path);
-    push_unique(canon_str.clone());
+    push_unique(&mut out, canon_str.clone());
     if let Some(stripped) = canon_str.strip_prefix("/private/") {
-        push_unique(format!("/{stripped}"));
+        push_unique(&mut out, format!("/{stripped}"));
     }
     let raw_norm = raw_path.trim().replace('\\', "/");
     if !raw_norm.is_empty() && !raw_norm.contains("..") {
-        push_unique(raw_norm);
+        push_unique(&mut out, raw_norm);
     }
     if let Ok(home) = home_dir() {
         let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
         if let Ok(rel) = canon_path.strip_prefix(&canon_home) {
-            push_unique(format!("~/{}", to_slash_string(rel)));
+            push_unique(&mut out, format!("~/{}", to_slash_string(rel)));
+        }
+    }
+    let paths = out.clone();
+    for path in paths {
+        let encoded: String = path
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'~' | b':')
+                {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        push_unique(&mut out, encoded.clone());
+        if path.starts_with('/') {
+            for authority in ["file://", "file://localhost"] {
+                push_unique(&mut out, format!("{authority}{path}"));
+                push_unique(&mut out, format!("{authority}{encoded}"));
+            }
         }
     }
     out
@@ -406,83 +471,5 @@ pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[St
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sensitive_path_blocks_credentials_and_hub_internals() {
-        let data_dir = PathBuf::from("/tmp/mesh-data");
-        assert!(is_sensitive_path(
-            Path::new("/tmp/mesh-data/secrets/hub.key"),
-            &data_dir
-        ));
-        assert!(is_sensitive_path(
-            Path::new("/tmp/mesh-data/pairing.code"),
-            &data_dir
-        ));
-        assert!(is_sensitive_path(
-            Path::new("/tmp/mesh-data/server.log"),
-            &data_dir
-        ));
-        assert!(is_sensitive_path(
-            Path::new("/tmp/mesh-data/mesh.db"),
-            &data_dir
-        ));
-        assert!(is_sensitive_path(
-            Path::new("/Users/me/project/.env"),
-            &data_dir
-        ));
-        assert!(!is_sensitive_path(
-            Path::new("/Users/me/project/.env.example"),
-            &data_dir
-        ));
-        assert!(is_sensitive_path(
-            Path::new("/Users/me/project/.env.production"),
-            &data_dir
-        ));
-        assert!(is_sensitive_path(
-            Path::new("/Users/me/.codex/auth.json"),
-            &data_dir
-        ));
-        assert!(is_sensitive_path(Path::new("/etc/passwd"), &data_dir));
-        assert!(!is_sensitive_path(
-            Path::new("/Users/me/code/sglang/report.md"),
-            &data_dir
-        ));
-    }
-
-    #[test]
-    fn session_mention_enforces_exact_boundary_and_same_dir_image_only() {
-        let texts = vec![
-            "分析完成，详见 [报告](file:///Users/me/notes/sub/triage.md) 与 /Users/me/code/sglang/core.py".to_owned(),
-        ];
-        assert!(is_path_mentioned_in_texts(
-            Path::new("/Users/me/code/sglang/core.py"),
-            "/Users/me/code/sglang/core.py",
-            &texts
-        ));
-        // 前缀子串不可误命中
-        assert!(!is_path_mentioned_in_texts(
-            Path::new("/Users/me/code/sglang/core"),
-            "/Users/me/code/sglang/core",
-            &texts
-        ));
-        // 精确同目录插图放行
-        assert!(is_path_mentioned_in_texts(
-            Path::new("/Users/me/notes/sub/chart.png"),
-            "/Users/me/notes/sub/chart.png",
-            &texts
-        ));
-        // 祖先目录图片绝不可放行
-        assert!(!is_path_mentioned_in_texts(
-            Path::new("/Users/me/notes/secret.png"),
-            "/Users/me/notes/secret.png",
-            &texts
-        ));
-        assert!(!is_path_mentioned_in_texts(
-            Path::new("/Users/me/notes/sub/secret.txt"),
-            "/Users/me/notes/sub/secret.txt",
-            &texts
-        ));
-    }
-}
+#[path = "external_files_tests.rs"]
+mod tests;
