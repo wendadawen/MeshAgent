@@ -401,9 +401,7 @@ where
                 }
                 let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                 if method == "Page.downloadWillBegin" {
-                    if let Some(url) = val.pointer("/params/url").and_then(Value::as_str)
-                        && !download_requested
-                    {
+                    if let Some(url) = val.pointer("/params/url").and_then(Value::as_str) {
                         download_requested = true;
                         refine_deadline = None;
                         let name = val.pointer("/params/suggestedFilename").and_then(Value::as_str).unwrap_or("");

@@ -187,6 +187,9 @@ async fn attachment_navigation_reports_download_and_can_navigate_again() {
         let nav = next_command(&mut browser,"Page.navigate").await;
         send_json(&mut browser,json!({"id":nav["id"],"result":{"frameId":"main","isDownload":true,"errorText":"net::ERR_ABORTED"}})).await;
         assert!(matches!(rx.recv().await.unwrap().event,Event::WebDownloadRequested{url:download_url,..} if download_url==url));
+        // 同一个网页可以连续发起多个下载，不能被上一次下载状态吞掉。
+        send_json(&mut browser,json!({"method":"Page.downloadWillBegin","params":{"url":"https://example.com/another","suggestedFilename":"another.zip"}})).await;
+        assert!(matches!(rx.recv().await.unwrap().event,Event::WebDownloadRequested{file_name,..} if file_name=="another.zip"));
         ctrl.send(CdpControl::Navigate(WebCdpNavAction::Goto{url:"https://example.com/normal".into()})).await.unwrap();
         let nav = next_command(&mut browser,"Page.navigate").await;
         send_json(&mut browser,json!({"id":nav["id"],"result":{"frameId":"main"}})).await;

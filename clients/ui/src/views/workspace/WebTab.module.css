@@ -213,3 +213,10 @@
   text-align: center;
   overflow-wrap: anywhere;
 }
+
+.downloadTitle {
+  font-size: var(--fs-body);
+  color: var(--color-text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}

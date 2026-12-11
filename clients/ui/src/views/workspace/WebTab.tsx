@@ -461,12 +461,16 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     }
   };
 
-  const navigateHistory = (kind: "back" | "forward" | "reload") => {
-    const id = attachedTabRef.current;
-    if (!id) return;
-    void navigateCdp(id, { kind })
-      .then(() => scheduleTimer(() => void refreshTargets(), 600))
-      .catch(reportError);
+  const navigateHistory = async (kind: "back" | "forward" | "reload") => {
+    try {
+      const id = attachedTabRef.current ?? (target ? await connectTarget(target) : null);
+      if (!id) return;
+      setDownloadNotice(null);
+      await navigateCdp(id, { kind });
+      scheduleTimer(() => void refreshTargets(), 600);
+    } catch (err) {
+      reportError(err);
+    }
   };
 
   const openTextReader = async () => {
