@@ -70,7 +70,7 @@
 
 .cdpCanvas {
   display: block;
-  width: 100%;
+  width: min(100%, calc(var(--frame-w, 1280) * 1px));
   height: auto;
   aspect-ratio: var(--frame-w, 16) / var(--frame-h, 10);
   cursor: default;

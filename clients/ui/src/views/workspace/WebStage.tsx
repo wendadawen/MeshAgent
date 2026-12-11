@@ -58,7 +58,6 @@ export function WebStage(props: WebStageProps) {
   const decodeSeqRef = useRef(0);
   const zoomRef = useRef<StageZoomState>(IDENTITY_ZOOM);
   const frameSizeRef = useRef(frameSize);
-  frameSizeRef.current = frameSize;
 
   const activeDragRef = useRef<ActiveDrag | null>(null);
   const lastMoveAtRef = useRef(0);
@@ -115,15 +114,6 @@ export function WebStage(props: WebStageProps) {
     drawFrame();
   }, [drawFrame]);
 
-  // 同步画布逻辑宽高比 CSS 变量，保证 Retina 高分屏 1:1 映射不拉伸。
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    canvas.style.setProperty("--frame-w", String(Math.max(1, frameSize.width)));
-    canvas.style.setProperty("--frame-h", String(Math.max(1, frameSize.height)));
-    drawFrame();
-  }, [frameSize.width, frameSize.height, hasFrame, drawFrame]);
-
   // 离屏异步解码最新画面帧后原子绘制到画布，切换/静止补帧零闪烁；切标签清零缩放状态。
   useEffect(() => {
     if (!frameSrc) {
@@ -138,8 +128,13 @@ export function WebStage(props: WebStageProps) {
     img.decoding = "async";
     img.src = frameSrc;
     const commit = () => {
-      if (decodeSeqRef.current !== seq) return;
+      const canvas = canvasRef.current;
+      if (decodeSeqRef.current !== seq || !canvas) return;
+      // 画面、逻辑尺寸与坐标映射同时切换，避免旧窄屏帧被新视口拉伸。
       latestImgRef.current = img;
+      frameSizeRef.current = { width: frameSize.width, height: frameSize.height };
+      canvas.style.setProperty("--frame-w", String(Math.max(1, frameSize.width)));
+      canvas.style.setProperty("--frame-h", String(Math.max(1, frameSize.height)));
       drawFrame();
     };
     if (typeof img.decode === "function") {
@@ -149,7 +144,7 @@ export function WebStage(props: WebStageProps) {
     } else {
       img.onload = commit;
     }
-  }, [frameSrc, drawFrame]);
+  }, [frameSrc, frameSize.width, frameSize.height, drawFrame]);
 
   // 面板拖拽调宽时即时重绘画布，防止静态画面拉伸或发虚。
   useEffect(() => {
@@ -372,7 +367,13 @@ export function WebStage(props: WebStageProps) {
     if (e.pointerType === "touch") return;
     const id = attachedTabRef.current;
     if (!id) return;
-    const pt = mapStagePoint(e.currentTarget, e.clientX, e.clientY, frameSize, zoomRef.current);
+    const pt = mapStagePoint(
+      e.currentTarget,
+      e.clientX,
+      e.clientY,
+      frameSizeRef.current,
+      zoomRef.current,
+    );
     if (!pt) return;
     e.preventDefault();
     try {
@@ -420,7 +421,13 @@ export function WebStage(props: WebStageProps) {
     const now = Date.now();
     const minInterval = drag ? 24 : 50;
     if (now - lastMoveAtRef.current < minInterval) return;
-    const pt = mapStagePoint(e.currentTarget, e.clientX, e.clientY, frameSize, zoomRef.current);
+    const pt = mapStagePoint(
+      e.currentTarget,
+      e.clientX,
+      e.clientY,
+      frameSizeRef.current,
+      zoomRef.current,
+    );
     if (!pt) return;
     lastMoveAtRef.current = now;
     if (drag) {
@@ -445,7 +452,13 @@ export function WebStage(props: WebStageProps) {
     }
     const id = attachedTabRef.current;
     if (!id) return;
-    const pt = mapStagePoint(e.currentTarget, e.clientX, e.clientY, frameSize, zoomRef.current);
+    const pt = mapStagePoint(
+      e.currentTarget,
+      e.clientX,
+      e.clientY,
+      frameSizeRef.current,
+      zoomRef.current,
+    );
     if (!pt) return;
     if (pt.x !== drag.lastSentX || pt.y !== drag.lastSentY) {
       void sendCdpInput(id, {

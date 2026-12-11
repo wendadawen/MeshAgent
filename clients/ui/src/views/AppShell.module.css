@@ -1,4 +1,5 @@
 .app {
+  --panel-open-w: min(var(--panel-w), calc(100vw - 300px));
   position: relative;
   display: flex;
   width: 100%;
@@ -99,13 +100,13 @@
 }
 
 .app[data-panel] .panel {
-  width: var(--panel-w);
-  max-width: calc(100% - 300px);
+  width: var(--panel-open-w);
   border-left-color: var(--color-line);
 }
 
 .panelIn {
-  width: 100%;
+  /* 外层宽度动画仅负责裁切，内部从挂载起就按展开后的真实宽度排版。 */
+  width: calc(var(--panel-open-w) - 1px);
   min-width: 280px;
   height: 100%;
   opacity: 0;
