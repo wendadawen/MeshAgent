@@ -20,6 +20,8 @@ pub enum WorkspaceError {
     Io(String),
     #[error("Git 操作失败: {0}")]
     Git(String),
+    #[error("网页连接失败: {0}")]
+    BrowserConnection(String),
 }
 
 /// 目录列表返回结果。
