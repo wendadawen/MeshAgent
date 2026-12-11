@@ -19,6 +19,7 @@ const TEXT: Record<ErrorCode, string> = {
   path_not_found: "目录或文件不存在",
   provider_unavailable: "Agent 暂时不可用",
   turn_failed: "本轮执行失败",
+  agent_connection: "Agent 的 API 连接中断",
   agent_exited: "Agent 进程意外退出",
   invalid_input: "输入内容无效",
   storage: "Hub 数据读写失败",

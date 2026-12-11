@@ -3,7 +3,7 @@
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
-import { errorLine } from "../../state/errors";
+import { errorLine, errorText } from "../../state/errors";
 import {
   describeModel,
   duration,
@@ -93,18 +93,32 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
   }
   if (turn.state === "error") {
     const retry = turn.retry;
+    const disconnected = turn.error?.code === "agent_connection";
+    const continueTurn = disconnected && turn.parts.some((part) => part.kind !== "think");
+    const resumeText = "继续处理上一个未完成的请求。请先核对已经执行的操作，再从中断处继续。";
     return (
       <div className={styles.foot}>
         <span className={styles.err}>
           <Icon name="alert" size={13} />
-          出错 · {errorLine(turn.error)}
+          {disconnected ? errorText(turn.error) : `出错 · ${errorLine(turn.error)}`}
         </span>
         <span title={fullTime(fin)}>{relAgo(fin, now)}</span>
         {props.isLast && retry ? (
-          <Button size="xs" onClick={() => void send(retry.text, retry.images)}>
+          <Button
+            size="xs"
+            onClick={() =>
+              void (continueTurn ? send(resumeText, []) : send(retry.text, retry.images))
+            }
+          >
             <Icon name="refresh" size={12} />
-            重试
+            {continueTurn ? "继续上轮" : "重试"}
           </Button>
+        ) : null}
+        {disconnected && turn.error?.detail ? (
+          <details className={styles.errorDetail}>
+            <summary>连接详情</summary>
+            <div>{turn.error.detail}</div>
+          </details>
         ) : null}
       </div>
     );
