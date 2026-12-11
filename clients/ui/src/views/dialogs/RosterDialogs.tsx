@@ -4,13 +4,13 @@ import { useEffect, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { QrScanner } from "../../components/QrScanner";
 import { SearchableSelect } from "../../components/SearchableSelect";
-import { Button, IconButton, Select, Switch, TextInput } from "../../components/controls";
+import { Button, IconButton, Switch, Tag, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
 import { setSessionRoster } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { capabilities, requestCamera } from "../../state/connection";
-import { VENDOR_NAME, titleOf } from "../../state/format";
+import { formatContextTier, VENDOR_NAME, titleOf } from "../../state/format";
 import { addHub } from "../../state/hubActions";
 import { filterVisibleModels, useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -54,6 +54,7 @@ export function RosterEditor(props: {
       effort: chosen?.default_effort ?? null,
       fast: false,
       thinking: chosen?.default_thinking ?? false,
+      context_tier: chosen?.default_context_tier ?? undefined,
       permission: !isAdmin && props.parentPermission === "auto" ? "ask" : null,
       count: 1,
     };
@@ -86,17 +87,21 @@ export function RosterEditor(props: {
       effort: fresh.effort,
       fast: fresh.fast,
       thinking: fresh.thinking,
+      context_tier: fresh.context_tier,
     });
   };
 
   const changeModel = (idx: number, kind: ProviderKind, modelId: string) => {
     const models = modelsOf(kind, modelId);
     const m = models.find((item) => item.id === modelId);
+    const tier = props.value.rows[idx]?.context_tier;
     updateRow(idx, {
       model: modelId,
       effort: m?.default_effort ?? null,
       fast: m?.supports_fast ? (props.value.rows[idx]?.fast ?? false) : false,
       thinking: m?.supports_thinking ? m.default_thinking : false,
+      context_tier:
+        tier && m?.context_tiers?.includes(tier) ? tier : (m?.default_context_tier ?? undefined),
     });
   };
 
@@ -112,11 +117,17 @@ export function RosterEditor(props: {
   return (
     <div className={styles.roster}>
       {props.value.rows.length === 0 ? (
-        <div className={styles.rosterEmpty}>未配置，这个会话不会拉起子会话</div>
+        <div className={styles.rosterEmpty}>未配置</div>
       ) : (
         props.value.rows.map((row, idx) => {
           const models = modelsOf(row.provider, row.model);
-          const curModel = models.find((m) => m.id === row.model) ?? models[0];
+          const curModel = models.find((m) => m.id === row.model);
+          const modelOptions = models.map((m) => ({ value: m.id, label: m.label }));
+          if (row.model && !curModel) {
+            // 厂商清单变化时仍展示实际保存值，让用户明确选择新的模型。
+            modelOptions.unshift({ value: row.model, label: `${row.model}（未列出）` });
+          }
+          const tiers = curModel?.context_tiers ?? [];
           const baseProviders = available.length > 0 ? available : providers;
           const providerOptions = baseProviders.map((p) => ({
             value: p.kind,
@@ -147,32 +158,65 @@ export function RosterEditor(props: {
           return (
             <div key={row.id} className={styles.rosterRow}>
               <div className={styles.rosterLine}>
-                <Select
-                  value={row.provider}
-                  title="Agent"
-                  groups={[{ options: providerOptions }]}
-                  onChange={(v) => changeProvider(idx, v as ProviderKind)}
-                />
-                {models.length > 0 ? (
+                <div className={styles.rosterChoice}>
                   <SearchableSelect
-                    value={curModel?.id ?? row.model}
+                    value={row.provider}
+                    title="Agent"
+                    searchThreshold={8}
+                    wide
+                    groups={[{ options: providerOptions }]}
+                    onChange={(v) => changeProvider(idx, v as ProviderKind)}
+                  />
+                </div>
+                <div className={styles.rosterModel}>
+                  <SearchableSelect
+                    value={row.model}
                     title="模型"
+                    wide
                     searchThreshold={8}
                     searchPlaceholder="搜索模型…"
                     emptyText="无匹配模型"
-                    groups={[{ options: models.map((m) => ({ value: m.id, label: m.label })) }]}
+                    placeholder="无可用模型"
+                    disabled={modelOptions.length === 0}
+                    groups={[{ options: modelOptions }]}
                     onChange={(v) => changeModel(idx, row.provider, v)}
                   />
-                ) : (
-                  <span className={styles.rosterEmpty}>该厂商暂无可用模型</span>
-                )}
+                </div>
                 {curModel && curModel.efforts.length > 1 ? (
-                  <Select
-                    value={row.effort ?? curModel.default_effort ?? ""}
-                    title="推理强度"
-                    groups={[{ options: curModel.efforts.map((e) => ({ value: e, label: e })) }]}
-                    onChange={(v) => updateRow(idx, { effort: v })}
-                  />
+                  <div className={styles.rosterChoice}>
+                    <SearchableSelect
+                      value={
+                        row.effort && curModel.efforts.includes(row.effort)
+                          ? row.effort
+                          : (curModel.default_effort ?? "")
+                      }
+                      title="推理强度"
+                      wide
+                      searchThreshold={8}
+                      groups={[{ options: curModel.efforts.map((e) => ({ value: e, label: e })) }]}
+                      onChange={(v) => updateRow(idx, { effort: v })}
+                    />
+                  </div>
+                ) : null}
+                {tiers.length > 1 ? (
+                  <div className={styles.rosterChoice}>
+                    <SearchableSelect
+                      value={
+                        row.context_tier && tiers.includes(row.context_tier)
+                          ? row.context_tier
+                          : (curModel?.default_context_tier ?? "")
+                      }
+                      title="上下文窗口"
+                      wide
+                      searchThreshold={8}
+                      groups={[
+                        { options: tiers.map((t) => ({ value: t, label: formatContextTier(t) })) },
+                      ]}
+                      onChange={(v) => updateRow(idx, { context_tier: v })}
+                    />
+                  </div>
+                ) : tiers.length === 1 ? (
+                  <Tag>{formatContextTier(tiers[0])}</Tag>
                 ) : null}
                 <span className={styles.spacer} />
                 <IconButton size="sm" title="删除此行" onClick={() => removeRow(idx)}>
@@ -180,9 +224,10 @@ export function RosterEditor(props: {
                 </IconButton>
               </div>
               <div className={styles.rosterLine}>
-                <Select
+                <SearchableSelect
                   value={row.permission ?? "inherit"}
                   title="子会话权限"
+                  searchThreshold={8}
                   groups={[{ options: permOptions }]}
                   onChange={(v) =>
                     updateRow(idx, {

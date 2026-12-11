@@ -52,11 +52,6 @@ export function AppShell() {
 
   useEffect(() => {
     return registerBackHandler(() => {
-      // 优先收起已展开的可搜索下拉弹层（不直接跨越组件边界引用 state）
-      if (document.querySelector("[data-ss-pop]")) {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        return true;
-      }
       const s = useMesh.getState();
       if (narrow && s.narrowView === "panel") {
         setNarrowView("chat");
