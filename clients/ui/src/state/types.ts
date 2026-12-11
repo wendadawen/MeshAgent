@@ -227,6 +227,7 @@ export interface Toast {
   tone: ToastTone;
   /** 原始说明（错误提示可展开查看），没有时为空。 */
   detail: string;
+  action?: { label: string; onClick: () => void };
 }
 
 export type PanelTab = "files" | "git" | "bg" | string;

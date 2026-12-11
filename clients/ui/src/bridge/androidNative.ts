@@ -151,19 +151,23 @@ export function copyAndroidText(text: string): boolean {
   return host?.copyText ? Boolean(host.copyText(text)) : false;
 }
 
-/** 512 KB 且严格为 4 的倍数，保证每片 Base64 在原生侧可独立无损解码。 */
-const ANDROID_SAVE_CHUNK_CHARS = 512 * 1024;
-
 /** 当前宿主是否提供 Android 原生下载目录写入桥接。 */
 export function hasAndroidFileSaver(): boolean {
   const host = win().MeshAndroidHost;
-  return Boolean(host?.beginSaveFile && host?.writeSaveFileChunk && host?.finishSaveFile);
+  return Boolean(
+    host?.beginSaveFile && host?.writeSaveFileChunk && host?.finishSaveFile && host?.abortSaveFile,
+  );
 }
 
 /** 分片将 Base64 文件流式写入 Android 系统「下载」（MediaStore.Downloads），规避 WebView 忽略 blob `<a download>` 的限制。 */
-export function saveAndroidFile(input: SaveFileInput): string {
+export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
   const host = win().MeshAndroidHost;
-  if (!host?.beginSaveFile || !host?.writeSaveFileChunk || !host?.finishSaveFile) {
+  if (
+    !host?.beginSaveFile ||
+    !host?.writeSaveFileChunk ||
+    !host?.finishSaveFile ||
+    !host?.abortSaveFile
+  ) {
     throw { code: "unsupported", detail: "当前宿主未提供原生文件保存能力" };
   }
   const started = host.beginSaveFile(input.fileName, input.mimeType) ?? "";
@@ -172,10 +176,8 @@ export function saveAndroidFile(input: SaveFileInput): string {
     throw { code: "storage", detail };
   }
   const token = started.slice(3);
-  const cleanB64 = input.base64.replace(/\s+/g, "");
   try {
-    for (let offset = 0; offset < cleanB64.length; offset += ANDROID_SAVE_CHUNK_CHARS) {
-      const chunk = cleanB64.slice(offset, offset + ANDROID_SAVE_CHUNK_CHARS);
+    for await (const chunk of input.chunks) {
       const err = host.writeSaveFileChunk(token, chunk)?.trim();
       if (err) {
         throw { code: "storage", detail: err };
@@ -189,7 +191,7 @@ export function saveAndroidFile(input: SaveFileInput): string {
     return done.slice(3) || input.fileName;
   } catch (err) {
     try {
-      host.abortSaveFile?.(token);
+      host.abortSaveFile(token);
     } catch {
       // 忽略清理异常，保留原始保存错误
     }

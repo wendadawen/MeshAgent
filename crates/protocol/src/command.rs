@@ -14,9 +14,9 @@ use crate::model::{
     SessionRoster, SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
+    BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
     GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry, SessionUsageRank,
-    TerminalInfo, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    TerminalInfo, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -233,6 +233,20 @@ pub enum Command {
     },
     /// 第 5 期：只读预览工作区单个文件内容。
     WorkspaceReadFile { session_id: String, path: String },
+    /// 从原始文件读取有界分片，首次请求 revision 为空。
+    WorkspaceReadFileChunk {
+        session_id: String,
+        path: String,
+        #[ts(type = "number")]
+        offset: u64,
+        revision: Option<String>,
+    },
+    /// 管理员对会话引用的单个外部文件设置只读共享授权。
+    WorkspaceSetFileShared {
+        session_id: String,
+        path: String,
+        shared: bool,
+    },
     /// 第 5 期：按文件名或文件内容搜索工作区。
     WorkspaceSearchFiles {
         session_id: String,
@@ -357,6 +371,21 @@ pub enum Command {
         #[serde(default)]
         selection_only: bool,
     },
+    /// 查询根会话内浏览器下载的附件及进度。
+    WebDownloadList { session_id: String },
+    /// 读取已下载完成的浏览器附件原始分片。
+    WebDownloadRead {
+        session_id: String,
+        download_id: String,
+        #[ts(type = "number")]
+        offset: u64,
+        revision: Option<String>,
+    },
+    /// 取消未完成的浏览器下载，或移除已完成的暂存附件。
+    WebDownloadRemove {
+        session_id: String,
+        download_id: String,
+    },
     /// 按会话统计近 N 天花费与 Token 排行。
     SessionUsageRanking {
         limit: Option<u32>,
@@ -440,6 +469,10 @@ pub enum Reply {
         entries: Vec<FileEntry>,
     },
     WorkspaceFile(FileContent),
+    FileChunk(FileChunk),
+    WebDownloads {
+        downloads: Vec<WebDownloadInfo>,
+    },
     WorkspaceSearch {
         matches: Vec<FileSearchMatch>,
     },

@@ -139,14 +139,21 @@ export function toast(
   icon: ToastIcon = "check",
   detail = "",
   tone: ToastTone = "info",
+  action?: Toast["action"],
 ) {
   const id = (toastSeq += 1);
-  useMesh.setState((s) => ({
-    toasts: [...s.toasts, { id, text, icon, tone, detail }].slice(-TOAST_MAX),
-  }));
-  if (!detail) {
+  const item = { id, text, icon, tone, detail, action };
+  useMesh.setState((s) => {
+    const active = s.toasts.filter((entry) => entry.action);
+    const notices = s.toasts.filter((entry) => !entry.action);
+    return {
+      toasts: action ? [...s.toasts, item] : [...active, ...[...notices, item].slice(-TOAST_MAX)],
+    };
+  });
+  if (!detail && !action) {
     window.setTimeout(() => dismissToast(id), tone === "error" ? ERROR_TOAST_MS : TOAST_MS);
   }
+  return id;
 }
 
 export function dismissToast(id: number) {

@@ -18,15 +18,17 @@ import { MenuItem, Popover } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import { handleCanvasAction, loadCanvasData } from "../../state/canvas";
 import { useMesh } from "../../state/store";
-import { capabilities } from "../../state/connection";
+import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
+import { downloadWorkspaceFile } from "../../state/downloads";
+import { reportError } from "../../state/errors";
 import {
   handleMarkdownLink,
   isAbsoluteFilePath,
   resolveRelativeWorkspacePath,
 } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
-import { copyText, downloadFile, openLightbox, writeClipboard } from "../../state/ui";
-import { readWorkspaceFile } from "../../state/workspace";
+import { copyText, openLightbox, writeClipboard } from "../../state/ui";
+import { readWorkspaceFile, setWorkspaceFileShared } from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
@@ -239,17 +241,16 @@ export function FilePreviewPane(props: {
     [sessionId, file.path],
   );
 
-  const canDownload = !file.binary || Boolean(file.data_base64);
   const handleDownload = () => {
-    if (!canDownload) return;
-    void downloadFile({
-      fileName: fileName(file.path),
-      mimeType:
-        file.mime_type ?? (file.binary ? "application/octet-stream" : "text/plain;charset=utf-8"),
-      ...(file.binary && file.data_base64
-        ? { base64: file.data_base64 }
-        : { text: displayedSource }),
-    });
+    void downloadWorkspaceFile(sessionId, file.path, fileName(file.path));
+  };
+  const updateSharing = () => {
+    const epoch = currentHubEpoch();
+    void setWorkspaceFileShared(sessionId, file.path, !file.shared_with_write)
+      .then(() => {
+        if (isHubEpoch(epoch) && prevPathRef.current === file.path) props.onRefresh();
+      })
+      .catch(reportError);
   };
 
   const endLine = targetLine ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
@@ -344,13 +345,23 @@ export function FilePreviewPane(props: {
                   props.onRefresh();
                 }}
               />
-              {canDownload ? (
+              <MenuItem
+                icon="download"
+                label="下载原文件"
+                onClick={() => {
+                  closeMore();
+                  handleDownload();
+                }}
+              />
+              {typeof file.shared_with_write === "boolean" ? (
                 <MenuItem
-                  icon="download"
-                  label="下载文件"
+                  icon="file"
+                  label={
+                    file.shared_with_write ? "取消读写 Link 文件授权" : "允许读写 Link 查看此文件"
+                  }
                   onClick={() => {
                     closeMore();
-                    handleDownload();
+                    updateSharing();
                   }}
                 />
               ) : null}

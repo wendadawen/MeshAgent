@@ -263,7 +263,9 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
 
 /// 已知 Agent 报告与计划产物目录白名单（跨角色直接可预览）。
 pub fn is_agent_artifact_path(canon_path: &Path) -> bool {
-    let Ok(home) = home_dir() else {
+    let Ok(home) = home_dir().and_then(|path| {
+        std::fs::canonicalize(path).map_err(|err| WorkspaceError::Io(err.to_string()))
+    }) else {
         return false;
     };
     let roots = [
@@ -273,9 +275,9 @@ pub fn is_agent_artifact_path(canon_path: &Path) -> bool {
         home.join(".codex/plans"),
     ];
     roots.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .ok()
-            .is_some_and(|canon_root| path_starts_with_safe(canon_path, &canon_root))
+        std::fs::canonicalize(root).ok().is_some_and(|canon_root| {
+            canon_root == *root && path_starts_with_safe(canon_path, &canon_root)
+        })
     })
 }
 

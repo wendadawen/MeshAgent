@@ -9,7 +9,7 @@ use crate::workspace::{external_files, proc_tree};
 
 #[path = "workspace_files.rs"]
 mod files;
-use files::read_workspace_file_scoped;
+use files::{read_workspace_file_chunk, read_workspace_file_scoped, set_workspace_file_shared};
 
 fn ok(reply: Reply) -> RpcResult {
     RpcResult::Ok(Box::new(reply))
@@ -95,6 +95,27 @@ pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command)
         Command::WorkspaceReadFile { session_id, path } => {
             read_workspace_file_scoped(state, is_admin, &session_id, &path).await
         }
+        Command::WorkspaceReadFileChunk {
+            session_id,
+            path,
+            offset,
+            revision,
+        } => {
+            read_workspace_file_chunk(
+                state,
+                is_admin,
+                &session_id,
+                &path,
+                offset,
+                revision.as_deref(),
+            )
+            .await
+        }
+        Command::WorkspaceSetFileShared {
+            session_id,
+            path,
+            shared,
+        } => set_workspace_file_shared(state, is_admin, &session_id, &path, shared).await,
         Command::WorkspaceSearchFiles {
             session_id,
             query,

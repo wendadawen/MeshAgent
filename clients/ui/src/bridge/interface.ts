@@ -94,11 +94,11 @@ export interface NotifySyncPrefs {
   approval: boolean;
 }
 
-/** 保存文件到本机下载目录的入参（移动端原生桥写入系统「下载」）。 */
+/** 原生保存按需消费 Base64 分片，失败时移除未完成的文件。 */
 export interface SaveFileInput {
   fileName: string;
   mimeType: string;
-  base64: string;
+  chunks: AsyncIterable<string>;
 }
 
 /** 宿主平台能力声明（用于按物理能力显隐控件，避免在界面层写死平台判断）。 */

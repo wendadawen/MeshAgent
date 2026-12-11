@@ -12,6 +12,7 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+base64.workspace = true                              # 校验原始文件下载字节
 mesh-connector = { path = "../../crates/connector" } # 客户端连接层
 mesh-protocol = { path = "../../crates/protocol" }   # 协议类型
 mesh-server = { path = "../../crates/server" }       # 后台服务

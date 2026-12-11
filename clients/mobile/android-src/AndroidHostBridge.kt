@@ -17,6 +17,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -24,7 +25,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android 宿主权限桥接：向 WebView 暴露相机与通知动态权限申请。
@@ -37,7 +37,7 @@ class AndroidHostBridge(
     companion object {
         private const val REQ_CAMERA = 4101
         private const val REQ_NOTIFICATIONS = 4102
-        private const val MAX_SAVE_BYTES = 25L * 1024L * 1024L
+        private const val MAX_SAVE_CHUNK_CHARS = 512 * 1024
     }
 
     private class PendingSave(
@@ -45,10 +45,9 @@ class AndroidHostBridge(
         val stream: OutputStream,
         val uri: Uri?,
         val file: File?,
-        var totalBytes: Long = 0L,
     )
 
-    private val pendingSaves = ConcurrentHashMap<String, PendingSave>()
+    private val pendingSaves = mutableMapOf<String, PendingSave>()
 
     /** Android 13+ 启动时按需申请一次通知权限，避免 Agent 审批/完工通知被系统静默拦截。 */
     fun ensureNotificationPermission() {
@@ -172,12 +171,14 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
+    @Synchronized
     fun beginSaveFile(rawName: String?, rawMime: String?): String {
         if (pendingSaves.size >= 8) return "err:同时进行的下载任务过多，请稍后重试"
         val safeName = sanitizeFileName(rawName)
         // Android 10+ MediaStore 拒绝带 `;charset=...` 参数的 MIME 类型，必须先剥离参数只保留主/子类型。
         val baseMime = rawMime?.substringBefore(';')?.trim().orEmpty()
-        val safeMime = baseMime.takeIf { it.contains("/") && !it.any { ch -> ch.isISOControl() } }
+        val safeMime = baseMime.takeIf { it != "application/octet-stream" && it.contains("/") && !it.any { ch -> ch.isISOControl() } }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(safeName.substringAfterLast('.', "").lowercase())
             ?: "application/octet-stream"
         return try {
             val token = UUID.randomUUID().toString()
@@ -206,9 +207,14 @@ class AndroidHostBridge(
                 val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                     ?: activity.filesDir
                 if (!dir.exists()) dir.mkdirs()
-                val outFile = uniqueLocalFile(dir, safeName)
-                val stream = FileOutputStream(outFile)
-                pendingSaves[token] = PendingSave(outFile.name, stream, null, outFile)
+                val part = File.createTempFile(".meshagent-download-", ".part", dir)
+                val stream = try {
+                    FileOutputStream(part)
+                } catch (e: Exception) {
+                    part.delete()
+                    throw e
+                }
+                pendingSaves[token] = PendingSave(safeName, stream, null, part)
             }
             "ok:$token"
         } catch (e: Exception) {
@@ -217,21 +223,18 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
+    @Synchronized
     fun writeSaveFileChunk(token: String?, base64Chunk: String?): String {
         val key = token?.trim().orEmpty()
         val entry = pendingSaves[key] ?: return "下载会话不存在或已结束"
         val payload = base64Chunk.orEmpty()
         if (payload.isEmpty()) return ""
+        if (payload.length > MAX_SAVE_CHUNK_CHARS) {
+            abortSaveFile(key)
+            return "下载分片超过大小上限"
+        }
         return try {
-            val bytes = Base64.decode(payload, Base64.DEFAULT)
-            synchronized(entry) {
-                if (entry.totalBytes + bytes.size > MAX_SAVE_BYTES) {
-                    abortSaveFile(key)
-                    return "文件超过 25 MB 下载上限"
-                }
-                entry.stream.write(bytes)
-                entry.totalBytes += bytes.size
-            }
+            entry.stream.write(Base64.decode(payload, Base64.DEFAULT))
             ""
         } catch (e: Exception) {
             abortSaveFile(key)
@@ -240,21 +243,27 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
+    @Synchronized
     fun finishSaveFile(token: String?): String {
         val key = token?.trim().orEmpty()
         val entry = pendingSaves.remove(key) ?: return "err:下载会话不存在或已结束"
         return try {
-            synchronized(entry) {
-                entry.stream.flush()
-                entry.stream.close()
-            }
+            entry.stream.flush()
+            entry.stream.close()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && entry.uri != null) {
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
-                activity.contentResolver.update(entry.uri, doneValues, null, null)
+                if (activity.contentResolver.update(entry.uri, doneValues, null, null) != 1) {
+                    throw java.io.IOException("无法发布下载文件")
+                }
                 val actualName = queryDisplayName(entry.uri) ?: entry.displayName
                 return "ok:$actualName"
+            }
+            if (entry.file != null) {
+                val target = uniqueLocalFile(entry.file.parentFile ?: activity.filesDir, entry.displayName)
+                if (!entry.file.renameTo(target)) throw java.io.IOException("无法发布下载文件")
+                return "ok:${target.name}"
             }
             "ok:${entry.displayName}"
         } catch (e: Exception) {
@@ -280,12 +289,14 @@ class AndroidHostBridge(
     }
 
     @JavascriptInterface
+    @Synchronized
     fun abortSaveFile(token: String?) {
         val key = token?.trim().orEmpty()
         val entry = pendingSaves.remove(key) ?: return
         cleanupPendingSave(entry)
     }
 
+    @Synchronized
     fun destroy() {
         val keys = pendingSaves.keys.toList()
         for (key in keys) {
@@ -294,11 +305,9 @@ class AndroidHostBridge(
     }
 
     private fun cleanupPendingSave(entry: PendingSave) {
-        synchronized(entry) {
-            try {
-                entry.stream.close()
-            } catch (_: Exception) {
-            }
+        try {
+            entry.stream.close()
+        } catch (_: Exception) {
         }
         if (entry.uri != null) {
             try {

@@ -51,6 +51,19 @@ pub trait Store: Send + Sync {
     /// 启动时一次性重置上次异常退出遗留的忙碌状态会话，并返回被重置的会话 ID 列表以便闭合未结回合。
     async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError>;
 
+    /// 读取或设置管理员对指定会话、规范化路径的单文件只读授权。
+    async fn is_workspace_file_shared(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<bool, StoreError>;
+    async fn set_workspace_file_shared(
+        &self,
+        session_id: &str,
+        path: &str,
+        shared: bool,
+    ) -> Result<(), StoreError>;
+
     /// 追加一条带严格自增序号 `seq` 的事件并落盘返回完整信封。
     async fn append_event(
         &self,

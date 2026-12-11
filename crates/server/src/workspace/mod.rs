@@ -5,6 +5,7 @@ pub mod bg_tasks;
 mod bg_util;
 pub mod browser_mcp;
 pub mod external_files;
+mod file_content;
 pub mod files;
 pub mod git;
 mod git_diff_filter;

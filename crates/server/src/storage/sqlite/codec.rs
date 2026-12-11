@@ -32,6 +32,8 @@ pub(super) const SCHEMA: &[&str] = &[
         last_seen_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS external_mcps (\
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS workspace_file_grants (\
+        session_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (session_id, path))",
 ];
 
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, cwd, permission, \

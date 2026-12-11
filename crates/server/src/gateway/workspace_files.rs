@@ -1,84 +1,81 @@
-//! 工作区外部文件的只读授权与历史产物定位。
+//! 文件预览、下载与单文件共享使用同一套路径授权。
+
 use super::{fail, ok, session_root_dir};
 use crate::gateway::AppState;
 use crate::workspace::external_files;
 use mesh_protocol::{ErrorCode, ErrorPayload, Event, Reply, RpcResult};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
-/// 统一处理工作区文件与受控项目外文件只读预览：
-/// 1. 相对路径统一先去首尾空白再做规范化与越界/敏感凭据硬拦截（失败即拒，绝不放行）；
-/// 2. 绝对/主目录路径：保护敏感文件，允许项目内文件、受控产物目录及管理员会话引用的外部文件。
-/// 3. Cursor 画布仅允许管理员读取本项目已引用的源文件及对应数据文件。
-pub(super) async fn read_workspace_file_scoped(
+struct ScopedFile {
+    path: PathBuf,
+    display_path: String,
+    shared_with_write: Option<bool>,
+}
+
+impl ScopedFile {
+    fn new(path: PathBuf, relative_to: Option<&Path>, shared_with_write: Option<bool>) -> Self {
+        let shown = relative_to
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(&path);
+        let display_path = shown.to_string_lossy().replace('\\', "/");
+        Self {
+            path,
+            display_path,
+            shared_with_write,
+        }
+    }
+}
+
+fn denied() -> ErrorPayload {
+    ErrorPayload::new(
+        ErrorCode::FileAccessDenied,
+        "请打开当前项目文件、Agent 报告或由管理员授权的会话产物",
+    )
+}
+
+fn sensitive() -> ErrorPayload {
+    ErrorPayload::new(ErrorCode::FileAccessDenied, "受保护的敏感凭据路径")
+}
+
+async fn resolve_file(
     state: &AppState,
     is_admin: bool,
     session_id: &str,
     path: &str,
-) -> RpcResult {
-    let root = match session_root_dir(state, session_id, false).await {
-        Ok(dir) => dir,
-        Err(err) => return fail(err),
-    };
+) -> Result<ScopedFile, ErrorPayload> {
+    let root = session_root_dir(state, session_id, false).await?;
     let data_dir = Path::new(&state.meta.data_dir);
-    let trimmed = path.trim();
-    if !external_files::is_absolute_path_str(trimmed) {
-        let rel = trimmed.trim_start_matches('/');
-        if rel.is_empty() {
-            return fail(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "文件路径不能为空",
-            ));
-        }
-        if Path::new(rel).components().any(|c| {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "文件路径不能为空",
+        ));
+    }
+    let absolute = external_files::is_absolute_path_str(raw);
+    let canon_root = tokio::fs::canonicalize(&root).await.ok();
+    let requested = if absolute {
+        external_files::expand_tilde_path(raw)?
+    } else {
+        if Path::new(raw).components().any(|c| {
             matches!(
                 c,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         }) {
-            return fail(ErrorPayload::new(
+            return Err(ErrorPayload::new(
                 ErrorCode::InvalidInput,
-                format!("禁止越界访问路径: {rel}"),
+                "路径超出项目根目录范围",
             ));
         }
-        let Ok(canon_root) = tokio::fs::canonicalize(&root).await else {
-            return fail(ErrorPayload::new(ErrorCode::NotFound, "工作目录不存在"));
-        };
-        let canon = match tokio::fs::canonicalize(canon_root.join(rel)).await {
-            Ok(p) => p,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return fail(ErrorPayload::new(ErrorCode::NotFound, rel));
-            }
-            Err(err) => {
-                return fail(ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()));
-            }
-        };
-        if !canon.starts_with(&canon_root) {
-            return fail(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                format!("路径超出项目根目录范围: {rel}"),
-            ));
-        }
-        if external_files::is_sensitive_path(&canon, data_dir) {
-            return fail(ErrorPayload::new(
-                ErrorCode::FileAccessDenied,
-                "禁止预览受保护的敏感凭据路径",
-            ));
-        }
-        return match state.fs.read_file(&root, rel).await {
-            Ok(file) => ok(Reply::WorkspaceFile(file)),
-            Err(err) => fail(err),
-        };
-    }
-
-    let expanded = match external_files::expand_tilde_path(trimmed) {
-        Ok(p) => p,
-        Err(err) => return fail(err),
+        canon_root
+            .as_ref()
+            .ok_or_else(|| ErrorPayload::new(ErrorCode::PathNotFound, "工作目录不存在"))?
+            .join(raw)
     };
-    // 编辑器内部画布属于独立的、按项目及会话引用鉴权的只读产物。
-    if is_admin
-        && let Some((target, source)) = external_files::cursor_canvas_artifact(&expanded, &root)
+    // 只允许读取本项目、由会话引用的单个 Cursor 画布及配套数据文件。
+    if absolute
+        && let Some((target, source)) = external_files::cursor_canvas_artifact(&requested, &root)
         && (data_dir.as_os_str().is_empty()
             || !target.starts_with(
                 tokio::fs::canonicalize(data_dir)
@@ -87,72 +84,129 @@ pub(super) async fn read_workspace_file_scoped(
             ))
         && session_mentions_file(state, session_id, &source, &source.to_string_lossy()).await
     {
-        return match state.fs.read_external_file(&target).await {
-            Ok(file) => ok(Reply::WorkspaceFile(file)),
-            Err(err) => fail(err),
-        };
+        return Ok(ScopedFile::new(target, None, None));
     }
-    if external_files::is_sensitive_path(&expanded, data_dir) {
-        return fail(ErrorPayload::new(
-            ErrorCode::FileAccessDenied,
-            if trimmed.to_ascii_lowercase().ends_with(".canvas.tsx") {
-                "画布位于受保护的编辑器内部目录，请让生成画布的 Agent 将单个画布文件导出到当前项目目录后预览"
-            } else {
-                "禁止预览受保护的敏感凭据路径"
-            },
-        ));
+    if external_files::is_sensitive_path(&requested, data_dir) {
+        return Err(sensitive());
     }
-    let canon = match tokio::fs::canonicalize(&expanded).await {
-        Ok(p) => p,
-        Err(err) => {
-            // 已授权引用的文件被删除或移动时，准确提示文件状态。
-            let known = expanded.starts_with(&root)
-                || external_files::is_agent_artifact_path(&expanded)
-                || (is_admin && session_mentions_file(state, session_id, &expanded, trimmed).await);
-            if known && err.kind() == std::io::ErrorKind::NotFound {
-                return fail(ErrorPayload::new(
+    let canon = match tokio::fs::canonicalize(&requested).await {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !absolute
+                || requested.starts_with(&root)
+                || external_files::is_agent_artifact_path(&requested)
+                || state
+                    .store
+                    .is_workspace_file_shared(session_id, &requested.to_string_lossy())
+                    .await?
+                || (is_admin && session_mentions_file(state, session_id, &requested, raw).await)
+            {
+                return Err(ErrorPayload::new(
                     ErrorCode::PathNotFound,
                     "源文件已移动或删除",
                 ));
             }
-            return fail(ErrorPayload::new(
-                ErrorCode::FileAccessDenied,
-                "仅允许预览当前项目目录、Agent 报告目录或本会话中提及的文件",
-            ));
+            return Err(denied());
         }
+        Err(err) if !absolute => {
+            return Err(ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()));
+        }
+        Err(_) => return Err(denied()),
     };
     if external_files::is_sensitive_path(&canon, data_dir) {
-        return fail(ErrorPayload::new(
-            ErrorCode::FileAccessDenied,
-            "禁止预览受保护的敏感凭据路径",
+        return Err(sensitive());
+    }
+    if let Some(root) = canon_root.as_deref().filter(|root| canon.starts_with(root)) {
+        return Ok(ScopedFile::new(canon, Some(root), None));
+    }
+    if !absolute {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "路径超出项目根目录范围",
         ));
     }
-    if let Ok(canon_root) = tokio::fs::canonicalize(&root).await
-        && let Ok(rel) = canon.strip_prefix(&canon_root)
-    {
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        return match state.fs.read_file(&root, &rel_str).await {
-            Ok(file) => ok(Reply::WorkspaceFile(file)),
-            Err(err) => fail(err),
-        };
+    if external_files::is_agent_artifact_path(&canon) {
+        return Ok(ScopedFile::new(canon, None, None));
     }
+    // 普通权限按管理员记录的规范化路径读取。会话正文和工具记录仅用于管理员定位外部文件。
+    let shared = state
+        .store
+        .is_workspace_file_shared(session_id, &canon.to_string_lossy())
+        .await?;
+    if shared || (is_admin && session_mentions_file(state, session_id, &canon, raw).await) {
+        return Ok(ScopedFile::new(canon, None, is_admin.then_some(shared)));
+    }
+    Err(denied())
+}
 
-    // 非管理员仅允许访问工作区内文件或受控 Agent 产物目录，严禁借免审工具/文本提及越狱读取宿主机任意文件。
-    let allowed = if external_files::is_agent_artifact_path(&canon) {
-        true
-    } else if is_admin {
-        session_mentions_file(state, session_id, &canon, trimmed).await
-    } else {
-        false
+pub(super) async fn read_workspace_file_scoped(
+    state: &AppState,
+    is_admin: bool,
+    session_id: &str,
+    path: &str,
+) -> RpcResult {
+    let scoped = match resolve_file(state, is_admin, session_id, path).await {
+        Ok(file) => file,
+        Err(err) => return fail(err),
     };
-    if !allowed {
+    match state.fs.read_external_file(&scoped.path).await {
+        Ok(mut file) => {
+            file.path = scoped.display_path;
+            file.shared_with_write = scoped.shared_with_write;
+            ok(Reply::WorkspaceFile(file))
+        }
+        Err(err) => fail(err),
+    }
+}
+
+pub(super) async fn read_workspace_file_chunk(
+    state: &AppState,
+    is_admin: bool,
+    session_id: &str,
+    path: &str,
+    offset: u64,
+    revision: Option<&str>,
+) -> RpcResult {
+    let scoped = match resolve_file(state, is_admin, session_id, path).await {
+        Ok(file) => file,
+        Err(err) => return fail(err),
+    };
+    match state
+        .fs
+        .read_file_chunk(&scoped.path, offset, revision)
+        .await
+    {
+        Ok(chunk) => ok(Reply::FileChunk(chunk)),
+        Err(err) => fail(err),
+    }
+}
+
+pub(super) async fn set_workspace_file_shared(
+    state: &AppState,
+    is_admin: bool,
+    session_id: &str,
+    path: &str,
+    shared: bool,
+) -> RpcResult {
+    if !is_admin {
+        return fail(ErrorCode::Forbidden);
+    }
+    let scoped = match resolve_file(state, true, session_id, path).await {
+        Ok(file) => file,
+        Err(err) => return fail(err),
+    };
+    if scoped.shared_with_write.is_none() || !scoped.path.is_file() {
         return fail(ErrorPayload::new(
-            ErrorCode::FileAccessDenied,
-            "仅允许预览当前项目目录、Agent 报告目录或本会话中提及的文件",
+            ErrorCode::InvalidInput,
+            "请选择可单独授权的外部文件",
         ));
     }
-    match state.fs.read_external_file(&canon).await {
-        Ok(file) => ok(Reply::WorkspaceFile(file)),
+    match state
+        .store
+        .set_workspace_file_shared(session_id, &scoped.path.to_string_lossy(), shared)
+        .await
+    {
+        Ok(()) => ok(Reply::Ok),
         Err(err) => fail(err),
     }
 }

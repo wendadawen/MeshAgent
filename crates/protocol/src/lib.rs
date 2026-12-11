@@ -25,10 +25,10 @@ pub use model::{
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
-    BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileContent, FileEntry, FileSearchMatch,
-    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
+    BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
+    FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
     SessionProcessEntry, SessionUsageRank, TerminalInfo, WebBrowserInfo, WebCdpInputEvent,
-    WebCdpNavAction,
+    WebCdpNavAction, WebDownloadInfo, WebDownloadStatus,
 };
 
 #[cfg(test)]

@@ -135,6 +135,23 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           data_base64: null,
         };
       }
+      case "workspace_read_file_chunk": {
+        const content = SAMPLE_FILES[command.path];
+        if (content === undefined) throw mockError("not_found", command.path);
+        const size = new TextEncoder().encode(content).length;
+        if (command.offset !== 0 && command.offset !== size) throw mockError("invalid_input");
+        return {
+          type: "file_chunk",
+          file_name: command.path.split("/").pop() ?? "download",
+          mime_type: "text/plain",
+          revision: "sample",
+          offset: command.offset,
+          size,
+          data_base64: command.offset === 0 ? encodeUtf8Base64(content) : "",
+        };
+      }
+      case "web_download_list":
+        return { type: "web_downloads", downloads: [] };
       case "workspace_search_files": {
         const q = command.query.trim().toLowerCase();
         const matches: FileSearchMatch[] = [];

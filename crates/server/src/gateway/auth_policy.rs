@@ -190,7 +190,11 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::WebCdpDetach { .. }
         | Command::WebCdpInput { .. }
         | Command::WebCdpNavigate { .. }
-        | Command::WebCdpExtractText { .. } => LinkLevel::Admin,
+        | Command::WebCdpExtractText { .. }
+        | Command::WebDownloadList { .. }
+        | Command::WebDownloadRead { .. }
+        | Command::WebDownloadRemove { .. }
+        | Command::WorkspaceSetFileShared { .. } => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SwitchSessionAgent { .. }
         | Command::SendMessage { .. }
@@ -224,6 +228,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::EventsSince { .. }
         | Command::WorkspaceListFiles { .. }
         | Command::WorkspaceReadFile { .. }
+        | Command::WorkspaceReadFileChunk { .. }
         | Command::WorkspaceSearchFiles { .. }
         | Command::WorkspaceGitGraph { .. }
         | Command::WorkspaceGitDiff { .. }
