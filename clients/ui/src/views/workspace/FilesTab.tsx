@@ -9,6 +9,7 @@ import { toast, useMesh } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
 import { clearFileOpenRequest, insertToComposer } from "../../state/ui";
 import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../../state/workspace";
+import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FilePreviewPane } from "./filePreview";
 import styles from "./FilesTab.module.css";
 
@@ -262,6 +263,7 @@ export function FilesTab(props: { session: Session }) {
         >
           {contentMode ? "内容" : "文件名"}
         </button>
+        <EditorOpenMenu sessionId={session.id} />
         <IconButton
           title="刷新目录"
           onClick={() => {

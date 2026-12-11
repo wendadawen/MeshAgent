@@ -7,6 +7,7 @@ import type {
   HubEntry,
   HubNetworkPatch,
   SaveFileInput,
+  WorkspaceEditor,
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { dispatchBack } from "./back";
@@ -55,6 +56,7 @@ export const subscribeHostResume = (handler: () => void) =>
   bridge ? bridge.onHostResume(handler) : () => undefined;
 export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.resolve(true));
 export const canOpenLocalPath = () => Boolean(bridge?.openLocalPath);
+export const canOpenWorkspaceEditor = () => Boolean(bridge?.openWorkspaceEditor);
 export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
   bridge?.saveFile ? bridge.saveFile(input) : Promise.resolve(null);
 export const writeNativeClipboard = (text: string): Promise<boolean | null> =>
@@ -90,6 +92,16 @@ export function openLocalPath(path: string) {
   const clean = path.trim();
   if (!clean || !bridge?.openLocalPath) return;
   void bridge.openLocalPath(clean).catch(reportError);
+}
+
+export function openWorkspaceEditor(
+  sessionId: string,
+  editor: WorkspaceEditor,
+  relativePath?: string,
+) {
+  const hubId = useMesh.getState().hubId;
+  if (hubId && bridge?.openWorkspaceEditor)
+    void bridge.openWorkspaceEditor(hubId, sessionId, editor, relativePath).catch(reportError);
 }
 
 /** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
