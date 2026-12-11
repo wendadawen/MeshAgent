@@ -1,6 +1,6 @@
 // 统一链接路由：网页 URL 在 Hub 宿主机 Chrome + MeshAgent 内部「网页」打开；本地文件直达「文件」标签页。
 
-import { openExternalUrl } from "./connection";
+import { isOnThisMachine, openExternalUrl } from "./connection";
 import { toast, useMesh } from "./store";
 import { copyText, openWorkspaceFile, openWorkspaceWeb } from "./ui";
 
@@ -15,11 +15,24 @@ function safeDecode(raw: string): string {
   }
 }
 
+/** 回环地址属于 Hub 宿主机，远端 Link 不应将它交给当前设备的浏览器。 */
+export function canOpenDownloadOnClient(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    if (!["http:", "https:"].includes(url.protocol)) return false;
+    if (!/^(?:localhost\.?$|127(?:\.\d{1,3}){3}$|\[::1\]$)/.test(url.hostname)) return true;
+    const state = useMesh.getState();
+    return isOnThisMachine(state.hubs.find((hub) => hub.hubId === state.hubId));
+  } catch {
+    return false;
+  }
+}
+
 /** 安装包、压缩包等直接下载地址由当前设备的系统浏览器处理。 */
 export function directDownloadUrl(raw: string): string | null {
   try {
     const url = new URL(raw.trim());
-    if (!["http:", "https:"].includes(url.protocol)) return null;
+    if (!canOpenDownloadOnClient(url.href)) return null;
     const path = safeDecode(url.pathname).toLowerCase();
     if (
       /\.(?:dmg|pkg|apk|ipa|exe|msi|msix|appimage|deb|rpm|iso|zip|7z|rar|tar|tgz|gz|bz2|xz|zst|docx|xlsx|pptx)$/.test(

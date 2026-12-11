@@ -1,5 +1,6 @@
 // 文件下载与连接故障均给出明确操作，避免在空白页上无限等待。
 import { Button } from "../../components/controls";
+import { canOpenDownloadOnClient } from "../../state/linkRouter";
 import styles from "./WebTab.module.css";
 
 export type WebDownloadNotice = { url: string; fileName: string };
@@ -13,7 +14,7 @@ export function WebPreviewNotice(props: {
 }) {
   if (props.download) {
     const { url, fileName } = props.download;
-    const external = /^https?:\/\//i.test(url);
+    const external = canOpenDownloadOnClient(url);
     return (
       <div className={`${styles.errorWrap} ${styles.stageError}`} role="status">
         <div className={styles.errorText}>{fileName || "文件下载"}</div>
