@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { isComposing } from "../../components/keys";
 import { registerBackHandler } from "../../state/back";
-import { capabilities } from "../../state/connection";
+import { capabilities, openExternalUrl } from "../../state/connection";
+import { directDownloadUrl } from "../../state/linkRouter";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session } from "../../state/types";
@@ -20,9 +20,11 @@ import {
   navigateCdp,
   onWorkspaceEvent,
   resizeCdp,
-  sendCdpInput,
 } from "../../state/workspace";
 import { WebStage } from "./WebStage";
+import { WebAddressForm } from "./WebAddressForm";
+import { WebKeyboardBar } from "./WebKeyboardBar";
+import { WebPreviewNotice, type WebDownloadNotice } from "./WebPreviewNotice";
 import { WebTextReader } from "./WebTextReader";
 import {
   computeWebViewport,
@@ -50,6 +52,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   const [booting, setBooting] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<WebDownloadNotice | null>(null);
   const [frameSize, setFrameSize] = useState({ width: 1280, height: 800 });
   const [urlInput, setUrlInput] = useState("");
   const [viewportMode, setViewportMode] = useState<WebViewportMode>("fit");
@@ -62,6 +65,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const attachedTabRef = useRef<string | null>(null);
   const pendingTabRef = useRef<string | null>(null);
+  const waitingFrameRef = useRef<string | null>(null);
   const attachedTargetIdRef = useRef<string | null>(null);
   const attachSeqRef = useRef(0);
   const bootingRef = useRef(false);
@@ -114,7 +118,11 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     attachedTabRef.current = null;
     pendingTabRef.current = null;
     attachedTargetIdRef.current = null;
-    if (mountedRef.current) setFrameSrc(null);
+    waitingFrameRef.current = null;
+    if (mountedRef.current) {
+      setFrameSrc(null);
+      setDownloadNotice(null);
+    }
     if (readyId) await detachCdp(readyId).catch(() => undefined);
     if (inflightId && inflightId !== readyId) {
       await detachCdp(inflightId).catch(() => undefined);
@@ -153,11 +161,17 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
 
   const connectTarget = useCallback(
     async (nextTarget: CdpTargetInfo): Promise<string | null> => {
+      const seq = attachSeqRef.current + 1;
       await detachCurrent();
-      if (!mountedRef.current || targetRef.current?.id !== nextTarget.id) return null;
-      const seq = (attachSeqRef.current += 1);
+      if (
+        !mountedRef.current ||
+        attachSeqRef.current !== seq ||
+        targetRef.current?.id !== nextTarget.id
+      )
+        return null;
       const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
       pendingTabRef.current = tabId;
+      waitingFrameRef.current = tabId;
       attachedTargetIdRef.current = nextTarget.id;
       lastSyncedUrlRef.current = nextTarget.url;
       setReaderOpen(false);
@@ -183,6 +197,12 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         pendingTabRef.current = null;
         lastViewportKeyRef.current = viewportKey(vp);
         attachedTabRef.current = tabId;
+        scheduleTimer(() => {
+          if (waitingFrameRef.current === tabId && attachedTabRef.current === tabId) {
+            void detachCurrent();
+            setBootError("当前网页暂未返回画面，请重试连接");
+          }
+        }, 12000);
         // ResizeObserver 可能在连接尚未完成时已经通知过最终尺寸，连接成功必须补一次同步。
         void syncViewport();
         const queuedNav = pendingNavRef.current;
@@ -207,44 +227,59 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     [detachCurrent, measureViewport, refreshTargets, scheduleTimer, session.id, syncViewport],
   );
 
+  const queueNavigation = useCallback(
+    async (targetId: string, url: string) => {
+      const id = attachedTargetIdRef.current === targetId ? attachedTabRef.current : null;
+      if (id) {
+        setDownloadNotice(null);
+        setBootError(null);
+        setUrlInput(url);
+        await navigateCdp(id, { kind: "goto", url });
+        scheduleTimer(() => void refreshTargets(), 900);
+      } else {
+        pendingNavRef.current = { targetId, url };
+      }
+    },
+    [refreshTargets, scheduleTimer],
+  );
+
   const openUrlInBrowser = useCallback(
     async (livePort: number, url: string) => {
       try {
         const curTarget = targetRef.current;
+        const download = directDownloadUrl(url);
+        if (download) {
+          openExternalUrl(download);
+          return;
+        }
         if (curTarget && isBlankBrowserUrl(curTarget.url)) {
-          if (attachedTabRef.current) {
-            setUrlInput(url);
-            await navigateCdp(attachedTabRef.current, { kind: "goto", url });
-            scheduleTimer(() => void refreshTargets(), 900);
-            return;
-          }
-          if (pendingTabRef.current && attachedTargetIdRef.current === curTarget.id) {
-            pendingNavRef.current = { targetId: curTarget.id, url };
-            return;
-          }
+          await queueNavigation(curTarget.id, url);
+          if (!attachedTabRef.current && !pendingTabRef.current) await connectTarget(curTarget);
+          return;
         }
         let targetPort = livePort;
         let created: CdpTargetInfo;
         try {
-          created = await createCdpTab(targetPort, url, session.id);
+          created = await createCdpTab(targetPort, null, session.id);
         } catch {
           // 端口可能因浏览器重启失效，自动回退重新发现并重试。
           const info = await ensureWebBrowser(session.id);
           if (!mountedRef.current) return;
           targetPort = info.port;
           portRef.current = targetPort;
-          created = await createCdpTab(targetPort, url, session.id);
+          created = await createCdpTab(targetPort, null, session.id);
         }
         if (!mountedRef.current) return;
         const latest = await listCdpTargets(targetPort, session.id).catch(() => [created]);
         if (!mountedRef.current) return;
         const merged = latest.some((t) => t.id === created.id) ? latest : [...latest, created];
+        await queueNavigation(created.id, url);
         syncWebTabs(session.id, targetPort, merged, created.id);
       } catch (err) {
         if (mountedRef.current) reportError(err);
       }
     },
-    [refreshTargets, scheduleTimer, session.id],
+    [connectTarget, queueNavigation, session.id],
   );
 
   const bootBrowser = useCallback(async () => {
@@ -270,11 +305,12 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           syncWebTabs(session.id, info.port, info.targets, blank.id);
           return;
         }
-        const created = await createCdpTab(info.port, pendingUrl, session.id);
+        const created = await createCdpTab(info.port, null, session.id);
         if (!mountedRef.current) return;
         const merged = info.targets.some((t) => t.id === created.id)
           ? info.targets
           : [...info.targets, created];
+        await queueNavigation(created.id, pendingUrl);
         syncWebTabs(session.id, info.port, merged, created.id);
         return;
       }
@@ -285,7 +321,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       bootingRef.current = false;
       if (mountedRef.current) setBooting(false);
     }
-  }, [session.id]);
+  }, [queueNavigation, session.id]);
 
   // 挂载/卸载生命周期：首次进入未绑定占位标签时拉起并同步 Chrome 标签。
   useEffect(() => {
@@ -337,25 +373,54 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   // 订阅实时画面帧，并在页面内跳转链接后自动刷新顶栏真实标题。
   useEffect(() => {
     return onWorkspaceEvent((env) => {
+      const event = env.event;
       if (
-        env.event.type === "web_screencast_frame" &&
-        (env.event.tab_id === attachedTabRef.current || env.event.tab_id === pendingTabRef.current)
+        event.type === "web_targets_changed" &&
+        event.owner_id === (session.parent_id ?? session.id) &&
+        event.active_target_id === targetRef.current?.id &&
+        !attachedTabRef.current &&
+        !pendingTabRef.current &&
+        attachedTargetIdRef.current === event.active_target_id &&
+        targetRef.current
       ) {
-        setFrameSrc(dataUrlForFrame(env.event.image_base64));
-        if (env.event.width > 0 && env.event.height > 0) {
-          setFrameSize({ width: env.event.width, height: env.event.height });
-        }
-        const nextUrl = env.event.target_url;
-        if (nextUrl && nextUrl !== "about:blank") {
-          if (!urlEditingRef.current) setUrlInput(nextUrl);
-          if (nextUrl !== lastSyncedUrlRef.current) {
-            lastSyncedUrlRef.current = nextUrl;
-            scheduleTimer(() => void refreshTargets(), 500);
-          }
+        // Hub 已原地修复空白标签，跟进一次重新附着。
+        void connectTarget(targetRef.current);
+        return;
+      }
+      if (
+        event.type !== "web_screencast_frame" &&
+        event.type !== "web_download_requested" &&
+        event.type !== "web_preview_failed"
+      )
+        return;
+      if (event.tab_id !== attachedTabRef.current && event.tab_id !== pendingTabRef.current) return;
+      waitingFrameRef.current = null;
+      if (event.type === "web_download_requested") {
+        setBootError(null);
+        setDownloadNotice({ url: event.url, fileName: event.file_name });
+        return;
+      }
+      if (event.type === "web_preview_failed") {
+        attachSeqRef.current += 1;
+        attachedTabRef.current = null;
+        pendingTabRef.current = null;
+        setBootError(event.detail);
+        return;
+      }
+      setFrameSrc(dataUrlForFrame(event.image_base64));
+      if (event.width > 0 && event.height > 0) {
+        setFrameSize({ width: event.width, height: event.height });
+      }
+      const nextUrl = event.target_url;
+      if (nextUrl && nextUrl !== "about:blank") {
+        if (!urlEditingRef.current) setUrlInput(nextUrl);
+        if (nextUrl !== lastSyncedUrlRef.current) {
+          lastSyncedUrlRef.current = nextUrl;
+          scheduleTimer(() => void refreshTargets(), 500);
         }
       }
     });
-  }, [refreshTargets, scheduleTimer]);
+  }, [connectTarget, refreshTargets, scheduleTimer, session.id, session.parent_id]);
 
   // 视口自适应同步。
   useEffect(() => {
@@ -375,12 +440,22 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   }, [viewportMode, target?.id, syncViewport]);
 
   const goToUrl = async () => {
-    const id = attachedTabRef.current;
     const raw = urlInput.trim();
-    if (!id || !raw) return;
+    if (!raw) return;
+    const download = directDownloadUrl(raw);
+    if (download) {
+      openExternalUrl(download);
+      setUrlInput(isBlankBrowserUrl(lastSyncedUrlRef.current) ? "" : lastSyncedUrlRef.current);
+      return;
+    }
     try {
-      await navigateCdp(id, { kind: "goto", url: raw });
-      scheduleTimer(() => void refreshTargets(), 800);
+      if (target) {
+        await queueNavigation(target.id, raw);
+        if (!attachedTabRef.current && !pendingTabRef.current) await connectTarget(target);
+      } else {
+        pendingUrlRef.current = raw;
+        await bootBrowser();
+      }
     } catch (err) {
       reportError(err);
     }
@@ -392,29 +467,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     void navigateCdp(id, { kind })
       .then(() => scheduleTimer(() => void refreshTargets(), 600))
       .catch(reportError);
-  };
-
-  const sendKey = (key: string) => {
-    const id = attachedTabRef.current;
-    if (!id) return;
-    void sendCdpInput(id, { kind: "key", key }).catch(reportError);
-  };
-
-  const submitText = async (withEnter = false) => {
-    const id = attachedTabRef.current;
-    if (!id) return;
-    const body = textInput;
-    try {
-      if (body) {
-        await sendCdpInput(id, { kind: "text", text: body });
-        if (mountedRef.current) setTextInput("");
-      }
-      if (withEnter) {
-        await sendCdpInput(id, { kind: "key", key: "Enter" });
-      }
-    } catch (err) {
-      reportError(err);
-    }
   };
 
   const openTextReader = async () => {
@@ -465,39 +517,14 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         <IconButton title="刷新" disabled={!target} onClick={() => navigateHistory("reload")}>
           <Icon name="refresh" size={14} />
         </IconButton>
-        <form
-          noValidate
-          className={styles.urlForm}
-          onSubmit={(e) => {
-            e.preventDefault();
-            urlEditingRef.current = false;
-            void goToUrl();
+        <WebAddressForm
+          value={urlInput}
+          onChange={setUrlInput}
+          onEditing={(editing) => {
+            urlEditingRef.current = editing;
           }}
-        >
-          <input
-            type="url"
-            inputMode="url"
-            enterKeyHint="go"
-            className={styles.urlInput}
-            value={urlInput}
-            placeholder="输入网址后按回车…"
-            onFocus={() => {
-              urlEditingRef.current = true;
-            }}
-            onBlur={() => {
-              urlEditingRef.current = false;
-            }}
-            onChange={(e) => setUrlInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !isComposing(e)) {
-                e.preventDefault();
-                urlEditingRef.current = false;
-                e.currentTarget.blur();
-                void goToUrl();
-              }
-            }}
-          />
-        </form>
+          onSubmit={() => void goToUrl()}
+        />
         <IconButton
           title="提取页面正文（便于划选复制）"
           disabled={!target}
@@ -531,14 +558,16 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           frameSrc={frameSrc}
           frameSize={frameSize}
         />
-        {bootError && target ? (
-          <div className={`${styles.errorWrap} ${styles.stageError}`}>
-            <div className={styles.errorText}>{bootError}</div>
-            <Button size="sm" variant="primary" onClick={() => void connectTarget(target)}>
-              重试连接
-            </Button>
-          </div>
-        ) : null}
+        <WebPreviewNotice
+          error={bootError}
+          download={downloadNotice}
+          onRetry={() => void (target ? connectTarget(target) : bootBrowser())}
+          onOpenDownload={openExternalUrl}
+          onDismiss={() => {
+            setDownloadNotice(null);
+            if (!frameSrc && target) void connectTarget(target);
+          }}
+        />
         {readerOpen ? (
           <WebTextReader
             text={readerText}
@@ -550,29 +579,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       </div>
 
       {!hasHardwareKeyboard && showKeyboard ? (
-        <div className={styles.inputBar}>
-          <input
-            className={styles.textInput}
-            value={textInput}
-            placeholder="输入文字到页面焦点…"
-            onChange={(e) => setTextInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !isComposing(e)) void submitText(true);
-            }}
-          />
-          <Button size="xs" onClick={() => void submitText(false)}>
-            输入
-          </Button>
-          <button type="button" className={styles.keyPill} onClick={() => sendKey("Enter")}>
-            ↵
-          </button>
-          <button type="button" className={styles.keyPill} onClick={() => sendKey("Backspace")}>
-            ⌫
-          </button>
-          <button type="button" className={styles.keyPill} onClick={() => sendKey("Tab")}>
-            Tab
-          </button>
-        </div>
+        <WebKeyboardBar value={textInput} onChange={setTextInput} attachedTabRef={attachedTabRef} />
       ) : null}
     </div>
   );

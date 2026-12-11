@@ -1,5 +1,6 @@
 // 统一链接路由：网页 URL 在 Hub 宿主机 Chrome + MeshAgent 内部「网页」打开；本地文件直达「文件」标签页。
 
+import { openExternalUrl } from "./connection";
 import { toast, useMesh } from "./store";
 import { copyText, openWorkspaceFile, openWorkspaceWeb } from "./ui";
 
@@ -12,6 +13,27 @@ function safeDecode(raw: string): string {
   } catch {
     return raw;
   }
+}
+
+/** 安装包、压缩包等直接下载地址由当前设备的系统浏览器处理。 */
+export function directDownloadUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw.trim());
+    if (!["http:", "https:"].includes(url.protocol)) return null;
+    const path = safeDecode(url.pathname).toLowerCase();
+    if (
+      /\.(?:dmg|pkg|apk|ipa|exe|msi|msix|appimage|deb|rpm|iso|zip|7z|rar|tar|tgz|gz|bz2|xz|zst|docx|xlsx|pptx)$/.test(
+        path,
+      ) ||
+      (url.hostname === "github.com" &&
+        /^\/[^/]+\/[^/]+\/releases\/(?:latest\/)?download\//.test(path))
+    ) {
+      return url.href;
+    }
+  } catch {
+    // 非 HTTP(S) 地址继续按原有链接规则处理。
+  }
+  return null;
 }
 
 /** 规范化相对路径（解析 `.` 与 `..`）；若向上越出工作区根目录则返回 null。 */
@@ -129,7 +151,9 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   if (href.startsWith("#")) return;
 
   if (/^https?:\/\//i.test(href)) {
-    openWorkspaceWeb(sessionId, href);
+    const download = directDownloadUrl(href);
+    if (download) openExternalUrl(download);
+    else openWorkspaceWeb(sessionId, href);
     return;
   }
 

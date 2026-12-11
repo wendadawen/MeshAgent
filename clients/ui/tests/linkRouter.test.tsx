@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { Markdown } from "../src/components/Markdown";
 import {
+  directDownloadUrl,
   handleMarkdownLink,
   normalizeRelativePath,
   resolveRelativeWorkspacePath,
@@ -30,6 +31,25 @@ describe("linkRouter", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("安装包、压缩包与 GitHub Release 下载链接交给系统浏览器", () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const dmg = "https://github.com/example/app/releases/download/v1/app.DMG?source=chat";
+    const apk = "https://example.com/files/app.apk";
+    render(<Markdown text={`[Mac 安装包](${dmg}) [Android 安装包](${apk})`} onOpenLink={(url) => handleMarkdownLink("s1", url)} />);
+    fireEvent.click(screen.getByText("Mac 安装包"));
+    fireEvent.click(screen.getByText("Android 安装包"));
+    expect(open).toHaveBeenCalledWith(dmg, "_blank", "noopener,noreferrer");
+    expect(open).toHaveBeenCalledWith(apk, "_blank", "noopener,noreferrer");
+    expect(useMesh.getState().webOpenRequest).toBeNull();
+    expect(useMesh.getState().panels.s1).toBeUndefined();
+    expect(directDownloadUrl("https://example.com/archive%2Ezip?token=abc")).toBeTruthy();
+    expect(directDownloadUrl("https://github.com/example/app/releases/latest/download/asset")).toBeTruthy();
+    expect(directDownloadUrl("https://github.com/example/app/releases/tag/v1")).toBeNull();
+    expect(directDownloadUrl("https://example.com/page?file=app.dmg")).toBeNull();
+    expect(directDownloadUrl("https://example.com/report.pdf")).toBeNull();
   });
 
   it("网页链接在 Hub 宿主机 Chrome 对应的内部网页标签打开", () => {
