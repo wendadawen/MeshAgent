@@ -72,6 +72,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
   const viewportModeRef = useRef<WebViewportMode>("fit");
   const lastViewportKeyRef = useRef("");
+  const resizingTabRef = useRef<string | null>(null);
   const urlEditingRef = useRef(false);
   const lastSyncedUrlRef = useRef("");
   const readerSeqRef = useRef(0);
@@ -115,9 +116,40 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     }
   }, []);
 
+  const measureViewport = useCallback(
+    () =>
+      computeWebViewport(
+        stageRef.current,
+        viewportModeRef.current,
+        capabilities().hasHardwareKeyboard,
+      ),
+    [],
+  );
+
+  const syncViewport = useCallback(async () => {
+    const id = attachedTabRef.current;
+    if (!id || resizingTabRef.current === id) return;
+    resizingTabRef.current = id;
+    try {
+      // 串行同步，等待上一条命令确认后再次测量，确保连接或调整期间的最新尺寸不会丢失。
+      while (attachedTabRef.current === id) {
+        const vp = measureViewport();
+        const key = viewportKey(vp);
+        if (key === lastViewportKeyRef.current) return;
+        await resizeCdp(id, vp.width, vp.height, vp.dpr, vp.mobile);
+        if (attachedTabRef.current === id) lastViewportKeyRef.current = key;
+      }
+    } catch {
+      // 保留上次确认的视口，下次尺寸同步时可以重试。
+    } finally {
+      if (resizingTabRef.current === id) resizingTabRef.current = null;
+    }
+  }, [measureViewport]);
+
   const connectTarget = useCallback(
     async (nextTarget: CdpTargetInfo): Promise<string | null> => {
       await detachCurrent();
+      if (!mountedRef.current || targetRef.current?.id !== nextTarget.id) return null;
       const seq = (attachSeqRef.current += 1);
       const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
       pendingTabRef.current = tabId;
@@ -126,12 +158,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       setReaderOpen(false);
       setUrlInput(isBlankBrowserUrl(nextTarget.url) ? "" : nextTarget.url);
       try {
-        const vp = computeWebViewport(
-          stageRef.current,
-          viewportModeRef.current,
-          capabilities().hasHardwareKeyboard,
-        );
-        lastViewportKeyRef.current = viewportKey(vp);
+        const vp = measureViewport();
         setFrameSize({ width: vp.width, height: vp.height });
         await attachCdp(
           session.id,
@@ -148,7 +175,10 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           return null;
         }
         pendingTabRef.current = null;
+        lastViewportKeyRef.current = viewportKey(vp);
         attachedTabRef.current = tabId;
+        // ResizeObserver 可能在连接尚未完成时已经通知过最终尺寸，连接成功必须补一次同步。
+        void syncViewport();
         const queuedNav = pendingNavRef.current;
         if (queuedNav && queuedNav.targetId === nextTarget.id) {
           pendingNavRef.current = null;
@@ -165,7 +195,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         return null;
       }
     },
-    [detachCurrent, refreshTargets, scheduleTimer, session.id],
+    [detachCurrent, measureViewport, refreshTargets, scheduleTimer, session.id, syncViewport],
   );
 
   const openUrlInBrowser = useCallback(
@@ -320,33 +350,20 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
 
   // 视口自适应同步。
   useEffect(() => {
-    const syncViewport = () => {
-      const id = attachedTabRef.current;
-      if (!id) return;
-      const vp = computeWebViewport(
-        stageRef.current,
-        viewportModeRef.current,
-        capabilities().hasHardwareKeyboard,
-      );
-      const key = viewportKey(vp);
-      if (key === lastViewportKeyRef.current) return;
-      lastViewportKeyRef.current = key;
-      void resizeCdp(id, vp.width, vp.height, vp.dpr, vp.mobile).catch(() => undefined);
-    };
-    syncViewport();
+    void syncViewport();
     const el = stageRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     let timer = 0;
     const ro = new ResizeObserver(() => {
       window.clearTimeout(timer);
-      timer = window.setTimeout(syncViewport, 220);
+      timer = window.setTimeout(() => void syncViewport(), 220);
     });
     ro.observe(el);
     return () => {
       window.clearTimeout(timer);
       ro.disconnect();
     };
-  }, [viewportMode, target?.id]);
+  }, [viewportMode, target?.id, syncViewport]);
 
   const goToUrl = async () => {
     const id = attachedTabRef.current;
