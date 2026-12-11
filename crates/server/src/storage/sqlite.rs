@@ -334,7 +334,10 @@ impl Store for SqliteStore {
         .map_err(query_err)?;
         if !rows.is_empty() {
             sqlx::query(
-                "UPDATE sessions SET status = 'idle', updated_at = ? \
+                "UPDATE sessions SET status = 'idle', updated_at = ?, \
+                    external_id = CASE WHEN handoff_after_seq IS NULL THEN external_id ELSE NULL END, \
+                    context_used = CASE WHEN handoff_after_seq IS NULL THEN context_used ELSE NULL END, \
+                    handoff_after_seq = CASE WHEN handoff_after_seq IS NULL THEN NULL ELSE 0 END \
                  WHERE status IN ('running', 'waiting_approval', 'waiting_question', 'queued')",
             )
             .bind(now)

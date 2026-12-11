@@ -220,3 +220,60 @@ async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
     running.shutdown();
     result
 }
+
+#[tokio::test]
+async fn listener_conflict_does_not_recover_another_hubs_active_sessions() -> Result<(), String> {
+    use mesh_protocol::SessionStatus;
+    use mesh_server::storage::{SqliteStore, Store};
+
+    let data = TempDir::create()?;
+    let work = TempDir::create()?;
+    let mut running = Running::boot(data.path()).await?;
+    let (pool, _) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "e2e-bind",
+    )
+    .await?;
+    let id = create_session(&pool, "e2e-bind", work.path()).await?;
+    let store = SqliteStore::open(data.path())
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut session = store
+        .get_session(&id)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("缺少会话")?;
+    session.status = SessionStatus::Running;
+    store
+        .save_session(&session)
+        .await
+        .map_err(|err| err.to_string())?;
+    let before = store.latest_seq().await.map_err(|err| err.to_string())?;
+    let bind = running
+        .ws_url()
+        .strip_prefix("ws://")
+        .ok_or("本地监听地址格式无效")?
+        .trim_end_matches('/');
+    let mut config = server_config(data.path());
+    config.bind_addr = bind.to_owned();
+    assert!(matches!(
+        mesh_server::start_server(config).await,
+        Err(mesh_server::ServerError::Transport(_))
+    ));
+    assert_eq!(
+        store.latest_seq().await.map_err(|err| err.to_string())?,
+        before
+    );
+    assert_eq!(
+        store
+            .get_session(&id)
+            .await
+            .map_err(|err| err.to_string())?
+            .map(|s| s.status),
+        Some(SessionStatus::Running)
+    );
+    running.shutdown();
+    Ok(())
+}
