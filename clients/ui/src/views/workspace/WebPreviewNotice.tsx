@@ -17,7 +17,7 @@ export function WebPreviewNotice(props: {
     const external = canOpenDownloadOnClient(url);
     return (
       <div className={`${styles.errorWrap} ${styles.stageError}`} role="status">
-        <div className={styles.errorText}>{fileName || "文件下载"}</div>
+        <div className={styles.downloadTitle}>{fileName || "文件下载"}</div>
         <div className={styles.downloadHint}>
           {external
             ? "此链接返回下载文件，可在当前设备的系统浏览器中保存。"
