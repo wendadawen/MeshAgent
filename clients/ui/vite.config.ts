@@ -1,9 +1,33 @@
 import react from "@vitejs/plugin-react";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+
+// PDF 字体、CMap 与解码器随应用离线打包，移动端不依赖 CDN。
+const pdfResources = ["cmaps", "standard_fonts", "wasm", "iccs"];
+const pdfRoot = fileURLToPath(new URL("./node_modules/pdfjs-dist/", import.meta.url));
 
 // MeshAgent 共享前端构建配置（直接打包即网页版，桌面与移动端原生壳直接内嵌本产物）
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: "mesh-pdf-assets",
+      generateBundle() {
+        for (const directory of pdfResources) {
+          for (const file of readdirSync(join(pdfRoot, directory), { withFileTypes: true })) {
+            if (!file.isFile()) continue;
+            this.emitFile({
+              type: "asset",
+              fileName: `pdfjs/${directory}/${file.name}`,
+              source: readFileSync(join(pdfRoot, directory, file.name)),
+            });
+          }
+        }
+      },
+    },
+  ],
   server: {
     port: 1420,
     strictPort: true,
@@ -19,7 +43,11 @@ export default defineConfig({
           if (id.includes("katex")) {
             return "katex";
           }
-          if (id.includes("highlight.js") || id.includes("lowlight") || id.includes("rehype-highlight")) {
+          if (
+            id.includes("highlight.js") ||
+            id.includes("lowlight") ||
+            id.includes("rehype-highlight")
+          ) {
             return "highlight";
           }
           if (
