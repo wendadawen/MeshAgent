@@ -3,6 +3,7 @@
 //! 零内部依赖，所有 `Command`、`Reply`、`EventEnvelope` 与领域模型均以此处为唯一源，
 //! 并通过 `ts-rs` 自动导出前端 TypeScript 类型定义到 `clients/ui/src/protocol/generated/`。
 
+mod agent;
 pub mod command;
 pub mod error;
 pub mod event;
@@ -11,6 +12,7 @@ pub mod pairing;
 pub mod wire;
 pub mod workspace;
 
+pub use agent::AgentProfile;
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, TurnKind};

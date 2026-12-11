@@ -3,7 +3,7 @@
 use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session, SessionRoster};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sqlx::FromRow;
+use sqlx::{Executor, FromRow, Sqlite};
 
 use crate::storage::traits::{StoreError, StoredLink};
 
@@ -18,7 +18,7 @@ pub(super) const SCHEMA: &[&str] = &[
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
-        context_tier TEXT, \
+        context_tier TEXT, agent_profiles_json TEXT, handoff_after_seq INTEGER, \
         worktree_branch TEXT, worktree_base_branch TEXT, roster_row_id TEXT, roster_json TEXT)",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
@@ -36,17 +36,18 @@ pub(super) const SCHEMA: &[&str] = &[
         session_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (session_id, path))",
 ];
 
-pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, cwd, permission, \
+pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, handoff_after_seq, cwd, permission, \
     status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, unread, pinned_at, \
     context_used, context_limit, created_at, updated_at";
 
-pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, cwd, \
+pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, handoff_after_seq, cwd, \
     permission, status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, \
     archived, unread, pinned_at, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, context_tier = excluded.context_tier, cwd = excluded.cwd, \
+    agent_profiles_json = excluded.agent_profiles_json, handoff_after_seq = excluded.handoff_after_seq, \
     permission = excluded.permission, status = excluded.status, \
     external_id = excluded.external_id, \
     parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
@@ -66,6 +67,8 @@ pub(super) struct SessionRow {
     fast: i64,
     thinking: i64,
     context_tier: Option<String>,
+    agent_profiles_json: Option<String>,
+    handoff_after_seq: Option<i64>,
     cwd: String,
     permission: String,
     status: String,
@@ -194,6 +197,13 @@ impl SessionRow {
             fast: self.fast != 0,
             thinking: self.thinking != 0,
             context_tier: self.context_tier,
+            agent_profiles: self
+                .agent_profiles_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(codec_err)?,
+            handoff_after_seq: opt_u64(self.handoff_after_seq, "handoff_after_seq")?,
             cwd,
             permission: parse_enum(&self.permission)?,
             status: parse_enum(&self.status)?,
@@ -240,4 +250,99 @@ impl LinkRow {
             token_hash: self.token_hash,
         })
     }
+}
+
+pub(super) async fn write_session<'a>(
+    db: impl Executor<'a, Database = Sqlite>,
+    session: &'a Session,
+) -> Result<(), StoreError> {
+    let provider = enum_token(&session.provider)?;
+    let permission = enum_token(&session.permission)?;
+    let status = enum_token(&session.status)?;
+    let archived: i64 = if session.archived { 1 } else { 0 };
+    let unread: i64 = if session.unread { 1 } else { 0 };
+    let fast: i64 = if session.fast { 1 } else { 0 };
+    let thinking: i64 = if session.thinking { 1 } else { 0 };
+    let cwd = session.cwd.as_deref().unwrap_or("");
+    let roster_json = (!session.roster.is_empty())
+        .then(|| serde_json::to_string(&session.roster))
+        .transpose()
+        .map_err(codec_err)?;
+    sqlx::query(UPSERT_SESSION_SQL)
+        .bind(&session.id)
+        .bind(&session.title)
+        .bind(provider)
+        .bind(&session.model)
+        .bind(&session.effort)
+        .bind(fast)
+        .bind(thinking)
+        .bind(&session.context_tier)
+        .bind(
+            session
+                .agent_profiles
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(codec_err)?,
+        )
+        .bind(opt_i64(session.handoff_after_seq, "handoff_after_seq")?)
+        .bind(cwd)
+        .bind(permission)
+        .bind(status)
+        .bind(&session.external_id)
+        .bind(&session.parent_id)
+        .bind(&session.worktree_branch)
+        .bind(&session.worktree_base_branch)
+        .bind(&session.roster_row_id)
+        .bind(roster_json)
+        .bind(archived)
+        .bind(unread)
+        .bind(session.pinned_at)
+        .bind(opt_i64(session.context_used, "context_used")?)
+        .bind(as_i64(session.context_limit, "context_limit")?)
+        .bind(session.created_at)
+        .bind(session.updated_at)
+        .execute(db)
+        .await
+        .map_err(query_err)?;
+    Ok(())
+}
+
+pub(super) async fn write_event<'a>(
+    db: impl Executor<'a, Database = Sqlite>,
+    session_id: Option<&'a str>,
+    event: Event,
+) -> Result<EventEnvelope, StoreError> {
+    if matches!(
+        event,
+        Event::TerminalOutput { .. }
+            | Event::TerminalExited { .. }
+            | Event::WebScreencastFrame { .. }
+            | Event::WebDownloadRequested { .. }
+            | Event::WebPreviewFailed { .. }
+            | Event::WebTargetsChanged { .. }
+            | Event::BgTasksChanged
+    ) {
+        return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
+    }
+    let ts = chrono::Utc::now().timestamp_millis();
+    let event_type = event_type_name(&event);
+    let payload = serde_json::to_string(&event).map_err(codec_err)?;
+    let result = sqlx::query(
+        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
+    )
+    .bind(ts)
+    .bind(session_id)
+    .bind(event_type)
+    .bind(payload)
+    .execute(db)
+    .await
+    .map_err(query_err)?;
+    let seq = as_u64(result.last_insert_rowid(), "seq")?;
+    Ok(EventEnvelope {
+        seq,
+        ts,
+        session_id: session_id.map(str::to_owned),
+        event,
+    })
 }

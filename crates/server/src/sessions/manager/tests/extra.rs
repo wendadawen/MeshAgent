@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn mock_params(
+pub(super) fn mock_params(
     cwd: Option<String>,
     title: Option<String>,
     permission: Option<PermissionMode>,

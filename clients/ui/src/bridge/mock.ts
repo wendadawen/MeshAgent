@@ -266,7 +266,8 @@ export function createMockBridge(): ClientBridge {
         const s = find(command.session_id);
         if (!s) throw mockError("not_found");
         const info = PROVIDERS.find((p) => p.kind === command.provider);
-        const model = command.model ?? info?.default_model ?? "default";
+        const saved = s.agent_profiles?.find((profile) => profile.provider === command.provider);
+        const model = command.model ?? saved?.model ?? info?.default_model ?? "default";
         const fromProvider = s.provider;
         patch(s.id, {
           provider: command.provider,
@@ -275,7 +276,20 @@ export function createMockBridge(): ClientBridge {
           fast: command.fast,
           thinking: command.thinking,
           context_tier: command.context_tier ?? null,
-          external_id: null,
+          agent_profiles: [
+            ...(s.agent_profiles ?? []).filter((profile) => profile.provider !== fromProvider),
+            {
+              provider: fromProvider,
+              model: s.model,
+              effort: s.effort,
+              fast: s.fast,
+              thinking: s.thinking,
+              context_tier: s.context_tier,
+              external_id: s.external_id,
+              through_seq: 0,
+            },
+          ],
+          external_id: saved?.external_id ?? null,
           context_used: null,
           context_limit: 0,
           status: "idle",
@@ -286,6 +300,7 @@ export function createMockBridge(): ClientBridge {
           to_provider: command.provider,
           to_model: model,
           handoff_path: null,
+          resumed: Boolean(saved?.external_id),
         });
         return { type: "session", ...s };
       }

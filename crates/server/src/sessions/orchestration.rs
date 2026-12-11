@@ -194,6 +194,8 @@ impl SessionManager {
             fast: params.fast,
             thinking: params.thinking,
             context_tier: params.context_tier,
+            agent_profiles: None,
+            handoff_after_seq: None,
             cwd: params.cwd,
             permission: params.permission,
             status: SessionStatus::Idle,

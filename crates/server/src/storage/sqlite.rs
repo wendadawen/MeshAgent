@@ -17,8 +17,7 @@ mod links;
 mod telemetry_migration;
 
 use codec::{
-    EventRow, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64, as_u64, codec_err,
-    enum_token, event_type_name, like_pattern, opt_i64, query_err,
+    EventRow, SCHEMA, SESSION_COLS, SessionRow, as_i64, as_u64, codec_err, like_pattern, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -102,6 +101,34 @@ impl SqliteStore {
                 .execute(&pool)
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
+        if !cols.iter().any(|c| c.1 == "agent_profiles_json") {
+            sqlx::query("ALTER TABLE sessions ADD COLUMN agent_profiles_json TEXT")
+                .execute(&pool)
+                .await
+                .map_err(query_err)?;
+        }
+        if !cols.iter().any(|c| c.1 == "handoff_after_seq") {
+            let mut tx = pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(query_err)?;
+            sqlx::query("ALTER TABLE sessions ADD COLUMN handoff_after_seq INTEGER")
+                .execute(&mut *tx)
+                .await
+                .map_err(query_err)?;
+            sqlx::query(
+                "UPDATE sessions AS s SET handoff_after_seq = 0 WHERE (
+                    SELECT e.event_type FROM events e WHERE e.session_id = s.id
+                    AND (e.event_type IN ('agent_switched', 'session_cleared')
+                        OR (e.event_type = 'turn_finished' AND json_extract(e.payload_json, '$.ok')))
+                    ORDER BY e.seq DESC LIMIT 1
+                 ) = 'agent_switched'",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(query_err)?;
+            tx.commit().await.map_err(query_err)?;
         }
         if cols.iter().any(|c| c.1 == "side_of") {
             let _ = sqlx::query("DROP INDEX IF EXISTS idx_sessions_active_side_of")
@@ -198,47 +225,26 @@ impl Store for SqliteStore {
     }
 
     async fn save_session(&self, session: &Session) -> Result<(), StoreError> {
-        let provider = enum_token(&session.provider)?;
-        let permission = enum_token(&session.permission)?;
-        let status = enum_token(&session.status)?;
-        let archived: i64 = if session.archived { 1 } else { 0 };
-        let unread: i64 = if session.unread { 1 } else { 0 };
-        let fast: i64 = if session.fast { 1 } else { 0 };
-        let thinking: i64 = if session.thinking { 1 } else { 0 };
-        let cwd = session.cwd.as_deref().unwrap_or("");
-        let roster_json = (!session.roster.is_empty())
-            .then(|| serde_json::to_string(&session.roster))
-            .transpose()
-            .map_err(codec_err)?;
-        sqlx::query(UPSERT_SESSION_SQL)
-            .bind(&session.id)
-            .bind(&session.title)
-            .bind(provider)
-            .bind(&session.model)
-            .bind(&session.effort)
-            .bind(fast)
-            .bind(thinking)
-            .bind(&session.context_tier)
-            .bind(cwd)
-            .bind(permission)
-            .bind(status)
-            .bind(&session.external_id)
-            .bind(&session.parent_id)
-            .bind(&session.worktree_branch)
-            .bind(&session.worktree_base_branch)
-            .bind(&session.roster_row_id)
-            .bind(roster_json)
-            .bind(archived)
-            .bind(unread)
-            .bind(session.pinned_at)
-            .bind(opt_i64(session.context_used, "context_used")?)
-            .bind(as_i64(session.context_limit, "context_limit")?)
-            .bind(session.created_at)
-            .bind(session.updated_at)
-            .execute(&self.pool)
+        codec::write_session(&self.pool, session).await
+    }
+
+    async fn save_session_events(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
-        Ok(())
+        codec::write_session(&mut *tx, session).await?;
+        let mut envelopes = Vec::with_capacity(events.len());
+        for event in events {
+            envelopes.push(codec::write_event(&mut *tx, Some(&session.id), event).await?);
+        }
+        tx.commit().await.map_err(query_err)?;
+        Ok(envelopes)
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError> {
@@ -345,38 +351,7 @@ impl Store for SqliteStore {
         session_id: Option<&str>,
         event: Event,
     ) -> Result<EventEnvelope, StoreError> {
-        if matches!(
-            event,
-            Event::TerminalOutput { .. }
-                | Event::TerminalExited { .. }
-                | Event::WebScreencastFrame { .. }
-                | Event::WebDownloadRequested { .. }
-                | Event::WebPreviewFailed { .. }
-                | Event::WebTargetsChanged { .. }
-                | Event::BgTasksChanged
-        ) {
-            return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
-        }
-        let ts = chrono::Utc::now().timestamp_millis();
-        let event_type = event_type_name(&event);
-        let payload = serde_json::to_string(&event).map_err(codec_err)?;
-        let result = sqlx::query(
-            "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
-        )
-        .bind(ts)
-        .bind(session_id)
-        .bind(event_type)
-        .bind(payload)
-        .execute(&self.pool)
-        .await
-        .map_err(query_err)?;
-        let seq = as_u64(result.last_insert_rowid(), "seq")?;
-        Ok(EventEnvelope {
-            seq,
-            ts,
-            session_id: session_id.map(str::to_owned),
-            event,
-        })
+        codec::write_event(&self.pool, session_id, event).await
     }
 
     async fn list_events_since(
