@@ -41,6 +41,8 @@ pub enum ErrorCode {
     ProviderUnavailable,
     /// 本轮执行失败（CLI 报告的原因见 detail）。
     TurnFailed,
+    /// Agent 到模型 API 的连接中断。
+    AgentConnection,
     /// Agent 进程在本轮中意外退出。
     AgentExited,
     /// 参数不合法（正常界面操作不会触发）。

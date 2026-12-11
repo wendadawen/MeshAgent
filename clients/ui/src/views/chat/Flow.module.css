@@ -284,6 +284,15 @@
   color: var(--color-text-3);
 }
 
+.errorDetail {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.errorDetail summary {
+  cursor: pointer;
+}
+
 .x {
   opacity: 0;
   transition: opacity 0.15s;

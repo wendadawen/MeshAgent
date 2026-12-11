@@ -351,9 +351,7 @@ async fn pump_claude(
         }
         if let Some((ok, err, usage)) = finish {
             let cancelled = state.cancelled.load(Ordering::SeqCst);
-            let error = err
-                .filter(|_| !cancelled)
-                .map(|detail| ErrorPayload::new(ErrorCode::TurnFailed, detail));
+            let error = err.filter(|_| !cancelled).map(result_error);
             state
                 .finish_turn(ok && !cancelled, cancelled, error, usage)
                 .await;
@@ -432,6 +430,27 @@ async fn resolve_control_response(state: &ClaudeState, msg: &Value) {
     }
 }
 
+fn result_error(detail: String) -> ErrorPayload {
+    let lower = detail.to_ascii_lowercase();
+    let connection = lower.starts_with("api error:")
+        && [
+            "stream error",
+            "unexpected eof",
+            "connection closed",
+            "connection reset",
+            "proxy_error",
+            "network error",
+        ]
+        .iter()
+        .any(|reason| lower.contains(reason));
+    let code = if connection {
+        ErrorCode::AgentConnection
+    } else {
+        ErrorCode::TurnFailed
+    };
+    ErrorPayload::new(code, detail)
+}
+
 async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel>, msg: &Value) {
     if let Some(parsed_q) = parse_control_question(msg) {
         let question_id = Uuid::new_v4().to_string();
@@ -507,5 +526,18 @@ mod tests {
                     .any(|pair| pair == ["--permission-mode", "default"])
             );
         }
+    }
+
+    #[test]
+    fn distinguishes_api_connection_loss_from_other_turn_errors() {
+        assert_eq!(
+            result_error("API Error: Stream error: unexpected EOF during chunk size line".into())
+                .code,
+            ErrorCode::AgentConnection
+        );
+        assert_eq!(
+            result_error("API Error: authentication failed".into()).code,
+            ErrorCode::TurnFailed
+        );
     }
 }
