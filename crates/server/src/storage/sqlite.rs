@@ -312,6 +312,8 @@ impl Store for SqliteStore {
             Event::TerminalOutput { .. }
                 | Event::TerminalExited { .. }
                 | Event::WebScreencastFrame { .. }
+                | Event::WebDownloadRequested { .. }
+                | Event::WebPreviewFailed { .. }
                 | Event::WebTargetsChanged { .. }
                 | Event::BgTasksChanged
         ) {
