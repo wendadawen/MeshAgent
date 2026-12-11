@@ -3,7 +3,7 @@
 
 [package]
 name = "mesh-desktop"
-version = "0.5.25"
+version = "0.5.26"
 edition = "2024"
 license = "Apache-2.0"
 
