@@ -375,6 +375,7 @@ async fn pump_inbound(
                     continue;
                 }
                 if method == "thread/compacted" {
+                    let _ = state.events.send(DriverEvent::ContextCompacted);
                     if state.compacting.load(Ordering::SeqCst) {
                         streamed_item_ids.clear();
                         streamed_any_delta = false;

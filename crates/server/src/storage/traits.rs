@@ -90,6 +90,12 @@ pub trait Store: Send + Sync {
         &self,
         session_id: &str,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 查询一条原生线程上最近落盘的费用计数器。
+    async fn last_cost_counter(
+        &self,
+        session_id: &str,
+        external_id: &str,
+    ) -> Result<Option<u64>, StoreError>;
     /// 按时间窗口查询回合完成事件（用于多桶额度本地真实统计）。
     async fn list_turn_events_since(&self, since_ts: i64)
     -> Result<Vec<EventEnvelope>, StoreError>;

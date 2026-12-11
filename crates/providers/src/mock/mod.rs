@@ -278,6 +278,10 @@ mod tests {
             panic!("普通轮次应上报上下文用量");
         };
         assert_sent(session.compact().await);
+        assert!(matches!(
+            must_recv(&mut rx).await,
+            Some(DriverEvent::ContextCompacted)
+        ));
         let Some(event) = must_recv(&mut rx).await else {
             return;
         };

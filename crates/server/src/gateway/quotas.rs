@@ -192,6 +192,7 @@ mod tests {
             cache_read_tokens: 800,
             cache_creation_tokens: 50,
             cost_usd_micros: Some(12_500),
+            cost_counter_usd_micros: None,
         }));
         let b1 = build_local_bucket(QuotaWindow::Hours5, Some(&with));
         assert!(b1.has_token_usage);

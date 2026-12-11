@@ -336,6 +336,10 @@ pub struct TurnUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(type = "number", optional)]
     pub cost_usd_micros: Option<u64>,
+    // CLI 原生线程的累计估算费用。Hub 结算单轮费用时使用此计数器。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub cost_counter_usd_micros: Option<u64>,
 }
 
 /// 会话上下文曲线上的回落/重置类型。
@@ -361,6 +365,10 @@ pub struct ContextSample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reset: Option<ContextResetKind>,
+    // 边界标记可以没有对应的 token 水位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub measured: Option<bool>,
 }
 
 /// 会话全量统计与上下文变化曲线（自建会话或最近一次 `/clear` 起的权威聚合，确保多端一致）。
@@ -373,6 +381,13 @@ pub struct SessionStats {
     pub total_usage: TurnUsage,
     pub has_usage: bool,
     pub context_history: Vec<ContextSample>,
+    // 统计基于原始事件，与曲线展示采样无关。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub context_peak: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_compactions: Option<u32>,
 }
 
 /// 目录选择与文件列表条目。

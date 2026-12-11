@@ -15,4 +15,4 @@ cache_creation_tokens: number,
 /**
  * 本轮真实费用（微美元，1_000_000 = $1.00；厂商未上报时为空）。
  */
-cost_usd_micros?: number, };
+cost_usd_micros?: number, cost_counter_usd_micros?: number, };

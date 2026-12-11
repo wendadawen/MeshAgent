@@ -132,6 +132,13 @@ pub enum Event {
         /// 上下文上限 token 数；0 表示尚未接入。
         #[ts(type = "number")]
         limit: u64,
+        // 未测量时只记录边界或说明该历史水位不可验证。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        measured: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reset: Option<crate::ContextResetKind>,
     },
     /// 当前轮次结束（含执行耗时、单独计量的等待人处理耗时、实际模型与 token 用量）。
     TurnFinished {
@@ -153,6 +160,10 @@ pub enum Event {
         provider: Option<ProviderKind>,
         #[serde(default)]
         usage: Option<TurnUsage>,
+        // 费用累计量所属的原生线程。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        external_id: Option<String>,
     },
     /// 第 5 期远程 PTY 实时字节输出（`seq = 0` 瞬态帧，不写 SQLite）。
     TerminalOutput {

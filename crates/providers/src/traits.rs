@@ -117,6 +117,10 @@ pub enum DriverEvent {
     },
     /// 上下文 token 用量更新（`limit` 为驱动动态上报的窗口上限，未上报时保持已有值）。
     ContextUpdated { used: u64, limit: Option<u64> },
+    /// 只报告窗口规格，驱动没有测得本次上下文占用。
+    ContextWindow { limit: u64 },
+    /// 底层确认完成一次上下文压缩。
+    ContextCompacted,
     /// 当前轮次结束。
     TurnFinished {
         ok: bool,

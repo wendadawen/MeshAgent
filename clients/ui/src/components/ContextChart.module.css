@@ -54,7 +54,7 @@
   stroke-width: 1;
 }
 
-.limitLine {
+.boundary {
   stroke: var(--color-warn);
   stroke-width: 1;
   stroke-dasharray: 3 3;
@@ -91,16 +91,6 @@
 
 .dotActive {
   fill: var(--color-accent);
-  stroke: var(--color-surface);
-  stroke-width: 1.5;
-}
-
-.dotWarn {
-  fill: var(--color-warn);
-}
-
-.dotWarnActive {
-  fill: var(--color-warn);
   stroke: var(--color-surface);
   stroke-width: 1.5;
 }

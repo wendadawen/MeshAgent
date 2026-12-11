@@ -120,6 +120,7 @@ impl LiveState {
             // 若新会话已落盘 external_id 但首轮交接失败/被打断，必须重置 external_id 并停旧进程，避免重试时二次重复注入交接全文。
             if self.session.external_id.is_some() {
                 self.session.external_id = None;
+                self.session.context_used = None;
                 reset_failed_handoff_driver = true;
             }
         }

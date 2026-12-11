@@ -9,4 +9,4 @@ export type SessionStats = {
 /**
  * 已纳入本次统计的最新事件序号（前端增量叠加实时事件时的精确去重基线）。
  */
-as_of_seq: number, turn_count: number, total_usage: TurnUsage, has_usage: boolean, context_history: Array<ContextSample>, };
+as_of_seq: number, turn_count: number, total_usage: TurnUsage, has_usage: boolean, context_history: Array<ContextSample>, context_peak?: number, context_compactions?: number, };

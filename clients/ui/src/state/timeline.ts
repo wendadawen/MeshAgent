@@ -33,6 +33,8 @@ export const EMPTY_TIMELINE: Timeline = {
   userPending: false,
   context: null,
   contextHistory: [],
+  contextPeak: 0,
+  contextCompactions: 0,
   turnCount: 0,
   totalUsage: EMPTY_USAGE,
   hasUsage: false,
@@ -49,6 +51,10 @@ export function seedSessionStats(tl: Timeline, stats: SessionStats | undefined):
     totalUsage: stats.total_usage,
     hasUsage: stats.has_usage,
     contextHistory: stats.context_history,
+    contextPeak: stats.context_peak ?? Math.max(0, ...stats.context_history.map((p) => p.used)),
+    contextCompactions:
+      stats.context_compactions ??
+      stats.context_history.filter((p) => p.reset === "compact").length,
     statsSeq: Math.max(tl.statsSeq, stats.as_of_seq),
     statsAuthoritative: true,
   };
@@ -112,6 +118,12 @@ export function prependOlderEvents(
     hasMore: cleared ? false : hasMore,
     loadingMore: false,
     contextHistory,
+    contextPeak: current.statsAuthoritative
+      ? current.contextPeak
+      : Math.max(current.contextPeak, foldedOlder.contextPeak),
+    contextCompactions: current.statsAuthoritative
+      ? current.contextCompactions
+      : current.contextCompactions + foldedOlder.contextCompactions,
     turnCount,
     totalUsage,
     hasUsage,
@@ -264,21 +276,28 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           p.kind === "approval" || p.kind === "question" ? { ...p, awaitingParent: false } : p,
         { kind: "escalated" },
       );
-    case "context_updated":
+    case "context_updated": {
+      if (ev.measured === false && !ev.reset) return t;
+      const measured = ev.measured !== false;
+      const counted = env.seq > t.statsSeq;
       return {
         ...t,
-        context: ev.used,
+        context: measured ? ev.used : null,
         statsSeq: Math.max(t.statsSeq, env.seq),
-        contextHistory:
-          env.seq > t.statsSeq
-            ? pushContextPoint(t.contextHistory, {
-                seq: env.seq,
-                ts: env.ts,
-                used: ev.used,
-                limit: ev.limit,
-              })
-            : t.contextHistory,
+        contextPeak: measured && counted ? Math.max(t.contextPeak, ev.used) : t.contextPeak,
+        contextCompactions: t.contextCompactions + (counted && ev.reset === "compact" ? 1 : 0),
+        contextHistory: counted
+          ? pushContextPoint(t.contextHistory, {
+              seq: env.seq,
+              ts: env.ts,
+              used: ev.used,
+              limit: ev.limit,
+              reset: ev.reset,
+              measured: ev.measured,
+            })
+          : t.contextHistory,
       };
+    }
     case "turn_finished":
       return finishTurn(t, env, ev);
     case "session_cleared":
@@ -290,7 +309,9 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         statsSeq: env.seq,
         statsAuthoritative: t.statsAuthoritative,
         context: 0,
-        contextHistory: [{ seq: env.seq, ts: env.ts, used: 0, limit: 0, reset: "clear" }],
+        contextHistory: [
+          { seq: env.seq, ts: env.ts, used: 0, limit: 0, reset: "clear", measured: false },
+        ],
       };
     case "agent_switched": {
       const c = closeOpen(t);
@@ -302,15 +323,15 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         : hasContext
           ? "（已完整转接上下文）"
           : "";
-      const prevPoint = c.contextHistory[c.contextHistory.length - 1];
       const nextHistory =
-        env.seq > c.statsSeq && prevPoint && prevPoint.used > 0
+        env.seq > c.statsSeq
           ? pushContextPoint(c.contextHistory, {
               seq: env.seq,
               ts: env.ts,
               used: 0,
               limit: 0,
               reset: "switch",
+              measured: false,
             })
           : c.contextHistory;
       return {

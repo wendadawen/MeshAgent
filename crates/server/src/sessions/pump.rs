@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ApprovalRequest, ErrorCode, ErrorPayload, Event, PermissionMode, QuestionItem, QuestionOption,
-    QuestionRequest, SessionStatus, TurnUsage,
+    ApprovalRequest, ContextResetKind, ErrorCode, ErrorPayload, Event, PermissionMode,
+    QuestionItem, QuestionOption, QuestionRequest, SessionStatus, TurnUsage,
 };
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
+use crate::sessions::telemetry::{context_boundary, on_context, settle_cost};
 use crate::sessions::turn::{begin_system_turn, begin_turn};
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
@@ -217,7 +218,15 @@ async fn handle_event(
             items,
             deferred,
         } => on_question(engine, live, question_id, prompt, options, items, deferred).await,
-        DriverEvent::ContextUpdated { used, limit } => on_context(engine, live, used, limit).await,
+        DriverEvent::ContextUpdated { used, limit } => {
+            on_context(engine, live, Some(used), limit, None).await
+        }
+        DriverEvent::ContextWindow { limit } => {
+            on_context(engine, live, None, Some(limit), None).await
+        }
+        DriverEvent::ContextCompacted => {
+            on_context(engine, live, None, None, Some(ContextResetKind::Compact)).await
+        }
         DriverEvent::TurnFinished {
             ok,
             interrupted,
@@ -261,13 +270,24 @@ async fn apply_external_id(
     live: &LiveSession,
     external_id: String,
 ) -> Result<(), SessionError> {
-    let session = {
+    let (session, replaced) = {
         let mut state = live.inner.lock().await;
+        let replaced = state
+            .session
+            .external_id
+            .as_ref()
+            .is_some_and(|id| id != &external_id);
         state.session.external_id = Some(external_id);
+        if replaced {
+            state.session.context_used = None;
+        }
         state.session.updated_at = now_ms();
-        state.session.clone()
+        (state.session.clone(), replaced)
     };
     engine::persist(engine, &session).await?;
+    if replaced {
+        relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
+    }
     engine::publish_session(engine, &session).await
 }
 
@@ -290,11 +310,13 @@ async fn on_session_reset(
             state.pending_handoff.get_or_insert(prompt);
             state.handoff_checked = true;
         }
+        state.session.external_id = None;
         state.session.context_used = None;
         state.session.updated_at = now_ms();
         state.session.clone()
     };
     engine::persist(engine, &session).await?;
+    relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
     engine::publish_session(engine, &session).await
 }
 
@@ -401,44 +423,23 @@ async fn on_question(
     engine::publish_session(engine, &session).await
 }
 
-async fn on_context(
-    engine: &Engine,
-    live: &LiveSession,
-    used: u64,
-    limit: Option<u64>,
-) -> Result<(), SessionError> {
-    let session = {
-        let mut state = live.inner.lock().await;
-        state.session.context_used = Some(used);
-        if let Some(window) = limit.filter(|&n| n > 0) {
-            state.session.context_limit = window;
-        }
-        state.session.updated_at = now_ms();
-        state.session.clone()
-    };
-    engine::persist(engine, &session).await?;
-    engine::publish(
-        engine,
-        Some(&session.id),
-        Event::ContextUpdated {
-            used,
-            limit: session.context_limit,
-        },
-    )
-    .await?;
-    engine::publish_session(engine, &session).await
-}
-
 async fn on_turn_finished(
     engine: &Engine,
     live: &Arc<LiveSession>,
     ok: bool,
     interrupted: bool,
     error: Option<ErrorPayload>,
-    usage: Option<TurnUsage>,
+    mut usage: Option<TurnUsage>,
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
+    let (session_id, external_id) = {
+        let state = live.inner.lock().await;
+        (state.session.id.clone(), state.session.external_id.clone())
+    };
+    if let Some(usage) = usage.as_mut() {
+        settle_cost(engine, &session_id, external_id.as_deref(), usage).await?;
+    }
     let (finished, had_handoff, drain_system, should_drain_user, should_detach) = {
         let mut state = live.inner.lock().await;
         let had_handoff = state.in_flight_handoff.is_some();
@@ -465,7 +466,6 @@ async fn on_turn_finished(
         err
     });
     engine::persist(engine, &finished.session).await?;
-    let session_id = finished.session.id.clone();
     engine::publish_session(engine, &finished.session).await?;
     engine::publish(
         engine,
@@ -479,11 +479,13 @@ async fn on_turn_finished(
             wait_ms: finished.wait_ms,
             model: Some(finished.model_label),
             provider: Some(finished.provider),
+            external_id,
             usage,
         },
     )
     .await?;
     if finished.reset_failed_handoff_driver {
+        relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
         live.force_stop_and_emit(engine).await;
     }
     if should_detach {
@@ -555,6 +557,7 @@ async fn on_driver_closed(
         wait_ms: finished.wait_ms,
         model: Some(finished.model_label),
         provider: Some(finished.provider),
+        external_id: None,
         usage: None,
     };
     engine::publish(engine, Some(&session.id), event).await?;

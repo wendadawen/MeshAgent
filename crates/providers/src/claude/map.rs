@@ -16,8 +16,11 @@ pub(crate) struct ClaudeTurnParser {
     last_session_id: Option<String>,
     streamed_text: bool,
     started_tools: HashSet<String>,
-    /// 最近一次单步 `assistant.message.usage` 上报的真实上下文水位（避免用整轮多步累加的 `result.usage` 误报）。
+    /// 最近一次模型调用的水位与尚未流完的单次请求用量。
     last_context_used: Option<u64>,
+    stream_active: bool,
+    stream_usage: Option<TurnUsage>,
+    model: Option<String>,
 }
 
 impl ClaudeTurnParser {
@@ -26,7 +29,7 @@ impl ClaudeTurnParser {
             last_session_id: existing_external_id,
             streamed_text: false,
             started_tools: HashSet::new(),
-            last_context_used: None,
+            ..Self::default()
         }
     }
 
@@ -34,6 +37,9 @@ impl ClaudeTurnParser {
         self.streamed_text = false;
         self.started_tools.clear();
         self.last_context_used = None;
+        self.stream_active = false;
+        self.stream_usage = None;
+        self.model = None;
     }
 
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
@@ -56,6 +62,11 @@ impl ClaudeTurnParser {
     }
 
     fn on_system(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        if msg.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+            self.last_context_used = None;
+            self.stream_usage = None;
+            return vec![DriverEvent::ContextCompacted];
+        }
         if msg.get("subtype").and_then(Value::as_str) != Some("init") {
             return Vec::new();
         }
@@ -83,7 +94,24 @@ impl ClaudeTurnParser {
             "message_start" => {
                 // 每条新的 assistant 消息重置流式标记，防止同轮多步工具调用后吞掉非流式正文。
                 self.streamed_text = false;
+                self.stream_active = true;
+                self.stream_usage = None;
+                let Some(message) = event.get("message") else {
+                    return Vec::new();
+                };
+                self.record_model(message);
+                self.observe_stream_usage(message.get("usage"));
+                self.emit_stream_context()
+            }
+            "message_delta" => {
+                self.observe_stream_usage(event.get("usage"));
                 Vec::new()
+            }
+            "message_stop" => {
+                self.stream_active = false;
+                let result = self.emit_stream_context();
+                self.stream_usage = None;
+                result
             }
             "content_block_delta" => {
                 let Some(delta) = event.get("delta") else {
@@ -134,26 +162,28 @@ impl ClaudeTurnParser {
     }
 
     fn on_assistant(&mut self, msg: &Value) -> Vec<DriverEvent> {
-        let Some(content) = msg
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-        else {
+        let Some(message) = msg.get("message") else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        if let Some(u) = msg
-            .get("message")
-            .and_then(|m| m.get("usage"))
-            .and_then(|u| parse_usage(u, None))
-            && u.total_tokens > 0
-        {
-            self.last_context_used = Some(u.total_tokens);
-            out.push(DriverEvent::ContextUpdated {
-                used: u.total_tokens,
-                limit: None,
-            });
+        if message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+            return Vec::new();
         }
+        self.record_model(message);
+        let mut out = if self.stream_active {
+            self.observe_stream_usage(message.get("usage"));
+            Vec::new()
+        } else {
+            message
+                .get("usage")
+                .and_then(|usage| parse_usage(usage, None))
+                .filter(|usage| usage.input_tokens != 0)
+                .and_then(|usage| self.emit_context(usage.total_tokens))
+                .into_iter()
+                .collect()
+        };
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            return out;
+        };
         for block in content {
             match block.get("type").and_then(Value::as_str).unwrap_or("") {
                 "text" if !self.streamed_text => {
@@ -178,6 +208,44 @@ impl ClaudeTurnParser {
             self.streamed_text = true;
         }
         out
+    }
+
+    fn record_model(&mut self, message: &Value) {
+        if let Some(model) = message.get("model").and_then(Value::as_str)
+            && !model.is_empty()
+            && model != "<synthetic>"
+        {
+            self.model = Some(model.to_owned());
+        }
+    }
+
+    fn observe_stream_usage(&mut self, usage: Option<&Value>) {
+        let Some(raw) = usage else { return };
+        if let Some(next) = parse_usage(raw, None).filter(|usage| usage.input_tokens != 0) {
+            self.stream_usage = Some(next);
+        } else if let Some(output) = raw.get("output_tokens").and_then(Value::as_u64)
+            && let Some(current) = self.stream_usage.as_mut()
+        {
+            current.output_tokens = output.max(current.output_tokens);
+            current.total_tokens = current.input_tokens.saturating_add(current.output_tokens);
+        }
+    }
+
+    fn emit_stream_context(&mut self) -> Vec<DriverEvent> {
+        self.stream_usage
+            .as_ref()
+            .map(|usage| usage.total_tokens)
+            .and_then(|used| self.emit_context(used))
+            .into_iter()
+            .collect()
+    }
+
+    fn emit_context(&mut self, used: u64) -> Option<DriverEvent> {
+        if self.last_context_used == Some(used) {
+            return None;
+        }
+        self.last_context_used = Some(used);
+        Some(DriverEvent::ContextUpdated { used, limit: None })
     }
 
     fn on_user(&self, msg: &Value) -> Vec<DriverEvent> {
@@ -213,24 +281,28 @@ impl ClaudeTurnParser {
     }
 
     fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
-        let mut out = Vec::new();
-        let cost_usd_micros = msg
+        let mut out = self.emit_stream_context();
+        let cost_counter_usd_micros = msg
             .get("total_cost_usd")
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| (v * 1_000_000.0).round() as u64);
         let usage = msg
             .get("usage")
-            .and_then(|u| parse_usage(u, cost_usd_micros));
-        let limit = parse_context_window(msg);
-        let context_used = self
-            .last_context_used
-            .or_else(|| usage.as_ref().map(|u| u.total_tokens))
-            .unwrap_or(0);
-        if context_used > 0 && (self.last_context_used.is_none() || limit.is_some()) {
-            out.push(DriverEvent::ContextUpdated {
-                used: context_used,
-                limit,
+            .and_then(|u| parse_usage(u, cost_counter_usd_micros))
+            .or_else(|| {
+                cost_counter_usd_micros.map(|counter| TurnUsage {
+                    cost_counter_usd_micros: Some(counter),
+                    ..TurnUsage::default()
+                })
+            });
+        if let Some(limit) = parse_context_window(msg, self.model.as_deref()) {
+            out.push(match self.last_context_used {
+                Some(used) => DriverEvent::ContextUpdated {
+                    used,
+                    limit: Some(limit),
+                },
+                None => DriverEvent::ContextWindow { limit },
             });
         }
         let is_err = msg.get("is_error").and_then(Value::as_bool) == Some(true)
@@ -343,7 +415,7 @@ fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-fn parse_usage(usage: &Value, cost_usd_micros: Option<u64>) -> Option<TurnUsage> {
+fn parse_usage(usage: &Value, cost_counter_usd_micros: Option<u64>) -> Option<TurnUsage> {
     let raw_input = usage
         .get("input_tokens")
         .and_then(Value::as_u64)
@@ -364,102 +436,31 @@ fn parse_usage(usage: &Value, cost_usd_micros: Option<u64>) -> Option<TurnUsage>
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let total = input.saturating_add(output);
-    (total > 0 || cost_usd_micros.is_some()).then_some(TurnUsage {
+    (total > 0 || cost_counter_usd_micros.is_some()).then_some(TurnUsage {
         input_tokens: input,
         output_tokens: output,
         total_tokens: total,
         cache_read_tokens: cache_read,
         cache_creation_tokens: cache_creation,
-        cost_usd_micros,
+        cost_usd_micros: None,
+        cost_counter_usd_micros,
     })
 }
 
-fn parse_context_window(msg: &Value) -> Option<u64> {
-    msg.get("modelUsage")
-        .and_then(Value::as_object)?
-        .values()
-        .filter_map(|v| {
-            v.get("contextWindow")
-                .or_else(|| v.get("context_window"))
-                .and_then(Value::as_u64)
-        })
+fn parse_context_window(msg: &Value, model: Option<&str>) -> Option<u64> {
+    let models = msg.get("modelUsage")?.as_object()?;
+    let usage = model.and_then(|id| models.get(id)).or_else(|| {
+        (models.len() == 1)
+            .then(|| models.values().next())
+            .flatten()
+    })?;
+    usage
+        .get("contextWindow")
+        .or_else(|| usage.get("context_window"))
+        .and_then(Value::as_u64)
         .filter(|&n| n > 0)
-        .max()
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn parses_claude_streaming_deltas_tools_and_error_results() {
-        let mut parser = ClaudeTurnParser::new(None);
-        let (init, _) = parser.push(&json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": "sid-1"
-        }));
-        assert!(
-            matches!(init.as_slice(), [DriverEvent::ExternalId { external_id }] if external_id == "sid-1")
-        );
-
-        let (text, _) = parser.push(&json!({
-            "type": "stream_event",
-            "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "你好" } }
-        }));
-        assert!(matches!(text.as_slice(), [DriverEvent::TextDelta { text }] if text == "你好"));
-
-        // 流式起手空 input 不得吞掉随后 assistant 块里的完整工具参数
-        let (empty_tool, _) = parser.push(&json!({
-            "type": "stream_event",
-            "event": { "type": "content_block_start", "content_block": { "type": "tool_use", "id": "tu-1", "name": "Bash", "input": {} } }
-        }));
-        assert!(empty_tool.is_empty());
-        let (full_tool, _) = parser.push(&json!({
-            "type": "assistant",
-            "message": { "content": [{ "type": "tool_use", "id": "tu-1", "name": "Bash", "input": { "command": "ls -la" } }] }
-        }));
-        assert!(matches!(
-            full_tool.as_slice(),
-            [DriverEvent::ToolStarted { call_id, name, input_summary }]
-                if call_id == "tu-1" && name == "Bash" && input_summary == "ls -la"
-        ));
-
-        let (res_events, finish) = parser.push(&json!({
-            "type": "result",
-            "is_error": true,
-            "result": "认证失败",
-            "usage": {
-                "input_tokens": 10,
-                "cache_read_input_tokens": 40,
-                "cache_creation_input_tokens": 5,
-                "output_tokens": 5
-            },
-            "modelUsage": { "claude-sonnet": { "contextWindow": 200000 } }
-        }));
-        assert!(matches!(
-            res_events.as_slice(),
-            [DriverEvent::ContextUpdated {
-                used: 60,
-                limit: Some(200000)
-            }]
-        ));
-        assert_eq!(
-            finish,
-            Some((
-                false,
-                Some("认证失败".into()),
-                Some(TurnUsage {
-                    input_tokens: 55,
-                    output_tokens: 5,
-                    total_tokens: 60,
-                    cache_read_tokens: 40,
-                    cache_creation_tokens: 5,
-                    cost_usd_micros: None,
-                })
-            ))
-        );
-    }
-}
+#[path = "map_tests.rs"]
+mod tests;

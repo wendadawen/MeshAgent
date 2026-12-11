@@ -192,6 +192,10 @@ impl DriverSession for MockSession {
         };
         self.shared
             .events
+            .send(DriverEvent::ContextCompacted)
+            .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
+        self.shared
+            .events
             .send(DriverEvent::ContextUpdated { used, limit: None })
             .map_err(|_| ProviderError::Process("事件通道已关闭".into()))?;
         self.shared

@@ -104,6 +104,7 @@ fn parse_usage_obj(obj: &Value) -> Option<TurnUsage> {
         cache_read_tokens,
         cache_creation_tokens: 0,
         cost_usd_micros: None,
+        cost_counter_usd_micros: None,
     })
 }
 
@@ -127,6 +128,7 @@ fn sub_usage(end: &TurnUsage, start: &TurnUsage) -> TurnUsage {
         cache_read_tokens,
         cache_creation_tokens: 0,
         cost_usd_micros: None,
+        cost_counter_usd_micros: None,
     }
 }
 
@@ -165,6 +167,7 @@ mod tests {
                 cache_read_tokens: 3500,
                 cache_creation_tokens: 0,
                 cost_usd_micros: None,
+                cost_counter_usd_micros: None,
             })
         );
 
@@ -197,6 +200,7 @@ mod tests {
                 cache_read_tokens: 9600,
                 cache_creation_tokens: 0,
                 cost_usd_micros: None,
+                cost_counter_usd_micros: None,
             })
         );
     }
