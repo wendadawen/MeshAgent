@@ -291,6 +291,9 @@ fn cursor_canvas_artifact_in(
     home: &Path,
 ) -> Option<(PathBuf, PathBuf)> {
     let name = requested.file_name()?.to_str()?;
+    if name.starts_with('.') {
+        return None;
+    }
     let source_name = if name.ends_with(".canvas.tsx") {
         name.to_owned()
     } else {
@@ -411,10 +414,11 @@ fn candidate_path_needles(canon_path: &Path, raw_path: &str) -> Vec<String> {
             })
             .collect();
         push_unique(&mut out, encoded.clone());
-        if path.starts_with('/') {
+        if is_absolute_path_str(&path) && !path.starts_with('~') {
+            let slash = if path.starts_with('/') { "" } else { "/" };
             for authority in ["file://", "file://localhost"] {
-                push_unique(&mut out, format!("{authority}{path}"));
-                push_unique(&mut out, format!("{authority}{encoded}"));
+                push_unique(&mut out, format!("{authority}{slash}{path}"));
+                push_unique(&mut out, format!("{authority}{slash}{encoded}"));
             }
         }
     }
@@ -434,16 +438,20 @@ pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[St
     if is_preview_image_ext(canon_path)
         && let Some(parent) = canon_path.parent()
     {
-        let mut dir_prefixes = vec![format!("{}/", to_slash_string(parent))];
-        if let Some(stripped) = dir_prefixes[0].strip_prefix("/private/") {
-            dir_prefixes.push(format!("/{stripped}"));
-        }
+        let dir_prefixes = candidate_path_needles(parent, "")
+            .into_iter()
+            .map(|p| format!("{}/", p.trim_end_matches('/')))
+            .collect::<Vec<_>>();
         for text in texts {
             for prefix in &dir_prefixes {
                 let mut offset = 0;
                 while let Some(rel) = text[offset..].find(prefix.as_str()) {
                     let idx = offset + rel;
                     let rest = &text[idx + prefix.len()..];
+                    let boundary = text[..idx]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !is_path_body_char(c));
                     let token: String = rest
                         .chars()
                         .take_while(|c| {
@@ -452,8 +460,11 @@ pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[St
                         .collect();
                     // 严禁跨子目录匹配（防止提及 /a/b/doc.md 时放行祖先目录 /a/secret.png）
                     let lower = token.to_ascii_lowercase();
-                    if !token.contains('/')
+                    if boundary
+                        && !token.contains('/')
                         && !token.contains('\\')
+                        && !lower.contains("%2f")
+                        && !lower.contains("%5c")
                         && (lower.ends_with(".md")
                             || lower.ends_with(".markdown")
                             || lower.ends_with(".mdx")
