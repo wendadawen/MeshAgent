@@ -392,6 +392,16 @@
   gap: 6px;
 }
 
+.rosterChoice {
+  flex: 1 1 7rem;
+  min-width: 0;
+}
+
+.rosterModel {
+  flex: 2 1 10rem;
+  min-width: 0;
+}
+
 .rosterStepper {
   display: inline-flex;
   align-items: center;
