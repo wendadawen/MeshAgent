@@ -7,7 +7,8 @@ use std::path::Path;
 
 /// 统一处理工作区文件与受控项目外文件只读预览：
 /// 1. 相对路径统一先去首尾空白再做规范化与越界/敏感凭据硬拦截（失败即拒，绝不放行）；
-/// 2. 绝对/主目录路径：先过敏感凭据硬黑名单，再依次放行「项目内 / Agent 产物目录 / 本会话提及文件（非管理员仅采信真实工具记录）」。
+/// 2. 绝对/主目录路径：保护敏感文件，允许项目内文件、受控产物目录及管理员会话引用的外部文件。
+/// 3. Cursor 画布仅允许管理员读取本项目已引用的源文件及对应数据文件。
 pub(super) async fn read_workspace_file_scoped(
     state: &AppState,
     is_admin: bool,
@@ -78,6 +79,12 @@ pub(super) async fn read_workspace_file_scoped(
     // 编辑器内部画布属于独立的、按项目及会话引用鉴权的只读产物。
     if is_admin
         && let Some((target, source)) = external_files::cursor_canvas_artifact(&expanded, &root)
+        && (data_dir.as_os_str().is_empty()
+            || !target.starts_with(
+                tokio::fs::canonicalize(data_dir)
+                    .await
+                    .unwrap_or_else(|_| data_dir.to_path_buf()),
+            ))
         && session_mentions_file(state, session_id, &source, &source.to_string_lossy()).await
     {
         return match state.fs.read_external_file(&target).await {
@@ -97,7 +104,17 @@ pub(super) async fn read_workspace_file_scoped(
     }
     let canon = match tokio::fs::canonicalize(&expanded).await {
         Ok(p) => p,
-        Err(_) => {
+        Err(err) => {
+            // 已授权引用的文件被删除或移动时，准确提示文件状态。
+            let known = expanded.starts_with(&root)
+                || external_files::is_agent_artifact_path(&expanded)
+                || (is_admin && session_mentions_file(state, session_id, &expanded, trimmed).await);
+            if known && err.kind() == std::io::ErrorKind::NotFound {
+                return fail(ErrorPayload::new(
+                    ErrorCode::PathNotFound,
+                    "源文件已移动或删除",
+                ));
+            }
             return fail(ErrorPayload::new(
                 ErrorCode::FileAccessDenied,
                 "仅允许预览当前项目目录、Agent 报告目录或本会话中提及的文件",

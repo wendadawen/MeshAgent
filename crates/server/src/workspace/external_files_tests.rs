@@ -92,6 +92,22 @@ fn canvas_reference_is_scoped_to_exact_project_and_plain_files()
 }
 
 #[test]
+fn encoded_report_directory_allows_only_its_own_images() {
+    let path = Path::new("/tmp/report space/chart.png");
+    let raw = "/tmp/report space/chart.png";
+    assert!(is_path_mentioned_in_texts(
+        path,
+        raw,
+        &["[报告](file:///tmp/report%20space/report.md)".to_owned()]
+    ));
+    assert!(!is_path_mentioned_in_texts(
+        path,
+        raw,
+        &["[报告](file:///tmp/report%20space/nested%2Freport.md)".to_owned()]
+    ));
+}
+
+#[test]
 fn encoded_file_uri_matches_only_the_complete_path() {
     let path = Path::new("/tmp/性能 report.md");
     let raw = "/tmp/性能 report.md";
