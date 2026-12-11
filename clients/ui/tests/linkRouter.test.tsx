@@ -52,6 +52,16 @@ describe("linkRouter", () => {
     expect(directDownloadUrl("https://example.com/report.pdf")).toBeNull();
   });
 
+  it("远端 Hub 回环下载保留宿主机语义，同机 Mac 可交给系统浏览器", () => {
+    const local = "http://127.0.0.1:8080/report.zip";
+    const hub = { hubId:"hub",name:"Hub",lanUrls:["ws://192.168.1.5:39771/ws"],relayUrl:null,lanFirst:true,useRelay:false };
+    useMesh.setState({ hubId:"hub",hubs:[hub] });
+    expect(directDownloadUrl(local)).toBeNull();
+    expect(directDownloadUrl("https://localhost.example.com/report.zip")).toBeTruthy();
+    useMesh.setState({ hubs:[{...hub,lanUrls:["ws://127.0.0.1:39771/ws"]}] });
+    expect(directDownloadUrl(local)).toBe(local);
+  });
+
   it("网页链接在 Hub 宿主机 Chrome 对应的内部网页标签打开", () => {
     handleMarkdownLink("s1", "https://arxiv.org/abs/2501.00001");
     const state = useMesh.getState();

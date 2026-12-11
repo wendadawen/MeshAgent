@@ -164,8 +164,14 @@ impl WebPreviewManager {
         if !owner_id.is_empty() && !owners.iter().any(|owner| owner == owner_id) {
             owners.push(owner_id.to_owned());
         }
+        let port = self.last_port.load(Ordering::Relaxed);
         for owner in owners {
-            self.notify_targets_changed(&owner, None);
+            let active = self
+                .ensure_owner_targets(port, Some(&owner))
+                .await
+                .ok()
+                .and_then(|targets| targets.first().map(|target| target.id.clone()));
+            self.notify_targets_changed(&owner, active);
         }
     }
 }

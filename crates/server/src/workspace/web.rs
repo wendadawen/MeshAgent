@@ -128,6 +128,21 @@ impl WebPreviewManager {
         drop(guard);
         self.last_port.store(port, Ordering::Relaxed);
 
+        let targets = self.ensure_owner_targets(port, owner_id).await?;
+        Ok(WebBrowserInfo {
+            port,
+            cdp_url: format!("http://127.0.0.1:{port}"),
+            browser_name,
+            managed,
+            targets,
+        })
+    }
+
+    async fn ensure_owner_targets(
+        &self,
+        port: u16,
+        owner_id: Option<&str>,
+    ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
         let all_targets = self.raw_cdp_targets(port).await?;
         let mut targets = self
             .tab_owners
@@ -147,13 +162,7 @@ impl WebPreviewManager {
                 targets.push(self.cdp_new_tab(port, None, owner_id).await?);
             }
         }
-        Ok(WebBrowserInfo {
-            port,
-            cdp_url: format!("http://127.0.0.1:{port}"),
-            browser_name,
-            managed,
-            targets,
-        })
+        Ok(targets)
     }
 
     /// 在宿主机浏览器中新建标签页并归属至指定根会话。
