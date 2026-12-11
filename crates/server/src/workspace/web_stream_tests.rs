@@ -145,8 +145,55 @@ async fn first_frame_stall_is_detected_during_input() {
         next_command(&mut browser, "Page.captureScreenshot").await;
         // 模拟浏览器不返回任何画面，首帧卡死检测不能被拖动触发的补帧计时覆盖。
         move_pointer(&ctrl, &mut browser, 20, 1).await;
-        assert!(matches!(task.await.unwrap(), CdpLoopExit::CompositorFailed));
+        assert!(matches!(task.await.unwrap(), CdpLoopExit::FrameUnavailable));
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn transient_first_screenshot_failure_recovers_without_closing_stream() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (hub, browser) = duplex(16 * 1024);
+        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
+        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
+        let (ctrl, ctrl_rx) = mpsc::channel(8);
+        let (tx, mut rx) = broadcast::channel(16);
+        let task = tokio::spawn(run_cdp_loop(ws, ctrl_rx, tx, "session".into(), "tab".into(),
+            CdpViewport::from_request(800,600,Some(2),Some(false))));
+        let shot = next_command(&mut browser, "Page.captureScreenshot").await;
+        send_json(&mut browser, json!({"id":shot["id"],"error":{"code":-32000,"message":"Unable to capture screenshot"}})).await;
+        let retry = next_command(&mut browser, "Page.captureScreenshot").await;
+        send_json(&mut browser, json!({"id":retry["id"],"result":{"data":"recovered-png"}})).await;
+        assert_eq!(next_image(&mut rx).await, "recovered-png");
+        ctrl.send(CdpControl::Detach).await.unwrap();
+        assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn attachment_navigation_reports_download_and_can_navigate_again() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (hub, browser) = duplex(16 * 1024);
+        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
+        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
+        let (ctrl, ctrl_rx) = mpsc::channel(8);
+        let (tx, mut rx) = broadcast::channel(16);
+        let task = tokio::spawn(run_cdp_loop(ws, ctrl_rx, tx, "session".into(), "tab".into(),
+            CdpViewport::from_request(800,600,Some(2),Some(false))));
+        next_command(&mut browser, "Page.captureScreenshot").await;
+        let url = "https://example.com/attachment";
+        ctrl.send(CdpControl::Navigate(WebCdpNavAction::Goto{url:url.into()})).await.unwrap();
+        let nav = next_command(&mut browser,"Page.navigate").await;
+        send_json(&mut browser,json!({"id":nav["id"],"result":{"frameId":"main","isDownload":true,"errorText":"net::ERR_ABORTED"}})).await;
+        assert!(matches!(rx.recv().await.unwrap().event,Event::WebDownloadRequested{url:download_url,..} if download_url==url));
+        ctrl.send(CdpControl::Navigate(WebCdpNavAction::Goto{url:"https://example.com/normal".into()})).await.unwrap();
+        let nav = next_command(&mut browser,"Page.navigate").await;
+        send_json(&mut browser,json!({"id":nav["id"],"result":{"frameId":"main"}})).await;
+        let screenshot=next_command(&mut browser,"Page.captureScreenshot").await;
+        send_json(&mut browser,json!({"id":screenshot["id"],"result":{"data":"normal-page-png"}})).await;
+        assert_eq!(next_image(&mut rx).await,"normal-page-png");
+        ctrl.send(CdpControl::Detach).await.unwrap();
+        assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
+    }).await.unwrap();
 }

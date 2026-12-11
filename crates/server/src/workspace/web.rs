@@ -20,8 +20,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{
-    ManagedBrowser, cdp_close_tab, cdp_create_tab, close_headless_browser_gracefully,
-    discover_existing_cdp, launch_managed_browser, probe_cdp_port,
+    ManagedBrowser, cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser,
+    probe_cdp_port,
 };
 use crate::workspace::web_cdp::{CdpViewport, parse_cdp_target};
 use crate::workspace::web_http::{
@@ -32,8 +32,10 @@ use crate::workspace::web_tabs::TabOwnership;
 
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
-const BROWSER_RECOVER_COOLDOWN_MS: u64 = 15_000;
 type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[path = "web_recovery.rs"]
+mod recovery;
 
 async fn connect_cdp_socket(url: &str) -> Result<CdpSocket, WorkspaceError> {
     let mut config = WebSocketConfig::default();
@@ -92,9 +94,17 @@ impl WebPreviewManager {
         let mut guard = self.browser.lock().await;
         let (port, browser_name, managed) = if let Some(b) = guard.as_mut()
             && b.is_running()
-            && let Some(name) = probe_cdp_port(b.port).await
         {
-            (b.port, name, true)
+            let port = b.port;
+            let Some(name) = probe_cdp_port(port).await else {
+                drop(guard);
+                self.recover_unhealthy_headless_browser(owner_id.unwrap_or(""), port, "")
+                    .await;
+                return Err(WorkspaceError::BrowserConnection(
+                    "浏览器正在恢复，请重试连接".into(),
+                ));
+            };
+            (port, name, true)
         } else {
             if let Some(mut stale) = guard.take() {
                 stale.shutdown().await;
@@ -102,10 +112,17 @@ impl WebPreviewManager {
             if let Some((port, name)) = discover_existing_cdp().await {
                 (port, name, false)
             } else {
-                let launched = launch_managed_browser(&self.data_dir).await?;
-                let info = (launched.port, launched.name.clone(), true);
-                *guard = Some(launched);
-                info
+                match launch_managed_browser(&self.data_dir).await {
+                    Ok(launched) => {
+                        let info = (launched.port, launched.name.clone(), true);
+                        *guard = Some(launched);
+                        info
+                    }
+                    Err(err) => match recovery::discover_after_launch_race().await {
+                        Some((port, name)) => (port, name, false),
+                        None => return Err(err),
+                    },
+                }
             }
         };
         drop(guard);
@@ -303,7 +320,7 @@ impl WebPreviewManager {
         let live = match self.cdp_targets(port, Some(owner_id)).await {
             Ok(targets) => targets,
             Err(_) => {
-                self.recover_unhealthy_headless_browser(owner_id, port)
+                self.recover_unhealthy_headless_browser(owner_id, port, target_id)
                     .await;
                 return Err(first_error);
             }
@@ -326,7 +343,7 @@ impl WebPreviewManager {
         match connect_cdp_socket(&current_ws).await {
             Ok(socket) => Ok(socket),
             Err(err) => {
-                self.recover_unhealthy_headless_browser(owner_id, port)
+                self.recover_unhealthy_headless_browser(owner_id, port, target_id)
                     .await;
                 Err(err)
             }
@@ -349,6 +366,11 @@ impl WebPreviewManager {
         let port = endpoint
             .port_u16()
             .ok_or_else(|| WorkspaceError::InvalidPath("浏览器调试端口无效".into()))?;
+        let target_id = endpoint
+            .path()
+            .strip_prefix("/devtools/page/")
+            .unwrap_or("")
+            .to_owned();
         self.cdp_detach(tab_id).await;
 
         {
@@ -395,73 +417,45 @@ impl WebPreviewManager {
         let tid = tab_id.to_owned();
 
         tokio::spawn(async move {
-            let exit =
-                run_cdp_loop(ws_stream, ctrl_rx, ephemeral_tx, sid, tid.clone(), viewport).await;
-            {
+            let exit = run_cdp_loop(
+                ws_stream,
+                ctrl_rx,
+                ephemeral_tx,
+                sid.clone(),
+                tid.clone(),
+                viewport,
+            )
+            .await;
+            let current = {
                 let mut map = tabs.lock().await;
                 if map.get(&tid).is_some_and(|h| h.generation == generation) {
                     map.remove(&tid);
+                    true
+                } else {
+                    false
                 }
-            }
-            if matches!(exit, CdpLoopExit::CompositorFailed) {
-                mgr.recover_unhealthy_headless_browser(&oid, port).await;
+            };
+            if current && !matches!(exit, CdpLoopExit::Normal) {
+                let detail = match exit {
+                    CdpLoopExit::FrameUnavailable => "当前网页未返回画面，请重试连接",
+                    _ => "网页实况连接已断开，请重试连接",
+                };
+                let _ = mgr.ephemeral_tx.send(EventEnvelope {
+                    seq: 0,
+                    ts: Utc::now().timestamp_millis(),
+                    session_id: Some(sid),
+                    event: Event::WebPreviewFailed {
+                        tab_id: tid,
+                        detail: detail.to_owned(),
+                    },
+                });
+                if matches!(exit, CdpLoopExit::FrameUnavailable) {
+                    mgr.recover_unhealthy_headless_browser(&oid, port, &target_id)
+                        .await;
+                }
             }
         });
         Ok(())
-    }
-
-    /// 检测到无界面托管 Chrome 渲染合成器卡死（如 macOS 休眠后 GPU 崩溃导致截屏永久 -32603）时自动优雅重启自愈。
-    async fn recover_unhealthy_headless_browser(&self, owner_id: &str, port: u16) {
-        // 旧连接失败不能误重启已经换到新端口的浏览器。
-        if self.last_port.load(Ordering::Relaxed) != port {
-            return;
-        }
-        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let prev = self.last_recover_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) < BROWSER_RECOVER_COOLDOWN_MS {
-            return;
-        }
-        if self
-            .last_recover_ms
-            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-
-        let mut guard = self.browser.lock().await;
-        if self.last_port.load(Ordering::Relaxed) != port
-            || guard.as_ref().is_some_and(|managed| managed.port != port)
-        {
-            return;
-        }
-        let closed = if let Some(mut managed) = guard.take() {
-            managed.shutdown().await;
-            true
-        } else if port > 0 {
-            close_headless_browser_gracefully(port, &self.data_dir).await
-        } else {
-            false
-        };
-        if !closed {
-            return;
-        }
-        tracing::warn!(
-            port,
-            owner_id,
-            "已优雅关闭卡死的无界面 Chrome，正在重新拉起新实例"
-        );
-        match launch_managed_browser(&self.data_dir).await {
-            Ok(launched) => {
-                self.last_port.store(launched.port, Ordering::Relaxed);
-                *guard = Some(launched);
-                drop(guard);
-                self.notify_targets_changed(owner_id, None);
-            }
-            Err(err) => {
-                tracing::error!("自愈重启无界面 Chrome 失败: {err}");
-            }
-        }
     }
 
     /// 动态调整已附着 CDP 页面的逻辑视口与缩放比（无需重新附着，静态页同步重绘）。

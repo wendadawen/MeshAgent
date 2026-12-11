@@ -49,6 +49,15 @@ impl TabOwnership {
         }
     }
 
+    pub(super) fn owner_ids(&self) -> Vec<String> {
+        self.owners
+            .values()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub(super) fn owner_of(&self, target_id: &str) -> Option<&str> {
         self.owners.get(target_id).map(String::as_str)
     }
