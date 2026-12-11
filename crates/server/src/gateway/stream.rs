@@ -349,6 +349,8 @@ async fn run_loop(
                             Event::TerminalOutput { .. }
                                 | Event::TerminalExited { .. }
                                 | Event::WebScreencastFrame { .. }
+                                | Event::WebDownloadRequested { .. }
+                                | Event::WebPreviewFailed { .. }
                                 | Event::WebTargetsChanged { .. }
                         );
                         if admin_only && !is_admin {

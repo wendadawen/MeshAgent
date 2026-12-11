@@ -131,6 +131,8 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::TerminalOutput { .. } => "terminal_output",
         Event::TerminalExited { .. } => "terminal_exited",
         Event::WebScreencastFrame { .. } => "web_screencast_frame",
+        Event::WebDownloadRequested { .. } => "web_download_requested",
+        Event::WebPreviewFailed { .. } => "web_preview_failed",
         Event::WebTargetsChanged { .. } => "web_targets_changed",
         Event::BgTasksChanged => "bg_tasks_changed",
     }
