@@ -9,6 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
+import { isNativeImeEvent } from "../components/keys";
 import { registerBackHandler } from "../state/back";
 
 export const clamp = (value: number, min: number, max: number) =>
@@ -122,14 +123,22 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
       if (target instanceof Element && target.closest("[data-mesh-popover]")) return;
       onClose();
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
     const offBack = registerBackHandler(() => {
       onClose();
       return true;
     });
     document.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
     return () => {
       offBack();
       document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
     };
   }, [ref, open, onClose]);
 }

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
+import { registerBackHandler } from "../../state/back";
 import { capabilities } from "../../state/connection";
 import { errorLine, reportError } from "../../state/errors";
 import { useMesh } from "../../state/store";
@@ -60,8 +61,10 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const attachedTabRef = useRef<string | null>(null);
+  const pendingTabRef = useRef<string | null>(null);
   const attachedTargetIdRef = useRef<string | null>(null);
   const attachSeqRef = useRef(0);
+  const bootingRef = useRef(false);
   const mountedRef = useRef(true);
   const portRef = useRef<number | null>(port);
   const targetRef = useRef<CdpTargetInfo | null>(target);
@@ -100,11 +103,16 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
 
   const detachCurrent = useCallback(async () => {
     attachSeqRef.current += 1;
-    const id = attachedTabRef.current;
+    const readyId = attachedTabRef.current;
+    const inflightId = pendingTabRef.current;
     attachedTabRef.current = null;
+    pendingTabRef.current = null;
     attachedTargetIdRef.current = null;
     if (mountedRef.current) setFrameSrc(null);
-    if (id) await detachCdp(id).catch(() => undefined);
+    if (readyId) await detachCdp(readyId).catch(() => undefined);
+    if (inflightId && inflightId !== readyId) {
+      await detachCdp(inflightId).catch(() => undefined);
+    }
   }, []);
 
   const connectTarget = useCallback(
@@ -112,7 +120,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       await detachCurrent();
       const seq = (attachSeqRef.current += 1);
       const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
-      attachedTabRef.current = tabId;
+      pendingTabRef.current = tabId;
       attachedTargetIdRef.current = nextTarget.id;
       lastSyncedUrlRef.current = nextTarget.url;
       setReaderOpen(false);
@@ -135,9 +143,12 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           vp.mobile,
         );
         if (!mountedRef.current || attachSeqRef.current !== seq) {
+          if (pendingTabRef.current === tabId) pendingTabRef.current = null;
           void detachCdp(tabId).catch(() => undefined);
           return null;
         }
+        pendingTabRef.current = null;
+        attachedTabRef.current = tabId;
         const queuedNav = pendingNavRef.current;
         if (queuedNav && queuedNav.targetId === nextTarget.id) {
           pendingNavRef.current = null;
@@ -147,10 +158,9 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         }
         return tabId;
       } catch (err) {
-        if (attachedTabRef.current === tabId) {
-          attachedTabRef.current = null;
-          attachedTargetIdRef.current = null;
-        }
+        if (pendingTabRef.current === tabId) pendingTabRef.current = null;
+        if (attachedTabRef.current === tabId) attachedTabRef.current = null;
+        if (attachedTargetIdRef.current === nextTarget.id) attachedTargetIdRef.current = null;
         if (mountedRef.current && attachSeqRef.current === seq) reportError(err);
         return null;
       }
@@ -162,18 +172,35 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     async (livePort: number, url: string) => {
       try {
         const curTarget = targetRef.current;
-        if (curTarget && isBlankBrowserUrl(curTarget.url) && attachedTabRef.current) {
-          setUrlInput(url);
-          await navigateCdp(attachedTabRef.current, { kind: "goto", url });
-          scheduleTimer(() => void refreshTargets(), 900);
-          return;
+        if (curTarget && isBlankBrowserUrl(curTarget.url)) {
+          if (attachedTabRef.current) {
+            setUrlInput(url);
+            await navigateCdp(attachedTabRef.current, { kind: "goto", url });
+            scheduleTimer(() => void refreshTargets(), 900);
+            return;
+          }
+          if (pendingTabRef.current && attachedTargetIdRef.current === curTarget.id) {
+            pendingNavRef.current = { targetId: curTarget.id, url };
+            return;
+          }
         }
-        const created = await createCdpTab(livePort, url, session.id);
+        let targetPort = livePort;
+        let created: CdpTargetInfo;
+        try {
+          created = await createCdpTab(targetPort, url, session.id);
+        } catch {
+          // 端口可能因浏览器重启失效，自动回退重新发现并重试。
+          const info = await ensureWebBrowser(session.id);
+          if (!mountedRef.current) return;
+          targetPort = info.port;
+          portRef.current = targetPort;
+          created = await createCdpTab(targetPort, url, session.id);
+        }
         if (!mountedRef.current) return;
-        const latest = await listCdpTargets(livePort, session.id).catch(() => [created]);
+        const latest = await listCdpTargets(targetPort, session.id).catch(() => [created]);
         if (!mountedRef.current) return;
         const merged = latest.some((t) => t.id === created.id) ? latest : [...latest, created];
-        syncWebTabs(session.id, livePort, merged, created.id);
+        syncWebTabs(session.id, targetPort, merged, created.id);
       } catch (err) {
         if (mountedRef.current) reportError(err);
       }
@@ -187,6 +214,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       pendingUrlRef.current = req.url;
       clearWebOpenRequest(req.tick);
     }
+    bootingRef.current = true;
     setBooting(true);
     setBootError(null);
     try {
@@ -215,6 +243,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     } catch (err) {
       if (mountedRef.current) setBootError(errorLine(err));
     } finally {
+      bootingRef.current = false;
       if (mountedRef.current) setBooting(false);
     }
   }, [session.id]);
@@ -254,15 +283,24 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       void openUrlInBrowser(livePort, webOpenRequest.url);
     } else {
       pendingUrlRef.current = webOpenRequest.url;
+      if (!bootingRef.current) void bootBrowser();
     }
-  }, [webOpenRequest, session.id, openUrlInBrowser]);
+  }, [webOpenRequest, session.id, openUrlInBrowser, bootBrowser]);
+
+  useEffect(() => {
+    if (!readerOpen) return;
+    return registerBackHandler(() => {
+      setReaderOpen(false);
+      return true;
+    });
+  }, [readerOpen]);
 
   // 订阅实时画面帧，并在页面内跳转链接后自动刷新顶栏真实标题。
   useEffect(() => {
     return onWorkspaceEvent((env) => {
       if (
         env.event.type === "web_screencast_frame" &&
-        env.event.tab_id === attachedTabRef.current
+        (env.event.tab_id === attachedTabRef.current || env.event.tab_id === pendingTabRef.current)
       ) {
         setFrameSrc(dataUrlForFrame(env.event.image_base64));
         if (env.event.width > 0 && env.event.height > 0) {
@@ -340,12 +378,16 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     const id = attachedTabRef.current;
     if (!id) return;
     const body = textInput;
-    if (body) {
-      await sendCdpInput(id, { kind: "text", text: body }).catch(reportError);
-      setTextInput("");
-    }
-    if (withEnter) {
-      await sendCdpInput(id, { kind: "key", key: "Enter" }).catch(reportError);
+    try {
+      if (body) {
+        await sendCdpInput(id, { kind: "text", text: body });
+        if (mountedRef.current) setTextInput("");
+      }
+      if (withEnter) {
+        await sendCdpInput(id, { kind: "key", key: "Enter" });
+      }
+    } catch (err) {
+      reportError(err);
     }
   };
 
@@ -398,6 +440,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           <Icon name="refresh" size={14} />
         </IconButton>
         <form
+          noValidate
           className={styles.urlForm}
           onSubmit={(e) => {
             e.preventDefault();

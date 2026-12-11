@@ -8,9 +8,9 @@ pub mod updater;
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_connector::{
     ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool,
@@ -134,6 +134,7 @@ pub fn run() {
             commands::mesh_sync_notify_prefs,
             commands::mesh_open_external,
             commands::mesh_open_local_path,
+            commands::mesh_save_file,
             updater::mesh_update_state,
             updater::mesh_update_check,
             updater::mesh_update_install,
@@ -162,9 +163,19 @@ pub fn run() {
 #[cfg(target_os = "macos")]
 const MAIN_WINDOW: &str = "main";
 
-/// macOS 全屏下点红叉关窗时先退出全屏、退出完成后再隐藏，避免直接 `hide()` 把系统锁死在空白黑屏 Space。
+/// macOS 全屏下点红叉关窗时先退出全屏、等待系统 Space 滑出动画彻底结束后再隐藏，
+/// 避免直接 `hide()`（或 `tao` 同步清空 `is_fullscreen` 后立即 `hide()`）把用户锁死在黑屏 Space。
 #[cfg(target_os = "macos")]
 static HIDE_AFTER_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static LAST_RESIZE_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 #[cfg(target_os = "macos")]
 fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
@@ -176,24 +187,33 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
             api.prevent_close();
             if window.is_fullscreen().unwrap_or(false) {
                 let already_waiting = HIDE_AFTER_FULLSCREEN.swap(true, Ordering::SeqCst);
+                LAST_RESIZE_MS.store(now_millis(), Ordering::SeqCst);
                 let _ = window.set_fullscreen(false);
                 if !already_waiting {
                     let win = window.clone();
                     tauri::async_runtime::spawn(async move {
-                        let deadline = Instant::now() + Duration::from_secs(3);
-                        let mut tick = tokio::time::interval(Duration::from_millis(50));
-                        while HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst)
-                            && Instant::now() < deadline
-                        {
+                        let started = Instant::now();
+                        // AppKit 退出全屏 Space 动画约 650~800ms，必须等滑出完成且 Resized 静默后再 hide。
+                        let min_wait = Duration::from_millis(850);
+                        let max_wait = Duration::from_millis(2500);
+                        let settle_quiet_ms: u64 = 220;
+                        let mut tick = tokio::time::interval(Duration::from_millis(60));
+                        tick.tick().await; // 跳过 t=0 立即触发的首帧
+                        while HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst) {
                             tick.tick().await;
-                            if !win.is_fullscreen().unwrap_or(false) {
+                            let elapsed = started.elapsed();
+                            if elapsed < min_wait {
+                                continue;
+                            }
+                            let quiet_ms =
+                                now_millis().saturating_sub(LAST_RESIZE_MS.load(Ordering::SeqCst));
+                            if quiet_ms >= settle_quiet_ms || elapsed >= max_wait {
                                 if HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst) {
                                     let _ = win.hide();
                                 }
                                 return;
                             }
                         }
-                        HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
                     });
                 }
             } else {
@@ -201,12 +221,8 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
                 let _ = window.hide();
             }
         }
-        tauri::WindowEvent::Resized(_)
-            if HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst)
-                && !window.is_fullscreen().unwrap_or(false)
-                && HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst) =>
-        {
-            let _ = window.hide();
+        tauri::WindowEvent::Resized(_) if HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst) => {
+            LAST_RESIZE_MS.store(now_millis(), Ordering::SeqCst);
         }
         _ => {}
     }

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import { errorText } from "../../state/errors";
 import { baseName, homePath } from "../../state/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
@@ -154,6 +155,13 @@ export function DirPicker(props: {
             placeholder="筛选子目录，或粘贴路径回车跳转…"
             onChange={(e) => setFilter(e.target.value)}
             onKeyDown={(e) => {
+              if (isComposing(e)) return;
+              if (e.key === "Escape" && filter) {
+                e.preventDefault();
+                e.stopPropagation();
+                setFilter("");
+                return;
+              }
               if (e.key !== "Enter") return;
               if (isJumpPath) {
                 e.preventDefault();

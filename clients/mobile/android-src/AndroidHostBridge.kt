@@ -3,17 +3,28 @@ package dev.meshagent.mobile
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android 宿主权限桥接：向 WebView 暴露相机与通知动态权限申请。
@@ -26,7 +37,18 @@ class AndroidHostBridge(
     companion object {
         private const val REQ_CAMERA = 4101
         private const val REQ_NOTIFICATIONS = 4102
+        private const val MAX_SAVE_BYTES = 25L * 1024L * 1024L
     }
+
+    private class PendingSave(
+        val displayName: String,
+        val stream: OutputStream,
+        val uri: Uri?,
+        val file: File?,
+        var totalBytes: Long = 0L,
+    )
+
+    private val pendingSaves = ConcurrentHashMap<String, PendingSave>()
 
     /** Android 13+ 启动时按需申请一次通知权限，避免 Agent 审批/完工通知被系统静默拦截。 */
     fun ensureNotificationPermission() {
@@ -134,6 +156,198 @@ class AndroidHostBridge(
         } catch (_: Exception) {
             false
         }
+    }
+
+    @JavascriptInterface
+    fun copyText(text: String?): Boolean {
+        val value = text ?: return false
+        return try {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return false
+            cm.setPrimaryClip(ClipData.newPlainText("MeshAgent", value))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
+    fun beginSaveFile(rawName: String?, rawMime: String?): String {
+        if (pendingSaves.size >= 8) return "err:同时进行的下载任务过多，请稍后重试"
+        val safeName = sanitizeFileName(rawName)
+        // Android 10+ MediaStore 拒绝带 `;charset=...` 参数的 MIME 类型，必须先剥离参数只保留主/子类型。
+        val baseMime = rawMime?.substringBefore(';')?.trim().orEmpty()
+        val safeMime = baseMime.takeIf { it.contains("/") && !it.any { ch -> ch.isISOControl() } }
+            ?: "application/octet-stream"
+        return try {
+            val token = UUID.randomUUID().toString()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = activity.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return "err:无法在系统下载目录创建文件"
+                val stream = try {
+                    resolver.openOutputStream(uri)
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    return "err:打开输出流失败：${e.message ?: "未知错误"}"
+                }
+                if (stream == null) {
+                    resolver.delete(uri, null, null)
+                    return "err:无法写入目标文件"
+                }
+                pendingSaves[token] = PendingSave(safeName, stream, uri, null)
+            } else {
+                val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: activity.filesDir
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = uniqueLocalFile(dir, safeName)
+                val stream = FileOutputStream(outFile)
+                pendingSaves[token] = PendingSave(outFile.name, stream, null, outFile)
+            }
+            "ok:$token"
+        } catch (e: Exception) {
+            "err:创建下载文件失败：${e.message ?: "未知错误"}"
+        }
+    }
+
+    @JavascriptInterface
+    fun writeSaveFileChunk(token: String?, base64Chunk: String?): String {
+        val key = token?.trim().orEmpty()
+        val entry = pendingSaves[key] ?: return "下载会话不存在或已结束"
+        val payload = base64Chunk.orEmpty()
+        if (payload.isEmpty()) return ""
+        return try {
+            val bytes = Base64.decode(payload, Base64.DEFAULT)
+            synchronized(entry) {
+                if (entry.totalBytes + bytes.size > MAX_SAVE_BYTES) {
+                    abortSaveFile(key)
+                    return "文件超过 25 MB 下载上限"
+                }
+                entry.stream.write(bytes)
+                entry.totalBytes += bytes.size
+            }
+            ""
+        } catch (e: Exception) {
+            abortSaveFile(key)
+            "写入文件失败：${e.message ?: "未知错误"}"
+        }
+    }
+
+    @JavascriptInterface
+    fun finishSaveFile(token: String?): String {
+        val key = token?.trim().orEmpty()
+        val entry = pendingSaves.remove(key) ?: return "err:下载会话不存在或已结束"
+        return try {
+            synchronized(entry) {
+                entry.stream.flush()
+                entry.stream.close()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && entry.uri != null) {
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                activity.contentResolver.update(entry.uri, doneValues, null, null)
+                val actualName = queryDisplayName(entry.uri) ?: entry.displayName
+                return "ok:$actualName"
+            }
+            "ok:${entry.displayName}"
+        } catch (e: Exception) {
+            cleanupPendingSave(entry)
+            "err:完成文件保存失败：${e.message ?: "未知错误"}"
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            activity.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @JavascriptInterface
+    fun abortSaveFile(token: String?) {
+        val key = token?.trim().orEmpty()
+        val entry = pendingSaves.remove(key) ?: return
+        cleanupPendingSave(entry)
+    }
+
+    fun destroy() {
+        val keys = pendingSaves.keys.toList()
+        for (key in keys) {
+            pendingSaves.remove(key)?.let { cleanupPendingSave(it) }
+        }
+    }
+
+    private fun cleanupPendingSave(entry: PendingSave) {
+        synchronized(entry) {
+            try {
+                entry.stream.close()
+            } catch (_: Exception) {
+            }
+        }
+        if (entry.uri != null) {
+            try {
+                activity.contentResolver.delete(entry.uri, null, null)
+            } catch (_: Exception) {
+            }
+        }
+        if (entry.file != null) {
+            try {
+                entry.file.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun sanitizeFileName(raw: String?): String {
+        val base = raw
+            ?.replace('\\', '/')
+            ?.substringAfterLast('/')
+            ?.trim()
+            .orEmpty()
+        val cleaned = buildString {
+            for (ch in base) {
+                if (ch.isISOControl() || ch in "/\\:*?\"<>|") continue
+                append(ch)
+            }
+        }.trimStart('.', ' ').trim()
+        if (cleaned.isEmpty()) return "download"
+        if (cleaned.length <= 120) return cleaned
+        val dot = cleaned.lastIndexOf('.')
+        if (dot in 1 until cleaned.length - 1) {
+            val ext = cleaned.substring(dot).take(16)
+            val stem = cleaned.substring(0, dot).take((120 - ext.length).coerceAtLeast(1))
+            return "$stem$ext"
+        }
+        return cleaned.take(120)
+    }
+
+    private fun uniqueLocalFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        for (i in 1..999) {
+            candidate = File(dir, "$stem ($i)$ext")
+            if (!candidate.exists()) return candidate
+        }
+        return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
     }
 
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray) {

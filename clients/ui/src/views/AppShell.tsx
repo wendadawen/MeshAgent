@@ -8,7 +8,7 @@ import { registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { SIZE, usePrefs } from "../state/prefs";
 import { dismissToast, useMesh } from "../state/store";
-import { closeDialog, openDialog, openLightbox, setNarrowView } from "../state/ui";
+import { closeDialog, downloadFile, openDialog, openLightbox, setNarrowView } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
@@ -52,6 +52,11 @@ export function AppShell() {
 
   useEffect(() => {
     return registerBackHandler(() => {
+      // 优先收起已展开的可搜索下拉弹层（不直接跨越组件边界引用 state）
+      if (document.querySelector("[data-ss-pop]")) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        return true;
+      }
       const s = useMesh.getState();
       if (narrow && s.narrowView === "panel") {
         setNarrowView("chat");
@@ -83,7 +88,13 @@ export function AppShell() {
       if (!mod) return;
       const key = e.key.toLowerCase();
       const s = useMesh.getState();
-      if (key === "n" && s.hubId && !s.dialog && !s.lightbox) {
+      if (
+        key === "n" &&
+        s.hubId &&
+        !s.dialog &&
+        !s.lightbox &&
+        !document.querySelector("[data-fullscreen-overlay]")
+      ) {
         e.preventDefault();
         openDialog({ kind: "new", dir: null, noDir: false });
       } else if (key === "b" && !narrow) {
@@ -183,7 +194,29 @@ export function AppShell() {
         <Dialogs />
       </ErrorBoundary>
       <Toasts items={toasts} onClose={dismissToast} />
-      {lightbox ? <Lightbox src={lightbox} onClose={() => openLightbox(null)} /> : null}
+      {lightbox ? (
+        <Lightbox
+          src={lightbox}
+          onClose={() => openLightbox(null)}
+          onDownload={
+            lightbox.startsWith("data:image/")
+              ? () => {
+                  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(lightbox);
+                  if (!match?.[1] || !match[2]) return;
+                  const mimeType = match[1];
+                  const ext =
+                    mimeType.split("/")[1]?.replace("jpeg", "jpg").replace("svg+xml", "svg") ||
+                    "png";
+                  void downloadFile({
+                    fileName: `image-${Date.now()}.${ext}`,
+                    mimeType,
+                    base64: match[2],
+                  });
+                }
+              : undefined
+          }
+        />
+      ) : null}
     </div>
   );
 }

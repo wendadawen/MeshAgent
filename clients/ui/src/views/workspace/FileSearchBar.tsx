@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import styles from "./FilesTab.module.css";
 
 /** 返回包含关键词（不区分大小写）的 1-based 行号列表。 */
@@ -51,6 +52,7 @@ export function FileSearchBar(props: {
           aria-label="在文件内查找"
           onChange={(e) => props.onQueryChange(e.target.value)}
           onKeyDown={(e) => {
+            if (isComposing(e)) return;
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();

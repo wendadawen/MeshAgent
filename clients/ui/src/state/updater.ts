@@ -10,6 +10,7 @@ import type {
 } from "../bridge/interface";
 export type { UpdateMirrorMode };
 import { reportError } from "./errors";
+import { toast } from "./store";
 
 export interface UpdaterStore {
   supported: boolean;
@@ -84,7 +85,10 @@ export async function checkForUpdates() {
 export async function installUpdate() {
   if (!activeBridge) return;
   try {
-    await activeBridge.installUpdate();
+    const notice = await activeBridge.installUpdate();
+    if (typeof notice === "string" && notice.trim()) {
+      toast(notice.trim(), "alert");
+    }
   } catch (err) {
     reportError(err);
   }

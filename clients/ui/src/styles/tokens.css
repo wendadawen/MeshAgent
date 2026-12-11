@@ -40,8 +40,8 @@
 
   --z-dock: 4;
   --z-top: 5;
-  --z-popover: 50;
   --z-dialog: 60;
+  --z-popover: 65;
   --z-lightbox: 70;
   --z-toast: 80;
 

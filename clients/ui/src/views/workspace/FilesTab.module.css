@@ -167,9 +167,14 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   color: var(--color-accent);
+}
+
+.matchPathText {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -373,6 +378,7 @@
   padding: 0 10px 0 6px;
   text-align: right;
   color: var(--color-text-4);
+  -webkit-user-select: none;
   user-select: none;
 }
 

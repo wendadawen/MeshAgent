@@ -31,6 +31,7 @@ test("patchMainActivityKt 注入安全区、返回键、更新器与权限桥接
   assert.match(once, /__meshHandleBack/);
   assert.match(once, /MeshAndroidUpdater/);
   assert.match(once, /MeshAndroidHost/);
+  assert.match(once, /meshHost\?\.destroy\(\)/);
   assert.match(once, /KeepAliveService\.refreshNotification/);
   assert.match(once, /mesh-host-resume/);
   assert.equal(patchMainActivityKt(once), once);

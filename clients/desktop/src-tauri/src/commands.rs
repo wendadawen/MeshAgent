@@ -10,7 +10,7 @@ use mesh_connector::{
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 use url::Url;
 
@@ -321,4 +321,136 @@ pub fn mesh_open_local_path(state: State<'_, DesktopState>, path: String) -> Com
         let _ = child.wait();
     });
     Ok(())
+}
+
+const MAX_SAVE_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+fn sanitize_download_name(raw: &str) -> String {
+    let base = raw
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let cleaned: String = base
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        return "download".to_owned();
+    }
+    if trimmed.chars().count() <= 120 {
+        return trimmed.to_owned();
+    }
+    if let Some(dot) = trimmed.rfind('.')
+        && dot > 0
+        && dot < trimmed.len() - 1
+    {
+        let ext: String = trimmed[dot..].chars().take(16).collect();
+        let stem_max = 120usize.saturating_sub(ext.chars().count()).max(1);
+        let stem: String = trimmed[..dot].chars().take(stem_max).collect();
+        return format!("{stem}{ext}");
+    }
+    trimmed.chars().take(120).collect()
+}
+
+fn pick_unique_download_path(dir: &std::path::Path, file_name: &str) -> std::path::PathBuf {
+    let direct = dir.join(file_name);
+    if !direct.exists() {
+        return direct;
+    }
+    let (stem, ext) = match file_name.rfind('.') {
+        Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
+        _ => (file_name, ""),
+    };
+    for idx in 1..=999 {
+        let candidate = dir.join(format!("{stem} ({idx}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    dir.join(format!("{stem}_{ts}{ext}"))
+}
+
+/// 将文件直接保存到系统「下载」目录（解决 macOS WKWebView 忽略 blob `<a download>` 的问题）。
+#[tauri::command]
+pub async fn mesh_save_file(
+    app: AppHandle,
+    file_name: String,
+    base64: String,
+) -> CommandResult<String> {
+    use base64::Engine as _;
+    let clean_b64: String = base64.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean_b64.len() > (MAX_SAVE_FILE_BYTES / 3 + 2) * 4 {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "文件超过 25 MB 下载上限",
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(clean_b64.as_bytes())
+        .map_err(|err| {
+            ErrorPayload::new(ErrorCode::InvalidInput, format!("文件内容解码失败: {err}"))
+        })?;
+    if bytes.len() > MAX_SAVE_FILE_BYTES {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "文件超过 25 MB 下载上限",
+        ));
+    }
+    let downloads_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir().map(|h| h.join("Downloads")))
+        .map_err(|err| {
+            ErrorPayload::new(ErrorCode::Unknown, format!("无法定位系统下载目录: {err}"))
+        })?;
+    tokio::fs::create_dir_all(&downloads_dir)
+        .await
+        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("创建下载目录失败: {err}")))?;
+    let safe_name = sanitize_download_name(&file_name);
+    let target = pick_unique_download_path(&downloads_dir, &safe_name);
+    tokio::fs::write(&target, &bytes)
+        .await
+        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("写入下载文件失败: {err}")))?;
+    let saved_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&safe_name)
+        .to_owned();
+    Ok(saved_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_unique_download_path, sanitize_download_name};
+
+    #[test]
+    fn sanitize_download_name_strips_traversal_and_invalid_chars() {
+        assert_eq!(sanitize_download_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_name("..hidden.txt"), "hidden.txt");
+        assert_eq!(sanitize_download_name("a:b*c?d.md"), "abcd.md");
+        assert_eq!(sanitize_download_name("   "), "download");
+    }
+
+    #[test]
+    fn pick_unique_download_path_avoids_overwrite() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mesh-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let first = pick_unique_download_path(&dir, "report.pdf");
+        assert_eq!(first, dir.join("report.pdf"));
+        std::fs::write(&first, b"1").map_err(|e| e.to_string())?;
+        let second = pick_unique_download_path(&dir, "report.pdf");
+        assert_eq!(second, dir.join("report (1).pdf"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

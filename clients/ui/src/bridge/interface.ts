@@ -91,6 +91,13 @@ export interface NotifySyncPrefs {
   approval: boolean;
 }
 
+/** 保存文件到本机下载目录的入参（移动端原生桥写入系统「下载」）。 */
+export interface SaveFileInput {
+  fileName: string;
+  mimeType: string;
+  base64: string;
+}
+
 /** 宿主平台能力声明（用于按物理能力显隐控件，避免在界面层写死平台判断）。 */
 export interface BridgeCapabilities {
   /** 宿主平台标识（用于快捷键符号等平台约定）。 */
@@ -153,12 +160,16 @@ export interface ClientBridge {
   openExternal(url: string): Promise<void>;
   /** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件（仅桌面端可用）。 */
   openLocalPath?(path: string): Promise<void>;
+  /** 通过宿主原生能力将文件写入本机下载目录（Android MediaStore / 桌面端 Downloads），返回保存后的展示文件名。 */
+  saveFile?(input: SaveFileInput): Promise<string>;
+  /** 通过宿主原生剪贴板写入纯文本（解决 Android WebView 拒绝 Clipboard API 的问题）。 */
+  writeClipboard?(text: string): Promise<boolean>;
   /** 获取当前更新状态。 */
   getUpdateState(): Promise<UpdateState>;
   /** 检查是否有新版本。 */
   checkUpdate(): Promise<UpdateState>;
-  /** 下载并安装已发现的新版本（完成后重启应用）。 */
-  installUpdate(): Promise<void>;
+  /** 下载并安装已发现的新版本（桌面端完成后重启；Android 需要引导权限时返回提示文案）。 */
+  installUpdate(): Promise<string | void>;
   /** 读取更新加速与自动检查配置。 */
   getUpdateConfig(): Promise<UpdateConfig>;
   /** 保存更新加速与自动检查配置。 */

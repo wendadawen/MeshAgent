@@ -192,6 +192,7 @@
   font-size: var(--fs-md);
   color: var(--color-text-2);
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
 }
 

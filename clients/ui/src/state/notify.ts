@@ -31,8 +31,11 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       alert.kind === "failed"
         ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
         : ALERT_TEXT[alert.kind];
-    // 窗口后台或用户位于其他会话/页面时统一走系统原生通知，避免正盯着当前对话时重复打扰。
-    if (native && (alert.away || (typeof document !== "undefined" && document.hidden))) {
+    // 窗口失焦/后台或用户位于其他会话/页面时统一走系统原生通知，避免正盯着当前对话时重复打扰。
+    const unfocused =
+      typeof document !== "undefined" &&
+      (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()));
+    if (native && (alert.away || unfocused)) {
       void native.notify(alert.title, text).catch(reportError);
     }
     if (prefs.sound && !chimed) {

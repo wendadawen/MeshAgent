@@ -14,7 +14,9 @@ import {
   Tag,
   TextInput,
 } from "../../components/controls";
+import { isComposing } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
+import { registerBackHandler } from "../../state/back";
 import {
   canOpenLocalPath,
   capabilities,
@@ -223,9 +225,19 @@ function ServerLogModal(props: {
     }
   }, []);
 
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
+
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      onCloseRef.current();
+      return true;
+    });
+  }, []);
 
   const filterResult = useMemo(() => {
     const tokens = filter.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -291,7 +303,8 @@ function ServerLogModal(props: {
           aria-label="筛选 Hub 服务日志"
           onChange={(e) => setFilter(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Escape" && filter) {
+            if (e.key === "Escape" && !isComposing(e) && filter) {
+              e.preventDefault();
               e.stopPropagation();
               setFilter("");
             }

@@ -1,189 +1,35 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import { createLowlight, common } from "lowlight";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
+import { isNativeImeEvent } from "../../components/keys";
 import { MenuItem, Popover } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
+import { capabilities } from "../../state/connection";
 import {
   handleMarkdownLink,
   isAbsoluteFilePath,
   resolveRelativeWorkspacePath,
 } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
-import { copyText, openLightbox, writeClipboard } from "../../state/ui";
+import { copyText, downloadFile, openLightbox, writeClipboard } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
+import {
+  base64ToBytes,
+  EXT_LANG,
+  fileExt,
+  fileName,
+  formatBytes,
+  highlightLine,
+  MAX_HIGHLIGHT_CHARS,
+  MAX_HIGHLIGHT_LINES,
+  parseDelimited,
+} from "./filePreviewHelpers";
 import styles from "./FilesTab.module.css";
-
-const lowlight = createLowlight(common);
-const MAX_HIGHLIGHT_CHARS = 200_000;
-const MAX_HIGHLIGHT_LINES = 4_000;
-
-const EXT_LANG: Record<string, string> = {
-  rs: "rust",
-  ts: "typescript",
-  tsx: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  js: "javascript",
-  jsx: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  py: "python",
-  go: "go",
-  java: "java",
-  kt: "kotlin",
-  kts: "kotlin",
-  c: "c",
-  h: "c",
-  cc: "cpp",
-  cpp: "cpp",
-  hpp: "cpp",
-  cs: "csharp",
-  rb: "ruby",
-  php: "php",
-  swift: "swift",
-  sh: "bash",
-  bash: "bash",
-  zsh: "bash",
-  css: "css",
-  scss: "scss",
-  less: "less",
-  html: "xml",
-  htm: "xml",
-  xml: "xml",
-  svg: "xml",
-  json: "json",
-  yaml: "yaml",
-  yml: "yaml",
-  toml: "ini",
-  ini: "ini",
-  sql: "sql",
-  md: "markdown",
-  markdown: "markdown",
-  mdx: "markdown",
-  dockerfile: "dockerfile",
-  makefile: "makefile",
-  diff: "diff",
-  patch: "diff",
-};
-
-interface HastText {
-  type: "text";
-  value: string;
-}
-
-interface HastElement {
-  type: "element";
-  properties?: { className?: string[] };
-  children?: HastNode[];
-}
-
-type HastNode = HastText | HastElement | { type: string };
-
-function fileExt(path: string): string {
-  const base = path.split("/").pop()?.toLowerCase() ?? "";
-  if (base === "makefile" || base === "dockerfile") return base;
-  const dot = base.lastIndexOf(".");
-  return dot >= 0 ? base.slice(dot + 1) : "";
-}
-
-function fileName(path: string): string {
-  return path.split("/").pop() || "download";
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  try {
-    const binary = atob(b64);
-    const buf = new ArrayBuffer(binary.length);
-    const bytes = new Uint8Array(buf);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return new Uint8Array(new ArrayBuffer(0));
-  }
-}
-
-function parseDelimited(text: string, sep: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"' && text[i + 1] === '"') {
-        cell += '"';
-        i += 1;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        cell += ch;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === sep) {
-      row.push(cell);
-      cell = "";
-    } else if (ch === "\n") {
-      row.push(cell);
-      if (row.some((c) => c.length > 0)) rows.push(row);
-      row = [];
-      cell = "";
-      if (rows.length >= 200) break;
-    } else if (ch !== "\r") {
-      cell += ch;
-    }
-  }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
-    rows.push(row);
-  }
-  return rows;
-}
-
-function renderHast(nodes: HastNode[] | undefined, prefix: string): ReactNode[] {
-  if (!nodes || nodes.length === 0) return [];
-  return nodes.map((node, i) => {
-    if (node.type === "text" && "value" in node) {
-      return (node as HastText).value;
-    }
-    if (node.type === "element" && "children" in node) {
-      const el = node as HastElement;
-      const cls = el.properties?.className?.join(" ");
-      return (
-        <span key={`${prefix}-${i}`} className={cls}>
-          {renderHast(el.children, `${prefix}-${i}`)}
-        </span>
-      );
-    }
-    return null;
-  });
-}
-
-function highlightLine(line: string, lang: string | null): ReactNode {
-  if (!lang || !line || line.length > 4000) return line || " ";
-  try {
-    const tree = lowlight.highlight(lang, line);
-    return renderHast(tree.children as HastNode[], "h");
-  } catch {
-    return line || " ";
-  }
-}
 
 export function FilePreviewPane(props: {
   sessionId: string;
@@ -226,21 +72,49 @@ export function FilePreviewPane(props: {
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
 
+  const onBackRef = useRef(props.onBack);
+  onBackRef.current = props.onBack;
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+  }, []);
+
+  useEffect(() => {
+    return registerBackHandler(() => {
+      if (searchOpen) {
+        closeSearch();
+        return true;
+      }
+      if (fullscreen) {
+        setFullscreen(false);
+        return true;
+      }
+      onBackRef.current();
+      return true;
+    });
+  }, [fullscreen, searchOpen, closeSearch]);
+
   useEffect(() => {
     if (!fullscreen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !searchOpen) setFullscreen(false);
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey && !e.altKey) {
+        if (file.binary || document.querySelector('[role="dialog"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setViewMode("source");
+        setSearchOpen(true);
+        return;
+      }
+      if (e.key === "Escape" && !e.defaultPrevented && !isNativeImeEvent(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (searchOpen) closeSearch();
+        else setFullscreen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
-    const offBack = registerBackHandler(() => {
-      setFullscreen(false);
-      return true;
-    });
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      offBack();
-    };
-  }, [fullscreen, searchOpen]);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullscreen, searchOpen, file.binary, closeSearch]);
 
   useEffect(() => {
     if (!isPdf || !file.data_base64) {
@@ -350,20 +224,14 @@ export function FilePreviewPane(props: {
   const canDownload = !file.binary || Boolean(file.data_base64);
   const handleDownload = () => {
     if (!canDownload) return;
-    const blob =
-      file.binary && file.data_base64
-        ? new Blob([base64ToBytes(file.data_base64)], {
-            type: file.mime_type ?? "application/octet-stream",
-          })
-        : new Blob([displayedSource], { type: file.mime_type ?? "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileName(file.path);
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    void downloadFile({
+      fileName: fileName(file.path),
+      mimeType:
+        file.mime_type ?? (file.binary ? "application/octet-stream" : "text/plain;charset=utf-8"),
+      ...(file.binary && file.data_base64
+        ? { base64: file.data_base64 }
+        : { text: displayedSource }),
+    });
   };
 
   const endLine = targetLine ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
@@ -373,7 +241,10 @@ export function FilePreviewPane(props: {
   );
 
   return (
-    <div className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}>
+    <div
+      className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
+      data-fullscreen-overlay={fullscreen || undefined}
+    >
       <div className={styles.previewHead}>
         <IconButton
           title={fullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"}
@@ -395,7 +266,11 @@ export function FilePreviewPane(props: {
         {hasRichPreview ? (
           <Button
             size="xs"
-            onClick={() => setViewMode((m) => (m === "preview" ? "source" : "preview"))}
+            onClick={() => {
+              const next = viewMode === "preview" ? "source" : "preview";
+              setViewMode(next);
+              if (next === "preview") closeSearch();
+            }}
           >
             {viewMode === "preview" ? "源码" : "预览"}
           </Button>
@@ -440,6 +315,7 @@ export function FilePreviewPane(props: {
                 label="刷新"
                 onClick={() => {
                   closeMore();
+                  imageCacheRef.current.clear();
                   props.onRefresh();
                 }}
               />
@@ -485,7 +361,17 @@ export function FilePreviewPane(props: {
         />
       ) : null}
 
-      {isPdf && pdfUrl ? (
+      {isPdf && Boolean(file.data_base64) && capabilities().platform === "android" ? (
+        <div className={styles.imageStage}>
+          <span className={styles.imageMeta}>
+            PDF · {formatBytes(file.size)}（Android 暂不支持内嵌预览）
+          </span>
+          <Button size="sm" variant="primary" onClick={handleDownload}>
+            <Icon name="download" size={14} />
+            保存到手机「下载」
+          </Button>
+        </div>
+      ) : isPdf && pdfUrl ? (
         <iframe title={file.path} src={pdfUrl} className={styles.docFrame} />
       ) : isImage && imgSrc ? (
         <div className={styles.imageStage}>

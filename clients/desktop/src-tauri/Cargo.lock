@@ -2348,6 +2348,7 @@ dependencies = [
 name = "mesh-desktop"
 version = "0.5.22"
 dependencies = [
+ "base64 0.22.1",
  "mesh-connector",
  "mesh-protocol",
  "mesh-updater",

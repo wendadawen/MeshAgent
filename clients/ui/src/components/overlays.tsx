@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconName } from "./Icon";
+import { isNativeImeEvent } from "./keys";
 import styles from "./overlays.module.css";
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
@@ -122,7 +123,10 @@ export function Dialog(props: {
   const { onClose } = props;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -196,14 +200,17 @@ export function Toasts(props: {
   );
 }
 
-export function Lightbox(props: { src: string; onClose: () => void }) {
-  const { onClose } = props;
+export function Lightbox(props: { src: string; onClose: () => void; onDownload?: () => void }) {
+  const { onClose, onDownload } = props;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
   return (
     <div
@@ -214,9 +221,22 @@ export function Lightbox(props: { src: string; onClose: () => void }) {
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
       <img src={props.src} alt="" />
-      <button type="button" className={styles.lbClose} aria-label="关闭" onClick={onClose}>
-        <Icon name="x" size={18} />
-      </button>
+      <div className={styles.lbActs}>
+        {onDownload ? (
+          <button
+            type="button"
+            className={styles.lbBtn}
+            aria-label="保存图片"
+            title="保存到下载"
+            onClick={onDownload}
+          >
+            <Icon name="download" size={18} />
+          </button>
+        ) : null}
+        <button type="button" className={styles.lbBtn} aria-label="关闭" onClick={onClose}>
+          <Icon name="x" size={18} />
+        </button>
+      </div>
     </div>
   );
 }
