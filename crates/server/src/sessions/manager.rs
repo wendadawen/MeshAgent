@@ -1,7 +1,7 @@
 //! 统一会话引擎：生命周期、排队插话、审批、打断与事件广播。
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -135,6 +135,28 @@ impl SessionManager {
     ) -> Result<Session, SessionError> {
         let live = self.live_for(&params.session_id).await?;
         handoff::switch_agent(&self.engine, &live, params).await
+    }
+
+    /// 只解析当前会话自己的归档，防止外部链接通过同名文件或符号链接访问数据目录。
+    pub(crate) async fn handoff_archive(
+        &self,
+        session_id: &str,
+        requested: &Path,
+    ) -> Result<Option<PathBuf>, SessionError> {
+        let root = &self.engine.data_dir;
+        if requested != handoff::archive_path(root, session_id) {
+            return Ok(None);
+        }
+        let file = tokio::fs::canonicalize(requested)
+            .await
+            .map_err(|_| SessionError::NotFound("交接归档不存在".into()))?;
+        let root = tokio::fs::canonicalize(root)
+            .await
+            .map_err(|_| SessionError::NotFound("交接归档不存在".into()))?;
+        if file != handoff::archive_path(&root, session_id) {
+            return Err(SessionError::InvalidInput("交接归档路径无效".into()));
+        }
+        Ok(Some(file))
     }
 
     pub async fn list_sessions(

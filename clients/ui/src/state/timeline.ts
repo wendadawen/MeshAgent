@@ -318,11 +318,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       const hasContext =
         Boolean(ev.handoff_path) || c.entries.some((e) => e.kind === "user" || e.kind === "turn");
       const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
-      const suffix = ev.handoff_path
-        ? "（超长历史已生成 handoff.md）"
-        : hasContext
-          ? "（已完整转接上下文）"
-          : "";
+      const suffix = ev.handoff_path ? "（已归档历史）" : hasContext ? "（待续接对话）" : "";
       const nextHistory =
         env.seq > c.statsSeq
           ? pushContextPoint(c.contextHistory, {

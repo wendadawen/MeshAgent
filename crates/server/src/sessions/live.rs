@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::handoff::PendingHandoff;
 use crate::sessions::pump;
 
 /// 进程内正在托管的会话。
@@ -48,9 +49,9 @@ pub(super) struct LiveState {
     /// 当前常驻子进程的启动时间戳（Unix 毫秒）。
     pub driver_started_at: Option<i64>,
     /// 中途切换 Agent 后尚未注入首轮的上下文交接文本。
-    pub pending_handoff: Option<String>,
+    pub pending_handoff: Option<PendingHandoff>,
     /// 本轮正在随首条消息发送的交接文本：仅在本轮 `TurnFinished { ok: true }` 后结清，失败/打断则回滚。
-    pub in_flight_handoff: Option<String>,
+    pub in_flight_handoff: Option<PendingHandoff>,
     /// 启动/重启后是否已校验过持久化事件流中的未完成交接（避免依赖 `external_id.is_none()` 误跳过）。
     pub handoff_checked: bool,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。

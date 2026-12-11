@@ -1,8 +1,4 @@
-//! 会话中途无损切换 Agent 的上下文交接模块（对标 T3 Code Portable Handoff）。
-//!
-//! - 单条交接消息严守 ≤ 140 KB UTF-8 护栏，杜绝触发 `agy` 等 CLI 的单条消息静默截断；
-//! - 全部用户消息、助手回复、提问与回答优先 100% 原文直传；
-//! - 仅当历次巨型工具 stdout 撑爆预算时自动精简早期工具输出，并将完整原始日志落盘至 `handoff-raw.md` 供按需读取。
+//! 会话切换时从 Hub 事件流生成交接，并保存超过单条预算的历史。
 
 use std::path::PathBuf;
 
@@ -10,12 +6,25 @@ use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::handoff_render::{render_budgeted_transcript, wrap_safe_handoff};
+use crate::sessions::handoff_render::{COMBINED_MAX_BYTES, render_budgeted_transcript};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::records::resolve_provider_model;
 
 const HANDOFF_BATCH_SIZE: u32 = 2000;
-const HANDOFF_MAX_EVENTS: usize = 50_000;
+pub(super) const HANDOFF_ARCHIVE: &str = "handoff-raw.md";
+
+pub(super) fn archive_path(data_dir: &std::path::Path, session_id: &str) -> PathBuf {
+    data_dir
+        .join("sessions")
+        .join(session_id)
+        .join(HANDOFF_ARCHIVE)
+}
+
+pub(super) struct PendingHandoff {
+    inline: String,
+    pub archive_path: Option<String>,
+    dialogue_preserved: bool,
+}
 
 /// 会话中途切换 Agent 的入参。
 pub struct SwitchAgentParams {
@@ -37,7 +46,7 @@ async fn load_events_since_clear(
     let mut before_seq: Option<u64> = None;
     let mut total = 0usize;
 
-    while total < HANDOFF_MAX_EVENTS {
+    loop {
         let batch = engine
             .store
             .list_session_events_before(session_id, before_seq, HANDOFF_BATCH_SIZE)
@@ -65,32 +74,24 @@ async fn load_events_since_clear(
     Ok(all)
 }
 
-/// 生成待交给新 Agent 的交接上下文（对标 T3 Code：100% 保留对话正文、按单条上限自动精简早期巨型工具输出并归档原文备查）。
 pub(super) async fn build_handoff_context(
     engine: &Engine,
     session_id: &str,
-) -> Result<Option<(String, Option<String>)>, SessionError> {
+) -> Result<Option<PendingHandoff>, SessionError> {
     let events = load_events_since_clear(engine, session_id).await?;
     let rendered = render_budgeted_transcript(&events);
     if rendered.inline.trim().is_empty() {
         return Ok(None);
     }
-    let archive_note = if let Some(raw) = rendered.full_raw {
-        match write_raw_archive(engine, session_id, &raw).await {
-            Ok(path) => format!(
-                "\n（说明：所有轮次的对话正文均已完整保留在下方；早期较长的原始工具输出已精简，完整工具日志归档于 `{}`，仅在需要核查旧日志细节时再读取。）",
-                path.display()
-            ),
-            Err(_) => String::new(),
-        }
-    } else {
-        String::new()
+    let archive_path = match rendered.full_raw {
+        Some(raw) => Some(write_raw_archive(engine, session_id, &raw).await?),
+        None => None,
     };
-    let prompt = format!(
-        "[会话交接上下文]\n以下为本会话此前与另一位 Agent 的对话与工具记录，请无损延续上下文并直接回应末尾的 [用户最新消息]，不要重复自我介绍或重做已完成的工作：{archive_note}\n\n{}\n[交接上下文结束]",
-        rendered.inline
-    );
-    Ok(Some((prompt, None)))
+    Ok(Some(PendingHandoff {
+        inline: rendered.inline,
+        archive_path,
+        dialogue_preserved: rendered.dialogue_preserved,
+    }))
 }
 
 /// 判断首轮完整交接报错是否疑似超出目标模型上下文窗口上限。
@@ -116,7 +117,7 @@ pub(super) fn is_context_overflow_error(detail: &str) -> bool {
 pub(super) async fn recover_pending_handoff(
     engine: &Engine,
     session_id: &str,
-) -> Result<Option<String>, SessionError> {
+) -> Result<Option<PendingHandoff>, SessionError> {
     let telemetry = engine
         .store
         .list_session_telemetry_events(session_id)
@@ -131,16 +132,52 @@ pub(super) async fn recover_pending_handoff(
         )
     });
     if last_marker.is_some_and(|e| matches!(e.event, Event::AgentSwitched { .. })) {
-        return Ok(build_handoff_context(engine, session_id)
-            .await?
-            .map(|(prompt, _)| prompt));
+        return build_handoff_context(engine, session_id).await;
     }
     Ok(None)
 }
 
-/// 把交接上下文前置到用户本轮输入前（仅发给底层驱动，不污染前端用户消息气泡；严格保底最新消息不被 CLI 单条上限截断）。
-pub(super) fn wrap_with_handoff(handoff: &str, user_text: &str) -> String {
-    wrap_safe_handoff(handoff, user_text)
+/// 先保留最新输入和归档入口，再分配剩余的单条消息预算。
+pub(super) async fn wrap_with_handoff(
+    engine: &Engine,
+    session: &Session,
+    handoff: &PendingHandoff,
+    user_text: &str,
+) -> Result<String, SessionError> {
+    let note = match &handoff.archive_path {
+        Some(path) if handoff.dialogue_preserved => {
+            format!("工具记录已节选，完整原文在 `{path}`。")
+        }
+        Some(path) => format!(
+            "下方包含用户要求及部分对话。继续执行旧任务前，先从 `{path}` 分段读取相关要求和进展。"
+        ),
+        None => String::new(),
+    };
+    let prompt = handoff_message(&note, &handoff.inline, user_text);
+    if prompt.len() <= COMBINED_MAX_BYTES {
+        return Ok(prompt);
+    }
+    let path = match &handoff.archive_path {
+        Some(path) => path.clone(),
+        None => write_raw_archive(engine, &session.id, &handoff.inline).await?,
+    };
+    let prompt = handoff_message(
+        &format!("交接原文在 `{path}`。请先分段读取与最新请求相关的历史。"),
+        "",
+        user_text,
+    );
+    if session.provider == ProviderKind::Agy && prompt.len() > COMBINED_MAX_BYTES {
+        return Err(SessionError::InvalidInput(
+            "交接首轮消息超过 Antigravity 的单条安全上限，请将长文保存到项目文件后发送路径".into(),
+        ));
+    }
+    Ok(prompt)
+}
+
+fn handoff_message(note: &str, inline: &str, user_text: &str) -> String {
+    format!(
+        "[会话交接上下文]\n以下是此前对话。回应末尾的最新请求，接续未完成的工作。{note}\n\n{inline}\n[交接上下文结束]\n\n[用户最新消息]\n{user_text}"
+    )
 }
 
 /// 执行会话中途切换 Agent（仅空闲或出错态允许）。
@@ -185,17 +222,16 @@ pub(super) async fn switch_agent(
 
     // 先生成交接上下文再停旧驱动，避免交接失败时残留未广播的 process_alive=true 假状态。
     let handoff = build_handoff_context(engine, &prev.id).await?;
-    let (pending_prompt, handoff_path) = match handoff {
-        Some((prompt, path)) => (Some(prompt), path),
-        None => (None, None),
-    };
+    let handoff_path = handoff
+        .as_ref()
+        .and_then(|handoff| handoff.archive_path.clone());
 
     // 停掉旧常驻驱动，准备切到新厂商
     let _ = live.force_stop().await;
 
     let updated = {
         let mut state = live.inner.lock().await;
-        state.pending_handoff = pending_prompt;
+        state.pending_handoff = handoff;
         state.pending_questions.clear();
         state.in_flight_handoff = None;
         state.handoff_checked = true;
@@ -234,23 +270,29 @@ async fn write_raw_archive(
     engine: &Engine,
     session_id: &str,
     raw_transcript: &str,
-) -> Result<PathBuf, SessionError> {
+) -> Result<String, SessionError> {
     let dir = engine.data_dir.join("sessions").join(session_id);
-    let path = dir.join("handoff-raw.md");
-    let tmp = dir.join("handoff-raw.md.tmp");
+    let path = archive_path(&engine.data_dir, session_id);
+    let tmp = dir.join(format!(".handoff-{}.tmp", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|err| SessionError::Storage(format!("创建交接目录失败: {err}")))?;
-    tokio::fs::write(&tmp, raw_transcript.as_bytes())
-        .await
-        .map_err(|err| SessionError::Storage(format!("写入临时 handoff-raw.md 失败: {err}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+    let result = async {
+        use tokio::io::AsyncWriteExt as _;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp).await?;
+        file.write_all(raw_transcript.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, &path).await
     }
-    tokio::fs::rename(&tmp, &path)
-        .await
-        .map_err(|err| SessionError::Storage(format!("保存 handoff-raw.md 失败: {err}")))?;
-    Ok(path)
+    .await;
+    if let Err(err) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(SessionError::Storage(format!("保存交接归档失败: {err}")));
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
