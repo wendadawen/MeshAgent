@@ -42,6 +42,12 @@ pub trait Store: Send + Sync {
 
     /// 会话增删改查（支持按关键词搜索与归档筛选）。
     async fn save_session(&self, session: &Session) -> Result<(), StoreError>;
+    /// 原子写入会话快照和对应事件，避免重启时看到缺半的切换状态。
+    async fn save_session_events(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
     async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError>;
     async fn list_sessions(
         &self,

@@ -11,6 +11,8 @@ fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: b
         fast: false,
         thinking: false,
         context_tier: Some("256k".to_owned()),
+        agent_profiles: None,
+        handoff_after_seq: None,
         cwd: Some(cwd.to_owned()),
         permission: PermissionMode::Ask,
         status: SessionStatus::Idle,
@@ -141,6 +143,25 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
     let turns = store.list_turn_events_since(0).await?;
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].seq, turn.seq);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_snapshot_rolls_back_when_a_transition_event_cannot_be_saved()
+-> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    let mut session = sample_session("s1", "原会话", "/tmp", 10, false);
+    store.save_session(&session).await?;
+    session.title = "切换后的会话".into();
+    let result = store
+        .save_session_events(&session, vec![Event::SessionCleared, Event::BgTasksChanged])
+        .await;
+    assert!(result.is_err());
+    assert_eq!(store.latest_seq().await?, 0);
+    assert_eq!(
+        store.get_session("s1").await?.map(|session| session.title),
+        Some("原会话".into())
+    );
     Ok(())
 }
 

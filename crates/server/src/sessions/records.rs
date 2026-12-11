@@ -88,6 +88,8 @@ impl SessionManager {
             fast,
             thinking,
             context_tier,
+            agent_profiles: None,
+            handoff_after_seq: None,
             cwd,
             permission: params.permission.unwrap_or_default(),
             status: SessionStatus::Idle,

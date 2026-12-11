@@ -32,13 +32,21 @@ enum ToolBudget {
     },
 }
 
-/// 首先缩减工具日志，优先保留用户要求与对话正文。
-pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHandoff {
+fn since_clear(events: &[EventEnvelope]) -> &[EventEnvelope] {
     let start = events
         .iter()
         .rposition(|e| matches!(e.event, Event::SessionCleared))
         .map_or(0, |idx| idx + 1);
-    let turns = split_turns(&events[start..]);
+    &events[start..]
+}
+
+pub(super) fn render_full_transcript(events: &[EventEnvelope]) -> String {
+    render_turns(&split_turns(since_clear(events)), ToolBudget::Full)
+}
+
+/// 首先缩减工具日志，优先保留用户要求与对话正文。
+pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHandoff {
+    let turns = split_turns(since_clear(events));
     if turns.is_empty() {
         return RenderedHandoff {
             inline: String::new(),

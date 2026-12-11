@@ -2,11 +2,15 @@
 
 use std::path::PathBuf;
 
-use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session, SessionStatus};
+use mesh_protocol::{
+    AgentProfile, ContextResetKind, Event, EventEnvelope, ProviderKind, Session, SessionStatus,
+};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::handoff_render::{COMBINED_MAX_BYTES, render_budgeted_transcript};
+use crate::sessions::handoff_render::{
+    COMBINED_MAX_BYTES, render_budgeted_transcript, render_full_transcript,
+};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::records::resolve_provider_model;
 
@@ -41,6 +45,7 @@ pub struct SwitchAgentParams {
 async fn load_events_since_clear(
     engine: &Engine,
     session_id: &str,
+    after_seq: u64,
 ) -> Result<Vec<EventEnvelope>, SessionError> {
     let mut batches: Vec<Vec<EventEnvelope>> = Vec::new();
     let mut before_seq: Option<u64> = None;
@@ -58,8 +63,34 @@ async fn load_events_since_clear(
         let reached_clear = batch
             .iter()
             .any(|e| matches!(e.event, Event::SessionCleared));
-        let done = batch.len() < HANDOFF_BATCH_SIZE as usize || reached_clear;
         before_seq = batch.first().map(|e| e.seq);
+        let done = batch.len() < HANDOFF_BATCH_SIZE as usize
+            || reached_clear
+            || before_seq.is_some_and(|seq| seq <= after_seq);
+        let batch: Vec<_> = batch
+            .into_iter()
+            .filter(|env| env.seq > after_seq)
+            .filter_map(|mut env| {
+                match &mut env.event {
+                    Event::UserMessage { images, .. } => {
+                        // 历史图片仍在原会话，交接渲染只需要文件名。
+                        for image in images {
+                            image.data_base64 = String::new();
+                        }
+                    }
+                    Event::SessionCleared
+                    | Event::TextDelta { .. }
+                    | Event::ToolStarted { .. }
+                    | Event::ToolFinished { .. }
+                    | Event::ApprovalResolved { .. }
+                    | Event::QuestionRequested { .. }
+                    | Event::QuestionResolved { .. }
+                    | Event::TurnFinished { .. } => {}
+                    _ => return None,
+                }
+                Some(env)
+            })
+            .collect();
         total = total.saturating_add(batch.len());
         batches.push(batch);
         if done {
@@ -77,14 +108,15 @@ async fn load_events_since_clear(
 pub(super) async fn build_handoff_context(
     engine: &Engine,
     session_id: &str,
+    after_seq: u64,
 ) -> Result<Option<PendingHandoff>, SessionError> {
-    let events = load_events_since_clear(engine, session_id).await?;
+    let events = load_events_since_clear(engine, session_id, after_seq).await?;
     let rendered = render_budgeted_transcript(&events);
     if rendered.inline.trim().is_empty() {
         return Ok(None);
     }
     let archive_path = match rendered.full_raw {
-        Some(raw) => Some(write_raw_archive(engine, session_id, &raw).await?),
+        Some(raw) => Some(save_archive(engine, session_id, after_seq, &raw).await?),
         None => None,
     };
     Ok(Some(PendingHandoff {
@@ -113,30 +145,6 @@ pub(super) fn is_context_overflow_error(detail: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-/// 检查持久化遥测事件流：若最近一次 `AgentSwitched` 之后尚未有成功完成的轮次，则重建交接上下文。
-pub(super) async fn recover_pending_handoff(
-    engine: &Engine,
-    session_id: &str,
-) -> Result<Option<PendingHandoff>, SessionError> {
-    let telemetry = engine
-        .store
-        .list_session_telemetry_events(session_id)
-        .await
-        .map_err(engine::map_store)?;
-    let last_marker = telemetry.iter().rev().find(|e| {
-        matches!(
-            e.event,
-            Event::AgentSwitched { .. }
-                | Event::TurnFinished { ok: true, .. }
-                | Event::SessionCleared
-        )
-    });
-    if last_marker.is_some_and(|e| matches!(e.event, Event::AgentSwitched { .. })) {
-        return build_handoff_context(engine, session_id).await;
-    }
-    Ok(None)
-}
-
 /// 先保留最新输入和归档入口，再分配剩余的单条消息预算。
 pub(super) async fn wrap_with_handoff(
     engine: &Engine,
@@ -159,7 +167,15 @@ pub(super) async fn wrap_with_handoff(
     }
     let path = match &handoff.archive_path {
         Some(path) => path.clone(),
-        None => write_raw_archive(engine, &session.id, &handoff.inline).await?,
+        None => {
+            save_archive(
+                engine,
+                &session.id,
+                session.handoff_after_seq.unwrap_or_default(),
+                &handoff.inline,
+            )
+            .await?
+        }
     };
     let prompt = handoff_message(
         &format!("交接原文在 `{path}`。请先分段读取与最新请求相关的历史。"),
@@ -198,18 +214,28 @@ pub(super) async fn switch_agent(
         state.session.clone()
     };
 
+    let mut profiles = prev.agent_profiles.clone().unwrap_or_default();
+    let saved = profiles
+        .iter()
+        .find(|profile| profile.provider == params.provider);
+    let default_profile = saved.filter(|_| params.model.is_none());
     let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
         &engine.providers,
         params.provider,
-        params.model,
-        params.effort,
-        params.fast,
-        params.thinking,
-        params.context_tier,
+        params
+            .model
+            .or_else(|| default_profile.map(|profile| profile.model.clone())),
+        params
+            .effort
+            .or_else(|| default_profile.and_then(|profile| profile.effort.clone())),
+        default_profile.map_or(params.fast, |profile| profile.fast),
+        default_profile.map_or(params.thinking, |profile| profile.thinking),
+        params
+            .context_tier
+            .or_else(|| default_profile.and_then(|profile| profile.context_tier.clone())),
     )
     .await?;
 
-    // 幂等保护：目标厂商与模型参数与当前一致时直接返回，防止连点重复杀进程与刷屏注记。
     if prev.provider == params.provider
         && prev.model == model
         && prev.effort == effort
@@ -220,50 +246,143 @@ pub(super) async fn switch_agent(
         return Ok(prev);
     }
 
-    // 先生成交接上下文再停旧驱动，避免交接失败时残留未广播的 process_alive=true 假状态。
-    let handoff = build_handoff_context(engine, &prev.id).await?;
+    let target_thread = saved
+        .filter(|profile| profile.provider != prev.provider && profile.through_seq != 0)
+        .and_then(|profile| {
+            profile
+                .external_id
+                .clone()
+                .map(|id| (id, profile.through_seq))
+        });
+    let after_seq = target_thread.as_ref().map_or(0, |(_, seq)| *seq);
+    let handoff = build_handoff_context(engine, &prev.id, after_seq).await?;
     let handoff_path = handoff
         .as_ref()
         .and_then(|handoff| handoff.archive_path.clone());
+    let checkpoint = checkpoint_for(engine, &prev, &profiles).await?;
+    profiles.retain(|profile| profile.provider != prev.provider);
+    profiles.push(checkpoint);
+    let resumed = target_thread.is_some();
 
-    // 停掉旧常驻驱动，准备切到新厂商
+    let mut updated = prev.clone();
+    updated.provider = params.provider;
+    updated.model = model.clone();
+    updated.effort = effort;
+    updated.fast = fast;
+    updated.thinking = thinking;
+    updated.context_tier = context_tier;
+    updated.external_id = target_thread.map(|(id, _)| id);
+    updated.agent_profiles = Some(profiles);
+    updated.handoff_after_seq = handoff.as_ref().map(|_| after_seq);
+    updated.context_used = None;
+    updated.context_limit = 0;
+    updated.status = SessionStatus::Idle;
+    updated.process_alive = false;
+    updated.updated_at = now_ms();
+
+    // 旧驱动停下后仍可按原 ID 续聊，切换结果和注记在同一事务里落盘。
     let _ = live.force_stop().await;
-
-    let updated = {
+    let _publish = engine.publish_lock.lock().await;
+    let events = engine
+        .store
+        .save_session_events(
+            &updated,
+            vec![
+                Event::SessionUpdated {
+                    session: Box::new(updated.clone()),
+                },
+                Event::AgentSwitched {
+                    from_provider: prev.provider,
+                    to_provider: params.provider,
+                    to_model: model,
+                    handoff_path,
+                    resumed: Some(resumed),
+                },
+            ],
+        )
+        .await
+        .map_err(engine::map_store)?;
+    {
         let mut state = live.inner.lock().await;
         state.pending_handoff = handoff;
         state.pending_questions.clear();
         state.in_flight_handoff = None;
-        state.handoff_checked = true;
-        state.session.provider = params.provider;
-        state.session.model = model.clone();
-        state.session.effort = effort;
-        state.session.fast = fast;
-        state.session.thinking = thinking;
-        state.session.context_tier = context_tier;
-        state.session.external_id = None;
-        state.session.context_used = None;
-        state.session.context_limit = 0;
-        state.session.status = SessionStatus::Idle;
-        state.session.process_alive = false;
-        state.session.updated_at = now_ms();
-        state.session.clone()
-    };
-
-    engine::persist(engine, &updated).await?;
-    engine::publish_session(engine, &updated).await?;
-    engine::publish(
-        engine,
-        Some(&updated.id),
-        Event::AgentSwitched {
-            from_provider: prev.provider,
-            to_provider: params.provider,
-            to_model: model,
-            handoff_path,
-        },
-    )
-    .await?;
+        state.session = updated.clone();
+    }
+    for envelope in events {
+        let _ = engine.events.send(envelope);
+    }
     Ok(updated)
+}
+
+async fn checkpoint_for(
+    engine: &Engine,
+    session: &Session,
+    profiles: &[AgentProfile],
+) -> Result<AgentProfile, SessionError> {
+    let mut through_seq = 0;
+    if let Some(external_id) = session.external_id.as_deref() {
+        through_seq = if let Some(after_seq) = session.handoff_after_seq {
+            after_seq
+        } else {
+            let inherited = profiles
+                .iter()
+                .find(|profile| {
+                    profile.provider == session.provider
+                        && profile.external_id.as_deref() == Some(external_id)
+                })
+                .map_or(0, |profile| profile.through_seq);
+            let telemetry = engine
+                .store
+                .list_session_telemetry_events(&session.id)
+                .await
+                .map_err(engine::map_store)?;
+            telemetry
+                .iter()
+                .rev()
+                .take_while(|env| {
+                    !matches!(
+                        env.event,
+                        Event::SessionCleared
+                            | Event::AgentSwitched { .. }
+                            | Event::ContextUpdated {
+                                reset: Some(ContextResetKind::Switch),
+                                ..
+                            }
+                    )
+                })
+                .find(|env| {
+                    matches!(&env.event,
+                    Event::TurnFinished { ok, external_id: id, .. }
+                    if *ok || id.as_deref() == Some(external_id))
+                })
+                .map_or(inherited, |env| env.seq)
+        };
+    }
+    Ok(AgentProfile {
+        provider: session.provider,
+        model: session.model.clone(),
+        effort: session.effort.clone(),
+        fast: session.fast,
+        thinking: session.thinking,
+        context_tier: session.context_tier.clone(),
+        external_id: session.external_id.clone(),
+        through_seq,
+    })
+}
+
+async fn save_archive(
+    engine: &Engine,
+    session_id: &str,
+    after_seq: u64,
+    raw: &str,
+) -> Result<String, SessionError> {
+    if after_seq == 0 {
+        return write_raw_archive(engine, session_id, raw).await;
+    }
+    let events = load_events_since_clear(engine, session_id, 0).await?;
+    let full = render_full_transcript(&events);
+    write_raw_archive(engine, session_id, &full).await
 }
 
 async fn write_raw_archive(

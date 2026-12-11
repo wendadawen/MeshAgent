@@ -125,7 +125,11 @@ const EntryView = memo(function EntryView(props: {
 function NoteRow(props: { sessionId: string; text: string; switched?: SwitchNoteMeta }) {
   const models = useModels(props.switched?.provider);
   const archive = props.switched?.handoffPath;
-  const suffix = !archive && props.switched?.hasContext ? "（待续接对话）" : "";
+  const suffix = props.switched?.resumed
+    ? "（待恢复原线程）"
+    : !archive && props.switched?.hasContext
+      ? "（待续接对话）"
+      : "";
   const label = props.switched
     ? `已切换至 ${VENDOR_NAME[props.switched.provider]} · ${modelLabel(models, props.switched.model, null, false)}${suffix}`
     : props.text;

@@ -164,6 +164,7 @@ export interface SwitchNoteMeta {
   model: string;
   handoffPath: string | null;
   hasContext: boolean;
+  resumed: boolean;
 }
 
 export type Entry =

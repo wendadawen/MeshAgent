@@ -1,159 +1,143 @@
-// 模型弹层：当前 Agent 可用的模型、推理强度、Thinking 与 Fast 开关；底部支持空闲时跨 Agent 切换。
+// 会话模型选择。跨 Agent 切换先选好目标配置，确认后一次提交。
 
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Segmented, Switch } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { MenuSep, MenuTitle, Popover } from "../../components/overlays";
-import { compact, setModel, switchSessionAgent } from "../../state/actions";
-import { formatContextTier, modelParams, tokens, VENDOR_NAME } from "../../state/format";
+import { setModel, switchSessionAgent } from "../../state/actions";
+import { formatContextTier, modelParams, VENDOR_NAME } from "../../state/format";
 import { filterVisibleModels, useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, ProviderKind, Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
-const LARGE_HANDOFF_TOKENS = 160_000;
 const MODEL_SEARCH_THRESHOLD = 8;
 
-export function ModelMenu(props: { session: Session; busy: boolean }) {
-  const { session } = props;
+type Selection = Pick<Session, "model" | "effort" | "fast" | "thinking" | "context_tier">;
+type AgentSelection = Selection & { provider: ProviderKind };
+
+function selectModel(model: ModelInfo, prior?: Selection): Selection {
+  const tier = prior?.context_tier;
+  return {
+    model: model.id,
+    effort:
+      prior?.effort && model.efforts.includes(prior.effort) ? prior.effort : model.default_effort,
+    fast: model.supports_fast && (prior?.fast ?? false),
+    thinking: model.supports_thinking && (prior?.thinking ?? model.default_thinking),
+    context_tier:
+      tier && model.context_tiers?.includes(tier) ? tier : (model.default_context_tier ?? null),
+  };
+}
+
+export function ModelMenu({ session, busy }: { session: Session; busy: boolean }) {
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
-  const models = useVisibleModels(session.provider, session.model);
-  const current = models.find((m) => m.id === session.model) ?? null;
-  const [switching, setSwitching] = useState(false);
-  const [busyTarget, setBusyTarget] = useState<ProviderKind | null>(null);
-  const [confirmTarget, setConfirmTarget] = useState<ProviderKind | null>(null);
+  const [selectingAgent, setSelectingAgent] = useState(false);
+  const [draft, setDraft] = useState<AgentSelection | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [query, setQuery] = useState("");
+  const choice = draft ?? session;
+  const models = useVisibleModels(choice.provider, choice.model);
+  const current = models.find((model) => model.id === choice.model);
+  const tiers = current?.context_tiers ?? [];
 
   useEffect(() => {
+    setSelectingAgent(false);
+    setDraft(null);
     setQuery("");
-  }, [session.provider, switching]);
+  }, [session.id, session.provider]);
 
   const showSearch = models.length >= MODEL_SEARCH_THRESHOLD;
   const filteredModels = useMemo(() => {
-    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (!showSearch || tokens.length === 0) return models;
-    return models.filter((m) => {
-      const hay = `${m.label} ${m.id}`.toLowerCase();
-      return tokens.every((tok) => hay.includes(tok));
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!showSearch || terms.length === 0) return models;
+    return models.filter((model) => {
+      const label = `${model.label} ${model.id}`.toLowerCase();
+      return terms.every((term) => label.includes(term));
     });
   }, [models, query, showSearch]);
 
-  const pick = (m: ModelInfo) => {
-    const effort =
-      m.efforts.length === 0
-        ? null
-        : session.effort && m.efforts.includes(session.effort)
-          ? session.effort
-          : m.default_effort;
-    const thinking = m.supports_thinking
-      ? current?.supports_thinking
-        ? session.thinking
-        : m.default_thinking
-      : false;
-    const tiers = m.context_tiers ?? [];
-    const contextTier =
-      tiers.length === 0
-        ? null
-        : session.context_tier && tiers.includes(session.context_tier)
-          ? session.context_tier
-          : (m.default_context_tier ?? null);
-    void setModel(m.id, effort, session.fast && m.supports_fast, thinking, contextTier);
+  const update = (change: Partial<Selection>) => {
+    if (submitting) return;
+    if (draft) {
+      setDraft({ ...draft, ...change });
+    } else {
+      const next = { ...session, ...change };
+      void setModel(next.model, next.effort, next.fast, next.thinking, next.context_tier);
+    }
   };
 
-  const executeSwitch = async (provider: ProviderKind) => {
-    setConfirmTarget(null);
-    setBusyTarget(provider);
+  const chooseAgent = (provider: ProviderKind) => {
+    setQuery("");
+    setSelectingAgent(false);
+    if (provider === session.provider) return;
+    const info = providers.find((entry) => entry.kind === provider);
+    const available = filterVisibleModels(info?.models ?? [], enabledModels[provider]);
+    const saved = session.agent_profiles?.find((profile) => profile.provider === provider);
+    const model =
+      available.find((entry) => entry.id === saved?.model) ??
+      available.find((entry) => entry.id === info?.default_model) ??
+      available[0];
+    setDraft({
+      provider,
+      ...(model
+        ? selectModel(model, model.id === saved?.model ? saved : undefined)
+        : {
+            model: info?.default_model ?? "default",
+            effort: null,
+            fast: false,
+            thinking: false,
+            context_tier: null,
+          }),
+    });
+  };
+
+  const confirm = async () => {
+    if (!draft || busy || submitting) return;
+    setSubmitting(true);
     try {
-      const targetInfo = providers.find((p) => p.kind === provider);
-      const visible = filterVisibleModels(targetInfo?.models ?? [], enabledModels[provider]);
-      const defaultInfo =
-        visible.find((m) => m.id === targetInfo?.default_model) ?? visible[0] ?? null;
-      const defaultModel = defaultInfo?.id ?? targetInfo?.default_model ?? null;
       const ok = await switchSessionAgent({
         sessionId: session.id,
-        provider,
-        model: defaultModel,
-        effort: defaultInfo?.default_effort ?? null,
-        fast: false,
-        thinking: defaultInfo?.default_thinking ?? false,
-        contextTier: defaultInfo?.default_context_tier ?? null,
+        provider: draft.provider,
+        model: draft.model,
+        effort: draft.effort,
+        fast: draft.fast,
+        thinking: draft.thinking,
+        contextTier: draft.context_tier,
       });
-      if (ok) setSwitching(false);
+      if (ok) setDraft(null);
     } finally {
-      setBusyTarget(null);
+      setSubmitting(false);
     }
   };
-
-  const switchTo = (provider: ProviderKind) => {
-    if (busyTarget !== null) return;
-    if (provider === session.provider) {
-      setSwitching(false);
-      setConfirmTarget(null);
-      return;
-    }
-    if ((session.context_used ?? 0) >= LARGE_HANDOFF_TOKENS) {
-      setConfirmTarget(provider);
-      return;
-    }
-    void executeSwitch(provider);
-  };
-
-  const availableProviders = providers.filter((p) => p.available);
 
   return (
     <Popover placement="above-start" className={styles.mpop}>
-      <MenuTitle>{VENDOR_NAME[session.provider]}</MenuTitle>
-      {switching ? (
-        confirmTarget ? (
-          <div className={styles.mwarn}>
-            <div className={styles.mwarnText}>
-              当前上下文约 {tokens(session.context_used ?? 0)}，完整转接给{" "}
-              {VENDOR_NAME[confirmTarget]} 可能超出其上限。
-            </div>
-            <div className={styles.mwarnActions}>
-              <Button
-                size="xs"
-                onClick={() => {
-                  setConfirmTarget(null);
-                  setSwitching(false);
-                  void compact();
-                }}
+      <MenuTitle>{selectingAgent ? "选择 Agent" : VENDOR_NAME[choice.provider]}</MenuTitle>
+      {selectingAgent ? (
+        <div className={styles.mlist}>
+          {providers
+            .filter((provider) => provider.available)
+            .map((provider) => (
+              <button
+                key={provider.kind}
+                type="button"
+                className={styles.mrow}
+                disabled={
+                  busy ||
+                  (provider.models.length > 0 &&
+                    filterVisibleModels(provider.models, enabledModels[provider.kind]).length === 0)
+                }
+                onClick={() => chooseAgent(provider.kind)}
               >
-                先压缩
-              </Button>
-              <Button size="xs" variant="primary" onClick={() => void executeSwitch(confirmTarget)}>
-                仍完整转接
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <div className={styles.mlist}>
-            {availableProviders.map((p) => {
-              const active = p.kind === session.provider;
-              const pending = busyTarget === p.kind;
-              return (
-                <button
-                  key={p.kind}
-                  type="button"
-                  className={styles.mrow}
-                  disabled={busyTarget !== null}
-                  onClick={() => switchTo(p.kind)}
-                >
-                  <span className={styles.mname}>{VENDOR_NAME[p.kind]}</span>
-                  <span className={styles.mcheck}>
-                    {pending ? (
-                      <Icon name="spin" size={14} spin />
-                    ) : active ? (
-                      <Icon name="check" size={14} />
-                    ) : null}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )
+                <span className={styles.mname}>{VENDOR_NAME[provider.kind]}</span>
+                <span className={styles.mcheck}>
+                  {provider.kind === session.provider ? <Icon name="check" size={14} /> : null}
+                </span>
+              </button>
+            ))}
+        </div>
       ) : (
         <>
           {showSearch ? (
@@ -164,11 +148,11 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
                 value={query}
                 placeholder="搜索模型…"
                 aria-label="搜索模型"
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape" && !isComposing(e) && query) {
-                    e.preventDefault();
-                    e.stopPropagation();
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && !isComposing(event) && query) {
+                    event.preventDefault();
+                    event.stopPropagation();
                     setQuery("");
                   }
                 }}
@@ -185,118 +169,132 @@ export function ModelMenu(props: { session: Session; busy: boolean }) {
               ) : null}
             </div>
           ) : null}
+
           <div className={styles.mlist}>
             {filteredModels.length === 0 ? (
               <div className={styles.mempty}>无匹配模型</div>
             ) : (
-              filteredModels.map((m) => {
-                const tiers = m.context_tiers ?? [];
-                const metaParts = [
-                  tiers.length === 1 ? formatContextTier(tiers[0]) : "",
-                  m.supports_image ? "" : "不收图片",
+              filteredModels.map((model) => {
+                const modelTiers = model.context_tiers ?? [];
+                const meta = [
+                  modelTiers.length === 1 ? formatContextTier(modelTiers[0]) : "",
+                  model.supports_image ? "" : "不收图片",
                 ].filter(Boolean);
                 return (
-                  <button key={m.id} type="button" className={styles.mrow} onClick={() => pick(m)}>
-                    <span className={styles.mname}>{m.label}</span>
-                    <span className={styles.mmeta}>{metaParts.join(" · ")}</span>
+                  <button
+                    key={model.id}
+                    type="button"
+                    className={styles.mrow}
+                    disabled={submitting}
+                    onClick={() =>
+                      update(
+                        selectModel(model, {
+                          ...choice,
+                          thinking: current?.supports_thinking
+                            ? choice.thinking
+                            : model.default_thinking,
+                        }),
+                      )
+                    }
+                  >
+                    <span className={styles.mname}>{model.label}</span>
+                    <span className={styles.mmeta}>{meta.join(" · ")}</span>
                     <span className={styles.mcheck}>
-                      {m.id === session.model ? <Icon name="check" size={14} /> : null}
+                      {model.id === choice.model ? <Icon name="check" size={14} /> : null}
                     </span>
                   </button>
                 );
               })
             )}
           </div>
+
+          {current && tiers.length > 1 ? (
+            <>
+              <MenuSep />
+              <div className={styles.moptCol}>
+                <span>上下文窗口</span>
+                <Segmented
+                  value={choice.context_tier ?? current.default_context_tier ?? ""}
+                  options={tiers.map((tier) => [tier, formatContextTier(tier)] as const)}
+                  onChange={(context_tier) => update({ context_tier })}
+                />
+              </div>
+            </>
+          ) : null}
+          {current && current.efforts.length > 1 ? (
+            <>
+              <MenuSep />
+              <div className={styles.moptCol}>
+                <span>推理强度</span>
+                <Segmented
+                  value={choice.effort ?? current.default_effort ?? ""}
+                  options={current.efforts.map((effort) => [effort, effort] as const)}
+                  onChange={(effort) => update({ effort })}
+                />
+              </div>
+            </>
+          ) : null}
+          {current?.supports_thinking ? (
+            <div className={styles.mopt}>
+              Thinking
+              <Switch
+                on={choice.thinking}
+                label="Thinking"
+                onChange={(thinking) => update({ thinking })}
+              />
+            </div>
+          ) : null}
+          {current?.supports_fast ? (
+            <div className={styles.mopt}>
+              Fast
+              <Switch on={choice.fast} label="Fast" onChange={(fast) => update({ fast })} />
+            </div>
+          ) : null}
         </>
       )}
-      {!switching && current && (current.context_tiers?.length ?? 0) > 1 ? (
-        <>
-          <MenuSep />
-          <div className={styles.moptCol}>
-            <span>上下文窗口</span>
-            <Segmented
-              value={session.context_tier ?? current.default_context_tier ?? ""}
-              options={(current.context_tiers ?? []).map((t) => [t, formatContextTier(t)] as const)}
-              onChange={(t) =>
-                void setModel(session.model, session.effort, session.fast, session.thinking, t)
-              }
-            />
-          </div>
-        </>
-      ) : null}
-      {!switching && current && current.efforts.length > 1 ? (
-        <>
-          <MenuSep />
-          <div className={styles.moptCol}>
-            <span>推理强度</span>
-            <Segmented
-              value={session.effort ?? current.default_effort ?? ""}
-              options={current.efforts.map((e) => [e, e] as const)}
-              onChange={(e) =>
-                void setModel(
-                  session.model,
-                  e,
-                  session.fast,
-                  session.thinking,
-                  session.context_tier,
-                )
-              }
-            />
-          </div>
-        </>
-      ) : null}
-      {!switching && current?.supports_thinking ? (
-        <div className={styles.mopt}>
-          Thinking
-          <Switch
-            on={session.thinking}
-            label="Thinking"
-            onChange={(on) =>
-              void setModel(session.model, session.effort, session.fast, on, session.context_tier)
-            }
-          />
-        </div>
-      ) : null}
-      {!switching && current?.supports_fast ? (
-        <div className={styles.mopt}>
-          Fast
-          <Switch
-            on={session.fast}
-            label="Fast"
-            onChange={(on) =>
-              void setModel(
-                session.model,
-                session.effort,
-                on,
-                session.thinking,
-                session.context_tier,
-              )
-            }
-          />
-        </div>
-      ) : null}
       <div className={styles.mfoot}>
         <span className={styles.mparams}>
           {modelParams(
-            session.model,
-            session.effort,
-            session.fast,
-            session.thinking,
-            session.context_tier,
+            choice.model,
+            choice.effort,
+            choice.fast,
+            choice.thinking,
+            choice.context_tier,
           )}
         </span>
-        {props.busy ? (
+        {draft ? (
+          <>
+            <Button
+              size="xs"
+              disabled={submitting}
+              onClick={() => {
+                setDraft(null);
+                setQuery("");
+                setSelectingAgent(true);
+              }}
+            >
+              返回
+            </Button>
+            <Button
+              size="xs"
+              variant="primary"
+              disabled={busy || submitting}
+              onClick={() => void confirm()}
+            >
+              {submitting ? "切换中…" : "确认切换"}
+            </Button>
+          </>
+        ) : busy ? (
           <span>下一轮生效</span>
         ) : (
           <Button
             size="xs"
-            disabled={busyTarget !== null}
             onClick={() => {
-              setConfirmTarget(null);
-              setSwitching((v) => !v);
+              setQuery("");
+              setSelectingAgent(!selectingAgent);
             }}
           >
-            {busyTarget !== null ? "切换中…" : switching ? "返回选模型" : "切换 Agent"}
+            {selectingAgent ? "返回选模型" : "切换 Agent"}
           </Button>
         )}
       </div>

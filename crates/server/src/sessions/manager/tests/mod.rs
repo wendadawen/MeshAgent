@@ -19,13 +19,19 @@ use crate::sessions::SessionManager;
 use crate::sessions::records::CreateParams;
 use crate::storage::SqliteStore;
 
+type LaunchLog = Arc<Mutex<Vec<(ProviderKind, Option<String>)>>>;
+
 struct FakeDriver {
+    kind: ProviderKind,
+    opens: LaunchLog,
     log: Arc<Mutex<Vec<String>>>,
     interrupts: Arc<AtomicUsize>,
     approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
 }
 
 struct FakeSession {
+    external_id: String,
+    missing_resume: bool,
     tx: mpsc::UnboundedSender<DriverEvent>,
     log: Arc<Mutex<Vec<String>>>,
     interrupts: Arc<AtomicUsize>,
@@ -37,10 +43,13 @@ impl DriverSession for FakeSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
         let text = input.text;
         self.log.lock().await.push(text.clone());
+        let latest = text
+            .rsplit_once("\n[用户最新消息]\n")
+            .map_or(text.as_str(), |(_, latest)| latest);
         let _ = self.tx.send(DriverEvent::ExternalId {
-            external_id: "ext-1".into(),
+            external_id: self.external_id.clone(),
         });
-        if text == "block" {
+        if latest == "block" {
             let _ = self.tx.send(DriverEvent::ApprovalRequested {
                 approval_id: "ap-1".into(),
                 tool_name: "shell".into(),
@@ -49,7 +58,7 @@ impl DriverSession for FakeSession {
             });
             return Ok(());
         }
-        if text.contains("[FAIL]") {
+        if latest.contains("[FAIL]") {
             let _ = self.tx.send(DriverEvent::TurnFinished {
                 ok: false,
                 interrupted: false,
@@ -59,7 +68,7 @@ impl DriverSession for FakeSession {
             return Ok(());
         }
         let _ = self.tx.send(DriverEvent::TextDelta {
-            text: format!("echo:{text}"),
+            text: format!("echo:{latest}"),
         });
         let _ = self.tx.send(DriverEvent::TurnFinished {
             ok: true,
@@ -128,6 +137,15 @@ impl DriverSession for FakeSession {
         Ok(())
     }
 
+    async fn warm_up(&self) -> Result<(), ProviderError> {
+        if self.missing_resume {
+            let _ = self.tx.send(DriverEvent::SessionReset {
+                reason: "测试原生线程已失效".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn stop(&self) -> Result<(), ProviderError> {
         Ok(())
     }
@@ -136,12 +154,12 @@ impl DriverSession for FakeSession {
 #[async_trait]
 impl SessionDriver for FakeDriver {
     fn kind(&self) -> ProviderKind {
-        ProviderKind::Mock
+        self.kind
     }
 
     async fn probe(&self) -> ProviderInfo {
         ProviderInfo {
-            kind: ProviderKind::Mock,
+            kind: self.kind,
             label: "Fake".into(),
             protocol: "Mock".into(),
             available: true,
@@ -165,10 +183,22 @@ impl SessionDriver for FakeDriver {
 
     async fn open(
         &self,
-        _spec: SessionLaunchSpec,
+        spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
+        self.opens
+            .lock()
+            .await
+            .push((self.kind, spec.external_id.clone()));
+        let missing_resume = spec.external_id.as_deref() == Some("missing-thread");
+        let external_id = match spec.external_id {
+            Some(id) if !missing_resume => id,
+            _ if self.kind == ProviderKind::Mock => "ext-1".into(),
+            _ => "ext-2".into(),
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         let session = FakeSession {
+            external_id,
+            missing_resume,
             tx,
             log: Arc::clone(&self.log),
             interrupts: Arc::clone(&self.interrupts),
@@ -180,6 +210,9 @@ impl SessionDriver for FakeDriver {
 
 struct Harness {
     manager: SessionManager,
+    store: Arc<SqliteStore>,
+    providers: Arc<ProviderRegistry>,
+    opens: LaunchLog,
     log: Arc<Mutex<Vec<String>>>,
     interrupts: Arc<AtomicUsize>,
     approvals: Arc<Mutex<Vec<(String, ApprovalDecision)>>>,
@@ -200,18 +233,28 @@ async fn harness() -> Result<Harness, String> {
     let log = Arc::new(Mutex::new(Vec::new()));
     let interrupts = Arc::new(AtomicUsize::new(0));
     let approvals = Arc::new(Mutex::new(Vec::new()));
-    let fake = Arc::new(FakeDriver {
-        log: Arc::clone(&log),
-        interrupts: Arc::clone(&interrupts),
-        approvals: Arc::clone(&approvals),
-    });
-    let store = SqliteStore::open_in_memory()
-        .await
-        .map_err(|err| err.to_string())?;
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(
+        SqliteStore::open_in_memory()
+            .await
+            .map_err(|err| err.to_string())?,
+    );
     let mut registry = ProviderRegistry::new();
-    registry.register(fake);
+    for kind in [ProviderKind::Mock, ProviderKind::Claude] {
+        registry.register(Arc::new(FakeDriver {
+            kind,
+            opens: Arc::clone(&opens),
+            log: Arc::clone(&log),
+            interrupts: Arc::clone(&interrupts),
+            approvals: Arc::clone(&approvals),
+        }));
+    }
+    let providers = Arc::new(registry);
     Ok(Harness {
-        manager: SessionManager::new(Arc::new(store), Arc::new(registry), data_dir.clone()),
+        manager: SessionManager::new(store.clone(), providers.clone(), data_dir.clone()),
+        store,
+        providers,
+        opens,
         log,
         interrupts,
         approvals,
@@ -478,4 +521,5 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
     Ok(())
 }
 
+mod agent_switch;
 mod extra;

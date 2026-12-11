@@ -124,6 +124,9 @@ pub enum Event {
         to_model: String,
         #[serde(default)]
         handoff_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        resumed: Option<bool>,
     },
     /// 上下文窗口占用更新。
     ContextUpdated {

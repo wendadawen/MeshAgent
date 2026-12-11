@@ -52,8 +52,6 @@ pub(super) struct LiveState {
     pub pending_handoff: Option<PendingHandoff>,
     /// 本轮正在随首条消息发送的交接文本：仅在本轮 `TurnFinished { ok: true }` 后结清，失败/打断则回滚。
     pub in_flight_handoff: Option<PendingHandoff>,
-    /// 启动/重启后是否已校验过持久化事件流中的未完成交接（避免依赖 `external_id.is_none()` 误跳过）。
-    pub handoff_checked: bool,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
     pub mcp_dirty: bool,
 }
@@ -114,15 +112,16 @@ impl LiveState {
             self.pending_questions.clear();
         }
         let mut reset_failed_handoff_driver = false;
-        if ok {
-            self.in_flight_handoff = None;
-        } else if let Some(ctx) = self.in_flight_handoff.take() {
-            self.pending_handoff.get_or_insert(ctx);
-            // 若新会话已落盘 external_id 但首轮交接失败/被打断，必须重置 external_id 并停旧进程，避免重试时二次重复注入交接全文。
-            if self.session.external_id.is_some() {
+        if let Some(handoff) = self.in_flight_handoff.take() {
+            if ok {
+                self.session.handoff_after_seq = None;
+            } else {
+                let resumed = self.session.handoff_after_seq.is_some_and(|seq| seq > 0);
+                self.pending_handoff = (!resumed).then_some(handoff);
+                self.session.handoff_after_seq = Some(0);
+                reset_failed_handoff_driver = self.session.external_id.is_some();
                 self.session.external_id = None;
                 self.session.context_used = None;
-                reset_failed_handoff_driver = true;
             }
         }
         let turn_id = self.turn_id.take().unwrap_or_else(|| "turn".to_owned());
@@ -204,7 +203,6 @@ impl LiveSession {
                 driver_started_at: None,
                 pending_handoff: None,
                 in_flight_handoff: None,
-                handoff_checked: false,
                 mcp_dirty: false,
             }),
             action: Mutex::new(()),
@@ -284,7 +282,7 @@ impl LiveSession {
                 mcp_servers,
                 auto_compact,
             };
-            let (boxed, rx) = match provider.open(spec).await {
+            let (boxed, mut rx) = match provider.open(spec).await {
                 Ok(pair) => pair,
                 Err(err) => {
                     if had_stale {
@@ -295,6 +293,17 @@ impl LiveSession {
                 }
             };
             let driver: Arc<dyn DriverSession> = Arc::from(boxed);
+            if session.external_id.is_some() {
+                // 先确认原生续聊是否成功，再决定首条消息应带完整历史还是仅带离开期间的增量。
+                if let Err(err) = driver.warm_up().await {
+                    stop_driver(driver).await;
+                    return Err(provider_err(err));
+                }
+                if let Err(err) = pump::apply_startup_events(engine, self, &mut rx).await {
+                    stop_driver(driver).await;
+                    return Err(err);
+                }
+            }
             let alive_now = driver.process_status().await.alive;
             let now = now_ms();
             let (generation, session_to_emit) = {
@@ -452,6 +461,8 @@ mod tests {
             fast: false,
             thinking: true,
             context_tier: None,
+            agent_profiles: None,
+            handoff_after_seq: None,
             permission: PermissionMode::Auto,
             cwd: Some("/tmp".into()),
             status: SessionStatus::Idle,

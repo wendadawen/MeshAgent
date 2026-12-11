@@ -318,7 +318,13 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       const hasContext =
         Boolean(ev.handoff_path) || c.entries.some((e) => e.kind === "user" || e.kind === "turn");
       const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
-      const suffix = ev.handoff_path ? "（已归档历史）" : hasContext ? "（待续接对话）" : "";
+      const suffix = ev.resumed
+        ? "（待恢复原线程）"
+        : ev.handoff_path
+          ? "（已归档历史）"
+          : hasContext
+            ? "（待续接对话）"
+            : "";
       const nextHistory =
         env.seq > c.statsSeq
           ? pushContextPoint(c.contextHistory, {
@@ -341,6 +347,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
             model: ev.to_model,
             handoffPath: ev.handoff_path ?? null,
             hasContext,
+            resumed: ev.resumed ?? false,
           },
         }),
         context: null,

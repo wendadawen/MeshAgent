@@ -156,6 +156,17 @@ async fn flush_batch(
     true
 }
 
+pub(super) async fn apply_startup_events(
+    engine: &Engine,
+    live: &Arc<LiveSession>,
+    rx: &mut mpsc::UnboundedReceiver<DriverEvent>,
+) -> Result<(), SessionError> {
+    while let Ok(event) = rx.try_recv() {
+        handle_event(engine, live, event).await?;
+    }
+    Ok(())
+}
+
 async fn handle_event(
     engine: &Engine,
     live: &Arc<LiveSession>,
@@ -298,17 +309,11 @@ async fn on_session_reset(
     reason: String,
 ) -> Result<(), SessionError> {
     tracing::warn!(%reason, "底层会话已重建，自动生成交接上下文以防失忆");
-    let sid = live.inner.lock().await.session.id.clone();
-    let rebuilt = crate::sessions::handoff::build_handoff_context(engine, &sid)
-        .await
-        .ok()
-        .flatten();
     let session = {
         let mut state = live.inner.lock().await;
-        if let Some(prompt) = rebuilt {
-            state.pending_handoff.get_or_insert(prompt);
-            state.handoff_checked = true;
-        }
+        state.session.handoff_after_seq = Some(0);
+        state.pending_handoff = None;
+        state.in_flight_handoff = None;
         state.session.external_id = None;
         state.session.context_used = None;
         state.session.updated_at = now_ms();
@@ -491,7 +496,7 @@ async fn on_turn_finished(
         live.force_stop_and_emit(engine).await;
         if connection_interrupted {
             // 原生线程已丢弃，续接时带上断流前收到的正文和工具结果。
-            match crate::sessions::handoff::build_handoff_context(engine, &session_id).await {
+            match crate::sessions::handoff::build_handoff_context(engine, &session_id, 0).await {
                 Ok(Some(handoff)) => live.inner.lock().await.pending_handoff = Some(handoff),
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "更新失败轮的交接记录失败"),

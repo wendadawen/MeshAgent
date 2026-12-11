@@ -155,6 +155,14 @@ pub struct Session {
     /// 当前上下文窗口档位（若模型支持，如 `"200k"` / `"1m"` / `"256k"`）。
     #[serde(default)]
     pub context_tier: Option<String>,
+    // 此会话在各 Agent 中最近使用的模型配置和线程位置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_profiles: Option<Vec<crate::AgentProfile>>,
+    // 待注入的历史起点。0 表示自会话建立或最近一次清屏起。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub handoff_after_seq: Option<u64>,
     /// 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
     #[serde(default)]
     pub cwd: Option<String>,

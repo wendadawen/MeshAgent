@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::handoff::{recover_pending_handoff, wrap_with_handoff};
+use crate::sessions::handoff::{build_handoff_context, wrap_with_handoff};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 
 /// 未命名会话的标题为空（界面显示占位文字），首条消息发出时自动取消息开头。
@@ -55,24 +55,15 @@ async fn begin_turn_with_kind(
     text: &str,
     images: Vec<ImageAttachment>,
 ) -> Result<(), SessionError> {
-    let handoff = {
+    let (pending, session) = {
         let mut state = live.inner.lock().await;
-        let pending = state.pending_handoff.take();
-        let needs_recover = pending.is_none() && !state.handoff_checked;
-        let sid = state.session.id.clone();
-        drop(state);
-        if pending.is_some() {
-            pending
-        } else if needs_recover {
-            let recovered = recover_pending_handoff(engine, &sid).await?;
-            live.inner.lock().await.handoff_checked = true;
-            recovered
-        } else {
-            None
-        }
+        (state.pending_handoff.take(), state.session.clone())
+    };
+    let handoff = match (pending, session.handoff_after_seq) {
+        (None, Some(seq)) => build_handoff_context(engine, &session.id, seq).await?,
+        (pending, _) => pending,
     };
     let driver_text = if let Some(ctx) = handoff.as_ref() {
-        let session = live.inner.lock().await.session.clone();
         match wrap_with_handoff(engine, &session, ctx, text).await {
             Ok(payload) => payload,
             Err(err) => {
@@ -81,6 +72,9 @@ async fn begin_turn_with_kind(
             }
         }
     } else {
+        if session.handoff_after_seq.is_some() {
+            live.inner.lock().await.session.handoff_after_seq = None;
+        }
         text.to_owned()
     };
     let input = TurnInput {
@@ -126,33 +120,48 @@ pub(super) async fn reset_context(
         }
     }
     let _ = live.force_stop().await;
-    let (session, had_queue) = {
+    let (mut session, had_queue) = {
+        let state = live.inner.lock().await;
+        (state.session.clone(), !state.queue.is_empty())
+    };
+    session.external_id = None;
+    session.handoff_after_seq = None;
+    if let Some(profiles) = session.agent_profiles.as_mut() {
+        for profile in profiles {
+            profile.external_id = None;
+            profile.through_seq = 0;
+        }
+    }
+    session.context_used = Some(0);
+    session.status = SessionStatus::Idle;
+    session.updated_at = now_ms();
+
+    let mut events = vec![Event::SessionUpdated {
+        session: Box::new(session.clone()),
+    }];
+    if had_queue {
+        events.push(Event::QueueUpdated { queue: Vec::new() });
+    }
+    events.push(Event::SessionCleared);
+    let _publish = engine.publish_lock.lock().await;
+    let envelopes = engine
+        .store
+        .save_session_events(&session, events)
+        .await
+        .map_err(engine::map_store)?;
+    {
         let mut state = live.inner.lock().await;
-        let had_queue = !state.queue.is_empty();
         state.queue.clear();
         state.system_queue.clear();
         state.pending_questions.clear();
         state.hold_queue = false;
         state.pending_handoff = None;
         state.in_flight_handoff = None;
-        state.handoff_checked = true;
-        state.session.external_id = None;
-        state.session.context_used = Some(0);
-        state.session.status = SessionStatus::Idle;
-        state.session.updated_at = now_ms();
-        (state.session.clone(), had_queue)
-    };
-    engine::persist(engine, &session).await?;
-    engine::publish_session(engine, &session).await?;
-    if had_queue {
-        engine::publish(
-            engine,
-            Some(&session.id),
-            Event::QueueUpdated { queue: Vec::new() },
-        )
-        .await?;
+        state.session = session.clone();
     }
-    engine::publish(engine, Some(&session.id), Event::SessionCleared).await?;
+    for envelope in envelopes {
+        let _ = engine.events.send(envelope);
+    }
     Ok(session)
 }
 

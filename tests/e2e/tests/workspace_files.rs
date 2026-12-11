@@ -78,6 +78,22 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
     std::fs::create_dir(&project).map_err(|err| err.to_string())?;
     let sid = create_session(&admin, "admin", &project).await?;
     let other_sid = create_session(&admin, "admin", &project).await?;
+    let archive_dir = tmp.path().join("hub").join("sessions").join(&sid);
+    std::fs::create_dir_all(&archive_dir).map_err(|err| err.to_string())?;
+    let archive = archive_dir.join("handoff-raw.md");
+    std::fs::write(&archive, "交接历史正文").map_err(|err| err.to_string())?;
+    let archive = archive.to_string_lossy();
+    assert!(matches!(
+        rpc(&writer, "writer", preview(&sid, &archive)).await?,
+        Reply::WorkspaceFile(_)
+    ));
+    assert_denied(
+        &writer,
+        "writer",
+        preview(&other_sid, &archive),
+        ErrorCode::FileAccessDenied,
+    )
+    .await;
     let original: Vec<u8> = (0..(26 * 1024 * 1024 + 19))
         .map(|i| (i % 251) as u8)
         .collect();
