@@ -47,8 +47,12 @@ pub enum ErrorCode {
     InvalidInput,
     /// Hub 数据读写失败。
     Storage,
-    /// Hub 文件系统或 Git 操作失败。
+    /// Hub 工作区操作失败。
     Workspace,
+    /// 工作区文件不符合只读预览授权范围。
+    FileAccessDenied,
+    /// 宿主机网页实况连接失败。
+    BrowserConnection,
     /// 本 Link 没有保存该 Hub（连接层）。
     HubNotFound,
     /// Hub 未连接（连接层）。
