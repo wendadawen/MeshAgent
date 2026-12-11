@@ -3,7 +3,7 @@
 
 [package]
 name = "mesh-mobile"
-version = "0.5.23"
+version = "0.5.24"
 edition = "2024"
 license = "Apache-2.0"
 
