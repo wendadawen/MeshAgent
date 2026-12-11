@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod device;
+mod editor;
 pub mod local_hub;
 pub mod updater;
 
@@ -134,6 +135,7 @@ pub fn run() {
             commands::mesh_sync_notify_prefs,
             commands::mesh_open_external,
             commands::mesh_open_local_path,
+            editor::mesh_open_workspace_editor,
             commands::mesh_save_file,
             updater::mesh_update_state,
             updater::mesh_update_check,

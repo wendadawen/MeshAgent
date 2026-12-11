@@ -17,6 +17,7 @@ import type { FileContent } from "../../state/types";
 import { copyText, downloadFile, openLightbox, writeClipboard } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
+import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
 import {
   base64ToBytes,
@@ -304,6 +305,7 @@ export function FilePreviewPane(props: {
         <Button size="xs" onClick={() => props.onQuote(file.path)}>
           引用
         </Button>
+        <EditorOpenMenu sessionId={sessionId} path={file.path} />
         <div className={styles.moreAnchor} ref={moreRef}>
           <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
             <Icon name="more" size={14} />
