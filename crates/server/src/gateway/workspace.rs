@@ -151,7 +151,7 @@ pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command)
                 let check = tokio::fs::canonicalize(&joined).await.unwrap_or(joined);
                 if external_files::is_sensitive_path(&check, data_dir) {
                     return fail(ErrorPayload::new(
-                        ErrorCode::Forbidden,
+                        ErrorCode::FileAccessDenied,
                         "禁止查看受保护的敏感凭据文件差异",
                     ));
                 }
@@ -468,7 +468,7 @@ async fn read_workspace_file_scoped(
         }
         if external_files::is_sensitive_path(&canon, data_dir) {
             return fail(ErrorPayload::new(
-                ErrorCode::Forbidden,
+                ErrorCode::FileAccessDenied,
                 "禁止预览受保护的敏感凭据路径",
             ));
         }
@@ -484,22 +484,26 @@ async fn read_workspace_file_scoped(
     };
     if external_files::is_sensitive_path(&expanded, data_dir) {
         return fail(ErrorPayload::new(
-            ErrorCode::Forbidden,
-            "禁止预览受保护的敏感凭据路径",
+            ErrorCode::FileAccessDenied,
+            if trimmed.to_ascii_lowercase().ends_with(".canvas.tsx") {
+                "画布位于受保护的编辑器内部目录，请让生成画布的 Agent 将单个画布文件导出到当前项目目录后预览"
+            } else {
+                "禁止预览受保护的敏感凭据路径"
+            },
         ));
     }
     let canon = match tokio::fs::canonicalize(&expanded).await {
         Ok(p) => p,
         Err(_) => {
             return fail(ErrorPayload::new(
-                ErrorCode::Forbidden,
+                ErrorCode::FileAccessDenied,
                 "仅允许预览当前项目目录、Agent 报告目录或本会话中提及的文件",
             ));
         }
     };
     if external_files::is_sensitive_path(&canon, data_dir) {
         return fail(ErrorPayload::new(
-            ErrorCode::Forbidden,
+            ErrorCode::FileAccessDenied,
             "禁止预览受保护的敏感凭据路径",
         ));
     }
@@ -524,7 +528,7 @@ async fn read_workspace_file_scoped(
     };
     if !allowed {
         return fail(ErrorPayload::new(
-            ErrorCode::Forbidden,
+            ErrorCode::FileAccessDenied,
             "仅允许预览当前项目目录、Agent 报告目录或本会话中提及的文件",
         ));
     }
