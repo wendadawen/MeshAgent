@@ -8,10 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use chrono::Utc;
-use mesh_protocol::{
-    CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
-};
-use serde_json::Value;
+use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::http::Uri;
@@ -19,13 +16,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::workspace::traits::WorkspaceError;
-use crate::workspace::web_browser::{
-    ManagedBrowser, cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser,
-    probe_cdp_port,
-};
-use crate::workspace::web_cdp::{CdpViewport, parse_cdp_target};
+use crate::workspace::web_browser::{ManagedBrowser, cdp_close_tab, probe_cdp_port};
+use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, loopback_http_get, normalize_loopback_ws_url, validate_cdp_navigate_url,
+    HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url,
 };
 use crate::workspace::web_stream::{CdpControl, CdpLoopExit, run_cdp_loop};
 use crate::workspace::web_tabs::TabOwnership;
@@ -34,6 +28,12 @@ const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
 type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[path = "web_lifecycle.rs"]
+mod lifecycle;
+#[path = "web_monitor.rs"]
+mod monitor;
+pub(super) use monitor::PageDownloads;
+use monitor::{BrowserMonitor, WebDownloads};
 #[path = "web_recovery.rs"]
 mod recovery;
 
@@ -63,6 +63,9 @@ struct CdpSessionHandle {
 pub struct WebPreviewManager {
     data_dir: PathBuf,
     browser: Arc<Mutex<Option<ManagedBrowser>>>,
+    monitor: Arc<Mutex<Option<BrowserMonitor>>>,
+    download_dir: PathBuf,
+    downloads: Arc<WebDownloads>,
     last_port: Arc<AtomicU16>,
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
     tab_owners: Arc<Mutex<TabOwnership>>,
@@ -74,8 +77,14 @@ pub struct WebPreviewManager {
 impl WebPreviewManager {
     pub fn new(data_dir: PathBuf, ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
         let owners = TabOwnership::load(&data_dir);
+        let download_dir = data_dir
+            .join("runtime/web-downloads")
+            .join(uuid::Uuid::new_v4().to_string());
         Self {
             data_dir,
+            monitor: Arc::new(Mutex::new(None)),
+            download_dir,
+            downloads: Arc::new(WebDownloads::default()),
             browser: Arc::new(Mutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
@@ -84,112 +93,6 @@ impl WebPreviewManager {
             last_recover_ms: Arc::new(AtomicU64::new(0)),
             ephemeral_tx,
         }
-    }
-
-    /// 确保宿主机 Chrome 实况浏览器就绪：复用共享登录态，并按根会话返回隔离后的专属标签页列表。
-    pub async fn ensure_browser(
-        &self,
-        owner_id: Option<&str>,
-    ) -> Result<WebBrowserInfo, WorkspaceError> {
-        let mut guard = self.browser.lock().await;
-        let (port, browser_name, managed) = if let Some(b) = guard.as_mut()
-            && b.is_running()
-        {
-            let port = b.port;
-            let Some(name) = probe_cdp_port(port).await else {
-                drop(guard);
-                self.recover_unhealthy_headless_browser(owner_id.unwrap_or(""), port, "")
-                    .await;
-                return Err(WorkspaceError::BrowserConnection(
-                    "浏览器正在恢复，请重试连接".into(),
-                ));
-            };
-            (port, name, true)
-        } else {
-            if let Some(mut stale) = guard.take() {
-                stale.shutdown().await;
-            }
-            if let Some((port, name)) = discover_existing_cdp().await {
-                (port, name, false)
-            } else {
-                match launch_managed_browser(&self.data_dir).await {
-                    Ok(launched) => {
-                        let info = (launched.port, launched.name.clone(), true);
-                        *guard = Some(launched);
-                        info
-                    }
-                    Err(err) => match recovery::discover_after_launch_race().await {
-                        Some((port, name)) => (port, name, false),
-                        None => return Err(err),
-                    },
-                }
-            }
-        };
-        drop(guard);
-        self.last_port.store(port, Ordering::Relaxed);
-
-        let targets = self.ensure_owner_targets(port, owner_id).await?;
-        Ok(WebBrowserInfo {
-            port,
-            cdp_url: format!("http://127.0.0.1:{port}"),
-            browser_name,
-            managed,
-            targets,
-        })
-    }
-
-    async fn ensure_owner_targets(
-        &self,
-        port: u16,
-        owner_id: Option<&str>,
-    ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
-        let all_targets = self.raw_cdp_targets(port).await?;
-        let mut targets = self
-            .tab_owners
-            .lock()
-            .await
-            .sync_and_filter(&all_targets, owner_id);
-        if targets.is_empty() {
-            if let Some(owner) = owner_id
-                && let Some(claimed) = self
-                    .tab_owners
-                    .lock()
-                    .await
-                    .claim_unowned_blank(&all_targets, owner)
-            {
-                targets.push(claimed);
-            } else {
-                targets.push(self.cdp_new_tab(port, None, owner_id).await?);
-            }
-        }
-        Ok(targets)
-    }
-
-    /// 在宿主机浏览器中新建标签页并归属至指定根会话。
-    pub async fn cdp_new_tab(
-        &self,
-        port: u16,
-        url: Option<&str>,
-        owner_id: Option<&str>,
-    ) -> Result<CdpTargetInfo, WorkspaceError> {
-        let item = cdp_create_tab(port, url).await?;
-        let target = parse_cdp_target(&item)
-            .ok_or_else(|| WorkspaceError::Io("新建标签页未返回有效的 CDP 调试地址".into()))?;
-        if let Some(owner) = owner_id {
-            self.tab_owners.lock().await.register(&target.id, owner);
-            self.notify_targets_changed(owner, Some(target.id.clone()));
-        }
-        Ok(target)
-    }
-
-    /// 关闭宿主机浏览器中的指定标签页并清理归属记录。
-    pub async fn cdp_close_tab(&self, port: u16, target_id: &str) -> Result<(), WorkspaceError> {
-        let prev_owner = self.tab_owners.lock().await.remove(target_id);
-        let res = cdp_close_tab(port, target_id).await;
-        if let Some(owner) = prev_owner {
-            self.notify_targets_changed(&owner, None);
-        }
-        res
     }
 
     /// 向前端广播指定根会话的标签页变更（驱动右侧「网页」实时刷新并跟进 Agent 正在操作的页面）。
@@ -205,18 +108,6 @@ impl WebPreviewManager {
         });
     }
 
-    pub(super) async fn browser_version_json(&self, port: u16) -> Result<Value, WorkspaceError> {
-        let (status, _, bytes) =
-            loopback_http_get("127.0.0.1", "127.0.0.1", port, "/json/version").await?;
-        if status >= 400 {
-            return Err(WorkspaceError::Io(format!(
-                "CDP /json/version 返回状态码 {status}"
-            )));
-        }
-        serde_json::from_slice(&bytes)
-            .map_err(|err| WorkspaceError::Io(format!("解析 CDP 版本信息失败: {err}")))
-    }
-
     pub(super) async fn proxy_owner_of(&self, target_id: &str) -> Option<String> {
         self.tab_owners
             .lock()
@@ -226,7 +117,10 @@ impl WebPreviewManager {
     }
 
     pub(super) async fn proxy_register_target(&self, target_id: &str, owner_id: &str) {
-        self.tab_owners.lock().await.register(target_id, owner_id);
+        self.tab_owners
+            .lock()
+            .await
+            .register(target_id, owner_id, None);
     }
 
     pub(super) async fn proxy_remove_target(&self, target_id: &str) {
@@ -239,11 +133,12 @@ impl WebPreviewManager {
         opener_id: Option<&str>,
         owner_id: &str,
         creating: bool,
+        url: Option<&str>,
     ) -> (bool, bool) {
         self.tab_owners
             .lock()
             .await
-            .claim_proxy_page(target_id, opener_id, owner_id, creating)
+            .claim_proxy_page(target_id, opener_id, owner_id, creating, url)
     }
 
     /// 仅用于真机集成测试：绑定指定隔离 Chrome 端口，避免触碰宿主机正在使用的 9222 浏览器。
@@ -255,6 +150,7 @@ impl WebPreviewManager {
 
     /// 根会话归档时关闭其名下全部标签页（子会话归档不调用此方法，避免影响父会话共享标签）。
     pub async fn close_tabs_for_owner(&self, owner_id: &str) {
+        let _guard = self.browser.lock().await;
         let ids = self.tab_owners.lock().await.take_owner_tabs(owner_id);
         let port = self.last_port.load(Ordering::Relaxed);
         if port == 0 {
@@ -277,36 +173,8 @@ impl WebPreviewManager {
         if let Some(mut b) = self.browser.lock().await.take() {
             b.shutdown().await;
         }
-    }
-
-    /// 查询 Hub 本机 CDP 调试端口上的页面列表（传入 `owner_id` 时仅返回归属该根会话的标签页）。
-    pub async fn cdp_targets(
-        &self,
-        port: u16,
-        owner_id: Option<&str>,
-    ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
-        let live = self.raw_cdp_targets(port).await?;
-        Ok(self
-            .tab_owners
-            .lock()
-            .await
-            .sync_and_filter(&live, owner_id))
-    }
-
-    async fn raw_cdp_targets(&self, port: u16) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
-        if port == 0 {
-            return Err(WorkspaceError::InvalidPath("CDP 端口必须大于 0".into()));
-        }
-        let (status, _, bytes) =
-            loopback_http_get("127.0.0.1", "127.0.0.1", port, "/json/list").await?;
-        if status >= 400 {
-            return Err(WorkspaceError::Io(format!(
-                "CDP 端口 {port} 返回状态码 {status}"
-            )));
-        }
-        let list: Vec<Value> = serde_json::from_slice(&bytes)
-            .map_err(|err| WorkspaceError::Io(format!("解析 CDP 页面列表失败: {err}")))?;
-        Ok(list.iter().filter_map(parse_cdp_target).collect())
+        self.monitor.lock().await.take();
+        let _ = tokio::fs::remove_dir_all(&self.download_dir).await;
     }
 
     async fn connect_target_socket(
@@ -418,6 +286,7 @@ impl WebPreviewManager {
             }
         }
 
+        let page_downloads = self.page_downloads(port, &target_id, owner_id).await;
         let mgr = self.clone();
         let tabs = Arc::clone(&self.cdp_tabs);
         let ephemeral_tx = self.ephemeral_tx.clone();
@@ -433,6 +302,7 @@ impl WebPreviewManager {
                 sid.clone(),
                 tid.clone(),
                 viewport,
+                page_downloads,
             )
             .await;
             let current = {
@@ -458,7 +328,9 @@ impl WebPreviewManager {
                         detail: detail.to_owned(),
                     },
                 });
-                if matches!(exit, CdpLoopExit::FrameUnavailable) {
+                if matches!(exit, CdpLoopExit::FrameUnavailable)
+                    || probe_cdp_port(port).await.is_none()
+                {
                     mgr.recover_unhealthy_headless_browser(&oid, port, &target_id)
                         .await;
                 }

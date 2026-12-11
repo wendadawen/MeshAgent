@@ -68,6 +68,7 @@ async fn hover_preserves_high_resolution_and_drag_keeps_live_stream() {
             "session".into(),
             "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), Some(false)),
+            None,
         ));
         let shot = next_command(&mut browser, "Page.captureScreenshot").await;
         // 首帧高清截图仍在等待时，真实悬停变化也必须安排补拍。
@@ -141,6 +142,7 @@ async fn first_frame_stall_is_detected_during_input() {
             "session".into(),
             "tab".into(),
             CdpViewport::from_request(800, 600, Some(2), Some(false)),
+            None,
         ));
         next_command(&mut browser, "Page.captureScreenshot").await;
         // 模拟浏览器不返回任何画面，首帧卡死检测不能被拖动触发的补帧计时覆盖。
@@ -160,7 +162,7 @@ async fn transient_first_screenshot_failure_recovers_without_closing_stream() {
         let (ctrl, ctrl_rx) = mpsc::channel(8);
         let (tx, mut rx) = broadcast::channel(16);
         let task = tokio::spawn(run_cdp_loop(ws, ctrl_rx, tx, "session".into(), "tab".into(),
-            CdpViewport::from_request(800,600,Some(2),Some(false))));
+            CdpViewport::from_request(800,600,Some(2),Some(false)), None));
         let shot = next_command(&mut browser, "Page.captureScreenshot").await;
         send_json(&mut browser, json!({"id":shot["id"],"error":{"code":-32000,"message":"Unable to capture screenshot"}})).await;
         let retry = next_command(&mut browser, "Page.captureScreenshot").await;
@@ -180,7 +182,7 @@ async fn attachment_navigation_reports_download_and_can_navigate_again() {
         let (ctrl, ctrl_rx) = mpsc::channel(8);
         let (tx, mut rx) = broadcast::channel(16);
         let task = tokio::spawn(run_cdp_loop(ws, ctrl_rx, tx, "session".into(), "tab".into(),
-            CdpViewport::from_request(800,600,Some(2),Some(false))));
+            CdpViewport::from_request(800,600,Some(2),Some(false)), None));
         next_command(&mut browser, "Page.captureScreenshot").await;
         let url = "https://example.com/attachment";
         ctrl.send(CdpControl::Navigate(WebCdpNavAction::Goto{url:url.into()})).await.unwrap();

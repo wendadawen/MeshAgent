@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::{WebPreviewManager, connect_cdp_socket};
 use crate::workspace::web_browser::{
-    cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser,
+    cdp_close_tab, cdp_create_tab, discover_existing_cdp, launch_managed_browser, probe_cdp_port,
     request_browser_close,
 };
 use crate::workspace::web_cdp::parse_cdp_target;
@@ -98,6 +98,13 @@ impl WebPreviewManager {
         }
 
         if let Ok(targets) = self.raw_cdp_targets(port).await {
+            // 先保存已提交的地址。关闭整个实例时 Chrome 会逐个销毁 target。
+            for target in &targets {
+                self.tab_owners
+                    .lock()
+                    .await
+                    .update_url(&target.id, &target.url);
+            }
             // 下载留下的空白标签可以原地恢复，不破坏其它会话的页面与登录态。
             if let Some(target) = targets
                 .iter()
@@ -135,43 +142,41 @@ impl WebPreviewManager {
             stopped
         } else {
             close_owned_detached(port, &self.data_dir).await
+                || (self.tab_owners.lock().await.is_managed()
+                    && probe_cdp_port(port).await.is_none())
         };
         if !closed {
             return;
         }
         tracing::warn!(port, "已确认托管浏览器渲染故障并正常退出，正在恢复");
-        match launch_managed_browser(&self.data_dir).await {
+        let next_port = match launch_managed_browser(&self.data_dir).await {
             Ok(launched) => {
-                self.last_port.store(launched.port, Ordering::Relaxed);
+                let next_port = launched.port;
                 *guard = Some(launched);
-                drop(guard);
-                self.notify_recovered_owners(owner_id).await;
+                next_port
             }
             Err(err) => {
-                if let Some((live_port, _)) = discover_after_launch_race().await {
-                    self.last_port.store(live_port, Ordering::Relaxed);
-                    drop(guard);
-                    self.notify_recovered_owners(owner_id).await;
+                if let Some((live_port, _)) = discover_after_launch_race().await
+                    && is_owned_detached_browser(live_port, &self.data_dir).await
+                {
+                    live_port
                 } else {
                     tracing::error!("托管浏览器恢复失败: {err}");
+                    return;
                 }
             }
-        }
-    }
-
-    async fn notify_recovered_owners(&self, owner_id: &str) {
-        let mut owners = self.tab_owners.lock().await.owner_ids();
-        if !owner_id.is_empty() && !owners.iter().any(|owner| owner == owner_id) {
-            owners.push(owner_id.to_owned());
-        }
-        let port = self.last_port.load(Ordering::Relaxed);
-        for owner in owners {
-            let active = self
-                .ensure_owner_targets(port, Some(&owner))
-                .await
-                .ok()
-                .and_then(|targets| targets.first().map(|target| target.id.clone()));
-            self.notify_targets_changed(&owner, active);
+        };
+        let owner = (!owner_id.is_empty()).then_some(owner_id);
+        match self.activate_browser(next_port, true, owner).await {
+            Ok(targets) => {
+                if let Some(owner) = owner {
+                    self.notify_targets_changed(
+                        owner,
+                        targets.first().map(|target| target.id.clone()),
+                    );
+                }
+            }
+            Err(err) => tracing::error!("恢复托管浏览器标签失败: {err}"),
         }
     }
 }
@@ -260,6 +265,22 @@ async fn wait_for_owned_exit(pid: u32, profile: &Path, port: u16) -> bool {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub(super) async fn is_owned_detached_browser(port: u16, data_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let profile = data_dir.join("browser-profile");
+        let Some(pid) = singleton_pid(&profile) else {
+            return false;
+        };
+        owned_process_alive(pid, &profile, port).await == Some(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (port, data_dir);
+        false
     }
 }
 

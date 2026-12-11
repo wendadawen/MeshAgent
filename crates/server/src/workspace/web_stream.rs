@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::traits::WorkspaceError;
+use crate::workspace::web::PageDownloads;
 use crate::workspace::web_cdp::{
     CdpViewport, MAX_HI_RES_PNG_B64_BYTES, capture_screenshot_jpeg_params,
     capture_screenshot_png_params, cdp_input_messages, device_metrics_params,
@@ -66,6 +67,7 @@ pub(super) async fn run_cdp_loop<S>(
     session_id: String,
     tab_id: String,
     mut vp: CdpViewport,
+    page_downloads: Option<PageDownloads>,
 ) -> CdpLoopExit
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -329,7 +331,9 @@ where
                     {
                         download_requested = true;
                         refine_deadline = None;
-                        emit_download(&ephemeral_tx, &session_id, &tab_id, url, String::new());
+                        if page_downloads.is_none() {
+                            emit_download(&ephemeral_tx, &session_id, &tab_id, url, String::new(), None);
+                        }
                     }
                     continue;
                 }
@@ -406,7 +410,12 @@ where
                         refine_deadline = None;
                         let name = val.pointer("/params/suggestedFilename").and_then(Value::as_str).unwrap_or("");
                         let original_url = pending_navigation.as_ref().map(|(_, url)| url.as_str()).unwrap_or(url);
-                        emit_download(&ephemeral_tx, &session_id, &tab_id, original_url.to_owned(), name.to_owned());
+                        let download_id = match page_downloads.as_ref() {
+                            Some(downloads) => downloads.begin(&val).await,
+                            None => None,
+                        };
+                        emit_download(&ephemeral_tx, &session_id, &tab_id,
+                            original_url.to_owned(), name.to_owned(), download_id);
                     }
                     continue;
                 }
@@ -503,6 +512,7 @@ fn emit_download(
     tab_id: &str,
     url: String,
     file_name: String,
+    download_id: Option<String>,
 ) {
     let _ = tx.send(EventEnvelope {
         seq: 0,
@@ -512,7 +522,7 @@ fn emit_download(
             tab_id: tab_id.to_owned(),
             url,
             file_name,
-            download_id: None,
+            download_id,
         },
     });
 }
