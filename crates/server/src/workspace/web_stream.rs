@@ -91,8 +91,8 @@ where
     let mut last_motion_at: Option<tokio::time::Instant> = None;
     let mut last_front_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     let mut last_refine_sent_at: Option<tokio::time::Instant> = None;
-    let mut refine_deadline: Option<tokio::time::Instant> =
-        Some(tokio::time::Instant::now() + FIRST_FRAME_STALL_TIMEOUT);
+    let first_frame_deadline = tokio::time::Instant::now() + FIRST_FRAME_STALL_TIMEOUT;
+    let mut refine_deadline: Option<tokio::time::Instant> = None;
     let init_msgs = [
         send_cmd(next_id, "Page.enable", json!({})),
         // 多标签页下必须先置顶激活目标页，否则 headless Chrome 处于 visibility:hidden 会阻塞鼠标/滚轮输入并停推 screencast。
@@ -129,20 +129,16 @@ where
             }
         };
         tokio::select! {
+            _ = tokio::time::sleep_until(first_frame_deadline), if !ever_emitted_frame => {
+                tracing::error!(
+                    tab_id = %tab_id,
+                    "CDP 首帧超时且无任何画面输出，判定无界面浏览器合成器卡死"
+                );
+                return CdpLoopExit::CompositorFailed;
+            }
             _ = refine_sleep => {
                 refine_deadline = None;
                 let now = tokio::time::Instant::now();
-                if !ever_emitted_frame
-                    && pending_shot_id.is_some()
-                    && pending_shot_sent_at
-                        .is_some_and(|t| now.saturating_duration_since(t) >= FIRST_FRAME_STALL_TIMEOUT)
-                {
-                    tracing::error!(
-                        tab_id = %tab_id,
-                        "CDP 首帧截屏超时且无任何画面输出，判定无界面浏览器合成器卡死"
-                    );
-                    return CdpLoopExit::CompositorFailed;
-                }
                 if pending_shot_id.is_some()
                     && let Some(sent_at) = pending_shot_sent_at
                     && now.saturating_duration_since(sent_at) < Duration::from_millis(1500)
@@ -183,6 +179,7 @@ where
                         last_front_at = Some(tokio::time::Instant::now());
                         let shot_id = next_id + 3;
                         pending_shot_id = Some(shot_id);
+                        pending_shot_sent_at = Some(tokio::time::Instant::now());
                         pending_shot_is_png = true;
                         let resize_msgs = [
                             send_cmd(next_id, "Page.bringToFront", json!({})),
@@ -202,8 +199,9 @@ where
                         let is_hover = matches!(ev, WebCdpInputEvent::MouseMove { buttons: 0, .. });
                         let is_continuous =
                             matches!(ev, WebCdpInputEvent::Wheel { .. } | WebCdpInputEvent::MouseMove { .. });
-                        last_motion_at = Some(now);
                         if !is_hover {
+                            // 普通悬停不能延长低分辨率推流窗口；实际画面变动由 screencast 触发高清补帧。
+                            last_motion_at = Some(now);
                             refine_deadline = Some(now + HI_RES_REFINE_DELAY);
                         }
                         let need_front = !is_continuous
@@ -403,7 +401,8 @@ where
                         break;
                     }
                     let now = tokio::time::Instant::now();
-                    if refine_deadline.is_none() && pending_shot_id.is_none() {
+                    // 即使一帧高清截图正在等待返回，后续真实画面变动也需要安排补拍。
+                    if refine_deadline.is_none() {
                         let earliest = last_refine_sent_at
                             .map(|t| t + MIN_ANIM_REFINE_INTERVAL)
                             .unwrap_or(now);
@@ -450,3 +449,7 @@ where
     }
     CdpLoopExit::Normal
 }
+
+#[cfg(test)]
+#[path = "web_stream_tests.rs"]
+mod tests;
