@@ -1,12 +1,10 @@
-// 时间线纯算法辅助：token 累加、上下文采样点压缩识别与跨页腰斩回合缝合。
+// 时间线纯算法辅助：token 累加、上下文采样与跨页回合缝合。
 
 import type { ApprovalRequest, QuestionRequest, TurnUsage } from "../protocol";
 import type { ContextPoint, Part, Timeline, TurnEntry } from "./types";
 
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
 const MAX_CONTEXT_POINTS = 200;
-/** 触发压缩回落标记的下降比例阈值（低于前值的 85% 视为压缩回落）。 */
-const COMPACT_DROP_RATIO = 0.85;
 
 export const EMPTY_USAGE: TurnUsage = {
   input_tokens: 0,
@@ -31,23 +29,30 @@ export function addUsage(a: TurnUsage, b: TurnUsage): TurnUsage {
   };
 }
 
-/** 追加上下文采样点：自动去重连续平稳点，并识别显著回落为压缩节点。 */
-export function pushContextPoint(history: ContextPoint[], raw: ContextPoint): ContextPoint[] {
+/** 与 Hub 使用相同的追加规则，优先保留首尾、边界及其前后水位。 */
+export function pushContextPoint(history: ContextPoint[], point: ContextPoint): ContextPoint[] {
   const prev = history[history.length - 1];
-  if (prev && !raw.reset && prev.used === raw.used && prev.limit === raw.limit) {
+  if (
+    prev &&
+    !prev.reset &&
+    !point.reset &&
+    prev.used === point.used &&
+    prev.limit === point.limit
+  ) {
     return history;
   }
-  const reset =
-    raw.reset ??
-    (prev && !prev.reset && prev.used > 0 && raw.used < prev.used * COMPACT_DROP_RATIO
-      ? "compact"
-      : undefined);
-  const point: ContextPoint = reset ? { ...raw, reset } : raw;
   const next = [...history, point];
-  return next.length > MAX_CONTEXT_POINTS ? next.slice(next.length - MAX_CONTEXT_POINTS) : next;
+  if (next.length > MAX_CONTEXT_POINTS) {
+    const index = next.findIndex(
+      (p, i) =>
+        i > 0 && i + 1 < next.length && !p.reset && !next[i - 1]?.reset && !next[i + 1]?.reset,
+    );
+    next.splice(Math.max(0, index), 1);
+  }
+  return next;
 }
 
-/** 合并前后两页上下文曲线采样点，按 seq 去重升序并补齐接缝处的压缩标记。 */
+/** 合并未取得 Hub 统计快照时加载的前后两页水位。 */
 export function mergeContextHistory(
   older: ContextPoint[],
   current: ContextPoint[],

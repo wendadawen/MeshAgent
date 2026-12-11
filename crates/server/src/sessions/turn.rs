@@ -144,15 +144,6 @@ pub(super) async fn reset_context(
         )
         .await?;
     }
-    engine::publish(
-        engine,
-        Some(&session.id),
-        Event::ContextUpdated {
-            used: 0,
-            limit: session.context_limit,
-        },
-    )
-    .await?;
     engine::publish(engine, Some(&session.id), Event::SessionCleared).await?;
     Ok(session)
 }
@@ -243,6 +234,7 @@ async fn finish_launch(
             wait_ms: finished.wait_ms,
             model: Some(finished.model_label),
             provider: Some(finished.provider),
+            external_id: None,
             usage: None,
         },
     )

@@ -94,7 +94,11 @@ export function SessionInfo(props: { session: Session }) {
         </div>
       )}
       {timeline.contextHistory.length > 0 ? (
-        <ContextChart points={timeline.contextHistory} limit={session.context_limit} />
+        <ContextChart
+          points={timeline.contextHistory}
+          peak={timeline.contextPeak}
+          compactions={timeline.contextCompactions}
+        />
       ) : null}
       <Row label="tokens">
         {hasUsage

@@ -4,4 +4,4 @@ import type { ContextResetKind } from "./ContextResetKind";
 /**
  * 会话上下文长度变化采样点（由 Hub 从完整持久化事件流聚合）。
  */
-export type ContextSample = { seq: number, ts: number, used: number, limit: number, reset?: ContextResetKind, };
+export type ContextSample = { seq: number, ts: number, used: number, limit: number, reset?: ContextResetKind, measured?: boolean, };

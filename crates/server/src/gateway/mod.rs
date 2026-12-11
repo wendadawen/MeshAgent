@@ -251,6 +251,7 @@ pub async fn serve(
                         wait_ms: 0,
                         model: None,
                         provider: None,
+                        external_id: None,
                         usage: None,
                     },
                 )

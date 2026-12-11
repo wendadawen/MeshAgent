@@ -4,176 +4,183 @@ use mesh_protocol::{
     ContextResetKind, ContextSample, Event, EventEnvelope, SessionStats, TurnUsage,
 };
 
-/// 触发上下文压缩回落标记的下降比例阈值（低于前值的 85% 视为压缩回落）。
-const COMPACT_DROP_NUM: u64 = 85;
-const COMPACT_DROP_DEN: u64 = 100;
-/// 下发给前端的最大上下文曲线采样点数（超限时保真保留首尾、全部回落拐点及压缩前峰值）。
+use crate::sessions::SessionError;
+use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::live::LiveSession;
+
 const MAX_CONTEXT_SAMPLES: usize = 200;
 
-/// 从单个会话的轻量遥测事件流（按 `seq` 升序）构建权威 `SessionStats`。
-///
-/// 仅聚合自最近一次 `SessionCleared` 起的有效上下文周期；`as_of_seq` 取本批事件与已下发页的最大序号，
-/// 供前端作为增量叠加实时事件的严格去重基线。
+pub(super) fn context_boundary(reset: ContextResetKind) -> Event {
+    Event::ContextUpdated {
+        used: 0,
+        limit: 0,
+        measured: Some(false),
+        reset: Some(reset),
+    }
+}
+
+/// 窗口规格、水位测量与边界各自独立；缺失水位时不产生数值采样。
+pub(super) async fn on_context(
+    engine: &Engine,
+    live: &LiveSession,
+    used: Option<u64>,
+    limit: Option<u64>,
+    reset: Option<ContextResetKind>,
+) -> Result<(), SessionError> {
+    let session = {
+        let mut state = live.inner.lock().await;
+        let next_used = used.or_else(|| {
+            reset
+                .is_none()
+                .then_some(state.session.context_used)
+                .flatten()
+        });
+        let next_limit = limit
+            .filter(|&n| n > 0)
+            .unwrap_or(state.session.context_limit);
+        if reset.is_none()
+            && state.session.context_used == next_used
+            && state.session.context_limit == next_limit
+        {
+            return Ok(());
+        }
+        state.session.context_used = next_used;
+        state.session.context_limit = next_limit;
+        state.session.updated_at = now_ms();
+        state.session.clone()
+    };
+    engine::persist(engine, &session).await?;
+    if used.is_some() || reset.is_some() {
+        engine::publish(
+            engine,
+            Some(&session.id),
+            Event::ContextUpdated {
+                used: used.unwrap_or_default(),
+                limit: session.context_limit,
+                measured: Some(used.is_some()),
+                reset,
+            },
+        )
+        .await?;
+    }
+    engine::publish_session(engine, &session).await
+}
+
+/// 费用计数器绑定原生线程，进程重拉、Hub 重启及切换 Agent 均沿用同一基线。
+pub(super) async fn settle_cost(
+    engine: &Engine,
+    session_id: &str,
+    external_id: Option<&str>,
+    usage: &mut TurnUsage,
+) -> Result<(), SessionError> {
+    if let Some(counter) = usage.cost_counter_usd_micros
+        && let Some(external_id) = external_id
+    {
+        let baseline = engine
+            .store
+            .last_cost_counter(session_id, external_id)
+            .await
+            .map_err(engine::map_store)?;
+        usage.cost_usd_micros = Some(
+            baseline
+                .and_then(|previous| counter.checked_sub(previous))
+                .unwrap_or(counter),
+        );
+    }
+    Ok(())
+}
+
+/// 从最近一次清屏开始累计实际观测与明确的边界事件。
 pub(crate) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
-    let start_idx = events
+    let start = events
         .iter()
         .rposition(|env| matches!(env.event, Event::SessionCleared))
         .unwrap_or(0);
-    let active = &events[start_idx..];
+    let mut stats = SessionStats {
+        as_of_seq: page_last_seq,
+        ..SessionStats::default()
+    };
+    let mut peak = 0;
+    let mut compactions: u32 = 0;
 
-    let mut turn_count: u32 = 0;
-    let mut total_usage = TurnUsage::default();
-    let mut has_usage = false;
-    let mut history: Vec<ContextSample> = Vec::new();
-    let mut as_of_seq = page_last_seq;
-
-    for env in active {
-        if env.seq > as_of_seq {
-            as_of_seq = env.seq;
-        }
-        match &env.event {
-            Event::SessionCleared => {
-                turn_count = 0;
-                total_usage = TurnUsage::default();
-                has_usage = false;
-                history.clear();
-                history.push(ContextSample {
-                    seq: env.seq,
-                    ts: env.ts,
-                    used: 0,
-                    limit: 0,
-                    reset: Some(ContextResetKind::Clear),
-                });
-            }
+    for env in &events[start..] {
+        stats.as_of_seq = stats.as_of_seq.max(env.seq);
+        let (used, limit, measured, reset) = match &env.event {
             Event::TurnFinished { usage, .. } => {
-                turn_count = turn_count.saturating_add(1);
-                if let Some(u) = usage {
-                    has_usage = true;
-                    total_usage.input_tokens =
-                        total_usage.input_tokens.saturating_add(u.input_tokens);
-                    total_usage.output_tokens =
-                        total_usage.output_tokens.saturating_add(u.output_tokens);
-                    total_usage.total_tokens =
-                        total_usage.total_tokens.saturating_add(u.total_tokens);
-                    total_usage.cache_read_tokens = total_usage
-                        .cache_read_tokens
-                        .saturating_add(u.cache_read_tokens);
-                    total_usage.cache_creation_tokens = total_usage
-                        .cache_creation_tokens
-                        .saturating_add(u.cache_creation_tokens);
-                    if let Some(cost) = u.cost_usd_micros {
-                        total_usage.cost_usd_micros = Some(
-                            total_usage
-                                .cost_usd_micros
-                                .unwrap_or(0)
-                                .saturating_add(cost),
-                        );
-                    }
+                stats.turn_count = stats.turn_count.saturating_add(1);
+                if let Some(usage) = usage {
+                    stats.has_usage = true;
+                    add_usage(&mut stats.total_usage, usage);
                 }
+                continue;
             }
-            Event::ContextUpdated { used, limit } => {
-                push_sample(&mut history, env.seq, env.ts, *used, *limit, None);
-            }
-            Event::AgentSwitched { .. } if history.last().is_some_and(|p| p.used > 0) => {
-                push_sample(
-                    &mut history,
-                    env.seq,
-                    env.ts,
-                    0,
-                    0,
-                    Some(ContextResetKind::Switch),
-                );
-            }
-            _ => {}
+            Event::SessionCleared => (0, 0, Some(false), Some(ContextResetKind::Clear)),
+            Event::AgentSwitched { .. } => (0, 0, Some(false), Some(ContextResetKind::Switch)),
+            Event::ContextUpdated {
+                used,
+                limit,
+                measured,
+                reset,
+            } if *measured != Some(false) || reset.is_some() => (*used, *limit, *measured, *reset),
+            _ => continue,
+        };
+        if measured != Some(false) {
+            peak = peak.max(used);
         }
+        if reset == Some(ContextResetKind::Compact) {
+            compactions = compactions.saturating_add(1);
+        }
+        push_sample(
+            &mut stats.context_history,
+            ContextSample {
+                seq: env.seq,
+                ts: env.ts,
+                used,
+                limit,
+                reset,
+                measured,
+            },
+        );
     }
 
-    SessionStats {
-        as_of_seq,
-        turn_count,
-        total_usage,
-        has_usage,
-        context_history: downsample_preserving_cliffs(history, MAX_CONTEXT_SAMPLES),
+    stats.context_peak = Some(peak);
+    stats.context_compactions = Some(compactions);
+    stats
+}
+
+fn add_usage(total: &mut TurnUsage, usage: &TurnUsage) {
+    total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+    total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+    total.cache_read_tokens = total
+        .cache_read_tokens
+        .saturating_add(usage.cache_read_tokens);
+    total.cache_creation_tokens = total
+        .cache_creation_tokens
+        .saturating_add(usage.cache_creation_tokens);
+    if let Some(cost) = usage.cost_usd_micros {
+        total.cost_usd_micros = Some(total.cost_usd_micros.unwrap_or(0).saturating_add(cost));
     }
 }
 
-fn push_sample(
-    history: &mut Vec<ContextSample>,
-    seq: u64,
-    ts: i64,
-    used: u64,
-    limit: u64,
-    explicit_reset: Option<ContextResetKind>,
-) {
+/// 达到上限时移除最早的普通点。优先保留首尾、边界及其前后水位。
+/// 与 Link 实时追加规则一致，重新加载和持续观看得到同样的采样集合。
+fn push_sample(history: &mut Vec<ContextSample>, point: ContextSample) {
     if let Some(prev) = history.last()
-        && explicit_reset.is_none()
-        && prev.used == used
-        && prev.limit == limit
+        && prev.reset.is_none()
+        && point.reset.is_none()
+        && prev.used == point.used
+        && prev.limit == point.limit
     {
         return;
     }
-    let reset = explicit_reset.or_else(|| {
-        let prev = history.last()?;
-        if prev.reset.is_none()
-            && prev.used > 0
-            && used.saturating_mul(COMPACT_DROP_DEN) < prev.used.saturating_mul(COMPACT_DROP_NUM)
-        {
-            Some(ContextResetKind::Compact)
-        } else {
-            None
-        }
-    });
-    history.push(ContextSample {
-        seq,
-        ts,
-        used,
-        limit,
-        reset,
-    });
-}
-
-/// 超过上限时做保真降采样：始终保留首点、末点、所有压缩/重置点及其前一个峰值点，避免压缩悬崖被抹平。
-fn downsample_preserving_cliffs(
-    points: Vec<ContextSample>,
-    max_points: usize,
-) -> Vec<ContextSample> {
-    let n = points.len();
-    if n <= max_points || max_points < 2 {
-        return points;
+    history.push(point);
+    if history.len() > MAX_CONTEXT_SAMPLES {
+        let index = history
+            .windows(3)
+            .position(|window| window.iter().all(|point| point.reset.is_none()));
+        history.remove(index.map_or(0, |index| index + 1));
     }
-    let mut keep = vec![false; n];
-    keep[0] = true;
-    keep[n - 1] = true;
-    for (idx, pt) in points.iter().enumerate() {
-        if pt.reset.is_some() {
-            keep[idx] = true;
-            if idx > 0 {
-                keep[idx - 1] = true;
-            }
-        }
-    }
-    let kept_count = keep.iter().filter(|&&v| v).count();
-    if kept_count < max_points {
-        let remain = max_points - kept_count;
-        let step = (n as f64) / (remain as f64);
-        for slot in 0..remain {
-            let idx = ((slot as f64) * step).floor() as usize;
-            if idx < n {
-                keep[idx] = true;
-            }
-        }
-    }
-    let mut out: Vec<ContextSample> = points
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, pt)| keep[idx].then_some(pt))
-        .collect();
-    if out.len() > max_points {
-        // 极端情况下（压缩拐点自身超限）始终保住首点与最新末点，裁剪中间最旧拐点。
-        let drop_count = out.len() - max_points;
-        out.drain(1..=drop_count);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -201,6 +208,7 @@ mod tests {
                 wait_ms: 0,
                 model: Some("gemini-4-neon".into()),
                 provider: None,
+                external_id: None,
                 usage: Some(TurnUsage {
                     input_tokens: input,
                     output_tokens: output,
@@ -208,6 +216,7 @@ mod tests {
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
                     cost_usd_micros: None,
+                    cost_counter_usd_micros: None,
                 }),
             },
         )
@@ -223,6 +232,8 @@ mod tests {
                 Event::ContextUpdated {
                     used: 120_000,
                     limit: 1_048_576,
+                    measured: Some(true),
+                    reset: None,
                 },
             ),
             turn_done(4, 100_000, 2_000),
@@ -231,6 +242,8 @@ mod tests {
                 Event::ContextUpdated {
                     used: 520_000,
                     limit: 1_048_576,
+                    measured: Some(true),
+                    reset: None,
                 },
             ),
             env(
@@ -238,6 +251,8 @@ mod tests {
                 Event::ContextUpdated {
                     used: 28_000,
                     limit: 1_048_576,
+                    measured: Some(true),
+                    reset: Some(ContextResetKind::Compact),
                 },
             ),
             turn_done(7, 40_000, 3_000),
@@ -258,6 +273,46 @@ mod tests {
             stats.context_history[3].reset,
             Some(ContextResetKind::Compact)
         );
+        assert_eq!(stats.context_peak, Some(520_000));
+        assert_eq!(stats.context_compactions, Some(1));
+    }
+
+    #[test]
+    fn large_drops_without_confirmation_and_unmeasured_events_do_not_inflate_statistics() {
+        let measured = |used| Event::ContextUpdated {
+            used,
+            limit: 1_000_000,
+            measured: Some(true),
+            reset: None,
+        };
+        let stats = build_session_stats(
+            &[
+                env(1, measured(70_000)),
+                env(
+                    2,
+                    Event::ContextUpdated {
+                        used: 663_046,
+                        limit: 1_000_000,
+                        measured: Some(false),
+                        reset: None,
+                    },
+                ),
+                env(3, context_boundary(ContextResetKind::Switch)),
+                env(4, measured(40_000)),
+                env(5, measured(10_000)),
+            ],
+            5,
+        );
+        assert_eq!(stats.context_peak, Some(70_000));
+        assert_eq!(stats.context_compactions, Some(0));
+        assert_eq!(
+            stats
+                .context_history
+                .iter()
+                .map(|p| p.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 4, 5]
+        );
     }
 
     #[test]
@@ -276,6 +331,8 @@ mod tests {
                 Event::ContextUpdated {
                     used,
                     limit: 1_048_576,
+                    measured: Some(true),
+                    reset: (seq == 151).then_some(ContextResetKind::Compact),
                 },
             ));
         }

@@ -25,14 +25,14 @@ function env(seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000): 
 afterEach(cleanup);
 
 describe("timeline contextHistory & cross-page stitching", () => {
-  it("记录上下文变化、去重连续平稳点并自动标记压缩回落", () => {
+  it("记录上下文变化、去重连续平稳点并保留明确的压缩标记", () => {
     const events: EventEnvelope[] = [
       env(1, { type: "context_updated", used: 40_000, limit: 1_000_000 }),
       env(2, { type: "context_updated", used: 40_000, limit: 1_000_000 }),
       env(3, { type: "context_updated", used: 180_000, limit: 1_000_000 }),
       env(4, { type: "context_updated", used: 260_000, limit: 1_000_000 }),
-      // 模拟自动/手动压缩后从 260k 骤降至 72k
-      env(5, { type: "context_updated", used: 72_000, limit: 1_000_000 }),
+      // 只有驱动确认的压缩才产生标记。
+      env(5, { type: "context_updated", used: 72_000, limit: 1_000_000, reset: "compact" }),
       env(6, { type: "context_updated", used: 95_000, limit: 1_000_000 }),
     ];
     const tl = foldEvents(events, EMPTY_TIMELINE);
@@ -85,7 +85,8 @@ describe("timeline contextHistory & cross-page stitching", () => {
     }
 
     expect(stitched.contextHistory).toHaveLength(2);
-    expect(stitched.contextHistory[1]?.reset).toBe("compact");
+    expect(stitched.contextHistory[1]?.reset).toBeUndefined();
+    expect(stitched.contextCompactions).toBe(0);
   });
 
   it("ContextChart 正确展示峰值、压缩次数与点击切点读数", () => {
@@ -94,17 +95,52 @@ describe("timeline contextHistory & cross-page stitching", () => {
       { seq: 2, ts: 1_700_000_060_000, used: 260_000, limit: 1_000_000 },
       { seq: 3, ts: 1_700_000_120_000, used: 72_000, limit: 1_000_000, reset: "compact" as const },
     ];
-    const { container } = render(<ContextChart points={points} limit={1_000_000} />);
+    const { container } = render(<ContextChart points={points} peak={260_000} compactions={1} />);
 
     expect(screen.getByText("上下文变化")).toBeTruthy();
     expect(screen.getByText("峰值 260k")).toBeTruthy();
     expect(screen.getByText("压缩 1 次")).toBeTruthy();
-    expect(screen.getByText("压缩回落")).toBeTruthy();
+    expect(screen.getByText("压缩完成")).toBeTruthy();
 
     const hits = container.querySelectorAll("rect");
     expect(hits.length).toBe(3);
     fireEvent.click(hits[1]!);
     expect(screen.getByText("260k (26%)")).toBeTruthy();
+  });
+
+  it("按实际间隔绘图，线程边界断开曲线且没有虚构的零水位", () => {
+    const points = [
+      { seq: 1, ts: 1000, used: 12_000, limit: 200_000 },
+      { seq: 2, ts: 2000, used: 22_000, limit: 200_000 },
+      { seq: 3, ts: 3000, used: 0, limit: 0, measured: false, reset: "switch" as const },
+      { seq: 4, ts: 90_000, used: 20_000, limit: 950_000 },
+      { seq: 5, ts: 91_000, used: 35_000, limit: 950_000 },
+    ];
+    const { container } = render(<ContextChart points={points} peak={35_000} compactions={0} />);
+    expect(container.querySelectorAll("path")).toHaveLength(4);
+    const hits = container.querySelectorAll("rect");
+    expect(Number(hits[2]?.getAttribute("x"))).toBeLessThan(20);
+    expect(Number(hits[3]?.getAttribute("x"))).toBeGreaterThan(130);
+    expect(hits[2]).toBeDefined();
+    fireEvent.click(hits[2]!);
+    expect(screen.getByText("线程切换")).toBeTruthy();
+    expect(screen.getByText("—")).toBeTruthy();
+  });
+
+  it("采样达到上限时仍按全部明确事件保留峰值和压缩次数", () => {
+    const events = Array.from({ length: 260 }, (_, i) =>
+      env(i + 1, {
+        type: "context_updated",
+        used: i === 10 ? 700_000 : i + 1000,
+        limit: 950_000,
+        ...(i === 20 || i === 200 ? { reset: "compact" as const } : {}),
+      }),
+    );
+    const timeline = foldEvents(events);
+    expect(timeline.contextHistory).toHaveLength(200);
+    expect(timeline.contextHistory.some((p) => p.used === 700_000)).toBe(false);
+    expect(timeline.contextPeak).toBe(700_000);
+    expect(timeline.contextCompactions).toBe(2);
   });
 
   it("Hub 权威 SessionStats 初始化后，向上翻页不重复计数，仅对后续新事件增量叠加", () => {

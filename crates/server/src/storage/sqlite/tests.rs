@@ -130,6 +130,7 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
                 wait_ms: 0,
                 model: None,
                 provider: Some(ProviderKind::Cursor),
+                external_id: None,
                 usage: None,
             },
         )

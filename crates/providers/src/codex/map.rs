@@ -327,28 +327,23 @@ pub(crate) fn approval_cancel_reply(style: ApprovalStyle) -> Value {
 
 fn map_token_usage(params: &Value) -> Option<DriverEvent> {
     let usage = params.get("tokenUsage")?;
-    // `total` 是整条线程累计消耗，`last` 才是最近一次模型调用的真实当前上下文窗口占用（注意 `"last": null` 需回退 `total`）。
-    let current = usage
-        .get("last")
-        .filter(|v| v.is_object())
-        .or_else(|| usage.get("total").filter(|v| v.is_object()))
-        .unwrap_or(usage);
-    let used = current
-        .get("totalTokens")
-        .or_else(|| current.get("total_tokens"))
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            current
-                .get("inputTokens")
-                .or_else(|| current.get("input_tokens"))
-                .and_then(Value::as_u64)
-        })?;
     let limit = usage
         .get("modelContextWindow")
         .or_else(|| usage.get("model_context_window"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0);
-    Some(DriverEvent::ContextUpdated { used, limit })
+    // total 是整条线程的累计开销，缺少 last 时只更新已知窗口规格。
+    let current = usage.get("last").unwrap_or(usage);
+    let used = current
+        .get("totalTokens")
+        .or_else(|| current.get("total_tokens"))
+        .or_else(|| current.get("inputTokens"))
+        .or_else(|| current.get("input_tokens"))
+        .and_then(Value::as_u64);
+    match used {
+        Some(used) => Some(DriverEvent::ContextUpdated { used, limit }),
+        None => limit.map(|limit| DriverEvent::ContextWindow { limit }),
+    }
 }
 
 fn non_empty_str(obj: &Value, key: &str) -> Option<String> {
@@ -401,6 +396,17 @@ mod tests {
                 used: 22254,
                 limit: Some(258400)
             })
+        ));
+        let missing_last = map_token_usage(&json!({
+            "tokenUsage": {
+                "last": null,
+                "total": { "totalTokens": 27_738_834 },
+                "modelContextWindow": 950_000
+            }
+        }));
+        assert!(matches!(
+            missing_last,
+            Some(DriverEvent::ContextWindow { limit: 950_000 })
         ));
     }
 

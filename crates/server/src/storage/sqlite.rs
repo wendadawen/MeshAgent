@@ -14,6 +14,7 @@ use crate::storage::traits::{Store, StoreError, StoredLink};
 
 mod codec;
 mod links;
+mod telemetry_migration;
 
 use codec::{
     EventRow, SCHEMA, SESSION_COLS, SessionRow, UPSERT_SESSION_SQL, as_i64, as_u64, codec_err,
@@ -110,6 +111,7 @@ impl SqliteStore {
                 .execute(&pool)
                 .await;
         }
+        telemetry_migration::run(&pool).await?;
         Ok(Self { pool })
     }
 }
@@ -467,6 +469,28 @@ impl Store for SqliteStore {
         .await
         .map_err(query_err)?;
         rows.into_iter().map(EventRow::into_envelope).collect()
+    }
+
+    async fn last_cost_counter(
+        &self,
+        session_id: &str,
+        external_id: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let counter: Option<i64> = sqlx::query_scalar(
+            "SELECT json_extract(payload_json, '$.usage.cost_counter_usd_micros') FROM events \
+             WHERE session_id = ? AND event_type = 'turn_finished' \
+               AND json_extract(payload_json, '$.external_id') = ? \
+               AND json_type(payload_json, '$.usage.cost_counter_usd_micros') = 'integer' \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(external_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(query_err)?;
+        counter
+            .map(|value| as_u64(value, "cost_counter"))
+            .transpose()
     }
 
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {

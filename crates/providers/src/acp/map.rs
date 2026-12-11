@@ -79,6 +79,7 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
         cache_read_tokens,
         cache_creation_tokens,
         cost_usd_micros: None,
+        cost_counter_usd_micros: None,
     })
 }
 

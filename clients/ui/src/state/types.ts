@@ -192,6 +192,8 @@ export interface Timeline {
   context: number | null;
   /** 本会话上下文长度变化序列（由 Hub 权威下发并叠加实时增量）。 */
   contextHistory: ContextPoint[];
+  contextPeak: number;
+  contextCompactions: number;
   /** 会话已完成回合总数（来自 Hub 全量统计 + 实时增量，不受分页视口影响）。 */
   turnCount: number;
   /** 会话累计 token 用量（来自 Hub 全量统计 + 实时增量）。 */
