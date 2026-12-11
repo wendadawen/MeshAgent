@@ -31,7 +31,7 @@ pub(crate) struct ParsedClaudeQuestion {
     pub input: Value,
 }
 
-/// 始终让 Claude CLI 运行在 `default` 模式并经 `--permission-prompts=host` 回调宿主，
+/// Claude CLI 以 `default` 模式运行，并经 stdio 把审批请求回调到宿主，
 /// 由 `handle_control_request` 在 `Auto` 模式下毫秒级放行普通工具、同时保留 `AskUserQuestion` 交互提问卡片。
 pub(crate) fn claude_permission_mode(_permission: PermissionMode) -> &'static str {
     "default"
