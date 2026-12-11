@@ -302,8 +302,7 @@ async fn on_session_reset(
     let rebuilt = crate::sessions::handoff::build_handoff_context(engine, &sid)
         .await
         .ok()
-        .flatten()
-        .map(|(prompt, _)| prompt);
+        .flatten();
     let session = {
         let mut state = live.inner.lock().await;
         if let Some(prompt) = rebuilt {
@@ -465,6 +464,9 @@ async fn on_turn_finished(
         }
         err
     });
+    let connection_interrupted = error
+        .as_ref()
+        .is_some_and(|err| err.code == ErrorCode::AgentConnection);
     engine::persist(engine, &finished.session).await?;
     engine::publish_session(engine, &finished.session).await?;
     engine::publish(
@@ -487,6 +489,14 @@ async fn on_turn_finished(
     if finished.reset_failed_handoff_driver {
         relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
         live.force_stop_and_emit(engine).await;
+        if connection_interrupted {
+            // 原生线程已丢弃，续接时带上断流前收到的正文和工具结果。
+            match crate::sessions::handoff::build_handoff_context(engine, &session_id).await {
+                Ok(Some(handoff)) => live.inner.lock().await.pending_handoff = Some(handoff),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(%err, "更新失败轮的交接记录失败"),
+            }
+        }
     }
     if should_detach {
         live.detach_if_idle_locked(engine, None).await;

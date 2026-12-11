@@ -1,9 +1,4 @@
-//! T3 Code 风格的分级预算交接渲染器：
-//!
-//! - 严格控制单条交接消息 UTF-8 字节数 ≤ 140 KB，杜绝触碰 `agy` 192 KB 单条静默截断墙；
-//! - 优先 100% 完整保留所有轮次的对话正文（用户消息、助手回复、提问与回答）；
-//! - 仅当原始工具 stdout 撑爆单条预算时分级精简早期轮次的超长工具输出，并同步落盘原始日志供新 Agent 按需读取；
-//! - 永远锁死 `[用户最新消息]` 的安全预算，杜绝最新提问被截断导致答非所问。
+//! 交接记录按 UTF-8 字节预算生成，用户要求优先，超额原文保存到归档。
 
 use std::fmt::Write as _;
 
@@ -18,11 +13,13 @@ pub(super) const COMBINED_MAX_BYTES: usize = 175_000;
 pub(super) struct RenderedHandoff {
     pub inline: String,
     pub full_raw: Option<String>,
+    pub dialogue_preserved: bool,
 }
 
 #[derive(Clone, Copy)]
 enum ToolBudget {
     Full,
+    Dialogue,
     Tier1 {
         recent_turns: usize,
         recent_cap: usize,
@@ -35,7 +32,7 @@ enum ToolBudget {
     },
 }
 
-/// 按 T3 Code 分级预算渲染自最近一次 `/clear` 后的会话历史。
+/// 首先缩减工具日志，优先保留用户要求与对话正文。
 pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHandoff {
     let start = events
         .iter()
@@ -46,6 +43,7 @@ pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHa
         return RenderedHandoff {
             inline: String::new(),
             full_raw: None,
+            dialogue_preserved: true,
         };
     }
 
@@ -54,12 +52,14 @@ pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHa
         return RenderedHandoff {
             inline: String::new(),
             full_raw: None,
+            dialogue_preserved: true,
         };
     }
     if full.len() <= HANDOFF_MAX_BYTES {
         return RenderedHandoff {
             inline: full,
             full_raw: None,
+            dialogue_preserved: true,
         };
     }
 
@@ -76,6 +76,7 @@ pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHa
         return RenderedHandoff {
             inline: tier1,
             full_raw: Some(full),
+            dialogue_preserved: true,
         };
     }
 
@@ -92,37 +93,21 @@ pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHa
         return RenderedHandoff {
             inline: tier2,
             full_raw: Some(full),
+            dialogue_preserved: true,
         };
     }
 
-    // Tier 3：极端超长纯对话（数百轮）时保留首轮原始诉求 + 尽可能多的最近完整轮次，严格不超过单条字节上限。
-    let tier3 = render_head_and_recent_turns(
-        &turns,
-        ToolBudget::Tier2 {
-            recent_turns: 2,
-            recent_cap: 800,
-            older_cmd_cap: 80,
-        },
-        HANDOFF_MAX_BYTES,
-    );
+    let dialogue = render_turns(&turns, ToolBudget::Dialogue);
+    let dialogue_preserved = dialogue.len() <= HANDOFF_MAX_BYTES;
     RenderedHandoff {
-        inline: tier3,
+        inline: if dialogue_preserved {
+            dialogue
+        } else {
+            render_priority_history(&turns, HANDOFF_MAX_BYTES)
+        },
         full_raw: Some(full),
+        dialogue_preserved,
     }
-}
-
-/// 合并交接上下文与用户最新消息，确保 `[用户最新消息]` 永远 100% 完整且总字节数不超过单条安全护栏。
-pub(super) fn wrap_safe_handoff(handoff: &str, user_text: &str) -> String {
-    let suffix = format!("\n\n[用户最新消息]\n{user_text}");
-    if handoff.len() + suffix.len() <= COMBINED_MAX_BYTES {
-        return format!("{handoff}{suffix}");
-    }
-    let allowed = COMBINED_MAX_BYTES.saturating_sub(suffix.len() + 64);
-    if allowed == 0 {
-        return format!("[用户最新消息]\n{user_text}");
-    }
-    let kept_tail = tail_utf8_bytes(handoff, allowed);
-    format!("[较早交接上下文已按单条上限裁剪]\n{kept_tail}{suffix}")
 }
 
 fn split_turns(events: &[EventEnvelope]) -> Vec<&[EventEnvelope]> {
@@ -151,68 +136,81 @@ fn render_turns(turns: &[&[EventEnvelope]], budget: ToolBudget) -> String {
     out
 }
 
-fn render_head_and_recent_turns(
-    turns: &[&[EventEnvelope]],
-    budget: ToolBudget,
-    max_bytes: usize,
-) -> String {
-    let total = turns.len();
-    let rendered: Vec<String> = turns
+/// 超长对话先放用户的原始要求和回答，再用余量保留最近回复。各段分别裁剪，
+/// 永远不会因为最后一轮特别长而从整个交接文本的中间切起。
+fn render_priority_history(turns: &[&[EventEnvelope]], budget: usize) -> String {
+    let user_messages: Vec<_> = turns
         .iter()
-        .enumerate()
-        .map(|(idx, turn)| {
-            let from_end = total.saturating_sub(1).saturating_sub(idx);
-            render_single_turn(turn, from_end, budget)
+        .flat_map(|turn| turn.iter())
+        .filter_map(|env| match &env.event {
+            Event::UserMessage { text, .. } => Some(format!("### 用户\n{}\n\n", text.trim())),
+            Event::QuestionResolved { answer, .. } => {
+                Some(format!("### 用户回答\n{}\n\n", answer.trim()))
+            }
+            _ => None,
         })
         .collect();
-    if rendered.is_empty() {
-        return String::new();
-    }
-    if rendered.len() == 1 {
-        return tail_utf8_bytes(&rendered[0], max_bytes).to_owned();
+    let mut out = String::from("## 历史用户要求\n\n");
+    let user_budget = budget.saturating_sub(out.len() + 128);
+    let bytes: usize = user_messages.iter().map(String::len).sum();
+    if bytes <= user_budget {
+        for text in &user_messages {
+            out.push_str(text);
+        }
+    } else if let Some((first, rest)) = user_messages.split_first() {
+        let first = excerpt(first, user_budget / 4);
+        let allowance = user_budget.saturating_sub(first.len());
+        let mut available = allowance;
+        let mut kept = Vec::new();
+        for text in rest.iter().rev() {
+            if kept.is_empty() {
+                let last = excerpt(text, available);
+                available -= last.len();
+                kept.push(last);
+            } else if text.len() <= available {
+                available -= text.len();
+                kept.push(text.clone());
+            } else {
+                break;
+            }
+        }
+        out.push_str(&first);
+        if kept.len() < rest.len() {
+            let _ = writeln!(
+                out,
+                "\n中间 {} 条用户消息或回答见归档。\n",
+                rest.len() - kept.len()
+            );
+        }
+        for text in kept.into_iter().rev() {
+            out.push_str(&text);
+        }
     }
 
-    let first_cap = max_bytes / 4;
-    let first = if rendered[0].len() <= first_cap {
-        rendered[0].clone()
-    } else {
-        format!(
-            "{}\n…（首轮较长已截断）\n\n",
-            head_utf8_bytes(&rendered[0], first_cap)
-        )
-    };
-    let mut tail_parts: Vec<&str> = Vec::new();
-    let mut used = first.len() + 128;
-    let mut kept_tail_count = 0usize;
-    for item in rendered[1..].iter().rev() {
-        if used + item.len() > max_bytes && kept_tail_count > 0 {
-            break;
-        }
-        used += item.len();
-        tail_parts.push(item.as_str());
-        kept_tail_count += 1;
+    let recent_header = "\n## 最近对话节选\n\n";
+    let available = budget.saturating_sub(out.len() + recent_header.len());
+    if available >= 1024
+        && let Some(turn) = turns.last()
+    {
+        let latest = render_single_turn(turn, 0, ToolBudget::Dialogue);
+        out.push_str(recent_header);
+        out.push_str(&excerpt(&latest, available));
     }
-    tail_parts.reverse();
-    let omitted = rendered
-        .len()
-        .saturating_sub(1)
-        .saturating_sub(kept_tail_count);
-    let mut out = String::with_capacity(max_bytes.min(used + 128));
-    out.push_str(&first);
-    if omitted > 0 {
-        let _ = writeln!(
-            out,
-            "---（中间省略了 {omitted} 轮较早对话，完整原始记录见下方归档文件）---\n"
-        );
+    out
+}
+
+fn excerpt(text: &str, max_bytes: usize) -> String {
+    const NOTE: &str = "\n…（此段节选，原文见归档）…\n";
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
-    for part in tail_parts {
-        out.push_str(part);
+    if max_bytes <= NOTE.len() {
+        return head_utf8_bytes(text, max_bytes).to_owned();
     }
-    if out.len() > max_bytes {
-        tail_utf8_bytes(&out, max_bytes).to_owned()
-    } else {
-        out
-    }
+    let room = max_bytes - NOTE.len();
+    let head = head_utf8_bytes(text, room / 2);
+    let tail = tail_utf8_bytes(text, room - head.len());
+    format!("{head}{NOTE}{tail}")
 }
 
 fn render_single_turn(events: &[EventEnvelope], from_end: usize, budget: ToolBudget) -> String {
@@ -253,6 +251,9 @@ fn render_single_turn(events: &[EventEnvelope], from_end: usize, budget: ToolBud
                 input_summary,
                 ..
             } => {
+                if matches!(budget, ToolBudget::Dialogue) {
+                    continue;
+                }
                 flush_assistant(&mut assistant_buf, &mut out);
                 let body = format_tool_input(input_summary, from_end, budget);
                 let _ = writeln!(out, "- 调用工具 `{name}`: {body}");
@@ -260,6 +261,9 @@ fn render_single_turn(events: &[EventEnvelope], from_end: usize, budget: ToolBud
             Event::ToolFinished {
                 ok, output_summary, ..
             } => {
+                if matches!(budget, ToolBudget::Dialogue) {
+                    continue;
+                }
                 flush_assistant(&mut assistant_buf, &mut out);
                 let status = if *ok { "成功" } else { "失败" };
                 match format_tool_output(output_summary, from_end, budget) {
@@ -287,7 +291,15 @@ fn render_single_turn(events: &[EventEnvelope], from_end: usize, budget: ToolBud
                 flush_assistant(&mut assistant_buf, &mut out);
                 let _ = writeln!(out, "- 用户回答：{answer}\n");
             }
-            Event::TurnFinished { .. } => flush_assistant(&mut assistant_buf, &mut out),
+            Event::TurnFinished {
+                ok, interrupted, ..
+            } => {
+                flush_assistant(&mut assistant_buf, &mut out);
+                if !ok {
+                    let status = if *interrupted { "打断" } else { "失败" };
+                    let _ = writeln!(out, "（此轮已{status}，上面的操作记录可能只有部分完成）\n");
+                }
+            }
             _ => {}
         }
     }
@@ -298,6 +310,7 @@ fn render_single_turn(events: &[EventEnvelope], from_end: usize, budget: ToolBud
 fn format_tool_input(text: &str, from_end: usize, budget: ToolBudget) -> String {
     match budget {
         ToolBudget::Full => text.to_owned(),
+        ToolBudget::Dialogue => String::new(),
         ToolBudget::Tier1 {
             recent_turns,
             recent_cap,
@@ -328,6 +341,7 @@ fn format_tool_input(text: &str, from_end: usize, budget: ToolBudget) -> String 
 fn format_tool_output(text: &str, from_end: usize, budget: ToolBudget) -> Option<String> {
     match budget {
         ToolBudget::Full => Some(text.to_owned()),
+        ToolBudget::Dialogue => None,
         ToolBudget::Tier1 {
             recent_turns,
             recent_cap,
@@ -459,9 +473,48 @@ mod tests {
             );
         }
 
-        let wrapped = wrap_safe_handoff(&res.inline, "你怎么搞的这么复杂？不能直接安装吗？");
-        assert!(wrapped.len() <= COMBINED_MAX_BYTES);
-        assert!(wrapped.ends_with("你怎么搞的这么复杂？不能直接安装吗？"));
+        assert!(res.dialogue_preserved);
+    }
+
+    #[test]
+    fn giant_last_turn_preserves_all_user_instructions_and_writes_original_history() {
+        let mut events = Vec::new();
+        for seq in 1..=254 {
+            events.push(env(
+                seq,
+                Event::UserMessage {
+                    text: format!("用户历史要求第 {seq} 条。"),
+                    images: Vec::new(),
+                },
+            ));
+        }
+        events.push(env(
+            255,
+            Event::ToolFinished {
+                call_id: "giant".into(),
+                ok: true,
+                output_summary: "工具的输出".repeat(12_000),
+                input_summary: None,
+            },
+        ));
+        events.push(env(
+            256,
+            Event::TextDelta {
+                text: format!("任务最后回复：{}结尾保留。", "细节".repeat(36_000)),
+            },
+        ));
+        let result = render_budgeted_transcript(&events);
+        assert!(!result.dialogue_preserved);
+        assert!(result.inline.len() <= HANDOFF_MAX_BYTES);
+        assert!(result.inline.contains("用户历史要求第 1 条。"));
+        assert!(result.inline.contains("用户历史要求第 128 条。"));
+        assert!(result.inline.contains("用户历史要求第 254 条。"));
+        assert!(result.inline.contains("结尾保留。"));
+        assert!(
+            result
+                .full_raw
+                .is_some_and(|raw| raw.contains("工具的输出"))
+        );
     }
 
     #[test]

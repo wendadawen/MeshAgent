@@ -73,6 +73,13 @@ async fn resolve_file(
             .ok_or_else(|| ErrorPayload::new(ErrorCode::PathNotFound, "工作目录不存在"))?
             .join(raw)
     };
+    if let Some(archive) = state
+        .sessions
+        .handoff_archive(session_id, &requested)
+        .await?
+    {
+        return Ok(ScopedFile::new(archive, None, None));
+    }
     // 只允许读取本项目、由会话引用的单个 Cursor 画布及配套数据文件。
     if absolute
         && let Some((target, source)) = external_files::cursor_canvas_artifact(&requested, &root)

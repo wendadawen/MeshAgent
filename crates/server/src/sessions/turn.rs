@@ -71,9 +71,17 @@ async fn begin_turn_with_kind(
             None
         }
     };
-    let driver_text = match handoff.as_deref() {
-        Some(ctx) => wrap_with_handoff(ctx, text),
-        None => text.to_owned(),
+    let driver_text = if let Some(ctx) = handoff.as_ref() {
+        let session = live.inner.lock().await.session.clone();
+        match wrap_with_handoff(engine, &session, ctx, text).await {
+            Ok(payload) => payload,
+            Err(err) => {
+                live.inner.lock().await.pending_handoff = handoff;
+                return Err(err);
+            }
+        }
+    } else {
+        text.to_owned()
     };
     let input = TurnInput {
         text: driver_text,

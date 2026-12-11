@@ -2,7 +2,7 @@
 
 import { memo } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { Button, IconButton } from "../../components/controls";
 import { errorLine } from "../../state/errors";
 import {
   clock,
@@ -16,7 +16,7 @@ import {
 import { useModels, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Entry, ModelInfo, Session, SwitchNoteMeta } from "../../state/types";
-import { copyText, fillComposer, openLightbox } from "../../state/ui";
+import { copyText, fillComposer, openLightbox, openWorkspaceFile } from "../../state/ui";
 import { useNow } from "../hooks";
 import { TurnView } from "./TurnView";
 import styles from "./Flow.module.css";
@@ -116,25 +116,27 @@ const EntryView = memo(function EntryView(props: {
     case "turn":
       return <TurnView sessionId={props.sessionId} turn={entry} isLast={props.isLast} />;
     case "note":
-      return <NoteRow text={entry.text} switched={entry.switched} />;
+      return <NoteRow sessionId={props.sessionId} text={entry.text} switched={entry.switched} />;
     case "error":
       return <div className={styles.error}>{errorLine(entry.error)}</div>;
   }
 });
 
-function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
+function NoteRow(props: { sessionId: string; text: string; switched?: SwitchNoteMeta }) {
   const models = useModels(props.switched?.provider);
-  const suffix = props.switched?.handoffPath
-    ? "（超长历史已生成 handoff.md）"
-    : props.switched?.hasContext
-      ? "（已延续上下文）"
-      : "";
+  const archive = props.switched?.handoffPath;
+  const suffix = !archive && props.switched?.hasContext ? "（待续接对话）" : "";
   const label = props.switched
     ? `已切换至 ${VENDOR_NAME[props.switched.provider]} · ${modelLabel(models, props.switched.model, null, false)}${suffix}`
     : props.text;
   return (
     <div className={styles.note}>
       <span className={styles.noteText}>{label}</span>
+      {archive ? (
+        <Button size="xs" onClick={() => openWorkspaceFile(props.sessionId, archive)}>
+          查看交接归档
+        </Button>
+      ) : null}
     </div>
   );
 }
