@@ -30,9 +30,22 @@ impl ManagedBrowser {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    pub(super) async fn shutdown(&mut self) {
+    pub(super) async fn shutdown(&mut self) -> bool {
+        if !self.is_running() {
+            return true;
+        }
+        request_browser_close(self.port).await;
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            return true;
+        }
         let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        matches!(
+            tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await,
+            Ok(Ok(_))
+        )
     }
 }
 
@@ -81,68 +94,23 @@ pub(super) async fn probe_cdp_port(port: u16) -> Option<String> {
     probe_cdp_info(port).await.map(|p| p.name)
 }
 
-/// 从 Chrome `SingletonLock` 符号链接目标（格式 `<host>-<pid>`）提取托管 Chrome 进程号。
-#[cfg(unix)]
-fn parse_singleton_lock_pid(target: &str) -> Option<u32> {
-    let pid_str = target.rsplit('-').next()?;
-    let pid: u32 = pid_str.parse().ok()?;
-    (pid > 1).then_some(pid)
-}
-
-/// 优雅关闭卡死的无界面托管 Chrome：先发 CDP `Browser.close`；若因 GPU 合成器卡死无响应，
-/// 则仅对 `data_dir/browser-profile/SingletonLock` 指向的自有托管进程发送 `SIGTERM`（绝不触碰用户可见 Chrome）。
-pub(super) async fn close_headless_browser_gracefully(port: u16, data_dir: &Path) -> bool {
-    let Some(info) = probe_cdp_info(port).await else {
-        return true;
-    };
-    if !info.is_headless {
-        return false;
-    }
-    if let Some(raw_ws) = info.browser_ws_url
+/// 向已确认归属的 Chrome 请求正常退出。调用方需独立确认进程已退出。
+pub(super) async fn request_browser_close(port: u16) {
+    if let Some(info) = probe_cdp_info(port).await
+        && info.is_headless
+        && let Some(raw_ws) = info.browser_ws_url
         && let Ok(ws_url) = normalize_loopback_ws_url(&raw_ws)
         && let Ok(Ok((mut ws, _))) =
             tokio::time::timeout(HTTP_TIMEOUT, tokio_tungstenite::connect_async(&ws_url)).await
     {
-        let close_msg = Message::Text(
+        let close = Message::Text(
             json!({ "id": 1, "method": "Browser.close", "params": {} })
                 .to_string()
                 .into(),
         );
-        let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.send(close_msg)).await;
-        let _ = ws.close(None).await;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
-        while tokio::time::Instant::now() < deadline {
-            if probe_cdp_port(port).await.is_none() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.send(close)).await;
+        let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.close(None)).await;
     }
-    #[cfg(unix)]
-    {
-        let lock_path = data_dir.join("browser-profile").join("SingletonLock");
-        if let Ok(link) = std::fs::read_link(&lock_path)
-            && let Some(pid) = link.to_str().and_then(parse_singleton_lock_pid)
-        {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-            while tokio::time::Instant::now() < deadline {
-                if probe_cdp_port(port).await.is_none() {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = data_dir;
-    probe_cdp_port(port).await.is_none()
 }
 
 /// 并发探测常用回环调试端口，优先复用用户或外部浏览器 MCP 已经打开的 Chrome。
@@ -418,17 +386,6 @@ mod tests {
     use crate::workspace::web::WebPreviewManager;
     use mesh_protocol::Event;
     use tokio::sync::broadcast;
-
-    #[cfg(unix)]
-    #[test]
-    fn parses_singleton_lock_pid_safely() {
-        assert_eq!(
-            parse_singleton_lock_pid("MacBook-Pro-2.local-86584"),
-            Some(86584)
-        );
-        assert_eq!(parse_singleton_lock_pid("host-1"), None);
-        assert_eq!(parse_singleton_lock_pid("invalid"), None);
-    }
 
     #[tokio::test]
     #[ignore = "需要本机安装 Chrome，用于真机冒烟验证"]
