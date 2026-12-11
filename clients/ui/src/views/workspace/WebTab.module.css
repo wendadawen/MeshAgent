@@ -205,3 +205,11 @@
   font-size: var(--fs-sm);
   color: var(--color-text-4);
 }
+
+.downloadHint {
+  max-width: var(--read-w);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
