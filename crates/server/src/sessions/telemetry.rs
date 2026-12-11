@@ -29,12 +29,8 @@ pub(super) async fn on_context(
 ) -> Result<(), SessionError> {
     let session = {
         let mut state = live.inner.lock().await;
-        let next_used = used.or_else(|| {
-            reset
-                .is_none()
-                .then_some(state.session.context_used)
-                .flatten()
-        });
+        // 压缩边界可晚于压缩后的水位事件。记下事实，保留最近一次真实测量。
+        let next_used = used.or(state.session.context_used);
         let next_limit = limit
             .filter(|&n| n > 0)
             .unwrap_or(state.session.context_limit);

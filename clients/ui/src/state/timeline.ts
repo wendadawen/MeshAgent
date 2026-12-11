@@ -282,7 +282,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       const counted = env.seq > t.statsSeq;
       return {
         ...t,
-        context: measured ? ev.used : null,
+        context: measured ? ev.used : ev.reset === "compact" ? t.context : null,
         statsSeq: Math.max(t.statsSeq, env.seq),
         contextPeak: measured && counted ? Math.max(t.contextPeak, ev.used) : t.contextPeak,
         contextCompactions: t.contextCompactions + (counted && ev.reset === "compact" ? 1 : 0),

@@ -350,6 +350,7 @@ async fn pump_inbound(
     let mut streamed_item_ids = std::collections::HashSet::<String>::new();
     let mut streamed_any_delta = false;
     let mut saw_item_id = false;
+    let mut saw_compaction_item = false;
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
@@ -366,6 +367,7 @@ async fn pump_inbound(
                     streamed_item_ids.clear();
                     streamed_any_delta = false;
                     saw_item_id = false;
+                    saw_compaction_item = false;
                     let (ok, interrupted, err) = parse_turn_completed(&params);
                     let cancelled = state.cancelled.load(Ordering::SeqCst) || interrupted;
                     let error = err
@@ -375,12 +377,25 @@ async fn pump_inbound(
                     continue;
                 }
                 if method == "thread/compacted" {
-                    let _ = state.events.send(DriverEvent::ContextCompacted);
-                    if state.compacting.load(Ordering::SeqCst) {
+                    // 较早的 CLI 不提供 contextCompaction item。
+                    if !saw_compaction_item {
+                        let _ = state.events.send(DriverEvent::ContextCompacted);
+                    }
+                    if !saw_compaction_item && state.compacting.load(Ordering::SeqCst) {
                         streamed_item_ids.clear();
                         streamed_any_delta = false;
                         saw_item_id = false;
                         state.finish_turn(true, false, None).await;
+                    }
+                    continue;
+                }
+                if matches!(method.as_str(), "item/started" | "item/completed")
+                    && params.pointer("/item/type").and_then(Value::as_str)
+                        == Some("contextCompaction")
+                {
+                    saw_compaction_item = true;
+                    if method == "item/completed" {
+                        let _ = state.events.send(DriverEvent::ContextCompacted);
                     }
                     continue;
                 }
