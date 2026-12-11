@@ -220,3 +220,34 @@
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+
+.downloadAnchor {
+  position: relative;
+  display: flex;
+}
+
+.downloadList {
+  max-width: min(var(--panel-w), 85vw);
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: var(--radius-md);
+}
+
+.downloadRow + .downloadRow {
+  border-top: 1px solid var(--color-line);
+  margin-top: var(--radius-sm);
+  padding-top: var(--radius-sm);
+}
+
+.downloadActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--radius-sm);
+}
+
+.downloadStatus {
+  flex: 1;
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}

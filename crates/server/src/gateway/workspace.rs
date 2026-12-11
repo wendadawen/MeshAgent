@@ -433,6 +433,54 @@ pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command)
             Ok(text) => ok(Reply::WebCdpText { text }),
             Err(err) => fail(err),
         },
+        Command::WebDownloadList { session_id } => {
+            let owner = match session_owner_id(state, Some(&session_id)).await {
+                Ok(Some(owner)) => owner,
+                Ok(None) => return fail(ErrorCode::InvalidInput),
+                Err(err) => return fail(err),
+            };
+            ok(Reply::WebDownloads {
+                downloads: state.web_preview.list_web_downloads(&owner).await,
+            })
+        }
+        Command::WebDownloadRead {
+            session_id,
+            download_id,
+            offset,
+            revision,
+        } => {
+            let owner = match session_owner_id(state, Some(&session_id)).await {
+                Ok(Some(owner)) => owner,
+                Ok(None) => return fail(ErrorCode::InvalidInput),
+                Err(err) => return fail(err),
+            };
+            match state
+                .web_preview
+                .read_web_download(&owner, &download_id, offset, revision.as_deref())
+                .await
+            {
+                Ok(chunk) => ok(Reply::FileChunk(chunk)),
+                Err(err) => fail(err),
+            }
+        }
+        Command::WebDownloadRemove {
+            session_id,
+            download_id,
+        } => {
+            let owner = match session_owner_id(state, Some(&session_id)).await {
+                Ok(Some(owner)) => owner,
+                Ok(None) => return fail(ErrorCode::InvalidInput),
+                Err(err) => return fail(err),
+            };
+            match state
+                .web_preview
+                .remove_web_download(&owner, &download_id)
+                .await
+            {
+                Ok(()) => ok(Reply::Ok),
+                Err(err) => fail(err),
+            }
+        }
         _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
     }
 }

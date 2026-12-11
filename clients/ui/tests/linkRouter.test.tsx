@@ -57,6 +57,8 @@ describe("linkRouter", () => {
     const hub = { hubId:"hub",name:"Hub",lanUrls:["ws://192.168.1.5:39771/ws"],relayUrl:null,lanFirst:true,useRelay:false };
     useMesh.setState({ hubId:"hub",hubs:[hub] });
     expect(directDownloadUrl(local)).toBeNull();
+    expect(directDownloadUrl("http://192.168.0.8/report.zip")).toBeNull();
+    expect(directDownloadUrl("https://files.example.com/report.zip", "https://files.example.com/report")).toBeNull();
     expect(directDownloadUrl("https://localhost.example.com/report.zip")).toBeTruthy();
     useMesh.setState({ hubs:[{...hub,lanUrls:["ws://127.0.0.1:39771/ws"]}] });
     expect(directDownloadUrl(local)).toBe(local);

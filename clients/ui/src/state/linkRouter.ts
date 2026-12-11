@@ -15,12 +15,31 @@ function safeDecode(raw: string): string {
   }
 }
 
-/** 回环地址属于 Hub 宿主机，远端 Link 不应将它交给当前设备的浏览器。 */
+function hubLocalHost(hostname: string): boolean {
+  const host = hostname.replace(/\.$/, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+  if (/^\[(?:::1\]|::ffff:|f[cd]|fe[89ab])/.test(host)) return true;
+  if (!host.includes(".") && !host.startsWith("[")) return true;
+  const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
+  if (!ip) return false;
+  const first = Number(ip[1]);
+  const second = Number(ip[2]);
+  return (
+    first === 0 ||
+    first === 10 ||
+    first === 127 ||
+    (first === 169 && second === 254) ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168)
+  );
+}
+
+/** 回环和内网地址由 Hub 宿主机的浏览器访问。 */
 export function canOpenDownloadOnClient(raw: string): boolean {
   try {
     const url = new URL(raw);
     if (!["http:", "https:"].includes(url.protocol)) return false;
-    if (!/^(?:localhost\.?$|127(?:\.\d{1,3}){3}$|\[::1\]$)/.test(url.hostname)) return true;
+    if (!hubLocalHost(url.hostname)) return true;
     const state = useMesh.getState();
     return isOnThisMachine(state.hubs.find((hub) => hub.hubId === state.hubId));
   } catch {
@@ -29,10 +48,14 @@ export function canOpenDownloadOnClient(raw: string): boolean {
 }
 
 /** 安装包、压缩包等直接下载地址由当前设备的系统浏览器处理。 */
-export function directDownloadUrl(raw: string): string | null {
+export function directDownloadUrl(raw: string, currentPageUrl?: string): string | null {
   try {
     const url = new URL(raw.trim());
     if (!canOpenDownloadOnClient(url.href)) return null;
+    // 已打开的同源页面可能依赖 Hub 浏览器的登录态，继续在当前浏览器下载。
+    if (currentPageUrl && new URL(currentPageUrl).origin === url.origin) {
+      return null;
+    }
     const path = safeDecode(url.pathname).toLowerCase();
     if (
       /\.(?:dmg|pkg|apk|ipa|exe|msi|msix|appimage|deb|rpm|iso|zip|7z|rar|tar|tgz|gz|bz2|xz|zst|docx|xlsx|pptx)$/.test(

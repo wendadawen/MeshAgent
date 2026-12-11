@@ -60,6 +60,7 @@ export type {
   WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
+  WebDownloadInfo,
 } from "../protocol";
 
 /** 斜杠命令（全部由界面自己执行，不经过 Hub）。 */

@@ -23,6 +23,7 @@ import {
 } from "../../state/workspace";
 import { WebStage } from "./WebStage";
 import { WebAddressForm } from "./WebAddressForm";
+import { WebDownloadsButton } from "./WebDownloadsButton";
 import { WebKeyboardBar } from "./WebKeyboardBar";
 import { WebPreviewNotice, type WebDownloadNotice } from "./WebPreviewNotice";
 import { WebTextReader } from "./WebTextReader";
@@ -247,7 +248,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     async (livePort: number, url: string) => {
       try {
         const curTarget = targetRef.current;
-        const download = directDownloadUrl(url);
+        const download = directDownloadUrl(url, lastSyncedUrlRef.current);
         if (download) {
           openExternalUrl(download);
           return;
@@ -397,7 +398,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       waitingFrameRef.current = null;
       if (event.type === "web_download_requested") {
         setBootError(null);
-        setDownloadNotice({ url: event.url, fileName: event.file_name });
+        setDownloadNotice(event.download_id ? null : { url: event.url, fileName: event.file_name });
         return;
       }
       if (event.type === "web_preview_failed") {
@@ -442,7 +443,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   const goToUrl = async () => {
     const raw = urlInput.trim();
     if (!raw) return;
-    const download = directDownloadUrl(raw);
+    const download = directDownloadUrl(raw, lastSyncedUrlRef.current);
     if (download) {
       openExternalUrl(download);
       setUrlInput(isBlankBrowserUrl(lastSyncedUrlRef.current) ? "" : lastSyncedUrlRef.current);
@@ -529,6 +530,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           }}
           onSubmit={() => void goToUrl()}
         />
+        <WebDownloadsButton sessionId={session.id} ownerId={session.parent_id ?? session.id} />
         <IconButton
           title="提取页面正文（便于划选复制）"
           disabled={!target}

@@ -431,7 +431,8 @@ async fn run_filtered_relay(
                                 let opener = ti.and_then(|v| v.get("openerId")).and_then(Value::as_str);
                                 if ttype == "page" {
                                     let (owned, newly_claimed) = web
-                                        .proxy_claim_page(tid, opener, &owner_id, !pending_creates.is_empty())
+                                        .proxy_claim_page(tid, opener, &owner_id, !pending_creates.is_empty(),
+                                            ti.and_then(|v| v.get("url")).and_then(Value::as_str))
                                         .await;
                                     if !owned {
                                         let waiting = val
@@ -482,9 +483,6 @@ async fn run_filtered_relay(
                                 if (is_page || is_destroyed)
                                     && owner.as_deref() == Some(owner_id.as_str())
                                 {
-                                    if is_destroyed && !tid.is_empty() {
-                                        web.proxy_remove_target(tid).await;
-                                    }
                                     let now = Instant::now();
                                     let allow = is_destroyed
                                         || last_info_notify.is_none_or(|t| now.duration_since(t) >= NOTIFY_DEBOUNCE);
