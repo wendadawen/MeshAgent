@@ -157,68 +157,73 @@ export function RosterEditor(props: {
               ];
           return (
             <div key={row.id} className={styles.rosterRow}>
-              <div className={styles.rosterLine}>
-                <div className={styles.rosterChoice}>
-                  <SearchableSelect
-                    value={row.provider}
-                    title="Agent"
-                    searchThreshold={8}
-                    wide
-                    groups={[{ options: providerOptions }]}
-                    onChange={(v) => changeProvider(idx, v as ProviderKind)}
-                  />
-                </div>
-                <div className={styles.rosterModel}>
-                  <SearchableSelect
-                    value={row.model}
-                    title="模型"
-                    wide
-                    searchThreshold={8}
-                    searchPlaceholder="搜索模型…"
-                    emptyText="无匹配模型"
-                    placeholder="无可用模型"
-                    disabled={modelOptions.length === 0}
-                    groups={[{ options: modelOptions }]}
-                    onChange={(v) => changeModel(idx, row.provider, v)}
-                  />
-                </div>
-                {curModel && curModel.efforts.length > 1 ? (
+              <div className={styles.rosterHead}>
+                <div className={styles.rosterLine}>
                   <div className={styles.rosterChoice}>
                     <SearchableSelect
-                      value={
-                        row.effort && curModel.efforts.includes(row.effort)
-                          ? row.effort
-                          : (curModel.default_effort ?? "")
-                      }
-                      title="推理强度"
-                      wide
+                      value={row.provider}
+                      title="Agent"
                       searchThreshold={8}
-                      groups={[{ options: curModel.efforts.map((e) => ({ value: e, label: e })) }]}
-                      onChange={(v) => updateRow(idx, { effort: v })}
+                      wide
+                      groups={[{ options: providerOptions }]}
+                      onChange={(v) => changeProvider(idx, v as ProviderKind)}
                     />
                   </div>
-                ) : null}
-                {tiers.length > 1 ? (
-                  <div className={styles.rosterChoice}>
+                  <div className={styles.rosterModel}>
                     <SearchableSelect
-                      value={
-                        row.context_tier && tiers.includes(row.context_tier)
-                          ? row.context_tier
-                          : (curModel?.default_context_tier ?? "")
-                      }
-                      title="上下文窗口"
+                      value={row.model}
+                      title="模型"
                       wide
                       searchThreshold={8}
-                      groups={[
-                        { options: tiers.map((t) => ({ value: t, label: formatContextTier(t) })) },
-                      ]}
-                      onChange={(v) => updateRow(idx, { context_tier: v })}
+                      searchPlaceholder="搜索模型…"
+                      emptyText="无匹配模型"
+                      placeholder="无可用模型"
+                      disabled={modelOptions.length === 0}
+                      groups={[{ options: modelOptions }]}
+                      onChange={(v) => changeModel(idx, row.provider, v)}
                     />
                   </div>
-                ) : tiers.length === 1 ? (
-                  <Tag>{formatContextTier(tiers[0])}</Tag>
-                ) : null}
-                <span className={styles.spacer} />
+                  {curModel && curModel.efforts.length > 1 ? (
+                    <div className={styles.rosterChoice}>
+                      <SearchableSelect
+                        value={
+                          row.effort && curModel.efforts.includes(row.effort)
+                            ? row.effort
+                            : (curModel.default_effort ?? "")
+                        }
+                        title="推理强度"
+                        wide
+                        searchThreshold={8}
+                        groups={[
+                          { options: curModel.efforts.map((e) => ({ value: e, label: e })) },
+                        ]}
+                        onChange={(v) => updateRow(idx, { effort: v })}
+                      />
+                    </div>
+                  ) : null}
+                  {tiers.length > 1 ? (
+                    <div className={styles.rosterChoice}>
+                      <SearchableSelect
+                        value={
+                          row.context_tier && tiers.includes(row.context_tier)
+                            ? row.context_tier
+                            : (curModel?.default_context_tier ?? "")
+                        }
+                        title="上下文窗口"
+                        wide
+                        searchThreshold={8}
+                        groups={[
+                          {
+                            options: tiers.map((t) => ({ value: t, label: formatContextTier(t) })),
+                          },
+                        ]}
+                        onChange={(v) => updateRow(idx, { context_tier: v })}
+                      />
+                    </div>
+                  ) : tiers.length === 1 ? (
+                    <Tag>{formatContextTier(tiers[0])}</Tag>
+                  ) : null}
+                </div>
                 <IconButton size="sm" title="删除此行" onClick={() => removeRow(idx)}>
                   <Icon name="x" size={13} />
                 </IconButton>
@@ -255,7 +260,6 @@ export function RosterEditor(props: {
                     />
                   </label>
                 ) : null}
-                <span className={styles.spacer} />
                 <div className={styles.rosterStepper}>
                   <span>并发</span>
                   <Button
