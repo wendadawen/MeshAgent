@@ -512,6 +512,7 @@ fn emit_download(
             tab_id: tab_id.to_owned(),
             url,
             file_name,
+            download_id: None,
         },
     });
 }

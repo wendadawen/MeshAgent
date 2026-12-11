@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod device;
 mod editor;
+mod file_saves;
 pub mod local_hub;
 pub mod updater;
 
@@ -111,6 +112,7 @@ pub fn run() {
                 local_hub: LocalHub::new(),
             });
             app.manage(UpdaterState::default());
+            app.manage(file_saves::FileSaves::default());
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs);
             Ok(())
         })
@@ -136,7 +138,10 @@ pub fn run() {
             commands::mesh_open_external,
             commands::mesh_open_local_path,
             editor::mesh_open_workspace_editor,
-            commands::mesh_save_file,
+            file_saves::mesh_begin_save_file,
+            file_saves::mesh_write_save_file_chunk,
+            file_saves::mesh_finish_save_file,
+            file_saves::mesh_abort_save_file,
             updater::mesh_update_state,
             updater::mesh_update_check,
             updater::mesh_update_install,

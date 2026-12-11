@@ -47,6 +47,19 @@ function detectHostPlatform(): HostPlatform {
   return "web";
 }
 
+async function saveDesktopFile(input: SaveFileInput): Promise<string> {
+  const token = await invoke<number>("mesh_begin_save_file", { fileName: input.fileName });
+  try {
+    for await (const base64 of input.chunks) {
+      await invoke("mesh_write_save_file_chunk", { token, base64 });
+    }
+    return await invoke<string>("mesh_finish_save_file", { token });
+  } catch (err) {
+    await invoke("mesh_abort_save_file", { token }).catch(() => undefined);
+    throw err;
+  }
+}
+
 export function createTauriBridge(): ClientBridge {
   let listenerReady: Promise<void> = Promise.resolve();
   const platform = detectHostPlatform();
@@ -129,26 +142,13 @@ export function createTauriBridge(): ClientBridge {
       openAndroidExternal(url) ? Promise.resolve() : invoke("mesh_open_external", { url }),
     ...(isMobile
       ? hasAndroidFileSaver()
-        ? {
-            saveFile: (input: SaveFileInput) =>
-              new Promise<string>((resolve, reject) => {
-                try {
-                  resolve(saveAndroidFile(input));
-                } catch (err) {
-                  reject(err);
-                }
-              }),
-          }
+        ? { saveFile: saveAndroidFile }
         : {}
       : {
           openLocalPath: (path: string) => invoke("mesh_open_local_path", { path }),
           openWorkspaceEditor: (hubId, sessionId, editor, relativePath) =>
             invoke("mesh_open_workspace_editor", { hubId, sessionId, editor, relativePath }),
-          saveFile: (input: SaveFileInput) =>
-            invoke<string>("mesh_save_file", {
-              fileName: input.fileName,
-              base64: input.base64,
-            }),
+          saveFile: saveDesktopFile,
         }),
     ...(hasAndroidClipboard()
       ? {

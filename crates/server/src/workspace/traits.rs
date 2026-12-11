@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use mesh_protocol::{
-    DirEntryInfo, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
-    GitCommitInfo, GitStatusFile,
+    DirEntryInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitStatusFile,
 };
 use thiserror::Error;
 
@@ -58,8 +58,16 @@ pub trait FileSystem: Send + Sync {
     /// 只读读取项目根目录内的指定文件（大文件自动截断，二进制文件安全标记）。
     async fn read_file(&self, root: &Path, rel_path: &str) -> Result<FileContent, WorkspaceError>;
 
-    /// 只读读取已通过安全鉴权的宿主机绝对路径文件（与 `read_file` 共享大小限制与预览格式规则）。
+    /// 预览已通过鉴权的规范化路径（与 `read_file` 共享大小限制与预览格式规则）。
     async fn read_external_file(&self, abs_path: &Path) -> Result<FileContent, WorkspaceError>;
+
+    /// 分片读取已鉴权的规范化文件，检查下载期间文件版本是否发生变化。
+    async fn read_file_chunk(
+        &self,
+        path: &Path,
+        offset: u64,
+        revision: Option<&str>,
+    ) -> Result<FileChunk, WorkspaceError>;
 
     /// 在项目根目录内按文件名或文本内容搜索（自动跳过 `.git`/`node_modules`/`target`）。
     async fn search_files(

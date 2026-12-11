@@ -116,6 +116,42 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn is_workspace_file_shared(
+        &self,
+        session_id: &str,
+        path: &str,
+    ) -> Result<bool, StoreError> {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workspace_file_grants WHERE session_id = ? AND path = ?)",
+        )
+        .bind(session_id)
+        .bind(path)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(query_err)?;
+        Ok(found != 0)
+    }
+
+    async fn set_workspace_file_shared(
+        &self,
+        session_id: &str,
+        path: &str,
+        shared: bool,
+    ) -> Result<(), StoreError> {
+        let sql = if shared {
+            "INSERT OR IGNORE INTO workspace_file_grants (session_id, path) VALUES (?, ?)"
+        } else {
+            "DELETE FROM workspace_file_grants WHERE session_id = ? AND path = ?"
+        };
+        sqlx::query(sql)
+            .bind(session_id)
+            .bind(path)
+            .execute(&self.pool)
+            .await
+            .map_err(query_err)?;
+        Ok(())
+    }
+
     async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
         let row: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?")
             .bind(key)

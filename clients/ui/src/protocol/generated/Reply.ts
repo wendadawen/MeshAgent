@@ -5,6 +5,7 @@ import type { CdpTargetInfo } from "./CdpTargetInfo";
 import type { DirEntryInfo } from "./DirEntryInfo";
 import type { EventEnvelope } from "./EventEnvelope";
 import type { ExternalMcpServer } from "./ExternalMcpServer";
+import type { FileChunk } from "./FileChunk";
 import type { FileContent } from "./FileContent";
 import type { FileEntry } from "./FileEntry";
 import type { FileSearchMatch } from "./FileSearchMatch";
@@ -26,6 +27,7 @@ import type { SessionStats } from "./SessionStats";
 import type { SessionUsageRank } from "./SessionUsageRank";
 import type { TerminalInfo } from "./TerminalInfo";
 import type { WebBrowserInfo } from "./WebBrowserInfo";
+import type { WebDownloadInfo } from "./WebDownloadInfo";
 
 /**
  * 对应指令的强类型返回载荷。
@@ -38,4 +40,4 @@ has_more: boolean, queue: Array<QueuedMessage>, pending_approvals: Array<Approva
 /**
  * 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
  */
-stats?: SessionStats, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "slept", count: number, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, } | { "type": "workspace_files", entries: Array<FileEntry>, } | { "type": "workspace_file" } & FileContent | { "type": "workspace_search", matches: Array<FileSearchMatch>, } | { "type": "workspace_git_graph", current_branch: string | null, dirty_count: number, dirty_files: Array<GitStatusFile>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "terminals", terminals: Array<TerminalInfo>, } | { "type": "terminal" } & TerminalInfo | { "type": "terminal_snapshot", data_base64: string, exited: boolean, exit_code: number | null, } | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, } | { "type": "session_usage_ranking", items: Array<SessionUsageRank>, };
+stats?: SessionStats, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "slept", count: number, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, } | { "type": "workspace_files", entries: Array<FileEntry>, } | { "type": "workspace_file" } & FileContent | { "type": "file_chunk" } & FileChunk | { "type": "web_downloads", downloads: Array<WebDownloadInfo>, } | { "type": "workspace_search", matches: Array<FileSearchMatch>, } | { "type": "workspace_git_graph", current_branch: string | null, dirty_count: number, dirty_files: Array<GitStatusFile>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "terminals", terminals: Array<TerminalInfo>, } | { "type": "terminal" } & TerminalInfo | { "type": "terminal_snapshot", data_base64: string, exited: boolean, exit_code: number | null, } | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, } | { "type": "session_usage_ranking", items: Array<SessionUsageRank>, };

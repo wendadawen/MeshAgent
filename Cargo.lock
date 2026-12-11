@@ -1034,6 +1034,7 @@ dependencies = [
 name = "mesh-e2e"
 version = "0.5.28"
 dependencies = [
+ "base64 0.22.1",
  "mesh-connector",
  "mesh-protocol",
  "mesh-server",

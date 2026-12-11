@@ -178,6 +178,10 @@ pub enum Event {
         tab_id: String,
         url: String,
         file_name: String,
+        // 托管浏览器已接收的下载 ID。旧 Hub 或外部浏览器的提示没有 ID。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        download_id: Option<String>,
     },
     /// 网页实况流异常退出，客户端应提供明确的连接恢复入口。
     WebPreviewFailed { tab_id: String, detail: String },

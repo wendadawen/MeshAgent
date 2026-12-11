@@ -9,7 +9,7 @@ import { SearchableSelect } from "../src/components/SearchableSelect";
 import { ToolCard } from "../src/components/ToolCard";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
-import { downloadFile } from "../src/state/ui";
+import { downloadFile } from "../src/state/downloads";
 import type { Entry, ModelInfo } from "../src/state/types";
 import { findMatchingEntryKeys } from "../src/views/chat/ChatSearchBar";
 import { QuotaPopover } from "../src/views/chat/QuotaPopover";
@@ -303,10 +303,13 @@ describe("搜索与筛选能力", () => {
     try {
       // 超过 512KB 分片阈值以验证多分片写入
       const bigB64 = "QUJD".repeat(140_000);
-      const saved = saveAndroidFile({
+      const saved = await saveAndroidFile({
         fileName: "report.md",
         mimeType: "text/markdown",
-        base64: bigB64,
+        chunks: (async function* () {
+          yield bigB64.slice(0, 512 * 1024);
+          yield bigB64.slice(512 * 1024);
+        })(),
       });
       expect(saved).toBe("report.md");
       expect(chunks.length).toBeGreaterThan(1);

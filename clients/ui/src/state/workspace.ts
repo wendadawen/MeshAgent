@@ -15,6 +15,7 @@ import type {
   WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
+  WebDownloadInfo,
 } from "../protocol";
 import { invoke } from "./connection";
 import { unexpected } from "./errors";
@@ -42,6 +43,16 @@ export async function readWorkspaceFile(sessionId: string, path: string): Promis
   if (reply.type !== "workspace_file") throw unexpected(reply);
   const { type: _, ...file } = reply;
   return file;
+}
+
+export async function setWorkspaceFileShared(sessionId: string, path: string, shared: boolean) {
+  const reply = await invoke({
+    type: "workspace_set_file_shared",
+    session_id: sessionId,
+    path,
+    shared,
+  });
+  if (reply.type !== "ok") throw unexpected(reply);
 }
 
 export async function searchWorkspaceFiles(
@@ -279,6 +290,21 @@ export async function extractCdpText(tabId: string, selectionOnly: boolean): Pro
   });
   if (reply.type !== "web_cdp_text") throw unexpected(reply);
   return reply.text;
+}
+
+export async function listWebDownloads(sessionId: string): Promise<WebDownloadInfo[]> {
+  const reply = await invoke({ type: "web_download_list", session_id: sessionId });
+  if (reply.type !== "web_downloads") throw unexpected(reply);
+  return reply.downloads;
+}
+
+export async function removeWebDownload(sessionId: string, downloadId: string) {
+  const reply = await invoke({
+    type: "web_download_remove",
+    session_id: sessionId,
+    download_id: downloadId,
+  });
+  if (reply.type !== "ok") throw unexpected(reply);
 }
 
 export async function readServerLog(

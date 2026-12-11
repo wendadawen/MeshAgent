@@ -16,7 +16,7 @@ pub struct FileEntry {
     pub size: u64,
 }
 
-/// 工作区文件只读预览载荷（超大文本自动截断；图片 ≤4MB 以 Base64 附带 MIME 预览）。
+/// 工作区文件只读预览载荷（超大文本自动截断，图片与 PDF 按预览上限返回）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FileContent {
     pub path: String,
@@ -32,6 +32,44 @@ pub struct FileContent {
     /// 图片文件的 Base64 编码字节（仅在体积合规时下发）。
     #[serde(default)]
     pub data_base64: Option<String>,
+    // 仅管理员预览需单独授权的外部文件时返回其共享状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shared_with_write: Option<bool>,
+}
+
+/// 原始文件的有界分片。revision 在整个下载期间必须一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FileChunk {
+    pub file_name: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    pub revision: String,
+    #[ts(type = "number")]
+    pub offset: u64,
+    pub data_base64: String,
+}
+
+/// Hub 浏览器下载状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDownloadStatus {
+    Downloading,
+    Completed,
+    Canceled,
+}
+
+/// 浏览器通过自身登录态取得的附件。文件 ID 仅在所属根会话内有效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebDownloadInfo {
+    pub id: String,
+    pub file_name: String,
+    #[ts(type = "number")]
+    pub received_bytes: u64,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    pub status: WebDownloadStatus,
 }
 
 /// 工作区文件名或内容搜索命中项。

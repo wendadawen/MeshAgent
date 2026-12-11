@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconName } from "./Icon";
+import { Button } from "./controls";
 import { isNativeImeEvent } from "./keys";
 import styles from "./overlays.module.css";
 
@@ -154,7 +155,14 @@ export function Dialog(props: {
 
 /** 全局轻提示与独立错误提示条：错误具备明显错误语义边框与关闭按钮，带 `detail` 可展开查看。 */
 export function Toasts(props: {
-  items: { id: number; text: string; icon: IconName; tone: "info" | "error"; detail: string }[];
+  items: {
+    id: number;
+    text: string;
+    icon: IconName;
+    tone: "info" | "error";
+    detail: string;
+    action?: { label: string; onClick: () => void };
+  }[];
   onClose: (id: number) => void;
 }) {
   if (props.items.length === 0) return null;
@@ -162,7 +170,7 @@ export function Toasts(props: {
     <div className={styles.toasts}>
       {props.items.map((t) => {
         const isError = t.tone === "error";
-        const interactive = Boolean(t.detail) || isError;
+        const interactive = Boolean(t.detail || t.action) || isError;
         return (
           <div
             key={t.id}
@@ -183,7 +191,11 @@ export function Toasts(props: {
                 </details>
               ) : null}
             </div>
-            {interactive ? (
+            {t.action ? (
+              <Button size="xs" onClick={t.action.onClick}>
+                {t.action.label}
+              </Button>
+            ) : interactive ? (
               <button
                 type="button"
                 className={styles.toastClose}

@@ -1,7 +1,6 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import { saveNativeFile, writeNativeClipboard } from "./connection";
-import { reportError } from "./errors";
+import { writeNativeClipboard } from "./connection";
 import { toast, useMesh, type Dialog } from "./store";
 import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
 
@@ -345,66 +344,4 @@ export function openWorkspaceWeb(sessionId: string, url: string) {
 
 export function clearWebOpenRequest(tick: number) {
   useMesh.setState((s) => (s.webOpenRequest?.tick === tick ? { webOpenRequest: null } : s));
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  const parts: string[] = [];
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    const slice = bytes.subarray(i, i + step);
-    let bin = "";
-    for (let j = 0; j < slice.length; j += 1) {
-      bin += String.fromCharCode(slice[j] ?? 0);
-    }
-    parts.push(bin);
-  }
-  return btoa(parts.join(""));
-}
-
-function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(b64);
-  const buf = new ArrayBuffer(binary.length);
-  const bytes = new Uint8Array(buf);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-/** 统一文件下载入口：移动端优先走宿主原生写入系统「下载」目录并提示，桌面/浏览器端走标准 Blob 下载。 */
-export async function downloadFile(input: {
-  fileName: string;
-  mimeType: string;
-  base64?: string;
-  text?: string;
-}): Promise<void> {
-  try {
-    const b64 =
-      input.base64 !== undefined
-        ? input.base64
-        : bytesToBase64(new TextEncoder().encode(input.text ?? ""));
-    const saved = await saveNativeFile({
-      fileName: input.fileName,
-      mimeType: input.mimeType,
-      base64: b64,
-    });
-    if (saved !== null) {
-      toast(`已保存到「下载」：${saved}`, "check");
-      return;
-    }
-    const blob =
-      input.base64 !== undefined
-        ? new Blob([base64ToBytes(input.base64)], { type: input.mimeType })
-        : new Blob([input.text ?? ""], { type: input.mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = input.fileName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (err) {
-    reportError(err);
-  }
 }
