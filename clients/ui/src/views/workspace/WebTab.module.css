@@ -193,6 +193,12 @@
   color: var(--color-err);
 }
 
+.stageError {
+  position: absolute;
+  inset: 0;
+  background: var(--color-surface);
+}
+
 .empty {
   padding: 32px 16px;
   text-align: center;

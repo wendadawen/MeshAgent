@@ -1,6 +1,6 @@
 // 会话重新进入、视口调整与异步解码的网页画布回归测试。
 
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import type { Command } from "../src/protocol";
@@ -129,5 +129,44 @@ describe("网页视口恢复", () => {
     await act(async () => decoders.shift()?.());
     expect(canvas.style.getPropertyValue("--frame-w")).toBe("895");
     expect(canvas.style.getPropertyValue("--frame-h")).toBe("920");
+  });
+
+  it("网页附着失败时显示准确错误并允许重新连接", async () => {
+    const bridge = createMockBridge();
+    const invoke = bridge.invoke.bind(bridge);
+    let attempts = 0;
+    const refresh = vi.fn();
+    vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, command) => {
+      if (command.type === "web_cdp_attach" && ++attempts === 1) {
+        throw { code: "browser_connection", detail: "HTTP 500" };
+      }
+      if (command.type === "web_cdp_targets") refresh();
+      return invoke(hubId, command);
+    });
+    stopConnection = startConnection(bridge);
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    const view = render(
+      <WebTab
+        session={useMesh.getState().sessions[0]!}
+        tab={{
+          id: "test-web",
+          type: "web",
+          title: "测试网页",
+          cdpPort: 9222,
+          cdpTarget: {
+            id: "target-a",
+            title: "测试网页",
+            url: "https://example.com/",
+            ws_url: "ws://127.0.0.1:9222/devtools/page/target-a",
+          },
+        }}
+      />,
+    );
+    await view.findByText(/网页连接失败/);
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    expect(attempts).toBe(1);
+    fireEvent.click(view.getByText("重试连接"));
+    await waitFor(() => expect(attempts).toBe(2));
+    await waitFor(() => expect(view.queryByText(/网页连接失败/)).toBeNull());
   });
 });

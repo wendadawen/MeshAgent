@@ -12,8 +12,11 @@ use mesh_protocol::{
     CdpTargetInfo, Event, EventEnvelope, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 use serde_json::Value;
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{
@@ -30,6 +33,21 @@ use crate::workspace::web_tabs::TabOwnership;
 const MAX_CDP_PER_SESSION: usize = 4;
 const MAX_CDP_GLOBAL: usize = 16;
 const BROWSER_RECOVER_COOLDOWN_MS: u64 = 15_000;
+type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn connect_cdp_socket(url: &str) -> Result<CdpSocket, WorkspaceError> {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(16 * 1024 * 1024);
+    config.max_frame_size = Some(16 * 1024 * 1024);
+    tokio::time::timeout(
+        HTTP_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(url, Some(config), false),
+    )
+    .await
+    .map_err(|_| WorkspaceError::BrowserConnection("连接浏览器实况超时".into()))?
+    .map(|(socket, _)| socket)
+    .map_err(|err| WorkspaceError::BrowserConnection(format!("连接浏览器实况失败: {err}")))
+}
 
 struct CdpSessionHandle {
     generation: u64,
@@ -265,6 +283,56 @@ impl WebPreviewManager {
         Ok(list.iter().filter_map(parse_cdp_target).collect())
     }
 
+    async fn connect_target_socket(
+        &self,
+        owner_id: &str,
+        safe_ws: &str,
+        endpoint: &Uri,
+    ) -> Result<CdpSocket, WorkspaceError> {
+        let first_error = match connect_cdp_socket(safe_ws).await {
+            Ok(socket) => return Ok(socket),
+            Err(err) => err,
+        };
+        let Some(port) = endpoint.port_u16() else {
+            return Err(first_error);
+        };
+        let Some(target_id) = endpoint.path().strip_prefix("/devtools/page/") else {
+            return Err(first_error);
+        };
+        // Chrome 的页面调试连接可能在载入或恢复时暂时拒绝，先从当前会话的真实页面清单重新确认目标。
+        let live = match self.cdp_targets(port, Some(owner_id)).await {
+            Ok(targets) => targets,
+            Err(_) => {
+                self.recover_unhealthy_headless_browser(owner_id, port)
+                    .await;
+                return Err(first_error);
+            }
+        };
+        let Some(target) = live.iter().find(|item| item.id == target_id) else {
+            self.notify_targets_changed(owner_id, None);
+            return Err(WorkspaceError::BrowserConnection(
+                "网页标签已关闭或浏览器已重启，请重新连接".into(),
+            ));
+        };
+        let current_ws = normalize_loopback_ws_url(&target.ws_url)?;
+        if current_ws
+            .parse::<Uri>()
+            .ok()
+            .and_then(|uri| uri.port_u16())
+            != Some(port)
+        {
+            return Err(first_error);
+        }
+        match connect_cdp_socket(&current_ws).await {
+            Ok(socket) => Ok(socket),
+            Err(err) => {
+                self.recover_unhealthy_headless_browser(owner_id, port)
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
     /// 附着指定 CDP 页面并开启按需高清 screencast 推流（自动按客户端视口重排并带代际防竞争清理）。
     pub async fn cdp_attach(
         &self,
@@ -275,6 +343,12 @@ impl WebPreviewManager {
         viewport: CdpViewport,
     ) -> Result<(), WorkspaceError> {
         let safe_ws = normalize_loopback_ws_url(ws_url)?;
+        let endpoint = safe_ws
+            .parse::<Uri>()
+            .map_err(|_| WorkspaceError::InvalidPath("浏览器调试地址无效".into()))?;
+        let port = endpoint
+            .port_u16()
+            .ok_or_else(|| WorkspaceError::InvalidPath("浏览器调试端口无效".into()))?;
         self.cdp_detach(tab_id).await;
 
         {
@@ -292,16 +366,9 @@ impl WebPreviewManager {
             }
         }
 
-        let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.max_message_size = Some(16 * 1024 * 1024);
-        ws_cfg.max_frame_size = Some(16 * 1024 * 1024);
-        let (ws_stream, _) = tokio::time::timeout(
-            HTTP_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(&safe_ws, Some(ws_cfg), false),
-        )
-        .await
-        .map_err(|_| WorkspaceError::Io("连接 CDP WebSocket 超时".into()))?
-        .map_err(|err| WorkspaceError::Io(format!("连接 CDP WebSocket 失败: {err}")))?;
+        let ws_stream = self
+            .connect_target_socket(owner_id, &safe_ws, &endpoint)
+            .await?;
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel(128);
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
@@ -337,14 +404,18 @@ impl WebPreviewManager {
                 }
             }
             if matches!(exit, CdpLoopExit::CompositorFailed) {
-                mgr.recover_unhealthy_headless_browser(&oid).await;
+                mgr.recover_unhealthy_headless_browser(&oid, port).await;
             }
         });
         Ok(())
     }
 
     /// 检测到无界面托管 Chrome 渲染合成器卡死（如 macOS 休眠后 GPU 崩溃导致截屏永久 -32603）时自动优雅重启自愈。
-    async fn recover_unhealthy_headless_browser(&self, owner_id: &str) {
+    async fn recover_unhealthy_headless_browser(&self, owner_id: &str, port: u16) {
+        // 旧连接失败不能误重启已经换到新端口的浏览器。
+        if self.last_port.load(Ordering::Relaxed) != port {
+            return;
+        }
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let prev = self.last_recover_ms.load(Ordering::Relaxed);
         if now_ms.saturating_sub(prev) < BROWSER_RECOVER_COOLDOWN_MS {
@@ -359,7 +430,11 @@ impl WebPreviewManager {
         }
 
         let mut guard = self.browser.lock().await;
-        let port = self.last_port.load(Ordering::Relaxed);
+        if self.last_port.load(Ordering::Relaxed) != port
+            || guard.as_ref().is_some_and(|managed| managed.port != port)
+        {
+            return;
+        }
         let closed = if let Some(mut managed) = guard.take() {
             managed.shutdown().await;
             true
@@ -491,3 +566,7 @@ impl WebPreviewManager {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "web_connection_tests.rs"]
+mod connection_tests;

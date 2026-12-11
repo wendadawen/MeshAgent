@@ -6,7 +6,7 @@ import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { registerBackHandler } from "../../state/back";
 import { capabilities } from "../../state/connection";
-import { errorLine, reportError } from "../../state/errors";
+import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session } from "../../state/types";
 import { clearWebOpenRequest, syncWebTabs } from "../../state/ui";
@@ -98,7 +98,12 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       const next = await listCdpTargets(livePort, session.id);
       if (mountedRef.current) syncWebTabs(session.id, livePort, next);
     } catch {
-      // 瞬态刷新失败不打断用户当前页面
+      // 浏览器恢复后端口可能已变化，重新发现会话所属网页。
+      const info = await ensureWebBrowser(session.id).catch(() => null);
+      if (info && mountedRef.current) {
+        portRef.current = info.port;
+        syncWebTabs(session.id, info.port, info.targets);
+      }
     }
   }, [session.id]);
 
@@ -156,6 +161,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       attachedTargetIdRef.current = nextTarget.id;
       lastSyncedUrlRef.current = nextTarget.url;
       setReaderOpen(false);
+      setBootError(null);
       setUrlInput(isBlankBrowserUrl(nextTarget.url) ? "" : nextTarget.url);
       try {
         const vp = measureViewport();
@@ -190,8 +196,11 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       } catch (err) {
         if (pendingTabRef.current === tabId) pendingTabRef.current = null;
         if (attachedTabRef.current === tabId) attachedTabRef.current = null;
-        if (attachedTargetIdRef.current === nextTarget.id) attachedTargetIdRef.current = null;
-        if (mountedRef.current && attachSeqRef.current === seq) reportError(err);
+        if (mountedRef.current && attachSeqRef.current === seq) {
+          // 保留当前目标标记，避免清单刷新时对同一失败页面无限重连。
+          setBootError(errorLine(err));
+          if (toError(err).code === "browser_connection") void refreshTargets();
+        }
         return null;
       }
     },
@@ -522,6 +531,14 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           frameSrc={frameSrc}
           frameSize={frameSize}
         />
+        {bootError && target ? (
+          <div className={`${styles.errorWrap} ${styles.stageError}`}>
+            <div className={styles.errorText}>{bootError}</div>
+            <Button size="sm" variant="primary" onClick={() => void connectTarget(target)}>
+              重试连接
+            </Button>
+          </div>
+        ) : null}
         {readerOpen ? (
           <WebTextReader
             text={readerText}
