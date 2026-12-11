@@ -281,6 +281,8 @@ fn build_claude_args(
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
         "--permission-prompts=host".to_string(),
+        // 本地 stream-json 宿主通过 stdio 接收 can_use_tool 回调。
+        "--permission-prompt-tool=stdio".to_string(),
         "--allow-dangerously-skip-permissions".to_string(),
         "--permission-mode".to_string(),
         claude_permission_mode(permission).to_string(),
@@ -485,4 +487,25 @@ async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel
         summary: parsed.summary,
         detail: parsed.detail,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_tool_permissions_to_stdio_in_both_modes() {
+        for mode in [PermissionMode::Auto, PermissionMode::Ask] {
+            let args = build_claude_args(None, "sonnet", None, mode, None, None);
+            assert!(args.iter().any(|arg| arg == "--permission-prompts=host"));
+            assert!(
+                args.iter()
+                    .any(|arg| arg == "--permission-prompt-tool=stdio")
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--permission-mode", "default"])
+            );
+        }
+    }
 }
