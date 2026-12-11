@@ -221,19 +221,31 @@ impl ClaudeTurnParser {
 
     fn observe_stream_usage(&mut self, usage: Option<&Value>) {
         let Some(raw) = usage else { return };
-        if let Some(next) = parse_usage(raw, None).filter(|usage| usage.input_tokens != 0) {
-            self.stream_usage = Some(next);
-        } else if let Some(output) = raw.get("output_tokens").and_then(Value::as_u64)
-            && let Some(current) = self.stream_usage.as_mut()
-        {
-            current.output_tokens = output.max(current.output_tokens);
-            current.total_tokens = current.input_tokens.saturating_add(current.output_tokens);
-        }
+        let current = self.stream_usage.get_or_insert_with(TurnUsage::default);
+        let read = current.cache_read_tokens;
+        let created = current.cache_creation_tokens;
+        let input = current
+            .input_tokens
+            .saturating_sub(read.saturating_add(created));
+        // 流式后续帧可分别补报各字段，计数在单次请求内只前进。
+        let count = |field, previous| {
+            raw.get(field)
+                .and_then(Value::as_u64)
+                .map_or(previous, |next| next.max(previous))
+        };
+        current.cache_read_tokens = count("cache_read_input_tokens", read);
+        current.cache_creation_tokens = count("cache_creation_input_tokens", created);
+        current.input_tokens = count("input_tokens", input)
+            .saturating_add(current.cache_read_tokens)
+            .saturating_add(current.cache_creation_tokens);
+        current.output_tokens = count("output_tokens", current.output_tokens);
+        current.total_tokens = current.input_tokens.saturating_add(current.output_tokens);
     }
 
     fn emit_stream_context(&mut self) -> Vec<DriverEvent> {
         self.stream_usage
             .as_ref()
+            .filter(|usage| usage.input_tokens != 0)
             .map(|usage| usage.total_tokens)
             .and_then(|used| self.emit_context(used))
             .into_iter()

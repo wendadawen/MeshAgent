@@ -11,11 +11,7 @@ import {
   prependOlderEvents,
   seedSessionStats,
 } from "../src/state/timeline";
-import {
-  calcFinishedTokRate,
-  calcLiveTokRate,
-  calcTurnLlmMs,
-} from "../src/state/timelineHelpers";
+import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/state/timelineHelpers";
 import type { TurnEntry } from "../src/state/types";
 
 function env(seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000): EventEnvelope {
@@ -37,7 +33,9 @@ describe("timeline contextHistory & cross-page stitching", () => {
     ];
     const tl = foldEvents(events, EMPTY_TIMELINE);
     expect(tl.contextHistory).toHaveLength(5);
-    expect(tl.contextHistory.map((p) => p.used)).toEqual([40_000, 180_000, 260_000, 72_000, 95_000]);
+    expect(tl.contextHistory.map((p) => p.used)).toEqual([
+      40_000, 180_000, 260_000, 72_000, 95_000,
+    ]);
     expect(tl.contextHistory[3]?.reset).toBe("compact");
     expect(tl.contextHistory[4]?.reset).toBeUndefined();
   });
