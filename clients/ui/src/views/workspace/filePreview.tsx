@@ -16,6 +16,8 @@ import { Button, IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
 import { MenuItem, Popover } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
+import { handleCanvasAction, loadCanvasData } from "../../state/canvas";
+import { useMesh } from "../../state/store";
 import { capabilities } from "../../state/connection";
 import {
   handleMarkdownLink,
@@ -42,6 +44,7 @@ import {
 import styles from "./FilesTab.module.css";
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
+const CanvasPreview = lazy(() => import("./canvas/CanvasPreview"));
 
 export function FilePreviewPane(props: {
   sessionId: string;
@@ -60,12 +63,14 @@ export function FilePreviewPane(props: {
   const isSvg = ext === "svg" && Boolean(file.data_base64);
   const isTable = (ext === "csv" || ext === "tsv") && !file.binary;
   const isJson = ext === "json" && !file.binary;
+  const isCanvas = file.path.toLowerCase().endsWith(".canvas.tsx") && !file.binary;
+  const hubId = useMesh((s) => s.hubId);
   const isPdf = file.mime_type === "application/pdf" && Boolean(file.data_base64);
   const inlinePdf = isPdf && capabilities().platform === "android";
   const isImage = Boolean(
     file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && file.binary,
   );
-  const hasRichPreview = isHtml || isMarkdown || isSvg || isTable;
+  const hasRichPreview = isHtml || isMarkdown || isSvg || isTable || isCanvas;
 
   const [viewMode, setViewMode] = useState<"preview" | "source">(
     hasRichPreview && !targetLine ? "preview" : "source",
@@ -253,6 +258,12 @@ export function FilePreviewPane(props: {
     [sessionId, file.path],
   );
 
+  const readCanvasData = useCallback(() => loadCanvasData(sessionId, file.path), [sessionId, file]);
+  const onCanvasAction = useCallback(
+    (action: Record<string, unknown>) => handleCanvasAction(sessionId, file.path, action),
+    [sessionId, file.path],
+  );
+
   return (
     <div
       className={fullscreen ? `${styles.root} ${styles.fullscreen}` : styles.root}
@@ -396,6 +407,21 @@ export function FilePreviewPane(props: {
             ? `文件超过 20 MB 预览上限（${formatBytes(file.size)}）`
             : `二进制文件 · ${formatBytes(file.size)}`}
         </div>
+      ) : isCanvas && viewMode === "preview" ? (
+        file.truncated ? (
+          <div className={styles.empty}>画布源文件超过完整预览上限，请查看源码</div>
+        ) : (
+          <Suspense fallback={<div className={styles.empty}>正在加载画布…</div>}>
+            <CanvasPreview
+              source={file.content}
+              identity={JSON.stringify([hubId, sessionId, file.path])}
+              loadData={readCanvasData}
+              onOpenLink={openMdLink}
+              onAction={onCanvasAction}
+              onSource={() => setViewMode("source")}
+            />
+          </Suspense>
+        )
       ) : isHtml && viewMode === "preview" ? (
         <iframe
           title={file.path}

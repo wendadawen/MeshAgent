@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@fontsource/dejavu-mono": "^5.3.1",
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@react-symbols/icons": "^1.4.1",
     "@tauri-apps/api": "^2.5.0",
     "@xterm/addon-fit": "^0.11.0",
@@ -25,6 +26,7 @@
     "mermaid": "^12.4.1",
     "pdfjs-dist": "6.5.438",
     "qrcode": "^1.5.4",
+    "quickjs-emscripten-core": "0.32.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
@@ -34,6 +36,7 @@
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
     "remark-math": "^6.0.0",
+    "sucrase": "3.35.1",
     "zustand": "^5.1.0"
   },
   "devDependencies": {

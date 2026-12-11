@@ -10,7 +10,7 @@ import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelInfo, PermissionMode, ProviderKind, SessionRoster } from "../../state/types";
-import { closeDialog } from "../../state/ui";
+import { closeDialog, fillComposer } from "../../state/ui";
 import { DirPicker } from "./DirPicker";
 import { RosterEditor } from "./RosterDialogs";
 import styles from "./Dialogs.module.css";
@@ -28,7 +28,11 @@ function pickModel(
   );
 }
 
-export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) {
+export function NewSessionDialog(props: {
+  dir: string | null;
+  noDir: boolean;
+  initialDraft?: string;
+}) {
   const hubId = useMesh((s) => s.hubId);
   const providers = useMesh((s) => s.providers);
   const recentDir = useMesh(
@@ -109,7 +113,11 @@ export function NewSessionDialog(props: { dir: string | null; noDir: boolean }) 
       roster,
     });
     setBusy(false);
-    if (ok) closeDialog();
+    if (ok) {
+      const sessionId = useMesh.getState().activeId;
+      if (sessionId && props.initialDraft) fillComposer(sessionId, props.initialDraft);
+      closeDialog();
+    }
   };
 
   return (

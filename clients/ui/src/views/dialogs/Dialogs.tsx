@@ -21,7 +21,13 @@ export function Dialogs() {
   if (!dialog) return null;
   switch (dialog.kind) {
     case "new":
-      return <NewSessionDialog dir={dialog.dir} noDir={dialog.noDir} />;
+      return (
+        <NewSessionDialog
+          dir={dialog.dir}
+          noDir={dialog.noDir}
+          initialDraft={dialog.initialDraft}
+        />
+      );
     case "roster":
       return <RosterDialog sessionId={dialog.sessionId} />;
     case "addHub":

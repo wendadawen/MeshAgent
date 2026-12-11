@@ -86,7 +86,7 @@ export interface MeshState {
 }
 
 export type Dialog =
-  | { kind: "new"; dir: string | null; noDir: boolean }
+  | { kind: "new"; dir: string | null; noDir: boolean; initialDraft?: string }
   | { kind: "roster"; sessionId: string }
   | { kind: "addHub"; scan?: boolean };
 
