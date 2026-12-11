@@ -1,5 +1,7 @@
 //! Android 更新清单检查（强制 minisign 验签）与 APK 有界流式下载（SHA-256 校验 + 旧包清理）。
 
+#![deny(clippy::large_futures)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -387,7 +389,8 @@ async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
         return false;
     };
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    // 缓冲区放在堆上，避免整个 64 KiB 数组被内嵌到下载 Future 并随 Android IPC 调用在栈上复制。
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         match file.read(&mut buf).await {
             Ok(0) => break,
@@ -397,4 +400,43 @@ async fn verify_existing_file_sha256(path: &Path, expected_hex: &str) -> bool {
     }
     let actual = hex::encode(hasher.finalize());
     actual.eq_ignore_ascii_case(expected_hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn apk_download_future_reuses_verified_cache_with_bounded_size() {
+        let data = vec![0x5a; 128 * 1024 + 1];
+        let release = VerifiedAndroidRelease {
+            version: "1.1.0".into(),
+            // 缓存未命中时直接请求失败，保证单测不会访问外部网络。
+            url: Url::parse("file:///MeshAgent-1.1.0.apk").unwrap(),
+            sha256: hex::encode(Sha256::digest(&data)),
+            size: data.len() as u64,
+            notes: None,
+            winning_prefix: None,
+        };
+        let dest_dir =
+            std::env::temp_dir().join(format!("mesh-updater-cache-{}", std::process::id()));
+        let path = dest_dir.join("MeshAgent-1.1.0.apk");
+        let cfg = UpdaterConfig::default();
+        let mut progress = Vec::new();
+        let download =
+            download_verified_apk(&release, "1.0.0", &cfg, &dest_dir, |pct| progress.push(pct));
+        let size = std::mem::size_of_val(&download);
+        // 限制传递到 Android IPC 命令的 Future 体积，避免大缓冲区随异步状态机一起复制到线程栈。
+        assert!(size <= 16 * 1024, "APK 下载 Future 过大：{size} 字节");
+
+        tokio::fs::create_dir(&dest_dir).await.unwrap();
+        tokio::fs::write(&path, &data).await.unwrap();
+        let reused = download.await;
+        let wrong_hash = verify_existing_file_sha256(&path, &"0".repeat(64)).await;
+        tokio::fs::remove_dir_all(&dest_dir).await.unwrap();
+
+        assert_eq!(reused.unwrap(), path);
+        assert_eq!(progress, [100]);
+        assert!(!wrong_hash);
+    }
 }
