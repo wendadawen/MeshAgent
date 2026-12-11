@@ -1,6 +1,9 @@
 //! 移动端应用内更新（Android 经由 `mesh-updater` 完成 minisign 验签与 SHA-256 校验下载，
 //! 下载完成后将本地安全 APK 路径交给 Kotlin 极简安装器做包名/签名证书二次核验并调起系统安装）。
 
+// Android IPC 线程的栈空间有限，禁止内嵌过大的异步状态机。
+#![deny(clippy::large_futures)]
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 
