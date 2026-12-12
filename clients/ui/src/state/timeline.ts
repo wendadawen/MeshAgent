@@ -360,11 +360,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
   }
 }
 
-/** 本地插入的条目（如 /help），不占用 Hub 序号。 */
-export function appendLocal(tl: Timeline, entries: Entry[]): Timeline {
-  return { ...tl, entries: [...tl.entries, ...entries] };
-}
-
 function push(t: Timeline, entry: Entry): Timeline {
   return { ...t, entries: [...t.entries, entry] };
 }

@@ -15,13 +15,12 @@ import { isStatusBusy } from "./selectors";
 import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
 import {
   EMPTY_TIMELINE,
-  appendLocal,
   foldEvents,
   prependOlderEvents,
   reconcilePending,
   seedSessionStats,
 } from "./timeline";
-import type { Entry, QueuedMessage, SlashCommand } from "./types";
+import type { QueuedMessage } from "./types";
 
 const MAX_CACHED_TIMELINES = 24;
 
@@ -157,7 +156,7 @@ export async function ensureLoaded(sessionId: string) {
   }
 }
 
-/** 按当前最早事件序号向前翻页加载更早消息（防并发重复请求、/clear 边界死循环与切 Hub 串台）。 */
+/** 按当前最早事件序号向前翻页加载更早消息（防并发重复请求、清屏边界死循环与切 Hub 串台）。 */
 export async function loadEarlier(sessionId: string) {
   const epoch = currentHubEpoch();
   const state = useMesh.getState();
@@ -446,66 +445,9 @@ export function pin(sessionId: string, pinned: boolean) {
   return run(() => mutate({ type: "pin_session", session_id: sessionId, pinned }));
 }
 
-export function compact() {
+export function compact(sessionId: string) {
   return run(async () => {
-    const sessionId = requireActive();
     if (isBusy(sessionId)) throw fail("session_busy");
     await mutate({ type: "compact_session", session_id: sessionId });
   });
-}
-
-export function clear() {
-  return run(async () => {
-    const sessionId = requireActive();
-    if (isBusy(sessionId)) throw fail("session_busy");
-    await mutate({ type: "clear_session", session_id: sessionId });
-  });
-}
-
-export const SLASH_COMMANDS: readonly SlashCommand[] = [
-  { name: "/compact", description: "压缩上下文，保留关键摘要" },
-  { name: "/clear", description: "清空当前会话的上下文" },
-  { name: "/model", description: "切换当前会话使用的模型" },
-  { name: "/help", description: "显示可用命令" },
-];
-
-const HELP_TEXT = [
-  "### 可用命令",
-  ...SLASH_COMMANDS.map((c) => `- \`${c.name}\` ${c.description}`),
-].join("\n");
-
-/** /help 只在本 Link 显示，不发给 Agent。 */
-export function showHelp() {
-  const sessionId = useMesh.getState().activeId;
-  if (!sessionId) return;
-  const ts = Date.now();
-  const entries: Entry[] = [
-    { kind: "user", key: `help-u${ts}`, ts, text: "/help", images: [] },
-    {
-      kind: "turn",
-      key: `help-t${ts}`,
-      ts,
-      parts: [{ kind: "text", id: `help${ts}`, text: HELP_TEXT }],
-      state: "done",
-      error: null,
-      finishedAt: null,
-      durationMs: 0,
-      waitMs: 0,
-      provider: null,
-      model: null,
-      usage: null,
-      retry: null,
-      compactFrom: null,
-      genMs: 0,
-      genEstTokens: 0,
-      lastStreamAt: null,
-      streamSamples: [],
-    },
-  ];
-  useMesh.setState((s) => ({
-    timelines: {
-      ...s.timelines,
-      [sessionId]: appendLocal(s.timelines[sessionId] ?? EMPTY_TIMELINE, entries),
-    },
-  }));
 }

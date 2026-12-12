@@ -1,4 +1,4 @@
-// 输入舱：排队胶囊、斜杠命令、待发图片、自动增高的输入框、模型 / 权限 / 发送按钮。
+// 输入舱：排队胶囊、待发图片、自动增高的输入框、模型 / 权限 / 发送按钮。
 
 import {
   useCallback,
@@ -12,17 +12,7 @@ import {
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
-import {
-  cancelQueued,
-  clear,
-  compact,
-  interrupt,
-  send,
-  sendQueuedNow,
-  setPermission,
-  showHelp,
-  SLASH_COMMANDS,
-} from "../../state/actions";
+import { cancelQueued, interrupt, send, sendQueuedNow, setPermission } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
@@ -31,7 +21,7 @@ import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment, QueuedMessage, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
-import { Attachments, QueueBar, readImage, resolveImageMime, SlashMenu } from "./ComposerParts";
+import { Attachments, QueueBar, readImage, resolveImageMime } from "./ComposerParts";
 import { ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
 
@@ -55,7 +45,6 @@ export function Composer(props: { session: Session }) {
   const [focused, setFocused] = useState(false);
   const [dropping, setDropping] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  const [slashIndex, setSlashIndex] = useState(0);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -68,10 +57,6 @@ export function Composer(props: { session: Session }) {
   const model = models.find((m) => m.id === session.model);
   const imagesOk = model?.supports_image ?? true;
   const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
-  const hints = /^\/\S*$/.test(draft.text)
-    ? SLASH_COMMANDS.filter((c) => c.name.startsWith(draft.text))
-    : [];
-
   useEffect(() => {
     if (!composerInsert || composerInsert.sessionId !== sid) return;
     const latest = draftOf(sid);
@@ -86,22 +71,6 @@ export function Composer(props: { session: Session }) {
 
   const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draft, ...patch });
 
-  const runCommand = (raw: string): boolean => {
-    const trimmed = raw.trim();
-    if (trimmed === "/compact" || trimmed === "/clear") {
-      if (!connected || archived) {
-        toast(archived ? "已归档会话不支持操作，请先取消归档" : "当前未连接 Hub", "alert");
-        return false;
-      }
-      if (trimmed === "/compact") void compact();
-      else void clear();
-    } else if (trimmed === "/model") setModelOpen(true);
-    else if (trimmed === "/help") showHelp();
-    else return false;
-    update({ text: "" });
-    return true;
-  };
-
   const submit = async () => {
     if (archived || sendingRef.current) return;
     if (busy && !hasInput) {
@@ -110,13 +79,11 @@ export function Composer(props: { session: Session }) {
     }
     if (!hasInput || !connected) return;
     const rawText = draft.text;
-    const text = rawText.trim();
-    if (draft.images.length === 0 && runCommand(text)) return;
     const images = draft.images;
     sendingRef.current = true;
     setSending(true);
     try {
-      const ok = await send(text, images);
+      const ok = await send(rawText, images);
       if (ok) {
         const latest = draftOf(sid);
         if (latest.text === rawText && latest.images === images) {
@@ -131,20 +98,6 @@ export function Composer(props: { session: Session }) {
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (isComposing(e)) return;
-    if (hints.length > 0) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        e.preventDefault();
-        const step = e.key === "ArrowDown" ? 1 : -1;
-        setSlashIndex((i) => (i + step + hints.length) % hints.length);
-        return;
-      }
-      const picked = hints[Math.min(slashIndex, hints.length - 1)];
-      if ((e.key === "Enter" || e.key === "Tab") && picked) {
-        e.preventDefault();
-        runCommand(picked.name);
-        return;
-      }
-    }
     if (e.key !== "Enter" || !hasKeyboard) return;
     const mod = e.metaKey || e.ctrlKey;
     if (!(sendKey === "mod" ? mod : !e.shiftKey && !mod)) return;
@@ -251,12 +204,6 @@ export function Composer(props: { session: Session }) {
           onPointerDown={dragHeight}
           onDoubleClick={() => setPrefs({ inputMin: 0 })}
         />
-        <SlashMenu
-          items={hints}
-          active={Math.min(slashIndex, hints.length - 1)}
-          onHover={setSlashIndex}
-          onPick={runCommand}
-        />
         <Attachments
           images={draft.images}
           onRemove={(i) => update({ images: draft.images.filter((_, j) => j !== i) })}
@@ -272,10 +219,7 @@ export function Composer(props: { session: Session }) {
                 ? "已归档会话（取消归档后可继续对话）"
                 : `发消息给 ${VENDOR_NAME[session.provider]}`
             }
-            onChange={(e) => {
-              setSlashIndex(0);
-              update({ text: e.target.value });
-            }}
+            onChange={(e) => update({ text: e.target.value })}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             onFocus={() => setFocused(true)}

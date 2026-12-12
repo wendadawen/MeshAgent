@@ -1,8 +1,8 @@
-// 输入舱的附属部分：排队胶囊、斜杠命令浮层、待发图片。
+// 输入舱的附属部分：排队胶囊、待发图片。
 
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import type { ImageAttachment, QueuedMessage, SlashCommand } from "../../state/types";
+import type { ImageAttachment, QueuedMessage } from "../../state/types";
 import styles from "./Composer.module.css";
 
 export function QueueBar(props: {
@@ -26,32 +26,6 @@ export function QueueBar(props: {
             <Icon name="x" size={13} />
           </IconButton>
         </div>
-      ))}
-    </div>
-  );
-}
-
-export function SlashMenu(props: {
-  items: SlashCommand[];
-  active: number;
-  onHover: (i: number) => void;
-  onPick: (name: string) => void;
-}) {
-  if (props.items.length === 0) return null;
-  return (
-    <div className={styles.slash}>
-      {props.items.map((item, i) => (
-        <button
-          key={item.name}
-          type="button"
-          className={i === props.active ? `${styles.sl} ${styles.slOn}` : styles.sl}
-          onMouseEnter={() => props.onHover(i)}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => props.onPick(item.name)}
-        >
-          <span className={styles.slName}>{item.name}</span>
-          <span className={styles.slDesc}>{item.description}</span>
-        </button>
       ))}
     </div>
   );

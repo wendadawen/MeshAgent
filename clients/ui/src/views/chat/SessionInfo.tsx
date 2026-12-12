@@ -5,7 +5,7 @@ import { ContextChart } from "../../components/ContextChart";
 import { Icon } from "../../components/Icon";
 import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
-import { selectSession } from "../../state/actions";
+import { compact, selectSession } from "../../state/actions";
 import {
   formatUsd,
   fullTime,
@@ -47,6 +47,7 @@ export function SessionInfo(props: { session: Session }) {
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const online = useMesh((s) => s.connection.state === "connected");
   const [procBusy, setProcBusy] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const alive = session.process_alive || proc !== null;
   const busy = isBusy(session);
   const now = useNow(alive ? 1000 : 20_000);
@@ -86,7 +87,23 @@ export function SessionInfo(props: { session: Session }) {
 
   return (
     <>
-      <div className={styles.uh}>用量</div>
+      <div className={styles.uh}>
+        用量
+        <Button
+          size="xs"
+          disabled={!online || session.archived || busy || compacting}
+          onClick={async () => {
+            setCompacting(true);
+            try {
+              await compact(session.id);
+            } finally {
+              setCompacting(false);
+            }
+          }}
+        >
+          压缩上下文
+        </Button>
+      </div>
       <Row label="上下文">{contextText(session)}</Row>
       {pct === null ? null : (
         <div className={styles.meter}>

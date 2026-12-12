@@ -472,7 +472,7 @@ async fn on_turn_finished(
     let error = error.map(|mut err| {
         if had_handoff && crate::sessions::handoff::is_context_overflow_error(&err.detail) {
             err.detail = format!(
-                "完整转接上下文超出目标模型上限，建议先切回原 Agent 执行 /compact 压缩后再切换（原始报错：{}）",
+                "完整转接上下文超出目标模型上限，建议先切回原 Agent，在「会话信息」中压缩上下文后再切换（原始报错：{}）",
                 err.detail
             );
         }
