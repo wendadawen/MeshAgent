@@ -1,0 +1,87 @@
+// 同机 Hub 无状态辅助函数：不持有通信桥或额外状态源，全部状态仍归 useMesh.localHub 与 connection.ts。
+
+import type { ClientBridge, HubEntry, LocalHubStatus } from "../bridge/interface";
+import { useMesh } from "./store";
+
+export const EMPTY_LOCAL_HUB: LocalHubStatus = {
+  supported: false,
+  running: false,
+  pairingCode: null,
+};
+
+/** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
+export function isOnThisMachine(hub: HubEntry | undefined): boolean {
+  return (
+    hub?.lanUrls.some((url) => /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(url)) ?? false
+  );
+}
+
+/** 重新查询同机 Hub 是否在运行（Hub 可能被某个 Link 停止或自行退出）。 */
+export async function refreshLocalHubStatus(
+  b: ClientBridge | null,
+  isCurrent: () => boolean,
+): Promise<void> {
+  if (!b) return;
+  if (!b.capabilities.canStartLocalHub) {
+    if (isCurrent()) useMesh.setState({ localHub: EMPTY_LOCAL_HUB });
+    return;
+  }
+  const status = await b.localHubStatus();
+  if (isCurrent()) useMesh.setState({ localHub: status });
+}
+
+/** 本 Link 还没有任何 Hub、而同机 Hub 正在等待首次配对时，用首次配对码把本 Link 配对上。 */
+export async function adoptLocalHubWith(b: ClientBridge): Promise<HubEntry[]> {
+  const code = useMesh.getState().localHub.pairingCode;
+  if (!code) return [];
+  await b.pairHub(code);
+  return b.listHubs();
+}
+
+/** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则立即重连当前 Hub（不等重连退避）。 */
+export async function startLocalHubWith(
+  b: ClientBridge,
+  connectHub: (hubId: string) => Promise<void>,
+  isCurrent: () => boolean,
+): Promise<void> {
+  useMesh.setState({ localHubBusy: true });
+  try {
+    await b.startLocalHub();
+    await refreshLocalHubStatus(b, isCurrent);
+    const { hubs, hubId } = useMesh.getState();
+    if (hubId) {
+      await connectHub(hubId);
+      return;
+    }
+    const adopted = hubs.length > 0 ? hubs : await adoptLocalHubWith(b);
+    useMesh.setState({ hubs: adopted });
+    if (adopted[0]) await connectHub(adopted[0].hubId);
+  } finally {
+    useMesh.setState({ localHubBusy: false });
+  }
+}
+
+/** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起并重连。 */
+export async function restartLocalHubWith(
+  b: ClientBridge,
+  stopHub: () => Promise<void>,
+  connectHub: (hubId: string) => Promise<void>,
+  isCurrent: () => boolean,
+): Promise<void> {
+  useMesh.setState({ localHubBusy: true });
+  try {
+    await stopHub();
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const status = await b.localHubStatus();
+      if (!status.running) break;
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
+    }
+    await b.startLocalHub();
+    await refreshLocalHubStatus(b, isCurrent);
+    const hubId = useMesh.getState().hubId;
+    if (hubId) await connectHub(hubId);
+  } finally {
+    useMesh.setState({ localHubBusy: false });
+  }
+}

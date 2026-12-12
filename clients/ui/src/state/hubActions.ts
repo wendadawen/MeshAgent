@@ -4,19 +4,24 @@ import type { HubNetworkPatch } from "../bridge/interface";
 import type { ExternalMcpServer, ProviderKind, Reply } from "../protocol";
 import {
   applyHubSettingsReply,
+  canSetLocalHubAutoStart,
   connectHub,
   currentHubEpoch,
   invoke,
   isHubEpoch,
+  isOnThisMachine,
   pairHub,
   removeHub,
   restartLocalHub,
+  setLocalHubAutoStart,
   startLocalHub,
   updateHubNetwork,
 } from "./connection";
-import { alertError, reportError, unexpected } from "./errors";
-import { useMesh } from "./store";
+import { alertError, fail, reportError, unexpected } from "./errors";
+import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
+
+let autoStartInFlight = false;
 
 /** 启动同机 Hub（只有 Hub 所在机器能启动）。 */
 export async function startHub() {
@@ -42,6 +47,38 @@ export async function upgradeLocalHub() {
     await restartLocalHub();
   } catch (err) {
     reportError(err);
+  }
+}
+
+/** 显式开启或关闭同机 Hub 登录自启（仅在当前查看本机 Hub 且宿主明确支持时生效，绝不启停服务）。 */
+export async function setHubAutoStart(enabled: boolean): Promise<boolean> {
+  const { hubs, hubId, localHub } = useMesh.getState();
+  const current = hubs.find((item) => item.hubId === hubId);
+  if (
+    autoStartInFlight ||
+    !isOnThisMachine(current) ||
+    !canSetLocalHubAutoStart() ||
+    !localHub.supported ||
+    localHub.autoStartSupported !== true
+  ) {
+    return false;
+  }
+  const epoch = currentHubEpoch();
+  autoStartInFlight = true;
+  try {
+    const next = await setLocalHubAutoStart(enabled);
+    if (!next || !isHubEpoch(epoch)) return false;
+    if (next.autoStartSupported === true && next.autoStartEnabled === enabled) {
+      toast(enabled ? "已开启登录时启动 Hub" : "已关闭登录时启动 Hub", "check");
+      return true;
+    }
+    alertError(fail("unknown", "登录启动状态未生效"));
+    return false;
+  } catch (err) {
+    if (isHubEpoch(epoch)) alertError(err);
+    return false;
+  } finally {
+    autoStartInFlight = false;
   }
 }
 
