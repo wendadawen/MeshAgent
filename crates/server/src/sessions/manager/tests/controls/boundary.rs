@@ -1,12 +1,9 @@
-//! 协作归属与归档边界测试：锁内复核停止/代答/升级、脱离竞态保护、禁止单归档子会话与零 Git 写入。
+//! 协作归属与归档边界测试：锁内复核停止/代答/升级、脱离竞态保护、禁止单归档子会话与保留旧目录。
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use mesh_protocol::{Event, GitCommitDetail, PermissionMode, ProviderKind, SessionStatus};
+use mesh_protocol::{Event, PermissionMode, ProviderKind, SessionStatus};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -14,51 +11,6 @@ use super::super::extra::mock_params;
 use super::{TestResult, question_manager, spawn_child, start_blocked, wait_done, wait_ev};
 use crate::sessions::{CreateChildParams, SessionError};
 use crate::storage::Store;
-use crate::workspace::{GitGraphData, GitOps, WorkspaceError};
-
-/// 禁止归档触发任何 Git 动作的探针实现：任一方法被调用都计数并报错。
-#[derive(Default)]
-struct ForbidGitOps {
-    calls: AtomicUsize,
-}
-
-impl ForbidGitOps {
-    fn reject(&self, op: &str) -> WorkspaceError {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        WorkspaceError::Git(format!("归档路径严禁调用 Git: {op}"))
-    }
-}
-
-#[async_trait]
-impl GitOps for ForbidGitOps {
-    async fn repo_root(&self, _: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
-        Err(self.reject("repo_root"))
-    }
-    async fn git_graph(
-        &self,
-        _: &Path,
-        _: u32,
-        _: Option<&str>,
-        _: Option<&str>,
-    ) -> Result<GitGraphData, WorkspaceError> {
-        Err(self.reject("git_graph"))
-    }
-    async fn git_diff(
-        &self,
-        _: &Path,
-        _: Option<&str>,
-        _: bool,
-    ) -> Result<(String, bool), WorkspaceError> {
-        Err(self.reject("git_diff"))
-    }
-    async fn git_commit_detail(
-        &self,
-        _: &Path,
-        _: &str,
-    ) -> Result<GitCommitDetail, WorkspaceError> {
-        Err(self.reject("git_commit_detail"))
-    }
-}
 
 #[tokio::test]
 async fn interrupt_owned_child_rechecks_ownership_and_guards_midflight_detach() -> TestResult {
@@ -250,8 +202,7 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
     wait_done(&mut rx, &child_b, false).await?;
 
     // 父归档级联子归档后，停止/代答/上报均被拒绝。
-    let git = ForbidGitOps::default();
-    m.archive_session(&parent_b.id, true, &git).await?;
+    m.archive_session(&parent_b.id, true).await?;
     assert!(matches!(
         m.interrupt_owned_child(&parent_b.id, &child_b).await,
         Err(SessionError::Archived)
@@ -273,9 +224,9 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
 }
 
 #[tokio::test]
-async fn archive_forbids_direct_child_and_preserves_legacy_worktree_without_git() -> TestResult {
+async fn archive_forbids_direct_child_and_preserves_legacy_workspace() -> TestResult {
     let h = super::super::harness().await?;
-    let (m, git, mut rx) = (&h.manager, ForbidGitOps::default(), h.manager.subscribe());
+    let (m, mut rx) = (&h.manager, h.manager.subscribe());
     let cwd = Some(h.dir.to_string_lossy().into_owned());
 
     let parent = m
@@ -317,19 +268,17 @@ async fn archive_forbids_direct_child_and_preserves_legacy_worktree_without_git(
     m.detach_session(&detached).await?;
     start_blocked(m, &mut rx, &legacy_child.id).await?;
 
-    // 禁止单独归档附属子会话，且不得触发任何 Git 调用或停掉子会话。
+    // 禁止单独归档附属子会话，且不得停掉子会话。
     assert!(matches!(
-        m.archive_session(&legacy_child.id, true, &git).await,
+        m.archive_session(&legacy_child.id, true).await,
         Err(SessionError::InvalidInput(_))
     ));
-    assert_eq!(git.calls.load(Ordering::SeqCst), 0);
     let still_active = m.get_session(&legacy_child.id).await?;
     assert!(!still_active.archived && still_active.status == SessionStatus::WaitingApproval);
 
-    // 归档主会话级联停机并归档附属子会话，全程零 Git 调用，旧目录、分支字段与文件完好保留。
-    let archived_parent = m.archive_session(&parent.id, true, &git).await?;
+    // 归档主会话级联停机并归档附属子会话，旧目录、分支字段与文件完好保留。
+    let archived_parent = m.archive_session(&parent.id, true).await?;
     assert!(archived_parent.archived);
-    assert_eq!(git.calls.load(Ordering::SeqCst), 0);
     let archived_child = m.get_session(&legacy_child.id).await?;
     assert!(archived_child.archived && archived_child.status == SessionStatus::Idle);
     assert_eq!(
@@ -352,23 +301,22 @@ async fn archive_forbids_direct_child_and_preserves_legacy_worktree_without_git(
 
     // 已归档附属子会话仍禁止单独归档或单独恢复。
     assert!(matches!(
-        m.archive_session(&legacy_child.id, true, &git).await,
+        m.archive_session(&legacy_child.id, true).await,
         Err(SessionError::InvalidInput(_))
     ));
     assert!(matches!(
-        m.archive_session(&legacy_child.id, false, &git).await,
+        m.archive_session(&legacy_child.id, false).await,
         Err(SessionError::InvalidInput(_))
     ));
 
-    // 已脱离的独立会话可单独归档与恢复，同样不碰 Git。
-    assert!(m.archive_session(&detached, true, &git).await?.archived);
-    assert!(!m.archive_session(&detached, false, &git).await?.archived);
+    // 已脱离的独立会话可单独归档与恢复。
+    assert!(m.archive_session(&detached, true).await?.archived);
+    assert!(!m.archive_session(&detached, false).await?.archived);
 
     // 恢复主会话级联恢复旧版子会话，工作目录与未合并文件仍完好。
-    let restored = m.archive_session(&parent.id, false, &git).await?;
+    let restored = m.archive_session(&parent.id, false).await?;
     assert!(!restored.archived);
     assert!(!m.get_session(&legacy_child.id).await?.archived);
-    assert_eq!(git.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         tokio::fs::read_to_string(&cwd_file).await?,
         "保留旧用户目录改动"

@@ -1,14 +1,14 @@
 //! 归档与恢复：串行停机、按主会话级联并发布状态；Hub 不自动提交、清理或删除 Git 目录与分支。
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use mesh_protocol::{CollabTurnStatus, Event, Session, SessionStatus};
+use tokio::sync::Mutex;
 
 use super::engine::{self, now_ms};
 use super::live::is_busy;
 use super::{SessionError, SessionManager};
 use crate::storage::StoreError;
-use crate::workspace::GitOps;
 
 enum ArchiveAction {
     RejectChild,
@@ -18,13 +18,48 @@ enum ArchiveAction {
 }
 
 impl SessionManager {
-    /// 归档或恢复顶层会话并级联直属子会话；禁止直接归档/恢复附属子会话。
-    /// 保留 `_git` 参数仅用于兼容现有公开签名，归档全程不执行任何 Git 提交、清理或分支删除。
+    /// 按主会话粒度串行归档或恢复顶层会话并级联直属子会话；禁止直接归档/恢复附属子会话。
+    /// 不同主会话互不阻塞，且绝不跨主/子同时持双 `action` 锁；归档全程不执行任何 Git 写入或目录清理。
     pub async fn archive_session(
         &self,
         session_id: &str,
         archived: bool,
-        _git: &dyn GitOps,
+    ) -> Result<Session, SessionError> {
+        let archive_lock = self.archive_lock(session_id).await;
+        let result = {
+            let _archive_guard = archive_lock.lock().await;
+            self.archive_session_serialized(session_id, archived).await
+        };
+        drop(archive_lock);
+        self.prune_archive_lock(session_id).await;
+        result
+    }
+
+    async fn archive_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.archive_locks.lock().await;
+        if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn prune_archive_lock(&self, session_id: &str) {
+        let mut locks = self.archive_locks.lock().await;
+        if locks
+            .get(session_id)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(session_id);
+        }
+    }
+
+    async fn archive_session_serialized(
+        &self,
+        session_id: &str,
+        archived: bool,
     ) -> Result<Session, SessionError> {
         if !archived {
             let parent = self.set_archived(session_id, false, None).await?;
@@ -34,16 +69,23 @@ impl SessionManager {
                 .list_child_sessions(session_id, true)
                 .await
                 .map_err(engine::map_store)?;
+            let mut first_err = None;
             for child in children.into_iter().filter(|c| c.archived) {
                 if let Err(err) = self.set_archived(&child.id, false, Some(session_id)).await {
                     tracing::warn!(child_id = %child.id, "级联恢复子会话失败: {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
             return Ok(parent);
         }
 
         // 归档必须随主：先在主会话锁内拒绝子会话直归档并停主，再逐一在子锁内按归属级联归档直属子会话，
-        // 最后闭合/标记全部协作轮次已处理；旧用户目录、未合并工作与 Git 分支均原样保留。
+        // 单个子项失败继续清理其余子项并在末尾如实报错，最后闭合/标记全部协作轮次已处理；旧目录与工作区原样保留。
         let parent = self.set_archived(session_id, true, None).await?;
         let children = self
             .engine
@@ -51,12 +93,24 @@ impl SessionManager {
             .list_child_sessions(session_id, false)
             .await
             .map_err(engine::map_store)?;
+        let mut first_err = None;
         for child in &children {
             if let Err(err) = self.archive_attached_child(&child.id, session_id).await {
                 tracing::warn!(child_id = %child.id, "级联归档子会话失败: {err}");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
-        self.mark_parent_collab_turns_handled(session_id).await?;
+        if let Err(err) = self.mark_parent_collab_turns_handled(session_id).await {
+            tracing::warn!(session_id, "归档闭合协作轮次失败: {err}");
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(parent)
     }
 
@@ -78,45 +132,60 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
         if !archived {
-            let outcome = {
-                let mut state = live.inner.lock().await;
+            let plan = {
+                let state = live.inner.lock().await;
                 if let Some(parent_id) = expected_parent {
                     if state.session.parent_id.as_deref() != Some(parent_id)
                         || !state.session.archived
                     {
-                        Ok((false, state.session.clone()))
+                        Ok(None)
                     } else {
-                        state.session.archived = false;
-                        state.session.status = SessionStatus::Idle;
-                        state.session.unread = false;
-                        state.session.updated_at = now_ms();
-                        Ok((true, state.session.clone()))
+                        let mut next = state.session.clone();
+                        next.archived = false;
+                        next.status = SessionStatus::Idle;
+                        next.unread = false;
+                        next.updated_at = now_ms();
+                        Ok(Some(next))
                     }
                 } else if state.session.parent_id.is_some() {
                     Err(SessionError::InvalidInput(
                         "子会话随主会话一起恢复，不能单独恢复".into(),
                     ))
+                } else if !state.session.archived {
+                    Ok(None)
                 } else {
-                    state.session.archived = false;
-                    state.session.status = SessionStatus::Idle;
-                    state.session.unread = false;
-                    state.session.updated_at = now_ms();
-                    Ok((true, state.session.clone()))
+                    let mut next = state.session.clone();
+                    next.archived = false;
+                    next.status = SessionStatus::Idle;
+                    next.unread = false;
+                    next.updated_at = now_ms();
+                    Ok(Some(next))
                 }
             };
-            let (changed, session) = match outcome {
-                Ok(pair) => pair,
+            let next = match plan {
+                Ok(Some(next)) => next,
+                Ok(None) => {
+                    let current = live.inner.lock().await.session.clone();
+                    self.evict_idle_live_if_unshared(session_id, &live).await;
+                    return Ok(current);
+                }
                 Err(err) => {
                     self.evict_idle_live_if_unshared(session_id, &live).await;
                     return Err(err);
                 }
             };
-            if changed {
-                engine::persist(&self.engine, &session).await?;
-                engine::publish_session(&self.engine, &session).await?;
+            if let Err(err) = engine::persist(&self.engine, &next).await {
+                self.evict_idle_live_if_unshared(session_id, &live).await;
+                return Err(err);
             }
+            {
+                let mut state = live.inner.lock().await;
+                state.session = next.clone();
+            }
+            let publish_result = engine::publish_session(&self.engine, &next).await;
             self.evict_idle_live_if_unshared(session_id, &live).await;
-            return Ok(session);
+            publish_result?;
+            return Ok(next);
         }
 
         let check = {
@@ -164,7 +233,7 @@ impl SessionManager {
             super::history::resolve_locked(&self.engine, &live, &request, None).await?;
         }
         let _ = live.force_stop().await;
-        let (session, had_queue, interrupted) = {
+        let (next, had_queue, interrupted) = {
             let mut state = live.inner.lock().await;
             let interrupted = state
                 .turn_id
@@ -178,55 +247,56 @@ impl SessionManager {
             state.pending_handoff = None;
             state.in_flight_handoff = None;
             state.hold_queue = false;
-            state.session.archived = true;
-            state.session.pinned_at = None;
-            state.session.unread = false;
             state.session.status = SessionStatus::Idle;
             state.session.process_alive = false;
-            state.session.updated_at = now_ms();
-            (state.session.clone(), had_queue, interrupted)
+            let mut next = state.session.clone();
+            next.archived = true;
+            next.pinned_at = None;
+            next.unread = false;
+            next.updated_at = now_ms();
+            (next, had_queue, interrupted)
         };
-        engine::persist(&self.engine, &session).await?;
-        engine::publish_session(&self.engine, &session).await?;
-        if let Some(turn) = interrupted {
-            engine::publish(
-                &self.engine,
-                Some(session_id),
-                Event::TurnFinished {
-                    turn_id: turn.turn_id,
-                    ok: false,
-                    interrupted: true,
-                    error: None,
-                    duration_ms: turn.duration_ms,
-                    wait_ms: turn.wait_ms,
-                    model: Some(turn.model_label),
-                    provider: Some(turn.provider),
-                    external_id: session.external_id.clone(),
-                    usage: None,
-                },
-            )
-            .await?;
-        }
-        if had_queue {
-            engine::publish(
-                &self.engine,
-                Some(session_id),
-                Event::QueueUpdated { queue: Vec::new() },
-            )
-            .await?;
-        }
-        self.remove_live_if_same(session_id, &live).await;
-        Ok(session)
-    }
-
-    async fn remove_live_if_same(&self, session_id: &str, live: &Arc<super::live::LiveSession>) {
-        let mut lives = self.lives.lock().await;
-        if lives
-            .get(session_id)
-            .is_some_and(|cur| Arc::ptr_eq(cur, live))
+        // 先落盘再改写内存归档位，确保写盘失败时不出现“内存已归档、库未归档”而阻断重试。
+        engine::persist(&self.engine, &next).await?;
         {
-            lives.remove(session_id);
+            let mut state = live.inner.lock().await;
+            state.session = next.clone();
         }
+        let publish_result = async {
+            engine::publish_session(&self.engine, &next).await?;
+            if let Some(turn) = interrupted {
+                engine::publish(
+                    &self.engine,
+                    Some(session_id),
+                    Event::TurnFinished {
+                        turn_id: turn.turn_id,
+                        ok: false,
+                        interrupted: true,
+                        error: None,
+                        duration_ms: turn.duration_ms,
+                        wait_ms: turn.wait_ms,
+                        model: Some(turn.model_label),
+                        provider: Some(turn.provider),
+                        external_id: next.external_id.clone(),
+                        usage: None,
+                    },
+                )
+                .await?;
+            }
+            if had_queue {
+                engine::publish(
+                    &self.engine,
+                    Some(session_id),
+                    Event::QueueUpdated { queue: Vec::new() },
+                )
+                .await?;
+            }
+            Ok::<(), SessionError>(())
+        }
+        .await;
+        self.evict_idle_live_if_unshared(session_id, &live).await;
+        publish_result?;
+        Ok(next)
     }
 
     async fn evict_idle_live_if_unshared(
