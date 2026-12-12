@@ -427,6 +427,10 @@ pub enum Reply {
         current: String,
         parent: Option<String>,
         entries: Vec<DirEntryInfo>,
+        /// 当前目录可浏览但不能用于新建会话时，给出原因。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        selection_error: Option<String>,
     },
     Sessions {
         sessions: Vec<Session>,
