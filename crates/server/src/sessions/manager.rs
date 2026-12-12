@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::handoff::{self, SwitchAgentParams};
+use crate::sessions::history;
 use crate::sessions::live::{self, LiveSession, is_busy, provider_err};
 use crate::sessions::records::CreateParams;
 use crate::sessions::telemetry;
@@ -423,21 +424,23 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let driver = {
+        let (driver, turn_id) = {
             let mut state = live.inner.lock().await;
             if !is_busy(state.session.status) {
                 return Err(SessionError::Idle);
             }
+            let Some(driver) = state.driver.clone() else {
+                return Err(SessionError::Provider("没有活跃的驱动会话".into()));
+            };
             state.hold_queue = true;
-            state.driver.clone()
+            (driver, state.turn_id.clone())
         };
-        let Some(driver) = driver else {
-            let mut state = live.inner.lock().await;
-            state.hold_queue = false;
-            return Err(SessionError::Provider("没有活跃的驱动会话".into()));
-        };
+        history::cancel_for_turn_locked(&self.engine, &live, turn_id.as_deref()).await;
         if let Err(err) = driver.interrupt().await {
-            live.inner.lock().await.hold_queue = false;
+            let mut state = live.inner.lock().await;
+            if state.turn_id == turn_id {
+                state.hold_queue = false;
+            }
             return Err(provider_err(err));
         }
         Ok(())
