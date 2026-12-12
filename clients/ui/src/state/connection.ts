@@ -13,6 +13,7 @@ import type {
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
+import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { fail, reportError } from "./errors";
 import * as localHub from "./localHub";
 import { EMPTY_MODEL_PREFS, normalizeModelPrefs } from "./modelPrefs";
@@ -212,7 +213,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = usePrefs.subscribe((state, prev) => {
     if (state.notify !== prev.notify) pushNotifyPrefs();
   });
-  useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB });
+  useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB, hubDrafts: {} });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
@@ -249,8 +250,8 @@ async function bootstrap(b: ClientBridge, gen: number) {
   }
 }
 
-/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据、浮层与工作区白屏）。 */
-function clearHubState() {
+/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，切离主机时保留按 Hub 隔离的内存草稿）。 */
+function clearHubState(prevHubId: string | null, nextHubId: string | null, dropHubId?: string) {
   loadingBuffers.clear();
   useMesh.setState((s) => ({
     ...EMPTY_LIVE_STATE,
@@ -268,8 +269,9 @@ function clearHubState() {
     processes: [],
     sessions: [],
     activeId: null,
-    newChat: null,
-    drafts: {},
+    ...(dropHubId
+      ? { drafts: {}, newChat: null, hubDrafts: dropHubDrafts(s.hubDrafts, dropHubId) }
+      : switchHubDrafts(s, prevHubId, nextHubId)),
     panels: {},
     composerInsert: null,
     fileOpenRequest: null,
@@ -289,9 +291,8 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
   const epoch = advanceHubEpoch();
-  if (prevHubId && prevHubId !== hubId) {
-    clearHubState();
-  }
+  if (prevHubId && prevHubId !== hubId) clearHubState(prevHubId, hubId);
+  else if (!prevHubId) useMesh.setState((s) => switchHubDrafts(s, null, hubId));
   usePrefs.getState().set({ lastHubId: hubId });
   useMesh.setState({
     hubId,
@@ -373,16 +374,18 @@ export async function removeHub(hubId: string) {
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
-    clearHubState();
+    clearHubState(null, null, hubId);
     useMesh.setState({
       hubId: null,
       hubName: "Hub",
       connection: { state: "disconnected", reason: null },
     });
+  } else {
+    useMesh.setState((s) => ({ hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
   }
   await b.removeHub(hubId);
   const hubs = await b.listHubs();
-  useMesh.setState({ hubs });
+  useMesh.setState((s) => ({ hubs, hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
   if (hubs.length === 0) {
     usePrefs.getState().set({ lastHubId: null });
   }

@@ -15,6 +15,13 @@ import {
   refreshCollabIfDirty,
 } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
+import {
+  clearSentDraft,
+  commitCreatedNewChatDraft,
+  prepareNewChatState,
+  restoreFailedSessionDraft,
+  stashCurrentNewChat,
+} from "./drafts";
 import { fail, reportError, toError, unexpected } from "./errors";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearNotificationTarget } from "./notificationTarget";
@@ -105,7 +112,13 @@ export async function markSessionRead(sessionId: string) {
 
 export function selectSession(sessionId: string) {
   clearNotificationTarget();
-  useMesh.setState({ activeId: sessionId, newChat: null, mode: "chat", narrowView: "chat" });
+  useMesh.setState((s) => ({
+    ...stashCurrentNewChat(s),
+    activeId: sessionId,
+    newChat: null,
+    mode: "chat",
+    narrowView: "chat",
+  }));
   void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
   void refreshCollabIfDirty(sessionId);
@@ -267,41 +280,31 @@ export function openNewChat(
     null;
   const noDir = options.noDir ?? !candidate;
   const dir = noDir ? null : candidate;
-  // 同一入口返回列表再进入，继续编辑这份本地草稿。
-  if (
-    state.newChat &&
-    options.dir === undefined &&
-    options.noDir === undefined &&
-    !options.initialDraft
-  ) {
-    useMesh.setState({ mode: "chat", narrowView: "chat", activeId: null });
-    return;
-  }
-  const key = makeIdempotencyKey();
-  useMesh.setState({
+  useMesh.setState((s) => ({
     activeId: null,
-    newChat: { key, dir, noDir },
     mode: "chat",
     narrowView: "chat",
     dialog: null,
-    ...(options.initialDraft
-      ? { drafts: { ...state.drafts, [key]: { text: options.initialDraft, images: [] } } }
-      : {}),
-  });
+    ...prepareNewChatState(s, options, dir, noDir, makeIdempotencyKey),
+  }));
 }
+
+const startingChats = new Set<string>();
 
 /** 先固定新会话归属，再发送首条消息，等待期间切换会话不会改变投递目标。 */
 export async function startChat(key: string, input: NewSession, draft: Draft): Promise<boolean> {
   clearNotificationTarget();
   const state = useMesh.getState();
   if (
+    startingChats.has(key) ||
     state.newChat?.key !== key ||
     state.connection.state !== "connected" ||
     (!draft.text.trim() && !draft.images.length)
   )
     return false;
   const epoch = currentHubEpoch();
-  const targetHubId = useMesh.getState().hubId;
+  const targetHubId = state.hubId;
+  startingChats.add(key);
   try {
     const reply = await invoke({
       type: "create_session",
@@ -317,20 +320,25 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
       idempotency_key: key,
     });
     if (reply.type !== "session") throw unexpected(reply);
-    if (!isHubEpoch(epoch)) return false;
     const { type: _t, ...session } = reply;
-    useMesh.setState((s) => {
-      const drafts = { ...s.drafts };
-      const latest = drafts[key];
-      if (latest && latest !== draft) drafts[session.id] = latest;
-      delete drafts[key];
-      return {
-        sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
-        modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
-        drafts,
-        ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
-      };
-    });
+    if (!isHubEpoch(epoch)) {
+      useMesh.setState((s) => {
+        const next = commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, true);
+        if (s.hubId !== targetHubId) return next;
+        return {
+          ...next,
+          sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+          ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
+        };
+      });
+      return false;
+    }
+    useMesh.setState((s) => ({
+      ...commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, false),
+      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+      modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
+      ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
+    }));
     const prefs = usePrefs.getState();
     const prev = resolveLastChoice(
       targetHubId ? prefs.lastByHub[targetHubId] : undefined,
@@ -338,27 +346,16 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
     );
     prefs.setLastForHub(targetHubId, { permission: input.permission, dir: input.dir ?? prev.dir });
     const ok = await send(session.id, draft.text, draft.images);
-    if (!ok && isHubEpoch(epoch)) {
-      // 创建成功后发送失败时，在真实会话里恢复草稿，重试不再创建空会话。
-      useMesh.setState((s) => {
-        const next = s.drafts[session.id];
-        return {
-          drafts: {
-            ...s.drafts,
-            [session.id]: next
-              ? {
-                  text: [draft.text, next.text].filter(Boolean).join("\n"),
-                  images: [...draft.images, ...next.images],
-                }
-              : draft,
-          },
-        };
-      });
+    if (!ok) {
+      // 创建成功后发送失败时，在对应 Hub 真实会话里恢复草稿，重试不再创建空会话。
+      useMesh.setState((s) => restoreFailedSessionDraft(s, targetHubId, session.id, draft));
     }
     return ok;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
     return false;
+  } finally {
+    startingChats.delete(key);
   }
 }
 
@@ -410,6 +407,8 @@ export async function send(
   clearNotificationTarget();
   const body = text.trim();
   if (!body && images.length === 0) return false;
+  const epoch = currentHubEpoch();
+  const targetHubId = useMesh.getState().hubId;
   try {
     await mutate({
       type: "send_message",
@@ -419,9 +418,10 @@ export async function send(
       steer,
       idempotency_key: makeIdempotencyKey(),
     });
+    useMesh.setState((s) => clearSentDraft(s, targetHubId, sessionId, text, images));
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }

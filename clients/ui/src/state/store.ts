@@ -14,6 +14,7 @@ import {
   patchCollabOnSessionUpdated,
   type CollabTurnEventsState,
 } from "./collaboration";
+import type { HubDraftCache, NewChatDraft } from "./drafts";
 import { titleOf } from "./format";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { applyEvent } from "./timeline";
@@ -72,7 +73,7 @@ export interface MeshState {
   processes: SessionProcessInfo[];
   sessions: Session[];
   activeId: string | null;
-  newChat: { key: string; dir: string | null; noDir: boolean } | null;
+  newChat: NewChatDraft | null;
   mode: "chat" | "settings";
   settingsPage: string | null;
   narrowView: NarrowView;
@@ -87,6 +88,8 @@ export interface MeshState {
   /** 按 Hub + 父子 + 轮次归属缓存的只读协作过程事件。 */
   collabTurnEvents: Record<string, CollabTurnEventsState>;
   drafts: Record<string, Draft>;
+  /** 仅存内存、按 Hub 隔离的本地草稿缓存（切离主机的草稿及当前主机暂离的新建草稿元信息）。 */
+  hubDrafts: Record<string, HubDraftCache>;
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
@@ -144,6 +147,7 @@ export const useMesh = create<MeshState>()(() => ({
   collabDirty: {},
   collabTurnEvents: {},
   drafts: {},
+  hubDrafts: {},
   panels: {},
   composerInsert: null,
   fileOpenRequest: null,

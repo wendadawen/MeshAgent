@@ -1,17 +1,17 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
 import { writeNativeClipboard } from "./connection";
+import { cloneDraft, EMPTY_DRAFT } from "./drafts";
 import { toast, useMesh, type Dialog } from "./store";
 import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
-
-const EMPTY_DRAFT: Draft = { text: "", images: [] };
 
 export function draftOf(sessionId: string): Draft {
   return useMesh.getState().drafts[sessionId] ?? EMPTY_DRAFT;
 }
 
 export function setDraft(sessionId: string, draft: Draft) {
-  useMesh.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: draft } }));
+  const next = cloneDraft(draft);
+  useMesh.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: next } }));
 }
 
 const DEFAULT_WEB_TAB: PanelTabItem = { id: "web", title: "网页" };
@@ -167,7 +167,10 @@ export function openLightbox(src: string | null) {
 /** 填入草稿并让输入框获得焦点（空会话的建议用）。 */
 export function fillComposer(sessionId: string, text: string) {
   useMesh.setState((s) => ({
-    drafts: { ...s.drafts, [sessionId]: { ...(s.drafts[sessionId] ?? EMPTY_DRAFT), text } },
+    drafts: {
+      ...s.drafts,
+      [sessionId]: { text, images: [...(s.drafts[sessionId]?.images ?? EMPTY_DRAFT.images)] },
+    },
     focusTick: s.focusTick + 1,
   }));
 }
