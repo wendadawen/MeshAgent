@@ -60,6 +60,7 @@ pub(super) struct CodexState {
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub questions: Mutex<HashMap<String, PendingQuestion>>,
     pub active_turn_id: Mutex<Option<String>>,
+    pub start_gate: Mutex<()>,
     pub usage_tracker: Mutex<CodexUsageTracker>,
     pub turn_active: AtomicBool,
     /// 是否正在执行显式手动压缩（`/compact`），防止正常轮次中的自动压缩 `thread/compacted` 误截断对话。
@@ -326,9 +327,7 @@ async fn open_or_resume_thread(
             .await
         {
             Ok(result) => {
-                if let Some(actual) = result.pointer("/thread/id")
-                    && actual.as_str() != Some(existing_id.as_str())
-                {
+                if result.pointer("/thread/id").and_then(Value::as_str) != Some(&existing_id) {
                     return Err(ProviderError::Process(
                         "恢复的 Codex 线程与当前会话不符".into(),
                     ));
@@ -370,7 +369,7 @@ async fn pump_inbound(
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
-                if !super::routing::owns(&state, &rpc, &params).await {
+                if !super::routing::owns(&state, &rpc, &method, &params).await {
                     continue;
                 }
                 if !state.turn_active.load(Ordering::SeqCst) {
@@ -449,7 +448,7 @@ async fn pump_inbound(
             RpcInbound::Request { id, method, params } => {
                 if state.turn_active.load(Ordering::SeqCst)
                     && !state.cancelled.load(Ordering::SeqCst)
-                    && super::routing::owns(&state, &rpc, &params).await
+                    && super::routing::owns(&state, &rpc, &method, &params).await
                 {
                     handle_server_request(&state, &rpc, id, &method, &params).await;
                 } else {
