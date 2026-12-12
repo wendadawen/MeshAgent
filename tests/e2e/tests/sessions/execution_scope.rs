@@ -237,6 +237,15 @@ async fn assert_alive(stream: &mut TcpStream, label: &str) -> Result {
     Ok(())
 }
 
+fn probe_script(port: u16, tag: char) -> String {
+    format!(
+        "const e=()=>process.exit(0),s=require('node:net').connect({port},'127.0.0.1',()=>s.write('{tag}'));\
+         s.on('data',b=>{{for(const c of b){{if(c===88)return s.end(e);s.write(Buffer.from([c]));}}}});\
+         s.on('end',e).on('close',e).on('error',e);\
+         setInterval(()=>{{}},60000);"
+    )
+}
+
 /// 真实进程验证：取消窗口内新派生的另组后代与提前脱离后代均须回收，
 /// 同时不误伤基线常驻进程、根进程、其他会话及同一会话的 Hub 托管任务。
 #[tokio::test]
@@ -251,32 +260,30 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
 
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let port = server.local_addr()?.port();
-    let probe = |tag: char| {
-        format!(
-            "const s=require('node:net').connect({port},'127.0.0.1',()=>s.write('{tag}'));\
-             s.on('data',b=>b[0]===88?process.exit(0):s.write(b));\
-             setInterval(()=>{{}},60000);"
-        )
-    };
+    let probe = |tag: char| probe_script(port, tag);
     let cli_script = format!(
         r#"
         const {{spawn}} = require('node:child_process');
         const rl = require('node:readline').createInterface({{input:process.stdin}});
+        rl.on('close', () => process.exit(0));
         rl.on('line', line => {{
           if (line === 'resident') {{
             spawn(process.execPath, ['-e', {resident:?}], {{stdio:'ignore', detached:true}}).unref();
           }} else if (line === 'orphan') {{
-            const tool = `const p=process.ppid;
-              const s=require('node:net').connect({port},'127.0.0.1',()=>{{s.write('O');process.send('r');}});
-              s.on('data',b=>{{if(b[0]===68)process.send('d');else if(b[0]===80)s.write(process.ppid===p?'N':'Y');else if(b[0]===88)process.exit(0);}});
+            const tool = `const p=process.ppid,e=()=>process.exit(0);
+              const s=require('node:net').connect({port},'127.0.0.1',()=>s.write('O'));
+              s.on('data',b=>{{for(const c of b){{if(c===68){{if(process.connected)process.send('d');}}else if(c===80)s.write(process.ppid===p?'N':'Y');else if(c===88)return s.end(e);}}}});
+              s.on('end',e).on('close',e).on('error',e);
               setInterval(()=>{{}},60000);`;
             const wrap = `const c=require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{{detached:true,stdio:['ignore','ignore','ignore','ipc']}});
-              c.on('message',m=>{{if(m==='d')process.exit(0);}});`;
+              c.on('message',m=>{{if(m==='d')process.exit(0);}});
+              c.on('exit',()=>process.exit(0));`;
             spawn(process.execPath, ['-e', wrap, tool], {{stdio:'ignore'}});
           }} else if (line === 'late') {{
-            const late = `const {{spawn}}=require('node:child_process');
+            const late = `const {{spawn}}=require('node:child_process'),e=()=>process.exit(0);
               const s=require('node:net').connect({port},'127.0.0.1',()=>s.write('L'));
-              s.on('data',b=>{{if(b[0]===83)spawn(process.execPath,['-e',{grandchild:?}],{{stdio:'ignore',detached:true}}).unref();else if(b[0]===88)process.exit(0);}});
+              s.on('data',b=>{{for(const c of b){{if(c===83)spawn(process.execPath,['-e',{grandchild:?}],{{stdio:'ignore',detached:true}}).unref();else if(c===88)return s.end(e);}}}});
+              s.on('end',e).on('close',e).on('error',e);
               setInterval(()=>{{}},60000);`;
             spawn(process.execPath, ['-e', late], {{stdio:'ignore', detached:true}}).unref();
           }} else if (line === 'ping') {{
@@ -334,16 +341,16 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
     let mut orphan = orphan.ok_or("缺少脱离工具探针")?;
     let mut late = late.ok_or("缺少延迟派生探针")?;
 
-    // 先在父树内观察到 orphan 和 late，再让 orphan 脱离父树。
+    // 先在父树内观察到 orphan 和 late，再合并发送 D 与首个 P，覆盖 TCP 粘包场景。
     let _ = before.since().await.ok_or("工具采样失败")?;
-    orphan.write_all(b"D").await?;
+    orphan.write_all(b"DP").await?;
     timeout(Duration::from_secs(5), async {
         loop {
-            orphan.write_all(b"P").await?;
             if orphan.read_u8().await? == b'Y' {
                 return Result::Ok(());
             }
             tokio::task::yield_now().await;
+            orphan.write_all(b"P").await?;
         }
     })
     .await??;
@@ -390,16 +397,14 @@ async fn terminate_reaps_detached_child_spawned_during_sigterm_window() -> Resul
 
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let port = server.local_addr()?.port();
-    let detached = format!(
-        "const s=require('node:net').connect({port},'127.0.0.1',()=>s.write('D'));\
-         s.on('data',b=>{{if(b[0]===88)process.exit(0);}});\
-         setInterval(()=>{{}},60000);"
-    );
+    let detached = probe_script(port, 'D');
     let script = format!(
-        "const {{spawn}}=require('node:child_process');\
+        "const {{spawn}}=require('node:child_process'),e=()=>process.exit(0);\
          let spawned=false;\
          process.on('SIGTERM',()=>{{if(!spawned){{spawned=true;spawn(process.execPath,['-e',{detached:?}],{{stdio:'ignore',detached:true}}).unref();}}}});\
          const s=require('node:net').connect({port},'127.0.0.1',()=>s.write('C'));\
+         s.on('data',b=>{{for(const c of b)if(c===88)return s.end(e);}});\
+         s.on('end',e).on('close',e).on('error',e);\
          setInterval(()=>{{}},60000);"
     );
 
@@ -415,4 +420,51 @@ async fn terminate_reaps_detached_child_spawned_during_sigterm_window() -> Resul
     let (detached_res, ()) = tokio::join!(accept_tag(&server, b'D'), terminate(&mut child));
     let mut detached_stream = detached_res?;
     assert_dead(&mut detached_stream, "SIGTERM 宽限期内派生的另组后代").await
+}
+
+/// 探针须按字节解析粘包命令，并在对端断开时自退出，防止测试早退泄漏进程。
+#[tokio::test]
+async fn probe_handles_coalesced_bytes_and_exits_on_eof() -> Result {
+    let data = TempDir::create()?;
+    let scope = SessionScope::new(data.path(), "probe")?;
+    let cwd = scope.session_dir().join("workspace");
+    fs::create_dir_all(&cwd)?;
+
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let port = server.local_addr()?.port();
+
+    let mut coalesced = scope
+        .background(Path::new("/usr/bin/env"), &cwd)?
+        .args(["node", "-e", &probe_script(port, 'K')])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stream = accept_tag(&server, b'K').await?;
+    stream.write_all(b"KKX").await?;
+    let mut echoed = [0u8; 2];
+    timeout(Duration::from_secs(3), stream.read_exact(&mut echoed)).await??;
+    assert_eq!(&echoed, b"KK");
+    assert_dead(&mut stream, "同包收到 X 的探针").await?;
+    assert!(
+        timeout(Duration::from_secs(3), coalesced.wait())
+            .await??
+            .success()
+    );
+
+    let mut on_eof = scope
+        .background(Path::new("/usr/bin/env"), &cwd)?
+        .args(["node", "-e", &probe_script(port, 'E')])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stream = accept_tag(&server, b'E').await?;
+    drop(stream);
+    assert!(
+        timeout(Duration::from_secs(3), on_eof.wait())
+            .await??
+            .success()
+    );
+    Ok(())
 }
