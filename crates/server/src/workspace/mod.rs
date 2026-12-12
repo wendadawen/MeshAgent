@@ -24,9 +24,7 @@ pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
 pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};
 pub use files::LocalFileSystem;
 pub use git::LocalGitOps;
-pub use traits::{
-    DirListing, FileSystem, GitGraphData, GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary,
-};
+pub use traits::{DirListing, FileSystem, GitGraphData, GitOps, WorkspaceError};
 pub use web::WebPreviewManager;
 pub use web_cdp::CdpViewport;
 pub use web_proxy::WebCdpProxy;

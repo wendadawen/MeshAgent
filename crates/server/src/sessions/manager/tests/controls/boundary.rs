@@ -14,7 +14,7 @@ use super::super::extra::mock_params;
 use super::{TestResult, question_manager, spawn_child, start_blocked, wait_done, wait_ev};
 use crate::sessions::{CreateChildParams, SessionError};
 use crate::storage::Store;
-use crate::workspace::{GitGraphData, GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary};
+use crate::workspace::{GitGraphData, GitOps, WorkspaceError};
 
 /// 禁止归档触发任何 Git 动作的探针实现：任一方法被调用都计数并报错。
 #[derive(Default)]
@@ -33,41 +33,6 @@ impl ForbidGitOps {
 impl GitOps for ForbidGitOps {
     async fn repo_root(&self, _: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
         Err(self.reject("repo_root"))
-    }
-    async fn create_worktree(
-        &self,
-        _: &Path,
-        _: &Path,
-        _: &str,
-    ) -> Result<WorktreeHandle, WorkspaceError> {
-        Err(self.reject("create_worktree"))
-    }
-    async fn summarize_worktree(
-        &self,
-        _: &Path,
-        _: &Path,
-        _: &str,
-    ) -> Result<WorktreeSummary, WorkspaceError> {
-        Err(self.reject("summarize_worktree"))
-    }
-    async fn merge_worktree(
-        &self,
-        _: &Path,
-        _: &Path,
-        _: &str,
-        _: Option<&str>,
-        _: &str,
-    ) -> Result<String, WorkspaceError> {
-        Err(self.reject("merge_worktree"))
-    }
-    async fn remove_worktree(
-        &self,
-        _: &Path,
-        _: &Path,
-        _: &str,
-        _: bool,
-    ) -> Result<(), WorkspaceError> {
-        Err(self.reject("remove_worktree"))
     }
     async fn git_graph(
         &self,
