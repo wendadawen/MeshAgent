@@ -219,7 +219,7 @@ impl SessionManager {
         Ok(session)
     }
 
-    /// 父派发与用户发送争用同一把锁。忙时不抢占，也不落入用户排队消息。
+    /// 父派发与用户发送争用同一把锁。忙时不抢占，也不落入用户排队消息；并按准确 `turn_id` 持久化协作轮次。
     pub async fn dispatch_child_turn(
         &self,
         parent_id: &str,
@@ -227,40 +227,9 @@ impl SessionManager {
         turn_id: Uuid,
         text: &str,
     ) -> Result<(), SessionError> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Err(SessionError::InvalidInput("派发内容不能为空".into()));
-        }
-        let live = self.live_for(child_id).await?;
-        let _action = live.action.lock().await;
-        {
-            let state = live.inner.lock().await;
-            if state.session.parent_id.as_deref() != Some(parent_id) {
-                return Err(SessionError::InvalidInput("无权向该子会话派发".into()));
-            }
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            if is_busy(state.session.status) {
-                return Err(SessionError::Busy);
-            }
-            if state.pending_questions.iter().any(|q| q.deferred) {
-                return Err(SessionError::InvalidInput(
-                    "请先处理子会话的待回答问题".into(),
-                ));
-            }
-        }
-        live.touch().await;
-        live.ensure_driver(&self.engine).await?;
-        super::turn::begin_turn_with_kind(
-            &self.engine,
-            &live,
-            mesh_protocol::TurnKind::Chat,
-            text,
-            Vec::new(),
-            Some(turn_id),
-        )
-        .await
+        self.dispatch_child_turn_inner(parent_id, child_id, turn_id, text, false)
+            .await?;
+        Ok(())
     }
 
     /// 合并或丢弃子会话 worktree 后清空会话上的分支字段，并避免 `cwd` 悬空指向已删除目录。

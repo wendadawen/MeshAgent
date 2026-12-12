@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::sessions::SessionError;
+use crate::sessions::collab::{CollabFinish, publish_turn_finished};
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
 use crate::sessions::telemetry::{context_boundary, on_context, settle_cost};
@@ -193,16 +194,12 @@ async fn handle_event(
             name,
             input_summary,
         } => {
-            relay(
-                engine,
-                live,
-                Event::ToolStarted {
-                    call_id,
-                    name,
-                    input_summary,
-                },
-            )
-            .await
+            let ev = Event::ToolStarted {
+                call_id,
+                name,
+                input_summary,
+            };
+            relay(engine, live, ev).await
         }
         DriverEvent::ToolFinished {
             call_id,
@@ -210,17 +207,13 @@ async fn handle_event(
             output_summary,
             input_summary,
         } => {
-            relay(
-                engine,
-                live,
-                Event::ToolFinished {
-                    call_id,
-                    ok,
-                    output_summary,
-                    input_summary,
-                },
-            )
-            .await
+            let ev = Event::ToolFinished {
+                call_id,
+                ok,
+                output_summary,
+                input_summary,
+            };
+            relay(engine, live, ev).await
         }
         DriverEvent::ApprovalRequested {
             approval_id,
@@ -455,18 +448,27 @@ async fn on_turn_finished(
     if let Some(usage) = usage.as_mut() {
         settle_cost(engine, &session_id, external_id.as_deref(), usage).await?;
     }
-    let (finished, had_handoff, should_drain_user, drain_system, should_detach) = {
+    let (collab_parent, finished, had_handoff, should_drain_user, drain_system, should_detach) = {
         let mut state = live.inner.lock().await;
         let had_handoff = state.in_flight_handoff.is_some();
+        let collab_parent = state
+            .dispatched
+            .then(|| state.session.parent_id.clone())
+            .flatten();
         if connection_interrupted {
             state.preserve_turn_input();
         }
-        let finished = state.finish_turn_state(ok, interrupted);
+        let mut finished = state.finish_turn_state(ok, interrupted);
+        if state.session.parent_id.is_some() {
+            state.session.unread = false;
+            finished.session.unread = false;
+        }
         let should_detach = state.session.archived;
         let hold_user = finished.hold_queue || interrupted;
         let should_drain_user = !should_detach && !hold_user && !state.queue.is_empty();
         let drain_system = !should_detach && !should_drain_user && !state.system_queue.is_empty();
         (
+            collab_parent,
             finished,
             had_handoff,
             should_drain_user,
@@ -485,21 +487,15 @@ async fn on_turn_finished(
     });
     engine::persist(engine, &finished.session).await?;
     engine::publish_session(engine, &finished.session).await?;
-    engine::publish(
+    publish_turn_finished(
         engine,
-        Some(&session_id),
-        Event::TurnFinished {
-            turn_id: finished.turn_id,
-            ok,
-            interrupted,
-            error,
-            duration_ms: finished.duration_ms,
-            wait_ms: finished.wait_ms,
-            model: Some(finished.model_label),
-            provider: Some(finished.provider),
-            external_id,
-            usage,
-        },
+        &finished,
+        ok,
+        interrupted,
+        error,
+        external_id,
+        usage,
+        CollabFinish::async_turn(collab_parent.as_deref()),
     )
     .await?;
     if finished.reset_failed_handoff_driver {
@@ -564,29 +560,31 @@ async fn on_driver_closed(
             state.session.updated_at = now_ms();
             (state.session.clone(), None)
         } else {
+            let collab_parent = state
+                .dispatched
+                .then(|| state.session.parent_id.clone())
+                .flatten();
             state.preserve_turn_input();
             let finished = state.finish_turn_state(false, false);
-            (finished.session.clone(), Some(finished))
+            (finished.session.clone(), Some((finished, collab_parent)))
         }
     };
     let (session, active_turn) = outcome;
     engine::persist(engine, &session).await?;
     engine::publish_session(engine, &session).await?;
-    let Some(finished) = active_turn else {
+    let Some((finished, collab_parent)) = active_turn else {
         return Ok(());
     };
-    let event = Event::TurnFinished {
-        turn_id: finished.turn_id,
-        ok: false,
-        interrupted: false,
-        error: Some(ErrorCode::AgentExited.into()),
-        duration_ms: finished.duration_ms,
-        wait_ms: finished.wait_ms,
-        model: Some(finished.model_label),
-        provider: Some(finished.provider),
-        external_id: None,
-        usage: None,
-    };
-    engine::publish(engine, Some(&session.id), event).await?;
+    publish_turn_finished(
+        engine,
+        &finished,
+        false,
+        false,
+        Some(ErrorCode::AgentExited.into()),
+        None,
+        None,
+        CollabFinish::async_turn(collab_parent.as_deref()),
+    )
+    .await?;
     Ok(())
 }
