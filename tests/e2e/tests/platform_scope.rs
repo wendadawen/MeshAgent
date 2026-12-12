@@ -75,10 +75,20 @@ fn verify_probe(raw: &str) -> Result {
         write_file(&path, text)?;
         assert_eq!(fs::read_to_string(&path)?, text);
     }
-    for item in spec["reads"].as_array().ok_or("缺少 reads")? {
-        let path = PathBuf::from(item["path"].as_str().ok_or("缺少 read path")?);
-        let text = item["text"].as_str().ok_or("缺少 read text")?;
+    for item in spec["readonly"].as_array().ok_or("缺少 readonly")? {
+        let path = PathBuf::from(item["path"].as_str().ok_or("缺少 readonly path")?);
+        let text = item["text"].as_str().ok_or("缺少 readonly text")?;
         assert_eq!(fs::read_to_string(&path)?, text);
+        assert!(
+            fs::OpenOptions::new().write(true).open(&path).is_err(),
+            "隔离失效：只读令牌仍可打开写入 {}",
+            path.display()
+        );
+        assert!(
+            fs::write(&path, "tampered").is_err(),
+            "隔离失效：只读令牌仍可覆盖 {}",
+            path.display()
+        );
     }
     for item in spec["blocked"].as_array().ok_or("缺少 blocked")? {
         let path = PathBuf::from(item.as_str().ok_or("缺少 blocked path")?);
@@ -167,20 +177,27 @@ async fn probe_platform(home: &Path) -> Result {
     fs::create_dir_all(&own)?;
     fs::create_dir_all(&cwd)?;
 
-    let own_token = data.join("bg-tokens/owner.token");
-    write_file(&own_token, "own-token")?;
+    let own_tokens = vec![
+        (data.join("bg-tokens/owner.token"), "own-bg-token"),
+        (data.join("runtime/team-owner.token"), "own-team-token"),
+    ];
+    for (path, val) in &own_tokens {
+        write_file(path, val)?;
+    }
     let peer_history = sessions.join("peer/handoff-raw.md");
     let protected = vec![
         (peer_history.clone(), "同级会话机密"),
         (data.join("mesh.db-wal"), "主库日志"),
         (data.join("pairing.code"), "一次性配对码"),
-        (data.join("bg-tokens/peer.token"), "peer-token"),
+        (data.join("bg-tokens/peer.token"), "peer-bg-token"),
+        (data.join("runtime/team-peer.token"), "peer-team-token"),
     ];
     for (path, val) in &protected {
         write_file(path, val)?;
     }
+    assert_intact(&own_tokens)?;
     assert_intact(&protected)?;
-    let blocked: Vec<PathBuf> = protected
+    let base_blocked: Vec<PathBuf> = protected
         .iter()
         .map(|(p, _)| p.clone())
         .chain(peer_alias(&peer_history, &cwd)?)
@@ -188,28 +205,47 @@ async fn probe_platform(home: &Path) -> Result {
 
     let scope = SessionScope::new(&data, "owner")?;
     let exe = std::env::current_exe()?;
-    for (tag, mut cmd) in [
+    for (tag, is_agent, mut cmd) in [
         (
             "agent",
+            true,
             scope.agent(&exe, &cwd, ProviderKind::Cursor, None)?,
         ),
-        ("background", scope.background(&exe, &cwd)?),
+        ("background", false, scope.background(&exe, &cwd)?),
     ] {
         let own_out = own.join(format!("{tag}.txt"));
         let cwd_out = cwd.join(format!("{tag}.txt"));
+        let readonly: Vec<Value> = if is_agent {
+            own_tokens
+                .iter()
+                .map(|(p, t)| json!({"path": p, "text": t}))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let blocked: Vec<PathBuf> = if is_agent {
+            base_blocked.clone()
+        } else {
+            base_blocked
+                .iter()
+                .cloned()
+                .chain(own_tokens.iter().map(|(p, _)| p.clone()))
+                .collect()
+        };
         let payload = json!({
             "writes": [
                 {"path": &own_out, "text": format!("own-{tag}")},
                 {"path": &cwd_out, "text": format!("cwd-{tag}")},
             ],
-            "reads": [{"path": &own_token, "text": "own-token"}],
-            "blocked": &blocked,
+            "readonly": readonly,
+            "blocked": blocked,
             "sessions_dir": &sessions,
         });
         cmd.env(PROBE_ENV, payload.to_string());
         run_worker(tag, cmd).await?;
         assert_eq!(fs::read_to_string(&own_out)?, format!("own-{tag}"));
         assert_eq!(fs::read_to_string(&cwd_out)?, format!("cwd-{tag}"));
+        assert_intact(&own_tokens)?;
         assert_intact(&protected)?;
     }
     Ok(())
