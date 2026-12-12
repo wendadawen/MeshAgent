@@ -1,6 +1,7 @@
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ErrorCode, ErrorPayload, Event,
-    EventEnvelope, PermissionMode, ProviderKind, QuestionRequest, Reply, Session, SessionStatus,
+    EventEnvelope, PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Reply, Session,
+    SessionStatus,
 };
 
 use super::{MobileNotifier, NotifyPrefs};
@@ -30,6 +31,32 @@ fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session {
         process_alive: false,
         created_at: 0,
         updated_at: 0,
+    }
+}
+
+fn session_with(
+    id: &str,
+    parent_id: Option<&str>,
+    status: SessionStatus,
+    archived: bool,
+) -> Session {
+    let mut s = session(id, id, parent_id);
+    s.status = status;
+    s.archived = archived;
+    s
+}
+
+fn queue_ev(ids: &[&str]) -> Event {
+    Event::QueueUpdated {
+        queue: ids
+            .iter()
+            .map(|id| QueuedMessage {
+                id: (*id).to_owned(),
+                text: "续".into(),
+                images: Vec::new(),
+                queued_at: 1,
+            })
+            .collect(),
     }
 }
 
@@ -424,5 +451,125 @@ fn isolates_multiple_hubs_switching_and_db_reset() {
     assert_eq!(
         send(&n, "hb", 13, Some("s1"), finish("t2", true, false, None)),
         vec![note("B 主会话", "已完成")]
+    );
+}
+
+#[test]
+fn suppresses_parent_done_only_for_active_unarchived_direct_children() {
+    let n = MobileNotifier::new();
+    let upd = |h, seq, id, p, st, ar| {
+        let ev = Event::SessionUpdated {
+            session: Box::new(session_with(id, p, st, ar)),
+        };
+        assert!(send(&n, h, seq, Some(id), ev).is_empty());
+    };
+    n.observe_reply(
+        "h1",
+        &Reply::Sessions {
+            sessions: vec![
+                session("p1", "主一", None),
+                session("p2", "主二", None),
+                session_with("c1", Some("p1"), SessionStatus::Running, false),
+                session_with("c2", Some("p2"), SessionStatus::Running, false),
+            ],
+        },
+    );
+    n.observe_reply(
+        "h2",
+        &Reply::Sessions {
+            sessions: vec![
+                session("p1", "主机二", None),
+                session_with("ch", Some("p1"), SessionStatus::WaitingApproval, false),
+            ],
+        },
+    );
+
+    // 直属协作运行中：抑制父成功，但真实失败、审批、提问照旧送达。
+    assert!(send(&n, "h1", 1, Some("p1"), finish("t1", true, false, None)).is_empty());
+    let fail = finish("t2", false, false, Some("超时"));
+    assert_eq!(
+        send(&n, "h1", 2, Some("p1"), fail),
+        vec![note("主一", "出错：超时")]
+    );
+    assert_eq!(
+        send(&n, "h1", 3, Some("p1"), approval("ap1", "p1", "Bash")),
+        vec![note("主一", "等待审批：Bash")]
+    );
+    assert_eq!(
+        send(&n, "h1", 4, Some("p1"), question("q1", "p1", false, false)),
+        vec![note("主一", "等待回答")]
+    );
+
+    // 等人仍抑制；独立后即使仍在运行也不再抑制，且他父协作互不干扰。
+    upd(
+        "h1",
+        5,
+        "c1",
+        Some("p1"),
+        SessionStatus::WaitingApproval,
+        false,
+    );
+    assert!(send(&n, "h1", 6, Some("p1"), finish("t3", true, false, None)).is_empty());
+    upd("h1", 7, "c1", None, SessionStatus::Running, false);
+    assert_eq!(
+        send(&n, "h1", 8, Some("p1"), finish("t4", true, false, None)),
+        vec![note("主一", "已完成")]
+    );
+
+    // 归档或结束（Error）后恢复提醒；不同 Hub 严格隔离。
+    upd("h1", 9, "c2", Some("p2"), SessionStatus::Running, true);
+    assert_eq!(
+        send(&n, "h1", 10, Some("p2"), finish("t5", true, false, None)),
+        vec![note("主二", "已完成")]
+    );
+    assert!(send(&n, "h2", 1, Some("p1"), finish("t6", true, false, None)).is_empty());
+    upd("h2", 2, "ch", Some("p1"), SessionStatus::Error, false);
+    assert_eq!(
+        send(&n, "h2", 3, Some("p1"), finish("t7", true, false, None)),
+        vec![note("主机二", "已完成")]
+    );
+}
+
+#[test]
+fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
+    let n = MobileNotifier::new();
+    n.observe_reply(
+        "h1",
+        &Reply::Sessions {
+            sessions: vec![session("p1", "主一", None), session("p2", "主二", None)],
+        },
+    );
+
+    assert!(send(&n, "h1", 1, Some("p1"), queue_ev(&["m1"])).is_empty());
+    assert!(send(&n, "h1", 2, Some("p1"), finish("t1", true, false, None)).is_empty());
+    // 队列仅抑制本会话成功提醒：真实失败、提问及无关会话不受抑制。
+    let fail = finish("t2", false, false, Some("断流"));
+    assert_eq!(
+        send(&n, "h1", 3, Some("p1"), fail),
+        vec![note("主一", "出错：断流")]
+    );
+    assert_eq!(
+        send(&n, "h1", 4, Some("p1"), question("q1", "p1", false, false)),
+        vec![note("主一", "等待回答")]
+    );
+    assert_eq!(
+        send(&n, "h1", 5, Some("p2"), finish("t3", true, false, None)),
+        vec![note("主二", "已完成")]
+    );
+
+    // 清空队列与补齐窗口内的队列变化均同步生效。
+    assert!(send(&n, "h1", 6, Some("p1"), queue_ev(&[])).is_empty());
+    assert_eq!(
+        send(&n, "h1", 7, Some("p1"), finish("t4", true, false, None)),
+        vec![note("主一", "已完成")]
+    );
+    n.on_connected("h1", 9);
+    assert!(send(&n, "h1", 8, Some("p1"), queue_ev(&["m2"])).is_empty());
+    assert!(send(&n, "h1", 9, Some("p1"), Event::BgTasksChanged).is_empty());
+    assert!(send(&n, "h1", 10, Some("p1"), finish("t5", true, false, None)).is_empty());
+    assert!(send(&n, "h1", 11, Some("p1"), queue_ev(&[])).is_empty());
+    assert_eq!(
+        send(&n, "h1", 12, Some("p1"), finish("t6", true, false, None)),
+        vec![note("主一", "已完成")]
     );
 }
