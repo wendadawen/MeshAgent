@@ -472,7 +472,7 @@ pub struct HubSettings {
     pub auto_compact: BTreeMap<ProviderKind, String>,
 }
 
-/// 额度数据来源（无官方接口时如实标为本地统计，绝不编造百分比）。
+/// 区分来源，避免把非官方数据当作厂商额度。Hub 只下发官方项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaSource {
@@ -480,48 +480,18 @@ pub enum QuotaSource {
     LocalStats,
 }
 
-/// 本地用量统计窗口标识（结构化枚举，前端按此映射展示文案与汇总，绝不匹配中文 label）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaWindow {
-    Hours5,
-    Days7,
-}
-
-/// 单个厂商的一条额度统计桶（例如官方 5 小时 / 周窗口、账期额度或 Hub 本机近 5 小时 / 近 7 天统计）。
+/// 厂商额度：百分比、重置时间及余额说明均由厂商提供。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct QuotaBucket {
     pub label: String,
     pub source: QuotaSource,
-    /// 本地统计窗口枚举；官方额度桶为空。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub window: Option<QuotaWindow>,
     pub remaining_percent: Option<u8>,
     #[ts(type = "number | null")]
     pub resets_at: Option<i64>,
-    /// 附加说明（如官方金额余额、已用/上限或停用状态）。
+    // 附加说明（如官方金额余额、已用/上限或停用状态）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub detail: Option<String>,
-    #[ts(type = "number")]
-    pub input_tokens: u64,
-    #[ts(type = "number")]
-    pub output_tokens: u64,
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub cache_read_tokens: u64,
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub cache_creation_tokens: u64,
-    /// 该时间窗口内是否存在任意一轮上报了 token 用量（区分「未上报」与「真实为 0」）。
-    #[serde(default)]
-    pub has_token_usage: bool,
-    pub turns: u32,
-    /// 该时间窗口内厂商上报的累计费用（微美元，1_000_000 = $1.00；无上报时为 0）。
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub cost_usd_micros: u64,
 }
 
 /// 单个厂商的本机登录态、套餐与多桶额度快照。

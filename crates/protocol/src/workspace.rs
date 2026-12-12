@@ -1,9 +1,7 @@
-//! 第 5 期工作区与用量排行协议模型（文件、Git 提交图、后台任务、网页代理/CDP 与会话排行）。
+//! 工作区协议模型：文件、Git、后台任务和网页。
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-
-use crate::model::ProviderKind;
 
 /// 工作区目录树条目（路径一律相对会话根目录，严格防越界）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -263,22 +261,4 @@ pub struct BgTaskInfo {
     #[ts(type = "number | null")]
     pub fire_at: Option<i64>,
     pub log_preview: String,
-}
-
-/// 按会话聚合的近 N 天花费与 Token 排行项。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct SessionUsageRank {
-    pub session_id: String,
-    pub title: String,
-    pub provider: ProviderKind,
-    pub model: String,
-    #[ts(type = "number")]
-    pub input_tokens: u64,
-    #[ts(type = "number")]
-    pub output_tokens: u64,
-    #[ts(type = "number")]
-    pub cache_read_tokens: u64,
-    pub turns: u32,
-    #[ts(type = "number")]
-    pub cost_usd_micros: u64,
 }

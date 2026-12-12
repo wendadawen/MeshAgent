@@ -21,16 +21,16 @@ pub use model::{
     DEFAULT_SILENT_WAKE_MINUTES, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings,
     ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PermissionMode, ProviderInfo, ProviderKind,
     ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
-    QuotaSource, QuotaWindow, RosterRow, ServerInfo, Session, SessionProcessInfo, SessionRoster,
-    SessionStats, SessionStatus, TurnUsage,
+    QuotaSource, RosterRow, ServerInfo, Session, SessionProcessInfo, SessionRoster, SessionStats,
+    SessionStatus, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
     FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
-    SessionProcessEntry, SessionUsageRank, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
-    WebDownloadInfo, WebDownloadStatus,
+    SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
+    WebDownloadStatus,
 };
 
 #[cfg(test)]
@@ -46,9 +46,9 @@ mod ts_export {
         GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel,
         ModelInfo, PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
         QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource,
-        QuotaWindow, Reply, RosterRow, RpcResult, ServerFrame, ServerInfo, Session,
-        SessionProcessEntry, SessionProcessInfo, SessionRoster, SessionStats, SessionStatus,
-        SessionUsageRank, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+        Reply, RosterRow, RpcResult, ServerFrame, ServerInfo, Session, SessionProcessEntry,
+        SessionProcessInfo, SessionRoster, SessionStats, SessionStatus, TurnKind, TurnUsage,
+        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
     };
 
     #[test]
@@ -86,7 +86,6 @@ mod ts_export {
             ServerInfo::export_all_to(&out_dir),
             HubSettings::export_all_to(&out_dir),
             QuotaSource::export_all_to(&out_dir),
-            QuotaWindow::export_all_to(&out_dir),
             QuotaBucket::export_all_to(&out_dir),
             ProviderQuota::export_all_to(&out_dir),
             ExternalMcpServer::export_all_to(&out_dir),
@@ -118,7 +117,6 @@ mod ts_export {
             CdpTargetInfo::export_all_to(&out_dir),
             WebCdpInputEvent::export_all_to(&out_dir),
             WebCdpNavAction::export_all_to(&out_dir),
-            SessionUsageRank::export_all_to(&out_dir),
         ];
 
         for result in results {

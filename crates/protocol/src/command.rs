@@ -15,8 +15,8 @@ use crate::model::{
 };
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
-    GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry, SessionUsageRank,
-    WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
+    GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry, WebBrowserInfo,
+    WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -365,11 +365,6 @@ pub enum Command {
         session_id: String,
         download_id: String,
     },
-    /// 按会话统计近 N 天花费与 Token 排行。
-    SessionUsageRanking {
-        limit: Option<u32>,
-        days: Option<u32>,
-    },
 }
 
 /// 对应指令的强类型返回载荷。
@@ -495,9 +490,6 @@ pub enum Reply {
     WebCdpText {
         text: String,
     },
-    SessionUsageRanking {
-        items: Vec<SessionUsageRank>,
-    },
 }
 
 #[cfg(test)]
@@ -506,8 +498,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn quota_keeps_official_balance_without_local_usage_or_cost() {
+        let bucket = crate::QuotaBucket {
+            label: "本账期".into(),
+            source: crate::QuotaSource::Official,
+            remaining_percent: None,
+            resets_at: Some(1234),
+            detail: Some("余额 $4.84".into()),
+        };
+        let data = serde_json::to_value(bucket).unwrap();
+        assert_eq!(
+            data,
+            json!({
+                "label": "本账期", "source": "official", "remaining_percent": null,
+                "resets_at": 1234, "detail": "余额 $4.84"
+            })
+        );
+    }
+
+    #[test]
     fn retired_controls_cannot_be_dispatched_by_a_link() {
         for action in [
+            "session_usage_ranking",
             "clear_session",
             "sleep_idle_sessions",
             "terminal_list",
