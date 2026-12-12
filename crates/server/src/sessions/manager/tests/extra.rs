@@ -533,3 +533,59 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn dispatch_is_bound_to_owner_and_never_enters_user_queue()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::sessions::{CreateChildParams, SessionError};
+    use uuid::Uuid;
+    let h = harness().await?;
+    let m = &h.manager;
+    let parent = m.create_session(mock_params(None, None, None)).await?;
+    let child = m
+        .create_child_session(CreateChildParams {
+            id: Uuid::new_v4().to_string(),
+            parent_id: parent.id.clone(),
+            roster_row_id: "worker".into(),
+            title: "任务".into(),
+            provider: ProviderKind::Mock,
+            model: "mock-fast".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            permission: PermissionMode::Ask,
+            cwd: None,
+            worktree_branch: None,
+            worktree_base_branch: None,
+        })
+        .await?;
+    let id = Uuid::new_v4();
+    assert!(
+        m.dispatch_child_turn("other", &child.id, id, "错误派发")
+            .await
+            .is_err()
+    );
+    let mut rx = m.subscribe();
+    m.dispatch_child_turn(&parent.id, &child.id, id, "block")
+        .await?;
+    wait_event(
+        &mut rx,
+        |e| matches!(e, Event::TurnStarted {turn_id, ..} if turn_id == &id.to_string()),
+    )
+    .await?;
+    assert!(matches!(
+        m.dispatch_child_turn(&parent.id, &child.id, Uuid::new_v4(), "不得排入用户队列")
+            .await,
+        Err(SessionError::Busy)
+    ));
+    assert!(
+        m.get_session_detail(&child.id, None, None)
+            .await?
+            .queue
+            .is_empty()
+    );
+    m.interrupt_session(&child.id).await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished {turn_id, interrupted: true, ..} if turn_id == &id.to_string())).await?;
+    Ok(())
+}

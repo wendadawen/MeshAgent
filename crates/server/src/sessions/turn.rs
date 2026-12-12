@@ -36,7 +36,7 @@ pub(super) async fn begin_turn(
     text: &str,
     images: Vec<ImageAttachment>,
 ) -> Result<(), SessionError> {
-    begin_turn_with_kind(engine, live, TurnKind::Chat, text, images).await
+    begin_turn_with_kind(engine, live, TurnKind::Chat, text, images, None).await
 }
 
 /// 启动一轮 Hub 系统唤醒回合（不覆盖未命名会话标题）。
@@ -45,15 +45,16 @@ pub(super) async fn begin_system_turn(
     live: &LiveSession,
     text: &str,
 ) -> Result<(), SessionError> {
-    begin_turn_with_kind(engine, live, TurnKind::System, text, Vec::new()).await
+    begin_turn_with_kind(engine, live, TurnKind::System, text, Vec::new(), None).await
 }
 
-async fn begin_turn_with_kind(
+pub(super) async fn begin_turn_with_kind(
     engine: &Engine,
     live: &LiveSession,
     kind: TurnKind,
     text: &str,
     images: Vec<ImageAttachment>,
+    dispatch: Option<Uuid>,
 ) -> Result<(), SessionError> {
     let (pending, session) = {
         let mut state = live.inner.lock().await;
@@ -81,15 +82,16 @@ async fn begin_turn_with_kind(
         text: driver_text,
         images: images.clone(),
     };
-    let (driver, session_id) = match reserve_turn(engine, live, kind, Some((text, images))).await {
-        Ok(reserved) => reserved,
-        Err(err) => {
-            if let Some(ctx) = handoff {
-                live.inner.lock().await.pending_handoff = Some(ctx);
+    let (driver, session_id) =
+        match reserve_turn(engine, live, kind, Some((text, images)), dispatch).await {
+            Ok(reserved) => reserved,
+            Err(err) => {
+                if let Some(ctx) = handoff {
+                    live.inner.lock().await.pending_handoff = Some(ctx);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
+        };
     // 交接文本挂入 in_flight_handoff，仅在本轮 TurnFinished(ok=true) 时结清；失败或打断时自动回滚。
     if let Some(ctx) = handoff {
         live.inner.lock().await.in_flight_handoff = Some(ctx);
@@ -100,7 +102,7 @@ async fn begin_turn_with_kind(
 
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(engine: &Engine, live: &LiveSession) -> Result<(), SessionError> {
-    let (driver, session_id) = reserve_turn(engine, live, TurnKind::Compact, None).await?;
+    let (driver, session_id) = reserve_turn(engine, live, TurnKind::Compact, None, None).await?;
     let outcome = driver.compact().await;
     finish_launch(engine, live, &session_id, outcome).await
 }
@@ -110,6 +112,7 @@ async fn reserve_turn(
     live: &LiveSession,
     kind: TurnKind,
     user_payload: Option<(&str, Vec<ImageAttachment>)>,
+    dispatch: Option<Uuid>,
 ) -> Result<(Arc<dyn DriverSession>, String), SessionError> {
     let (driver, turn_id, session) = {
         let mut state = live.inner.lock().await;
@@ -130,7 +133,8 @@ async fn reserve_turn(
         {
             state.session.title = title;
         }
-        let turn_id = Uuid::new_v4().to_string();
+        let turn_id = dispatch.unwrap_or_else(Uuid::new_v4).to_string();
+        state.dispatched = dispatch.is_some();
         state.turn_id = Some(turn_id.clone());
         state.turn_model_label = Some(format_model_label(&state.session));
         state.turn_provider = Some(state.session.provider);

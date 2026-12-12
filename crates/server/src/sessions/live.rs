@@ -34,6 +34,8 @@ pub(super) struct LiveState {
     pub(super) history: Option<super::history::PendingHistory>,
     pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
+    /// 仅本轮由父会话派发。子会话本身不代表本轮消息的来源。
+    pub dispatched: bool,
     /// 本轮真实用户消息在 Hub 的序号。系统唤醒、手动压缩没有用户输入。
     pub turn_input_seq: Option<u64>,
     /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
@@ -138,6 +140,7 @@ impl LiveState {
                 self.session.context_used = None;
             }
         }
+        self.dispatched = false;
         let turn_id = self.turn_id.take().unwrap_or_else(|| "turn".to_owned());
         let model_label = self
             .turn_model_label
@@ -206,6 +209,7 @@ impl LiveSession {
                 history: None,
                 pending_questions: Vec::new(),
                 turn_id: None,
+                dispatched: false,
                 turn_input_seq: None,
                 turn_model_label: None,
                 turn_provider: None,
