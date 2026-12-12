@@ -1,7 +1,6 @@
 //! 会话管理器单元测试（续）：审批中断、上下文压缩、归档休眠与旧版历史边界。
 
 use super::*;
-use crate::workspace::LocalGitOps;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type EventRx = tokio::sync::broadcast::Receiver<EventEnvelope>;
@@ -126,9 +125,7 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> TestResul
     run_ok(&manager, &mut rx, &idle_s.id, "again").await?;
     assert!(manager.driver_of(&idle_s.id).await.is_some());
 
-    manager
-        .archive_session(&idle_s.id, true, &LocalGitOps::new())
-        .await?;
+    manager.archive_session(&idle_s.id, true).await?;
     assert!(manager.driver_of(&idle_s.id).await.is_none());
     assert_eq!(log.lock().await.as_slice(), ["hello", "block", "again"]);
 
@@ -325,17 +322,13 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
     assert_eq!(pinned_again.updated_at, initial_updated_at);
 
     // 归档自动取消置顶，且归档会话禁止置顶
-    let archived = manager
-        .archive_session(&session.id, true, &LocalGitOps::new())
-        .await?;
+    let archived = manager.archive_session(&session.id, true).await?;
     assert!(archived.archived);
     assert!(archived.pinned_at.is_none());
     assert!(manager.pin_session(&session.id, true).await.is_err());
 
     // 恢复归档后可再次置顶并取消置顶
-    let restored = manager
-        .archive_session(&session.id, false, &LocalGitOps::new())
-        .await?;
+    let restored = manager.archive_session(&session.id, false).await?;
     assert!(!restored.archived);
     let p = manager.pin_session(&session.id, true).await?;
     assert!(p.pinned_at.is_some());

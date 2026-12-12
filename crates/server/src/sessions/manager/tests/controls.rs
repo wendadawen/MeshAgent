@@ -1,5 +1,6 @@
 //! 会话控制行为验证：普通停止与暂停、停止全部并发暂停边界、子会话脱离独立继续、归档/恢复级联与脱离竞态。
 
+mod archive_order;
 mod boundary;
 mod stop_race;
 
@@ -13,7 +14,6 @@ use super::extra::mock_params;
 use super::*;
 use crate::sessions::{CreateChildParams, SessionError};
 use crate::storage::Store;
-use crate::workspace::LocalGitOps;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type InterruptGate = (Arc<Notify>, Arc<Notify>);
@@ -503,7 +503,7 @@ async fn detach_session_preserves_history_truncates_parent_scope_and_escalates()
 #[tokio::test]
 async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -> TestResult {
     let h = harness().await?;
-    let (m, git, mut rx) = (&h.manager, LocalGitOps::new(), h.manager.subscribe());
+    let (m, mut rx) = (&h.manager, h.manager.subscribe());
     let child_dir = h.dir.join("child-work");
     tokio::fs::create_dir_all(&child_dir).await?;
     let marker = child_dir.join("keep.txt");
@@ -550,7 +550,7 @@ async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -
     )
     .await?;
 
-    let archived = m.archive_session(&parent.id, true, &git).await?;
+    let archived = m.archive_session(&parent.id, true).await?;
     assert!(archived.archived && archived.status == SessionStatus::Idle);
     assert!(m.driver_of(&parent.id).await.is_none());
     let child_after = m.get_session(&child).await?;
@@ -567,7 +567,7 @@ async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -
     assert!(!detached_after.archived && detached_after.status == SessionStatus::WaitingApproval);
 
     assert!(matches!(
-        m.archive_session(&child, false, &git).await,
+        m.archive_session(&child, false).await,
         Err(SessionError::InvalidInput(_))
     ));
     assert!(matches!(
@@ -576,7 +576,7 @@ async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -
     ));
 
     let log_before = h.log.lock().await.len();
-    let restored = m.archive_session(&parent.id, false, &git).await?;
+    let restored = m.archive_session(&parent.id, false).await?;
     assert!(!restored.archived && restored.status == SessionStatus::Idle);
     let child_restored = m.get_session(&child).await?;
     assert!(!child_restored.archived && child_restored.status == SessionStatus::Idle);

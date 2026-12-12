@@ -45,6 +45,7 @@ pub struct SessionDetail {
 pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
+    pub(super) archive_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     idle_minutes: Arc<AtomicU32>,
 }
 
@@ -72,6 +73,7 @@ impl SessionManager {
         Self {
             engine,
             lives,
+            archive_locks: Mutex::new(HashMap::new()),
             idle_minutes,
         }
     }
@@ -509,7 +511,8 @@ pub(super) async fn sweep_idle(
         let mut map = lives.lock().await;
         for id in evict_candidates {
             let can_evict = map.get(&id).is_some_and(|live| {
-                live.action.try_lock().is_ok()
+                Arc::strong_count(live) == 1
+                    && live.action.try_lock().is_ok()
                     && live.inner.try_lock().is_ok_and(|st| {
                         st.driver.is_none()
                             && !is_busy(st.session.status)

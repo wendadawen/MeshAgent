@@ -333,14 +333,13 @@ async fn archive_does_not_leave_a_grant_waiting_after_restore() -> Result {
     let source = create(&m, PermissionMode::Ask).await?;
     begin(&m, &me).await?;
     let (id, reply) = request(&m, &me).await?;
-    let git = crate::workspace::LocalGitOps::new();
-    m.archive_session(&me, true, &git).await?;
+    m.archive_session(&me, true).await?;
     assert!(
         tokio::time::timeout(Duration::from_secs(3), reply)
             .await??
             .is_err()
     );
-    m.archive_session(&me, false, &git).await?;
+    m.archive_session(&me, false).await?;
     assert!(m.grant_history(&me, &id, &source).await.is_err());
     Ok(())
 }
@@ -416,13 +415,13 @@ async fn cancelled_request_deferred_question_and_expiry_race_stay_consistent() -
 #[tokio::test]
 async fn switch_archived_source_turns_and_event_paging_hold_boundaries() -> Result {
     let h = harness().await?;
-    let (m, git) = (Arc::new(h.manager), crate::workspace::LocalGitOps::new());
+    let m = Arc::new(h.manager);
     let (me, archived_src, src) = (
         create(&m, PermissionMode::Auto).await?,
         create(&m, PermissionMode::Auto).await?,
         create(&m, PermissionMode::Auto).await?,
     );
-    m.archive_session(&archived_src, true, &git).await?;
+    m.archive_session(&archived_src, true).await?;
     for i in 0..130 {
         append_text(&h.store, &src, format!("m{i:03}中")).await?;
     }
@@ -444,7 +443,7 @@ async fn switch_archived_source_turns_and_event_paging_hold_boundaries() -> Resu
     let snap1 = p1["snapshot"].as_str().ok_or("缺少快照")?.to_owned();
     // 授权后新增消息与归档来源都不改写原快照，且跨 128 条事件翻页不混入后文。
     append_text(&h.store, &src, "后文不可见").await?;
-    m.archive_session(&src, true, &git).await?;
+    m.archive_session(&src, true).await?;
     assert_eq!(p1["messages"].as_array().map(Vec::len), Some(128));
     let mut args = p1["next"].clone();
     args["snapshot"] = json!(snap1);
