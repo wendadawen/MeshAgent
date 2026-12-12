@@ -11,7 +11,7 @@ import type {
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { dispatchBack } from "./back";
-import { onCollabEvents, resetCollabRuntime } from "./collaboration";
+import { refreshCollabIfDirty } from "./collaboration";
 import { fail, reportError } from "./errors";
 import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
@@ -171,9 +171,11 @@ export function startConnection(b: ClientBridge): () => void {
             finishedProviders.add(env.event.provider);
           }
         }
-        const prev = useMesh.getState();
         announceAlerts(bridge, ingest(batch));
-        onCollabEvents(batch, prev, epoch);
+        const activeId = useMesh.getState().activeId;
+        if (activeId && useMesh.getState().collabDirty[activeId]) {
+          void refreshCollabIfDirty(activeId, epoch);
+        }
         if (scopes.size > 0) void syncHubScopes(scopes, epoch);
         for (const provider of finishedProviders) {
           void probeQuotasSilent(epoch, provider);
@@ -242,7 +244,6 @@ async function adoptLocalHub(): Promise<HubEntry[]> {
 /** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据、浮层与工作区白屏）。 */
 function clearHubState() {
   loadingBuffers.clear();
-  resetCollabRuntime();
   useMesh.setState((s) => ({
     idleMinutes: null,
     enabledModels: {},
@@ -262,6 +263,7 @@ function clearHubState() {
     runStartedAt: {},
     timelines: {},
     collabs: {},
+    collabDirty: {},
     collabTurnEvents: {},
     drafts: {},
     panels: {},
@@ -411,10 +413,10 @@ function onConnection(next: HubConnectionState) {
   if (lastSeq > 0 && next.latestSeq < lastSeq) {
     clearPendingBatch();
     loadingBuffers.clear();
-    resetCollabRuntime();
     useMesh.setState({
       timelines: {},
       collabs: {},
+      collabDirty: {},
       collabTurnEvents: {},
       queues: {},
       runStartedAt: {},
@@ -439,10 +441,10 @@ function onStreamLagged() {
   if (!useMesh.getState().hubId) return;
   clearPendingBatch();
   loadingBuffers.clear();
-  resetCollabRuntime();
   useMesh.setState({
     timelines: {},
     collabs: {},
+    collabDirty: {},
     collabTurnEvents: {},
     runStartedAt: {},
     queues: {},

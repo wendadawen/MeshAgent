@@ -1,8 +1,7 @@
-/* 对话内协作卡片：仅使用现有设计变量与相对单位，兼顾手机触控目标与桌面键盘鼠标操作。 */
+/* 主对话协作区：一行折叠，展开平铺各项与各轮只读过程；仅使用设计变量与相对单位。 */
 
 .panel {
   margin-top: 0.75em;
-  border: thin solid var(--color-line);
   border-radius: var(--radius-lg);
   background: var(--color-surface-sub);
   color: var(--color-text-2);
@@ -11,45 +10,56 @@
   overflow-wrap: anywhere;
 }
 
-.head,
+.row,
 .summary,
 .title,
 .counts,
-.childHead,
-.childToggle,
-.turnToggle,
-.turnMeta,
-.decisionRow,
-.errorRow {
+.toggle,
+.turnToggle {
   display: flex;
   align-items: center;
-  gap: 0.35em 0.65em;
+  gap: 0.3em 0.6em;
   flex-wrap: wrap;
 }
 
-.head {
+.row {
+  justify-content: space-between;
   padding-right: 0.6em;
 }
 
-.summary {
+.summary,
+.toggle,
+.turnToggle {
   flex: 1 1 12em;
   min-width: 0;
   min-height: var(--touch-target);
-  padding: 0.55em 0.85em;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   text-align: left;
 }
 
+.summary {
+  padding: 0.5em 0.85em;
+  border-radius: var(--radius-lg);
+}
+
+.toggle {
+  padding: 0.3em 0.4em;
+}
+
+.turnToggle {
+  width: 100%;
+  padding: 0.35em 0.45em;
+}
+
 .summary:focus-visible,
-.childToggle:focus-visible,
-.turnToggle:focus-visible,
-.thinkSummary:focus-visible {
+.toggle:focus-visible,
+.turnToggle:focus-visible {
   outline: medium solid var(--color-accent-ring);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .summary:hover,
-  .childToggle:hover,
+  .toggle:hover,
   .turnToggle:hover {
     background: var(--color-hover);
   }
@@ -61,56 +71,16 @@
   color: var(--color-text);
 }
 
-.counts {
-  min-width: 0;
+.counts,
+.meta {
   font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }
 
-.stopAll,
-.actionBtn {
-  flex: none;
-  min-height: calc(var(--touch-target) * 0.78);
-}
-
-@media (pointer: coarse) {
-  .stopAll,
-  .actionBtn {
-    min-height: var(--touch-target);
-  }
-}
-
-.list {
-  padding: 0 0.75em 0.5em;
-}
-
-.child {
-  border-top: thin solid var(--color-line);
-  padding: 0.25em 0;
-}
-
-.childHead {
-  justify-content: space-between;
-}
-
-.childToggle {
-  flex: 1 1 12em;
-  min-width: 0;
-  min-height: var(--touch-target);
-  padding: 0.35em 0.4em;
-  border-radius: var(--radius-md);
-  text-align: left;
-}
-
-.childTitle {
+.name {
   font-weight: 500;
   color: var(--color-text);
   font-size: var(--fs-md);
-}
-
-.meta {
-  font-size: var(--fs-sm);
-  font-weight: normal;
-  color: var(--color-text-3);
 }
 
 .active {
@@ -129,35 +99,21 @@
   color: var(--color-err);
 }
 
-.rounds {
-  padding: 0.15em 0 0.35em 1.25em;
+.list {
+  padding: 0 0.7em 0.45em;
 }
 
+.item,
 .turn {
   border-top: thin solid var(--color-line);
 }
 
+.rounds {
+  padding: 0 0 0.3em 1.2em;
+}
+
 .turn:first-child {
   border-top: none;
-}
-
-.turnToggle {
-  width: 100%;
-  min-height: var(--touch-target);
-  padding: 0.4em 0.5em;
-  border-radius: var(--radius-md);
-  text-align: left;
-}
-
-.roundNo {
-  font-weight: 500;
-  color: var(--color-text);
-  font-size: var(--fs-sm);
-}
-
-.turnMeta {
-  font-size: var(--fs-xs);
-  gap: 0.35em 0.55em;
 }
 
 .preview {
@@ -171,74 +127,37 @@
   overflow: hidden;
 }
 
-.turnBody {
+.body {
   display: flex;
   flex-direction: column;
-  gap: 0.55em;
-  margin: 0.2em 0 0.55em 0.75em;
-  padding: 0.65em 0.8em;
+  gap: 0.5em;
+  margin: 0.15em 0 0.5em 0.7em;
+  padding: 0.45em 0.75em;
   border-left: thin solid var(--color-line-strong);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
   color: var(--color-text);
   font-size: var(--fs-sm);
 }
 
-.snapshotNote {
-  font-size: var(--fs-xs);
-  color: var(--color-text-3);
-}
-
 .prompt {
-  padding: 0.45em 0.65em;
+  padding: 0.4em 0.6em;
   border-radius: var(--radius-md);
   background: var(--color-bubble);
   color: var(--color-text-2);
-  font-size: var(--fs-sm);
   white-space: pre-wrap;
 }
 
-.think {
+.note {
   font-size: var(--fs-xs);
   color: var(--color-text-3);
-}
-
-.thinkSummary {
-  cursor: pointer;
-  padding: 0.2em 0;
-}
-
-.thinkText {
-  margin-top: 0.3em;
-  padding: 0.45em 0.6em;
-  border-radius: var(--radius-sm);
-  background: var(--color-code-bg);
   white-space: pre-wrap;
-  color: var(--color-text-2);
 }
 
-.decisionRow {
-  padding: 0.35em 0.55em;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
+.btn {
+  flex: none;
 }
 
-.empty {
-  padding: 0.4em 0.6em;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-.errorRow {
-  justify-content: space-between;
-  color: var(--color-err);
-  font-size: var(--fs-sm);
-}
-
-.moreRow {
-  display: flex;
-  justify-content: flex-start;
-  padding-top: 0.2em;
+@media (pointer: coarse) {
+  .btn {
+    min-height: var(--touch-target);
+  }
 }
