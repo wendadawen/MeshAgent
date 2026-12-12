@@ -1,10 +1,18 @@
-// 单轮耗时摘要与就近折叠口径：展示 TTFT、TPOT 及复用既有 TPS，不做独立仪表盘。
+// 单轮耗时摘要与就近折叠口径：展示 TTFT、TPOT、既有 TPS 及原生上报的逐次推理明细。
 
 import { useState } from "react";
 import { Icon } from "../../components/Icon";
-import { formatTokRate } from "../../state/format";
+import { formatTokRate, tokens } from "../../state/format";
 import { calcFinishedTokRate } from "../../state/timelineHelpers";
-import { calcTurnTiming, formatTpot, formatTtft } from "../../state/timing";
+import {
+  MAX_TURN_INFERENCES,
+  calcTurnInferences,
+  calcTurnTiming,
+  formatInferenceInput,
+  formatStreamMs,
+  formatTpot,
+  formatTtft,
+} from "../../state/timing";
 import type { TurnEntry } from "../../state/types";
 import styles from "./TurnTiming.module.css";
 
@@ -16,6 +24,7 @@ export function TurnTiming(props: { turn: TurnEntry }) {
   const tpotText = formatTpot(tpot);
   const rate = calcFinishedTokRate(turn);
   const tpsText = rate ? formatTokRate(rate.rate, rate.estimated) : "未知";
+  const inferences = open ? calcTurnInferences(turn) : null;
 
   return (
     <>
@@ -31,16 +40,68 @@ export function TurnTiming(props: { turn: TurnEntry }) {
         </span>
         <Icon name={open ? "chevD" : "chevR"} size={11} />
       </button>
-      {open ? (
+      {open && inferences ? (
         <div className={styles.detail} role="region" aria-label="本轮性能详情">
           <div>
             TTFT <span className={styles.val}>{ttftText}</span>（{ttft.note}）· TPOT{" "}
             <span className={styles.val}>{tpotText}</span>（{tpot.note}）· TPS{" "}
             <span className={styles.val}>{tpsText}</span>
           </div>
-          <div className={styles.scope}>
-            事件流观测口径，非服务端实测；未上报逐次推理边界，不按思考切换或工具间隔拆分独立请求。
-          </div>
+          {inferences.steps.length > 0 ? (
+            <>
+              <div className={styles.stepsHead}>
+                <span>逐次推理（{inferences.steps.length} 步）</span>
+                {inferences.capped ? (
+                  <span className={styles.cap}>仅展示前 {MAX_TURN_INFERENCES} 步</span>
+                ) : null}
+              </div>
+              <ol className={styles.steps} aria-label="逐次推理明细">
+                {inferences.steps.map((step) => {
+                  const stepTpot = formatTpot(step.tpot);
+                  const stepTps = step.tps !== null ? formatTokRate(step.tps, true) : "未知";
+                  const speedTitle =
+                    step.tpot.value !== null ? "流式观测估算，非服务端实测" : step.tpot.note;
+                  return (
+                    <li key={step.index} className={styles.step}>
+                      <div className={styles.stepTop}>
+                        <span className={styles.stepIdx}>#{step.index}</span>
+                        <span className={styles.stepModel} title={step.model ?? undefined}>
+                          {step.model ?? "未知模型"}
+                        </span>
+                      </div>
+                      <div className={styles.stepMeta}>
+                        <span title="原生实测输入（缓存含于输入，不重复累加）">
+                          输入 <span className={styles.val}>{formatInferenceInput(step)}</span>
+                        </span>
+                        <span title="原生实测输出">
+                          输出 <span className={styles.val}>{tokens(step.outputTokens)}</span>
+                        </span>
+                        <span title={step.streamMs !== null ? "驱动观测流式耗时" : "缺少流式耗时"}>
+                          用时 <span className={styles.val}>{formatStreamMs(step.streamMs)}</span>
+                        </span>
+                        <span title={speedTitle}>
+                          TPOT <span className={styles.val}>{stepTpot}</span>
+                        </span>
+                        <span title={speedTitle}>
+                          TPS <span className={styles.val}>{stepTps}</span>
+                        </span>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+              <div
+                className={styles.scope}
+                title="令牌为原生实测（缓存含于输入），未闭合步与原生子代理不计入，逐次之和可能小于整轮汇总；速度在流式耗时≥300ms且输出≥2 tok时按观测估算，非服务端实测。"
+              >
+                单次 TTFT 未上报，速度为估算，仅含完整推理。
+              </div>
+            </>
+          ) : (
+            <div className={styles.scope}>
+              事件流观测口径，非服务端实测；未上报逐次推理边界，不按思考切换或工具间隔拆分独立请求。
+            </div>
+          )}
         </div>
       ) : null}
     </>

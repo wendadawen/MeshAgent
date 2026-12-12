@@ -1,11 +1,18 @@
 // 对话性能 TTFT / TPOT 核心口径与 TurnFooter 折叠交互测试。
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Event, EventEnvelope, TurnUsage } from "../src/protocol";
+import type { Event, EventEnvelope, TurnInference, TurnUsage } from "../src/protocol";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { addUsage } from "../src/state/timelineHelpers";
-import { calcTurnTiming, formatTpot, formatTtft } from "../src/state/timing";
+import {
+  MAX_TURN_INFERENCES,
+  calcTurnInferences,
+  calcTurnTiming,
+  formatInferenceInput,
+  formatTpot,
+  formatTtft,
+} from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 
@@ -284,5 +291,144 @@ describe("turn timing", () => {
     const turns = timeline.entries.filter((e): e is TurnEntry => e.kind === "turn");
     expect(turns[0]?.usage?.inferences).toHaveLength(1);
     expect(turns[1]?.usage?.inferences).toHaveLength(1);
+  });
+
+  it("展开区按原生上报展示逐次推理，区分实测、估算与未知且缓存不重复累加", () => {
+    const steps: TurnInference[] = [
+      {
+        model: "claude-sonnet-4-5-20250929",
+        input_tokens: 10_000,
+        output_tokens: 21,
+        cache_read_tokens: 6_000,
+        cache_creation_tokens: 1_500,
+        stream_ms: 1000,
+      },
+      {
+        input_tokens: 500,
+        output_tokens: 1,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        stream_ms: 400,
+      },
+      {
+        model: "claude-haiku-4-5-very-long-custom-bedrock-endpoint-identifier-without-spaces",
+        input_tokens: 9_876_543_210,
+        output_tokens: 120_000,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        stream_ms: 250,
+      },
+      {
+        model: "claude-opus-4-5",
+        input_tokens: 800,
+        output_tokens: 30,
+        cache_read_tokens: 200,
+        cache_creation_tokens: 0,
+      },
+    ];
+    // 整轮总用量故意大于逐次之和（如含原生子代理），验证不篡改轮级汇总
+    const turn = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1500, { type: "text_delta", text: "abcdefghij".repeat(4) }),
+      env(3, 2000, { type: "text_delta", text: "abcdefghij".repeat(4) }),
+      env(
+        4,
+        2200,
+        finish({
+          duration_ms: 1200,
+          usage: usage(25_000, 300, { cache_read_tokens: 8_000, inferences: steps }),
+        }),
+      ),
+    ]);
+
+    const summary = calcTurnInferences(turn);
+    expect(summary.capped).toBe(false);
+    expect(summary.steps[0]?.tpot).toEqual({
+      value: 50,
+      estimated: true,
+      note: "流式观测估算",
+    });
+    expect(summary.steps[0]?.tps).toBeCloseTo(20, 4);
+    expect(formatInferenceInput(summary.steps[0]!)).toBe("10.0k（含缓存读 6.0k · 写 1.5k）");
+    expect(formatInferenceInput(summary.steps[3]!)).toBe("800（含缓存 200）");
+    expect(summary.steps[1]?.tpot.value).toBeNull();
+    expect(summary.steps[2]?.tpot.value).toBeNull();
+    expect(summary.steps[3]?.streamMs).toBeNull();
+    expect(summary.steps[3]?.tpot.value).toBeNull();
+
+    const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
+    const btn = screen.getByRole("button", { name: /性能明细/ });
+    // 默认保持单轮概要，不提前展开逐次推理，且轮级汇总保持整轮值
+    expect(btn.textContent).toContain("TTFT 500ms");
+    expect(container.textContent).toContain("25.0k 输入（含 8.0k 缓存）· 300 输出");
+    expect(screen.queryByRole("list", { name: "逐次推理明细" })).toBeNull();
+
+    fireEvent.click(btn);
+    const region = screen.getByRole("region", { name: "本轮性能详情" });
+    const items = within(screen.getByRole("list", { name: "逐次推理明细" })).getAllByRole(
+      "listitem",
+    );
+    expect(items).toHaveLength(4);
+    expect(items[0]?.textContent).toContain("claude-sonnet-4-5-20250929");
+    expect(items[0]?.textContent).toContain("输入 10.0k（含缓存读 6.0k · 写 1.5k）");
+    expect(items[0]?.textContent).not.toContain("17.5k");
+    expect(items[0]?.textContent).toContain("输出 21");
+    expect(items[0]?.textContent).toContain("用时 1.0s");
+    expect(items[0]?.textContent).toContain("TPOT ~50ms/tok");
+    expect(items[0]?.textContent).toContain("TPS ~20 tok/s");
+    expect(items[0]?.textContent).not.toContain("TTFT");
+    expect(within(items[0]!).getByText(/TPOT/).getAttribute("title")).toContain("非服务端实测");
+
+    expect(items[1]?.textContent).toContain("未知模型");
+    expect(items[1]?.textContent).toContain("TPOT 未知");
+    expect(items[1]?.textContent).toContain("TPS 未知");
+
+    expect(items[2]?.textContent).toContain(steps[2]!.model!);
+    expect(items[2]?.textContent).toContain("9876.54M");
+    expect(items[2]?.textContent).toContain("TPOT 未知");
+
+    expect(items[3]?.textContent).toContain("输入 800（含缓存 200）");
+    expect(items[3]?.textContent).toContain("用时 未知");
+    expect(items[3]?.textContent).toContain("TPOT 未知");
+    expect(region.textContent).toContain("单次 TTFT 未上报，速度为估算，仅含完整推理。");
+    expect(region.textContent).not.toContain("$");
+  });
+
+  it("无原生边界不凭工具间隔造步，达 64 步上限仅声明展示前 64 步", () => {
+    const noBoundary = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1200, { type: "tool_started", call_id: "c1", name: "read", input_summary: "a.ts" }),
+      env(3, 1800, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" }),
+      env(4, 2100, { type: "text_delta", text: "工具后的回复正文" }),
+      env(5, 2200, finish({ duration_ms: 1200, usage: usage(1200, 40, { inferences: [] }) })),
+    ]);
+    render(<TurnFooter sessionId="s1" turn={noBoundary} isLast />);
+    fireEvent.click(screen.getByRole("button", { name: /性能明细/ }));
+    expect(screen.queryByRole("list", { name: "逐次推理明细" })).toBeNull();
+    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain(
+      "未上报逐次推理边界",
+    );
+
+    cleanup();
+    const many: TurnInference[] = Array.from({ length: MAX_TURN_INFERENCES + 2 }, (_, i) => ({
+      model: `m-${i + 1}`,
+      input_tokens: 100 + i,
+      output_tokens: 10,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      stream_ms: 500,
+    }));
+    const cappedTurn = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
+      env(2, 2000, finish({ duration_ms: 1000, usage: usage(9000, 640, { inferences: many }) })),
+    ]);
+    render(<TurnFooter sessionId="s1" turn={cappedTurn} isLast />);
+    fireEvent.click(screen.getByRole("button", { name: /性能明细/ }));
+    expect(
+      within(screen.getByRole("list", { name: "逐次推理明细" })).getAllByRole("listitem"),
+    ).toHaveLength(MAX_TURN_INFERENCES);
+    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain(
+      "仅展示前 64 步",
+    );
   });
 });
