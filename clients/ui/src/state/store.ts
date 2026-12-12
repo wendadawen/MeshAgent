@@ -1,7 +1,12 @@
 // Hub 数据与界面状态的唯一仓库，以及把实时事件批量合并进仓库的入口。
 
 import { create } from "zustand";
-import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
+import type {
+  HubConnectionState,
+  HubEntry,
+  LocalHubStatus,
+  NotifyTarget,
+} from "../bridge/interface";
 import type { CollabChild, EventEnvelope } from "../protocol";
 import {
   applyCollabTurnUpdated,
@@ -13,6 +18,7 @@ import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
+  ActiveNotificationTarget,
   Alert,
   ExternalMcpServer,
   LinkInfo,
@@ -88,6 +94,8 @@ export interface MeshState {
     endLine?: number;
     tick: number;
   } | null;
+  /** 待对话视图消费的一次性通知定位目标（消费、切会话、切 Hub 或用户主动操作后清空）。 */
+  notificationTarget: ActiveNotificationTarget | null;
   dialog: Dialog | null;
   lightbox: string | null;
   /** 每次递增都让输入框获得焦点。 */
@@ -134,6 +142,7 @@ export const useMesh = create<MeshState>()(() => ({
   panels: {},
   composerInsert: null,
   fileOpenRequest: null,
+  notificationTarget: null,
   dialog: null,
   lightbox: null,
   focusTick: 0,
@@ -236,6 +245,26 @@ export function isViewingSession(
   return true;
 }
 
+function buildAlertTarget(
+  hubId: string | null,
+  sessionId: string,
+  kind: Alert["kind"],
+  ids: { turnId?: string; requestId?: string },
+): NotifyTarget | undefined {
+  const cleanHub = hubId?.trim();
+  const cleanSession = sessionId.trim();
+  if (!cleanHub || !cleanSession) return undefined;
+  const turnId = ids.turnId?.trim();
+  const requestId = ids.requestId?.trim();
+  return {
+    hubId: cleanHub,
+    sessionId: cleanSession,
+    kind,
+    ...(turnId ? { turnId } : {}),
+    ...(requestId ? { requestId } : {}),
+  };
+}
+
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
   const alerts: Alert[] = [];
@@ -304,27 +333,48 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         runStartedAt = rest;
         pendingVersion += 1;
         if (!ev.interrupted && !isAttachedCollabChild(sessions, collabs, sid)) {
-          alerts.push({ title, kind: ev.ok ? "done" : "failed", error: ev.error, away });
+          const kind = ev.ok ? "done" : "failed";
+          alerts.push({
+            title,
+            kind,
+            error: ev.error,
+            away,
+            target: buildAlertTarget(s.hubId, sid, kind, { turnId: ev.turn_id }),
+          });
         }
       } else if (ev.type === "approval_requested") {
         pendingVersion += 1;
         if (!ev.request.awaiting_parent) {
-          alerts.push({ title, kind: "approval", error: null, away });
+          alerts.push({
+            title,
+            kind: "approval",
+            error: null,
+            away,
+            target: buildAlertTarget(s.hubId, sid, "approval", { requestId: ev.request.id }),
+          });
         }
       } else if (ev.type === "question_requested") {
         pendingVersion += 1;
         if (!ev.request.awaiting_parent) {
-          alerts.push({ title, kind: "question", error: null, away });
+          alerts.push({
+            title,
+            kind: "question",
+            error: null,
+            away,
+            target: buildAlertTarget(s.hubId, sid, "question", { requestId: ev.request.id }),
+          });
         }
       } else if (ev.type === "approval_resolved" || ev.type === "question_resolved") {
         pendingVersion += 1;
       } else if (ev.type === "request_escalated") {
         pendingVersion += 1;
+        const kind = ev.is_question ? "question" : "approval";
         alerts.push({
           title,
-          kind: ev.is_question ? "question" : "approval",
+          kind,
           error: null,
           away,
+          target: buildAlertTarget(s.hubId, sid, kind, { requestId: ev.request_id }),
         });
       }
     }

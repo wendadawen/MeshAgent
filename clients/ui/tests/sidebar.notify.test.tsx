@@ -168,16 +168,116 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     });
   });
 
-  it("T2 通知仅走系统原生通知，不再在应用内重复弹出黑底 Toast", () => {
+  it("T2 通知仅走系统原生通知，兼容无 target 普通通知并为实时事件附带真实定位 ID（不含正文或密钥）", () => {
     const notify = vi.fn().mockResolvedValue(undefined);
     const bridge = {
       capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
       notify,
     } as unknown as ClientBridge;
 
+    // 普通无 target 通知保持 2 参数调用兼容。
     announceAlerts(bridge, [{ title: "MeshAgent 开发", kind: "done", error: null, away: true }]);
     expect(notify).toHaveBeenCalledWith("MeshAgent 开发", "已完成");
     expect(useMesh.getState().toasts).toHaveLength(0);
+
+    // 真实事件产出的 Alert 仅带 hubId / sessionId / turnId 或 requestId，不携带正文、路径或密钥。
+    notify.mockClear();
+    const s1 = makeSession({ id: "s-notify", title: "架构排查" });
+    useMesh.setState({ hubId: "hub-real", sessions: [s1], activeId: "other", mode: "chat" });
+    const alerts = ingest([
+      {
+        seq: 10,
+        ts: 1000,
+        session_id: "s-notify",
+        event: {
+          type: "turn_finished",
+          turn_id: "turn-42",
+          ok: true,
+          interrupted: false,
+          error: null,
+          duration_ms: 120,
+          wait_ms: 0,
+          model: null,
+          provider: "codex",
+          usage: null,
+        },
+      },
+      {
+        seq: 11,
+        ts: 1001,
+        session_id: "s-notify",
+        event: {
+          type: "approval_requested",
+          request: {
+            id: "ap-7",
+            session_id: "s-notify",
+            tool_name: "shell",
+            summary: "SECRET_TOKEN=xyz rm -rf /tmp/a",
+            detail: "/Users/secret/key",
+            awaiting_parent: false,
+            created_at: 1001,
+          },
+        },
+      },
+      {
+        seq: 12,
+        ts: 1002,
+        session_id: "s-notify",
+        event: {
+          type: "question_requested",
+          request: {
+            id: "q-9",
+            session_id: "s-notify",
+            prompt: "请确认机密配置",
+            options: [],
+            items: [],
+            deferred: false,
+            awaiting_parent: false,
+            created_at: 1002,
+          },
+        },
+      },
+      {
+        seq: 13,
+        ts: 1003,
+        session_id: "s-notify",
+        event: {
+          type: "request_escalated",
+          request_id: "ap-escalated",
+          is_question: false,
+        },
+      },
+    ]);
+    announceAlerts(bridge, alerts);
+    expect(notify).toHaveBeenNthCalledWith(1, "架构排查", "已完成", {
+      hubId: "hub-real",
+      sessionId: "s-notify",
+      kind: "done",
+      turnId: "turn-42",
+    });
+    expect(notify).toHaveBeenNthCalledWith(2, "架构排查", "等待审批", {
+      hubId: "hub-real",
+      sessionId: "s-notify",
+      kind: "approval",
+      requestId: "ap-7",
+    });
+    expect(notify).toHaveBeenNthCalledWith(3, "架构排查", "等待回答", {
+      hubId: "hub-real",
+      sessionId: "s-notify",
+      kind: "question",
+      requestId: "q-9",
+    });
+    expect(notify).toHaveBeenNthCalledWith(4, "架构排查", "等待审批", {
+      hubId: "hub-real",
+      sessionId: "s-notify",
+      kind: "approval",
+      requestId: "ap-escalated",
+    });
+    for (const [, , target] of notify.mock.calls) {
+      expect(JSON.stringify(target)).not.toContain("SECRET_TOKEN");
+      expect(JSON.stringify(target)).not.toContain("/Users/secret/key");
+      expect(JSON.stringify(target)).not.toContain("请确认机密配置");
+    }
   });
 
   it("错误提示具备独立 error 语义与关闭按钮，配对码空值走弹窗内联提示", () => {

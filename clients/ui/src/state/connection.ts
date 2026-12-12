@@ -11,17 +11,12 @@ import type {
   WorkspaceEditor,
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
+import { selectSession } from "./actions";
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { fail, reportError } from "./errors";
-import {
-  EMPTY_LOCAL_HUB,
-  adoptLocalHubWith,
-  isOnThisMachine,
-  refreshLocalHubStatus,
-  restartLocalHubWith,
-  startLocalHubWith,
-} from "./localHub";
+import * as localHub from "./localHub";
+import * as notifyNav from "./notificationTarget";
 import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
 import { ingest, loadingBuffers, restoreSessionList, toast, useMesh } from "./store";
@@ -122,7 +117,7 @@ export function openWorkspaceEditor(
     void bridge.openWorkspaceEditor(hubId, sessionId, editor, relativePath).catch(reportError);
 }
 
-export { isOnThisMachine };
+export const isOnThisMachine = localHub.isOnThisMachine;
 
 function requireBridge(): ClientBridge {
   if (!bridge) throw new Error("通信桥未就绪");
@@ -136,10 +131,27 @@ export async function invoke(command: Command): Promise<Reply> {
   return requireBridge().invoke(hubId, command);
 }
 
+const EMPTY_LIVE_STATE = {
+  timelines: {},
+  collabs: {},
+  collabDirty: {},
+  collabTurnEvents: {},
+  queues: {},
+  runStartedAt: {},
+};
+
+const notifyNavDeps: notifyNav.NotificationNavDeps = {
+  connectHub: (hubId) => connectHub(hubId, { fromNotification: true }),
+  openSession: (sessionId) => selectSession(sessionId, { markRead: false, fromNotification: true }),
+  currentHubEpoch,
+  isHubEpoch,
+};
+
 /** 启动连接，返回停止函数（重复启动时旧的一次自动作废）。 */
 export function startConnection(b: ClientBridge): () => void {
   bridge = b;
   const gen = (generation += 1);
+  notifyNav.resetNotificationNavigation();
   const pending: EventEnvelope[] = [];
   let timer = 0;
   clearPendingBatch = () => {
@@ -157,6 +169,10 @@ export function startConnection(b: ClientBridge): () => void {
     }
     if (event.kind === "stream_lagged") {
       onStreamLagged();
+      return;
+    }
+    if (event.kind === "notification_clicked") {
+      notifyNav.handleNotificationClick(event.target, notifyNavDeps);
       return;
     }
     if (event.hubId !== useMesh.getState().hubId) return;
@@ -212,7 +228,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = usePrefs.subscribe((state, prev) => {
     if (state.notify !== prev.notify) pushNotifyPrefs();
   });
-  useMesh.setState({ localHub: EMPTY_LOCAL_HUB });
+  useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
@@ -222,7 +238,10 @@ export function startConnection(b: ClientBridge): () => void {
     off();
     clearPendingBatch();
     clearPendingBatch = () => undefined;
-    if (gen === generation) generation += 1;
+    if (gen === generation) {
+      generation += 1;
+      notifyNav.resetNotificationNavigation();
+    }
   };
 }
 
@@ -231,9 +250,11 @@ async function bootstrap(b: ClientBridge, gen: number) {
     await refreshLocalHub(gen);
     const saved = await b.listHubs();
     if (gen !== generation) return;
-    const hubs = saved.length > 0 ? saved : await adoptLocalHubWith(b);
+    const hubs = saved.length > 0 ? saved : await localHub.adoptLocalHubWith(b);
     if (gen !== generation) return;
     useMesh.setState({ hubs });
+    if (await notifyNav.handleBootstrapNotification(b, () => gen === generation, notifyNavDeps))
+      return;
     const lastId = usePrefs.getState().lastHubId;
     const target = hubs.find((h) => h.hubId === lastId) ?? hubs[0];
     if (target) await connectHub(target.hubId);
@@ -246,6 +267,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
 function clearHubState() {
   loadingBuffers.clear();
   useMesh.setState((s) => ({
+    ...EMPTY_LIVE_STATE,
     idleMinutes: null,
     enabledModels: {},
     delegatedModels: {},
@@ -260,16 +282,11 @@ function clearHubState() {
     sessions: [],
     activeId: null,
     newChat: null,
-    queues: {},
-    runStartedAt: {},
-    timelines: {},
-    collabs: {},
-    collabDirty: {},
-    collabTurnEvents: {},
     drafts: {},
     panels: {},
     composerInsert: null,
     fileOpenRequest: null,
+    notificationTarget: null,
     lastSeq: 0,
     lightbox: null,
     settingsPage: null,
@@ -279,7 +296,8 @@ function clearHubState() {
 }
 
 /** 选中并连接指定 Hub（在首个 await 前同步递增代际号与切换上下文，杜绝连切 Hub 竞态串台）。 */
-export async function connectHub(hubId: string) {
+export async function connectHub(hubId: string, options?: { fromNotification?: boolean }) {
+  if (!options?.fromNotification) notifyNav.cancelNotificationNavigation();
   const b = requireBridge();
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
@@ -322,20 +340,14 @@ export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): P
 /** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则立即重连当前 Hub（不等重连退避）。 */
 export function startLocalHub() {
   const gen = generation;
-  return startLocalHubWith(requireBridge(), connectHub, () => gen === generation);
+  return localHub.startLocalHubWith(requireBridge(), connectHub, () => gen === generation);
 }
 
 /** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起并重连。 */
 export function restartLocalHub() {
   const gen = generation;
-  return restartLocalHubWith(
-    requireBridge(),
-    async () => {
-      await invoke({ type: "stop_hub" });
-    },
-    connectHub,
-    () => gen === generation,
-  );
+  const stop = () => invoke({ type: "stop_hub" }).then(() => undefined);
+  return localHub.restartLocalHubWith(requireBridge(), stop, connectHub, () => gen === generation);
 }
 
 /** 显式开启或关闭同机 Hub 登录自启（不启停服务，仅在当前连接周期有效时写回 useMesh.localHub）。 */
@@ -353,7 +365,7 @@ export async function setLocalHubAutoStart(enabled: boolean): Promise<LocalHubSt
 }
 
 function refreshLocalHub(gen = generation) {
-  return refreshLocalHubStatus(bridge, () => gen === generation);
+  return localHub.refreshLocalHubStatus(bridge, () => gen === generation);
 }
 
 /** 用配对码添加或重新配对 Hub：无当前 Hub 或重配当前 Hub（如被踢后重连）时立即用新凭证连接。 */
@@ -370,6 +382,7 @@ export async function pairHub(code: string): Promise<HubEntry> {
 
 export async function removeHub(hubId: string) {
   const b = requireBridge();
+  notifyNav.cancelNotificationNavigationForHub(hubId);
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
@@ -397,6 +410,9 @@ function onConnection(next: HubConnectionState) {
   if (next.state === "connected" && prev !== "connected") useMesh.setState({ currentLink: null });
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
+    if (next.state === "disconnected" && next.reason !== null) {
+      notifyNav.cancelNotificationNavigationForEpoch(currentHubEpoch());
+    }
     refreshLocalHub().catch(reportError);
     return;
   }
@@ -405,15 +421,7 @@ function onConnection(next: HubConnectionState) {
   if (lastSeq > 0 && next.latestSeq < lastSeq) {
     clearPendingBatch();
     loadingBuffers.clear();
-    useMesh.setState({
-      timelines: {},
-      collabs: {},
-      collabDirty: {},
-      collabTurnEvents: {},
-      queues: {},
-      runStartedAt: {},
-      lastSeq: next.latestSeq,
-    });
+    useMesh.setState({ ...EMPTY_LIVE_STATE, lastSeq: next.latestSeq });
   } else {
     useMesh.setState({ lastSeq: Math.max(lastSeq, next.latestSeq) });
   }
@@ -433,14 +441,7 @@ function onStreamLagged() {
   if (!useMesh.getState().hubId) return;
   clearPendingBatch();
   loadingBuffers.clear();
-  useMesh.setState({
-    timelines: {},
-    collabs: {},
-    collabDirty: {},
-    collabTurnEvents: {},
-    runStartedAt: {},
-    queues: {},
-  });
+  useMesh.setState(EMPTY_LIVE_STATE);
   void refreshHub();
 }
 
@@ -521,19 +522,29 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
  */
 async function refreshHub() {
   const epoch = currentHubEpoch();
+  notifyNav.markHubSessionsLoading(epoch);
   const results = await Promise.allSettled([
-    invoke({ type: "list_sessions", include_archived: true, query: null }).then((reply) => {
-      if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
-      restoreSessionList(reply.sessions);
-    }),
+    invoke({ type: "list_sessions", include_archived: true, query: null })
+      .then((reply) => {
+        if (!isHubEpoch(epoch)) return;
+        if (reply.type !== "sessions") {
+          notifyNav.markHubSessionsFailed(epoch);
+          return;
+        }
+        restoreSessionList(reply.sessions);
+        notifyNav.markHubSessionsSynced(useMesh.getState().hubId, epoch, notifyNavDeps);
+      })
+      .catch((err) => {
+        notifyNav.markHubSessionsFailed(epoch);
+        throw err;
+      }),
     invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
-      if (isHubEpoch(epoch) && reply.type === "providers") {
+      if (isHubEpoch(epoch) && reply.type === "providers")
         useMesh.setState({ providers: reply.providers });
-      }
     }),
     invoke({ type: "get_hub_settings" }).then((reply) => {
-      if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
-      applyHubSettingsReply(useMesh.getState().hubId, reply);
+      if (isHubEpoch(epoch) && reply.type === "hub_settings")
+        applyHubSettingsReply(useMesh.getState().hubId, reply);
     }),
     syncCurrentLink(epoch),
   ]);
@@ -553,23 +564,20 @@ async function probeQuotasSilent(epoch: number, provider?: ProviderKind) {
   if (now - (lastQuotaProbe.get(key) ?? 0) < QUOTA_THROTTLE_MS) return;
   lastQuotaProbe.set(key, now);
   try {
-    const reply = await invoke({
-      type: "probe_provider_quotas",
-      provider: provider ?? null,
-    });
+    const reply = await invoke({ type: "probe_provider_quotas", provider: provider ?? null });
     if (!isHubEpoch(epoch) || reply.type !== "quotas") return;
-    if (provider) {
-      useMesh.setState((s) => {
-        const next = new Map(reply.quotas.map((q) => [q.provider, q]));
-        const merged = s.quotas.map((q) => next.get(q.provider) ?? q);
-        for (const q of reply.quotas) {
-          if (!merged.some((x) => x.provider === q.provider)) merged.push(q);
-        }
-        return { quotas: merged };
-      });
-    } else {
+    if (!provider) {
       useMesh.setState({ quotas: reply.quotas });
+      return;
     }
+    useMesh.setState((s) => {
+      const next = new Map(reply.quotas.map((q) => [q.provider, q]));
+      const merged = s.quotas.map((q) => next.get(q.provider) ?? q);
+      for (const q of reply.quotas) {
+        if (!merged.some((x) => x.provider === q.provider)) merged.push(q);
+      }
+      return { quotas: merged };
+    });
   } catch {
     // 后台预拉额度失败静默忽略，用户点击弹层刷新时仍可显式报错。
   }

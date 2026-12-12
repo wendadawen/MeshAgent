@@ -11,6 +11,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded, loadEarlier, markSessionRead, openNewChat } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
+import { consumeNotificationTarget } from "../../state/notificationTarget";
 import { useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -212,6 +213,13 @@ function ChatScroll(props: {
   const lastChatSeq = useMesh((s) => s.timelines[props.session.id]?.lastChatSeq ?? 0);
   const hasMore = useMesh((s) => s.timelines[props.session.id]?.hasMore ?? false);
   const loadingMore = useMesh((s) => s.timelines[props.session.id]?.loadingMore ?? false);
+  const notificationTarget = useMesh((s) =>
+    s.notificationTarget &&
+    s.notificationTarget.hubId === s.hubId &&
+    s.notificationTarget.sessionId === props.session.id
+      ? s.notificationTarget
+      : null,
+  );
   const onLoadEarlier = useCallback(() => {
     void loadEarlier(props.session.id);
   }, [props.session.id]);
@@ -224,6 +232,8 @@ function ChatScroll(props: {
       loadingMore,
       visible,
       onLoadEarlier,
+      notificationTarget,
+      onNotificationTargetApplied: consumeNotificationTarget,
     },
   );
 

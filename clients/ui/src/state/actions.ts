@@ -16,6 +16,7 @@ import {
 } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, toError, unexpected } from "./errors";
+import { cancelNotificationNavigation } from "./notificationTarget";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isStatusBusy } from "./selectors";
 import { historyBlockReason, loadingBuffers, sortSessions, toast, useMesh } from "./store";
@@ -26,7 +27,7 @@ import {
   reconcilePending,
   seedSessionStats,
 } from "./timeline";
-import type { ApprovalPart, Draft, QueuedMessage } from "./types";
+import type { ApprovalPart, Draft, QueuedMessage, Timeline } from "./types";
 
 const MAX_CACHED_TIMELINES = 24;
 
@@ -37,13 +38,13 @@ function makeIdempotencyKey(): string {
 }
 
 function pruneTimelines(
-  timelines: Record<string, import("./types").Timeline>,
+  timelines: Record<string, Timeline>,
   keepIds: readonly (string | null | undefined)[],
-): Record<string, import("./types").Timeline> {
+): Record<string, Timeline> {
   const keys = Object.keys(timelines);
   if (keys.length <= MAX_CACHED_TIMELINES) return timelines;
   const keep = new Set(keepIds.filter((id): id is string => Boolean(id)));
-  const next: Record<string, import("./types").Timeline> = { ...timelines };
+  const next: Record<string, Timeline> = { ...timelines };
   let excess = keys.length - MAX_CACHED_TIMELINES;
   for (const key of keys) {
     if (excess <= 0) break;
@@ -101,9 +102,13 @@ export async function markSessionRead(sessionId: string) {
   }
 }
 
-export function selectSession(sessionId: string) {
+export function selectSession(
+  sessionId: string,
+  options?: { markRead?: boolean; fromNotification?: boolean },
+) {
+  if (!options?.fromNotification) cancelNotificationNavigation();
   useMesh.setState({ activeId: sessionId, newChat: null, mode: "chat", narrowView: "chat" });
-  void markSessionRead(sessionId);
+  if (options?.markRead !== false) void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
   void refreshCollabIfDirty(sessionId);
 }
@@ -247,6 +252,7 @@ export interface NewSession {
 export function openNewChat(
   options: { dir?: string | null; noDir?: boolean; initialDraft?: string } = {},
 ) {
+  cancelNotificationNavigation();
   const state = useMesh.getState();
   const active = state.sessions.find((s) => s.id === state.activeId);
   const parent = active?.parent_id ? state.sessions.find((s) => s.id === active.parent_id) : active;
