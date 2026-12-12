@@ -1,4 +1,4 @@
-// 会话信息弹层：用量、运行参数、子会话编组（或子会话的来源）。
+// 会话信息弹层：用量、运行参数与子会话来源。
 
 import { useEffect, useState, type ReactNode } from "react";
 import { ContextChart } from "../../components/ContextChart";
@@ -23,7 +23,7 @@ import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActi
 import { isBusy, useModels, useSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { copyText, openDialog } from "../../state/ui";
+import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import { contextPercent, contextText } from "./TopBar";
 import styles from "./TopBar.module.css";
@@ -186,9 +186,9 @@ export function SessionInfo(props: { session: Session }) {
           <Icon name="copy" size={12} />
         </button>
       </div>
-      <MenuSep />
       {session.parent_id ? (
         <>
+          <MenuSep />
           <div className={styles.uh}>来源</div>
           <div className={styles.ur}>
             <span>父会话</span>
@@ -205,38 +205,8 @@ export function SessionInfo(props: { session: Session }) {
               <span>{session.parent_id.slice(0, 8)}</span>
             )}
           </div>
-          {session.worktree_branch ? <Row label="隔离分支">{session.worktree_branch}</Row> : null}
         </>
-      ) : (
-        <>
-          <div className={styles.uh}>
-            子会话编组
-            <Button size="xs" onClick={() => openDialog({ kind: "roster", sessionId: session.id })}>
-              {session.roster.rows.length > 0 ? "编辑" : "配置"}
-            </Button>
-          </div>
-          {session.roster.rows.length === 0 ? (
-            <div className={styles.unote}>未配置，不会拉起子会话</div>
-          ) : (
-            <>
-              <Row label="模板 / 并发">
-                {session.roster.rows.length} 行 · 上限{" "}
-                {session.roster.rows.reduce((sum, r) => sum + r.count, 0)}
-              </Row>
-              <Row label="无输出唤醒">
-                {session.roster.silent_wake_minutes > 0
-                  ? `${session.roster.silent_wake_minutes} 分钟`
-                  : "已关闭"}
-              </Row>
-              {session.roster.rows.map((row) => (
-                <Row key={row.id} label={VENDOR_NAME[row.provider]}>
-                  {row.model} ×{row.count}
-                </Row>
-              ))}
-            </>
-          )}
-        </>
-      )}
+      ) : null}
     </>
   );
 }

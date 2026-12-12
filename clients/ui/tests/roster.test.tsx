@@ -1,146 +1,174 @@
-// 编组控件、实际保存参数和移动端返回顺序的回归测试。
+// 移除会话级编组后的负向检查，以及 Hub 配对弹窗与移动端返回顺序回归测试。
 
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { useState } from "react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProviderInfo, SessionRoster } from "../src/protocol";
-import { dispatchBack, registerBackHandler } from "../src/state/back";
+import { createMockBridge } from "../src/bridge/mock";
+import { makeSession, PROVIDERS } from "../src/bridge/mockData";
+import { MOCK_HUB_ID } from "../src/bridge/mockHub";
+import * as actionsMod from "../src/state/actions";
+import { dispatchBack } from "../src/state/back";
+import * as connection from "../src/state/connection";
+import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
-import { RosterEditor } from "../src/views/dialogs/RosterDialogs";
+import { EMPTY_TIMELINE } from "../src/state/timeline";
+import { openDialog } from "../src/state/ui";
+import { SessionInfo } from "../src/views/chat/SessionInfo";
+import { Dialogs } from "../src/views/dialogs/Dialogs";
 
-const providers: ProviderInfo[] = [
-  {
-    kind: "cursor",
-    label: "Cursor",
-    protocol: "ACP",
-    available: true,
-    version: "1",
-    default_model: "current",
-    auto_compact: { mode: "cloud_managed" },
-    models: [
-      {
-        id: "current",
-        label: "当前模型",
-        efforts: ["low", "high"],
-        default_effort: "high",
-        supports_fast: true,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
-        context_tiers: ["200k", "1m"],
-        default_context_tier: "200k",
-      },
-      {
-        id: "small",
-        label: "小模型",
-        efforts: [],
-        default_effort: null,
-        supports_fast: false,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
-        context_tiers: [],
-        default_context_tier: null,
-      },
-    ],
-  },
-];
-
-describe("子会话编组", () => {
-  afterEach(cleanup);
-
-  it("保留过期模型的真实值，切换模型与上下文档位同步更新编组", () => {
+describe("移除旧会话编组并保留 Hub 配对", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
     useMesh.setState({
-      providers,
-      enabledModels: {},
-      currentLink: { id: "admin", name: "管理端", level: "admin", paired_at: 0, last_seen_at: 0 },
+      sessions: [],
+      providers: [],
+      timelines: {},
+      processes: [],
+      dialog: null,
+      toasts: [],
+      connection: { state: "disconnected", reason: null },
     });
-    const initial: SessionRoster = {
-      silent_wake_minutes: 5,
-      rows: [
-        {
-          id: "row-1",
-          provider: "cursor",
-          model: "retired-model",
-          effort: "medium",
-          fast: true,
-          thinking: false,
-          context_tier: undefined,
-          permission: null,
-          count: 1,
-        },
-      ],
-    };
-    let saved = initial;
-    function Editor() {
-      const [value, setValue] = useState(initial);
-      return (
-        <RosterEditor
-          value={value}
-          parentPermission="auto"
-          onChange={(next) => {
-            saved = next;
-            setValue(next);
-          }}
-        />
-      );
-    }
-    const view = render(<Editor />);
-    expect(view.getByTitle("模型").textContent).toContain("retired-model");
-    expect(saved.rows[0]?.model).toBe("retired-model");
-    expect(view.container.querySelector("select")).toBeNull();
-    fireEvent.click(view.getByTitle("模型"));
-    fireEvent.click(view.getByRole("option", { name: "当前模型" }));
-    expect(saved.rows[0]).toMatchObject({ model: "current", effort: "high", context_tier: "200k" });
-    fireEvent.click(view.getByTitle("上下文窗口"));
-    fireEvent.click(view.getByRole("option", { name: /1M/i }));
-    expect(saved.rows[0]?.context_tier).toBe("1m");
-    fireEvent.click(view.getByTitle("模型"));
-    fireEvent.click(view.getByRole("option", { name: "小模型" }));
-    expect(saved.rows[0]).toMatchObject({
-      model: "small",
-      effort: null,
-      context_tier: undefined,
-      fast: false,
-    });
-    expect(view.queryByTitle("上下文窗口")).toBeNull();
   });
 
-  it("系统返回先关闭编组下拉菜单，再关闭底层弹窗", () => {
-    useMesh.setState({ providers, enabledModels: {} });
-    const onClose = vi.fn(() => true);
-    const unregister = registerBackHandler(onClose);
-    try {
-      const view = render(
-        <RosterEditor
-          value={{
-            silent_wake_minutes: 5,
-            rows: [
-              {
-                id: "r",
-                provider: "cursor",
-                model: "current",
-                effort: "high",
-                fast: false,
-                thinking: false,
-                permission: null,
-                count: 1,
-              },
-            ],
-          }}
-          parentPermission="ask"
-          onChange={() => undefined}
-        />,
-      );
-      fireEvent.click(view.getByTitle("模型"));
-      expect(view.getByRole("listbox")).toBeTruthy();
-      act(() => expect(dispatchBack()).toBe(true));
-      expect(view.queryByRole("listbox")).toBeNull();
-      expect(onClose).not.toHaveBeenCalled();
-      act(() => expect(dispatchBack()).toBe(true));
-      expect(onClose).toHaveBeenCalledTimes(1);
-    } finally {
-      unregister();
+  it("旧顶层与子会话信息不再呈现编组、并发上限、无输出唤醒和隔离分支，且无编组保存接口", () => {
+    const parent = makeSession({
+      id: "legacy-parent",
+      title: "历史主会话",
+      provider: "cursor",
+      model: "grok-4.7",
+      roster: {
+        silent_wake_minutes: 5,
+        rows: [
+          {
+            id: "row-1",
+            provider: "cursor",
+            model: "grok-4.7",
+            effort: "high",
+            fast: false,
+            thinking: false,
+            permission: null,
+            count: 3,
+          },
+        ],
+      },
+    });
+    const child = makeSession({
+      id: "legacy-child",
+      title: "历史子会话",
+      provider: "cursor",
+      model: "grok-4.7",
+      parent_id: parent.id,
+      worktree_branch: "mesh/legacy-wt",
+      worktree_base_branch: "main",
+      roster_row_id: "row-1",
+    });
+
+    useMesh.setState({
+      providers: PROVIDERS,
+      sessions: [parent, child],
+      timelines: {
+        [parent.id]: { ...EMPTY_TIMELINE, loaded: true },
+        [child.id]: { ...EMPTY_TIMELINE, loaded: true },
+      },
+    });
+
+    const topView = render(<SessionInfo session={parent} />);
+    expect(topView.container.textContent).toContain("Cursor");
+    expect(topView.container.textContent).not.toContain("子会话编组");
+    expect(topView.container.textContent).not.toContain("模板 / 并发");
+    expect(topView.container.textContent).not.toContain("无输出唤醒");
+    expect(topView.queryByRole("button", { name: "编辑" })).toBeNull();
+    expect(topView.queryByRole("button", { name: "配置" })).toBeNull();
+    topView.unmount();
+
+    const childView = render(<SessionInfo session={child} />);
+    expect(childView.container.textContent).toContain("来源");
+    expect(childView.container.textContent).toContain("历史主会话");
+    expect(childView.container.textContent).not.toContain("隔离分支");
+    expect(childView.container.textContent).not.toContain("mesh/legacy-wt");
+    expect(childView.container.textContent).not.toContain("子会话编组");
+    childView.unmount();
+
+    expect("setSessionRoster" in actionsMod).toBe(false);
+  });
+
+  it("AddHubDialog 配对提交正常，扫码返回顺序先退出扫码再关闭弹窗", async () => {
+    vi.spyOn(connection, "capabilities").mockReturnValue({
+      platform: "android",
+      canStartLocalHub: false,
+      canNativeNotify: false,
+      nativeBackgroundNotify: false,
+      canManageBatteryOptimization: false,
+      canAutoUpdate: false,
+      canScanQr: true,
+      hasHardwareKeyboard: false,
+    });
+    vi.spyOn(connection, "requestCamera").mockResolvedValue(false);
+    const addHubSpy = vi.spyOn(hubActions, "addHub").mockResolvedValue(true);
+
+    openDialog({ kind: "addHub" });
+    const view = render(<Dialogs />);
+    expect(view.container.textContent).toContain("添加 Hub");
+
+    // 进入扫码后，第一次返回先退出扫码并保留添加 Hub 弹窗
+    fireEvent.click(view.getByRole("button", { name: "扫码" }));
+    expect(view.getByRole("dialog", { name: "扫码配对" })).toBeTruthy();
+    act(() => expect(dispatchBack()).toBe(true));
+    expect(view.queryByRole("dialog", { name: "扫码配对" })).toBeNull();
+    expect(view.container.textContent).toContain("添加 Hub");
+    expect(useMesh.getState().dialog).toEqual({ kind: "addHub" });
+
+    // 空提交就地报错且不弹 Toast
+    fireEvent.click(view.getByRole("button", { name: "连接" }));
+    expect(view.getByRole("alert").textContent).toBe("请输入配对码");
+    expect(useMesh.getState().toasts).toHaveLength(0);
+
+    // 填写配对码正常提交并关闭弹窗
+    fireEvent.change(view.getByPlaceholderText(/ma1-/), { target: { value: "ma1-test-code" } });
+    fireEvent.click(view.getByRole("button", { name: "连接" }));
+    await waitFor(() => expect(addHubSpy).toHaveBeenCalledWith("ma1-test-code"));
+    expect(useMesh.getState().dialog).toBeNull();
+
+    // 再次打开弹窗并按返回应直接关闭
+    act(() => openDialog({ kind: "addHub" }));
+    expect(view.container.textContent).toContain("添加 Hub");
+    act(() => expect(dispatchBack()).toBe(true));
+    expect(useMesh.getState().dialog).toBeNull();
+  });
+
+  it("模拟桥创建会话忽略旧编组字段，保留空协议占位且不阻断正常创建", async () => {
+    const bridge = createMockBridge();
+    await bridge.connect(MOCK_HUB_ID);
+
+    const reply = await bridge.invoke(MOCK_HUB_ID, {
+      type: "create_session",
+      provider: "cursor",
+      model: "grok-4.7",
+      effort: null,
+      fast: false,
+      thinking: false,
+      cwd: null,
+      title: null,
+      permission: "auto",
+      roster: {
+        silent_wake_minutes: 15,
+        rows: [
+          {
+            id: "r1",
+            provider: "cursor",
+            model: "grok-4.7",
+            effort: null,
+            fast: false,
+            thinking: false,
+            permission: null,
+            count: 2,
+          },
+        ],
+      },
+    });
+    expect(reply.type).toBe("session");
+    if (reply.type === "session") {
+      expect(reply.roster).toEqual({ rows: [], silent_wake_minutes: 0 });
     }
   });
 });

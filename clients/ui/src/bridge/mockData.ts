@@ -172,7 +172,7 @@ export function makeSession(
     worktree_branch: null,
     worktree_base_branch: null,
     roster_row_id: null,
-    roster: { rows: [], silent_wake_minutes: 5 },
+    roster: { rows: [], silent_wake_minutes: 0 },
     archived: false,
     unread: false,
     pinned_at: null,
