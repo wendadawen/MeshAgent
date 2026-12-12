@@ -125,6 +125,9 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
             return Ok(());
         }
         self.state.cancelled.store(true, Ordering::SeqCst);
+        if let Some(prompt) = self.state.active_prompt.lock().await.as_mut() {
+            prompt.discard_error_frame();
+        }
         self.state.cancel_pending_approvals().await;
         let conn = self.state.conn.lock().await.clone();
         if let Some(live) = conn
@@ -241,13 +244,33 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
         }
         Err(_) if state.cancelled.load(Ordering::SeqCst) => (false, true, None, None),
         Err(err) => {
-            let code = if prompt.is_some_and(|p| p.connection_closed()) {
-                ErrorCode::AgentConnection
-            } else {
-                ErrorCode::TurnFailed
+            let conn_closed = match prompt.as_ref() {
+                Some(p) => p.connection_closed(),
+                None => {
+                    matches!(err, ProviderError::Process(_))
+                        && state
+                            .conn
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_none_or(|live| live.rpc.is_closed())
+                }
             };
-            let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
-            (false, false, Some(ErrorPayload::new(code, detail)), None)
+            let error = if let Some(frame) = prompt.and_then(ActivePrompt::take_error_frame) {
+                ErrorPayload::new(
+                    frame.code,
+                    redact_mcp_secrets(frame.detail.trim(), &state.mcp_servers),
+                )
+            } else {
+                let code = if conn_closed {
+                    ErrorCode::AgentConnection
+                } else {
+                    ErrorCode::TurnFailed
+                };
+                let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
+                ErrorPayload::new(code, detail)
+            };
+            (false, false, Some(error), None)
         }
     };
     state.turn_active.store(false, Ordering::SeqCst);
@@ -274,6 +297,8 @@ async fn execute_turn<A: AcpAdapter>(
         return Ok(("cancelled".into(), None));
     }
     state.sync_model(&live).await?;
+    // 复用常驻连接开始新一轮前，先排空上一轮迟到或空闲期间的入站帧，防止串入本轮。
+    live.rpc.flush_inbound().await?;
     live.rpc.begin_turn().await;
     if state.cancelled.load(Ordering::SeqCst) {
         return Ok(("cancelled".into(), None));
