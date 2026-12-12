@@ -179,3 +179,144 @@ async fn cdp_targets_and_unmanaged_activate_isolate_unknown_and_concurrent_sessi
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cdp_attach_verifies_ownership_and_allows_parent_view_and_reconnect() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (path_tx, mut path_rx) = mpsc::unbounded_channel::<String>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((socket, _)) = accepted else { break };
+                        let path_tx = path_tx.clone();
+                        tokio::spawn(async move {
+                            let mut captured = String::new();
+                            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                                socket,
+                                |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                                    captured = req.uri().path().to_owned();
+                                    Ok(resp)
+                                },
+                            )
+                            .await else {
+                                return;
+                            };
+                            let _ = path_tx.send(captured);
+                            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                                    continue;
+                                };
+                                let Some(id) = cmd.get("id").and_then(Value::as_u64) else {
+                                    continue;
+                                };
+                                let result = if cmd.get("method").and_then(Value::as_str)
+                                    == Some("Page.captureScreenshot")
+                                {
+                                    json!({ "data": "iVBORw0KGgo=" })
+                                } else {
+                                    json!({})
+                                };
+                                let _ = ws
+                                    .send(Message::Text(
+                                        json!({ "id": id, "result": result }).to_string().into(),
+                                    ))
+                                    .await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("mesh-web-attach-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let manager = WebPreviewManager::new(dir.clone(), tx);
+        let browser_url = format!("ws://127.0.0.1:{port}/devtools/browser/shared");
+        manager.last_port.store(port, Ordering::Relaxed);
+        {
+            let mut tabs = manager.tab_owners.lock().await;
+            tabs.select_browser(&browser_url, true, &[]);
+            tabs.register("t-a", "root-a", Some("https://a.test"));
+            tabs.register("t-b", "root-b", Some("https://b.test"));
+        }
+
+        let vp = CdpViewport::from_request(800, 600, Some(1), Some(false));
+        let ws_a = format!("ws://127.0.0.1:{port}/devtools/page/t-a");
+        let ws_b = format!("ws://127.0.0.1:{port}/devtools/page/t-b");
+        let ws_unowned = format!("ws://127.0.0.1:{port}/devtools/page/t-unowned");
+        let other_port = if port == u16::MAX { port - 1 } else { port + 1 };
+        let ws_wrong_port = format!("ws://127.0.0.1:{other_port}/devtools/page/t-a");
+
+        // 禁止接管其他会话、无主页面、浏览器级地址或非当前实例端口。
+        assert!(
+            manager
+                .cdp_attach("root-a", "root-a", "tab-foreign", &ws_b, vp)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .cdp_attach("root-a", "root-a", "tab-unowned", &ws_unowned, vp)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .cdp_attach("root-a", "root-a", "tab-browser", &browser_url, vp)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .cdp_attach("root-a", "root-a", "tab-port", &ws_wrong_port, vp)
+                .await
+                .is_err()
+        );
+        assert!(path_rx.try_recv().is_err(), "拒绝的附着不得发起 CDP 连接");
+
+        // 子会话附着本根会话标签；其他会话尝试撞同 tab_id 不得挤掉合法流。
+        manager
+            .cdp_attach("child-a", "root-a", "stream-a", &ws_a, vp)
+            .await
+            .unwrap();
+        assert_eq!(path_rx.recv().await.as_deref(), Some("/devtools/page/t-a"));
+        assert!(
+            manager
+                .cdp_attach("root-b", "root-b", "stream-a", &ws_b, vp)
+                .await
+                .is_err()
+        );
+        assert!(manager.cdp_resize("stream-a", vp).await.is_ok());
+
+        // 父会话查看子会话页面，以及同会话重连，均应成功。
+        manager
+            .cdp_attach("root-a", "root-a", "stream-a", &ws_a, vp)
+            .await
+            .unwrap();
+        assert_eq!(path_rx.recv().await.as_deref(), Some("/devtools/page/t-a"));
+        manager
+            .cdp_attach("root-a", "root-a", "stream-a", &ws_a, vp)
+            .await
+            .unwrap();
+        assert_eq!(path_rx.recv().await.as_deref(), Some("/devtools/page/t-a"));
+
+        manager.cdp_detach("stream-a").await;
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    })
+    .await
+    .unwrap();
+}

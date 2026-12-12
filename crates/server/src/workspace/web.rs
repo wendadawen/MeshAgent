@@ -19,7 +19,7 @@ use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_browser::{ManagedBrowser, cdp_close_tab, probe_cdp_port};
 use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url,
+    HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
 };
 use crate::workspace::web_stream::{CdpControl, CdpLoopExit, run_cdp_loop};
 use crate::workspace::web_tabs::TabOwnership;
@@ -56,6 +56,14 @@ struct CdpSessionHandle {
     session_id: String,
     owner_id: String,
     ctrl_tx: mpsc::Sender<CdpControl>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProxyTargetDecision {
+    OwnedPage { claimed: bool },
+    UnownedPage,
+    NonPage,
+    Reject,
 }
 
 /// 宿主机浏览器与 CDP 实况推流管理器。
@@ -116,29 +124,49 @@ impl WebPreviewManager {
             .map(str::to_owned)
     }
 
-    pub(super) async fn proxy_register_target(&self, target_id: &str, owner_id: &str) {
+    pub(super) async fn proxy_register_target(&self, target_id: &str, owner_id: &str) -> bool {
         self.tab_owners
             .lock()
             .await
-            .register(target_id, owner_id, None);
+            .register_if_unowned(target_id, owner_id, None)
     }
 
     pub(super) async fn proxy_remove_target(&self, target_id: &str) {
         let _ = self.tab_owners.lock().await.remove(target_id);
     }
 
-    pub(super) async fn proxy_claim_page(
+    pub(super) async fn proxy_classify_target(
         &self,
-        target_id: &str,
-        opener_id: Option<&str>,
         owner_id: &str,
-        creating: bool,
+        ttype: &str,
+        tid: &str,
+        opener: Option<&str>,
+        opener_frame: Option<&str>,
         url: Option<&str>,
-    ) -> (bool, bool) {
-        self.tab_owners
-            .lock()
-            .await
-            .claim_proxy_page(target_id, opener_id, owner_id, creating, url)
+    ) -> ProxyTargetDecision {
+        let mut owners = self.tab_owners.lock().await;
+        if ttype.is_empty() || ttype == "page" {
+            let (owned, claimed) =
+                owners.claim_proxy_page(tid, opener, opener_frame, owner_id, url);
+            if owned {
+                return ProxyTargetDecision::OwnedPage { claimed };
+            }
+            let unowned = !tid.is_empty()
+                && opener.is_none_or(str::is_empty)
+                && opener_frame.is_none_or(str::is_empty)
+                && owners.owner_of(tid).is_none();
+            return if unowned {
+                ProxyTargetDecision::UnownedPage
+            } else {
+                ProxyTargetDecision::Reject
+            };
+        }
+        for id in [Some(tid), opener, opener_frame].into_iter().flatten() {
+            if !id.is_empty() && owners.owner_of(id).is_some_and(|o| o != owner_id) {
+                return ProxyTargetDecision::Reject;
+            }
+        }
+        ProxyTargetDecision::NonPage
     }
 
     /// 仅用于真机集成测试：绑定指定隔离 Chrome 端口，避免触碰宿主机正在使用的 9222 浏览器。
@@ -177,27 +205,61 @@ impl WebPreviewManager {
         let _ = tokio::fs::remove_dir_all(&self.download_dir).await;
     }
 
+    fn parse_page_target(endpoint: &Uri) -> Result<(u16, String), WorkspaceError> {
+        let port = endpoint
+            .port_u16()
+            .filter(|&port| port > 0)
+            .ok_or_else(|| WorkspaceError::InvalidPath("浏览器调试端口无效".into()))?;
+        if endpoint.query().is_some() {
+            return Err(WorkspaceError::InvalidPath("浏览器调试地址无效".into()));
+        }
+        let raw_target_id = endpoint
+            .path()
+            .strip_prefix("/devtools/page/")
+            .ok_or_else(|| WorkspaceError::InvalidPath("仅允许附着浏览器页面调试地址".into()))?;
+        let target_id = validate_target_id(raw_target_id)?.to_owned();
+        Ok((port, target_id))
+    }
+
+    async fn verify_attach_owner(
+        &self,
+        owner_id: &str,
+        port: u16,
+        target_id: &str,
+    ) -> Result<(), WorkspaceError> {
+        if owner_id.trim().is_empty() {
+            return Err(WorkspaceError::InvalidPath("缺少网页标签归属会话".into()));
+        }
+        if self.last_port.load(Ordering::Relaxed) != port {
+            return Err(WorkspaceError::BrowserConnection(
+                "浏览器实例已变更，请重新连接".into(),
+            ));
+        }
+        if self.tab_owners.lock().await.owner_of(target_id) != Some(owner_id) {
+            return Err(WorkspaceError::InvalidPath(
+                "该网页标签不属于当前会话，无法接管".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn connect_target_socket(
         &self,
         owner_id: &str,
         safe_ws: &str,
         endpoint: &Uri,
     ) -> Result<CdpSocket, WorkspaceError> {
+        let (port, target_id) = Self::parse_page_target(endpoint)?;
+        self.verify_attach_owner(owner_id, port, &target_id).await?;
         let first_error = match connect_cdp_socket(safe_ws).await {
             Ok(socket) => return Ok(socket),
             Err(err) => err,
-        };
-        let Some(port) = endpoint.port_u16() else {
-            return Err(first_error);
-        };
-        let Some(target_id) = endpoint.path().strip_prefix("/devtools/page/") else {
-            return Err(first_error);
         };
         // Chrome 的页面调试连接可能在载入或恢复时暂时拒绝，先从当前会话的真实页面清单重新确认目标。
         let live = match self.cdp_targets(port, Some(owner_id)).await {
             Ok(targets) => targets,
             Err(_) => {
-                self.recover_unhealthy_headless_browser(owner_id, port, target_id)
+                self.recover_unhealthy_headless_browser(owner_id, port, &target_id)
                     .await;
                 return Err(first_error);
             }
@@ -209,18 +271,17 @@ impl WebPreviewManager {
             ));
         };
         let current_ws = normalize_loopback_ws_url(&target.ws_url)?;
-        if current_ws
+        let current_endpoint = current_ws
             .parse::<Uri>()
-            .ok()
-            .and_then(|uri| uri.port_u16())
-            != Some(port)
-        {
+            .map_err(|_| WorkspaceError::InvalidPath("浏览器调试地址无效".into()))?;
+        let (current_port, current_target_id) = Self::parse_page_target(&current_endpoint)?;
+        if current_port != port || current_target_id != target_id {
             return Err(first_error);
         }
         match connect_cdp_socket(&current_ws).await {
             Ok(socket) => Ok(socket),
             Err(err) => {
-                self.recover_unhealthy_headless_browser(owner_id, port, target_id)
+                self.recover_unhealthy_headless_browser(owner_id, port, &target_id)
                     .await;
                 Err(err)
             }
@@ -240,14 +301,19 @@ impl WebPreviewManager {
         let endpoint = safe_ws
             .parse::<Uri>()
             .map_err(|_| WorkspaceError::InvalidPath("浏览器调试地址无效".into()))?;
-        let port = endpoint
-            .port_u16()
-            .ok_or_else(|| WorkspaceError::InvalidPath("浏览器调试端口无效".into()))?;
-        let target_id = endpoint
-            .path()
-            .strip_prefix("/devtools/page/")
-            .unwrap_or("")
-            .to_owned();
+        let (port, target_id) = Self::parse_page_target(&endpoint)?;
+        self.verify_attach_owner(owner_id, port, &target_id).await?;
+        if self
+            .cdp_tabs
+            .lock()
+            .await
+            .get(tab_id)
+            .is_some_and(|h| h.owner_id != owner_id)
+        {
+            return Err(WorkspaceError::InvalidPath(
+                "该网页标签不属于当前会话，无法接管".into(),
+            ));
+        }
         self.cdp_detach(tab_id).await;
 
         {
