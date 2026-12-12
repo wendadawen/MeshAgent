@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
 import { openNewChat, startChat } from "../src/state/actions";
+import { EMPTY_MODEL_PREFS } from "../src/state/modelPrefs";
+import { usePrefs } from "../src/state/prefs";
 import { restoreSessionList, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
@@ -30,6 +32,8 @@ beforeEach(() => {
     hubId: "hub",
     sessions: [previous],
     providers: PROVIDERS,
+    enabledModels: {},
+    modelPrefs: EMPTY_MODEL_PREFS,
     activeId: previous.id,
     newChat: null,
     mode: "chat",
@@ -50,6 +54,7 @@ beforeEach(() => {
       via: "lan",
     },
   });
+  usePrefs.setState({ last: { permission: "auto", dir: null }, lastByHub: {} });
   vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
 });
 afterEach(() => {
@@ -82,6 +87,8 @@ it("空白聊天只在首次发送时创建；双击不会重复创建，重连�
   );
   expect(useMesh.getState().drafts[start.key]).toBeUndefined();
   expect(useMesh.getState().activeId).toBe(created.id);
+  expect(useMesh.getState().modelPrefs.last_provider).toBe(created.provider);
+  expect(usePrefs.getState().lastByHub["hub"]).toEqual({ permission: "ask", dir: null });
 });
 
 it("首发等待期间切换会话不串台；发送失败把原文留在新会话", async () => {

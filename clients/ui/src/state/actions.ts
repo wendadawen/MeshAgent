@@ -16,6 +16,7 @@ import {
 } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, toError, unexpected } from "./errors";
+import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearNotificationTarget } from "./notificationTarget";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isStatusBusy } from "./selectors";
@@ -325,6 +326,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
       delete drafts[key];
       return {
         sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+        modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
         drafts,
         ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
       };
@@ -334,7 +336,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
       targetHubId ? prefs.lastByHub[targetHubId] : undefined,
       prefs.last,
     );
-    prefs.setLastForHub(targetHubId, { ...input, dir: input.dir ?? prev.dir });
+    prefs.setLastForHub(targetHubId, { permission: input.permission, dir: input.dir ?? prev.dir });
     const ok = await send(session.id, draft.text, draft.images);
     if (!ok && isHubEpoch(epoch)) {
       // 创建成功后发送失败时，在真实会话里恢复草稿，重试不再创建空会话。
@@ -389,6 +391,7 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
     const { type: _t, ...session } = reply;
     useMesh.setState((s) => ({
       sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+      modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
     }));
     toast("已切换，下一轮自动延续上下文", "check");
     return true;
@@ -537,7 +540,7 @@ export function setModel(
   return run(async () => {
     const epoch = currentHubEpoch();
     const provider = useMesh.getState().sessions.find((x) => x.id === sessionId)?.provider;
-    await mutate({
+    const reply = await invoke({
       type: "set_session_model",
       session_id: sessionId,
       model,
@@ -546,23 +549,15 @@ export function setModel(
       thinking,
       ...(contextTier !== undefined ? { context_tier: contextTier ?? "" } : {}),
     });
-    if (provider && isHubEpoch(epoch)) {
-      const targetHubId = useMesh.getState().hubId;
-      const prefs = usePrefs.getState();
-      const prev = resolveLastChoice(
-        targetHubId ? prefs.lastByHub[targetHubId] : undefined,
-        prefs.last,
-      );
-      const next = {
-        ...prev,
-        provider,
-        model,
-        effort,
-        fast,
-        thinking,
-        contextTier: contextTier ?? null,
-      };
-      prefs.setLastForHub(targetHubId, next);
+    if (reply.type !== "ok" && reply.type !== "session") throw unexpected(reply);
+    if (!isHubEpoch(epoch)) return;
+    const target = reply.type === "session" ? reply.provider : provider;
+    const pref =
+      reply.type === "session"
+        ? toModelPref(reply)
+        : toModelPref({ model, effort, fast, thinking, context_tier: contextTier ?? null });
+    if (target && pref) {
+      useMesh.setState((s) => ({ modelPrefs: rememberModelPref(s.modelPrefs, target, pref) }));
     }
   });
 }

@@ -15,6 +15,7 @@ import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { fail, reportError } from "./errors";
 import * as localHub from "./localHub";
+import { EMPTY_MODEL_PREFS, normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
 import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
@@ -257,6 +258,7 @@ function clearHubState() {
     enabledModels: {},
     delegatedModels: {},
     autoCompact: {},
+    modelPrefs: EMPTY_MODEL_PREFS,
     relayUrl: null,
     quotas: [],
     currentLink: null,
@@ -443,6 +445,7 @@ export function applyHubSettingsReply(
     enabledModels: reply.enabled_models,
     delegatedModels: reply.delegated_models ?? {},
     autoCompact: reply.auto_compact ?? {},
+    modelPrefs: normalizeModelPrefs(reply.model_prefs),
     relayUrl: reply.relay_url ?? null,
   });
 }

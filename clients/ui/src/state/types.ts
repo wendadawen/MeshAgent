@@ -39,6 +39,8 @@ export type {
   LinkLevel,
   ImageAttachment,
   ModelInfo,
+  ModelPref,
+  ModelPrefs,
   PermissionMode,
   ProviderInfo,
   ProviderKind,

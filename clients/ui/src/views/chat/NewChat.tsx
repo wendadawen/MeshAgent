@@ -4,13 +4,13 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { startChat } from "../../state/actions";
 import { baseName, VENDOR_NAME } from "../../state/format";
+import { resolveNewChatChoice } from "../../state/modelPrefs";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
-import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PermissionMode } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
-import { type AgentSelection, selectModel } from "../composer/ModelMenu";
+import type { AgentSelection } from "../composer/ModelMenu";
 import { DirPicker } from "../dialogs/DirPicker";
 import styles from "./NewChat.module.css";
 
@@ -24,6 +24,7 @@ export function NewChat(props: {
 }) {
   const providers = useMesh((s) => s.providers);
   const enabled = useMesh((s) => s.enabledModels);
+  const modelPrefs = useMesh((s) => s.modelPrefs);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const [last] = useState(() => {
     const prefs = usePrefs.getState();
@@ -36,29 +37,9 @@ export function NewChat(props: {
   const [dir, setDir] = useState<string | null>(null);
   const [browse, setBrowse] = useState(false);
   const [initial] = useState(props.dir);
-  const choices = providers
-    .filter((p) => p.available)
-    .map((p) => ({ provider: p, models: filterVisibleModels(p.models, enabled[p.kind]) }))
-    .filter((c) => c.models.length);
-  const preferred = selected?.provider ?? last.provider;
-  const available = choices.find((c) => c.provider.kind === preferred) ?? choices[0];
-  const info = available?.provider;
-  const model =
-    available?.models.find((m) => m.id === (selected?.model ?? last.model)) ??
-    available?.models.find((m) => m.id === info?.default_model) ??
-    available?.models[0];
-  const prior =
-    selected ??
-    (info?.kind === last.provider && model?.id === last.model
-      ? { ...last, model: model.id, context_tier: last.contextTier ?? null }
-      : undefined);
-  const choice =
-    info && model
-      ? {
-          provider: info.kind,
-          ...selectModel(model, prior?.model === model.id ? prior : undefined),
-        }
-      : null;
+  const resolved = resolveNewChatChoice(providers, enabled, modelPrefs, selected);
+  const choice = resolved?.choice ?? null;
+  const model = resolved?.model;
   const picking = !noDir && (!dir || browse);
   const mode = isAdmin ? permission : "ask";
   return (

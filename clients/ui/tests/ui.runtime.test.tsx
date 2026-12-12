@@ -221,6 +221,7 @@ beforeEach(() => {
     sessions: [],
     enabledModels: {},
     autoCompact: {},
+    modelPrefs: { by_provider: {} },
   });
   usePrefs.setState({ lastByHub: {} });
 });

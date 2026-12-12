@@ -5,6 +5,7 @@ import { useMemo } from "react";
 import type { HubEntry } from "../bridge/interface";
 import { capabilities, isOnThisMachine } from "./connection";
 import { compareSemver } from "./format";
+import { filterVisibleModels } from "./modelPrefs";
 import { useMesh } from "./store";
 import { EMPTY_TIMELINE } from "./timeline";
 import { useUpdater } from "./updater";
@@ -79,15 +80,7 @@ export function useModels(kind: ProviderKind | undefined): ModelInfo[] {
   return useMesh((s) => s.providers.find((p) => p.kind === kind)?.models ?? NO_MODELS);
 }
 
-/** 按用户自定义勾选过滤模型；未自定义时返回全部，并可强制保留当前会话正在使用的模型。 */
-export function filterVisibleModels(
-  models: ModelInfo[],
-  enabledIds: string[] | undefined,
-  alwaysKeepId?: string | null,
-): ModelInfo[] {
-  if (enabledIds === undefined) return models;
-  return models.filter((m) => enabledIds.includes(m.id) || (alwaysKeepId && m.id === alwaysKeepId));
-}
+export { filterVisibleModels };
 
 export function useVisibleModels(
   kind: ProviderKind | undefined,
