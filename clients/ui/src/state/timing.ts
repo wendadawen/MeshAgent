@@ -1,7 +1,15 @@
 // 对话性能 TTFT / TPOT 计算与格式化：复用已有 genMs、genEstTokens 与事件时间戳，不伪造推理边界。
 
-import { estimateTokens, toolDuration } from "./format";
+import type { TurnInference } from "../protocol";
+import { estimateTokens, tokens, toolDuration } from "./format";
 import type { Part, StreamSample, TurnEntry, TurnTimingData } from "./types";
+
+/** 单轮协议最多保留的逐次推理步数上限（与协议 MAX_TURN_INFERENCES 一致）。 */
+export const MAX_TURN_INFERENCES = 64;
+/** 单次流式推算 TPOT / TPS 所需的最低输出令牌数。 */
+const INFERENCE_MIN_OUTPUT_TOKENS = 2;
+/** 单次流式推算 TPOT / TPS 所需的最低流式耗时（毫秒）。 */
+const INFERENCE_MIN_STREAM_MS = 300;
 
 /** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
 export const STREAM_GAP_MAX_MS = 2000;
@@ -26,6 +34,23 @@ export interface MetricValue {
 export interface TurnTimingSummary {
   ttft: MetricValue & { kind: "think" | "text" | null };
   tpot: MetricValue;
+}
+
+export interface InferenceStepMetrics {
+  index: number;
+  model: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  streamMs: number | null;
+  tpot: MetricValue;
+  tps: number | null;
+}
+
+export interface TurnInferencesSummary {
+  steps: InferenceStepMetrics[];
+  capped: boolean;
 }
 
 export type TimeRange = [number, number];
@@ -252,16 +277,93 @@ export function calcTurnTiming(turn: TurnEntry): TurnTimingSummary {
   return { ttft: calcTtft(turn), tpot: calcTpot(turn) };
 }
 
+function safeTokenCount(n: number): number {
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function calcInferenceStep(inf: TurnInference, index: number): InferenceStepMetrics {
+  const model = inf.model?.trim() ? inf.model.trim() : null;
+  const inputTokens = safeTokenCount(inf.input_tokens);
+  const outputTokens = safeTokenCount(inf.output_tokens);
+  const cacheReadTokens = safeTokenCount(inf.cache_read_tokens);
+  const cacheCreationTokens = safeTokenCount(inf.cache_creation_tokens);
+  const streamMs =
+    typeof inf.stream_ms === "number" && Number.isFinite(inf.stream_ms) && inf.stream_ms >= 0
+      ? inf.stream_ms
+      : null;
+
+  let tpot: MetricValue;
+  let tps: number | null = null;
+  if (streamMs === null) {
+    tpot = { value: null, estimated: false, note: "缺少流式耗时" };
+  } else if (outputTokens < INFERENCE_MIN_OUTPUT_TOKENS) {
+    tpot = { value: null, estimated: false, note: "输出不足 2 tok" };
+  } else if (streamMs < INFERENCE_MIN_STREAM_MS) {
+    tpot = { value: null, estimated: false, note: "流式耗时不足 300ms" };
+  } else {
+    const msPerToken = streamMs / (outputTokens - 1);
+    if (Number.isFinite(msPerToken) && msPerToken > 0) {
+      tpot = { value: msPerToken, estimated: true, note: "流式观测估算" };
+      tps = 1000 / msPerToken;
+    } else {
+      tpot = { value: null, estimated: false, note: "流式依据不足" };
+    }
+  }
+
+  return {
+    index,
+    model,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    streamMs,
+    tpot,
+    tps,
+  };
+}
+
+/** 仅依据原生上报的 TurnUsage.inferences 整理逐次推理指标；无边界时返回空列表。 */
+export function calcTurnInferences(turn: TurnEntry): TurnInferencesSummary {
+  const raw = turn.usage?.inferences;
+  if (!raw?.length) return { steps: [], capped: false };
+  const capped = raw.length >= MAX_TURN_INFERENCES;
+  const steps = raw
+    .slice(0, MAX_TURN_INFERENCES)
+    .map((inf, idx) => calcInferenceStep(inf, idx + 1));
+  return { steps, capped };
+}
+
+function formatMs(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)}ms` : toolDuration(ms);
+}
+
 /** 复用既有 toolDuration 格式化延迟；小于 1s 保留毫秒。 */
 export function formatTtft(ttft: TurnTimingSummary["ttft"]): string {
   if (ttft.value === null) return "未知";
-  const text = ttft.value < 1000 ? `${Math.round(ttft.value)}ms` : toolDuration(ttft.value);
+  const text = formatMs(ttft.value);
   return ttft.estimated ? `~${text}` : text;
+}
+
+export function formatStreamMs(ms: number | null): string {
+  return ms === null ? "未知" : formatMs(ms);
+}
+
+/** 单次输入令牌展示（缓存读/写为输入子集，标注「含」且绝不重复相加）。 */
+export function formatInferenceInput(
+  step: Pick<InferenceStepMetrics, "inputTokens" | "cacheReadTokens" | "cacheCreationTokens">,
+): string {
+  const cacheParts: string[] = [];
+  if (step.cacheReadTokens > 0) cacheParts.push(`缓存读 ${tokens(step.cacheReadTokens)}`);
+  if (step.cacheCreationTokens > 0) cacheParts.push(`缓存写 ${tokens(step.cacheCreationTokens)}`);
+  const base = tokens(step.inputTokens);
+  return cacheParts.length > 0 ? `${base}（含 ${cacheParts.join(" · ")}）` : base;
 }
 
 export function formatTpot(tpot: MetricValue): string {
   if (tpot.value === null) return "未知";
   const prefix = tpot.estimated ? "~" : "";
   if (tpot.value >= 1000) return `${prefix}${toolDuration(tpot.value)}/tok`;
+  if (tpot.value < 0.1) return `${prefix}<0.1ms/tok`;
   return `${prefix}${tpot.value >= 10 ? Math.round(tpot.value) : tpot.value.toFixed(1)}ms/tok`;
 }
