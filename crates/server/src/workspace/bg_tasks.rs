@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -48,11 +47,75 @@ struct ManagedTask {
     started_at: i64,
     fire_at: Option<i64>,
     state: StdMutex<TaskState>,
-    stopped: AtomicBool,
     cancel: watch::Sender<bool>,
 }
 
 impl ManagedTask {
+    fn new(
+        kind: BgTaskKind,
+        name: Option<String>,
+        command: String,
+        pid: Option<u32>,
+        delay: Option<Duration>,
+    ) -> (Arc<Self>, watch::Receiver<bool>) {
+        let prefix = match kind {
+            BgTaskKind::Command => "bg",
+            BgTaskKind::Timer => "tmr",
+        };
+        let started_at = Utc::now().timestamp_millis();
+        let fire_at = delay
+            .map(|d| started_at.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
+        let (cancel, cancel_rx) = watch::channel(false);
+        let task = Arc::new(Self {
+            id: short_task_id(prefix),
+            name: clean_name(name, &command),
+            kind,
+            command,
+            started_at,
+            fire_at,
+            state: StdMutex::new(TaskState {
+                status: BgTaskStatus::Running,
+                pid,
+                exit_code: None,
+                finished_at: None,
+                log: LogBuf::default(),
+            }),
+            cancel,
+        });
+        (task, cancel_rx)
+    }
+
+    fn is_running(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.status == BgTaskStatus::Running
+    }
+
+    /// 原子地从运行态迁移到唯一终态；若已进入终态则保持原状并返回 false。
+    fn finish(&self, status: BgTaskStatus, exit_code: Option<i32>, finished_at: i64) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.status != BgTaskStatus::Running {
+            return false;
+        }
+        guard.status = status;
+        guard.exit_code = exit_code;
+        guard.finished_at = Some(finished_at);
+        true
+    }
+
+    /// 取消仍在运行中的任务并发送不可丢失的取消信号；已结束任务不反转状态。
+    fn cancel_running(&self, finished_at: i64) -> bool {
+        let transitioned = self.finish(BgTaskStatus::Stopped, None, finished_at);
+        if transitioned {
+            self.cancel.send_replace(true);
+        }
+        transitioned
+    }
+
+    fn tail_log(&self, max_chars: usize) -> String {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.log.text_and_truncated(max_chars).0
+    }
+
     fn snapshot(&self) -> BgTaskInfo {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         BgTaskInfo {
@@ -71,10 +134,17 @@ impl ManagedTask {
     }
 }
 
+#[derive(Default)]
+struct SessionTasks {
+    items: Vec<Arc<ManagedTask>>,
+    /// 按会话隔离的唤醒闸门：避免在全局任务表锁下执行外部回调，同时保证归档等待在途唤醒完成。
+    wake_gate: Arc<Mutex<()>>,
+}
+
 /// Hub 托管后台命令与定时唤醒管理器。
 pub struct BackgroundTaskManager {
     data_dir: PathBuf,
-    tasks: Arc<Mutex<HashMap<String, Vec<Arc<ManagedTask>>>>>,
+    tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
     on_wake: Arc<StdMutex<Option<BgWakeCallback>>>,
     shutdown: Arc<Notify>,
@@ -137,29 +207,14 @@ impl BackgroundTaskManager {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let id = short_task_id("bg");
-        let display_name = clean_name(name, &cmd_text);
-        let started_at = Utc::now().timestamp_millis();
-        let task = Arc::new(ManagedTask {
-            id,
-            name: display_name,
-            kind: BgTaskKind::Command,
-            command: cmd_text,
-            started_at,
-            fire_at: None,
-            state: StdMutex::new(TaskState {
-                status: BgTaskStatus::Running,
-                pid,
-                exit_code: None,
-                finished_at: None,
-                log: LogBuf::default(),
-            }),
-            stopped: AtomicBool::new(false),
-            cancel: watch::channel(false).0,
-        });
+        let (task, mut cancel_rx) =
+            ManagedTask::new(BgTaskKind::Command, name, cmd_text, pid, None);
+        let mut shutdown_fut = Box::pin(Arc::clone(&self.shutdown).notified_owned());
+        shutdown_fut.as_mut().enable();
 
-        self.insert_task(session_id, Arc::clone(&task)).await;
-        let info = task.snapshot();
+        let (info, wake_gate) = self
+            .insert_task(session_id, Arc::clone(&task), false)
+            .await?;
         self.emit_changed(session_id);
 
         let out_pump = stdout.map(|out| spawn_log_pump(out, Arc::clone(&task)));
@@ -168,20 +223,18 @@ impl BackgroundTaskManager {
         let mgr = Arc::clone(self);
         let sid = session_id.to_owned();
         let task_run = Arc::clone(&task);
-        let mut cancel_rx = task.cancel.subscribe();
-        let shutdown = Arc::clone(&self.shutdown);
         tokio::spawn(async move {
             let status_res = tokio::select! {
-                res = child.wait() => Some(res),
+                biased;
                 _ = wait_cancelled(&mut cancel_rx) => {
                     mesh_execution::terminate(&mut child).await;
                     None
                 }
-                _ = shutdown.notified() => {
-                    task_run.stopped.store(true, Ordering::SeqCst);
+                _ = &mut shutdown_fut => {
                     mesh_execution::terminate(&mut child).await;
                     None
                 }
+                res = child.wait() => Some(res),
             };
             // 等待日志泵自然读到 EOF（带 500ms 有界护栏，避免固定 sleep 截断末尾报错输出）。
             let _ = tokio::time::timeout(Duration::from_millis(500), async {
@@ -194,55 +247,50 @@ impl BackgroundTaskManager {
             })
             .await;
 
-            let finished_at = Utc::now().timestamp_millis();
-            let manually_stopped = task_run.stopped.load(Ordering::SeqCst);
-            let (final_status, exit_code) = if manually_stopped {
-                (BgTaskStatus::Stopped, None)
-            } else {
-                match status_res {
-                    Some(Ok(st)) => {
-                        let code = st.code();
-                        if st.success() {
-                            (BgTaskStatus::Completed, code)
-                        } else {
-                            (BgTaskStatus::Failed, code)
-                        }
+            let (final_status, exit_code) = match status_res {
+                None => (BgTaskStatus::Stopped, None),
+                Some(Ok(st)) => {
+                    let code = st.code();
+                    if st.success() {
+                        (BgTaskStatus::Completed, code)
+                    } else {
+                        (BgTaskStatus::Failed, code)
                     }
-                    _ => (BgTaskStatus::Failed, None),
                 }
+                Some(Err(_)) => (BgTaskStatus::Failed, None),
             };
-            let tail_log = {
-                let mut guard = task_run.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.status = final_status;
-                guard.exit_code = exit_code;
-                guard.finished_at = Some(finished_at);
-                guard.log.text_and_truncated(WAKE_TAIL_CHARS).0
-            };
-            mgr.prune_finished(&sid).await;
-            mgr.emit_changed(&sid);
-
-            if notify_on_finish && !manually_stopped {
-                let dur = format_elapsed(finished_at.saturating_sub(task_run.started_at));
-                let state_text = if final_status == BgTaskStatus::Completed {
-                    "成功"
-                } else {
-                    "失败"
-                };
-                let code_text = exit_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "未知".into());
-                let mut msg = format!(
-                    "[后台任务完成] 「{}」（task_id: {}），状态：{}（退出码 {}），耗时 {}。",
-                    task_run.name, task_run.id, state_text, code_text, dur
-                );
-                let trimmed_tail = tail_log.trim();
-                if !trimmed_tail.is_empty() {
-                    msg.push_str("\n最近输出：\n```\n");
-                    msg.push_str(trimmed_tail);
-                    msg.push_str("\n```");
-                }
-                mgr.fire_wake(&sid, msg);
-            }
+            let will_wake = notify_on_finish && final_status != BgTaskStatus::Stopped;
+            mgr.finish_and_notify(
+                &sid,
+                &task_run,
+                &wake_gate,
+                final_status,
+                exit_code,
+                will_wake.then_some(|finished_at: i64| {
+                    let tail_log = task_run.tail_log(WAKE_TAIL_CHARS);
+                    let dur = format_elapsed(finished_at.saturating_sub(task_run.started_at));
+                    let state_text = if final_status == BgTaskStatus::Completed {
+                        "成功"
+                    } else {
+                        "失败"
+                    };
+                    let code_text = exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "未知".into());
+                    let mut msg = format!(
+                        "[后台任务完成] 「{}」（task_id: {}），状态：{}（退出码 {}），耗时 {}。",
+                        task_run.name, task_run.id, state_text, code_text, dur
+                    );
+                    let trimmed_tail = tail_log.trim();
+                    if !trimmed_tail.is_empty() {
+                        msg.push_str("\n最近输出：\n```\n");
+                        msg.push_str(trimmed_tail);
+                        msg.push_str("\n```");
+                    }
+                    msg
+                }),
+            )
+            .await;
         });
 
         Ok(info)
@@ -272,69 +320,47 @@ impl BackgroundTaskManager {
         if text.is_empty() {
             return Err(WorkspaceError::InvalidPath("定时唤醒内容不能为空".into()));
         }
-        self.ensure_capacity(session_id).await?;
 
-        let id = short_task_id("tmr");
-        let display_name = clean_name(name, &text);
-        let started_at = Utc::now().timestamp_millis();
-        let fire_at = started_at.saturating_add(delay.as_millis() as i64);
-        let task = Arc::new(ManagedTask {
-            id,
-            name: display_name,
-            kind: BgTaskKind::Timer,
-            command: text.clone(),
-            started_at,
-            fire_at: Some(fire_at),
-            state: StdMutex::new(TaskState {
-                status: BgTaskStatus::Running,
-                pid: None,
-                exit_code: None,
-                finished_at: None,
-                log: LogBuf::default(),
-            }),
-            stopped: AtomicBool::new(false),
-            cancel: watch::channel(false).0,
-        });
+        let (task, mut cancel_rx) =
+            ManagedTask::new(BgTaskKind::Timer, name, text.clone(), None, Some(delay));
+        let sleep = tokio::time::sleep(delay);
+        let mut shutdown_fut = Box::pin(Arc::clone(&self.shutdown).notified_owned());
+        shutdown_fut.as_mut().enable();
 
-        self.insert_task(session_id, Arc::clone(&task)).await;
-        let info = task.snapshot();
+        let (info, wake_gate) = self
+            .insert_task(session_id, Arc::clone(&task), true)
+            .await?;
         self.emit_changed(session_id);
 
         let mgr = Arc::clone(self);
         let sid = session_id.to_owned();
         let task_run = Arc::clone(&task);
-        let mut cancel_rx = task.cancel.subscribe();
-        let shutdown = Arc::clone(&self.shutdown);
         tokio::spawn(async move {
             let fired = tokio::select! {
-                _ = tokio::time::sleep(delay) => true,
+                biased;
                 _ = wait_cancelled(&mut cancel_rx) => false,
-                _ = shutdown.notified() => {
-                    task_run.stopped.store(true, Ordering::SeqCst);
-                    false
-                }
+                _ = &mut shutdown_fut => false,
+                _ = sleep => true,
             };
-            let finished_at = Utc::now().timestamp_millis();
-            let manually_stopped = !fired || task_run.stopped.load(Ordering::SeqCst);
-            {
-                let mut guard = task_run.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.status = if manually_stopped {
-                    BgTaskStatus::Stopped
-                } else {
-                    BgTaskStatus::Completed
-                };
-                guard.finished_at = Some(finished_at);
-            }
-            mgr.prune_finished(&sid).await;
-            mgr.emit_changed(&sid);
-
-            if !manually_stopped {
-                let msg = format!(
-                    "[定时唤醒] 「{}」（task_id: {}）已到点：\n{}",
-                    task_run.name, task_run.id, text
-                );
-                mgr.fire_wake(&sid, msg);
-            }
+            let target_status = if fired {
+                BgTaskStatus::Completed
+            } else {
+                BgTaskStatus::Stopped
+            };
+            mgr.finish_and_notify(
+                &sid,
+                &task_run,
+                &wake_gate,
+                target_status,
+                None,
+                fired.then_some(|_: i64| {
+                    format!(
+                        "[定时唤醒] 「{}」（task_id: {}）已到点：\n{}",
+                        task_run.name, task_run.id, text
+                    )
+                }),
+            )
+            .await;
         });
 
         Ok(info)
@@ -342,10 +368,10 @@ impl BackgroundTaskManager {
 
     pub async fn list(&self, session_id: &str) -> Vec<BgTaskInfo> {
         let guard = self.tasks.lock().await;
-        let Some(items) = guard.get(session_id) else {
+        let Some(bucket) = guard.get(session_id) else {
             return Vec::new();
         };
-        let mut out: Vec<BgTaskInfo> = items.iter().map(|t| t.snapshot()).collect();
+        let mut out: Vec<BgTaskInfo> = bucket.items.iter().map(|t| t.snapshot()).collect();
         out.sort_by(|a, b| {
             let a_run = a.status == BgTaskStatus::Running;
             let b_run = b.status == BgTaskStatus::Running;
@@ -372,55 +398,106 @@ impl BackgroundTaskManager {
         session_id: &str,
         task_id: &str,
     ) -> Result<BgTaskInfo, WorkspaceError> {
-        let task = self.find_task(session_id, task_id).await?;
-        task.stopped.store(true, Ordering::SeqCst);
-        {
-            let mut guard = task.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.status == BgTaskStatus::Running {
-                guard.status = BgTaskStatus::Stopped;
-                guard.finished_at = Some(Utc::now().timestamp_millis());
+        let now = Utc::now().timestamp_millis();
+        let (info, transitioned) = {
+            let mut guard = self.tasks.lock().await;
+            let task = guard
+                .get(session_id)
+                .and_then(|bucket| bucket.items.iter().find(|t| t.id == task_id))
+                .cloned()
+                .ok_or_else(|| WorkspaceError::NotFound(format!("未找到后台任务: {task_id}")))?;
+            let transitioned = task.cancel_running(now);
+            if transitioned {
+                prune_finished_locked(&mut guard, session_id);
             }
+            (task.snapshot(), transitioned)
+        };
+        if transitioned {
+            self.emit_changed(session_id);
         }
-        let _ = task.cancel.send(true);
-        self.emit_changed(session_id);
-        Ok(task.snapshot())
+        Ok(info)
     }
 
     /// 停止并取消指定会话下的全部活跃后台任务与定时器，并回收任务表释放日志内存。
     pub async fn stop_for_session(&self, session_id: &str) {
-        let running: Vec<Arc<ManagedTask>> = {
+        let now = Utc::now().timestamp_millis();
+        let wake_gate = {
             let mut guard = self.tasks.lock().await;
-            guard.remove(session_id).unwrap_or_default()
+            guard.remove(session_id).map(|bucket| {
+                for task in bucket.items {
+                    task.cancel_running(now);
+                }
+                bucket.wake_gate
+            })
         };
-        for task in running {
-            task.stopped.store(true, Ordering::SeqCst);
-            let _ = task.cancel.send(true);
+        // 等待本会话已提交终态的在途唤醒完成，确保返回后不再产生任何唤醒。
+        if let Some(gate) = wake_gate {
+            let _drain = gate.lock().await;
         }
         self.emit_changed(session_id);
     }
 
-    async fn ensure_capacity(&self, session_id: &str) -> Result<(), WorkspaceError> {
-        let guard = self.tasks.lock().await;
-        let running = guard
-            .get(session_id)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|t| t.snapshot().status == BgTaskStatus::Running)
-                    .count()
-            })
-            .unwrap_or(0);
-        if running >= MAX_RUNNING_PER_SESSION {
-            return Err(WorkspaceError::InvalidPath(format!(
-                "单会话最多同时运行 {MAX_RUNNING_PER_SESSION} 个后台任务"
-            )));
+    /// 在会话级唤醒闸门内完成唯一终态提交，释放全局任务表锁后再投递事件与唤醒回调。
+    async fn finish_and_notify<F>(
+        &self,
+        session_id: &str,
+        task: &Arc<ManagedTask>,
+        wake_gate: &Mutex<()>,
+        status: BgTaskStatus,
+        exit_code: Option<i32>,
+        build_wake: Option<F>,
+    ) where
+        F: FnOnce(i64) -> String,
+    {
+        let finished_at = Utc::now().timestamp_millis();
+        let _wake = if build_wake.is_some() {
+            Some(wake_gate.lock().await)
+        } else {
+            None
+        };
+        let transitioned = {
+            let mut guard = self.tasks.lock().await;
+            let still_present = guard
+                .get(session_id)
+                .is_some_and(|bucket| bucket.items.iter().any(|t| Arc::ptr_eq(t, task)));
+            if !still_present {
+                task.finish(BgTaskStatus::Stopped, None, finished_at);
+                false
+            } else if task.finish(status, exit_code, finished_at) {
+                prune_finished_locked(&mut guard, session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if !transitioned {
+            return;
         }
-        Ok(())
+        self.emit_changed(session_id);
+        if let Some(build) = build_wake {
+            self.fire_wake(session_id, build(finished_at));
+        }
     }
 
-    async fn insert_task(&self, session_id: &str, task: Arc<ManagedTask>) {
+    async fn ensure_capacity(&self, session_id: &str) -> Result<(), WorkspaceError> {
+        let guard = self.tasks.lock().await;
+        check_capacity_locked(&guard, session_id)
+    }
+
+    async fn insert_task(
+        &self,
+        session_id: &str,
+        task: Arc<ManagedTask>,
+        check_capacity: bool,
+    ) -> Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError> {
         let mut guard = self.tasks.lock().await;
-        guard.entry(session_id.to_owned()).or_default().push(task);
+        if check_capacity {
+            check_capacity_locked(&guard, session_id)?;
+        }
+        let info = task.snapshot();
+        let bucket = guard.entry(session_id.to_owned()).or_default();
+        bucket.items.push(task);
+        Ok((info, Arc::clone(&bucket.wake_gate)))
     }
 
     async fn find_task(
@@ -431,28 +508,8 @@ impl BackgroundTaskManager {
         let guard = self.tasks.lock().await;
         guard
             .get(session_id)
-            .and_then(|items| items.iter().find(|t| t.id == task_id).cloned())
+            .and_then(|bucket| bucket.items.iter().find(|t| t.id == task_id).cloned())
             .ok_or_else(|| WorkspaceError::NotFound(format!("未找到后台任务: {task_id}")))
-    }
-
-    async fn prune_finished(&self, session_id: &str) {
-        let mut guard = self.tasks.lock().await;
-        let Some(items) = guard.get_mut(session_id) else {
-            return;
-        };
-        let mut finished_count = 0usize;
-        let mut keep = Vec::with_capacity(items.len());
-        for task in items.iter().rev() {
-            let is_run = task.snapshot().status == BgTaskStatus::Running;
-            if is_run || finished_count < MAX_FINISHED_PER_SESSION {
-                if !is_run {
-                    finished_count += 1;
-                }
-                keep.push(Arc::clone(task));
-            }
-        }
-        keep.reverse();
-        *items = keep;
     }
 
     fn emit_changed(&self, session_id: &str) {
@@ -480,14 +537,42 @@ impl BackgroundTaskManager {
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
+    let _ = rx.wait_for(|&cancelled| cancelled).await;
+}
+
+fn check_capacity_locked(
+    tasks: &HashMap<String, SessionTasks>,
+    session_id: &str,
+) -> Result<(), WorkspaceError> {
+    let running = tasks
+        .get(session_id)
+        .map(|bucket| bucket.items.iter().filter(|t| t.is_running()).count())
+        .unwrap_or(0);
+    if running >= MAX_RUNNING_PER_SESSION {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "单会话最多同时运行 {MAX_RUNNING_PER_SESSION} 个后台任务"
+        )));
     }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow() {
-            return;
+    Ok(())
+}
+
+fn prune_finished_locked(tasks: &mut HashMap<String, SessionTasks>, session_id: &str) {
+    let Some(bucket) = tasks.get_mut(session_id) else {
+        return;
+    };
+    let mut finished_count = 0usize;
+    let mut keep = Vec::with_capacity(bucket.items.len());
+    for task in bucket.items.iter().rev() {
+        let is_run = task.is_running();
+        if is_run || finished_count < MAX_FINISHED_PER_SESSION {
+            if !is_run {
+                finished_count += 1;
+            }
+            keep.push(Arc::clone(task));
         }
     }
+    keep.reverse();
+    bucket.items = keep;
 }
 
 fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(
