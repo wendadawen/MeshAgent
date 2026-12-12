@@ -181,7 +181,7 @@ async fn dispatch_child_request(
             on_child_request(&c, &sid, req_id, kind, summary).await;
         });
     } else {
-        // 用户直聊子会话触发的审批/提问不唤醒父会话，直接上报给人处理。
+        // 若事件滞后或派发已失效，无法核对派发归属时只交给人处理。
         tokio::spawn(async move {
             let _ = c.sessions.escalate_request(&sid, &req_id).await;
         });

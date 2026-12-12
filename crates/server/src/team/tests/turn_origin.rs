@@ -367,8 +367,7 @@ async fn parent_followup_behind_running_user_turn_drains_after_user_turn_finishe
 }
 
 #[tokio::test]
-async fn ask_child_direct_turn_escalates_requests_without_waking_parent() -> Result<(), String> {
-    // 故意拉长超时（60s），验证用户直聊触发的审批/提问是立即上报而非等超时。
+async fn direct_child_requests_go_to_human_without_waking_parent() -> Result<(), String> {
     let (_, sessions, coord, _, repo_dir, base) = make_harness(Duration::from_secs(60)).await?;
     let mut rx = sessions.subscribe();
     let parent = create_parent(
@@ -384,27 +383,20 @@ async fn ask_child_direct_turn_escalates_requests_without_waking_parent() -> Res
     let child_id = spawn_child(&coord, &parent.id, "Ask直聊子", "warmup").await?;
     wait_parent_system_turn(&mut rx, &parent.id).await?;
 
-    // 用户直聊触发工具审批：必须立即升级给人，父会话无权裁决且不被唤醒。
+    // 用户直聊从第一帧起就由本人处理，不能短暂开放给父会话。
     sessions
         .send_message(&child_id, "[need_approval] direct-op", Vec::new(), false)
         .await
         .map_err(|e| e.to_string())?;
-    let ap_esc = wait_session_ev(&mut rx, &child_id, |ev| {
-        matches!(
-            ev,
-            Event::RequestEscalated {
-                is_question: false,
-                ..
-            }
-        )
+    let first = wait_session_ev(&mut rx, &child_id, |ev| {
+        matches!(ev, Event::ApprovalRequested { .. })
     })
     .await?;
-    let Event::RequestEscalated {
-        request_id: ap_id, ..
-    } = ap_esc.event
-    else {
-        return Err("预期审批立即升级".into());
+    let Event::ApprovalRequested { request } = first.event else {
+        return Err("缺少审批事件".into());
     };
+    assert!(!request.awaiting_parent, "用户直聊的审批不能先交给父会话");
+    let ap_id = request.id;
     assert!(
         coord
             .call_tool(
@@ -424,27 +416,20 @@ async fn ask_child_direct_turn_escalates_requests_without_waking_parent() -> Res
     })
     .await?;
 
-    // 用户直聊触发提问：同样立即升级给人且不唤醒父会话。
+    // 用户直聊触发提问同样直接交给本人。
     sessions
         .send_message(&child_id, "[ask_question]", Vec::new(), false)
         .await
         .map_err(|e| e.to_string())?;
-    let q_esc = wait_session_ev(&mut rx, &child_id, |ev| {
-        matches!(
-            ev,
-            Event::RequestEscalated {
-                is_question: true,
-                ..
-            }
-        )
+    let first = wait_session_ev(&mut rx, &child_id, |ev| {
+        matches!(ev, Event::QuestionRequested { .. })
     })
     .await?;
-    let Event::RequestEscalated {
-        request_id: q_id, ..
-    } = q_esc.event
-    else {
-        return Err("预期提问立即升级".into());
+    let Event::QuestionRequested { request } = first.event else {
+        return Err("缺少提问事件".into());
     };
+    assert!(!request.awaiting_parent, "用户直聊的提问不能先交给父会话");
+    let q_id = request.id;
     sessions
         .respond_question(&child_id, &q_id, "人直接回答")
         .await

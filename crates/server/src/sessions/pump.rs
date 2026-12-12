@@ -360,9 +360,8 @@ async fn on_approval(
     let has_team_router = engine.extra_mcps.read().await.is_some();
     let (session, request) = {
         let mut state = live.inner.lock().await;
-        let awaiting_parent = has_team_router
-            && state.session.parent_id.is_some()
-            && state.session.permission == PermissionMode::Ask;
+        let awaiting_parent =
+            has_team_router && state.dispatched && state.session.permission == PermissionMode::Ask;
         let request = ApprovalRequest {
             id: approval_id,
             history: None,
@@ -402,9 +401,8 @@ async fn on_question(
     let has_team_router = engine.extra_mcps.read().await.is_some();
     let (session, request) = {
         let mut state = live.inner.lock().await;
-        let awaiting_parent = has_team_router
-            && state.session.parent_id.is_some()
-            && state.session.permission == PermissionMode::Ask;
+        let awaiting_parent =
+            has_team_router && state.dispatched && state.session.permission == PermissionMode::Ask;
         let request = QuestionRequest {
             id: question_id,
             session_id: state.session.id.clone(),
