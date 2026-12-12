@@ -135,7 +135,7 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// 发送消息；`steer = true` 表示若当前正在执行则中断并立刻纠偏，否则排入队列。
+    /// 发送消息；忙时 `steer = true` 请求原生插话，明确不支持时排队，绝不中断当前轮。
     SendMessage {
         session_id: String,
         text: String,
@@ -146,7 +146,7 @@ pub enum Command {
         #[ts(optional)]
         idempotency_key: Option<String>,
     },
-    /// 原子操作：将排队中的一条消息移出队列并立即插话/发送，避免两步 RPC 遇抖动丢消息。
+    /// 仅在空闲时将排队中的一条消息移出并发送，忙时保留原队列。
     PromoteQueuedMessage {
         session_id: String,
         queue_id: String,

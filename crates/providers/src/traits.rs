@@ -138,6 +138,10 @@ pub enum DriverEvent {
 pub trait DriverSession: Send + Sync {
     /// 发送一轮用户输入并开始流式执行。
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError>;
+    /// 向当前原生轮次追加输入，不结束该轮。仅 Unsupported 允许回退排队，超时或归属不明禁止重发。
+    async fn steer(&self, _input: &TurnInput) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported("此驱动没有原生插话能力".into()))
+    }
     /// 回复待决的工具审批请求。
     async fn respond_approval(
         &self,

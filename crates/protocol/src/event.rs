@@ -203,4 +203,11 @@ pub enum Event {
     },
     /// 当前会话的 Hub 托管后台任务 / 定时器状态发生变化（`seq = 0` 瞬态帧，驱动「进程」页即时刷新）。
     BgTasksChanged,
+    /// 驱动已确认接收的轮内插话。它不是下一轮的 UserMessage，不能重置当前计时与工具状态。
+    UserSteered {
+        turn_id: String,
+        text: String,
+        #[serde(default)]
+        images: Vec<ImageAttachment>,
+    },
 }

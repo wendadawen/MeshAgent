@@ -18,4 +18,4 @@ available: boolean, version: string | null, models: Array<ModelInfo>, default_mo
 /**
  * 该厂商的自动压缩能力规格。
  */
-auto_compact: AutoCompactSpec, };
+auto_compact: AutoCompactSpec, native_steer: boolean, native_compact: boolean, };

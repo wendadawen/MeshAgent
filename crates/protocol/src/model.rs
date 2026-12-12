@@ -134,6 +134,11 @@ pub struct ProviderInfo {
     pub default_model: Option<String>,
     /// 该厂商的自动压缩能力规格。
     pub auto_compact: AutoCompactSpec,
+    // 能力由驱动决定。未知不展示，运行时若 CLI 明确拒绝插话则改为排队。
+    #[serde(default)]
+    pub native_steer: bool,
+    #[serde(default)]
+    pub native_compact: bool,
 }
 
 /// 统一会话实体（普通会话与父/子会话共用同一数据结构）。
