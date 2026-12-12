@@ -1,0 +1,12 @@
+[package]
+name = "mesh-execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mesh-protocol = { path = "../protocol" }
+tokio.workspace = true

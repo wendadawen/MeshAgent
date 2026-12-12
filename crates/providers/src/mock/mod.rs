@@ -109,6 +109,8 @@ mod tests {
         permission: PermissionMode,
     ) -> SessionLaunchSpec {
         SessionLaunchSpec {
+            scope: mesh_execution::SessionScope::new(&std::env::temp_dir(), "mock")
+                .expect("测试范围"),
             cwd: PathBuf::from("/tmp/work"),
             model: model.into(),
             effort: Some("medium".into()),

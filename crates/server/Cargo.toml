@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+mesh-execution = { path = "../execution" }
 async-trait.workspace = true             # 异步接口
 base64.workspace = true                  # PTY/网页代理二进制编解码
 chrono.workspace = true                  # 时间戳记录

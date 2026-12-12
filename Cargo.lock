@@ -1045,6 +1045,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-execution"
+version = "0.5.30"
+dependencies = [
+ "mesh-protocol",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-protocol"
 version = "0.5.30"
 dependencies = [
@@ -1061,6 +1069,7 @@ version = "0.5.30"
 dependencies = [
  "async-trait",
  "chrono",
+ "mesh-execution",
  "mesh-protocol",
  "serde",
  "serde_json",
@@ -1080,6 +1089,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "mesh-execution",
  "mesh-protocol",
  "mesh-providers",
  "mesh-transport",

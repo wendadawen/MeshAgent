@@ -7,6 +7,7 @@ members = [
     "crates/protocol",             # 数据格式与通信协议
     "crates/transport",            # 网络连接与传输层
     "crates/transport/wss-relay",  # 国内自建 WSS 盲转中继服务
+    "crates/execution",             # 会话进程与文件访问边界
     "crates/providers",            # 各家编程助手接入与管理
     "crates/server",               # Hub 后台主服务
     "crates/connector",            # 客户端连接与重连管理

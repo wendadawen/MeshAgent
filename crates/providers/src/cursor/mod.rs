@@ -364,6 +364,11 @@ mod tests {
         assert!(info.models.iter().any(|m| m.id == "grok-4.7"));
 
         let spec = SessionLaunchSpec {
+            scope: mesh_execution::SessionScope::new(
+                &std::env::temp_dir().join(format!("mesh-smoke-{}", uuid::Uuid::new_v4())),
+                "cursor",
+            )
+            .expect("测试范围"),
             cwd: std::env::temp_dir(),
             model: "grok-4.7".into(),
             effort: Some("medium".into()),

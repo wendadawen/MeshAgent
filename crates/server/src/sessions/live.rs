@@ -275,6 +275,8 @@ impl LiveSession {
                 }
             }
             let spec = SessionLaunchSpec {
+                scope: mesh_execution::SessionScope::new(&engine.data_dir, &session.id)
+                    .map_err(|err| SessionError::Provider(err.to_string()))?,
                 cwd,
                 model: session.model.clone(),
                 effort: session.effort.clone(),

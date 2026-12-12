@@ -1,4 +1,4 @@
-//! 厂商驱动层核心抽象接口（7 大交接点之一）。
+//! 厂商驱动层核心抽象接口。
 //!
 //! 定义 `SessionDriver`（会话执行、标准化事件流与本机官方额度探测）与 `DriverSession` 会话控制句柄。
 
@@ -44,7 +44,9 @@ impl TurnInput {
 /// 启动或恢复底层 CLI 会话所需的完整上下文。
 #[derive(Debug, Clone)]
 pub struct SessionLaunchSpec {
-    /// 实际运行工作目录（无项目会话由服务端分配独立沙箱目录）。
+    /// 不随 cwd、工作区共享或权限模式变化的执行归属。
+    pub scope: mesh_execution::SessionScope,
+    /// 实际运行工作目录；不能把它当成文件系统隔离边界。
     pub cwd: PathBuf,
     /// 使用的模型族 ID。
     pub model: String,

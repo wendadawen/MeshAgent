@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+mesh-execution = { path = "../execution" }
 async-trait.workspace = true        # 异步接口
 chrono.workspace = true             # 时间戳处理
 mesh-protocol = { path = "../protocol" } # 共享会话与事件结构
