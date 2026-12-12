@@ -157,12 +157,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         Arc::clone(&providers),
         config.data_dir.clone(),
     ));
-    let team = TeamCoordinator::start(
-        Arc::clone(&sessions),
-        Arc::clone(&git),
-        config.data_dir.clone(),
-    )
-    .await?;
+    let team = TeamCoordinator::start(Arc::clone(&sessions), config.data_dir.clone()).await?;
     let (ephemeral_tx, _) = tokio::sync::broadcast::channel(512);
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), config.data_dir.clone());
     let sessions_for_wake = Arc::clone(&sessions);
@@ -214,11 +209,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let data_dir_for_mcp = config.data_dir.clone();
     sessions
         .set_extra_mcp_provider(Arc::new(move |session| {
-            let mut list = if enable_mock {
-                team_for_mcp.mcp_for_session(session)
-            } else {
-                team_for_mcp.session_bridge(session)
-            };
+            let mut list = team_for_mcp.mcp_for_session(session);
             if !enable_mock {
                 let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
                 let cwd = session

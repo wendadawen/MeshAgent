@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ApprovalRequest, ContextResetKind, ErrorCode, ErrorPayload, Event, PermissionMode,
-    QuestionItem, QuestionOption, QuestionRequest, SessionStatus, TurnUsage,
+    ApprovalRequest, ContextResetKind, ErrorCode, ErrorPayload, Event, QuestionItem,
+    QuestionOption, QuestionRequest, SessionStatus, TurnUsage,
 };
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
@@ -350,11 +350,8 @@ async fn on_approval(
         }
         return Ok(());
     }
-    let has_team_router = engine.extra_mcps.read().await.is_some();
     let (session, request) = {
         let mut state = live.inner.lock().await;
-        let awaiting_parent =
-            has_team_router && state.dispatched && state.session.permission == PermissionMode::Ask;
         let request = ApprovalRequest {
             id: approval_id,
             history: None,
@@ -362,7 +359,7 @@ async fn on_approval(
             tool_name,
             summary,
             detail,
-            awaiting_parent,
+            awaiting_parent: false,
             created_at: now_ms(),
         };
         state.pending.push(request.clone());
@@ -395,7 +392,7 @@ async fn on_question(
     let (session, request) = {
         let mut state = live.inner.lock().await;
         let awaiting_parent =
-            has_team_router && state.dispatched && state.session.permission == PermissionMode::Ask;
+            has_team_router && state.dispatched && state.session.parent_id.is_some();
         let request = QuestionRequest {
             id: question_id,
             session_id: state.session.id.clone(),

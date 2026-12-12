@@ -1,164 +1,124 @@
-mod dispatch_reservation;
+mod collab_flow;
 mod history;
 mod routing;
-mod turn_origin;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use mesh_protocol::{
-    ApprovalDecision, Event, ExternalMcpServer, PermissionMode, ProviderKind, RosterRow,
+    Event, EventEnvelope, HubScope, PermissionMode, ProviderKind, RosterRow, Session,
     SessionRoster, TurnKind,
 };
 use mesh_providers::{MockDriver, ProviderRegistry};
-use serde_json::json;
-use tokio::sync::{Mutex, broadcast};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::TeamCoordinator;
 use crate::sessions::{CreateSessionParams, SessionManager};
 use crate::storage::{SqliteStore, Store};
-use crate::workspace::{GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary};
 
-/// 纯内存 Fake `GitOps`：单测零外部 `git` 子进程，精确记录 worktree 创建、合并与归档清理行为。
-#[derive(Default)]
-pub(super) struct FakeGitOps {
-    git_roots: Mutex<HashMap<PathBuf, PathBuf>>,
-    pub(super) removed: Mutex<Vec<(String, bool)>>,
-    pub(super) archive_failure: Mutex<Option<String>>,
-    pub(super) merged: Mutex<Vec<(String, Option<String>)>>,
+pub(super) type Harness = (
+    Arc<SqliteStore>,
+    Arc<SessionManager>,
+    Arc<TeamCoordinator>,
+    PathBuf,
+    PathBuf,
+);
+
+pub(super) async fn make_harness(escalation_timeout: Duration) -> Result<Harness, String> {
+    let base = std::env::temp_dir().join(format!("mesh-team-test-{}", Uuid::new_v4()));
+    let data_dir = base.join("data");
+    let work_dir = base.join("work");
+    tokio::fs::create_dir_all(&data_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(&work_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let store = Arc::new(
+        SqliteStore::open_in_memory()
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockDriver::new()));
+    let sessions = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(providers),
+        data_dir.clone(),
+    ));
+    let coord = TeamCoordinator::start_with_escalation_timeout(
+        Arc::clone(&sessions),
+        data_dir,
+        escalation_timeout,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    sessions
+        .set_extra_mcp_provider(coord.extra_mcp_provider())
+        .await;
+    sessions
+        .set_auto_approve_tool(coord.auto_approve_tool_checker())
+        .await;
+    Ok((store, sessions, coord, work_dir, base))
 }
 
-impl FakeGitOps {
-    async fn register_repo(&self, dir: &Path) {
-        self.git_roots
-            .lock()
-            .await
-            .insert(dir.to_path_buf(), dir.to_path_buf());
-    }
+pub(super) async fn set_delegated_models(
+    store: &SqliteStore,
+    sessions: &SessionManager,
+    coord: &TeamCoordinator,
+    map: BTreeMap<ProviderKind, Vec<String>>,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+    store
+        .set_meta("delegated_models", &encoded)
+        .await
+        .map_err(|e| e.to_string())?;
+    sessions
+        .publish_global(Event::HubInvalidated {
+            scope: HubScope::Settings,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    coord.refresh_delegation().await;
+    sessions.mark_all_mcp_dirty().await;
+    Ok(())
 }
 
-#[async_trait]
-impl GitOps for FakeGitOps {
-    async fn repo_root(&self, dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
-        let roots = self.git_roots.lock().await;
-        for (prefix, root) in roots.iter() {
-            if dir.starts_with(prefix) {
-                return Ok(Some(root.clone()));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn create_worktree(
-        &self,
-        repo_root: &Path,
-        worktree_dir: &Path,
-        branch: &str,
-    ) -> Result<WorktreeHandle, WorkspaceError> {
-        tokio::fs::create_dir_all(worktree_dir)
-            .await
-            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
-        Ok(WorktreeHandle {
-            repo_root: repo_root.to_path_buf(),
-            worktree_dir: worktree_dir.to_path_buf(),
-            branch: branch.to_owned(),
-            base_branch: "main".to_owned(),
+pub(super) async fn create_parent(
+    sessions: &SessionManager,
+    work_dir: &Path,
+    title: &str,
+    permission: PermissionMode,
+    roster: Option<SessionRoster>,
+) -> Result<Session, String> {
+    sessions
+        .create_session(CreateSessionParams {
+            provider: ProviderKind::Mock,
+            model: Some("mock-fast".into()),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: Some(work_dir.to_string_lossy().into_owned()),
+            title: Some(title.into()),
+            permission: Some(permission),
+            roster,
         })
-    }
-
-    async fn summarize_worktree(
-        &self,
-        _repo_root: &Path,
-        _worktree_dir: &Path,
-        branch: &str,
-    ) -> Result<WorktreeSummary, WorkspaceError> {
-        Ok(WorktreeSummary {
-            branch: branch.to_owned(),
-            base_branch: "main".to_owned(),
-            dirty_files: vec!["M src/lib.rs".into()],
-            commits_ahead: 1,
-            diff_stat: "1 file changed".into(),
-        })
-    }
-
-    async fn merge_worktree(
-        &self,
-        _repo_root: &Path,
-        worktree_dir: &Path,
-        branch: &str,
-        expected_base_branch: Option<&str>,
-        _commit_message: &str,
-    ) -> Result<String, WorkspaceError> {
-        self.merged
-            .lock()
-            .await
-            .push((branch.to_owned(), expected_base_branch.map(str::to_owned)));
-        let _ = tokio::fs::remove_dir_all(worktree_dir).await;
-        Ok(format!("merged {branch}"))
-    }
-
-    async fn remove_worktree(
-        &self,
-        _repo_root: &Path,
-        worktree_dir: &Path,
-        branch: &str,
-        delete_branch: bool,
-    ) -> Result<(), WorkspaceError> {
-        self.removed
-            .lock()
-            .await
-            .push((branch.to_owned(), delete_branch));
-        if let Some(detail) = self.archive_failure.lock().await.clone() {
-            return Err(WorkspaceError::Git(detail));
-        }
-        let _ = tokio::fs::remove_dir_all(worktree_dir).await;
-        Ok(())
-    }
-
-    async fn git_graph(
-        &self,
-        _dir: &Path,
-        _limit: u32,
-        _branch: Option<&str>,
-        _search: Option<&str>,
-    ) -> Result<crate::workspace::GitGraphData, WorkspaceError> {
-        Ok(crate::workspace::GitGraphData {
-            current_branch: Some("main".into()),
-            dirty_count: 0,
-            dirty_files: Vec::new(),
-            branches: Vec::new(),
-            commits: Vec::new(),
-        })
-    }
-
-    async fn git_diff(
-        &self,
-        _dir: &Path,
-        _path: Option<&str>,
-        _staged: bool,
-    ) -> Result<(String, bool), WorkspaceError> {
-        Ok((String::new(), false))
-    }
-
-    async fn git_commit_detail(
-        &self,
-        _dir: &Path,
-        sha: &str,
-    ) -> Result<mesh_protocol::GitCommitDetail, WorkspaceError> {
-        Err(WorkspaceError::NotFound(sha.to_owned()))
-    }
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(super) async fn wait_ev<F>(
-    rx: &mut broadcast::Receiver<mesh_protocol::EventEnvelope>,
+    rx: &mut broadcast::Receiver<EventEnvelope>,
     mut pred: F,
-) -> Result<mesh_protocol::EventEnvelope, String>
+) -> Result<EventEnvelope, String>
 where
-    F: FnMut(&mesh_protocol::EventEnvelope) -> bool,
+    F: FnMut(&EventEnvelope) -> bool,
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
@@ -176,370 +136,417 @@ where
     }
 }
 
-pub(super) type Harness = (
-    Arc<SqliteStore>,
-    Arc<SessionManager>,
-    Arc<TeamCoordinator>,
-    Arc<FakeGitOps>,
-    PathBuf,
-    PathBuf,
-);
-
-pub(super) async fn make_harness(escalation_timeout: Duration) -> Result<Harness, String> {
-    let base = std::env::temp_dir().join(format!("mesh-team-test-{}", Uuid::new_v4()));
-    let data_dir = base.join("data");
-    let repo_dir = base.join("repo");
-    tokio::fs::create_dir_all(&data_dir)
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::create_dir_all(&repo_dir)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let store = Arc::new(
-        SqliteStore::open_in_memory()
-            .await
-            .map_err(|e| e.to_string())?,
-    );
-    let mut providers = ProviderRegistry::new();
-    providers.register(Arc::new(MockDriver::new()));
-    let sessions = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
-        Arc::new(providers),
-        data_dir.clone(),
-    ));
-    let git = Arc::new(FakeGitOps::default());
-    git.register_repo(&repo_dir).await;
-    let coord = TeamCoordinator::start_with_timing(
-        Arc::clone(&sessions),
-        Arc::clone(&git) as Arc<dyn GitOps>,
-        data_dir.clone(),
-        escalation_timeout,
-        Duration::from_secs(60),
-    )
+pub(super) async fn wait_session_ev<F>(
+    rx: &mut broadcast::Receiver<EventEnvelope>,
+    sid: &str,
+    mut pred: F,
+) -> Result<EventEnvelope, String>
+where
+    F: FnMut(&Event) -> bool,
+{
+    wait_ev(rx, |e| {
+        e.session_id.as_deref() == Some(sid) && pred(&e.event)
+    })
     .await
-    .map_err(|e| e.to_string())?;
-    sessions
-        .set_extra_mcp_provider(coord.extra_mcp_provider())
-        .await;
-    sessions
-        .set_auto_approve_tool(coord.auto_approve_tool_checker())
-        .await;
-    Ok((store, sessions, coord, git, repo_dir, base))
 }
 
-pub(super) fn mock_roster(
-    count: u8,
-    perm: Option<PermissionMode>,
-    wake_mins: u32,
-) -> SessionRoster {
-    SessionRoster {
-        rows: vec![RosterRow {
-            id: "worker".into(),
-            provider: ProviderKind::Mock,
-            model: "mock-fast".into(),
-            effort: Some("medium".into()),
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            permission: perm,
-            count,
-        }],
-        silent_wake_minutes: wake_mins,
-    }
-}
-
-#[tokio::test]
-async fn warm_driver_set_roster_never_deadlocks_and_reloads_mcps() -> Result<(), String> {
-    let (store, sessions, coord, _, repo_dir, base) = make_harness(Duration::from_secs(5)).await?;
-    let mut rx = sessions.subscribe();
-    let parent = sessions
-        .create_session(CreateSessionParams {
-            provider: ProviderKind::Mock,
-            model: Some("mock-fast".into()),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            cwd: Some(repo_dir.to_string_lossy().into_owned()),
-            title: Some("热进程切换编组".into()),
-            permission: Some(PermissionMode::Ask),
-            roster: None,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // 先跑一轮让热常驻驱动处于存活空闲态，验证无编组时不挂 mesh_team。
-    sessions
-        .send_message(&parent.id, "[mcps]", Vec::new(), false)
-        .await
-        .map_err(|e| e.to_string())?;
-    let ev1 = wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(&e.event, Event::TextDelta { text } if text.contains("mcps="))
-    })
-    .await?;
-    assert!(matches!(&ev1.event, Event::TextDelta { text } if text.ends_with("mcps=")));
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(e.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
-
-    // 关键回归：热进程空闲时切换「空 → 非空」编组必须在超时内返回（原 P0-1 必死锁）且自动挂载 mesh_team。
-    let updated = tokio::time::timeout(
-        Duration::from_secs(2),
-        sessions.set_session_roster(&parent.id, mock_roster(2, None, 5)),
-    )
-    .await
-    .map_err(|_| "热进程空闲态 SetSessionRoster 发生死锁".to_string())?
-    .map_err(|e| e.to_string())?;
-    assert_eq!(updated.roster.rows.len(), 1);
-
-    // 额外保存外部 MCP 并 mark_all_mcp_dirty，下轮应同时看到外部 MCP 与内置 mesh_team。
-    store
-        .save_external_mcp(&ExternalMcpServer {
-            name: "docs".into(),
-            command: "npx".into(),
-            args: vec![],
-            env: vec![],
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    sessions.mark_all_mcp_dirty().await;
-
-    sessions
-        .send_message(&parent.id, "[mcps]", Vec::new(), false)
-        .await
-        .map_err(|e| e.to_string())?;
-    let ev2 = wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(&e.event, Event::TextDelta { text } if text.contains("mcps="))
-    })
-    .await?;
-    assert!(matches!(
-        &ev2.event,
-        Event::TextDelta { text } if text.contains("docs") && text.contains("mesh_team")
-    ));
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(e.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
-
-    // 校验伪造工具名不会绕过 Ask 审批，仅内置精确白名单工具才会免审。
-    sessions
-        .send_message(
-            &parent.id,
-            "[need_approval:evil_mesh_team_exec]",
-            Vec::new(),
-            false,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let spoof = wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(e.event, Event::ApprovalRequested { .. })
-    })
-    .await?;
-    if let Event::ApprovalRequested { request } = spoof.event {
-        sessions
-            .respond_approval(&parent.id, &request.id, ApprovalDecision::Deny)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(e.event, Event::TurnFinished { .. })
-    })
-    .await?;
-
-    sessions
-        .send_message(
-            &parent.id,
-            "[need_approval:mcp__mesh_team__mesh_team_list_roster]",
-            Vec::new(),
-            false,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(e.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
-
-    coord.shutdown();
-    let _ = tokio::fs::remove_dir_all(&base).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn concurrency_send_to_child_single_layer_and_true_archive_cascade() -> Result<(), String> {
-    let (_, sessions, coord, git, repo_dir, base) = make_harness(Duration::from_secs(5)).await?;
-    let mut rx = sessions.subscribe();
-    let parent = sessions
-        .create_session(CreateSessionParams {
-            provider: ProviderKind::Mock,
-            model: Some("mock-fast".into()),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            cwd: Some(repo_dir.to_string_lossy().into_owned()),
-            title: Some("编排测试".into()),
-            permission: Some(PermissionMode::Auto),
-            roster: Some(mock_roster(1, Some(PermissionMode::Auto), 5)),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // 1. 派发运行中的慢子会话 child1（带 worktree），并发槽位=1。
-    let r1: serde_json::Value = serde_json::from_str(
+pub(super) async fn spawn_mock_child(
+    coord: &Arc<TeamCoordinator>,
+    parent_id: &str,
+    title: &str,
+    task: &str,
+) -> Result<(String, String), String> {
+    let val: Value = serde_json::from_str(
         &coord
             .call_tool(
-                &parent.id,
+                parent_id,
                 "mesh_team_spawn_child",
-                &json!({ "row_id": "worker", "title": "子任务1", "task": "[slow] work1", "use_worktree": true }),
+                &json!({
+                    "provider": "mock",
+                    "model": "mock-fast",
+                    "title": title,
+                    "task": task
+                }),
             )
             .await?,
     )
     .map_err(|e| e.to_string())?;
-    assert_eq!(r1["status"], "started");
-    let child1 = r1["child_id"].as_str().unwrap_or("").to_owned();
-    let child1_branch = r1["worktree_branch"].as_str().unwrap_or("").to_owned();
-    assert!(!child1_branch.is_empty());
+    let cid = val["child_id"].as_str().ok_or("缺少 child_id")?.to_owned();
+    let tid = val["turn_id"].as_str().ok_or("缺少 turn_id")?.to_owned();
+    Ok((cid, tid))
+}
 
-    // 单层约束：子会话禁止调用总控工具与配置编组。
-    assert!(
-        coord
-            .call_tool(&child1, "mesh_team_list_roster", &json!({}))
-            .await
-            .is_err()
-    );
-    assert!(
-        sessions
-            .set_session_roster(&child1, mock_roster(1, None, 5))
-            .await
-            .is_err()
-    );
-
-    // 2. 向运行中子会话发 send_to_child 必须排入编组队列，不直接撕裂槽位。
-    let follow: serde_json::Value = serde_json::from_str(
-        &coord
-            .call_tool(
-                &parent.id,
-                "mesh_team_send_to_child",
-                &json!({ "child_id": child1, "message": "追问二轮" }),
-            )
-            .await?,
+pub(super) async fn count_parent_system_turns(
+    sessions: &SessionManager,
+    rx: &mut broadcast::Receiver<EventEnvelope>,
+    parent_id: &str,
+    barrier: &str,
+) -> Result<usize, String> {
+    sessions
+        .send_message(parent_id, barrier, Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_session_ev(
+        rx,
+        parent_id,
+        |ev| matches!(ev, Event::TextDelta { text } if text.contains(barrier)),
     )
-    .map_err(|e| e.to_string())?;
-    assert_eq!(follow["status"], "queued");
-
-    // 3. 打断 child1 后，排队的追问应自动接续运行并完工，同时唤醒父会话（TurnKind::System）。
-    let _ = coord
-        .call_tool(
-            &parent.id,
-            "mesh_team_stop_child",
-            &json!({ "child_id": child1, "archive": false }),
-        )
-        .await?;
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(child1.as_str())
-            && matches!(&e.event, Event::TextDelta { text } if text.contains("追问二轮"))
+    .await?;
+    wait_session_ev(rx, parent_id, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
     })
     .await?;
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(child1.as_str())
-            && matches!(e.event, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(parent.id.as_str())
-            && matches!(
-                e.event,
+    let detail = sessions
+        .get_session_detail(parent_id, None, Some(400))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(detail
+        .events
+        .iter()
+        .filter(|env| {
+            matches!(
+                env.event,
                 Event::TurnStarted {
                     kind: TurnKind::System,
                     ..
                 }
             )
-    })
-    .await?;
+        })
+        .count())
+}
 
-    // 4. 合并 child1 worktree 应核对 base_branch="main" 并清空 worktree_branch。
-    let merged: serde_json::Value = serde_json::from_str(
-        &coord
-            .call_tool(
-                &parent.id,
-                "mesh_team_worktree_merge",
-                &json!({ "child_id": child1, "commit_message": "merge c1" }),
-            )
-            .await?,
-    )
-    .map_err(|e| e.to_string())?;
-    assert_eq!(merged["status"], "merged");
-    assert_eq!(
-        git.merged.lock().await.as_slice(),
-        &[(child1_branch, Some("main".to_owned()))]
-    );
-    assert!(
-        sessions
-            .get_session(&child1)
-            .await
-            .map_err(|e| e.to_string())?
-            .worktree_branch
-            .is_none()
-    );
+#[tokio::test]
+async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Result<(), String> {
+    let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
+    let mut rx = sessions.subscribe();
 
-    // 5. 真·父会话归档级联：同时存在运行中子会话 child2（含未合并 worktree）+ 排队任务 q3。
-    let r2: serde_json::Value = serde_json::from_str(
-        &coord
-            .call_tool(
-                &parent.id,
-                "mesh_team_spawn_child",
-                &json!({ "row_id": "worker", "title": "运行中子2", "task": "[slow] active", "use_worktree": true }),
-            )
-            .await?,
-    )
-    .map_err(|e| e.to_string())?;
-    let child2 = r2["child_id"].as_str().unwrap_or("").to_owned();
-    let child2_branch = r2["worktree_branch"].as_str().unwrap_or("").to_owned();
-    let q3: serde_json::Value = serde_json::from_str(
-        &coord
-            .call_tool(
-                &parent.id,
-                "mesh_team_spawn_child",
-                &json!({ "row_id": "worker", "title": "排队子3", "task": "queued task" }),
-            )
-            .await?,
-    )
-    .map_err(|e| e.to_string())?;
-    assert_eq!(q3["status"], "queued");
-
-    sessions
-        .archive_session(&parent.id, true, git.as_ref())
+    // 即使写入旧版 enabled_models 与会话 roster，缺省未授权时仍必须全拒绝。
+    store
+        .set_meta("enabled_models", r#"{"mock":["mock-fast","mock-pro"]}"#)
         .await
         .map_err(|e| e.to_string())?;
-    wait_ev(&mut rx, |e| {
-        e.session_id.as_deref() == Some(child2.as_str())
-            && matches!(&e.event, Event::SessionUpdated { session } if session.archived)
+    let legacy_roster = SessionRoster {
+        rows: vec![RosterRow {
+            id: "legacy".into(),
+            provider: ProviderKind::Mock,
+            model: "mock-fast".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            permission: Some(PermissionMode::Auto),
+            count: 2,
+        }],
+        silent_wake_minutes: 5,
+    };
+    let parent = create_parent(
+        &sessions,
+        &work_dir,
+        "无授权主会话",
+        PermissionMode::Auto,
+        Some(legacy_roster),
+    )
+    .await?;
+
+    let checker = coord.auto_approve_tool_checker();
+    assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
+    assert!(checker(&parent, "mcp__mesh_history__mesh_history_read"));
+
+    sessions
+        .send_message(&parent.id, "[mcps]", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let initial_mcps = wait_session_ev(
+        &mut rx,
+        &parent.id,
+        |ev| matches!(ev, Event::TextDelta { text } if text.contains("mcps=")),
+    )
+    .await?;
+    wait_session_ev(&mut rx, &parent.id, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
     })
     .await?;
     assert!(
-        coord.state.lock().await.queued_tasks.is_empty(),
-        "父会话归档后排队任务必须全部取消"
+        matches!(initial_mcps.event, Event::TextDelta { ref text } if text.contains("mcps=mesh_history")),
+        "无全局授权时必须仅挂 mesh_history，实际: {:?}",
+        initial_mcps.event
     );
+
+    for tool in [
+        "mesh_team_list_models",
+        "mesh_team_list_children",
+        "mesh_team_spawn_child",
+        "mesh_team_list_roster",
+        "mesh_team_worktree_summary",
+        "mesh_team_worktree_merge",
+        "mesh_team_worktree_discard",
+    ] {
+        assert!(
+            coord.call_tool(&parent.id, tool, &json!({})).await.is_err(),
+            "未授权或已删除工具 {tool} 必须被拒"
+        );
+    }
+
+    // 仅授予 mock-fast，不授予 mock-pro。
+    set_delegated_models(
+        &store,
+        &sessions,
+        &coord,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
+    )
+    .await?;
+    assert!(checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
+    sessions
+        .send_message(&parent.id, "[mcps]", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let upgraded_mcps = wait_session_ev(
+        &mut rx,
+        &parent.id,
+        |ev| matches!(ev, Event::TextDelta { text } if text.contains("mcps=")),
+    )
+    .await?;
+    wait_session_ev(&mut rx, &parent.id, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
     assert!(
-        git.removed
-            .lock()
+        matches!(upgraded_mcps.event, Event::TextDelta { ref text } if text.contains("mcps=mesh_team")),
+        "授权后应切到 mesh_team，实际: {:?}",
+        upgraded_mcps.event
+    );
+
+    let models_json: Value = serde_json::from_str(
+        &coord
+            .call_tool(&parent.id, "mesh_team_list_models", &json!({}))
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    let models = models_json["models"].as_array().ok_or("缺少 models")?;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["model"], "mock-fast");
+
+    // 未授权的 mock-pro 与已取消旧工具必须报错。
+    assert!(
+        coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_spawn_child",
+                &json!({ "provider": "mock", "model": "mock-pro", "task": "denied" }),
+            )
             .await
-            .iter()
-            .any(|(b, del)| b == &child2_branch && !del),
-        "未合并 worktree 必须清理目录且保留分支（delete_branch = false）"
+            .is_err()
+    );
+    for removed in [
+        "mesh_team_list_roster",
+        "mesh_team_worktree_summary",
+        "mesh_team_worktree_merge",
+        "mesh_team_worktree_discard",
+    ] {
+        assert!(
+            coord
+                .call_tool(&parent.id, removed, &json!({}))
+                .await
+                .is_err(),
+            "已取消工具 {removed} 必须彻底移除"
+        );
+    }
+
+    // 派发第 1 轮成功，随后撤销全局授权：第 2 轮续派必须复核并拒绝，且 MCP 退回 mesh_history。
+    let (child_id, turn1) = spawn_mock_child(&coord, &parent.id, "子1", "round-1").await?;
+    wait_session_ev(
+        &mut rx,
+        &child_id,
+        |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &turn1),
+    )
+    .await?;
+    // 先读掉第 1 轮，防止父会话空转。
+    let read1: Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_read_child",
+                &json!({ "child_id": child_id, "turn_id": turn1 }),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(read1["handled"], true);
+
+    set_delegated_models(&store, &sessions, &coord, BTreeMap::new()).await?;
+    assert!(
+        coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_send_to_child",
+                &json!({ "child_id": child_id, "message": "round-2-after-revoke" }),
+            )
+            .await
+            .is_err(),
+        "撤销全局授权后续派必须被拒绝"
+    );
+
+    sessions
+        .send_message(&parent.id, "[mcps]", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let downgraded_mcps = wait_session_ev(
+        &mut rx,
+        &parent.id,
+        |ev| matches!(ev, Event::TextDelta { text } if text.contains("mcps=")),
+    )
+    .await?;
+    wait_session_ev(&mut rx, &parent.id, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert!(
+        matches!(downgraded_mcps.event, Event::TextDelta { ref text } if text.contains("mcps=mesh_history")),
+        "撤销授权后应退回 mesh_history，实际: {:?}",
+        downgraded_mcps.event
     );
 
     coord.shutdown();
-    let _ = tokio::fs::remove_dir_all(&base).await;
+    let _ = std::fs::remove_dir_all(base);
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_cwd_single_layer_busy_reject_and_stop_without_archive() -> Result<(), String> {
+    let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
+    set_delegated_models(
+        &store,
+        &sessions,
+        &coord,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
+    )
+    .await?;
+    let mut rx = sessions.subscribe();
+    let parent = create_parent(
+        &sessions,
+        &work_dir,
+        "边界验证父会话",
+        PermissionMode::Auto,
+        None,
+    )
+    .await?;
+    let custom_dir = base.join("custom-child-dir");
+    tokio::fs::create_dir_all(&custom_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 指向 Hub 内部 data_dir 的 cwd 必须被拒绝。
+    assert!(
+        coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_spawn_child",
+                &json!({
+                    "provider": "mock",
+                    "model": "mock-fast",
+                    "task": "illegal-cwd",
+                    "cwd": base.join("data").to_string_lossy()
+                }),
+            )
+            .await
+            .is_err()
+    );
+
+    // 合法自定义 cwd 生效，且子会话运行中禁止排队续派、禁止再开孙会话。
+    let spawned: Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_spawn_child",
+                &json!({
+                    "provider": "mock",
+                    "model": "mock-fast",
+                    "title": "慢子任务",
+                    "task": "[slow] long-task",
+                    "cwd": custom_dir.to_string_lossy()
+                }),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    let child_id = spawned["child_id"]
+        .as_str()
+        .ok_or("缺少 child_id")?
+        .to_owned();
+    assert_eq!(
+        spawned["cwd"].as_str(),
+        Some(custom_dir.to_string_lossy().as_ref())
+    );
+    wait_session_ev(&mut rx, &child_id, |ev| {
+        matches!(ev, Event::TextDelta { .. })
+    })
+    .await?;
+
+    // 单层限制：子会话不可挂载 MCP、不可免审、不可调用总控工具。
+    let child_snap = sessions
+        .get_session(&child_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(coord.mcp_for_session(&child_snap).is_empty());
+    let checker = coord.auto_approve_tool_checker();
+    assert!(!checker(
+        &child_snap,
+        "mcp__mesh_team__mesh_team_spawn_child"
+    ));
+    assert!(
+        coord
+            .call_tool(&child_id, "mesh_team_list_models", &json!({}))
+            .await
+            .is_err()
+    );
+
+    // 忙时续派必须明确拒绝，绝不排队。
+    let busy_err = coord
+        .call_tool(
+            &parent.id,
+            "mesh_team_send_to_child",
+            &json!({ "child_id": child_id, "message": "should-reject-busy" }),
+        )
+        .await
+        .err()
+        .ok_or("子会话忙时续派必须报错")?;
+    assert!(
+        busy_err.contains("忙"),
+        "报错应明确提示子会话忙: {busy_err}"
+    );
+
+    // 停止子会话不归档，且打断回执不触发父会话自动继续。
+    let stopped: Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_stop_child",
+                &json!({ "child_id": child_id }),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(stopped["status"], "interrupt_requested");
+    wait_session_ev(&mut rx, &child_id, |ev| {
+        matches!(
+            ev,
+            Event::TurnFinished {
+                interrupted: true,
+                ..
+            }
+        )
+    })
+    .await?;
+    let after_stop = sessions
+        .get_session(&child_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(!after_stop.archived, "mesh_team_stop_child 不得归档子会话");
+    let sys_turns =
+        count_parent_system_turns(&sessions, &mut rx, &parent.id, "stop-barrier").await?;
+    assert_eq!(sys_turns, 0, "子会话被打断后不得触发父会话续跑");
+
+    coord.shutdown();
+    let _ = std::fs::remove_dir_all(base);
     Ok(())
 }

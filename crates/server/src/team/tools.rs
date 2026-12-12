@@ -1,17 +1,17 @@
 //! 内置总控 MCP 工具业务执行分派（Schema 与白名单见 `schema.rs`）。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use mesh_protocol::{ApprovalDecision, DecisionActor, Event, Session, SessionStatus};
+use mesh_protocol::{CollabTurnStatus, DecisionActor, ModelInfo, ProviderKind, Session};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use crate::sessions::{CreateChildParams, SessionError};
 use crate::team::TeamCoordinator;
-use crate::team::scheduler::{send_or_queue_followup, spawn_or_queue_child};
 
-const READ_CHILD_TEXT_GUARD: usize = 16_000;
+const DEFAULT_TITLE_CHARS: usize = 24;
 
-/// 统一执行单个总控 MCP 工具调用，严格校验父子归属关系与单层边界。
+/// 统一执行单个总控 MCP 工具调用，严格校验父子归属关系、单层边界与全局派工授权。
 pub(super) async fn call_tool(
     coord: &Arc<TeamCoordinator>,
     parent_id: &str,
@@ -24,7 +24,7 @@ pub(super) async fn call_tool(
         .await
         .map_err(|err| format!("父会话不存在: {err}"))?;
     if parent.archived {
-        return Err("父会话已归档，禁止调度子会话".into());
+        return Err("父会话已归档，禁止调用内置工具".into());
     }
     if parent.parent_id.is_some() {
         return Err("子会话不能再调用总控 MCP 拉起孙会话".into());
@@ -39,104 +39,125 @@ pub(super) async fn call_tool(
             .map_err(|e| e.to_string())?;
         return serde_json::to_string(&page).map_err(|e| e.to_string());
     }
-    if parent.roster.is_empty() {
-        return Err("未配置子会话，禁止调度".into());
-    }
     let result = match tool {
-        "mesh_team_list_roster" => handle_list_roster(coord, &parent).await?,
+        "mesh_team_list_models" => handle_list_models(coord).await?,
         "mesh_team_list_children" => handle_list_children(coord, &parent).await?,
         "mesh_team_spawn_child" => handle_spawn_child(coord, &parent, args).await?,
         "mesh_team_send_to_child" => handle_send_to_child(coord, &parent, args).await?,
         "mesh_team_read_child" => handle_read_child(coord, &parent, args).await?,
         "mesh_team_stop_child" => handle_stop_child(coord, &parent, args).await?,
-        "mesh_team_worktree_summary" => handle_worktree_summary(coord, &parent, args).await?,
-        "mesh_team_worktree_merge" => handle_worktree_merge(coord, &parent, args).await?,
-        "mesh_team_worktree_discard" => handle_worktree_discard(coord, &parent, args).await?,
         "mesh_team_decide_request" => handle_decide_request(coord, &parent, args).await?,
         other => return Err(format!("未知总控工具: {other}")),
     };
     serde_json::to_string_pretty(&result).map_err(|err| err.to_string())
 }
 
-async fn handle_list_roster(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-) -> Result<Value, String> {
-    let state = coord.state.lock().await;
-    let rows: Vec<Value> = parent
-        .roster
-        .rows
-        .iter()
-        .map(|row| {
-            json!({
-                "row_id": row.id,
-                "provider": row.provider,
-                "model": row.model,
-                "effort": row.effort,
-                "fast": row.fast,
-                "thinking": row.thinking,
-                "permission": row.permission.unwrap_or(parent.permission),
-                "count": row.count,
-                "running": state.running_count(&parent.id, &row.id),
-                "queued": state.queued_count(&parent.id, &row.id),
-            })
-        })
-        .collect();
-    Ok(json!({
-        "parent_id": parent.id,
-        "silent_wake_minutes": parent.roster.silent_wake_minutes,
-        "rows": rows,
-    }))
+async fn handle_list_models(coord: &Arc<TeamCoordinator>) -> Result<Value, String> {
+    let allowed = coord
+        .sessions
+        .delegated_models()
+        .await
+        .map_err(|err| err.to_string())?;
+    coord.sync_delegation_flag(!allowed.is_empty());
+    if allowed.is_empty() {
+        return Err("未开启全局协作派工授权，禁止调度子会话".into());
+    }
+    let mut models = Vec::new();
+    for (provider, list) in allowed {
+        for info in list {
+            models.push(json!({
+                "provider": provider,
+                "model": info.id,
+                "label": info.label,
+                "efforts": info.efforts,
+                "default_effort": info.default_effort,
+                "supports_fast": info.supports_fast,
+                "supports_thinking": info.supports_thinking,
+                "default_thinking": info.default_thinking,
+                "context_tiers": info.context_tiers,
+                "default_context_tier": info.default_context_tier,
+            }));
+        }
+    }
+    Ok(json!({ "models": models }))
 }
 
 async fn handle_list_children(
     coord: &Arc<TeamCoordinator>,
     parent: &Session,
 ) -> Result<Value, String> {
-    let sessions = coord
+    let allowed = coord
         .sessions
-        .list_sessions(false, None)
+        .delegated_models()
         .await
         .map_err(|err| err.to_string())?;
-    let state = coord.state.lock().await;
-    let children: Vec<Value> = sessions
+    coord.sync_delegation_flag(!allowed.is_empty());
+    let children = coord
+        .sessions
+        .list_collab_children(&parent.id)
+        .await
+        .map_err(|err| err.to_string())?;
+    if allowed.is_empty() && children.is_empty() {
+        return Err("未开启全局协作派工授权，禁止调度子会话".into());
+    }
+    let pending_map = coord.pending_questions.lock().await;
+    let items: Vec<Value> = children
         .into_iter()
-        .filter(|s| s.parent_id.as_deref() == Some(parent.id.as_str()))
-        .map(|s| {
-            let pending: Vec<Value> = state
-                .pending_escalations
+        .map(|child| {
+            let pending_questions: Vec<Value> = if child.detached {
+                Vec::new()
+            } else {
+                pending_map
+                    .iter()
+                    .filter(|(_, item)| {
+                        item.parent_id == parent.id && item.child_id == child.child_id
+                    })
+                    .map(|(req_id, item)| {
+                        json!({
+                            "request_id": req_id,
+                            "prompt": item.prompt,
+                        })
+                    })
+                    .collect()
+            };
+            let unhandled_count = child
+                .turns
                 .iter()
-                .filter(|(_, item)| item.child_id == s.id)
-                .map(|(req_id, item)| {
+                .filter(|t| {
+                    t.handled_at.is_none()
+                        && matches!(t.status, CollabTurnStatus::Done | CollabTurnStatus::Error)
+                })
+                .count();
+            let turns: Vec<Value> = child
+                .turns
+                .into_iter()
+                .map(|t| {
                     json!({
-                        "request_id": req_id,
-                        "kind": item.kind,
-                        "summary": item.summary,
+                        "turn_id": t.turn_id,
+                        "round": t.round,
+                        "status": t.status,
+                        "handled": t.handled_at.is_some(),
+                        "error": t.error,
+                        "created_at": t.created_at,
+                        "finished_at": t.finished_at,
                     })
                 })
                 .collect();
             json!({
-                "child_id": s.id,
-                "title": s.title,
-                "row_id": s.roster_row_id,
-                "provider": s.provider,
-                "model": s.model,
-                "status": s.status,
-                "permission": s.permission,
-                "worktree_branch": s.worktree_branch,
-                "cwd": s.cwd,
-                "pending_for_parent": pending,
-                "updated_at": s.updated_at,
+                "child_id": child.child_id,
+                "title": child.title,
+                "provider": child.provider,
+                "model": child.model,
+                "status": child.status,
+                "detached": child.detached,
+                "archived": child.archived,
+                "unhandled_count": unhandled_count,
+                "turns": turns,
+                "pending_questions": pending_questions,
             })
         })
         .collect();
-    let queued: Vec<Value> = state
-        .queued_tasks
-        .iter()
-        .filter(|t| t.parent_id == parent.id)
-        .map(|t| json!({ "queue_id": t.queue_id, "row_id": t.row_id }))
-        .collect();
-    Ok(json!({ "children": children, "queued_tasks": queued }))
+    Ok(json!({ "children": items }))
 }
 
 async fn handle_spawn_child(
@@ -144,25 +165,94 @@ async fn handle_spawn_child(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let row_id = required_str(args, "row_id")?;
+    let provider_str = required_str(args, "provider")?;
+    let provider: ProviderKind =
+        serde_json::from_value(Value::String(provider_str.to_ascii_lowercase()))
+            .map_err(|_| format!("不支持的厂商标识: {provider_str}"))?;
+    let model = required_str(args, "model")?;
     let task = required_str(args, "task")?;
-    let title = args
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let use_worktree = args
-        .get("use_worktree")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let row = parent
-        .roster
-        .rows
-        .iter()
-        .find(|r| r.id == row_id)
+
+    let allowed = coord
+        .sessions
+        .delegated_models()
+        .await
+        .map_err(|err| err.to_string())?;
+    coord.sync_delegation_flag(!allowed.is_empty());
+    let model_info = allowed
+        .get(&provider)
+        .and_then(|list| list.iter().find(|m| m.id == model))
         .cloned()
-        .ok_or_else(|| format!("编组行不存在: {row_id}"))?;
-    spawn_or_queue_child(coord, parent, &row, title, task.to_owned(), use_worktree).await
+        .ok_or_else(|| {
+            format!(
+                "模型 {}:{} 未获全局派工授权或当前不可用",
+                provider.as_str(),
+                model
+            )
+        })?;
+
+    let cwd = match optional_str(args, "cwd") {
+        Some(dir) => {
+            coord
+                .sessions
+                .validate_project_dir(dir)
+                .await
+                .map_err(|err| err.to_string())?;
+            Some(dir.to_owned())
+        }
+        None => parent.cwd.clone(),
+    };
+
+    let (effort, fast, thinking, context_tier) = normalize_spawn_options(
+        &model_info,
+        optional_str(args, "effort").map(str::to_owned),
+        args.get("fast").and_then(Value::as_bool).unwrap_or(false),
+        args.get("thinking")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        optional_str(args, "context_tier").map(str::to_owned),
+    );
+    let title = optional_str(args, "title")
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_child_title(task));
+
+    let child_id = Uuid::new_v4().to_string();
+    let child = coord
+        .sessions
+        .create_child_session(CreateChildParams {
+            id: child_id,
+            parent_id: parent.id.clone(),
+            roster_row_id: String::new(),
+            title,
+            provider,
+            model: model_info.id,
+            effort,
+            fast,
+            thinking,
+            context_tier,
+            cwd,
+            worktree_branch: None,
+            worktree_base_branch: None,
+            permission: parent.permission,
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let turn = coord
+        .sessions
+        .dispatch_collab_turn(&parent.id, &child.id, Uuid::new_v4(), task)
+        .await
+        .map_err(map_dispatch_error)?;
+
+    Ok(json!({
+        "status": "dispatched",
+        "child_id": child.id,
+        "turn_id": turn.turn_id,
+        "round": turn.round,
+        "title": child.title,
+        "provider": child.provider,
+        "model": child.model,
+        "cwd": child.cwd,
+    }))
 }
 
 async fn handle_send_to_child(
@@ -172,23 +262,17 @@ async fn handle_send_to_child(
 ) -> Result<Value, String> {
     let child_id = required_str(args, "child_id")?;
     let message = required_str(args, "message")?;
-    let child = load_owned_child(coord, parent, child_id).await?;
-    if child.archived {
-        return Err("子会话已归档，无法续聊".into());
-    }
-    if parent.permission != mesh_protocol::PermissionMode::Auto
-        && child.permission == mesh_protocol::PermissionMode::Auto
-    {
-        return Err("Ask 模式父会话无权向 Auto 模式子会话派发指令".into());
-    }
-    let row = child
-        .roster_row_id
-        .as_deref()
-        .and_then(|rid| parent.roster.rows.iter().find(|r| r.id == rid))
-        .or_else(|| parent.roster.rows.first())
-        .cloned()
-        .ok_or_else(|| "当前父会话未配置任何编组行".to_string())?;
-    send_or_queue_followup(coord, parent, &child, &row, message.to_owned()).await
+    let turn = coord
+        .sessions
+        .dispatch_collab_turn(&parent.id, child_id, Uuid::new_v4(), message)
+        .await
+        .map_err(map_dispatch_error)?;
+    Ok(json!({
+        "status": "dispatched",
+        "child_id": turn.child_id,
+        "turn_id": turn.turn_id,
+        "round": turn.round,
+    }))
 }
 
 async fn handle_read_child(
@@ -196,73 +280,57 @@ async fn handle_read_child(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let child = load_owned_child(coord, parent, required_str(args, "child_id")?).await?;
-    let detail = coord
+    let child_id = required_str(args, "child_id")?;
+    let turn_id = optional_str(args, "turn_id");
+    let max_chars = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let output = coord
         .sessions
-        .get_session_detail(&child.id, None, Some(200))
+        .read_collab_turn(&parent.id, child_id, turn_id, max_chars)
         .await
         .map_err(|err| err.to_string())?;
 
-    let mut latest_text = String::new();
-    let mut last_error: Option<String> = None;
-    for env in &detail.events {
-        match &env.event {
-            Event::TurnStarted { .. } => {
-                latest_text.clear();
-                last_error = None;
-            }
-            Event::TextDelta { text } => latest_text.push_str(text),
-            Event::TurnFinished {
-                error: Some(err), ..
-            } => {
-                last_error = Some(err.detail.clone());
-            }
-            _ => {}
-        }
-    }
-    if latest_text.chars().count() > READ_CHILD_TEXT_GUARD {
-        let tail: String = latest_text
-            .chars()
-            .rev()
-            .take(READ_CHILD_TEXT_GUARD)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        latest_text = format!("…(前文已省略)\n{tail}");
-    }
-    let archive_after = args
-        .get("archive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let can_archive = archive_after
-        && !detail.session.archived
-        && !matches!(
-            detail.session.status,
-            SessionStatus::Running | SessionStatus::WaitingApproval
-        )
-        && detail.pending_approvals.is_empty()
-        && detail.pending_questions.is_empty();
-    let archive_error = if can_archive {
+    let mut handled = output.turn.handled_at.is_some();
+    if !handled && output.turn.status != CollabTurnStatus::Running {
         coord
             .sessions
-            .archive_managed_child(&detail.session, coord.git.as_ref())
+            .mark_collab_turns_handled(&parent.id, std::slice::from_ref(&output.turn.turn_id))
             .await
-            .err()
+            .map_err(|err| err.to_string())?;
+        handled = true;
+    }
+
+    let pending_questions: Vec<Value> = if output.detached {
+        Vec::new()
     } else {
-        None
+        coord
+            .pending_questions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, item)| item.parent_id == parent.id && item.child_id == child_id)
+            .map(|(req_id, item)| {
+                json!({
+                    "request_id": req_id,
+                    "prompt": item.prompt,
+                })
+            })
+            .collect()
     };
+
     Ok(json!({
-        "child_id": detail.session.id,
-        "title": detail.session.title,
-        "status": detail.session.status,
-        "archived": detail.session.archived || (can_archive && archive_error.is_none()),
-        "archive_error": archive_error,
-        "worktree_branch": detail.session.worktree_branch,
-        "latest_output": latest_text,
-        "last_error": last_error,
-        "pending_approvals": detail.pending_approvals,
-        "pending_questions": detail.pending_questions,
+        "child_id": output.turn.child_id,
+        "turn_id": output.turn.turn_id,
+        "round": output.turn.round,
+        "status": output.turn.status,
+        "detached": output.detached,
+        "handled": handled,
+        "text": output.text,
+        "truncated": output.truncated,
+        "error": output.error,
+        "pending_questions": pending_questions,
     }))
 }
 
@@ -272,115 +340,18 @@ async fn handle_stop_child(
     args: &Value,
 ) -> Result<Value, String> {
     let child = load_owned_child(coord, parent, required_str(args, "child_id")?).await?;
-    let archive = args
-        .get("archive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if archive {
-        coord
-            .sessions
-            .archive_managed_child(&child, coord.git.as_ref())
-            .await?;
-        return Ok(json!({ "status": "archived", "child_id": child.id }));
+    if child.archived {
+        return Err("子会话已归档，无法停止".into());
     }
-    let _ = coord.sessions.interrupt_session(&child.id).await;
-    Ok(json!({ "status": "interrupt_requested", "child_id": child.id }))
-}
-
-async fn handle_worktree_summary(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-    args: &Value,
-) -> Result<Value, String> {
-    let (child, root, branch, wt_dir) = resolve_child_worktree(coord, parent, args).await?;
-    let summary = coord
-        .git
-        .summarize_worktree(&root, &wt_dir, &branch)
-        .await
-        .map_err(|err| err.to_string())?;
-    Ok(json!({
-        "child_id": child.id,
-        "branch": summary.branch,
-        "base_branch": summary.base_branch,
-        "commits_ahead": summary.commits_ahead,
-        "dirty_files": summary.dirty_files,
-        "diff_stat": summary.diff_stat,
-    }))
-}
-
-async fn handle_worktree_merge(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-    args: &Value,
-) -> Result<Value, String> {
-    if parent.permission != mesh_protocol::PermissionMode::Auto {
-        return Err(
-            "Ask 模式父会话无权自动合并工作区分支，请由管理员在 Auto 模式或手动确认执行".into(),
-        );
-    }
-    let (child, root, branch, wt_dir) = resolve_child_worktree(coord, parent, args).await?;
-    if matches!(
-        child.status,
-        SessionStatus::Running | SessionStatus::WaitingApproval
-    ) {
-        return Err("子会话仍在运行或等待审批，请等待完成后再合并 worktree".into());
-    }
-    let msg = args
-        .get("commit_message")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    // 合并删除目录前先停掉子会话热进程，释放目录句柄并防止续聊在已删目录中执行。
-    let _ = coord.sessions.force_stop_session(&child.id).await;
-    let summary = coord
-        .git
-        .merge_worktree(
-            &root,
-            &wt_dir,
-            &branch,
-            child.worktree_base_branch.as_deref(),
-            &msg,
-        )
-        .await
-        .map_err(|err| err.to_string())?;
-    let _ = coord
-        .sessions
-        .clear_worktree_branch(&child.id, parent.cwd.clone())
-        .await;
-    Ok(json!({
-        "status": "merged",
-        "child_id": child.id,
-        "branch": branch,
-        "summary": summary
-    }))
-}
-
-async fn handle_worktree_discard(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-    args: &Value,
-) -> Result<Value, String> {
-    if parent.permission != mesh_protocol::PermissionMode::Auto {
-        return Err("Ask 模式父会话无权自动丢弃工作区分支，请由管理员确认执行".into());
-    }
-    let (child, root, branch, wt_dir) = resolve_child_worktree(coord, parent, args).await?;
-    if matches!(
-        child.status,
-        SessionStatus::Running | SessionStatus::WaitingApproval
-    ) {
-        return Err("子会话仍在运行或等待审批，请先停止该子会话后再丢弃 worktree".into());
-    }
-    let _ = coord.sessions.force_stop_session(&child.id).await;
     coord
-        .git
-        .remove_worktree(&root, &wt_dir, &branch, true)
+        .sessions
+        .interrupt_session(&child.id)
         .await
         .map_err(|err| err.to_string())?;
-    let _ = coord
-        .sessions
-        .clear_worktree_branch(&child.id, parent.cwd.clone())
-        .await;
-    Ok(json!({ "status": "discarded", "child_id": child.id, "branch": branch }))
+    Ok(json!({
+        "status": "interrupt_requested",
+        "child_id": child.id,
+    }))
 }
 
 async fn handle_decide_request(
@@ -389,42 +360,13 @@ async fn handle_decide_request(
     args: &Value,
 ) -> Result<Value, String> {
     let child = load_owned_child(coord, parent, required_str(args, "child_id")?).await?;
+    if child.archived {
+        return Err("子会话已归档，无法处理提问".into());
+    }
     let request_id = required_str(args, "request_id")?.to_owned();
     let action = required_str(args, "action")?;
-    // 严格在校验与执行成功后再移除超时升级记录，避免一次参数错误杀掉 90 秒保底升级定时器。
+    // 严格在校验与执行成功后再移除超时升级记录，避免错误调用提前撤销自动上报定时器。
     let reply = match action {
-        "allow" => {
-            if parent.permission != mesh_protocol::PermissionMode::Auto {
-                return Err(
-                    "Ask 模式父会话无权批准子会话工具执行，请使用 action=\"escalate\" 上报给管理员"
-                        .into(),
-                );
-            }
-            coord
-                .sessions
-                .respond_approval_as(
-                    &child.id,
-                    &request_id,
-                    ApprovalDecision::Allow,
-                    DecisionActor::ParentSession,
-                )
-                .await
-                .map_err(|err| err.to_string())?;
-            json!({ "status": "allowed", "request_id": request_id })
-        }
-        "deny" => {
-            coord
-                .sessions
-                .respond_approval_as(
-                    &child.id,
-                    &request_id,
-                    ApprovalDecision::Deny,
-                    DecisionActor::ParentSession,
-                )
-                .await
-                .map_err(|err| err.to_string())?;
-            json!({ "status": "denied", "request_id": request_id })
-        }
         "answer" => {
             let answer = required_str(args, "answer")?;
             coord
@@ -442,14 +384,19 @@ async fn handle_decide_request(
                 .map_err(|err| err.to_string())?;
             json!({ "status": "escalated", "request_id": request_id, "changed": escalated })
         }
-        other => return Err(format!("不支持的 action: {other}")),
+        "allow" | "deny" => {
+            return Err(
+                "父会话无权审批子会话工具权限，仅可回答普通提问（answer）或上报给人（escalate）"
+                    .into(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "不支持的 action: {other}，仅支持 answer 或 escalate"
+            ));
+        }
     };
-    coord
-        .state
-        .lock()
-        .await
-        .pending_escalations
-        .remove(&request_id);
+    coord.pending_questions.lock().await.remove(&request_id);
     Ok(reply)
 }
 
@@ -469,40 +416,72 @@ async fn load_owned_child(
     Ok(child)
 }
 
-async fn parent_repo_root(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-) -> Result<Option<PathBuf>, String> {
-    let Some(dir) = parent.cwd.as_deref() else {
-        return Ok(None);
-    };
-    coord
-        .git
-        .repo_root(&PathBuf::from(dir))
-        .await
-        .map_err(|err| err.to_string())
+fn map_dispatch_error(err: SessionError) -> String {
+    match err {
+        SessionError::Busy => {
+            "子会话当前正忙，无法并发派发新轮次，请等待其完成或停止后再派发".into()
+        }
+        other => other.to_string(),
+    }
 }
 
-async fn resolve_child_worktree(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-    args: &Value,
-) -> Result<(Session, PathBuf, String, PathBuf), String> {
-    let child = load_owned_child(coord, parent, required_str(args, "child_id")?).await?;
-    let Some(branch) = child.worktree_branch.clone() else {
-        return Err("该子会话未启用隔离 Git worktree".into());
+fn normalize_spawn_options(
+    info: &ModelInfo,
+    effort: Option<String>,
+    fast: bool,
+    thinking: bool,
+    context_tier: Option<String>,
+) -> (Option<String>, bool, bool, Option<String>) {
+    let norm_effort = if info.efforts.is_empty() {
+        None
+    } else if let Some(eff) = effort.filter(|e| info.efforts.iter().any(|x| x == e)) {
+        Some(eff)
+    } else {
+        info.default_effort.clone()
     };
-    let Some(root) = parent_repo_root(coord, parent).await? else {
-        return Err("父会话目录不是有效的 Git 仓库".into());
+    let norm_fast = if info.supports_fast { fast } else { false };
+    let norm_thinking = if info.supports_thinking {
+        thinking
+    } else {
+        false
     };
-    let wt_dir = coord.sessions.child_worktree_dir(&child.id);
-    Ok((child, root, branch, wt_dir))
+    let norm_tier = if info.context_tiers.is_empty() {
+        None
+    } else if let Some(tier) = context_tier
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| info.context_tiers.iter().any(|x| x.eq_ignore_ascii_case(t)))
+    {
+        Some(tier)
+    } else {
+        info.default_context_tier.clone()
+    };
+    (norm_effort, norm_fast, norm_thinking, norm_tier)
+}
+
+fn default_child_title(task: &str) -> String {
+    let single_line: String = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in single_line.chars().enumerate() {
+        if idx >= DEFAULT_TITLE_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "协作任务".into()
+    } else {
+        out
+    }
 }
 
 fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    optional_str(args, key).ok_or_else(|| format!("缺少必填字符串参数: {key}"))
+}
+
+fn optional_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("缺少必填字符串参数: {key}"))
 }

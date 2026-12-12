@@ -2,9 +2,7 @@
 #![cfg(unix)]
 use crate::common::*;
 use mesh_connector::HubConnector;
-use mesh_protocol::{
-    ApprovalDecision, Command, Event, PermissionMode, ProviderKind, Reply, RosterRow, SessionRoster,
-};
+use mesh_protocol::{ApprovalDecision, Command, Event, PermissionMode, ProviderKind, Reply};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -23,21 +21,27 @@ line.createInterface({input:process.stdin}).on('line',s=>{
   if(method!=='turn/start') return ok({});
   const threadId='test-thread', turnId='turn-'+ ++count;
   ok({turn:{id:turnId}});
-  const cfg=process.argv.find(a=>a.startsWith('mcp_servers.mesh_team.args='));
+  const cfg=process.argv.find(a=>a.startsWith('mcp_servers.mesh_history.args='));
+  if(!cfg || process.argv.some(a=>a.startsWith('mcp_servers.mesh_team.args='))) process.exit(43);
   const args=JSON.parse(cfg.slice(cfg.indexOf('=')+1));
+  if(!args.includes('--history-only')) process.exit(44);
   const [host,port]=args[args.indexOf('--addr')+1].split(':');
   if(host!=='127.0.0.1') process.exit(42);
   const token=require('node:fs').readFileSync(args[args.indexOf('--token-file')+1],'utf8').trim();
-  const call=arg=>new Promise(resolve=>{
-    const sock=require('node:net').connect(Number(port),host,()=>sock.write(JSON.stringify({token,tool:'mesh_history_read',arguments:arg})+'\n'));
+  const callTool=(tool,arg)=>new Promise(resolve=>{
+    const sock=require('node:net').connect(Number(port),host,()=>sock.write(JSON.stringify({token,tool,arguments:arg})+'\n'));
     line.createInterface({input:sock}).once('line',s=>{ sock.destroy(); resolve(JSON.parse(s)); });
   });
+  const call=arg=>callTool('mesh_history_read',arg);
   const text=params.input[0].text;
   (async()=>{
     let delta='拒绝';
     if(text.startsWith('{')){
       const cmd=JSON.parse(text);
-      if(cmd.call){
+      if(cmd.teamTool){
+        const r=await callTool(cmd.teamTool,cmd.args||{});
+        delta=r.ok?'OK':'拒绝';
+      } else if(cmd.call){
         const r=await call(cmd.call);
         delta=r.ok?'OK':'拒绝';
       } else if(cmd.firstPage){
@@ -89,20 +93,7 @@ async fn create_codex_receiver(
                 cwd: Some(cwd.display().to_string()),
                 title: None,
                 permission: Some(PermissionMode::Auto),
-                roster: Some(SessionRoster {
-                    rows: vec![RosterRow {
-                        id: "worker".into(),
-                        provider: ProviderKind::Mock,
-                        model: "mock-fast".into(),
-                        effort: None,
-                        fast: false,
-                        thinking: false,
-                        context_tier: None,
-                        permission: None,
-                        count: 1,
-                    }],
-                    silent_wake_minutes: 0,
-                }),
+                roster: None,
                 idempotency_key: None,
             },
         )
@@ -196,6 +187,12 @@ async fn link_selects_one_read_only_source_even_in_auto_mode()
             .iter()
             .any(|e| matches!(e.event, Event::ApprovalRequested { .. }))
     );
+    // 未开全局派工授权时，同一主会话令牌绝不能越权调用协作派工工具。
+    let escalate_prompt = r#"{"teamTool":"mesh_team_spawn_child","args":{"provider":"mock","model":"mock-fast","task":"illegal"}}"#;
+    send_text(&pool, "hub", &receiver, escalate_prompt, false).await?;
+    let esc_events = collect_own_turn(&mut rx, &receiver, escalate_prompt, EVENT_TIMEOUT).await?;
+    ensure_finished_ok(&esc_events, &receiver)?;
+    assert_eq!(joined_text(&esc_events), "拒绝");
     pool.disconnect("hub").await?;
     Ok(())
 }
