@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 use super::engine::{Engine, map_store, now_ms};
@@ -66,6 +66,79 @@ fn active(state: &LiveState) -> bool {
         && state.turn_id.is_some()
         && state.turn_input_seq.is_some()
         && !state.hold_queue
+}
+
+/// 仅在会话仍处于未归档的待审批态、且除本卡片外无其他阻塞审批或提问时恢复运行态。
+fn should_restore_running(state: &LiveState, id: &str) -> bool {
+    state.session.status == SessionStatus::WaitingApproval
+        && !state.session.archived
+        && state.pending.iter().all(|r| r.id == id)
+        && state.pending_questions.iter().all(|q| q.deferred)
+}
+
+/// 若调用方中途取消或丢弃等待中的查阅 Future，异步回收残留卡片，避免锁死同轮后续申请。
+struct PendingHistoryGuard {
+    engine: Engine,
+    live: Arc<LiveSession>,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for PendingHistoryGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        let live = Arc::clone(&self.live);
+        let id = std::mem::take(&mut self.id);
+        handle.spawn(async move {
+            let _action = live.action.lock().await;
+            let _ = resolve_locked(&engine, &live, &id, None).await;
+        });
+    }
+}
+
+/// 在调用方已持有 `live.action` 与 `live.inner` 下，原子落盘审批终态并清理待处理记录。
+async fn finish_pending_locked(
+    engine: &Engine,
+    state: &mut LiveState,
+    id: &str,
+    source: Option<&str>,
+    notify_waiter: bool,
+) -> Result<u64, SessionError> {
+    let mut session = state.session.clone();
+    if should_restore_running(state, id) {
+        session.status = SessionStatus::Running;
+    }
+    session.updated_at = now_ms();
+    let seq = publish_decision(
+        engine,
+        &session,
+        Event::ApprovalResolved {
+            approval_id: id.to_string(),
+            history_source_id: source.map(str::to_owned),
+            decision: if source.is_some() {
+                ApprovalDecision::Allow
+            } else {
+                ApprovalDecision::Deny
+            },
+            resolved_by: DecisionActor::Human,
+        },
+    )
+    .await?;
+    state.session = session;
+    state.pending.retain(|r| r.id != id);
+    state.flush_wait_if_clear();
+    if let Some(waiter) = state.history.take()
+        && notify_waiter
+    {
+        let _ = waiter.reply.send(source.map(|_| seq));
+    }
+    Ok(seq)
 }
 
 /// 与会话切换一样，把状态和审批事件在一个事务内提交，然后按同一顺序广播。
@@ -161,8 +234,13 @@ impl SessionManager {
             if !active(&state) || state.turn_id.as_deref() != turn {
                 return Err(SessionError::Idle);
             }
-            if state.history.is_some() {
-                return Err(SessionError::Busy);
+            if let Some(existing) = state.history.as_ref() {
+                if existing.reply.is_closed() || Instant::now() >= existing.deadline {
+                    let stale_id = existing.id.clone();
+                    finish_pending_locked(&self.engine, &mut state, &stale_id, None, false).await?;
+                } else {
+                    return Err(SessionError::Busy);
+                }
             }
             let request = ApprovalRequest {
                 id: id.clone(),
@@ -194,16 +272,36 @@ impl SessionManager {
                 reply,
             });
         }
+        let mut guard = PendingHistoryGuard {
+            engine: self.engine.clone(),
+            live: Arc::clone(live),
+            id: id.clone(),
+            armed: true,
+        };
         // 不持有 action 锁等待真人；停止、驱动断开和归档均可立即取消。
-        match timeout_at(deadline, rx).await {
-            Ok(Ok(Some(seq))) => Ok(format!("{seq}:{id}")),
-            Ok(Ok(None)) => Err(invalid("未获得查阅授权")),
-            Ok(Err(_)) => Err(invalid("查阅请求已失效")),
-            Err(_) => {
+        // 到期分支先获 action 锁再读 rx，避免已落盘的授权回执与超时判定发生竞态。
+        let mut rx = rx;
+        let outcome = tokio::select! {
+            biased;
+            res = &mut rx => Some(res.map_err(|_| ())),
+            _ = sleep_until(deadline) => {
                 let _action = live.action.lock().await;
-                let _ = resolve_locked(&self.engine, live, &id, None).await;
-                Err(invalid("查阅申请已超时，未共享历史"))
+                match rx.try_recv() {
+                    Ok(decision) => Some(Ok(decision)),
+                    Err(oneshot::error::TryRecvError::Closed) => Some(Err(())),
+                    Err(oneshot::error::TryRecvError::Empty) => {
+                        let _ = resolve_locked(&self.engine, live, &id, None).await;
+                        None
+                    }
+                }
             }
+        };
+        guard.armed = false;
+        match outcome {
+            Some(Ok(Some(seq))) => Ok(format!("{seq}:{id}")),
+            Some(Ok(None)) => Err(invalid("未获得查阅授权")),
+            Some(Err(_)) => Err(invalid("查阅请求已失效")),
+            None => Err(invalid("查阅申请已超时，未共享历史")),
         }
     }
 
@@ -219,7 +317,7 @@ impl SessionManager {
         }
         let live = self.live_for(recipient).await?;
         let _action = live.action.lock().await;
-        if self.stored_session(source).await?.archived {
+        if self.get_session(source).await?.archived {
             return Err(SessionError::Archived);
         }
         resolve_locked(&self.engine, &live, id, Some(source)).await
@@ -231,8 +329,12 @@ impl SessionManager {
         snapshot: &str,
     ) -> Result<(String, u64), SessionError> {
         let denied = || invalid("快照不存在或不属于当前会话");
-        let (seq, id) = snapshot.split_once(':').ok_or_else(denied)?;
-        let seq = seq
+        let (seq_str, id) = snapshot.split_once(':').ok_or_else(denied)?;
+        if id.is_empty() || seq_str.starts_with('0') || !seq_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(denied());
+        }
+        let seq = seq_str
             .parse::<u64>()
             .ok()
             .filter(|n| *n > 0 && *n < i64::MAX as u64)
@@ -246,6 +348,7 @@ impl SessionManager {
         match grant {
             Some(EventEnvelope {
                 seq: actual,
+                session_id,
                 event:
                     Event::ApprovalResolved {
                         approval_id,
@@ -254,7 +357,14 @@ impl SessionManager {
                         history_source_id: Some(source),
                     },
                 ..
-            }) if actual == seq && approval_id == id && source != recipient => Ok((source, seq)),
+            }) if actual == seq
+                && session_id.as_deref() == Some(recipient)
+                && approval_id == id
+                && !source.is_empty()
+                && source != recipient =>
+            {
+                Ok((source, seq))
+            }
             _ => Err(denied()),
         }
     }
@@ -271,37 +381,13 @@ pub(super) async fn resolve_locked(
     let Some(pending) = state.history.as_ref().filter(|p| p.id == id) else {
         return Err(invalid("查阅请求已失效"));
     };
-    if source.is_some()
-        && (!active(&state) || pending.reply.is_closed() || Instant::now() >= pending.deadline)
-    {
+    let stale = !active(&state) || pending.reply.is_closed() || Instant::now() >= pending.deadline;
+    if source.is_some() && stale {
+        // 已打断、超时或调用方已断开时，顺带收尾过期卡片并唤醒可能仍在等待的请求，绝不放行授权。
+        let _ = finish_pending_locked(engine, &mut state, id, None, false).await;
         return Err(invalid("查阅请求已失效"));
     }
-    let mut session = state.session.clone();
-    if state.pending.len() == 1 && state.pending_questions.is_empty() {
-        session.status = SessionStatus::Running;
-    }
-    session.updated_at = now_ms();
-    let seq = publish_decision(
-        engine,
-        &session,
-        Event::ApprovalResolved {
-            approval_id: id.to_string(),
-            history_source_id: source.map(str::to_owned),
-            decision: if source.is_some() {
-                ApprovalDecision::Allow
-            } else {
-                ApprovalDecision::Deny
-            },
-            resolved_by: DecisionActor::Human,
-        },
-    )
-    .await?;
-    state.session = session;
-    state.pending.retain(|r| r.id != id);
-    state.flush_wait_if_clear();
-    if let Some(waiter) = state.history.take() {
-        let _ = waiter.reply.send(source.map(|_| seq));
-    }
+    finish_pending_locked(engine, &mut state, id, source, true).await?;
     Ok(())
 }
 
