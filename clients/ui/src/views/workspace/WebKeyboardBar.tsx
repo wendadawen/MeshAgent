@@ -10,22 +10,29 @@ export function WebKeyboardBar(props: {
   value: string;
   onChange: (value: string) => void;
   attachedTabRef: RefObject<string | null>;
+  disabled?: boolean;
 }) {
   const sendKey = (key: string) => {
     const id = props.attachedTabRef.current;
-    if (id) void sendCdpInput(id, { kind: "key", key }).catch(reportError);
+    if (props.disabled || !id) return;
+    void sendCdpInput(id, { kind: "key", key }).catch((err) => {
+      if (props.attachedTabRef.current === id) reportError(err);
+    });
   };
   const submit = async (enter: boolean) => {
     const id = props.attachedTabRef.current;
-    if (!id) return;
+    if (props.disabled || !id) return;
     try {
       if (props.value) {
         await sendCdpInput(id, { kind: "text", text: props.value });
-        if (props.attachedTabRef.current === id) props.onChange("");
+        if (props.attachedTabRef.current !== id) return;
+        props.onChange("");
       }
-      if (enter) await sendCdpInput(id, { kind: "key", key: "Enter" });
+      if (enter && props.attachedTabRef.current === id) {
+        await sendCdpInput(id, { kind: "key", key: "Enter" });
+      }
     } catch (err) {
-      reportError(err);
+      if (props.attachedTabRef.current === id) reportError(err);
     }
   };
   return (
@@ -33,22 +40,38 @@ export function WebKeyboardBar(props: {
       <input
         className={styles.textInput}
         value={props.value}
+        disabled={props.disabled}
         placeholder="输入文字到页面焦点…"
         onChange={(e) => props.onChange(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !isComposing(e)) void submit(true);
         }}
       />
-      <Button size="xs" onClick={() => void submit(false)}>
+      <Button size="xs" disabled={props.disabled} onClick={() => void submit(false)}>
         输入
       </Button>
-      <button type="button" className={styles.keyPill} onClick={() => sendKey("Enter")}>
+      <button
+        type="button"
+        className={styles.keyPill}
+        disabled={props.disabled}
+        onClick={() => sendKey("Enter")}
+      >
         ↵
       </button>
-      <button type="button" className={styles.keyPill} onClick={() => sendKey("Backspace")}>
+      <button
+        type="button"
+        className={styles.keyPill}
+        disabled={props.disabled}
+        onClick={() => sendKey("Backspace")}
+      >
         ⌫
       </button>
-      <button type="button" className={styles.keyPill} onClick={() => sendKey("Tab")}>
+      <button
+        type="button"
+        className={styles.keyPill}
+        disabled={props.disabled}
+        onClick={() => sendKey("Tab")}
+      >
         Tab
       </button>
     </div>

@@ -33,6 +33,84 @@
   color: var(--color-text);
 }
 
+.pageMeta {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.pagePicker {
+  position: relative;
+  display: flex;
+  flex: none;
+}
+
+.pageUrl {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.pageList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 180px;
+  max-width: min(var(--panel-w), 85vw);
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.pageOption {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  color: var(--color-text);
+}
+
+.pageOptionActive {
+  background: var(--color-surface-sub);
+  font-weight: 600;
+}
+
+.pageOptionTitle {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+}
+
+.pageOptionUrl {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) {
+  .pageOption:hover {
+    background: var(--color-surface-sub);
+  }
+}
+
 .stageShell {
   position: relative;
   display: flex;

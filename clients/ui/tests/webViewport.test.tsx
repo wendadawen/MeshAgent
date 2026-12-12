@@ -178,7 +178,7 @@ describe("网页下载与错误恢复", () => {
     vi.restoreAllMocks();
   });
 
-  it("地址栏下载走本机浏览器，实况失败和下载响应显示明确操作", async () => {
+  it("移除任意地址导航，保留实况下载提示与失败重试恢复", async () => {
     const bridge = createMockBridge();
     const external = vi.spyOn(bridge, "openExternal").mockResolvedValue(undefined);
     const invoke = bridge.invoke.bind(bridge);
@@ -193,30 +193,62 @@ describe("网页下载与错误恢复", () => {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
     const session = useMesh.getState().sessions[0]!;
     const tab: PanelTabItem = {
-      id:"web",title:"页面",cdpPort:9222,
-      cdpTarget:{id:"t",title:"页面",url:"about:blank",ws_url:"ws://127.0.0.1:9222/devtools/page/t"},
+      id: "web",
+      title: "页面",
+      cdpPort: 9222,
+      cdpTarget: {
+        id: "t",
+        title: "页面",
+        url: "https://example.com/docs",
+        ws_url: "ws://127.0.0.1:9222/devtools/page/t",
+      },
     };
-    const view=render(<WebTab session={session} tab={tab}/>);
-    await waitFor(()=>expect(attached).toBeTruthy());
-    const { emitWorkspaceEvent } = await import("../src/state/workspaceEvents");
-    const url="https://example.com/app.dmg";
-    const address=view.getByPlaceholderText("输入网址后按回车…");
-    fireEvent.change(address,{target:{value:url}});
-    fireEvent.keyDown(address,{key:"Enter"});
-    await waitFor(()=>expect(external).toHaveBeenCalledWith(url));
-    expect(received).not.toHaveBeenCalledWith(expect.objectContaining({type:"web_cdp_navigate"}));
+    const view = render(<WebTab session={session} tab={tab} />);
+    await waitFor(() => expect(attached).toBeTruthy());
+    expect(view.queryByPlaceholderText("输入网址后按回车…")).toBeNull();
+    expect(view.queryByRole("textbox")).toBeNull();
+    expect(view.queryByTitle("后退")).toBeNull();
+    expect(view.queryByTitle("前进")).toBeNull();
+    expect(view.getByText("example.com/docs")).toBeTruthy();
 
-    act(()=>emitWorkspaceEvent({seq:0,ts:Date.now(),session_id:session.id,event:{
-      type:"web_download_requested",tab_id:attached,url:"https://example.com/attachment",file_name:"report.zip"
-    }}));
+    const { emitWorkspaceEvent } = await import("../src/state/workspaceEvents");
+    act(() =>
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_download_requested",
+          tab_id: attached,
+          url: "https://example.com/attachment",
+          file_name: "report.zip",
+        },
+      }),
+    );
     expect(view.getByText("report.zip")).toBeTruthy();
     fireEvent.click(view.getByText("在系统浏览器下载"));
     expect(external).toHaveBeenCalledWith("https://example.com/attachment");
-    act(()=>emitWorkspaceEvent({seq:0,ts:Date.now(),session_id:session.id,event:{
-      type:"web_preview_failed",tab_id:attached,detail:"当前网页未返回画面，请重试连接"
-    }}));
-    const previous=attached;
+    act(() =>
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_preview_failed",
+          tab_id: attached,
+          detail: "当前网页未返回画面，请重试连接",
+        },
+      }),
+    );
+    const previous = attached;
     fireEvent.click(view.getByText("重试连接"));
-    await waitFor(()=>expect(attached).not.toBe(previous));
+    await waitFor(() => expect(attached).not.toBe(previous));
+    expect(received).not.toHaveBeenCalledWith(expect.objectContaining({ type: "web_cdp_new_tab" }));
+    expect(received).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "web_cdp_navigate",
+        action: expect.objectContaining({ kind: "goto" }),
+      }),
+    );
   });
 });
