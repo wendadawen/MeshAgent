@@ -267,7 +267,10 @@ impl LiveSession {
             let stale_driver = {
                 let mut state = self.inner.lock().await;
                 let auto_compact_dirty = state.applied_auto_compact != auto_compact;
-                if state.driver.is_some() && !state.mcp_dirty && !auto_compact_dirty {
+                let in_use = is_busy(state.session.status)
+                    || !state.pending.is_empty()
+                    || !state.pending_questions.is_empty();
+                if state.driver.is_some() && (in_use || (!state.mcp_dirty && !auto_compact_dirty)) {
                     return Ok(());
                 }
                 state.mcp_dirty = false;
@@ -536,5 +539,56 @@ mod tests {
         assert!(state.idle_elapsed(after_sleep) >= Duration::from_secs(20 * 60));
         // 若系统时间回调，不产生负值，仍按单调时钟保底。
         assert!(state.idle_elapsed(5_000) < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn wake_while_busy_defers_auto_compact_rebuild_until_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::sessions::SessionManager;
+        use crate::storage::{SqliteStore, Store};
+        use std::collections::BTreeMap;
+        let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await?;
+        let store = Arc::new(SqliteStore::open_in_memory().await?);
+        let mut s = sample_session();
+        s.cwd = None;
+        store.save_session(&s).await?;
+        let mut reg = mesh_providers::ProviderRegistry::new();
+        reg.register(Arc::new(mesh_providers::MockDriver::new()));
+        let manager = SessionManager::new(store, Arc::new(reg), root.clone());
+        manager.wake_session(&s.id).await?;
+        let live = manager.live_for(&s.id).await?;
+        let first = {
+            let mut st = live.inner.lock().await;
+            assert_eq!(st.driver_gen, 1);
+            assert_eq!(st.applied_auto_compact, None);
+            st.session.status = SessionStatus::Running;
+            st.driver.clone().ok_or("缺少已启动驱动")?
+        };
+        // 忙中压缩参数变化（如首轮上报窗口改变换算结果）：重复 wake 不得重建并中断当前驱动。
+        let cfg = BTreeMap::from([(ProviderKind::Mock, "85%".into())]);
+        manager.set_auto_compact(cfg).await;
+        manager.wake_session(&s.id).await?;
+        {
+            let mut st = live.inner.lock().await;
+            assert_eq!(st.driver_gen, 1);
+            assert_eq!(st.applied_auto_compact, None);
+            let cur = st.driver.as_ref().ok_or("驱动被意外卸载")?;
+            assert!(Arc::ptr_eq(&first, cur));
+            st.session.status = SessionStatus::Idle;
+        }
+        // 回到空闲后再次唤醒，延迟生效并重建为新压缩参数。
+        manager.wake_session(&s.id).await?;
+        let st = live.inner.lock().await;
+        assert_eq!(st.driver_gen, 3);
+        assert!(!Arc::ptr_eq(
+            &first,
+            st.driver.as_ref().ok_or("驱动未重建")?
+        ));
+        assert_eq!(st.applied_auto_compact.as_deref(), Some("85%"));
+        drop(st);
+        manager.shutdown_all().await;
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        Ok(())
     }
 }
