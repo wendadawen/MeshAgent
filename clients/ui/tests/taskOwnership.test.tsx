@@ -3,19 +3,14 @@
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
+import { makeSession } from "../src/bridge/mockData";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { BgTaskInfo, Session, SessionProcessEntry } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-}
-
-function deferred<T>(): Deferred<T> {
+function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
   const promise = new Promise<T>((res, rej) => {
@@ -52,32 +47,40 @@ function makeProc(pid: number, command: string, isRoot = false): SessionProcessE
   };
 }
 
-function makeLog(taskId: string, log: string) {
-  return { task_id: taskId, log, truncated: false };
-}
+const makeLog = (task_id: string, log: string) => ({ task_id, log, truncated: false });
 
-function makeSession(
-  base: Session,
-  id: string,
-  title: string,
-  parentId: string | null = null,
-): Session {
-  return { ...base, id, title, parent_id: parentId, archived: false };
+const makeChildSess = (parent: Session, id: string, title: string): Session =>
+  makeSession({ id, title, provider: "codex", model: "gpt-5.6-sol", parent_id: parent.id });
+
+/** 展开日志与进程树、进入停止二次确认，并触发一轮在途刷新。 */
+async function armExpandedRefresh(
+  view: ReturnType<typeof render>,
+  logText: string,
+  procText: string,
+) {
+  fireEvent.click(view.getByText("日志"));
+  await view.findByText(logText);
+  fireEvent.click(view.getByText("会话进程树"));
+  await view.findByText(procText);
+  fireEvent.click(view.getByText("停止"));
+  expect(view.getByText("确认停止")).toBeTruthy();
+  fireEvent.click(view.getByTitle("刷新"));
+  fireEvent.click(view.getByText("刷新"));
 }
 
 describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   let stopBoot: (() => void) | null = null;
-  let baseSession: Session;
+  let sessA: Session;
+  let sessB: Session;
 
   beforeEach(async () => {
     useMesh.setState({ panels: {}, mode: "chat", toasts: [] });
-    const bridge = createMockBridge();
-    stopBoot = startConnection(bridge);
+    stopBoot = startConnection(createMockBridge());
     await waitFor(() => {
       expect(useMesh.getState().connection.state).toBe("connected");
-      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
+      expect(useMesh.getState().sessions.length).toBeGreaterThan(1);
     });
-    baseSession = useMesh.getState().sessions[0]!;
+    [sessA, sessB] = useMesh.getState().sessions as [Session, Session];
   });
 
   afterEach(() => {
@@ -88,24 +91,20 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   it("切会话后进程树恢复折叠不扫描，延迟返回的旧任务与旧进程列表不得覆盖新会话", async () => {
-    const sessA = makeSession(baseSession, "sess-a", "会话 A");
-    const sessB = makeSession(baseSession, "sess-b", "会话 B");
-    useMesh.setState({ sessions: [sessA, sessB] });
-
     const tasksA = deferred<BgTaskInfo[]>();
     const treeA = deferred<SessionProcessEntry[]>();
     const treeB = deferred<SessionProcessEntry[]>();
 
-    const listTasksSpy = vi.spyOn(workspace, "listBgTasks").mockImplementation((sessionId) => {
-      if (sessionId === sessA.id) return tasksA.promise;
-      return Promise.resolve([makeTask({ id: "bg-b", name: "会话B任务" })]);
-    });
+    const listTasksSpy = vi
+      .spyOn(workspace, "listBgTasks")
+      .mockImplementation((id) =>
+        id === sessA.id
+          ? tasksA.promise
+          : Promise.resolve([makeTask({ id: "bg-b", name: "会话B任务" })]),
+      );
     const listTreeSpy = vi
       .spyOn(workspace, "listSessionProcessTree")
-      .mockImplementation((sessionId) => {
-        if (sessionId === sessA.id) return treeA.promise;
-        return treeB.promise;
-      });
+      .mockImplementation((id) => (id === sessA.id ? treeA.promise : treeB.promise));
 
     const view = render(<TasksTab session={sessA} />);
     expect(listTreeSpy).not.toHaveBeenCalled();
@@ -144,36 +143,21 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   it("从父会话切到子会话遇到同 owner+id 任务时，清理展开日志、筛选词和停止二次确认，且保留搜索功能", async () => {
-    const parent = makeSession(baseSession, "parent-1", "主会话");
-    const child = makeSession(baseSession, "child-1", "子会话", parent.id);
-    useMesh.setState({ sessions: [parent, child] });
+    const child = makeChildSess(sessA, "child-1", "子会话");
+    useMesh.setState({ sessions: [sessA, child] });
 
     const sharedTask = makeTask({ id: "bg-shared", name: "共享子任务" });
-    vi.spyOn(workspace, "listBgTasks").mockImplementation((sessionId) => {
-      if (sessionId === child.id) return Promise.resolve([sharedTask]);
-      return Promise.resolve([]);
-    });
+    vi.spyOn(workspace, "listBgTasks").mockImplementation((id) =>
+      Promise.resolve(id === child.id ? [sharedTask] : []),
+    );
 
-    const staleLog = deferred<{ task_id: string; log: string; truncated: boolean }>();
-    let logCalls = 0;
-    vi.spyOn(workspace, "readBgTaskLog").mockImplementation(() => {
-      logCalls += 1;
-      if (logCalls === 1) {
-        return Promise.resolve({
-          task_id: sharedTask.id,
-          log: "INFO boot\nERROR old failure",
-          truncated: false,
-        });
-      }
-      if (logCalls === 2) return staleLog.promise;
-      return Promise.resolve({
-        task_id: sharedTask.id,
-        log: "step 1 ok\nWARN cache miss\nstep 2 done",
-        truncated: false,
-      });
-    });
+    const staleLog = deferred<ReturnType<typeof makeLog>>();
+    vi.spyOn(workspace, "readBgTaskLog")
+      .mockResolvedValueOnce(makeLog(sharedTask.id, "INFO boot\nERROR old failure"))
+      .mockReturnValueOnce(staleLog.promise)
+      .mockResolvedValue(makeLog(sharedTask.id, "step 1 ok\nWARN cache miss\nstep 2 done"));
 
-    const view = render(<TasksTab session={parent} />);
+    const view = render(<TasksTab session={sessA} />);
     await view.findByText("共享子任务");
 
     // 展开日志并输入筛选词
@@ -197,11 +181,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     // 父会话遗留的慢日志返回不得污染子会话
     await act(async () => {
-      staleLog.resolve({
-        task_id: sharedTask.id,
-        log: "STALE PARENT LOG",
-        truncated: false,
-      });
+      staleLog.resolve(makeLog(sharedTask.id, "STALE PARENT LOG"));
     });
     expect(view.queryByText(/STALE PARENT LOG/)).toBeNull();
 
@@ -221,40 +201,27 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   it("主会话与子会话存在同名且相同 ID 任务时，停止确认、停止路由与竞态日志均按原始归属隔离", async () => {
-    const parent = makeSession(baseSession, "root-s", "主会话");
-    const child = makeSession(baseSession, "child-s", "子任务会话", parent.id);
-    useMesh.setState({ sessions: [parent, child] });
+    const child = makeChildSess(sessA, "child-s", "子任务会话");
+    useMesh.setState({ sessions: [sessA, child] });
 
-    const parentTask = makeTask({
-      id: "same-id",
-      name: "同名构建任务",
-      started_at: 2_000,
-    });
-    const childTask = makeTask({
-      id: "same-id",
-      name: "同名构建任务",
-      started_at: 1_000,
-    });
+    const parentTask = makeTask({ id: "same-id", name: "同名构建任务", started_at: 2_000 });
+    const childTask = makeTask({ id: "same-id", name: "同名构建任务", started_at: 1_000 });
 
-    vi.spyOn(workspace, "listBgTasks").mockImplementation((sessionId) => {
-      if (sessionId === parent.id) return Promise.resolve([parentTask]);
-      if (sessionId === child.id) return Promise.resolve([childTask]);
-      return Promise.resolve([]);
-    });
+    vi.spyOn(workspace, "listBgTasks").mockImplementation((id) =>
+      Promise.resolve(id === sessA.id ? [parentTask] : id === child.id ? [childTask] : []),
+    );
 
-    const childLog = deferred<{ task_id: string; log: string; truncated: boolean }>();
-    const parentLog = deferred<{ task_id: string; log: string; truncated: boolean }>();
-    vi.spyOn(workspace, "readBgTaskLog").mockImplementation((sessionId, taskId) => {
+    const childLog = deferred<ReturnType<typeof makeLog>>();
+    const parentLog = deferred<ReturnType<typeof makeLog>>();
+    vi.spyOn(workspace, "readBgTaskLog").mockImplementation((id, taskId) => {
       expect(taskId).toBe("same-id");
-      return sessionId === child.id ? childLog.promise : parentLog.promise;
+      return id === child.id ? childLog.promise : parentLog.promise;
     });
     const stopSpy = vi.spyOn(workspace, "stopBgTask").mockResolvedValue(undefined);
 
-    const view = render(<TasksTab session={parent} />);
-    const parentBadge = await view.findByText("本会话");
-    const childBadge = await view.findByText("子任务会话");
-    const parentRow = parentBadge.parentElement?.parentElement;
-    const childRow = childBadge.parentElement?.parentElement;
+    const view = render(<TasksTab session={sessA} />);
+    const parentRow = (await view.findByText("本会话")).parentElement?.parentElement;
+    const childRow = (await view.findByText("子任务会话")).parentElement?.parentElement;
     if (!parentRow || !childRow) throw new Error("未找到任务行");
 
     // 点击子会话行的停止，只有子会话行进入确认态，主会话行保持“停止”
@@ -271,34 +238,32 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     fireEvent.click(within(childRow).getByText("日志"));
     fireEvent.click(within(parentRow).getByText("日志"));
     await act(async () => {
-      parentLog.resolve({ task_id: "same-id", log: "PARENT LOG CONTENT", truncated: false });
+      parentLog.resolve(makeLog("same-id", "PARENT LOG CONTENT"));
     });
     await within(parentRow).findByText("PARENT LOG CONTENT");
 
     await act(async () => {
-      childLog.resolve({ task_id: "same-id", log: "CHILD LOG CONTENT", truncated: false });
+      childLog.resolve(makeLog("same-id", "CHILD LOG CONTENT"));
     });
     expect(within(parentRow).getByText("PARENT LOG CONTENT")).toBeTruthy();
     expect(view.queryByText("CHILD LOG CONTENT")).toBeNull();
   });
 
   it("切会话时正在执行中的停止任务和终止进程完成后，不得把旧会话列表刷回新会话", async () => {
-    const sessA = makeSession(baseSession, "act-a", "会话 A");
-    const sessB = makeSession(baseSession, "act-b", "会话 B");
-    useMesh.setState({ sessions: [sessA, sessB] });
-
-    vi.spyOn(workspace, "listBgTasks").mockImplementation((sessionId) => {
-      if (sessionId === sessA.id) {
-        return Promise.resolve([makeTask({ id: "t-a", name: "旧会话任务A" })]);
-      }
-      return Promise.resolve([makeTask({ id: "t-b", name: "新会话任务B" })]);
-    });
-    vi.spyOn(workspace, "listSessionProcessTree").mockImplementation((sessionId) => {
-      if (sessionId === sessA.id) {
-        return Promise.resolve([makeProc(501, "python worker-a.py --id 1")]);
-      }
-      return Promise.resolve([makeProc(602, "node fresh-b.js --port 3000")]);
-    });
+    vi.spyOn(workspace, "listBgTasks").mockImplementation((id) =>
+      Promise.resolve([
+        id === sessA.id
+          ? makeTask({ id: "t-a", name: "旧会话任务A" })
+          : makeTask({ id: "t-b", name: "新会话任务B" }),
+      ]),
+    );
+    vi.spyOn(workspace, "listSessionProcessTree").mockImplementation((id) =>
+      Promise.resolve([
+        id === sessA.id
+          ? makeProc(501, "python worker-a.py --id 1")
+          : makeProc(602, "node fresh-b.js --port 3000"),
+      ]),
+    );
 
     const stopPending = deferred<void>();
     const killPending = deferred<void>();
@@ -337,53 +302,29 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   it("断线时清理列表、日志与停止确认并丢弃迟到响应，重连后恢复正常且折叠态不扫描进程树", async () => {
-    const sess = makeSession(baseSession, "net-s", "断线会话");
-    useMesh.setState({ sessions: [sess] });
-
     const staleTasks = deferred<BgTaskInfo[]>();
-    const staleLog = deferred<{ task_id: string; log: string; truncated: boolean }>();
+    const staleLog = deferred<ReturnType<typeof makeLog>>();
     const staleTree = deferred<SessionProcessEntry[]>();
 
-    let taskCall = 0;
-    vi.spyOn(workspace, "listBgTasks").mockImplementation(() => {
-      taskCall += 1;
-      if (taskCall === 1) return Promise.resolve([makeTask({ id: "t1", name: "初始任务" })]);
-      if (taskCall === 2) return staleTasks.promise;
-      return Promise.resolve([makeTask({ id: "t2", name: "重连后新任务" })]);
-    });
-    let logCall = 0;
-    vi.spyOn(workspace, "readBgTaskLog").mockImplementation(() => {
-      logCall += 1;
-      if (logCall === 1) {
-        return Promise.resolve({ task_id: "t1", log: "initial log", truncated: false });
-      }
-      return staleLog.promise;
-    });
-    let treeCall = 0;
-    const treeSpy = vi.spyOn(workspace, "listSessionProcessTree").mockImplementation(() => {
-      treeCall += 1;
-      if (treeCall === 1) return Promise.resolve([makeProc(700, "cargo watch --exec check")]);
-      return staleTree.promise;
-    });
+    vi.spyOn(workspace, "listBgTasks")
+      .mockResolvedValueOnce([makeTask({ id: "t1", name: "初始任务" })])
+      .mockReturnValueOnce(staleTasks.promise)
+      .mockResolvedValue([makeTask({ id: "t2", name: "重连后新任务" })]);
+    vi.spyOn(workspace, "readBgTaskLog")
+      .mockResolvedValueOnce(makeLog("t1", "initial log"))
+      .mockReturnValue(staleLog.promise);
+    const treeSpy = vi
+      .spyOn(workspace, "listSessionProcessTree")
+      .mockResolvedValueOnce([makeProc(700, "cargo watch --exec check")])
+      .mockReturnValue(staleTree.promise);
 
     const connectedState = useMesh.getState().connection;
-    const view = render(<TasksTab session={sess} />);
+    const view = render(<TasksTab session={sessA} />);
     await view.findByText("初始任务");
-
-    // 展开日志、展开进程树，并进入停止待确认态
-    fireEvent.click(view.getByText("日志"));
-    await view.findByText("initial log");
-    fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("cargo watch --exec check");
-    fireEvent.click(view.getByText("停止"));
-    expect(view.getByText("确认停止")).toBeTruthy();
-
-    // 触发新一轮刷新产生在途请求（随后立即断线）
-    fireEvent.click(view.getByTitle("刷新"));
-    fireEvent.click(view.getByText("刷新"));
+    await armExpandedRefresh(view, "initial log", "cargo watch --exec check");
 
     act(() => {
-      useMesh.setState({ connection: { state: "disconnected" } });
+      useMesh.setState({ connection: { state: "disconnected", reason: null } });
     });
 
     // 断线后旧列表、日志、进程树展开态与二次确认已清空
@@ -397,7 +338,6 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     // 断线前的旧请求延迟返回，均不得写入页面
     const treeCallsBeforeReconnect = treeSpy.mock.calls.length;
-
     await act(async () => {
       staleTasks.resolve([makeTask({ id: "t-stale", name: "断线前迟到任务" })]);
       staleLog.resolve(makeLog("t1", "STALE DISCONNECTED LOG"));
@@ -418,45 +358,28 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   it("相同 session.id 切换 Hub 时，重置旧态且旧 Hub 迟到响应与报错不得污染新 Hub", async () => {
-    const sess = makeSession(baseSession, "same-sid", "同名会话");
-    useMesh.setState({ hubId: "hub-a", sessions: [sess], toasts: [] });
+    useMesh.setState({ hubId: "hub-a", toasts: [] });
 
     const staleTasks = deferred<BgTaskInfo[]>();
     const staleLog = deferred<ReturnType<typeof makeLog>>();
     const staleTree = deferred<SessionProcessEntry[]>();
 
-    let taskCall = 0;
-    vi.spyOn(workspace, "listBgTasks").mockImplementation(() => {
-      taskCall += 1;
-      if (taskCall === 1) return Promise.resolve([makeTask({ id: "t1", name: "HubA任务" })]);
-      if (taskCall === 2) return staleTasks.promise;
-      return Promise.resolve([makeTask({ id: "t1", name: "HubB任务" })]);
-    });
-    let logCall = 0;
-    vi.spyOn(workspace, "readBgTaskLog").mockImplementation(() => {
-      logCall += 1;
-      return logCall === 1 ? Promise.resolve(makeLog("t1", "hub-a log")) : staleLog.promise;
-    });
-    let treeCall = 0;
-    const treeSpy = vi.spyOn(workspace, "listSessionProcessTree").mockImplementation(() => {
-      treeCall += 1;
-      if (treeCall === 1) return Promise.resolve([makeProc(901, "node hub-a.js --a")]);
-      if (treeCall === 2) return staleTree.promise;
-      return Promise.resolve([makeProc(902, "node hub-b.js --b")]);
-    });
+    vi.spyOn(workspace, "listBgTasks")
+      .mockResolvedValueOnce([makeTask({ id: "t1", name: "HubA任务" })])
+      .mockReturnValueOnce(staleTasks.promise)
+      .mockResolvedValue([makeTask({ id: "t1", name: "HubB任务" })]);
+    vi.spyOn(workspace, "readBgTaskLog")
+      .mockResolvedValueOnce(makeLog("t1", "hub-a log"))
+      .mockReturnValue(staleLog.promise);
+    const treeSpy = vi
+      .spyOn(workspace, "listSessionProcessTree")
+      .mockResolvedValueOnce([makeProc(901, "node hub-a.js --a")])
+      .mockReturnValueOnce(staleTree.promise)
+      .mockResolvedValue([makeProc(902, "node hub-b.js --b")]);
 
-    const view = render(<TasksTab session={sess} />);
+    const view = render(<TasksTab session={sessA} />);
     await view.findByText("HubA任务");
-
-    // 在 Hub A 展开日志与进程树、进入停止确认，并触发新一轮慢请求
-    fireEvent.click(view.getByText("日志"));
-    await view.findByText("hub-a log");
-    fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("node hub-a.js --a");
-    fireEvent.click(view.getByText("停止"));
-    expect(view.getByText("确认停止")).toBeTruthy();
-    fireEvent.click(view.getByTitle("刷新"));
-    fireEvent.click(view.getByText("刷新"));
+    await armExpandedRefresh(view, "hub-a log", "node hub-a.js --a");
 
     // 切换到 Hub B（session.id 完全一致）：应天然重建并默认折叠不扫描
     const treeCallsOnHubA = treeSpy.mock.calls.length;
@@ -487,14 +410,10 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   it("跨会话遇到相同 PID 或折叠进程树时，进程终止二次确认被清除且不串台", async () => {
-    const sessA = makeSession(baseSession, "pid-a", "进程会话 A");
-    const sessB = makeSession(baseSession, "pid-b", "进程会话 B");
-    useMesh.setState({ sessions: [sessA, sessB] });
-
     vi.spyOn(workspace, "listBgTasks").mockResolvedValue([]);
-    vi.spyOn(workspace, "listSessionProcessTree").mockImplementation((sessionId) =>
+    vi.spyOn(workspace, "listSessionProcessTree").mockImplementation((id) =>
       Promise.resolve([
-        makeProc(8888, sessionId === sessA.id ? "node worker-a.js --a" : "node worker-b.js --b"),
+        makeProc(8888, id === sessA.id ? "node worker-a.js --a" : "node worker-b.js --b"),
       ]),
     );
     const killSpy = vi.spyOn(workspace, "killSessionProcess").mockResolvedValue(undefined);
