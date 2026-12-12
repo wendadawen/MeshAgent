@@ -27,6 +27,11 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+const BASE_TS = 1_700_000_000_000;
+const SESSION_BASE = { provider: "cursor", model: "grok-4.7" } as const;
+const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
+  makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
+
 const makeHub = (hubId: string, name: string): HubEntry => ({
   hubId,
   name,
@@ -134,7 +139,9 @@ function createHarness(fixtures: HubFixture[]) {
       if (command.type === "get_session") {
         return {
           type: "session_detail",
-          session: fix?.sessions.find((s) => s.id === command.session_id) ?? makeSession(),
+          session:
+            fix?.sessions.find((s) => s.id === command.session_id) ??
+            testSession(command.session_id, "默认会话", BASE_TS),
           events: [],
           has_more: false,
           queue: [],
@@ -192,8 +199,8 @@ describe("draftReturn 草稿往返保护", () => {
     );
 
   it("同 Hub 切会话、即时与待决通知跳离新建后，回原会话和新建都能恢复文字图片且不自动发送", async () => {
-    const s1 = makeSession({ id: "s1", title: "会话1", cwd: "/repo-a" });
-    const s2 = makeSession({ id: "s2", title: "会话2", cwd: "/repo-a" });
+    const s1 = testSession("s1", "会话1", BASE_TS + 2_000, { cwd: "/repo-a" });
+    const s2 = testSession("s2", "会话2", BASE_TS + 1_000, { cwd: "/repo-a" });
     const h = boot([{ entry: makeHub("hub-a", "Hub A"), sessions: [s1, s2] }]);
     await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
 
@@ -234,15 +241,15 @@ describe("draftReturn 草稿往返保护", () => {
       {
         entry: makeHub("hub-a", "Hub A"),
         sessions: [
-          makeSession({ id: "same-id", title: "A 同名", cwd: "/a" }),
-          makeSession({ id: "sa2", title: "A2", cwd: "/a" }),
+          testSession("same-id", "A 同名", BASE_TS + 2_000, { cwd: "/a" }),
+          testSession("sa2", "A2", BASE_TS + 1_000, { cwd: "/a" }),
         ],
       },
       {
         entry: makeHub("hub-b", "Hub B"),
         sessions: [
-          makeSession({ id: "same-id", title: "B 同名", cwd: "/b" }),
-          makeSession({ id: "sb2", title: "B2", cwd: "/b" }),
+          testSession("same-id", "B 同名", BASE_TS + 2_000, { cwd: "/b" }),
+          testSession("sb2", "B2", BASE_TS + 1_000, { cwd: "/b" }),
         ],
       },
     ]);
@@ -297,8 +304,8 @@ describe("draftReturn 草稿往返保护", () => {
   });
 
   it("跨主机在途发送成功不复活/失败保留，新建并发去重且切走不补发，排队撤回还原原 Hub 且移除不复活", async () => {
-    const sA = makeSession({ id: "same-id", title: "A" });
-    const createdA = makeSession({ id: "created-a", title: "新建A" });
+    const sA = testSession("same-id", "A", BASE_TS + 1_000);
+    const createdA = testSession("created-a", "新建A", BASE_TS + 2_000);
     let sendD = deferred<Reply>();
     let createD = deferred<Reply>();
     let cancelD = deferred<Reply>();
@@ -316,7 +323,10 @@ describe("draftReturn 草稿往返保护", () => {
                 ? cancelD.promise
                 : undefined,
       },
-      { entry: makeHub("hub-b", "Hub B"), sessions: [makeSession({ id: "same-id", title: "B" })] },
+      {
+        entry: makeHub("hub-b", "Hub B"),
+        sessions: [testSession("same-id", "B", BASE_TS + 1_000)],
+      },
     ]);
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
 

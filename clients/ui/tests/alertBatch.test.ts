@@ -33,6 +33,11 @@ const SAMPLE_APPROVAL: ApprovalRequest = (() => {
   return found.event.request;
 })();
 
+const BASE_TS = 1_700_000_000_000;
+const SESSION_BASE = { provider: "cursor", model: "grok-4.7" } as const;
+const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
+  makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
+
 const env = (seq: number, session_id: string, event: MeshEvent): EventEnvelope => ({
   seq,
   ts: 10_000 + seq,
@@ -439,10 +444,8 @@ describe("connection.ts 批处理集成与主机切换防串台", () => {
       relayUrl: null,
       networkMode: "auto",
     };
-    const main = makeSession({ id: "s-main", title: "主会话", unread: true });
-    const child = makeSession({
-      id: "s-child",
-      title: "子协作",
+    const main = testSession("s-main", "主会话", BASE_TS + 2_000, { unread: true });
+    const child = testSession("s-child", "子协作", BASE_TS + 1_000, {
       parent_id: "s-main",
       unread: false,
     });
@@ -539,8 +542,8 @@ describe("connection.ts 批处理集成与主机切换防串台", () => {
       networkMode: "auto",
     };
     const h = createBridgeHarness([hubA, hubB], {
-      "hub-a": [makeSession({ id: "sa", title: "A 会话" })],
-      "hub-b": [makeSession({ id: "sb", title: "B 会话" })],
+      "hub-a": [testSession("sa", "A 会话", BASE_TS + 1_000)],
+      "hub-b": [testSession("sb", "B 会话", BASE_TS + 2_000)],
     });
     const staleHubAState = createDeferred<HubConnectionState>();
     h.getHubStateOverride.set("hub-a", () => staleHubAState.promise);

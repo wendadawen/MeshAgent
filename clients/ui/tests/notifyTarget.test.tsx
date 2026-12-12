@@ -32,10 +32,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
+  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
   return { promise, resolve, reject };
 }
 type Deferred<T> = ReturnType<typeof deferred<T>>;
@@ -82,6 +79,11 @@ const approvalEv = (id: string, session_id: string, summary = "echo"): MeshEvent
     created_at: 1,
   },
 });
+
+const BASE_TS = 1_700_000_000_000;
+const SESSION_BASE = { provider: "cursor", model: "grok-4.7" } as const;
+const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
+  makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
 
 const makeHub = (hubId: string, name: string): HubEntry => ({
   hubId,
@@ -326,8 +328,8 @@ describe("通知点击定位与跨主机导航", () => {
   });
 
   it("按 turnId/requestId 精准定位、退化且支持再次点开，定位不置已读也不在重连重放", async () => {
-    const s1 = makeSession({ id: "s1", title: "双轮与审批", unread: true });
-    const sDone = makeSession({ id: "s-done", title: "已解决审批会话", unread: true });
+    const s1 = testSession("s1", "双轮与审批", BASE_TS + 2_000, { unread: true });
+    const sDone = testSession("s-done", "已解决审批会话", BASE_TS + 1_000, { unread: true });
     const events1 = envelopes("s1", [
       { type: "user_message", text: "第一问", images: [] },
       { type: "turn_started", turn_id: "t1", kind: "chat" },
@@ -452,9 +454,9 @@ describe("通知点击定位与跨主机导航", () => {
   });
 
   it("跨 Hub 切换等待真实状态，已移除配对不打开错误主机，设置态不丢草稿且显式取消让位", async () => {
-    const sA = makeSession({ id: "sa1", title: "主机 A 会话" });
-    const sB1 = makeSession({ id: "sb1", title: "主机 B 默认会话" });
-    const sB2 = makeSession({ id: "sb2", title: "主机 B 目标会话", unread: true });
+    const sA = testSession("sa1", "主机 A 会话", BASE_TS + 1_000);
+    const sB1 = testSession("sb1", "主机 B 默认会话", BASE_TS + 2_000);
+    const sB2 = testSession("sb2", "主机 B 目标会话", BASE_TS + 1_000, { unread: true });
     const hubBList = deferred<Reply>();
     const h = boot(
       [
@@ -534,8 +536,8 @@ describe("通知点击定位与跨主机导航", () => {
   });
 
   it("冷启动与早到事件只处理一次，移除来源不误开默认主机，汇总与归档安全退化", async () => {
-    const sArch = makeSession({ id: "s-arch", title: "已归档会话", archived: true });
-    const sLive = makeSession({ id: "s-live", title: "活跃会话" });
+    const sArch = testSession("s-arch", "已归档会话", BASE_TS + 1_000, { archived: true });
+    const sLive = testSession("s-live", "活跃会话", BASE_TS + 2_000);
     const coldTarget: NotifyTarget = {
       hubId: "hub-b",
       sessionId: "s-arch",
