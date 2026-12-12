@@ -89,6 +89,12 @@ pub trait Store: Send + Sync {
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 精确取接收会话的审批回执。接收方后续清屏时旧回执失效，不能复用原先授权。
+    async fn history_receipt(
+        &self,
+        recipient: &str,
+        seq: u64,
+    ) -> Result<Option<EventEnvelope>, StoreError>;
     /// 仅读取授权时点之前、当时最后一次清屏之后的对话正文。倒序翻页，不加载原始附件和工具数据。
     async fn snapshot_dialogue(
         &self,

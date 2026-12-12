@@ -240,10 +240,9 @@ impl SessionManager {
         let grant = self
             .engine
             .store
-            .list_session_events_before(recipient, Some(seq + 1), 1)
+            .history_receipt(recipient, seq)
             .await
-            .map_err(map_store)?
-            .pop();
+            .map_err(map_store)?;
         match grant {
             Some(EventEnvelope {
                 seq: actual,

@@ -409,6 +409,25 @@ impl Store for SqliteStore {
         rows.into_iter().map(EventRow::into_envelope).collect()
     }
 
+    async fn history_receipt(
+        &self,
+        recipient: &str,
+        seq: u64,
+    ) -> Result<Option<EventEnvelope>, StoreError> {
+        let row: Option<EventRow> = sqlx::query_as(
+            "SELECT seq, ts, session_id, payload_json FROM events
+             WHERE session_id = ?1 AND seq = ?2 AND event_type = 'approval_resolved'
+             AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = ?1
+               AND seq > ?2 AND event_type = 'session_cleared')",
+        )
+        .bind(recipient)
+        .bind(as_i64(seq, "seq")?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(query_err)?;
+        row.map(EventRow::into_envelope).transpose()
+    }
+
     async fn snapshot_dialogue(
         &self,
         session_id: &str,

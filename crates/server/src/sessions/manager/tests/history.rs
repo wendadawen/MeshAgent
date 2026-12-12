@@ -204,12 +204,31 @@ async fn grant_is_explicit_and_the_receipt_binds_source_owner_and_cutoff() -> Re
         .reset_busy_sessions(chrono::Utc::now().timestamp_millis())
         .await?;
     assert!(reset.contains(&me));
-    let restarted = SessionManager::new(h.store, h.providers, h.data_dir);
+    let restarted = Arc::new(SessionManager::new(
+        h.store.clone(),
+        h.providers,
+        h.data_dir,
+    ));
     begin(&restarted, &me).await?;
     assert_eq!(
         read(&restarted, &me, json!({"snapshot":snapshot})).await?,
         page
     );
+    // 来源的后续变化不改写既有快照；接收会话清屏后，则不能复用清屏前的收据。
+    h.store
+        .append_event(Some(&me), Event::SessionCleared)
+        .await?;
+    assert!(
+        read(&restarted, &me, json!({"snapshot":snapshot}))
+            .await
+            .is_err(),
+        "接收会话清屏后仍能读取旧快照"
+    );
+    let (id, reply) = request(&restarted, &me).await?;
+    restarted.grant_history(&me, &id, &source).await?;
+    let fresh = tokio::time::timeout(Duration::from_secs(3), reply).await???;
+    assert_ne!(fresh["snapshot"], snapshot);
+    assert_eq!(fresh["messages"], json!([]));
     Ok(())
 }
 
