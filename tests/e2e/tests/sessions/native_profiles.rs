@@ -11,7 +11,7 @@ use mesh_protocol::ProviderKind;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-mod common;
+use crate::common;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ID: &str = "018f6123-4567-7abc-9876-123456789abc";
@@ -49,9 +49,13 @@ async fn native_profiles() -> Result {
         .env("TMPDIR", &home)
         .env("PATH", "/usr/bin:/bin")
         .env("MESH_SYNTHETIC_HOME", &home)
-        .current_dir(&home)
-        .args(["--exact", "native_profiles", "--nocapture"]);
-    run(cmd).await
+        .current_dir(&home);
+    crate::run_worker(
+        "native_profiles::native_profiles",
+        Duration::from_secs(20),
+        &mut cmd,
+    )
+    .await
 }
 
 fn marker(path: &Path, value: &str) -> Result {

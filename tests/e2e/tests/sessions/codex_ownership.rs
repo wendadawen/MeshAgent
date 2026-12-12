@@ -1,8 +1,6 @@
 //! 一个 app-server 连接交错报告主、子线程。子线程的报告、审批和完成绝不能冒充主线程。
 #![cfg(unix)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use mesh_connector::HubConnector;
 use mesh_protocol::{Command, Event, NativeAgentStatus, PermissionMode, ProviderKind};
 use std::os::unix::fs::PermissionsExt;
@@ -66,29 +64,16 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
         let bin = home.path().join("codex");
         std::fs::write(&bin, CLI)?;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
-        let out = tokio::time::timeout(
+        return crate::run_worker(
+            "codex_ownership::worker_completion_does_not_end_parent_turn",
             Duration::from_secs(40),
             tokio::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "worker_completion_does_not_end_parent_turn",
-                    "--nocapture",
-                ])
                 .env("MESH_TEST_CODEX_OWNER", "1")
                 .env("HOME", home.path())
                 .env_remove("MESHAGENT_HOME")
-                .env("MESHAGENT_CODEX_BIN", bin)
-                .kill_on_drop(true)
-                .output(),
+                .env("MESHAGENT_CODEX_BIN", bin),
         )
-        .await??;
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return Ok(());
+        .await;
     }
     let data = TempDir::create()?;
     let hub = Running::boot(data.path()).await?;

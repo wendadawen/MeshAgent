@@ -1,11 +1,9 @@
 //! 第 2 阶段端到端测试：Noise XX 端到端加密、WSS 中继自动回退、公钥钉扎与 Link 权限升降级。
 
-mod common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{TempDir, server_config, wait_connected};
+use crate::common::{TempDir, server_config, wait_connected};
 use mesh_connector::{ConnectionState, ConnectionVia, ConnectorError, HubConnector, HubPool};
 use mesh_protocol::{Command, ErrorCode, LinkLevel, PairingPayload, ProviderKind, Reply};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;

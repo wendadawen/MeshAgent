@@ -462,11 +462,21 @@ function checkKatexAbiConsistency() {
   }
 }
 
-// 7. 检查测试规范（E2E 禁止固定 sleep 同步）
+// 7. 检查测试规范：分组后的场景必须注册，E2E 禁止固定 sleep 同步。
 function checkTestHygiene() {
   const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
   for (const file of e2eFiles) {
     const lines = fs.readFileSync(file, "utf8").split("\n");
+    // Cargo 只自动发现分组入口，遗漏 mod 声明会让整个文件的测试静默消失。
+    if (path.basename(file) === "main.rs") {
+      const dir = path.dirname(file);
+      const modules = new Set(lines.map((line) => line.match(/^mod (\w+);/)?.[1]));
+      for (const name of fs.readdirSync(dir)) {
+        if (name.endsWith(".rs") && name !== "main.rs" && !modules.has(path.basename(name, ".rs"))) {
+          fail("e2e-module", `${rel(file)} 未注册同目录的 ${name}`);
+        }
+      }
+    }
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i] ?? "";
       if (/\bsleep\s*\(/.test(line) && !line.includes("allow-sleep:")) {

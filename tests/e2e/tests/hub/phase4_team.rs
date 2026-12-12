@@ -1,8 +1,6 @@
 //! 第 4 阶段端到端测试：编组配置与权限隔离、外部 MCP 校验与控制面广播、热进程编组切换及重启恢复。
 
-mod common;
-
-use common::{EVENT_TIMEOUT, Running, TempDir, connect, wait_for_event};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, wait_for_event};
 use mesh_connector::{ConnectorError, HubConnector};
 use mesh_protocol::{
     Command, ErrorCode, Event, ExternalMcpServer, HubScope, LinkLevel, PermissionMode,

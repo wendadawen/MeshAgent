@@ -1,10 +1,8 @@
 //! 通过真实 Hub RPC 验证完整下载与两档 Link 的文件授权。
 
-mod common;
-
+use crate::common::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use common::*;
 use mesh_connector::{ConnectorError, HubConnector, HubPool};
 use mesh_protocol::{Command, ErrorCode, Event, LinkLevel, Reply};
 

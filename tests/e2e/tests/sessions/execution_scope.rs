@@ -1,8 +1,6 @@
 //! macOS 真实子进程边界。只在临时 Hub 目录构造标记。真机登录态须手动启用。
 #![cfg(target_os = "macos")]
-mod common;
-
-use common::TempDir;
+use crate::common::TempDir;
 use mesh_execution::SessionScope;
 use mesh_protocol::ProviderKind;
 use mesh_server::workspace::BackgroundTaskManager;
@@ -131,32 +129,19 @@ async fn native_cursor_profile() -> Result {
         if home == Path::new(&std::env::var_os("HOME").ok_or("HOME 未设置")?).canonicalize()? {
             return Err("不能使用日常账号目录".into());
         }
-        let output = timeout(
+        return crate::run_worker(
+            "execution_scope::native_cursor_profile",
             Duration::from_secs(70),
             tokio::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "native_cursor_profile",
-                    "--ignored",
-                    "--nocapture",
-                ])
+                .arg("--ignored")
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("HOME", &home)
                 .env("AGENT_CLI_CREDENTIAL_STORE", "file")
                 .env("MESH_REAL_CURSOR_BIN", bin)
-                .env("MESH_SCOPE_WORKER", "1")
-                .kill_on_drop(true)
-                .output(),
+                .env("MESH_SCOPE_WORKER", "1"),
         )
-        .await??;
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return Ok(());
+        .await;
     }
     let data = TempDir::create()?;
     let mut ids = Vec::new();

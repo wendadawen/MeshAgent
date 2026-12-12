@@ -1,8 +1,6 @@
 //! Hub → 会话工具 → 真人选源 → 快照；只使用临时 Hub、模拟 CLI 与合成对话。
 #![cfg(unix)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use mesh_connector::HubConnector;
 use mesh_protocol::{
     ApprovalDecision, Command, Event, PermissionMode, ProviderKind, Reply, RosterRow, SessionRoster,
@@ -53,29 +51,16 @@ async fn link_selects_one_read_only_source_even_in_auto_mode()
         let cli = home.path().join("codex");
         std::fs::write(&cli, FAKE_CLI)?;
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700))?;
-        let out = tokio::time::timeout(
+        return crate::run_worker(
+            "history_access::link_selects_one_read_only_source_even_in_auto_mode",
             Duration::from_secs(65),
             tokio::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "link_selects_one_read_only_source_even_in_auto_mode",
-                    "--nocapture",
-                ])
                 .env_remove("MESHAGENT_HOME")
                 .env("HOME", home.path())
                 .env("MESH_HISTORY_WORKER", "1")
-                .env("MESHAGENT_CODEX_BIN", cli)
-                .kill_on_drop(true)
-                .output(),
+                .env("MESHAGENT_CODEX_BIN", cli),
         )
-        .await??;
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return Ok(());
+        .await;
     }
     let data = TempDir::create()?;
     let hub = Running::boot(data.path()).await?;

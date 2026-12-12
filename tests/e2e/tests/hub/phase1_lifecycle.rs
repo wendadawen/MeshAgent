@@ -1,10 +1,8 @@
 //! 第 1 阶段端到端测试：基础对话、排队打断、审批问答、日常操作与 Link 配对权限。
 
-mod common;
-
 use std::path::Path;
 
-use common::*;
+use crate::common::*;
 use mesh_connector::{ConnectorError, HubConnector, HubEvent, HubPool};
 use mesh_protocol::{
     ApprovalDecision, Command, ErrorCode, Event, LinkLevel, PAIRING_PREFIX, PermissionMode,

@@ -1,8 +1,6 @@
 //! 第 3 阶段端到端测试：会话中途无损切换 Agent 上下文交接 + 厂商额度汇总。
 
-mod common;
-
-use common::{EVENT_TIMEOUT, Running, TempDir, connect, send_text, wait_for_event};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, send_text, wait_for_event};
 use mesh_connector::HubConnector;
 use mesh_protocol::{Command, Event, ProviderKind, QuotaSource, QuotaWindow, Reply};
 

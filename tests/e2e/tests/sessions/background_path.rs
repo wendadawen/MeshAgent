@@ -1,8 +1,6 @@
 //! 从桌面应用的精简 PATH 启动 Hub；真实后台 shell 应能找到 NVM 与 Cargo，且尊重显式 PATH。
 #![cfg(unix)]
-mod common;
-
-use common::TempDir;
+use crate::common::TempDir;
 use mesh_server::workspace::BackgroundTaskManager;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -42,29 +40,16 @@ async fn gui_hub_recovers_build_tools_without_loading_shell_profiles() -> Result
         tool(&home, "pinned/mesh-priority-probe", "显式路径")?;
         fs::write(home.join(".profile"), "echo 不应加载; exit 1\n")?;
         let path = std::env::join_paths([home.join("pinned"), "/usr/bin".into(), "/bin".into()])?;
-        let out = timeout(
+        return crate::run_worker(
+            "background_path::gui_hub_recovers_build_tools_without_loading_shell_profiles",
             Duration::from_secs(20),
             tokio::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "gui_hub_recovers_build_tools_without_loading_shell_profiles",
-                    "--nocapture",
-                ])
                 .env_clear()
                 .env("MESH_PATH_WORKER", "1")
                 .env("HOME", &home)
-                .env("PATH", path)
-                .kill_on_drop(true)
-                .output(),
+                .env("PATH", path),
         )
-        .await??;
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return Ok(());
+        .await;
     }
     let data = TempDir::create()?;
     let (tx, _) = broadcast::channel(8);

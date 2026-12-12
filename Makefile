@@ -17,9 +17,6 @@ TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(ROOT_DIR)/target)
 DESKTOP_CARGO := $(ROOT_DIR)/clients/desktop/src-tauri/Cargo.toml
 MOBILE_CARGO := $(ROOT_DIR)/clients/mobile/src-tauri/Cargo.toml
 
-# 后端协议导出到前端类型文件的目录
-PROTOCOL_TS_DIR := $(ROOT_DIR)/clients/ui/src/protocol/generated
-
 # 打包时把后台程序暂存到这里，由打包工具一并塞进桌面应用
 BUNDLE_BIN := $(TARGET_DIR)/bundle-bin/mesh-server
 
@@ -112,8 +109,7 @@ test-sessions:
 	node tests/arch/check.mjs
 	cargo test -p mesh-execution -p mesh-providers --lib
 	cargo test -p mesh-server --lib history
-	cargo test -p mesh-e2e --test codex_ownership --test cursor_continuity --test native_steer \
-		--test history_access --test native_profiles --test execution_scope --test background_path
+	cargo test --workspace --test sessions
 
 # 运行全部检查、测试与前端构建（本机提交前与云端 CI 都跑这一条）
 test:
@@ -121,14 +117,13 @@ test:
 	node tests/arch/check.mjs
 # 2. --check 只检查后端代码格式是否符合规范，不改文件，不符则报错
 	cargo fmt --all -- --check
-# 3. 导出协议类型，并用 git diff 检查仓库里的前端类型文件是否已同步
-	TS_RS_EXPORT_DIR="$(PROTOCOL_TS_DIR)" cargo test -p mesh-protocol
+# 3. 所有测试目标也要通过静态检查。
+	cargo clippy --workspace --all-targets -- -D warnings
+# 4. 全量测试已包含协议导出，不另外编译和运行一遍协议包。
+	cargo test --workspace
+# 5. 导出完成后检查类型文件，包含新增、未跟踪和暂存的改动。
 	git diff --exit-code clients/ui/src/protocol/generated
 	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)
-# 4. clippy 静态代码检查；--all-targets 包含测试代码，-D warnings 将所有警告视为错误
-	cargo clippy --workspace --all-targets -- -D warnings
-# 5. 运行工作区全部单元测试与端到端测试
-	cargo test --workspace
 # 6. 检查前端格式、TypeScript 类型、运行时渲染测试，并执行生产构建（桌面端打包检查依赖此构建产物）
 	$(MAKE) test-ui
 # test-ui 已完成与 build 相同的 tsc --noEmit，不重复执行；独立 npm run build 仍含类型检查。

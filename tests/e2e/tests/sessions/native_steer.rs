@@ -1,8 +1,6 @@
 //! 真实 Hub + 模拟 app-server。客户端只能请求原生插话，不能用停止伪造插话。
 #![cfg(unix)]
-mod common;
-
-use common::*;
+use crate::common::*;
 use mesh_connector::HubConnector;
 use mesh_protocol::{Command, Event, ProviderKind};
 use std::os::unix::fs::PermissionsExt;
@@ -53,25 +51,16 @@ async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error
         let bin = home.path().join("mock-codex");
         std::fs::write(&bin, CLI)?;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
-        let out = tokio::time::timeout(
+        return crate::run_worker(
+            "native_steer::steer_does_not_stop_or_replay",
             Duration::from_secs(55),
             tokio::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "steer_does_not_stop_or_replay", "--nocapture"])
                 .env("MESH_TEST_STEER_WORKER", "1")
                 .env("HOME", home.path())
                 .env_remove("MESHAGENT_HOME")
-                .env("MESHAGENT_CODEX_BIN", bin)
-                .kill_on_drop(true)
-                .output(),
+                .env("MESHAGENT_CODEX_BIN", bin),
         )
-        .await??;
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return Ok(());
+        .await;
     }
     let data = TempDir::create()?;
     let hub = Running::boot(data.path()).await?;

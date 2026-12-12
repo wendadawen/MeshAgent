@@ -1,10 +1,8 @@
 //! 第 1 阶段端到端测试：管理员停机、后台重启无感续聊与断线重连补齐。
 
-mod common;
-
 use std::path::Path;
 
-use common::*;
+use crate::common::*;
 use mesh_connector::{HubConnector, HubEvent, HubPool};
 use mesh_protocol::{Command, Reply};
 use tokio::sync::broadcast;

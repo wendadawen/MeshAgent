@@ -65,12 +65,16 @@ sudo DOMAIN=relay.example.com bash deploy-wss-relay.sh
 需本机已安装 Rust（≥ 1.88）与 Node.js（≥ 22）：
 
 ```bash
-make install   # 首次安装前端与移动端依赖
-make dev       # 开发模式启动桌面端与热更新前端
-make fmt       # 格式化全仓 Rust 与前端代码
-make test      # 完整验收（架构守卫、格式、协议同步、Clippy、单测、E2E、前端与桌面端检查）
-make build     # 打包本地 macOS 应用（输出到 target/release/bundle/macos/MeshAgent.app）
+make install        # 首次安装前端与桌面端依赖
+make dev            # 开发模式启动桌面端与热更新前端
+make fmt            # 格式化全仓 Rust 与前端代码
+make test-ui        # 日常界面自检
+make test-sessions  # 日常会话回归，不调用真实模型
+make test           # 提交前完整验收，包含桌面和移动端检查
+make build          # 打包本地 macOS 应用（输出到 target/release/bundle/macos/MeshAgent.app）
 ```
+
+开发与测试默认不生成调试符号。需要断点调试时运行 `CARGO_PROFILE_DEV_DEBUG=2 make dev`。各工作树使用独立的 `target/`，不要跨分支共用。升级旧工作树后如需释放空间，可在没有编译任务时运行 `cargo clean --profile dev`，只清理开发构建。
 
 运行数据默认保存在 `~/.meshagent/`（可在「设置 → Hub 服务」查看路径与实时日志）。
 

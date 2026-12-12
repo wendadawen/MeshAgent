@@ -1,12 +1,10 @@
 //! 真实 Hub 连接一个本地模拟 ACP 子进程，不调用真实 CLI 或用户账号。
 #![cfg(unix)]
 
-mod common;
-
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use common::*;
+use crate::common::*;
 use mesh_connector::{HubConnector, HubEvent, HubPool};
 use mesh_protocol::{Command, ErrorCode, Event, EventEnvelope, PermissionMode, ProviderKind};
 use tokio::sync::broadcast;
@@ -156,25 +154,16 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
         let stub = home.path().join("cursor-mock");
         std::fs::write(&stub, STUB)?;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700))?;
-        let result = tokio::time::timeout(
+        return crate::run_worker(
+            "cursor_continuity::cursor_continuity",
             Duration::from_secs(55),
             tokio::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "cursor_continuity", "--nocapture"])
                 .env_remove("MESHAGENT_HOME")
                 .env("HOME", home.path())
                 .env("MESHAGENT_CURSOR_BIN", &stub)
-                .env("MESH_TEST_ACP_WORKER", "1")
-                .kill_on_drop(true)
-                .output(),
+                .env("MESH_TEST_ACP_WORKER", "1"),
         )
-        .await??;
-        assert!(
-            result.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        return Ok(());
+        .await;
     }
 
     let data = TempDir::create()?;
