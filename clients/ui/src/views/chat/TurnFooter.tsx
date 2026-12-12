@@ -69,7 +69,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
     );
     const liveRate = liveTokRate(turn, now);
     const liveTtft = calcTurnTiming(turn).ttft;
-    const liveTtftText = liveTtft.ms !== null ? `TTFT ${formatTtft(liveTtft)}` : null;
+    const liveTtftText = liveTtft.value !== null ? `TTFT ${formatTtft(liveTtft)}` : null;
     return (
       <div className={`${styles.foot} ${styles.footLive}`}>
         <span>

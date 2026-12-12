@@ -9,9 +9,6 @@
   font-variant-numeric: tabular-nums;
   color: var(--color-text-3);
   white-space: nowrap;
-  transition:
-    background 0.15s,
-    color 0.15s;
 }
 
 .triggerOpen {
@@ -26,101 +23,26 @@
   }
 }
 
-.panel {
+.detail {
   flex-basis: 100%;
   order: 1;
-  width: 100%;
-  margin-top: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  color: var(--color-text-2);
-  font-size: var(--fs-xs);
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-}
-
-.rows {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 8px;
-}
-
-.head {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 148px;
-}
-
-.label {
-  color: var(--color-text-3);
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--color-line-strong);
   font-size: var(--fs-2xs);
-  min-width: 34px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  color: var(--color-text-3);
+  overflow-wrap: anywhere;
 }
 
 .val {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text);
-  font-size: var(--fs-xs);
-}
-
-.badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 5px;
-  border-radius: var(--radius-full);
-  font-size: var(--fs-2xs);
-  line-height: 1.5;
-  white-space: nowrap;
-}
-
-.badgeObserved {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-}
-
-.badgeEstimated {
-  background: var(--color-warn-soft);
-  color: var(--color-warn);
-}
-
-.badgeUnknown {
-  background: var(--color-active);
-  color: var(--color-text-3);
-}
-
-.note {
-  color: var(--color-text-3);
-  font-size: var(--fs-2xs);
-}
-
-.meta {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin-top: 7px;
-  padding-top: 7px;
-  border-top: 1px solid var(--color-line);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text-3);
+  color: var(--color-text-2);
 }
 
 .scope {
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--color-line);
-  font-size: var(--fs-2xs);
+  margin-top: 2px;
   color: var(--color-text-4);
 }
 
@@ -128,9 +50,5 @@
   .trigger {
     min-height: 30px;
     padding: 3px 8px;
-  }
-
-  .head {
-    min-width: 0;
   }
 }

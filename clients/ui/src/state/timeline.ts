@@ -14,7 +14,7 @@ import {
   upsertQuestionPart,
 } from "./timelineHelpers";
 export { reconcilePending };
-import { EMPTY_TIMING, markStreamInterruption, recordStreamTiming } from "./timing";
+import { EMPTY_TIMING, markPreBlocked, recordStreamTiming } from "./timing";
 import type { Entry, Part, Timeline, TurnEntry } from "./types";
 
 export const EMPTY_TIMELINE: Timeline = {
@@ -166,7 +166,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         ...turn,
         turnId: ev.turn_id,
         lastStreamAt: null,
-        timing: markStreamInterruption(turn.timing),
+        timing: markPreBlocked(turn.timing),
         parts: [
           ...turn.parts,
           { kind: "steer", id: `steer:${env.seq}`, text: ev.text, images: ev.images, ts: env.ts },
@@ -195,7 +195,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
-        timing: markStreamInterruption(turn.timing),
+        timing: markPreBlocked(turn.timing),
         parts: [
           ...turn.parts,
           {
@@ -229,7 +229,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         // 跨页切分在 tool_started 与 tool_finished 之间时暂存终态，等待向上翻页缝合。
         return {
           ...turn,
-          timing: markStreamInterruption(turn.timing),
+          timing: markPreBlocked(turn.timing),
           parts: [
             ...next,
             {
@@ -249,7 +249,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
-        timing: markStreamInterruption(turn.timing),
+        timing: markPreBlocked(turn.timing),
         parts: upsertApprovalPart(turn.parts, ev.request, env.ts),
       }));
     case "approval_resolved":
@@ -280,7 +280,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
-        timing: markStreamInterruption(turn.timing),
+        timing: markPreBlocked(turn.timing),
         parts: upsertQuestionPart(turn.parts, ev.request, env.ts),
       }));
     case "question_resolved":

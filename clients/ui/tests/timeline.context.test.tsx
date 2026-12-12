@@ -403,8 +403,8 @@ describe("timeline contextHistory & cross-page stitching", () => {
     const partialTurn = current.entries[0];
     expect(partialTurn?.kind).toBe("turn");
     if (partialTurn?.kind === "turn") {
-      expect(calcTurnTiming(partialTurn).ttft.quality).toBe("unknown");
-      expect(calcTurnTiming(partialTurn).tpot.quality).toBe("unknown");
+      expect(calcTurnTiming(partialTurn).ttft.value).toBeNull();
+      expect(calcTurnTiming(partialTurn).tpot.value).toBeNull();
     }
 
     const stitched = prependOlderEvents(olderPage, false, current);
@@ -413,9 +413,8 @@ describe("timeline contextHistory & cross-page stitching", () => {
     if (mergedTurn?.kind === "turn") {
       const timing = calcTurnTiming(mergedTurn);
       expect(mergedTurn.genMs).toBe(500);
-      expect(timing.ttft.quality).toBe("observed");
-      expect(timing.ttft.ms).toBe(600);
-      expect(timing.tpot.quality).toBe("estimated");
+      expect(timing.ttft).toMatchObject({ value: 600, estimated: false });
+      expect(timing.tpot.estimated).toBe(true);
     }
   });
 });
