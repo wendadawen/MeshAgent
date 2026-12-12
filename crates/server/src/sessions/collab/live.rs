@@ -1,4 +1,4 @@
-//! 协作轮次实时增量事件发布：脱敏清洗、持锁无重入广播与精确处理回执通知。
+//! 协作轮次实时增量事件发布：载荷剥离、持锁无重入广播与精确处理回执通知。
 
 use std::collections::HashSet;
 
@@ -6,20 +6,13 @@ use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, EventEnvelope};
 use tokio::sync::MutexGuard;
 
 use crate::sessions::SessionError;
-use crate::sessions::collab::{MAX_COLLAB_ERROR_CHARS, truncate_chars};
 use crate::sessions::engine::{self, Engine};
 
-/// 清洗协作事件载荷：剥离正文摘要，仅在失败终态保留有界短错误，绝不泄露正文、工具或敏感内容。
-pub(super) fn sanitize_collab_turn_event(mut turn: CollabTurn) -> CollabTurn {
+/// 剥离协作轮次中的正文摘要与原始错误字符串，仅保留父对话所需的状态与序号边界；
+/// 原始错误详情仅在授权后按轮读取或回放时获取。
+pub(super) fn strip_collab_turn_payload(mut turn: CollabTurn) -> CollabTurn {
     turn.summary = None;
-    turn.error = if turn.status == CollabTurnStatus::Error {
-        turn.error
-            .as_deref()
-            .map(|detail| truncate_chars(detail, MAX_COLLAB_ERROR_CHARS))
-            .filter(|detail| !detail.is_empty())
-    } else {
-        None
-    };
+    turn.error = None;
     turn
 }
 
@@ -38,7 +31,7 @@ pub(in crate::sessions) async fn publish_collab_turn_locked(
             "协作事件缺少有效的父子会话或轮次标识".into(),
         ));
     }
-    let clean = sanitize_collab_turn_event(turn);
+    let clean = strip_collab_turn_payload(turn);
     let parent_id = clean.parent_id.clone();
     let envelope = engine
         .store
@@ -47,15 +40,6 @@ pub(in crate::sessions) async fn publish_collab_turn_locked(
         .map_err(engine::map_store)?;
     let _ = engine.events.send(envelope.clone());
     Ok(envelope)
-}
-
-/// 独立获取 `publish_lock` 落盘并广播单条协作轮次增量事件（调用方严禁已持有 `publish_lock`）。
-pub(super) async fn publish_collab_turn(
-    engine: &Engine,
-    turn: CollabTurn,
-) -> Result<EventEnvelope, SessionError> {
-    let guard = engine.publish_lock.lock().await;
-    publish_collab_turn_locked(engine, &guard, turn).await
 }
 
 /// 精确标记明确终态 `turn_ids` 为已处理，并仅为本次真正发生状态变更的持久化轮次发布增量通知。

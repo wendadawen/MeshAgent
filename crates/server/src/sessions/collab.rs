@@ -427,15 +427,6 @@ impl SessionManager {
         begin_collab_turn(&self.engine, &live, TurnKind::Chat, text, dispatch).await
     }
 
-    /// 落盘并广播一条归属父会话的协作轮次增量通知（自动脱敏，不含正文、工具或敏感信息）。
-    pub async fn publish_collab_turn(
-        &self,
-        turn: CollabTurn,
-    ) -> Result<EventEnvelope, SessionError> {
-        self.ensure_top_level_parent(&turn.parent_id).await?;
-        live::publish_collab_turn(&self.engine, turn).await
-    }
-
     /// 按父会话与明确终态 `turn_id` 列表幂等标记已处理（`Running` 轮次与其他父会话轮次绝不被消费），
     /// 并仅为本次真实更新的轮次发布父归属增量通知。
     pub async fn mark_collab_turns_handled(

@@ -8,6 +8,7 @@ use mesh_protocol::{
 };
 
 use crate::sessions::SessionError;
+use crate::sessions::collab::live::strip_collab_turn_payload;
 use crate::sessions::collab::{MAX_COLLAB_ERROR_CHARS, truncate_chars};
 use crate::sessions::engine;
 use crate::sessions::manager::SessionManager;
@@ -68,7 +69,7 @@ impl TailTextBuf {
 }
 
 impl SessionManager {
-    /// 只读查询父会话的协作轮次列表（按索引查询，绝不扫描全库，绝不消费 `handled_at`）。
+    /// 只读查询父会话的协作轮次列表（按索引查询，剥离摘要与原始错误，绝不扫描全库，绝不消费 `handled_at`）。
     pub async fn list_collab_turns(
         &self,
         parent_id: &str,
@@ -76,11 +77,13 @@ impl SessionManager {
         unhandled_only: bool,
     ) -> Result<Vec<CollabTurn>, SessionError> {
         self.ensure_top_level_parent(parent_id).await?;
-        self.engine
+        let turns = self
+            .engine
             .store
             .list_collab_turns(parent_id, child_id, unhandled_only)
             .await
-            .map_err(engine::map_store)
+            .map_err(engine::map_store)?;
+        Ok(turns.into_iter().map(strip_collab_turn_payload).collect())
     }
 
     /// 只读构建主会话协作视图（合并直属子会话与 `collab_turns`，含已脱离与旧版已归档记录，绝不消费 `handled_at`）。
@@ -112,14 +115,16 @@ impl SessionManager {
             attached_map.insert(child.id.clone(), child);
         }
         for turn in turns {
-            if !attached_map.contains_key(&turn.child_id) && !by_child.contains_key(&turn.child_id)
+            let clean = strip_collab_turn_payload(turn);
+            if !attached_map.contains_key(&clean.child_id)
+                && !by_child.contains_key(&clean.child_id)
             {
-                order.push(turn.child_id.clone());
+                order.push(clean.child_id.clone());
             }
             by_child
-                .entry(turn.child_id.clone())
+                .entry(clean.child_id.clone())
                 .or_default()
-                .push(turn);
+                .push(clean);
         }
         let mut result = Vec::with_capacity(order.len());
         for child_id in order {
