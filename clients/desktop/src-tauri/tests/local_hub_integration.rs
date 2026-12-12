@@ -103,12 +103,15 @@ async fn opening_local_hub_and_querying_status_never_auto_starts_hub() -> Result
         data_dir: Some(missing_dir.clone()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(server_bin.clone()),
+        launch_agents_dir: None,
     });
     for _ in 0..2 {
         let status = cold_hub.status().await;
         assert!(status.supported);
         assert!(!status.running);
         assert!(status.pairing_code.is_none());
+        assert_eq!(status.auto_start_supported, Some(false));
+        assert_eq!(status.auto_start_enabled, Some(false));
     }
     assert!(!missing_dir.exists());
 
@@ -124,6 +127,7 @@ async fn opening_local_hub_and_querying_status_never_auto_starts_hub() -> Result
         data_dir: Some(stale_dir.clone()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(server_bin),
+        launch_agents_dir: None,
     });
     let status = stale_hub.status().await;
     assert!(status.supported);
@@ -159,6 +163,7 @@ async fn external_running_hub_is_reused_and_never_stopped_by_stop_managed() -> R
         data_dir: Some(dir.path().to_path_buf()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(dir.path().join("must-not-spawn-mesh-server")),
+        launch_agents_dir: None,
     });
 
     let deadline = tokio::time::Instant::now() + START_WAIT;
@@ -196,6 +201,7 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
         data_dir: Some(data_dir.path().to_path_buf()),
         bind_addr: Some("127.0.0.1:0".into()),
         server_bin: Some(find_server_binary()?),
+        launch_agents_dir: None,
     });
     let _cleanup = ManagedHubGuard(&local_hub);
     assert!(!local_hub.status().await.running);

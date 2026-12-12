@@ -175,6 +175,19 @@ pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResu
         .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }
 
+/// 显式开启或关闭同机 Hub 登录自启（仅写入或移除本应用登录项，不自动启动或停止服务）。
+#[tauri::command]
+pub async fn mesh_set_local_hub_auto_start(
+    state: State<'_, DesktopState>,
+    enabled: bool,
+) -> CommandResult<LocalHubStatus> {
+    state
+        .local_hub
+        .set_auto_start(enabled)
+        .await
+        .map_err(ErrorPayload::from)
+}
+
 /// 使用系统默认浏览器打开外部链接，通过标准 URL 解析严格限定有效主机名的 `http://` 与 `https://` 链接。
 #[tauri::command]
 pub fn mesh_open_external(url: String) -> CommandResult<()> {

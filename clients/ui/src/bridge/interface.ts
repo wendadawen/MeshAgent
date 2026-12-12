@@ -81,6 +81,10 @@ export interface LocalHubStatus {
   supported: boolean;
   running: boolean;
   pairingCode: string | null;
+  /** 宿主是否支持配置同机 Hub 登录自启（仅可靠的 macOS 安装支持）。 */
+  autoStartSupported?: boolean;
+  /** 本机 Hub 登录自启当前是否已开启（默认关闭）。 */
+  autoStartEnabled?: boolean;
 }
 
 /** 客户端运行的宿主平台类型。 */
@@ -148,6 +152,8 @@ export interface ClientBridge {
   localHubStatus(): Promise<LocalHubStatus>;
   /** 启动同机 Hub 并等到可连接（仅 canStartLocalHub 为真时可用）。 */
   startLocalHub(): Promise<void>;
+  /** 显式开启或关闭同机 Hub 登录自启（仅桌面宿主提供，不自动启动服务）。 */
+  setLocalHubAutoStart?(enabled: boolean): Promise<LocalHubStatus>;
   /** 弹出系统通知（仅 canNativeNotify 为真且非宿主直发时使用）。 */
   notify(title: string, body: string): Promise<void>;
   /** 将用户通知开关同步到原生宿主（供后台直接发送系统通知时判定）。 */
