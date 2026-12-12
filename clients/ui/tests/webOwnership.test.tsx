@@ -50,7 +50,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
   let baseSession: Session;
 
   beforeEach(async () => {
-    useMesh.setState({ panels: {}, mode: "chat", toasts: [], webOpenRequest: null });
+    useMesh.setState({ panels: {}, mode: "chat", toasts: [] });
     bridge = createMockBridge();
     stopConnection = startConnection(bridge);
     await waitFor(() => {
@@ -68,9 +68,9 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
   });
 
   it("保留已有页面选择、画面接管与窄屏输入，不暴露任意地址导航或新建标签", async () => {
-    bridge.capabilities = () => ({
-      ...createMockBridge().capabilities(),
-      hasHardwareKeyboard: false,
+    Object.defineProperty(bridge, "capabilities", {
+      value: { ...bridge.capabilities, hasHardwareKeyboard: false },
+      configurable: true,
     });
     const rawInvoke = bridge.invoke.bind(bridge);
     const cmds: Command[] = [];
@@ -225,7 +225,14 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
         hubId: "hub-2",
         connection: {
           state: "connected",
-          server: { hub_id: "hub-2", hub_name: "Hub 2", version: "1", protocol_version: 4 },
+          server: {
+            node_id: "hub-2",
+            name: "Hub 2",
+            version: "1",
+            platform: "macos",
+            data_dir: "/tmp/hub2",
+            log_path: "/tmp/hub2/hub.log",
+          },
           latestSeq: 1,
           latencyMs: 5,
           via: "lan",

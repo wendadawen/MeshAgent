@@ -1,11 +1,24 @@
-// 统一链接路由：网页 URL 在 Hub 宿主机 Chrome + MeshAgent 内部「网页」打开；本地文件直达「文件」标签页。
+// 统一链接路由：普通网页与直接下载经安全校验后交由本机系统浏览器打开；本地文件直达「文件」标签页。
 
 import { isOnThisMachine, openExternalUrl } from "./connection";
 import { toast, useMesh } from "./store";
-import { copyText, openWorkspaceFile, openWorkspaceWeb } from "./ui";
+import { copyText, openWorkspaceFile } from "./ui";
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const DANGEROUS_SCHEME_RE = /^(javascript|vbscript|data|blob):/i;
 const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
+
+function parseSafeHttpUrl(raw: string): URL | null {
+  const clean = raw.trim();
+  if (!clean || CONTROL_CHAR_RE.test(clean)) return null;
+  try {
+    const u = new URL(clean);
+    const bad = !/^https?:$/.test(u.protocol) || u.username || u.password;
+    return bad || !u.hostname.replace(/\.$/, "").trim() ? null : u;
+  } catch {
+    return null;
+  }
+}
 
 function safeDecode(raw: string): string {
   try {
@@ -17,8 +30,9 @@ function safeDecode(raw: string): string {
 
 function hubLocalHost(hostname: string): boolean {
   const host = hostname.replace(/\.$/, "");
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true;
-  if (/^\[(?:::1\]|::ffff:|f[cd]|fe[89ab])/.test(host)) return true;
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local"))
+    return true;
+  if (/^\[(?:::1?\]|::ffff:|f[cd]|fe[89ab])/.test(host)) return true;
   if (!host.includes(".") && !host.startsWith("[")) return true;
   const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
   if (!ip) return false;
@@ -34,24 +48,20 @@ function hubLocalHost(hostname: string): boolean {
   );
 }
 
-/** 回环和内网地址由 Hub 宿主机的浏览器访问。 */
+/** 回环和内网地址仅归属 Hub 宿主机，非同机客户端不可直接外部打开。 */
 export function canOpenDownloadOnClient(raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    if (!["http:", "https:"].includes(url.protocol)) return false;
-    if (!hubLocalHost(url.hostname)) return true;
-    const state = useMesh.getState();
-    return isOnThisMachine(state.hubs.find((hub) => hub.hubId === state.hubId));
-  } catch {
-    return false;
-  }
+  const url = parseSafeHttpUrl(raw);
+  if (!url) return false;
+  if (!hubLocalHost(url.hostname)) return true;
+  const state = useMesh.getState();
+  return isOnThisMachine(state.hubs.find((hub) => hub.hubId === state.hubId));
 }
 
 /** 安装包、压缩包等直接下载地址由当前设备的系统浏览器处理。 */
 export function directDownloadUrl(raw: string, currentPageUrl?: string): string | null {
+  const url = parseSafeHttpUrl(raw);
+  if (!url || !canOpenDownloadOnClient(url.href)) return null;
   try {
-    const url = new URL(raw.trim());
-    if (!canOpenDownloadOnClient(url.href)) return null;
     // 已打开的同源页面可能依赖 Hub 浏览器的登录态，继续在当前浏览器下载。
     if (currentPageUrl && new URL(currentPageUrl).origin === url.origin) {
       return null;
@@ -181,15 +191,19 @@ function parseFileTarget(rawHref: string): {
 /** 统一处理对话或 Markdown 文件预览中的任意链接点击。 */
 export function handleMarkdownLink(sessionId: string, rawHref: string, baseFilePath?: string) {
   const href = rawHref.trim();
-  if (!href || DANGEROUS_SCHEME_RE.test(href)) return;
+  if (!href || CONTROL_CHAR_RE.test(href) || DANGEROUS_SCHEME_RE.test(href)) return;
 
   // 纯页内锚点（例如 `#section-1`）暂不跳离当前视图。
   if (href.startsWith("#")) return;
 
   if (/^https?:\/\//i.test(href)) {
-    const download = directDownloadUrl(href);
-    if (download) openExternalUrl(download);
-    else openWorkspaceWeb(sessionId, href);
+    const url = parseSafeHttpUrl(href);
+    if (!url) return;
+    if (!canOpenDownloadOnClient(url.href)) {
+      toast("该链接属于 Hub 主机本地地址，无法在当前设备打开", "alert", "", "error");
+      return;
+    }
+    openExternalUrl(directDownloadUrl(url.href) ?? url.href);
     return;
   }
 

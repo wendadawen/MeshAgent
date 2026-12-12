@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMockBridge } from "../src/bridge/mock";
 import { makeSession } from "../src/bridge/mockData";
 import { Markdown } from "../src/components/Markdown";
+import { openExternalUrl, startConnection } from "../src/state/connection";
 import {
   directDownloadUrl,
   handleMarkdownLink,
@@ -9,10 +11,13 @@ import {
   resolveRelativeWorkspacePath,
 } from "../src/state/linkRouter";
 import { useMesh } from "../src/state/store";
+import * as ui from "../src/state/ui";
 
 describe("linkRouter", () => {
   beforeEach(() => {
     useMesh.setState({
+      hubId: null,
+      hubs: [],
       sessions: [
         makeSession({
           id: "s1",
@@ -24,7 +29,6 @@ describe("linkRouter", () => {
       ],
       panels: {},
       fileOpenRequest: null,
-      webOpenRequest: null,
       toasts: [],
     });
   });
@@ -43,7 +47,7 @@ describe("linkRouter", () => {
     fireEvent.click(screen.getByText("Android 安装包"));
     expect(open).toHaveBeenCalledWith(dmg, "_blank", "noopener,noreferrer");
     expect(open).toHaveBeenCalledWith(apk, "_blank", "noopener,noreferrer");
-    expect(useMesh.getState().webOpenRequest).toBeNull();
+    expect("webOpenRequest" in useMesh.getState()).toBe(false);
     expect(useMesh.getState().panels.s1).toBeUndefined();
     expect(directDownloadUrl("https://example.com/archive%2Ezip?token=abc")).toBeTruthy();
     expect(directDownloadUrl("https://github.com/example/app/releases/latest/download/asset")).toBeTruthy();
@@ -64,14 +68,94 @@ describe("linkRouter", () => {
     expect(directDownloadUrl(local)).toBe(local);
   });
 
-  it("网页链接在 Hub 宿主机 Chrome 对应的内部网页标签打开", () => {
-    handleMarkdownLink("s1", "https://arxiv.org/abs/2501.00001");
-    const state = useMesh.getState();
-    expect(state.webOpenRequest?.sessionId).toBe("s1");
-    expect(state.webOpenRequest?.url).toBe("https://arxiv.org/abs/2501.00001");
-    expect(state.panels.s1?.open).toBe(true);
-    expect(state.panels.s1?.tab).toBe("web");
-    expect(state.fileOpenRequest).toBeNull();
+  it("聊天中点击普通 http/https 链接走本机外部打开，绝不在远端浏览器导航", async () => {
+    const bridge = createMockBridge();
+    const external = vi.spyOn(bridge, "openExternal").mockResolvedValue(undefined);
+    const invokeSpy = vi.spyOn(bridge, "invoke");
+    const stop = startConnection(bridge);
+    try {
+      await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+      const sid = useMesh.getState().sessions[0]!.id;
+      const url = "https://arxiv.org/abs/2501.00001";
+      render(<Markdown text={`[论文](${url})`} onOpenLink={(href) => handleMarkdownLink(sid, href)} />);
+      fireEvent.click(screen.getByText("论文"));
+
+      expect(external).toHaveBeenCalledWith(url);
+      const state = useMesh.getState();
+      expect("webOpenRequest" in state).toBe(false);
+      expect("openWorkspaceWeb" in ui).toBe(false);
+      expect("addWebTab" in ui).toBe(false);
+      expect(state.panels[sid]).toBeUndefined();
+      expect(state.fileOpenRequest).toBeNull();
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) => cmd.type === "web_cdp_new_tab" || cmd.type === "web_cdp_navigate",
+        ),
+      ).toBe(false);
+    } finally {
+      stop();
+    }
+  });
+
+  it("阻断恶意 URL、危险协议与非同机 Hub 本地地址误开", () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const copy = vi.spyOn(ui, "copyText").mockImplementation(() => undefined);
+    const remoteHub = {
+      hubId: "hub-r",
+      name: "Remote",
+      lanUrls: ["ws://192.168.1.5:39771/ws"],
+      relayUrl: null,
+      networkMode: "lan_only" as const,
+    };
+    useMesh.setState({ hubId: "hub-r", hubs: [remoteHub] });
+
+    for (const bad of [
+      "https://",
+      "https://.",
+      "https://example.com/\r\ninject",
+      "https://example.com/\u0000x",
+      "https://trusted.com@evil.com/login",
+      "http://evil com/path",
+      "javascript:alert(1)",
+      "java\nscript:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "blob:https://example.com/1",
+    ]) {
+      handleMarkdownLink("s1", bad);
+      openExternalUrl(bad);
+    }
+    expect(open).not.toHaveBeenCalled();
+
+    handleMarkdownLink("s1", "mailto:ops@example.com");
+    handleMarkdownLink("s1", "custom://open/x");
+    expect(open).not.toHaveBeenCalled();
+    expect(copy).toHaveBeenCalledTimes(2);
+
+    for (const localUrl of [
+      "http://127.0.0.1:3000/dashboard",
+      "http://localhost:8080/api",
+      "http://[::1]:5173/",
+      "http://[::]:8080/",
+      "http://0.0.0.0:8000/",
+      "http://192.168.1.5:3000/",
+      "http://10.0.0.2/admin",
+      "http://172.16.0.1/status",
+      "http://169.254.169.254/latest/meta-data",
+      "http://intranet/secret",
+      "http://printer.local/",
+      "http://2130706433:8080/",
+      "http://[::ffff:127.0.0.1]:8080/",
+    ]) {
+      handleMarkdownLink("s1", localUrl);
+    }
+    expect(open).not.toHaveBeenCalled();
+    expect(useMesh.getState().panels.s1).toBeUndefined();
+    expect(useMesh.getState().toasts.some((t) => t.tone === "error")).toBe(true);
+
+    useMesh.setState({ hubs: [{ ...remoteHub, lanUrls: ["ws://127.0.0.1:39771/ws"] }] });
+    handleMarkdownLink("s1", "http://127.0.0.1:3000/dashboard");
+    expect(open).toHaveBeenCalledWith("http://127.0.0.1:3000/dashboard", "_blank", "noopener,noreferrer");
   });
 
   it("真实 Markdown 渲染的 file:// 行号链接可直接点击打开并阻断 javascript: 协议", () => {

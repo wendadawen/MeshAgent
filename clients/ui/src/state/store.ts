@@ -76,8 +76,6 @@ export interface MeshState {
     endLine?: number;
     tick: number;
   } | null;
-  /** 跨组件请求在工作区「网页」标签页（Hub 宿主机 Chrome）直接打开指定 URL。 */
-  webOpenRequest: { sessionId: string; url: string; tick: number } | null;
   dialog: Dialog | null;
   lightbox: string | null;
   /** 每次递增都让输入框获得焦点。 */
@@ -121,7 +119,6 @@ export const useMesh = create<MeshState>()(() => ({
   panels: {},
   composerInsert: null,
   fileOpenRequest: null,
-  webOpenRequest: null,
   dialog: null,
   lightbox: null,
   focusTick: 0,

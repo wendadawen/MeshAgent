@@ -76,15 +76,19 @@ export function applyHubName(hubId: string | null, name: string) {
   }));
 }
 
-/** 使用系统默认浏览器打开外部 HTTP(S) 链接。 */
+/** 使用系统默认浏览器打开外部 HTTP(S) 链接（阻断控制字符、内嵌凭证与无效主机名）。 */
 export function openExternalUrl(url: string) {
   const clean = url.trim();
-  if (!/^https?:\/\//i.test(clean)) return;
-  if (!bridge) {
-    window.open(clean, "_blank", "noopener,noreferrer");
-    return;
+  if (!clean || /[\u0000-\u001f\u007f]/.test(clean)) return;
+  try {
+    const u = new URL(clean);
+    const bad = !/^https?:$/.test(u.protocol) || u.username || u.password;
+    if (bad || !u.hostname.replace(/\.$/, "").trim()) return;
+    if (!bridge) window.open(u.href, "_blank", "noopener,noreferrer");
+    else void bridge.openExternal(u.href).catch(reportError);
+  } catch {
+    // 非法 URL 静默拒绝，避免交给宿主外部打开。
   }
-  void bridge.openExternal(clean).catch(reportError);
 }
 
 /** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件。 */
@@ -257,7 +261,6 @@ function clearHubState() {
     panels: {},
     composerInsert: null,
     fileOpenRequest: null,
-    webOpenRequest: null,
     lastSeq: 0,
     lightbox: null,
     settingsPage: null,
