@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
-use mesh_protocol::{Event, Session};
+use mesh_protocol::{Event, Session, SessionStatus};
 
 use super::{NotificationPayload, NotifyKind, NotifyPrefs, NotifyTarget};
 
@@ -48,15 +48,25 @@ impl<K: Eq + Hash + Clone> BoundedKeySet<K> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct SessionMeta {
     title: Option<String>,
     /// 真实父会话归属：仅来自协议 `Session.parent_id`，绝不根据标题或正文猜测。
-    is_child: bool,
+    parent_id: Option<String>,
+    status: SessionStatus,
     archived: bool,
+    /// 仅来自 `Event::QueueUpdated`，标记该会话是否存在待发出队列项。
+    has_queued: bool,
     /// 最近一次已知权威序号，防止 `Reply::Events` 中较旧的 `SessionUpdated` 倒灌覆盖新状态。
     last_seq: u64,
     touched: u64,
+}
+
+fn is_busy(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Running | SessionStatus::WaitingApproval
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +107,30 @@ impl HubNotifyState {
         }
     }
 
+    fn next_touch(&mut self) -> u64 {
+        self.touch_clock = self.touch_clock.saturating_add(1);
+        self.touch_clock
+    }
+
+    fn evict_sessions_if_full(&mut self) {
+        if self.sessions.len() < MAX_SESSION_CACHE {
+            return;
+        }
+        // 优先淘汰已归档与最久未活跃的会话，避免误删当前活跃子会话归属或排队事实。
+        let mut order: Vec<(bool, bool, u64, String)> = self
+            .sessions
+            .iter()
+            .map(|(id, meta)| {
+                let active = !meta.archived && (meta.has_queued || is_busy(meta.status));
+                (!meta.archived, active, meta.touched, id.clone())
+            })
+            .collect();
+        order.sort_unstable();
+        for (_, _, _, old_id) in order.into_iter().take(MAX_SESSION_CACHE / 2) {
+            self.sessions.remove(&old_id);
+        }
+    }
+
     pub(super) fn record_session(&mut self, session: &Session, seq: Option<u64>) {
         let sid = session.id.trim();
         if sid.is_empty() {
@@ -108,58 +142,90 @@ impl HubNotifyState {
         {
             return;
         }
-        let is_child = session
+        let parent_id = session
             .parent_id
             .as_deref()
-            .is_some_and(|parent| !parent.trim().is_empty());
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_owned);
         let next_title = (!session.title.trim().is_empty()).then(|| session.title.clone());
-        self.touch_clock = self.touch_clock.saturating_add(1);
-        let touched = self.touch_clock;
+        let touched = self.next_touch();
         let meta_seq = seq.unwrap_or(self.last_seen_seq);
 
         if let Some(existing) = self.sessions.get_mut(sid) {
             if let Some(title) = next_title {
                 existing.title = Some(title);
             }
-            existing.is_child = is_child;
+            existing.parent_id = parent_id;
+            existing.status = session.status;
             existing.archived = session.archived;
+            if session.archived {
+                existing.has_queued = false;
+            }
             existing.last_seq = existing.last_seq.max(meta_seq);
             existing.touched = touched;
             return;
         }
 
-        if self.sessions.len() >= MAX_SESSION_CACHE {
-            // 优先淘汰已归档与最久未活跃的会话，避免误删当前活跃子会话归属。
-            let mut order: Vec<(bool, u64, String)> = self
-                .sessions
-                .iter()
-                .map(|(id, meta)| (!meta.archived, meta.touched, id.clone()))
-                .collect();
-            order.sort_unstable();
-            for (_, _, old_id) in order.into_iter().take(MAX_SESSION_CACHE / 2) {
-                self.sessions.remove(&old_id);
-            }
-        }
+        self.evict_sessions_if_full();
         self.sessions.insert(
             sid.to_owned(),
             SessionMeta {
                 title: next_title,
-                is_child,
+                parent_id,
+                status: session.status,
                 archived: session.archived,
+                has_queued: false,
                 last_seq: meta_seq,
                 touched,
             },
         );
     }
 
+    fn record_queue(&mut self, session_id: Option<&str>, has_queued: bool) {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let touched = self.next_touch();
+        if let Some(existing) = self.sessions.get_mut(sid) {
+            existing.has_queued = has_queued;
+            existing.touched = touched;
+            return;
+        }
+        if !has_queued {
+            return;
+        }
+        self.evict_sessions_if_full();
+        self.sessions.insert(
+            sid.to_owned(),
+            SessionMeta {
+                has_queued: true,
+                touched,
+                ..SessionMeta::default()
+            },
+        );
+    }
+
     fn is_known_child(&self, session_id: Option<&str>) -> bool {
         session_id
+            .map(str::trim)
             .and_then(|sid| self.sessions.get(sid))
-            .is_some_and(|meta| meta.is_child)
+            .is_some_and(|meta| meta.parent_id.is_some())
+    }
+
+    fn has_pending_followup(&self, session_id: Option<&str>) -> bool {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.sessions.get(sid).is_some_and(|meta| meta.has_queued)
+            || self.sessions.values().any(|meta| {
+                !meta.archived && meta.parent_id.as_deref() == Some(sid) && is_busy(meta.status)
+            })
     }
 
     fn title_for(&self, session_id: Option<&str>) -> String {
         session_id
+            .map(str::trim)
             .and_then(|sid| self.sessions.get(sid))
             .and_then(|meta| meta.title.as_deref())
             .filter(|title| !title.trim().is_empty())
@@ -309,6 +375,9 @@ impl HubNotifyState {
                     }
                 }
             }
+            Event::QueueUpdated { queue } => {
+                self.record_queue(session_id, !queue.is_empty());
+            }
             Event::SessionCleared => {
                 if let Some(target) = session_id {
                     self.catchup_pending
@@ -372,6 +441,10 @@ impl HubNotifyState {
         event: &Event,
     ) -> Option<NotificationPayload> {
         match event {
+            Event::QueueUpdated { queue } => {
+                self.record_queue(session_id, !queue.is_empty());
+                None
+            }
             Event::ApprovalResolved { approval_id, .. } => {
                 self.mark_request_resolved(session_id, approval_id);
                 None
@@ -400,6 +473,9 @@ impl HubNotifyState {
                     return None;
                 }
                 let (kind, body) = if *ok {
+                    if self.has_pending_followup(session_id) {
+                        return None;
+                    }
                     (NotifyKind::Done, prefs.done.then(|| "已完成".to_owned())?)
                 } else {
                     if !prefs.failed {
