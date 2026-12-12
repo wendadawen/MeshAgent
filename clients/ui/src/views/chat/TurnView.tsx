@@ -8,6 +8,7 @@ import { ToolCard, ToolGroup } from "../../components/ToolCard";
 import { answer, decide } from "../../state/actions";
 import { toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
+import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Part, ToolPart, TurnEntry } from "../../state/types";
 import { useMesh } from "../../state/store";
 import { writeClipboard } from "../../state/ui";
@@ -113,8 +114,10 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
   switch (part.kind) {
     case "think":
       return <Thinking text={part.text} live={props.live} />;
-    case "text":
-      return <LiveMarkdown sessionId={sessionId} text={part.text} live={props.live} />;
+    case "text": {
+      const text = assistantReplyText(part.text, props.live);
+      return text ? <LiveMarkdown sessionId={sessionId} text={text} live={props.live} /> : null;
+    }
     case "tool":
       return (
         <ToolCard

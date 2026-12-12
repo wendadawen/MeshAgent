@@ -14,7 +14,11 @@ import {
   tokens,
 } from "../../state/format";
 import { useModels, useSession } from "../../state/selectors";
-import { calcFinishedTokRate, calcLiveTokRate } from "../../state/timelineHelpers";
+import {
+  assistantReplyText,
+  calcFinishedTokRate,
+  calcLiveTokRate,
+} from "../../state/timelineHelpers";
 import type { TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
@@ -75,7 +79,10 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
   if (turn.finishedAt === null) return null;
 
   const fin = turn.finishedAt;
-  const text = turn.parts.flatMap((p) => (p.kind === "text" ? [p.text] : [])).join("\n\n");
+  const text = turn.parts
+    .map((p) => (p.kind === "text" ? assistantReplyText(p.text, false) : ""))
+    .filter(Boolean)
+    .join("\n\n");
   const copy = text ? (
     <IconButton size="sm" className={styles.x} title="复制回答" onClick={() => copyText(text)}>
       <Icon name="copy" size={13} />

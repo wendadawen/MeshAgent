@@ -6,6 +6,20 @@ import type { ContextPoint, Part, Timeline, TurnEntry } from "./types";
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
 const MAX_CONTEXT_POINTS = 200;
 
+const BROWSER_COMPLETE_PREFIX = '::browser-complete{title="';
+
+/** 浏览收尾标记属于界面控制信息。历史分片可能已把它与下一段答复拼在一起。 */
+export function assistantReplyText(text: string, streaming: boolean): string {
+  let visible = text;
+  while (visible.startsWith(BROWSER_COMPLETE_PREFIX)) {
+    const tail = visible.slice(BROWSER_COMPLETE_PREFIX.length);
+    const end = /^[^"\r\n]+"\}(?:\r?\n)?/.exec(tail);
+    if (!end) return streaming && /^[^"\r\n]*"?$/.test(tail) ? "" : visible;
+    visible = tail.slice(end[0].length);
+  }
+  return streaming && BROWSER_COMPLETE_PREFIX.startsWith(visible) ? "" : visible;
+}
+
 export const EMPTY_USAGE: TurnUsage = {
   input_tokens: 0,
   output_tokens: 0,
