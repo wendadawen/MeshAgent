@@ -371,6 +371,7 @@ mod tests {
                 id: "a1".into(),
                 session_id: "s1".into(),
                 tool_name: "Bash".into(),
+                history: None,
                 summary: "ls".into(),
                 detail: None,
                 awaiting_parent: false,

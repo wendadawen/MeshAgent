@@ -164,6 +164,12 @@ pub enum Command {
         approval_id: String,
         decision: ApprovalDecision,
     },
+    /// 仅人可选定一个来源，授予当前请求一次只读快照；截止序号由 Hub 在授权落盘时确定。
+    GrantHistory {
+        session_id: String,
+        approval_id: String,
+        source_session_id: String,
+    },
     /// 回答 Agent 发起的提问。
     RespondQuestion {
         session_id: String,

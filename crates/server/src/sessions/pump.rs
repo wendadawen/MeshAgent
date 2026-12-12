@@ -359,6 +359,7 @@ async fn on_approval(
             && state.session.permission == PermissionMode::Ask;
         let request = ApprovalRequest {
             id: approval_id,
+            history: None,
             session_id: state.session.id.clone(),
             tool_name,
             summary,

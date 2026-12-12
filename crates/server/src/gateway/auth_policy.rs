@@ -178,6 +178,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::BgTaskStop { .. }
         | Command::ReadServerLog { .. }
         | Command::RespondApproval { .. }
+        | Command::GrantHistory { .. }
         | Command::WebBrowserEnsure { .. }
         | Command::WebCdpTargets { .. }
         | Command::WebCdpNewTab { .. }

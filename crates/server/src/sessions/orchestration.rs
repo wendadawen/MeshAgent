@@ -325,6 +325,7 @@ impl SessionManager {
             Some(&sid),
             Event::ApprovalResolved {
                 approval_id: approval_id.to_owned(),
+                history_source_id: None,
                 decision,
                 resolved_by: actor,
             },

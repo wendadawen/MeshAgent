@@ -284,6 +284,10 @@ pub struct ApprovalRequest {
     pub awaiting_parent: bool,
     #[ts(type = "number")]
     pub created_at: i64,
+    // 仅 Hub 发起的跨会话只读请求。必须由人在 Link 上明确选择来源，普通工具审批不能放行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub history: Option<bool>,
 }
 
 /// Agent 提问的快捷选项。

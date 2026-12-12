@@ -103,6 +103,10 @@ pub enum Event {
     ApprovalResolved {
         approval_id: String,
         decision: ApprovalDecision,
+        // 仅在用户授权历史快照时存在。该事件的全局序号即只读快照上界。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        history_source_id: Option<String>,
         #[serde(default)]
         resolved_by: DecisionActor,
     },
@@ -138,7 +142,7 @@ pub enum Event {
     ContextUpdated {
         #[ts(type = "number")]
         used: u64,
-        /// 上下文上限 token 数；0 表示尚未接入。
+        // 上下文上限 token 数；0 表示尚未接入。
         #[ts(type = "number")]
         limit: u64,
         // 未测量时只记录边界或说明该历史水位不可验证。
@@ -155,7 +159,7 @@ pub enum Event {
         ok: bool,
         #[serde(default)]
         interrupted: bool,
-        /// 失败原因；成功或被打断时为空。
+        // 失败原因；成功或被打断时为空。
         error: Option<ErrorPayload>,
         #[serde(default)]
         #[ts(type = "number")]
