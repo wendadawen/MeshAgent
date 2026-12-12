@@ -101,22 +101,37 @@ it("跨页只取最新完整快照，空快照覆盖旧数据；翻到上一轮�
   expect(both.entries[1]).not.toHaveProperty("nativeAgents");
 });
 
-it("即使全部子任务终止也不结束当前回合、不改未读、不通知或提示新消息", () => {
-  useMesh.setState({ activeId: null });
-  expect(ingest([snapshot(2, completed, failed)])).toEqual([]);
-  const state = useMesh.getState();
-  expect(state.sessions[0]).toBe(session);
-  expect(state.runStartedAt).toEqual({ main: 1001 });
-  expect(state.pendingVersion).toBe(0);
-  expect(state.timelines.main).toMatchObject({
-    open: 0,
-    turnCount: 0,
-    lastSeq: 2,
-    lastChatSeq: 1,
-    entries: [{ state: "live", parts: [], nativeAgents: [completed, failed] }],
-  });
-  expect(ingest([env(3, finish)])).toMatchObject([{ kind: "done" }]);
-});
+it.each(["idle", "running"] as const)(
+  "即使全部子任务终止也不结束当前回合、不改未读、不通知或提示新消息；直属协作：%s",
+  (childStatus) => {
+    useMesh.setState((s) => ({
+      activeId: null,
+      sessions: s.sessions.map((item) =>
+        item.id === "child" ? { ...item, status: childStatus } : item,
+      ),
+    }));
+    expect(ingest([snapshot(2, completed, failed)])).toEqual([]);
+    const state = useMesh.getState();
+    expect(state.sessions[0]).toBe(session);
+    expect(state.runStartedAt).toEqual({ main: 1001 });
+    expect(state.pendingVersion).toBe(0);
+    expect(state.timelines.main).toMatchObject({
+      open: 0,
+      turnCount: 0,
+      lastSeq: 2,
+      lastChatSeq: 1,
+      entries: [{ state: "live", parts: [], nativeAgents: [completed, failed] }],
+    });
+    const alerts = ingest([env(3, finish)]);
+    if (childStatus === "idle") {
+      expect(alerts).toMatchObject([{ kind: "done" }]);
+    } else {
+      expect(alerts).toEqual([]);
+    }
+    expect(useMesh.getState().runStartedAt).toEqual({});
+    expect(useMesh.getState().timelines.main).toMatchObject({ open: null, turnCount: 1 });
+  },
+);
 
 it.each([true, false])("主对话独立展示已确认数量、任务、模型与状态，窄屏：%s", (narrow) => {
   const { container } = render(<ChatView narrow={narrow} collapsed={false} onExpand={() => {}} />);
