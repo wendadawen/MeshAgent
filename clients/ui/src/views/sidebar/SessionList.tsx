@@ -1,18 +1,19 @@
-// 侧栏会话列表：置顶、按项目目录分组、无项目组；搜索时平铺显示结果。
+// 侧栏会话列表：仅按顶层主会话组织，搜索归并协作记录到原主会话，归档前整体确认活跃工作。
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { archive, openNewChat, pin, selectSession } from "../../state/actions";
+import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
+import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
 import { SessionRow } from "./SessionRow";
 import styles from "./Sidebar.module.css";
 
 const PREVIEW = 3;
-const KID_PREVIEW = 2;
 
 interface Group {
   key: string;
@@ -35,110 +36,138 @@ function groupByDir(list: Session[]): Group[] {
     map.set(key, g);
   }
   const groups = [...map.values()];
-  const named = groups.filter((g) => g.dir !== null);
-  return [...named, ...groups.filter((g) => g.dir === null)];
+  return [...groups.filter((g) => g.dir !== null), ...groups.filter((g) => g.dir === null)];
+}
+
+function matchesQuery(s: Session, q: string): boolean {
+  return `${titleOf(s)} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q);
+}
+
+/** 搜索同时检索主会话及其协作记录（含旧归档），结果统一收敛到原主会话。 */
+function searchMainSessions(sessions: Session[], q: string): { session: Session; note?: string }[] {
+  const topIds = new Set(sessions.filter((s) => !s.parent_id).map((s) => s.id));
+  const kidHitsByParent = new Map<string, Session[]>();
+  for (const s of sessions) {
+    if (!s.parent_id || !topIds.has(s.parent_id) || !matchesQuery(s, q)) continue;
+    const list = kidHitsByParent.get(s.parent_id) ?? [];
+    list.push(s);
+    kidHitsByParent.set(s.parent_id, list);
+  }
+  const hits: { session: Session; note?: string }[] = [];
+  for (const s of sessions) {
+    if (s.parent_id) continue;
+    const kidHits = kidHitsByParent.get(s.id);
+    if (!matchesQuery(s, q) && !kidHits?.length) continue;
+    let note: string | undefined;
+    if (kidHits?.length) {
+      const prefix = s.archived
+        ? "已归档 · 含协作"
+        : kidHits.every((k) => k.archived)
+          ? "含旧归档协作"
+          : "含协作";
+      note =
+        kidHits.length === 1
+          ? `${prefix}：${titleOf(kidHits[0])}`
+          : `${prefix}：${titleOf(kidHits[0])} 等 ${kidHits.length} 项`;
+    } else if (s.archived) {
+      note = "已归档";
+    }
+    hits.push({ session: s, note });
+  }
+  return hits;
 }
 
 export function SessionList(props: { query: string; narrow: boolean }) {
+  const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const runStartedAt = useMesh((s) => s.runStartedAt);
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [kidsClosed, setKidsClosed] = useState<Record<string, boolean>>({});
-  const [kidsAllShown, setKidsAllShown] = useState<Record<string, boolean>>({});
+  const [pendingArchive, setPendingArchive] = useState<{ plan: ArchivePlan; epoch: number } | null>(
+    null,
+  );
+  const mountedRef = useRef(true);
+  const checkSeqRef = useRef(0);
   const { armed, trigger } = useConfirmAction();
 
-  const archiveGroup = (group: Group) => {
-    void Promise.allSettled(group.sessions.map((s) => archive(s.id, true)));
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    checkSeqRef.current += 1;
+    setPendingArchive(null);
+  }, [hubId]);
+
+  const waitingCollabParents = useMemo(
+    () =>
+      new Set(
+        sessions
+          .filter((s) => s.parent_id && !s.archived && s.status === "waiting_approval")
+          .map((s) => s.parent_id as string),
+      ),
+    [sessions],
+  );
+
+  const archiveIds = (ids: string[]) => void Promise.allSettled(ids.map((id) => archive(id, true)));
+
+  const requestArchive = async (targets: Session[], title: string) => {
+    const epoch = currentHubEpoch();
+    const seq = (checkSeqRef.current += 1);
+    const plan = await buildArchivePlan(targets, title);
+    if (!mountedRef.current || checkSeqRef.current !== seq || !isHubEpoch(epoch) || !plan) return;
+    if (plan.reasons.length > 0) setPendingArchive({ plan, epoch });
+    else archiveIds(plan.sessionIds);
   };
 
-  const kidsOf = (id: string) => sessions.filter((s) => s.parent_id === id && !s.archived);
-  const busy = (s: Session) => s.status === "running" || s.status === "waiting_approval";
-
-  const row = (s: Session, flat = false) => {
-    const kids = flat ? [] : kidsOf(s.id);
-    const open = !kidsClosed[s.id];
-    const idleKids = kids.filter((k) => !busy(k));
-    const isPriorityKid = (k: Session) => busy(k) || k.unread || k.id === activeId;
-    const quietIdle = kids.filter((k) => !isPriorityKid(k));
-    const showAllKids = Boolean(kidsAllShown[s.id]);
-    const hiddenIdleCount = showAllKids ? 0 : Math.max(0, quietIdle.length - KID_PREVIEW);
-    const visibleQuietIds = new Set(
-      (showAllKids ? quietIdle : quietIdle.slice(0, KID_PREVIEW)).map((k) => k.id),
-    );
-    const visibleKids = kids.filter((k) => isPriorityKid(k) || visibleQuietIds.has(k.id));
-    const archiveIdleKids = () => {
-      void Promise.allSettled(idleKids.map((k) => archive(k.id, true)));
-    };
-    const rowProps = {
-      active: !props.narrow && s.id === activeId,
-      unread: s.unread,
-      pinned: s.pinned_at !== null,
-      runStartedAt: runStartedAt[s.id] ?? null,
-      onSelect: () => selectSession(s.id),
-      onPin: () => void pin(s.id, s.pinned_at === null),
-      onArchive: () => void archive(s.id, !s.archived),
-    };
-    return (
-      <div key={s.id}>
-        <SessionRow
-          session={s}
-          kid={flat && Boolean(s.parent_id)}
-          {...rowProps}
-          kids={{
-            running: kids.filter(busy).length,
-            total: kids.length,
-            idle: idleKids.length,
-            open,
-            onToggle: () => setKidsClosed((m) => ({ ...m, [s.id]: open })),
-            onArchiveIdle: archiveIdleKids,
-          }}
-        />
-        {open ? (
-          <>
-            {visibleKids.map((k) => (
-              <SessionRow
-                key={k.id}
-                session={k}
-                kid
-                active={!props.narrow && k.id === activeId}
-                unread={k.unread}
-                pinned={false}
-                runStartedAt={runStartedAt[k.id] ?? null}
-                onSelect={() => selectSession(k.id)}
-                onPin={() => undefined}
-                onArchive={() => void archive(k.id, !k.archived)}
-              />
-            ))}
-            {quietIdle.length > KID_PREVIEW ? (
-              <button
-                type="button"
-                className={styles.kidMore}
-                onClick={() => setKidsAllShown((m) => ({ ...m, [s.id]: !showAllKids }))}
-              >
-                {showAllKids ? "收起已完成子会话" : `其余 ${hiddenIdleCount} 个已完成子会话`}
-              </button>
-            ) : null}
-          </>
-        ) : null}
-      </div>
-    );
+  const confirmArchive = () => {
+    const current = pendingArchive;
+    setPendingArchive(null);
+    if (current && isHubEpoch(current.epoch)) archiveIds(current.plan.sessionIds);
   };
+
+  const row = (s: Session, note?: string) => (
+    <SessionRow
+      key={s.id}
+      session={s}
+      active={!props.narrow && s.id === activeId}
+      unread={s.unread}
+      pinned={s.pinned_at !== null}
+      runStartedAt={runStartedAt[s.id] ?? null}
+      waitingCollab={!s.archived && waitingCollabParents.has(s.id)}
+      note={note}
+      onSelect={() => selectSession(s.id)}
+      onPin={() => void pin(s.id, s.pinned_at === null)}
+      onArchive={() =>
+        s.archived ? void archive(s.id, false) : void requestArchive([s], titleOf(s))
+      }
+    />
+  );
+
+  const modal = pendingArchive ? (
+    <ArchiveConfirmDialog
+      plan={pendingArchive.plan}
+      onCancel={() => setPendingArchive(null)}
+      onConfirm={confirmArchive}
+    />
+  ) : null;
 
   const q = props.query.trim().toLowerCase();
   if (q) {
-    const hits = sessions.filter((s) =>
-      `${titleOf(s)} ${s.cwd ?? ""} ${VENDOR_NAME[s.provider]}`.toLowerCase().includes(q),
-    );
+    const hits = searchMainSessions(sessions, q);
     return (
       <>
         <div className={styles.sec}>搜索结果</div>
         {hits.length ? (
-          hits.map((s) => row(s, true))
+          hits.map((h) => row(h.session, h.note))
         ) : (
           <div className={styles.empty}>没有匹配的会话</div>
         )}
+        {modal}
       </>
     );
   }
@@ -148,7 +177,17 @@ export function SessionList(props: { query: string; narrow: boolean }) {
     .filter((s) => s.pinned_at !== null)
     .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0));
   const groups = groupByDir(top.filter((s) => s.pinned_at === null));
-  if (top.length === 0) return <div className={styles.empty}>暂无会话</div>;
+  if (top.length === 0) {
+    return (
+      <>
+        <div className={styles.empty}>暂无会话</div>
+        {modal}
+      </>
+    );
+  }
+
+  const needsHuman = (s: Session) =>
+    s.status === "waiting_approval" || waitingCollabParents.has(s.id);
 
   return (
     <>
@@ -157,14 +196,14 @@ export function SessionList(props: { query: string; narrow: boolean }) {
       {groups.some((g) => g.dir !== null) ? <div className={styles.sec}>项目</div> : null}
       {groups.map((g) => {
         const isClosed = Boolean(closed[g.key]);
-        const shown = expanded[g.key] ? g.sessions : g.sessions.slice(0, PREVIEW);
-        const waiting =
-          isClosed &&
-          g.sessions.some(
-            (s) =>
-              s.status === "waiting_approval" ||
-              kidsOf(s.id).some((k) => k.status === "waiting_approval"),
-          );
+        const isExpanded = Boolean(expanded[g.key]);
+        const shown = isExpanded
+          ? g.sessions
+          : g.sessions.filter((s, idx) => idx < PREVIEW || needsHuman(s));
+        const hasToggle = isExpanded
+          ? g.sessions.length > PREVIEW
+          : shown.length < g.sessions.length;
+        const waiting = isClosed && g.sessions.some(needsHuman);
         return (
           <div key={g.key}>
             <div
@@ -180,7 +219,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
                   <Button
                     size="xs"
                     variant="danger"
-                    onClick={() => trigger(g.key, () => archiveGroup(g))}
+                    onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
                   >
                     确认({g.sessions.length})
                   </Button>
@@ -189,7 +228,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
                     size="row"
                     className={styles.groupAct}
                     title={`归档「${g.name}」全部 ${g.sessions.length} 个会话`}
-                    onClick={() => trigger(g.key, () => archiveGroup(g))}
+                    onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
                   >
                     <Icon name="archive" size={14} />
                   </IconButton>
@@ -207,13 +246,13 @@ export function SessionList(props: { query: string; narrow: boolean }) {
             {isClosed ? null : (
               <>
                 {shown.map((s) => row(s))}
-                {g.sessions.length > PREVIEW ? (
+                {hasToggle ? (
                   <button
                     type="button"
                     className={styles.more}
-                    onClick={() => setExpanded((m) => ({ ...m, [g.key]: !m[g.key] }))}
+                    onClick={() => setExpanded((m) => ({ ...m, [g.key]: !isExpanded }))}
                   >
-                    {expanded[g.key] ? "收起" : "更多"}
+                    {isExpanded ? "收起" : "更多"}
                   </button>
                 ) : null}
               </>
@@ -221,6 +260,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
           </div>
         );
       })}
+      {modal}
     </>
   );
 }

@@ -292,81 +292,31 @@
   }
 }
 
-.kid {
-  height: 30px;
-  padding-left: 41px;
+.rowSub {
+  height: auto;
+  padding-block: var(--radius-sm);
 }
 
-.kid::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 25px;
-  width: 1px;
-  background: var(--color-line-strong);
-}
-
-.kidMore {
-  position: relative;
-  display: block;
-  width: 100%;
-  height: 26px;
-  padding-left: 41px;
-  border-radius: var(--radius-md);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-  text-align: left;
-}
-
-.kidMore::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 25px;
-  width: 1px;
-  background: var(--color-line-strong);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .kidMore:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
-.caret {
-  position: absolute;
-  top: 8px;
-  left: 4px;
-  display: grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 4px;
-  color: var(--color-text-4);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .caret:hover {
-    background: var(--color-active);
-    color: var(--color-text);
-  }
+.titleBox {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .title {
-  flex: 1;
-  min-width: 0;
   overflow: hidden;
   font-size: var(--fs-md);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.kid .title {
-  font-size: var(--fs-ui);
-  color: var(--color-text-2);
+.note {
+  overflow: hidden;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .meta {
@@ -392,11 +342,6 @@
   border-radius: 50%;
   background: var(--color-ok);
   box-shadow: 0 0 0 1.5px var(--color-surface);
-}
-
-.count {
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
 }
 
 .time {
@@ -435,10 +380,29 @@
     display: flex;
   }
 
-  .row[data-has-idle-kids]:hover .moreWrap,
   .row[data-menu-open] .moreWrap {
     display: inline-flex;
   }
+}
+
+.confirmBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--radius-md);
+  font-size: var(--fs-ui);
+  line-height: var(--lh);
+  color: var(--color-text-2);
+}
+
+.confirmList {
+  margin: 0;
+  padding-inline-start: var(--radius-2xl);
+  color: var(--color-text);
+}
+
+.confirmNote {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }
 
 .pinOn {
@@ -560,8 +524,7 @@
   .host,
   .archHead,
   .search,
-  .newBtn,
-  .kidMore {
+  .newBtn {
     min-height: var(--touch-target);
   }
   .actions {
