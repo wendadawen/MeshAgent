@@ -1,5 +1,6 @@
 mod collab_flow;
 mod history;
+mod receipts;
 mod routing;
 
 use std::collections::BTreeMap;
