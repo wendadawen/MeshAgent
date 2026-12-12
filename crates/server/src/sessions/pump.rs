@@ -455,7 +455,7 @@ async fn on_turn_finished(
     if let Some(usage) = usage.as_mut() {
         settle_cost(engine, &session_id, external_id.as_deref(), usage).await?;
     }
-    let (finished, had_handoff, drain_system, should_drain_user, should_detach) = {
+    let (finished, had_handoff, should_drain_user, drain_system, should_detach) = {
         let mut state = live.inner.lock().await;
         let had_handoff = state.in_flight_handoff.is_some();
         if connection_interrupted {
@@ -463,14 +463,14 @@ async fn on_turn_finished(
         }
         let finished = state.finish_turn_state(ok, interrupted);
         let should_detach = state.session.archived;
-        let drain_system = !should_detach && !state.system_queue.is_empty();
-        let should_drain_user =
-            !drain_system && !finished.hold_queue && !should_detach && !state.queue.is_empty();
+        let hold_user = finished.hold_queue || interrupted;
+        let should_drain_user = !should_detach && !hold_user && !state.queue.is_empty();
+        let drain_system = !should_detach && !should_drain_user && !state.system_queue.is_empty();
         (
             finished,
             had_handoff,
-            drain_system,
             should_drain_user,
+            drain_system,
             should_detach,
         )
     };
@@ -518,16 +518,8 @@ async fn on_turn_finished(
         live.detach_if_idle_locked(engine, None).await;
         return Ok(());
     }
-    if drain_system {
-        live.ensure_driver(engine).await?;
-        let sys_text = live.inner.lock().await.system_queue.pop_front();
-        if let Some(text) = sys_text {
-            begin_system_turn(engine, live, &text).await?;
-        }
-        return Ok(());
-    }
     if should_drain_user {
-        // 先确保驱动就绪（尤其是失败交接停掉旧驱动后需重建），再出队避免拉起失败丢失排队消息。
+        // 用户排队优先于系统续跑：先确保驱动就绪，再出队避免拉起失败丢失排队消息。
         live.ensure_driver(engine).await?;
         let next = {
             let mut state = live.inner.lock().await;
@@ -538,6 +530,14 @@ async fn on_turn_finished(
         if let Some((text, images, queue)) = next {
             engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
             begin_turn(engine, live, &text, images).await?;
+        }
+        return Ok(());
+    }
+    if drain_system {
+        live.ensure_driver(engine).await?;
+        let sys_text = live.inner.lock().await.system_queue.pop_front();
+        if let Some(text) = sys_text {
+            begin_system_turn(engine, live, &text).await?;
         }
     }
     Ok(())

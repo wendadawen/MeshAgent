@@ -141,6 +141,10 @@ async fn reserve_turn(
         state.turn_started_at = Some(Instant::now());
         state.wait_started_at = None;
         state.wait_accumulated_ms = 0;
+        if kind == TurnKind::System && !state.queue.is_empty() {
+            // 仅在已有被搁置的用户排队时保持搁置态，避免独立系统提醒结束后顺带自动拉起用户排队。
+            state.hold_queue = true;
+        }
         state.session.status = SessionStatus::Running;
         state.session.unread = false;
         state.session.updated_at = now_ms();
