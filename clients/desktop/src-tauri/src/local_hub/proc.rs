@@ -132,7 +132,7 @@ async fn probe_tcp(addr: &str) -> bool {
     )
 }
 
-fn beside_current_exe() -> Option<PathBuf> {
+pub(super) fn beside_current_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let path = exe.parent()?.join(server_file_name());
     path.is_file().then_some(path)

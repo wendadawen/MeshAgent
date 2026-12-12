@@ -2,7 +2,10 @@
 //!
 //! 启动 Hub 是「这台机器能运行程序」的能力，不是 Link 特权；停止 Hub 与其它 Link 一样走协议指令。
 
+mod auto_start;
 mod proc;
+
+pub use auto_start::{AutoStartError, LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL};
 
 use std::path::PathBuf;
 use std::process::Child;
@@ -21,14 +24,19 @@ pub struct LocalHubStatus {
     pub supported: bool,
     pub running: bool,
     pub pairing_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_start_supported: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_start_enabled: Option<bool>,
 }
 
-/// 启动选项（生产环境走默认数据目录与端口，集成测试可注入独立目录与随机端口）。
+/// 启动选项（生产环境走默认数据目录与端口，集成测试可注入独立目录、随机端口与受控登录项目录）。
 #[derive(Debug, Default, Clone)]
 pub struct LocalHubOptions {
     pub data_dir: Option<PathBuf>,
     pub bind_addr: Option<String>,
     pub server_bin: Option<PathBuf>,
+    pub launch_agents_dir: Option<PathBuf>,
 }
 
 /// 同机 Hub 管理器。
@@ -36,6 +44,7 @@ pub struct LocalHubOptions {
 pub struct LocalHub {
     options: LocalHubOptions,
     start_lock: tokio::sync::Mutex<()>,
+    auto_start_lock: tokio::sync::Mutex<()>,
     child: Mutex<Option<Child>>,
 }
 
@@ -54,6 +63,7 @@ impl LocalHub {
         Self {
             options,
             start_lock: tokio::sync::Mutex::new(()),
+            auto_start_lock: tokio::sync::Mutex::new(()),
             child: Mutex::new(None),
         }
     }
@@ -65,14 +75,27 @@ impl LocalHub {
                 supported: true,
                 running: false,
                 pairing_code: None,
+                auto_start_supported: Some(false),
+                auto_start_enabled: Some(false),
             };
         };
         let running = proc::is_ready(&dir).await;
+        let auto_start = auto_start::probe(&self.options, &dir);
         LocalHubStatus {
             supported: true,
             running,
             pairing_code: running.then(|| proc::read_pairing_code(&dir)).flatten(),
+            auto_start_supported: Some(auto_start.supported),
+            auto_start_enabled: Some(auto_start.enabled),
         }
+    }
+
+    /// 显式开启或关闭同机 Hub 的登录自启配置；不启动或停止 Hub 进程。
+    pub async fn set_auto_start(&self, enabled: bool) -> Result<LocalHubStatus, AutoStartError> {
+        let _guard = self.auto_start_lock.lock().await;
+        let dir = self.data_dir().map_err(AutoStartError::Unsupported)?;
+        auto_start::apply(&self.options, &dir, enabled)?;
+        Ok(self.status().await)
     }
 
     /// 启动同机 Hub（已在运行则直接返回），等到可连接为止。

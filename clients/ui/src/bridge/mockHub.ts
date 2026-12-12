@@ -49,12 +49,14 @@ export interface MockHub {
   updateHubNetwork(hubId: string, patch: HubNetworkPatch): HubEntry;
   localHubStatus(): LocalHubStatus;
   startLocalHub(): void;
+  setLocalHubAutoStart(enabled: boolean): LocalHubStatus;
   /** Hub 侧指令；不归 Hub 侧处理的返回 null。 */
   answer(command: Command): Reply | null;
 }
 
 export function createMockHub(onRunningChange: () => void): MockHub {
   let running = true;
+  let autoStartEnabled = false;
   let saved: HubEntry[] = [];
   let links: LinkInfo[] = [];
   let selfId: string | null = null;
@@ -204,8 +206,20 @@ export function createMockHub(onRunningChange: () => void): MockHub {
       supported: true,
       running,
       pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
+      autoStartSupported: true,
+      autoStartEnabled,
     }),
     startLocalHub: () => setRunning(true),
+    setLocalHubAutoStart: (enabled) => {
+      autoStartEnabled = Boolean(enabled);
+      return {
+        supported: true,
+        running,
+        pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
+        autoStartSupported: true,
+        autoStartEnabled,
+      };
+    },
     answer,
   };
 }

@@ -566,6 +566,7 @@ export function createMockBridge(): ClientBridge {
     },
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
+    setLocalHubAutoStart: async (enabled) => hub.setLocalHubAutoStart(enabled),
     notify: async () => undefined,
     syncNotifyPrefs: async () => undefined,
     isIgnoringBatteryOptimizations: async () => true,
