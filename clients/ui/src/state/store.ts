@@ -2,7 +2,14 @@
 
 import { create } from "zustand";
 import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
-import type { EventEnvelope } from "../protocol";
+import type { CollabChild, EventEnvelope } from "../protocol";
+import {
+  isAttachedCollabChild,
+  markCollabParentsStale,
+  patchCollabOnSessionUpdated,
+  patchCollabOnTurnFinished,
+  type CollabTurnEventsState,
+} from "./collaboration";
 import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
@@ -64,6 +71,10 @@ export interface MeshState {
   runStartedAt: Record<string, number>;
   /** 只为打开过的会话维护时间线。 */
   timelines: Record<string, Timeline>;
+  /** 顶层会话的对话内协作快照（按 parentId 归属，切 Hub 清空）。 */
+  collabs: Record<string, CollabChild[]>;
+  /** 按 Hub + 父子 + 轮次归属缓存的只读协作过程事件。 */
+  collabTurnEvents: Record<string, CollabTurnEventsState>;
   drafts: Record<string, Draft>;
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
@@ -115,6 +126,8 @@ export const useMesh = create<MeshState>()(() => ({
   queues: {},
   runStartedAt: {},
   timelines: {},
+  collabs: {},
+  collabTurnEvents: {},
   drafts: {},
   panels: {},
   composerInsert: null,
@@ -166,11 +179,18 @@ export function sortSessions(list: Session[]): Session[] {
 /** 重连时，离线期间新增或已处理的审批不一定在补帧内。只让涉及等待的缓存会话重拉详情。 */
 export function restoreSessionList(list: Session[]) {
   const sessions = sortSessions(list);
+  const staleParents = new Set<string>();
   useMesh.setState((s) => {
     const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
     const timelines = { ...s.timelines };
     for (const session of [...s.sessions, ...sessions]) {
       if (session.status === "waiting_approval") delete timelines[session.id];
+      if (session.parent_id && timelines[session.parent_id]?.loaded) {
+        staleParents.add(session.parent_id);
+      }
+    }
+    for (const parentId of Object.keys(s.collabs)) {
+      if (timelines[parentId]?.loaded) staleParents.add(parentId);
     }
     return {
       sessions,
@@ -180,6 +200,7 @@ export function restoreSessionList(list: Session[]) {
         keepActive || s.newChat ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
     };
   });
+  if (staleParents.size > 0) markCollabParentsStale(staleParents);
 }
 
 function upsert(list: Session[], session: Session): Session[] {
@@ -231,12 +252,15 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   }
   if (regular.length === 0) return alerts;
   useMesh.setState((s) => {
-    let { sessions, queues, runStartedAt, timelines, lastSeq, pendingVersion } = s;
+    let { sessions, queues, runStartedAt, timelines, collabs, lastSeq, pendingVersion } = s;
     for (const env of regular) {
       if (env.seq > 0) lastSeq = Math.max(lastSeq, env.seq);
       const ev = env.event;
       const sid = env.session_id;
-      if (ev.type === "session_updated") sessions = upsert(sessions, ev.session);
+      if (ev.type === "session_updated") {
+        sessions = upsert(sessions, ev.session);
+        collabs = patchCollabOnSessionUpdated(collabs, timelines, ev.session);
+      }
       if (!sid) continue;
       loadingBuffers.get(sid)?.push(env);
       const tl = timelines[sid];
@@ -255,7 +279,8 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         const { [sid]: _done, ...rest } = runStartedAt;
         runStartedAt = rest;
         pendingVersion += 1;
-        if (!ev.interrupted) {
+        collabs = patchCollabOnTurnFinished(collabs, sessions, sid, ev);
+        if (!ev.interrupted && !isAttachedCollabChild(sessions, collabs, sid)) {
           alerts.push({ title, kind: ev.ok ? "done" : "failed", error: ev.error, away });
         }
       } else if (ev.type === "approval_requested") {
@@ -280,7 +305,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         });
       }
     }
-    return { sessions, queues, runStartedAt, timelines, lastSeq, pendingVersion };
+    return { sessions, queues, runStartedAt, timelines, collabs, lastSeq, pendingVersion };
   });
   return alerts;
 }

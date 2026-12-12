@@ -7,6 +7,7 @@ import type {
   PermissionMode,
   ProviderKind,
 } from "../protocol";
+import { clearCollabStale, detachChild, interruptAll, refreshCollabIfStale } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, toError, unexpected } from "./errors";
 import { resolveLastChoice, usePrefs } from "./prefs";
@@ -98,6 +99,7 @@ export function selectSession(sessionId: string) {
   useMesh.setState({ activeId: sessionId, newChat: null, mode: "chat", narrowView: "chat" });
   void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
+  void refreshCollabIfStale(sessionId);
 }
 
 /** 首次打开会话时拉取最新一段历史；加载期间到达的实时事件先缓存再补上，按 Hub 代际号丢弃过时回包。 */
@@ -137,11 +139,16 @@ export async function ensureLoaded(sessionId: string) {
       // 将最新访问的会话移至对象尾端，实现轻量 LRU 淘汰。
       const { [sessionId]: _old, ...rest } = s.timelines;
       const merged = pruneTimelines({ ...rest, [sessionId]: timeline }, [s.activeId, sessionId]);
+      const hasCollab = !detail.session.parent_id && detail.collab !== undefined;
       return {
         timelines: merged,
         queues: { ...s.queues, [sessionId]: latestQueue },
+        ...(hasCollab ? { collabs: { ...s.collabs, [sessionId]: detail.collab ?? [] } } : {}),
       };
     });
+    if (!detail.session.parent_id && detail.collab !== undefined) {
+      clearCollabStale(sessionId, epoch);
+    }
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
   } finally {
@@ -408,6 +415,12 @@ export async function cancelQueued(sessionId: string, queueId: string): Promise<
 
 export function interrupt(sessionId: string) {
   return run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
+}
+
+export { interruptAll };
+
+export function detachCollabChild(parentId: string, childId: string) {
+  return detachChild(parentId, childId, selectSession);
 }
 
 function cachedApproval(sessionId: string, approvalId: string) {

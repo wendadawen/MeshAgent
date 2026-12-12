@@ -17,6 +17,7 @@ import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { ChatSearchBar, findMatchingEntryKeys } from "./ChatSearchBar";
+import { Collaboration } from "./Collaboration";
 import { Flow } from "./Flow";
 import { NewChat } from "./NewChat";
 import { TopBar } from "./TopBar";
@@ -254,6 +255,7 @@ function ChatScroll(props: {
             matchedKeys={props.matchedKeys}
             activeMatchKey={props.activeMatchKey}
           />
+          {!props.session.parent_id ? <Collaboration session={props.session} /> : null}
         </div>
         <div className={styles.dock} ref={dock}>
           <div className={styles.dockIn}>

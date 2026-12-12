@@ -11,6 +11,7 @@ import type {
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { dispatchBack } from "./back";
+import { onCollabEvents, resetCollabRuntime } from "./collaboration";
 import { fail, reportError } from "./errors";
 import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
@@ -170,7 +171,9 @@ export function startConnection(b: ClientBridge): () => void {
             finishedProviders.add(env.event.provider);
           }
         }
+        const prev = useMesh.getState();
         announceAlerts(bridge, ingest(batch));
+        onCollabEvents(batch, prev, epoch);
         if (scopes.size > 0) void syncHubScopes(scopes, epoch);
         for (const provider of finishedProviders) {
           void probeQuotasSilent(epoch, provider);
@@ -239,6 +242,7 @@ async function adoptLocalHub(): Promise<HubEntry[]> {
 /** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据、浮层与工作区白屏）。 */
 function clearHubState() {
   loadingBuffers.clear();
+  resetCollabRuntime();
   useMesh.setState((s) => ({
     idleMinutes: null,
     enabledModels: {},
@@ -257,6 +261,8 @@ function clearHubState() {
     queues: {},
     runStartedAt: {},
     timelines: {},
+    collabs: {},
+    collabTurnEvents: {},
     drafts: {},
     panels: {},
     composerInsert: null,
@@ -405,8 +411,11 @@ function onConnection(next: HubConnectionState) {
   if (lastSeq > 0 && next.latestSeq < lastSeq) {
     clearPendingBatch();
     loadingBuffers.clear();
+    resetCollabRuntime();
     useMesh.setState({
       timelines: {},
+      collabs: {},
+      collabTurnEvents: {},
       queues: {},
       runStartedAt: {},
       lastSeq: next.latestSeq,
@@ -430,7 +439,14 @@ function onStreamLagged() {
   if (!useMesh.getState().hubId) return;
   clearPendingBatch();
   loadingBuffers.clear();
-  useMesh.setState({ timelines: {}, runStartedAt: {}, queues: {} });
+  resetCollabRuntime();
+  useMesh.setState({
+    timelines: {},
+    collabs: {},
+    collabTurnEvents: {},
+    runStartedAt: {},
+    queues: {},
+  });
   void refreshHub();
 }
 
@@ -451,31 +467,32 @@ export function applyHubSettingsReply(
   });
 }
 
+async function syncCurrentLink(epoch: number) {
+  const reply = await invoke({ type: "current_link" });
+  if (!isHubEpoch(epoch) || reply.type !== "link") return;
+  const { type: _, ...currentLink } = reply;
+  useMesh.setState({ currentLink });
+  if (currentLink.level === "admin") {
+    const [linksReply, mcpsReply] = await Promise.all([
+      invoke({ type: "list_links" }),
+      invoke({ type: "list_external_mcps" }),
+    ]);
+    if (isHubEpoch(epoch)) {
+      useMesh.setState({
+        ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
+        ...(mcpsReply.type === "external_mcps" ? { externalMcps: mcpsReply.servers } : {}),
+      });
+    }
+  } else {
+    useMesh.setState({ links: [], externalMcps: [] });
+  }
+}
+
 /** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号防串台。 */
 async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
   const tasks: Promise<unknown>[] = [];
   if (scopes.has("links")) {
-    tasks.push(
-      invoke({ type: "current_link" }).then(async (reply) => {
-        if (!isHubEpoch(epoch) || reply.type !== "link") return;
-        const { type: _, ...currentLink } = reply;
-        useMesh.setState({ currentLink });
-        if (currentLink.level === "admin") {
-          const [linksReply, mcpsReply] = await Promise.all([
-            invoke({ type: "list_links" }),
-            invoke({ type: "list_external_mcps" }),
-          ]);
-          if (isHubEpoch(epoch)) {
-            useMesh.setState({
-              ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
-              ...(mcpsReply.type === "external_mcps" ? { externalMcps: mcpsReply.servers } : {}),
-            });
-          }
-        } else {
-          useMesh.setState({ links: [], externalMcps: [] });
-        }
-      }),
-    );
+    tasks.push(syncCurrentLink(epoch));
   }
   if (scopes.has("settings")) {
     tasks.push(
@@ -524,25 +541,7 @@ async function refreshHub() {
       if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
       applyHubSettingsReply(useMesh.getState().hubId, reply);
     }),
-    invoke({ type: "current_link" }).then(async (reply) => {
-      if (!isHubEpoch(epoch) || reply.type !== "link") return;
-      const { type: _, ...currentLink } = reply;
-      useMesh.setState({ currentLink });
-      if (currentLink.level === "admin") {
-        const [linksReply, mcpsReply] = await Promise.all([
-          invoke({ type: "list_links" }),
-          invoke({ type: "list_external_mcps" }),
-        ]);
-        if (isHubEpoch(epoch)) {
-          useMesh.setState({
-            ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
-            ...(mcpsReply.type === "external_mcps" ? { externalMcps: mcpsReply.servers } : {}),
-          });
-        }
-      } else {
-        useMesh.setState({ links: [], externalMcps: [] });
-      }
-    }),
+    syncCurrentLink(epoch),
   ]);
   if (!isHubEpoch(epoch)) return;
   const failed = results.find((r) => r.status === "rejected");
