@@ -2,7 +2,13 @@
 
 import { create } from "zustand";
 import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
-import type { EventEnvelope } from "../protocol";
+import type { CollabChild, EventEnvelope } from "../protocol";
+import {
+  applyCollabTurnUpdated,
+  isAttachedCollabChild,
+  patchCollabOnSessionUpdated,
+  type CollabTurnEventsState,
+} from "./collaboration";
 import { titleOf } from "./format";
 import { applyEvent } from "./timeline";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
@@ -64,6 +70,12 @@ export interface MeshState {
   runStartedAt: Record<string, number>;
   /** 只为打开过的会话维护时间线。 */
   timelines: Record<string, Timeline>;
+  /** 顶层会话的对话内协作快照（按 parentId 归属，切 Hub 清空）。 */
+  collabs: Record<string, CollabChild[]>;
+  /** 重连或未知子会话到达时需有限补取一次协作快照的 parentId 集合。 */
+  collabDirty: Record<string, true>;
+  /** 按 Hub + 父子 + 轮次归属缓存的只读协作过程事件。 */
+  collabTurnEvents: Record<string, CollabTurnEventsState>;
   drafts: Record<string, Draft>;
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
@@ -115,6 +127,9 @@ export const useMesh = create<MeshState>()(() => ({
   queues: {},
   runStartedAt: {},
   timelines: {},
+  collabs: {},
+  collabDirty: {},
+  collabTurnEvents: {},
   drafts: {},
   panels: {},
   composerInsert: null,
@@ -169,12 +184,20 @@ export function restoreSessionList(list: Session[]) {
   useMesh.setState((s) => {
     const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
     const timelines = { ...s.timelines };
+    const collabDirty = { ...s.collabDirty };
     for (const session of [...s.sessions, ...sessions]) {
       if (session.status === "waiting_approval") delete timelines[session.id];
+      if (session.parent_id && timelines[session.parent_id]?.loaded) {
+        collabDirty[session.parent_id] = true;
+      }
+    }
+    for (const parentId of Object.keys(s.collabs)) {
+      if (timelines[parentId]?.loaded) collabDirty[parentId] = true;
     }
     return {
       sessions,
       timelines,
+      collabDirty,
       pendingVersion: s.pendingVersion + 1,
       activeId:
         keepActive || s.newChat ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
@@ -231,12 +254,37 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
   }
   if (regular.length === 0) return alerts;
   useMesh.setState((s) => {
-    let { sessions, queues, runStartedAt, timelines, lastSeq, pendingVersion } = s;
+    let {
+      sessions,
+      queues,
+      runStartedAt,
+      timelines,
+      collabs,
+      collabDirty,
+      collabTurnEvents,
+      lastSeq,
+      pendingVersion,
+    } = s;
     for (const env of regular) {
       if (env.seq > 0) lastSeq = Math.max(lastSeq, env.seq);
       const ev = env.event;
       const sid = env.session_id;
-      if (ev.type === "session_updated") sessions = upsert(sessions, ev.session);
+      if (ev.type === "session_updated") {
+        sessions = upsert(sessions, ev.session);
+        collabs = patchCollabOnSessionUpdated(collabs, timelines, ev.session);
+      }
+      if (ev.type === "collab_turn_updated") {
+        if (sid) loadingBuffers.get(sid)?.push(env);
+        const updated = applyCollabTurnUpdated(
+          { hubId: s.hubId, sessions, collabs, collabDirty, collabTurnEvents },
+          sid,
+          ev.turn,
+        );
+        collabs = updated.collabs;
+        collabDirty = updated.collabDirty;
+        collabTurnEvents = updated.collabTurnEvents;
+        continue;
+      }
       if (!sid) continue;
       loadingBuffers.get(sid)?.push(env);
       const tl = timelines[sid];
@@ -255,7 +303,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         const { [sid]: _done, ...rest } = runStartedAt;
         runStartedAt = rest;
         pendingVersion += 1;
-        if (!ev.interrupted) {
+        if (!ev.interrupted && !isAttachedCollabChild(sessions, collabs, sid)) {
           alerts.push({ title, kind: ev.ok ? "done" : "failed", error: ev.error, away });
         }
       } else if (ev.type === "approval_requested") {
@@ -280,7 +328,17 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         });
       }
     }
-    return { sessions, queues, runStartedAt, timelines, lastSeq, pendingVersion };
+    return {
+      sessions,
+      queues,
+      runStartedAt,
+      timelines,
+      collabs,
+      collabDirty,
+      collabTurnEvents,
+      lastSeq,
+      pendingVersion,
+    };
   });
   return alerts;
 }

@@ -7,6 +7,13 @@ import type {
   PermissionMode,
   ProviderKind,
 } from "../protocol";
+import {
+  applyCollabTurnUpdated,
+  detachChild,
+  interruptAll,
+  mergeCollabSnapshot,
+  refreshCollabIfDirty,
+} from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, toError, unexpected } from "./errors";
 import { resolveLastChoice, usePrefs } from "./prefs";
@@ -98,6 +105,7 @@ export function selectSession(sessionId: string) {
   useMesh.setState({ activeId: sessionId, newChat: null, mode: "chat", narrowView: "chat" });
   void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
+  void refreshCollabIfDirty(sessionId);
 }
 
 /** 首次打开会话时拉取最新一段历史；加载期间到达的实时事件先缓存再补上，按 Hub 代际号丢弃过时回包。 */
@@ -122,7 +130,10 @@ export async function ensureLoaded(sessionId: string) {
     const buffered = loadingBuffers.get(sessionId) ?? [];
     const base = seedSessionStats(foldEvents(detail.events, EMPTY_TIMELINE), detail.stats);
     const reconciled = reconcilePending(base, detail.pending_approvals, detail.pending_questions);
-    const folded = foldEvents(buffered, reconciled);
+    const folded = foldEvents(
+      buffered.filter((e) => e.event.type !== "collab_turn_updated"),
+      reconciled,
+    );
     let latestQueue = detail.queue;
     for (const env of buffered) {
       if (env.event.type === "queue_updated") latestQueue = env.event.queue;
@@ -137,10 +148,28 @@ export async function ensureLoaded(sessionId: string) {
       // 将最新访问的会话移至对象尾端，实现轻量 LRU 淘汰。
       const { [sessionId]: _old, ...rest } = s.timelines;
       const merged = pruneTimelines({ ...rest, [sessionId]: timeline }, [s.activeId, sessionId]);
-      return {
-        timelines: merged,
-        queues: { ...s.queues, [sessionId]: latestQueue },
+      if (detail.session.parent_id || detail.collab === undefined) {
+        return { timelines: merged, queues: { ...s.queues, [sessionId]: latestQueue } };
+      }
+      const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
+      let next = {
+        collabs: {
+          ...s.collabs,
+          [sessionId]: mergeCollabSnapshot(s.collabs[sessionId], detail.collab),
+        },
+        collabDirty: restDirty,
+        collabTurnEvents: s.collabTurnEvents,
       };
+      for (const env of buffered) {
+        if (env.event.type === "collab_turn_updated") {
+          next = applyCollabTurnUpdated(
+            { hubId: s.hubId, sessions: s.sessions, ...next },
+            env.session_id,
+            env.event.turn,
+          );
+        }
+      }
+      return { timelines: merged, queues: { ...s.queues, [sessionId]: latestQueue }, ...next };
     });
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -408,6 +437,12 @@ export async function cancelQueued(sessionId: string, queueId: string): Promise<
 
 export function interrupt(sessionId: string) {
   return run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
+}
+
+export { interruptAll };
+
+export function detachCollabChild(parentId: string, childId: string) {
+  return detachChild(parentId, childId, selectSession);
 }
 
 function cachedApproval(sessionId: string, approvalId: string) {
