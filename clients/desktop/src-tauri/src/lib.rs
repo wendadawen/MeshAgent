@@ -5,6 +5,7 @@ pub mod device;
 mod editor;
 mod file_saves;
 pub mod local_hub;
+pub mod notify;
 pub mod updater;
 
 use std::collections::HashMap;
@@ -21,10 +22,12 @@ use mesh_connector::{
 use mesh_protocol::EventEnvelope;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::{DesktopState, HubConnectionStateDto};
 use crate::local_hub::LocalHub;
+use crate::notify::{ClickDispatch, NotificationClickRelay, NotifyTarget, parse_action};
 use crate::updater::UpdaterState;
 
 pub(crate) const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
@@ -42,6 +45,10 @@ enum BridgeEventDto {
     Envelope {
         hub_id: String,
         envelope: EventEnvelope,
+    },
+    #[serde(rename_all = "camelCase")]
+    NotificationClicked {
+        target: NotifyTarget,
     },
     StreamLagged,
 }
@@ -106,17 +113,26 @@ pub fn run() {
             let hubs = Arc::new(FileHubStore::new(
                 app.path().app_data_dir()?.join("hubs.json"),
             ));
+            let notify = Arc::new(NotificationClickRelay::default());
             app.manage(DesktopState {
                 pool: Arc::clone(&pool),
                 hubs: Arc::clone(&hubs),
                 local_hub: LocalHub::new(),
+                notify: Arc::clone(&notify),
             });
             app.manage(UpdaterState::default());
             app.manage(file_saves::FileSaves::default());
+            register_notification_action_handler(app.handle(), notify);
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs);
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == MAIN_WINDOW
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(state) = window.app_handle().try_state::<DesktopState>()
+            {
+                state.notify.mark_not_ready();
+            }
             #[cfg(target_os = "macos")]
             handle_macos_window_event(window, event);
             #[cfg(not(target_os = "macos"))]
@@ -135,6 +151,7 @@ pub fn run() {
             commands::mesh_start_local_hub,
             commands::mesh_set_local_hub_auto_start,
             commands::mesh_notify,
+            commands::mesh_take_pending_notification,
             commands::mesh_sync_notify_prefs,
             commands::mesh_open_external,
             commands::mesh_open_local_path,
@@ -159,7 +176,7 @@ pub fn run() {
                 ..
             } = event
             {
-                reveal_main_window(handle);
+                let _ = reveal_main_window(handle);
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (handle, event);
@@ -168,8 +185,42 @@ pub fn run() {
     }
 }
 
-#[cfg(target_os = "macos")]
 const MAIN_WINDOW: &str = "main";
+
+/// 注册系统通知点击监听：激活主窗口，并仅对带有效定位 ID 的点击执行去重与 `notification_clicked` 转发。
+/// 必须在发送通知前注册，锁定插件 `tauri-plugin-notification 2.8.1` 才会启用点击跟踪。
+fn register_notification_action_handler(app: &AppHandle, relay: Arc<NotificationClickRelay>) {
+    let handle = app.clone();
+    if let Err(err) = app.notification().on_action(move |action| {
+        let Some(tap) = parse_action(action) else {
+            return;
+        };
+        let ui_handle = handle.clone();
+        let ui_relay = Arc::clone(&relay);
+        if let Err(err) = handle.run_on_main_thread(move || {
+            let window_existed = reveal_main_window(&ui_handle);
+            let Some(target) = tap.target else {
+                return;
+            };
+            if let ClickDispatch::Emit(target) =
+                ui_relay.on_click(tap.click_id, target, window_existed)
+                && let Err(err) = ui_handle.emit(
+                    BRIDGE_EVENT_NAME,
+                    BridgeEventDto::NotificationClicked {
+                        target: target.clone(),
+                    },
+                )
+            {
+                tracing::warn!("转发通知点击事件失败，回退至待消费队列: {err}");
+                ui_relay.restore_pending_if_emit_failed(target);
+            }
+        }) {
+            tracing::warn!("调度通知点击主线程处理失败: {err}");
+        }
+    }) {
+        tracing::warn!("注册系统通知点击监听失败: {err}");
+    }
+}
 
 /// macOS 全屏下点红叉关窗时先退出全屏、等待系统 Space 滑出动画彻底结束后再隐藏，
 /// 避免直接 `hide()`（或 `tao` 同步清空 `is_fullscreen` 后立即 `hide()`）把用户锁死在黑屏 Space。
@@ -236,15 +287,15 @@ fn handle_macos_window_event(window: &tauri::Window, event: &tauri::WindowEvent)
     }
 }
 
-/// 重新显示主窗口；若窗口已被销毁则按配置重建。
-#[cfg(target_os = "macos")]
-fn reveal_main_window(handle: &AppHandle) {
+/// 重新显示并激活主窗口；若窗口已被销毁则按配置重建。返回主窗口原本是否存活。
+fn reveal_main_window(handle: &AppHandle) -> bool {
+    #[cfg(target_os = "macos")]
     HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
     if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        return;
+        return true;
     }
     let Some(config) = handle
         .config()
@@ -254,12 +305,49 @@ fn reveal_main_window(handle: &AppHandle) {
         .find(|w| w.label == MAIN_WINDOW)
         .cloned()
     else {
-        return;
+        return false;
     };
     match tauri::WebviewWindowBuilder::from_config(handle, &config).and_then(|b| b.build()) {
         Ok(window) => {
+            let _ = window.show();
             let _ = window.set_focus();
         }
         Err(err) => tracing::error!("重建主窗口失败: {err}"),
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::notify::NotifyTargetKind;
+
+    #[test]
+    fn notification_clicked_bridge_event_matches_frozen_schema()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let event = BridgeEventDto::NotificationClicked {
+            target: NotifyTarget {
+                hub_id: "hub-1".to_owned(),
+                session_id: Some("sess-9".to_owned()),
+                kind: NotifyTargetKind::Done,
+                turn_id: Some("turn-3".to_owned()),
+                request_id: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event)?,
+            json!({
+                "kind": "notification_clicked",
+                "target": {
+                    "hubId": "hub-1",
+                    "sessionId": "sess-9",
+                    "kind": "done",
+                    "turnId": "turn-3",
+                }
+            })
+        );
+        Ok(())
     }
 }
