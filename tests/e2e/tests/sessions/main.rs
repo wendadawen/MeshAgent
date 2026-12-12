@@ -3,6 +3,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::NativeAndMock;
+
 mod background_path;
 mod codex_ownership;
 mod cursor_continuity;

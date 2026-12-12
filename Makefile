@@ -28,7 +28,7 @@ UPDATER_ARCH = $(if $(filter aarch64-apple-darwin,$(HOST)),darwin-aarch64,$(if $
 RELEASE_BASE_URL ?= https://github.com/wendadawen/MeshAgent/releases/latest/download/
 
 # 声明以下名字都是命令目标，而不是磁盘上的同名文件
-.PHONY: help install dev build release fmt test test-ui test-sessions clean
+.PHONY: help install dev build release fmt test test-ui test-hub test-sessions clean
 
 # 打印常用命令菜单
 help:
@@ -41,6 +41,7 @@ help:
 	@echo "  make release   正式发版打包（同时生成 .app 和 .dmg，内嵌后台）"
 	@echo "  make fmt       格式化全部后端与前端代码"
 	@echo "  make test-ui        前端格式、类型与行为测试（开发自检）"
+	@echo "  make test-hub       主机流程快检（纯模拟 Agent、跨片小文件）"
 	@echo "  make test-sessions  会话归属、隔离、授权和插话回归（不请求模型）"
 	@echo "  make test           完整验收（提交前与 CI 必跑）"
 	@echo "  make clean     清理全部编译缓存"
@@ -105,6 +106,9 @@ test-ui:
 	npm --prefix clients/ui run check
 	npm --prefix clients/ui test
 
+test-hub:
+	MESH_E2E_QUICK_DOWNLOAD=1 cargo test --workspace --test hub
+
 test-sessions:
 	node tests/arch/check.mjs
 	cargo test -p mesh-execution -p mesh-providers --lib
@@ -120,7 +124,7 @@ test:
 # 3. 所有测试目标也要通过静态检查。
 	cargo clippy --workspace --all-targets -- -D warnings
 # 4. 全量测试已包含协议导出，不另外编译和运行一遍协议包。
-	cargo test --workspace
+	MESH_E2E_QUICK_DOWNLOAD=0 cargo test --workspace
 # 5. 导出完成后检查类型文件，包含新增、未跟踪和暂存的改动。
 	git diff --exit-code clients/ui/src/protocol/generated
 	@test -z "$$(git status --porcelain clients/ui/src/protocol/generated)" || (echo "错误：clients/ui/src/protocol/generated 存在未提交的新增或未跟踪文件" && exit 1)

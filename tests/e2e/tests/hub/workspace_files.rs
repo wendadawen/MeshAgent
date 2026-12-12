@@ -118,15 +118,22 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
         ErrorCode::FileAccessDenied,
     )
     .await;
-    let original: Vec<u8> = (0..(26 * 1024 * 1024 + 19))
-        .map(|i| (i % 251) as u8)
-        .collect();
+    // 快检仍跨两片并验证短尾片；默认及完整验收保留超出预览上限的大文件。
+    let size: usize = if std::env::var("MESH_E2E_QUICK_DOWNLOAD").as_deref() == Ok("1") {
+        2 * 384 * 1024 + 19
+    } else {
+        26 * 1024 * 1024 + 19
+    };
+    let pattern: Vec<u8> = (0..251).collect();
+    let mut original = pattern.repeat(size.div_ceil(pattern.len()));
+    original.truncate(size);
     std::fs::write(project.join("完整报告.bin"), &original).map_err(|err| err.to_string())?;
     let Reply::WorkspaceFile(file) = rpc(&writer, "writer", preview(&sid, "完整报告.bin")).await?
     else {
         return Err("没有返回文件预览".into());
     };
     assert!(file.binary && file.data_base64.is_none());
+    assert_eq!(file.size, size as u64);
 
     let mut offset = 0_u64;
     let mut revision = None;
@@ -154,6 +161,8 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
         assert_eq!(&original[offset as usize..end], &bytes);
         offset = end as u64;
     }
+
+    assert_eq!(offset, size as u64);
 
     // 外部文件需要管理员授权；同名邻居与其它会话保持独立。
     let report = tmp.path().join("外部报告.json");

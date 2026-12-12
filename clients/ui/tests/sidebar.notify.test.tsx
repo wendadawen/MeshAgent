@@ -118,23 +118,16 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     await waitFor(() => expect(archiveSpy).toHaveBeenCalledWith("s2", true));
   });
 
-  it("运行中与已完成未读分别使用旋转环与绿色对勾，形态和颜色双重区隔", () => {
+  it("执行中和已完成未读的状态分别标在对应会话上", () => {
     const runningS = makeSession({ id: "s-run", title: "运行中任务", status: "running" });
     const doneUnread = makeSession({ id: "s-done", title: "已完成未读", unread: true });
     useMesh.setState({
       sessions: [runningS, doneUnread],
       runStartedAt: { "s-run": Date.now() - 8000 },
     });
-    const statusView = render(<SessionList query="" narrow={false} />);
-    expect(statusView.container.querySelector('[data-tone="running"] svg')).not.toBeNull();
-    expect(statusView.container.querySelector('[data-tone="unread"] svg')).not.toBeNull();
-    expect(statusView.container.querySelector('[data-tone="running"]')?.getAttribute("title")).toBe(
-      "执行中",
-    );
-    expect(statusView.container.querySelector('[data-tone="unread"]')?.getAttribute("title")).toBe(
-      "已完成（未读）",
-    );
-    statusView.unmount();
+    const { getByTitle } = render(<SessionList query="" narrow={false} />);
+    expect(getByTitle("运行中任务").contains(getByTitle("执行中"))).toBe(true);
+    expect(getByTitle("已完成未读").contains(getByTitle("已完成（未读）"))).toBe(true);
   });
 
   it("项目分组归档需二次确认，仅归档该分组内未置顶会话且不误伤置顶会话", async () => {

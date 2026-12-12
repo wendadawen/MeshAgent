@@ -53,7 +53,7 @@ async fn screencast(ws: &mut WebSocketStream<DuplexStream>, session: i32, data: 
     next_command(ws, "Page.screencastFrameAck").await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hover_preserves_high_resolution_and_drag_keeps_live_stream() {
     tokio::time::timeout(Duration::from_secs(4), async {
         let (hub, browser) = duplex(16 * 1024);
@@ -127,7 +127,7 @@ async fn hover_preserves_high_resolution_and_drag_keeps_live_stream() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn first_frame_stall_is_detected_during_input() {
     tokio::time::timeout(FIRST_FRAME_STALL_TIMEOUT + Duration::from_secs(2), async {
         let (hub, browser) = duplex(16 * 1024);
@@ -145,15 +145,19 @@ async fn first_frame_stall_is_detected_during_input() {
             None,
         ));
         next_command(&mut browser, "Page.captureScreenshot").await;
-        // 模拟浏览器不返回任何画面，首帧卡死检测不能被拖动触发的补帧计时覆盖。
+        // 先在截止前确认拖动仍被处理；拖动触发的补帧不能重置首帧超时。
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(FIRST_FRAME_STALL_TIMEOUT - Duration::from_millis(1)).await;
         move_pointer(&ctrl, &mut browser, 20, 1).await;
+        assert!(!task.is_finished());
         assert!(matches!(task.await.unwrap(), CdpLoopExit::FrameUnavailable));
+        assert_eq!(started.elapsed(), FIRST_FRAME_STALL_TIMEOUT);
     })
     .await
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transient_first_screenshot_failure_recovers_without_closing_stream() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let (hub, browser) = duplex(16 * 1024);
@@ -173,7 +177,7 @@ async fn transient_first_screenshot_failure_recovers_without_closing_stream() {
     }).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn attachment_navigation_reports_download_and_can_navigate_again() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let (hub, browser) = duplex(16 * 1024);

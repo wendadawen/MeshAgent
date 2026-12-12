@@ -141,7 +141,7 @@ pub fn server_config(data_dir: &Path) -> ServerConfig {
         bind_addr: "127.0.0.1:0".into(),
         data_dir: data_dir.to_path_buf(),
         node_name: "e2e-mac".into(),
-        enable_mock_provider: true,
+        drivers: crate::DRIVERS,
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use mesh_server::{ServerConfig, logging, start_server};
+use mesh_server::{DriverSet, ServerConfig, logging, start_server};
 
 #[tokio::main]
 async fn main() {
@@ -37,7 +37,7 @@ async fn main() {
     let mut bind_addr = "0.0.0.0:39771".to_owned();
     let mut data_dir = default_data_dir();
     let mut node_name = default_node_name();
-    let mut enable_mock_provider = false;
+    let mut drivers = DriverSet::Native;
 
     let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
@@ -46,7 +46,7 @@ async fn main() {
             "--data-dir" => data_dir = PathBuf::from(required_value(&arg, &mut args)),
             "--name" => node_name = required_value(&arg, &mut args),
             "--enable-mock" => {
-                enable_mock_provider = true;
+                drivers = DriverSet::NativeAndMock;
             }
             _ => {
                 eprintln!("未知参数：{arg}，请运行 mesh-server --help");
@@ -61,7 +61,7 @@ async fn main() {
         bind_addr,
         data_dir,
         node_name,
-        enable_mock_provider,
+        drivers,
     };
 
     match start_server(config).await {

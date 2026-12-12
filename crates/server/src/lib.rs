@@ -43,6 +43,14 @@ pub enum ServerError {
     Runtime(String),
 }
 
+/// 启动时确定可用驱动；纯模拟测试不得触发本机 CLI 探测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverSet {
+    Native,
+    NativeAndMock,
+    MockOnly,
+}
+
 /// 启动后台服务的配置参数。
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -52,8 +60,7 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Hub 默认名称（未在 Hub 设置里改过名时使用，默认取电脑名）。
     pub node_name: String,
-    /// 是否注册确定性 `mock` 驱动（用于端到端自动化测试）。
-    pub enable_mock_provider: bool,
+    pub drivers: DriverSet,
 }
 
 /// 已启动的后台服务句柄（支持获取真实监听地址、等待停止请求与优雅关闭）。
@@ -127,18 +134,21 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             .await
             .map_err(|err| ServerError::Storage(err.to_string()))?,
     );
-    if !config.enable_mock_provider {
+    let enable_mock = config.drivers != DriverSet::Native;
+    if !enable_mock {
         seed_default_browser_mcp(store.as_ref(), &config.data_dir).await;
     }
     let fs = Arc::new(LocalFileSystem::with_data_dir(config.data_dir.clone()));
     let git: Arc<dyn workspace::GitOps> =
         Arc::new(LocalGitOps::with_data_dir(config.data_dir.clone()));
     let mut providers = ProviderRegistry::new();
-    providers.register(Arc::new(CursorDriver::new()));
-    providers.register(Arc::new(CodexDriver::new()));
-    providers.register(Arc::new(ClaudeDriver::new()));
-    providers.register(Arc::new(AgyDriver::new()));
-    if config.enable_mock_provider {
+    if config.drivers != DriverSet::MockOnly {
+        providers.register(Arc::new(CursorDriver::new()));
+        providers.register(Arc::new(CodexDriver::new()));
+        providers.register(Arc::new(ClaudeDriver::new()));
+        providers.register(Arc::new(AgyDriver::new()));
+    }
+    if enable_mock {
         providers.register(Arc::new(MockDriver::new()));
     }
     let providers = Arc::new(providers);
@@ -202,7 +212,6 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let proxy_for_mcp = Arc::clone(&web_proxy);
     let browser_flag_for_mcp = Arc::clone(&managed_browser_mcp);
     let data_dir_for_mcp = config.data_dir.clone();
-    let enable_mock = config.enable_mock_provider;
     sessions
         .set_extra_mcp_provider(Arc::new(move |session| {
             let mut list = if enable_mock {

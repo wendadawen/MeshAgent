@@ -31,15 +31,17 @@ async fn verify_baseline(pool: &HubPool, hub_id: &str) -> Result<(), String> {
     .await?
     {
         Reply::Providers { providers } => {
-            let Some(mock) = providers
-                .iter()
-                .find(|item| item.kind == ProviderKind::Mock)
-            else {
-                return Err("厂商列表缺少 Mock".into());
+            let [mock] = providers.as_slice() else {
+                return Err("普通 Hub 测试不应该注册真实 Agent".into());
             };
-            let has_fast = mock.models.iter().any(|model| model.id == "mock-fast");
-            let has_pro = mock.models.iter().any(|model| model.id == "mock-pro");
-            if !mock.available || !has_fast || !has_pro {
+            // 用真实列表接口验证默认模型和切换目标；顺序和列表长度不属于契约。
+            if mock.kind != ProviderKind::Mock
+                || !mock.available
+                || mock.default_model.as_deref() != Some("mock-fast")
+                || !["mock-fast", "mock-pro"]
+                    .iter()
+                    .all(|id| mock.models.iter().any(|m| m.id == *id))
+            {
                 return Err(format!("Mock 厂商状态不正确: {mock:?}"));
             }
         }

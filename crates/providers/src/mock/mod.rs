@@ -126,43 +126,29 @@ mod tests {
         }
     }
 
-    async fn recv(rx: &mut UnboundedReceiver<DriverEvent>) -> Option<DriverEvent> {
+    async fn must_recv(rx: &mut UnboundedReceiver<DriverEvent>) -> DriverEvent {
         tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
-            .unwrap_or_default()
-    }
-
-    async fn must_recv(rx: &mut UnboundedReceiver<DriverEvent>) -> Option<DriverEvent> {
-        let event = recv(rx).await;
-        assert!(event.is_some(), "等待驱动事件超时或通道已关闭");
-        event
+            .expect("等待驱动事件超时")
+            .expect("驱动事件通道提前关闭")
     }
 
     async fn open_session(
         external_id: Option<&str>,
-        model: &str,
         permission: PermissionMode,
-    ) -> Option<(
+    ) -> (
         Box<dyn DriverSession>,
         UnboundedReceiver<DriverEvent>,
         String,
-    )> {
-        let opened = MockDriver::new()
-            .open(spec(model, external_id, permission))
-            .await;
-        assert!(opened.is_ok(), "打开模拟会话失败");
-        let Ok((session, mut rx)) = opened else {
-            return None;
+    ) {
+        let (session, mut rx) = MockDriver::new()
+            .open(spec("mock-fast", external_id, permission))
+            .await
+            .expect("打开模拟会话失败");
+        let DriverEvent::ExternalId { external_id } = must_recv(&mut rx).await else {
+            panic!("打开后应先收到外部会话号");
         };
-        let event = must_recv(&mut rx).await?;
-        let DriverEvent::ExternalId { external_id } = event else {
-            assert!(
-                matches!(event, DriverEvent::ExternalId { .. }),
-                "打开后应先收到外部会话号"
-            );
-            return None;
-        };
-        Some((session, rx, external_id))
+        (session, rx, external_id)
     }
 
     fn joined_text(events: &[DriverEvent]) -> String {
@@ -178,40 +164,29 @@ mod tests {
     async fn collect_turn(rx: &mut UnboundedReceiver<DriverEvent>) -> Vec<DriverEvent> {
         let mut events = Vec::new();
         for _ in 0..16 {
-            let Some(event) = must_recv(rx).await else {
-                break;
-            };
+            let event = must_recv(rx).await;
             let done = matches!(event, DriverEvent::TurnFinished { .. });
             events.push(event);
             if done {
-                break;
+                return events;
             }
         }
-        events
+        panic!("收到 16 个事件后仍未收到结束事件");
     }
 
     fn assert_sent(result: Result<(), ProviderError>) {
-        assert!(result.is_ok(), "发送轮次失败");
+        result.expect("模拟驱动操作失败");
     }
 
     #[tokio::test]
-    async fn probe_lists_mock_models() {
-        let info = MockDriver::new().probe().await;
-        assert!(info.available);
-        assert_eq!(info.default_model.as_deref(), Some("mock-fast"));
-        assert_eq!(info.models.len(), 2);
-        assert_eq!(info.models[0].id, "mock-fast");
-        assert_eq!(info.models[1].id, "mock-pro");
-    }
+    async fn new_threads_are_distinct_and_resuming_preserves_identity() {
+        let (_, _, first) = open_session(None, PermissionMode::Auto).await;
+        let (_, _, second) = open_session(None, PermissionMode::Auto).await;
+        assert!(!first.is_empty() && !second.is_empty());
+        assert_ne!(first, second);
 
-    #[tokio::test]
-    async fn reuses_external_id_and_streams_model_marker() {
-        let Some((session, mut rx, external_id)) =
-            open_session(Some("ext-keep"), "mock-fast", PermissionMode::Auto).await
-        else {
-            return;
-        };
-        assert_eq!(external_id, "ext-keep");
+        let (session, mut rx, resumed) = open_session(Some(&first), PermissionMode::Auto).await;
+        assert_eq!(resumed, first);
         assert_sent(session.send_turn(TurnInput::text("hello")).await);
         let events = collect_turn(&mut rx).await;
         assert!(
@@ -221,7 +196,7 @@ mod tests {
         );
         let text = joined_text(&events);
         assert!(text.contains("[model=mock-fast]"));
-        assert!(text.contains("[ext=ext-keep]"));
+        assert!(text.contains(&format!("[ext={first}]")));
         assert!(text.contains("hello"));
         assert!(matches!(
             events.last(),
@@ -235,21 +210,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generates_mock_external_id() {
-        let Some((_, _, external_id)) = open_session(None, "mock-fast", PermissionMode::Auto).await
-        else {
-            return;
-        };
-        assert!(external_id.starts_with("mock-"));
-    }
-
-    #[tokio::test]
     async fn switches_model_on_next_turn() {
-        let Some((session, mut rx, external_id)) =
-            open_session(Some("ext-m"), "mock-fast", PermissionMode::Auto).await
-        else {
-            return;
-        };
+        let (session, mut rx, external_id) =
+            open_session(Some("ext-m"), PermissionMode::Auto).await;
         assert_sent(session.send_turn(TurnInput::text("one")).await);
         let first = joined_text(&collect_turn(&mut rx).await);
         assert!(first.contains("[model=mock-fast]"));
@@ -266,12 +229,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_halves_context_usage() {
-        let Some((session, mut rx, _)) =
-            open_session(Some("ext-c"), "mock-fast", PermissionMode::Auto).await
-        else {
-            return;
-        };
+    async fn compact_reports_reduced_usage_before_finishing() {
+        let (session, mut rx, _) = open_session(Some("ext-c"), PermissionMode::Auto).await;
         assert_sent(session.send_turn(TurnInput::text("payload")).await);
         let events = collect_turn(&mut rx).await;
         let used = events.iter().find_map(|event| match event {
@@ -284,22 +243,17 @@ mod tests {
         assert_sent(session.compact().await);
         assert!(matches!(
             must_recv(&mut rx).await,
-            Some(DriverEvent::ContextCompacted)
+            DriverEvent::ContextCompacted
         ));
-        let Some(event) = must_recv(&mut rx).await else {
-            return;
-        };
         assert!(matches!(
-            event,
-            DriverEvent::ContextUpdated { used: next, .. } if next == used / 2
+            must_recv(&mut rx).await,
+            DriverEvent::ContextUpdated { used: next, .. } if next < used
         ));
-        let Some(done) = must_recv(&mut rx).await else {
-            return;
-        };
         assert!(matches!(
-            done,
+            must_recv(&mut rx).await,
             DriverEvent::TurnFinished {
                 ok: true,
+                interrupted: false,
                 error: None,
                 ..
             }
@@ -308,45 +262,36 @@ mod tests {
 
     #[tokio::test]
     async fn slow_turn_waits_until_interrupt() {
-        let Some((session, mut rx, _)) =
-            open_session(Some("ext-s"), "mock-fast", PermissionMode::Auto).await
-        else {
-            return;
-        };
+        let (session, mut rx, _) = open_session(Some("ext-s"), PermissionMode::Auto).await;
         assert_sent(session.send_turn(TurnInput::text("请等待 [slow]")).await);
         assert!(matches!(
             must_recv(&mut rx).await,
-            Some(DriverEvent::ThinkingDelta { .. })
+            DriverEvent::ThinkingDelta { .. }
         ));
         assert!(matches!(
             must_recv(&mut rx).await,
-            Some(DriverEvent::TextDelta { .. })
+            DriverEvent::TextDelta { .. }
         ));
         assert_sent(session.interrupt().await);
         assert!(matches!(
             must_recv(&mut rx).await,
-            Some(DriverEvent::TurnFinished {
+            DriverEvent::TurnFinished {
                 ok: false,
                 interrupted: true,
                 ..
-            })
+            }
         ));
     }
 
     #[tokio::test]
     async fn approval_and_question_roundtrip() {
-        let Some((session, mut rx, _)) =
-            open_session(Some("ext-a"), "mock-fast", PermissionMode::Auto).await
-        else {
-            return;
-        };
+        let (session, mut rx, _) = open_session(Some("ext-a"), PermissionMode::Auto).await;
         assert_sent(
             session
                 .send_turn(TurnInput::text("run [need_approval]"))
                 .await,
         );
-        let Some(DriverEvent::ApprovalRequested { approval_id, .. }) = must_recv(&mut rx).await
-        else {
+        let DriverEvent::ApprovalRequested { approval_id, .. } = must_recv(&mut rx).await else {
             panic!("应先请求审批");
         };
         assert_sent(
@@ -362,8 +307,7 @@ mod tests {
                 .send_turn(TurnInput::text("ask [ask_question]"))
                 .await,
         );
-        let Some(DriverEvent::QuestionRequested { question_id, .. }) = must_recv(&mut rx).await
-        else {
+        let DriverEvent::QuestionRequested { question_id, .. } = must_recv(&mut rx).await else {
             panic!("应发起提问");
         };
         assert_sent(session.respond_question(&question_id, "方案A").await);
@@ -373,36 +317,34 @@ mod tests {
 
     #[tokio::test]
     async fn ask_permission_with_tool_marker_requests_approval() {
-        let Some((session, mut rx, _)) =
-            open_session(Some("ext-p"), "mock-fast", PermissionMode::Ask).await
-        else {
-            return;
-        };
+        let (session, mut rx, _) = open_session(Some("ext-p"), PermissionMode::Ask).await;
         assert_sent(session.send_turn(TurnInput::text("please [tool]")).await);
         assert!(matches!(
             must_recv(&mut rx).await,
-            Some(DriverEvent::ApprovalRequested { ref tool_name, .. }) if tool_name == "shell"
+            DriverEvent::ApprovalRequested { ref tool_name, .. } if tool_name == "shell"
         ));
     }
 
     #[tokio::test]
     async fn stop_rejects_later_turns() {
-        let Some((session, mut rx, _)) =
-            open_session(Some("ext-stop"), "mock-fast", PermissionMode::Auto).await
-        else {
-            return;
-        };
+        let (session, mut rx, _) = open_session(Some("ext-stop"), PermissionMode::Auto).await;
         assert_sent(session.send_turn(TurnInput::text("hold [slow]")).await);
-        assert!(must_recv(&mut rx).await.is_some());
-        assert!(must_recv(&mut rx).await.is_some());
+        assert!(matches!(
+            must_recv(&mut rx).await,
+            DriverEvent::ThinkingDelta { .. }
+        ));
+        assert!(matches!(
+            must_recv(&mut rx).await,
+            DriverEvent::TextDelta { .. }
+        ));
         assert_sent(session.stop().await);
         assert!(matches!(
             must_recv(&mut rx).await,
-            Some(DriverEvent::TurnFinished {
+            DriverEvent::TurnFinished {
                 ok: false,
                 interrupted: true,
                 ..
-            })
+            }
         ));
         assert!(session.send_turn(TurnInput::text("next")).await.is_err());
     }

@@ -2,6 +2,8 @@
 #![cfg(target_os = "macos")]
 mod common;
 
+const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::NativeAndMock;
+
 use common::*;
 use mesh_connector::{HubConnector, HubPool};
 use mesh_protocol::{ApprovalDecision, Command, Event, PermissionMode, ProviderKind};

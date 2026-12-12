@@ -69,6 +69,7 @@ make install        # 首次安装前端与桌面端依赖
 make dev            # 开发模式启动桌面端与热更新前端
 make fmt            # 格式化全仓 Rust 与前端代码
 make test-ui        # 日常界面自检
+make test-hub       # 主机流程快检（模拟 Agent、跨片下载）
 make test-sessions  # 日常会话回归，不调用真实模型
 make test           # 提交前完整验收，包含桌面和移动端检查
 make build          # 打包本地 macOS 应用（输出到 target/release/bundle/macos/MeshAgent.app）

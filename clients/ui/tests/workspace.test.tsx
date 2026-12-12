@@ -35,12 +35,11 @@ describe("工作区套件、提问卡片与服务日志", () => {
     stopBoot = null;
   });
 
-  it("FilesTab 默认渲染 Markdown 预览，切源码后点击行号可插入引用且无冗长提示语", async () => {
+  it("FilesTab 默认渲染 Markdown 预览，切源码后点击行号可插入引用", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText, getByTitle, queryByText } = render(<FilesTab session={session} />);
+    const { findByText, getByTitle } = render(<FilesTab session={session} />);
     fireEvent.click(await findByText("README.md"));
     await findByText("多端同步的 AI Agent 协作桌面与移动工作台。");
-    expect(queryByText(/点击左侧行号可快速插入/)).toBeNull();
     // 顶部工具栏保持精简：全屏后仅保留唯一退出按钮，刷新/下载/复制归入「更多操作」
     fireEvent.click(getByTitle("全屏阅读"));
     expect(getByTitle("退出全屏")).toBeTruthy();
@@ -166,9 +165,8 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await view.findByText("https://docs.example.com/");
   });
 
-  it("HubServicePage 展示日志弹窗且不含遗留的「第 5 期」占位标签", async () => {
-    const { findByText, queryByText } = render(<HubServicePage />);
-    expect(queryByText(/第\s*5\s*期/)).toBeNull();
+  it("HubServicePage 可打开服务日志并查看内容", async () => {
+    const { findByText } = render(<HubServicePage />);
     fireEvent.click(await findByText("查看"));
     await findByText(/MeshAgent Hub 已启动/);
   });

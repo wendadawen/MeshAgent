@@ -30,3 +30,7 @@ tokio-tungstenite.workspace = true       # 第 5 期本机 CDP WebSocket 客户�
 tracing.workspace = true                 # 日志记录
 tracing-subscriber.workspace = true      # 日志文件与终端输出
 uuid.workspace = true                    # 会话、链接与事件唯一编号
+
+[dev-dependencies]
+# 内存网页测试推进虚拟时钟，不改变正式程序的超时和重试逻辑。
+tokio = { workspace = true, features = ["test-util"] }
