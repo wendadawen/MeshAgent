@@ -395,7 +395,22 @@ mod tests {
         let mgr = WebPreviewManager::new(dir.clone(), tx);
 
         let t0 = std::time::Instant::now();
-        let info = mgr.ensure_browser(None).await.expect("ensure_browser");
+        let browser = launch_isolated_test_browser(&dir)
+            .await
+            .expect("launch_isolated_test_browser");
+        let isolated_port = browser.port;
+        assert!(dir.join("test-profile").is_dir());
+        assert!(!dir.join("browser-profile").exists());
+        mgr.attach_managed_for_test(browser).await;
+
+        let info = mgr
+            .ensure_browser(Some("s1"))
+            .await
+            .expect("ensure_browser");
+        assert_eq!(info.port, isolated_port);
+        assert_eq!(info.cdp_url, format!("http://127.0.0.1:{isolated_port}"));
+        assert!(info.managed);
+        assert!(!dir.join("browser-profile").exists());
         eprintln!(
             "[smoke] ensure_browser OK in {:?}: {} on port {}, {} target(s)",
             t0.elapsed(),
@@ -403,26 +418,33 @@ mod tests {
             info.port,
             info.targets.len()
         );
+
         let first = info.targets.first().expect("at least one tab");
-        mgr.cdp_attach(
-            "s1",
-            "s1",
-            "t1",
-            &first.ws_url,
-            crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false)),
-        )
-        .await
-        .expect("cdp_attach");
+        let ws_prefix = format!("ws://127.0.0.1:{isolated_port}/devtools/page/");
+        assert!(first.ws_url.starts_with(&ws_prefix));
+        let vp = crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false));
+        assert!(
+            mgr.cdp_attach("s2", "s2", "t-foreign", &first.ws_url, vp)
+                .await
+                .is_err(),
+            "其他会话不得接管 s1 归属的标签"
+        );
+        mgr.cdp_attach("s1", "s1", "t1", &first.ws_url, vp)
+            .await
+            .expect("cdp_attach");
 
         let frame = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let env = rx.recv().await.expect("event");
-                if let Event::WebScreencastFrame {
-                    image_base64,
-                    width,
-                    height,
-                    ..
-                } = env.event
+                if env.session_id.as_deref() == Some("s1")
+                    && let Event::WebScreencastFrame {
+                        tab_id,
+                        image_base64,
+                        width,
+                        height,
+                        ..
+                    } = env.event
+                    && tab_id == "t1"
                 {
                     return (image_base64.len(), width, height);
                 }
@@ -438,15 +460,32 @@ mod tests {
             frame.2
         );
         assert!(frame.0 > 100);
+        assert!(frame.1 > 0 && frame.2 > 0);
 
         let created = mgr
-            .cdp_new_tab(info.port, None, None)
+            .cdp_new_tab(isolated_port, None, Some("s1"))
             .await
             .expect("new tab");
-        mgr.cdp_close_tab(info.port, &created.id)
+        assert!(created.ws_url.starts_with(&ws_prefix));
+        let targets_after_create = mgr
+            .cdp_targets(isolated_port, Some("s1"))
+            .await
+            .expect("targets after create");
+        assert!(targets_after_create.iter().any(|t| t.id == created.id));
+        mgr.cdp_close_tab(isolated_port, &created.id)
             .await
             .expect("close tab");
+        let targets_after_close = mgr
+            .cdp_targets(isolated_port, Some("s1"))
+            .await
+            .expect("targets after close");
+        assert!(!targets_after_close.iter().any(|t| t.id == created.id));
+
         mgr.shutdown_all().await;
+        assert!(
+            probe_cdp_port(isolated_port).await.is_none(),
+            "隔离测试 Chrome 关闭后不应继续监听回环调试端口"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
