@@ -58,7 +58,6 @@ export type { GitFileChange } from "./generated/GitFileChange";
 export type { GitStatusFile } from "./generated/GitStatusFile";
 export type { SessionProcessEntry } from "./generated/SessionProcessEntry";
 export type { SessionUsageRank } from "./generated/SessionUsageRank";
-export type { TerminalInfo } from "./generated/TerminalInfo";
 export type { WebBrowserInfo } from "./generated/WebBrowserInfo";
 export type { WebCdpInputEvent } from "./generated/WebCdpInputEvent";
 export type { WebCdpNavAction } from "./generated/WebCdpNavAction";

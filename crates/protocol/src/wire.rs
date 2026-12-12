@@ -9,7 +9,7 @@ use crate::event::EventEnvelope;
 use crate::model::{LinkInfo, ServerInfo};
 
 /// 当前通信协议版本号。
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// 客户端发往服务端的帧。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

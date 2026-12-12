@@ -16,7 +16,7 @@ use crate::model::{
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
     GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry, SessionUsageRank,
-    TerminalInfo, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
+    WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
 };
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -210,16 +210,12 @@ pub enum Command {
     MarkSessionRead { session_id: String },
     /// 触发上下文压缩（`/compact`）。
     CompactSession { session_id: String },
-    /// 清空当前会话上下文并重置底层续聊状态（`/clear`，历史记录仍在 SQLite 保留）。
-    ClearSession { session_id: String },
     /// 列出当前 Hub 下所有存活的后台 CLI 子进程（PID、内存、闲置时长）。
     ListProcesses,
     /// 手动启动（预热）单个会话的后台 CLI 子进程。
     WakeSession { session_id: String },
     /// 手动休眠单个会话的空闲后台 CLI 子进程（保留会话与续聊 ID）。
     SleepSession { session_id: String },
-    /// 一键休眠当前 Hub 下全部空闲的常驻 CLI 子进程。
-    SleepIdleSessions,
     /// 拉取指定序号之后的全部增量事件（断线续传核心指令）。
     EventsSince {
         #[ts(type = "number")]
@@ -272,30 +268,7 @@ pub enum Command {
     },
     /// 查询单次 Git 提交的改动文件与有界 diff。
     WorkspaceGitCommit { session_id: String, sha: String },
-    /// 第 5 期：列出当前会话的远程 PTY 终端。
-    TerminalList { session_id: String },
-    /// 第 5 期：在会话工作目录创建交互式 PTY 终端。
-    TerminalCreate {
-        session_id: String,
-        cols: u16,
-        rows: u16,
-    },
-    /// 第 5 期：向指定 PTY 写入原始输入字节（Base64）。
-    TerminalWrite {
-        terminal_id: String,
-        data_base64: String,
-    },
-    /// 第 5 期：调整指定 PTY 视口行列大小。
-    TerminalResize {
-        terminal_id: String,
-        cols: u16,
-        rows: u16,
-    },
-    /// 第 5 期：关闭并回收指定 PTY。
-    TerminalClose { terminal_id: String },
-    /// 第 5 期：拉取指定 PTY 历史回滚缓存快照。
-    TerminalSnapshot { terminal_id: String },
-    /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程、该会话终端子进程）。
+    /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
     SessionProcessTree { session_id: String },
     /// 优雅终止当前会话进程树中的指定派生子进程（仅管理员可用，禁止终止根进程）。
     KillSessionProcess { session_id: String, pid: u32 },
@@ -463,9 +436,6 @@ pub enum Reply {
     Processes {
         processes: Vec<SessionProcessInfo>,
     },
-    Slept {
-        count: u32,
-    },
     ExternalMcps {
         servers: Vec<ExternalMcpServer>,
     },
@@ -493,15 +463,6 @@ pub enum Reply {
         truncated: bool,
     },
     WorkspaceGitCommit(GitCommitDetail),
-    Terminals {
-        terminals: Vec<TerminalInfo>,
-    },
-    Terminal(TerminalInfo),
-    TerminalSnapshot {
-        data_base64: String,
-        exited: bool,
-        exit_code: Option<i32>,
-    },
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
     },
@@ -531,4 +492,36 @@ pub enum Reply {
     SessionUsageRanking {
         items: Vec<SessionUsageRank>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retired_controls_cannot_be_dispatched_by_a_link() {
+        for action in [
+            "clear_session",
+            "sleep_idle_sessions",
+            "terminal_list",
+            "terminal_create",
+            "terminal_write",
+            "terminal_resize",
+            "terminal_close",
+            "terminal_snapshot",
+        ] {
+            let frame = json!({"type":action,"session_id":"test","terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA=="});
+            assert!(
+                serde_json::from_value::<Command>(frame).is_err(),
+                "仍能调用 {action}"
+            );
+        }
+        for action in ["wake_session", "sleep_session", "compact_session"] {
+            assert!(
+                serde_json::from_value::<Command>(json!({"type": action, "session_id":"test"}))
+                    .is_ok()
+            );
+        }
+    }
 }

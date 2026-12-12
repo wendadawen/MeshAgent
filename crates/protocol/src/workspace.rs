@@ -1,4 +1,4 @@
-//! 第 5 期工作区与用量排行协议模型（文件、Git 提交图、远程 PTY 终端、后台任务、网页代理/CDP 与会话排行）。
+//! 第 5 期工作区与用量排行协议模型（文件、Git 提交图、后台任务、网页代理/CDP 与会话排行）。
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -141,34 +141,16 @@ pub struct GitCommitDetail {
     pub truncated: bool,
 }
 
-/// 会话隔离的远程 PTY 终端元数据。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct TerminalInfo {
-    pub id: String,
-    pub session_id: String,
-    pub title: String,
-    pub cols: u16,
-    pub rows: u16,
-    pub exited: bool,
-    pub exit_code: Option<i32>,
-    #[ts(type = "number")]
-    pub created_at: i64,
-}
-
-/// 当前会话关联的真实操作系统进程树节点（Agent CLI 及其派生子进程、该会话终端子进程）。
+/// 当前会话的进程树节点。CPU 占用以 0.1% 为单位；is_root 标识不可由子进程按钮终止的 Agent 主进程。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SessionProcessEntry {
     pub pid: u32,
     pub ppid: u32,
-    /// 来源类别：`"agent"` 或 `"terminal"`。
-    pub source: String,
     pub command: String,
-    /// CPU 占用（单位 0.1%，如 `125` 表示 `12.5%`）。
     pub cpu_percent_tenths: u32,
     #[ts(type = "number")]
     pub memory_bytes: u64,
     pub elapsed: String,
-    /// 是否为 Agent 主进程或终端根壳进程（禁止直接通过子进程终止按钮误杀）。
     pub is_root: bool,
 }
 

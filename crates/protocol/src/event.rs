@@ -121,7 +121,7 @@ pub enum Event {
         #[serde(default)]
         is_question: bool,
     },
-    /// 会话上下文已清空（`/clear`），客户端以此为新视图起点，SQLite 原文历史仍完整保留。
+    /// 历史清空边界：只用于回放旧记录，仍以此作为视图和交接起点，不能生成新的清空事件。
     SessionCleared,
     /// 会话中途切换了执行 Agent（在时间线留下清晰切换注记，同时记录交接文件路径）。
     AgentSwitched {
@@ -173,16 +173,6 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         external_id: Option<String>,
-    },
-    /// 第 5 期远程 PTY 实时字节输出（`seq = 0` 瞬态帧，不写 SQLite）。
-    TerminalOutput {
-        terminal_id: String,
-        data_base64: String,
-    },
-    /// 远程 PTY 进程退出通知（`seq = 0` 瞬态帧）。
-    TerminalExited {
-        terminal_id: String,
-        exit_code: Option<i32>,
     },
     /// 网页标签 CDP 实时画面帧（JPEG/PNG Base64，`seq = 0` 瞬态帧）。
     WebScreencastFrame {

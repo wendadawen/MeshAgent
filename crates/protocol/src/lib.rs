@@ -29,8 +29,8 @@ pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
     FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
-    SessionProcessEntry, SessionUsageRank, TerminalInfo, WebBrowserInfo, WebCdpInputEvent,
-    WebCdpNavAction, WebDownloadInfo, WebDownloadStatus,
+    SessionProcessEntry, SessionUsageRank, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+    WebDownloadInfo, WebDownloadStatus,
 };
 
 #[cfg(test)]
@@ -48,8 +48,7 @@ mod ts_export {
         QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource,
         QuotaWindow, Reply, RosterRow, RpcResult, ServerFrame, ServerInfo, Session,
         SessionProcessEntry, SessionProcessInfo, SessionRoster, SessionStats, SessionStatus,
-        SessionUsageRank, TerminalInfo, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent,
-        WebCdpNavAction,
+        SessionUsageRank, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
     };
 
     #[test]
@@ -114,7 +113,6 @@ mod ts_export {
             GitFileChange::export_all_to(&out_dir),
             GitStatusFile::export_all_to(&out_dir),
             GitCommitDetail::export_all_to(&out_dir),
-            TerminalInfo::export_all_to(&out_dir),
             SessionProcessEntry::export_all_to(&out_dir),
             WebBrowserInfo::export_all_to(&out_dir),
             CdpTargetInfo::export_all_to(&out_dir),
