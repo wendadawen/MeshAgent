@@ -240,7 +240,8 @@ async fn turn_id_mismatch_never_cancels_other_turn_or_allows_late_grant() -> Res
     // 不同 turn_id 调用撤销不得误关当前轮的查阅卡。
     {
         let _action = live.action.lock().await;
-        crate::sessions::history::cancel_for_turn_locked(&m.engine, &live, "other-turn").await?;
+        crate::sessions::history::cancel_for_turn_locked(&m.engine, &live, Some("other-turn"))
+            .await;
     }
     assert!(!reply.is_finished());
     assert_eq!(
@@ -261,5 +262,37 @@ async fn turn_id_mismatch_never_cancels_other_turn_or_allows_late_grant() -> Res
             .pending_approvals
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn persist_failure_during_interrupt_still_interrupts_and_leaves_no_grant() -> Result {
+    let (m, gate, me, source) = gate_pair().await?;
+    m.send_message(&me, "plain", vec![], false).await?;
+    let (hist_id, reply) = request(&m, &me).await?;
+    let live = m.live_for(&me).await?;
+    // 制造真实的 SQLite 编码落盘失败，验证打断不会被写盘失败阻断，且无授权残留。
+    live.inner.lock().await.session.context_used = Some(u64::MAX);
+    let entered = gate.entered.notified();
+    let interrupt = tokio::spawn({
+        let (m, me) = (Arc::clone(&m), me.clone());
+        async move { m.interrupt_session(&me).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered).await?;
+
+    assert!(wait_reply(reply).await?.is_err());
+    let detail = m.get_session_detail(&me, None, None).await?;
+    assert!(detail.pending_approvals.is_empty());
+    assert_eq!(detail.session.status, SessionStatus::Running);
+
+    live.inner.lock().await.session.context_used = None;
+    gate.fail.store(true, Ordering::SeqCst);
+    gate.release.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), interrupt)
+            .await??
+            .is_err()
+    );
+    assert!(m.grant_history(&me, &hist_id, &source).await.is_err());
     Ok(())
 }

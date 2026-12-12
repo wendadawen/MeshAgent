@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::handoff::{self, SwitchAgentParams};
+use crate::sessions::history;
 use crate::sessions::live::{self, LiveSession, is_busy, provider_err};
 use crate::sessions::records::CreateParams;
 use crate::sessions::telemetry;
@@ -434,16 +435,7 @@ impl SessionManager {
             state.hold_queue = true;
             (driver, state.turn_id.clone())
         };
-        if let Some(turn_id) = turn_id.as_deref()
-            && let Err(err) =
-                crate::sessions::history::cancel_for_turn_locked(&self.engine, &live, turn_id).await
-        {
-            let mut state = live.inner.lock().await;
-            if state.turn_id.as_deref() == Some(turn_id) {
-                state.hold_queue = false;
-            }
-            return Err(err);
-        }
+        history::cancel_for_turn_locked(&self.engine, &live, turn_id.as_deref()).await;
         if let Err(err) = driver.interrupt().await {
             let mut state = live.inner.lock().await;
             if state.turn_id == turn_id {

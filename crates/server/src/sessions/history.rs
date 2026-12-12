@@ -103,6 +103,29 @@ impl Drop for PendingHistoryGuard {
     }
 }
 
+/// 仅修改内存态移除历史查阅卡并唤醒等待方（落盘成功后调用，或打断时落盘失败兜底使用）。
+fn clear_pending_locked(
+    state: &mut LiveState,
+    id: &str,
+    session: Option<Session>,
+    decision: Option<u64>,
+    notify_waiter: bool,
+) {
+    if let Some(session) = session {
+        state.session = session;
+    } else if should_restore_running(state, id) {
+        state.session.status = SessionStatus::Running;
+        state.session.updated_at = now_ms();
+    }
+    state.pending.retain(|r| r.id != id);
+    state.flush_wait_if_clear();
+    if let Some(waiter) = state.history.take()
+        && notify_waiter
+    {
+        let _ = waiter.reply.send(decision);
+    }
+}
+
 /// 在调用方已持有 `live.action` 与 `live.inner` 下，原子落盘审批终态并清理待处理记录。
 async fn finish_pending_locked(
     engine: &Engine,
@@ -131,14 +154,7 @@ async fn finish_pending_locked(
         },
     )
     .await?;
-    state.session = session;
-    state.pending.retain(|r| r.id != id);
-    state.flush_wait_if_clear();
-    if let Some(waiter) = state.history.take()
-        && notify_waiter
-    {
-        let _ = waiter.reply.send(source.map(|_| seq));
-    }
+    clear_pending_locked(state, id, Some(session), source.map(|_| seq), notify_waiter);
     Ok(seq)
 }
 
@@ -403,11 +419,15 @@ pub(super) async fn resolve_locked(
 }
 
 /// 调用方已持有 `live.action` 且未持 `live.inner`，撤销指定轮次仍在等待的历史查阅卡。
+/// 落盘失败时退回本地撤销，保证打断继续执行且不残留待授权卡片。
 pub(super) async fn cancel_for_turn_locked(
     engine: &Engine,
     live: &LiveSession,
-    turn_id: &str,
-) -> Result<(), SessionError> {
+    turn_id: Option<&str>,
+) {
+    let Some(turn_id) = turn_id else {
+        return;
+    };
     let id = {
         let state = live.inner.lock().await;
         state
@@ -418,10 +438,20 @@ pub(super) async fn cancel_for_turn_locked(
             })
             .map(|pending| pending.id.clone())
     };
-    if let Some(id) = id {
-        resolve_locked(engine, live, &id, None).await?;
+    let Some(id) = id else {
+        return;
+    };
+    if let Err(err) = resolve_locked(engine, live, &id, None).await {
+        tracing::warn!(approval_id = %id, %err, "打断时落盘历史查阅拒绝失败，改为本地撤销");
+        let mut state = live.inner.lock().await;
+        if state
+            .history
+            .as_ref()
+            .is_some_and(|pending| pending.id == id && pending.turn_id == turn_id)
+        {
+            clear_pending_locked(&mut state, &id, None, None, true);
+        }
     }
-    Ok(())
 }
 
 async fn read_page(
