@@ -1,4 +1,4 @@
-//! 修复旧版已落盘的 Claude 统计口径，保留原始费用计数器。
+//! 修复旧版已落盘的 Claude 上下文统计口径与错误码，不改动旧费用字段。
 
 use sqlx::SqlitePool;
 
@@ -77,44 +77,6 @@ pub(super) async fn run(pool: &SqlitePool) -> Result<(), StoreError> {
     .await
     .map_err(query_err)?;
 
-    // 只在同一个原生线程内做差。无法确认归属的旧记录保留计数器，单轮费用保持未知。
-    sqlx::query(
-        "WITH counters AS MATERIALIZED (
-            SELECT e.seq, e.session_id,
-                COALESCE(json_extract(e.payload_json, '$.usage.cost_counter_usd_micros'),
-                    json_extract(e.payload_json, '$.usage.cost_usd_micros')) AS counter,
-                json_type(e.payload_json, '$.usage.cost_counter_usd_micros') IS NULL AS pending,
-                COALESCE(json_extract(e.payload_json, '$.external_id'),
-                    (SELECT json_extract(s.payload_json, '$.session.external_id')
-                 FROM events s
-                 WHERE s.session_id = e.session_id AND s.event_type = 'session_updated'
-                   AND s.seq < e.seq
-                   AND json_extract(s.payload_json, '$.session.provider') = 'claude'
-                   AND json_type(s.payload_json, '$.session.external_id') = 'text'
-                 ORDER BY s.seq DESC LIMIT 1)) AS thread
-            FROM events e
-            WHERE e.event_type = 'turn_finished'
-              AND json_extract(e.payload_json, '$.provider') = 'claude'
-              AND (json_type(e.payload_json, '$.usage.cost_usd_micros') = 'integer'
-                 OR json_type(e.payload_json, '$.usage.cost_counter_usd_micros') = 'integer')
-        ), deltas AS (
-            SELECT seq, counter, thread, pending,
-                LAG(counter, 1, 0) OVER (PARTITION BY session_id, thread ORDER BY seq) AS baseline
-            FROM counters
-        )
-        UPDATE events AS e SET payload_json = json_set(e.payload_json,
-            '$.usage.cost_counter_usd_micros', deltas.counter,
-            '$.usage.cost_usd_micros', CASE
-                WHEN deltas.thread IS NULL THEN NULL
-                WHEN deltas.counter < deltas.baseline THEN deltas.counter
-                ELSE deltas.counter - deltas.baseline END,
-            '$.external_id', deltas.thread)
-        FROM deltas WHERE e.seq = deltas.seq AND deltas.pending AND e.seq > ?",
-    )
-    .bind(previous)
-    .execute(&mut *tx)
-    .await
-    .map_err(query_err)?;
     sqlx::query(
         "UPDATE events SET payload_json = json_set(payload_json, '$.error.code', 'agent_connection')
          WHERE event_type = 'turn_finished' AND seq > ?
@@ -146,7 +108,7 @@ mod tests {
     use crate::storage::{SqliteStore, Store};
 
     #[tokio::test]
-    async fn repairs_legacy_claude_turn_costs_and_marks_unknown_context() -> Result<(), StoreError>
+    async fn marks_unknown_claude_context_and_preserves_legacy_cost_json() -> Result<(), StoreError>
     {
         let store = SqliteStore::open_in_memory().await?;
         let pool = &store.pool;
@@ -155,6 +117,13 @@ mod tests {
             .execute(pool)
             .await
             .map_err(query_err)?;
+        let turn_payloads = [
+            r#"{"type":"turn_finished","turn_id":"1","ok":true,"provider":"claude","usage":{"cost_usd_micros":635420}}"#,
+            r#"{"type":"turn_finished","turn_id":"2","ok":true,"provider":"claude","usage":{"cost_usd_micros":708872}}"#,
+            r#"{"type":"turn_finished","turn_id":"3","ok":false,"provider":"claude","usage":{"cost_usd_micros":725200}}"#,
+            r#"{"type":"turn_finished","turn_id":"4","ok":true,"provider":"claude","usage":{"cost_usd_micros":100000}}"#,
+            r#"{"type":"turn_finished","turn_id":"5","ok":true,"provider":"claude","usage":{"cost_usd_micros":165000}}"#,
+        ];
         for (kind, payload) in [
             (
                 "session_updated",
@@ -164,42 +133,33 @@ mod tests {
                 "context_updated",
                 r#"{"type":"context_updated","used":663046,"limit":1000000}"#,
             ),
-            (
-                "turn_finished",
-                r#"{"type":"turn_finished","turn_id":"1","ok":true,"provider":"claude","usage":{"cost_usd_micros":635420}}"#,
-            ),
-            (
-                "turn_finished",
-                r#"{"type":"turn_finished","turn_id":"2","ok":true,"provider":"claude","usage":{"cost_usd_micros":708872}}"#,
-            ),
-            (
-                "turn_finished",
-                r#"{"type":"turn_finished","turn_id":"3","ok":false,"provider":"claude","usage":{"cost_usd_micros":725200}}"#,
-            ),
+            ("turn_finished", turn_payloads[0]),
+            ("turn_finished", turn_payloads[1]),
+            ("turn_finished", turn_payloads[2]),
             (
                 "session_updated",
                 r#"{"type":"session_updated","session":{"provider":"claude","external_id":"second"}}"#,
             ),
-            (
-                "turn_finished",
-                r#"{"type":"turn_finished","turn_id":"4","ok":true,"provider":"claude","usage":{"cost_usd_micros":100000}}"#,
-            ),
+            ("turn_finished", turn_payloads[3]),
         ] {
             sqlx::query("INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (1, 's1', ?, ?)")
                 .bind(kind).bind(payload).execute(pool).await.map_err(query_err)?;
         }
         run(pool).await?;
-        // 旧 Hub 写入后续累计值时，沿用同一线程已经迁移的费用基线。
         sqlx::query("INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (2, 's1', 'turn_finished', ?)")
-            .bind(r#"{"type":"turn_finished","turn_id":"5","ok":true,"provider":"claude","usage":{"cost_usd_micros":165000}}"#)
+            .bind(turn_payloads[4])
             .execute(pool).await.map_err(query_err)?;
         run(pool).await?;
         run(pool).await?;
-        assert_eq!(store.last_cost_counter("s1", "first").await?, Some(725_200));
-        assert_eq!(
-            store.last_cost_counter("s1", "second").await?,
-            Some(165_000)
-        );
+
+        let stored_turn_payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT payload_json FROM events WHERE session_id = 's1' AND event_type = 'turn_finished' ORDER BY seq ASC",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(query_err)?;
+        assert_eq!(stored_turn_payloads, turn_payloads);
+
         let events = store.list_session_telemetry_events("s1").await?;
         assert!(matches!(
             events[0].event,
@@ -209,16 +169,18 @@ mod tests {
                 ..
             }
         ));
-        let costs: Vec<_> = events
+        let turn_ids: Vec<_> = events
             .iter()
             .filter_map(|env| match &env.event {
                 Event::TurnFinished {
-                    usage: Some(usage), ..
-                } => usage.cost_usd_micros,
+                    turn_id,
+                    usage: Some(_),
+                    ..
+                } => Some(turn_id.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(costs, vec![635_420, 73_452, 16_328, 100_000, 65_000]);
+        assert_eq!(turn_ids, vec!["1", "2", "3", "4", "5"]);
         Ok(())
     }
 }

@@ -62,30 +62,6 @@ pub(super) async fn on_context(
     engine::publish_session(engine, &session).await
 }
 
-/// 费用计数器绑定原生线程，进程重拉、Hub 重启及切换 Agent 均沿用同一基线。
-pub(super) async fn settle_cost(
-    engine: &Engine,
-    session_id: &str,
-    external_id: Option<&str>,
-    usage: &mut TurnUsage,
-) -> Result<(), SessionError> {
-    if let Some(counter) = usage.cost_counter_usd_micros
-        && let Some(external_id) = external_id
-    {
-        let baseline = engine
-            .store
-            .last_cost_counter(session_id, external_id)
-            .await
-            .map_err(engine::map_store)?;
-        usage.cost_usd_micros = Some(
-            baseline
-                .and_then(|previous| counter.checked_sub(previous))
-                .unwrap_or(counter),
-        );
-    }
-    Ok(())
-}
-
 /// 从最近一次清屏开始累计实际观测与明确的边界事件。
 pub(crate) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
     let start = events
@@ -154,9 +130,6 @@ fn add_usage(total: &mut TurnUsage, usage: &TurnUsage) {
     total.cache_creation_tokens = total
         .cache_creation_tokens
         .saturating_add(usage.cache_creation_tokens);
-    if let Some(cost) = usage.cost_usd_micros {
-        total.cost_usd_micros = Some(total.cost_usd_micros.unwrap_or(0).saturating_add(cost));
-    }
 }
 
 /// 达到上限时移除最早的普通点。优先保留首尾、边界及其前后水位。
@@ -211,8 +184,7 @@ mod tests {
                     total_tokens: input + output,
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
-                    cost_usd_micros: None,
-                    cost_counter_usd_micros: None,
+                    ..Default::default()
                 }),
             },
         )
