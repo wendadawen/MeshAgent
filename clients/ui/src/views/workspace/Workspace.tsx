@@ -3,12 +3,10 @@
 import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { reportError } from "../../state/errors";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PanelState, PanelTabItem, Session } from "../../state/types";
 import {
-  addWebTab,
   closeTab,
   DEFAULT_PANEL,
   selectTab,
@@ -18,7 +16,6 @@ import {
 } from "../../state/ui";
 import {
   closeCdpTab,
-  createCdpTab,
   ensureWebBrowser,
   listCdpTargets,
   onWorkspaceEvent,
@@ -123,39 +120,6 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
     closeTab(session.id, item.id);
   };
 
-  const handleAddWebTab = () => {
-    const curTabs = panelRef.current.tabs;
-    const knownPort = curTabs.find((t) => t.cdpPort)?.cdpPort;
-    if (knownPort) {
-      void (async () => {
-        try {
-          let targetPort = knownPort;
-          let created;
-          try {
-            created = await createCdpTab(targetPort, null, session.id);
-          } catch {
-            // 浏览器重启后端口可能变化，自动重新发现并创建新标签。
-            const info = await ensureWebBrowser(session.id);
-            targetPort = info.port;
-            created = await createCdpTab(targetPort, null, session.id);
-          }
-          const latest = await listCdpTargets(targetPort, session.id).catch(() => [created]);
-          const merged = latest.some((t) => t.id === created.id) ? latest : [...latest, created];
-          syncWebTabs(session.id, targetPort, merged, created.id);
-        } catch (err) {
-          reportError(err);
-        }
-      })();
-      return;
-    }
-    const placeholder = curTabs.find((t) => !t.cdpTarget);
-    if (placeholder) {
-      selectTab(session.id, placeholder.id);
-    } else {
-      addWebTab(session.id);
-    }
-  };
-
   return (
     <div className={styles.panel}>
       <div className={styles.tabBar}>
@@ -215,9 +179,6 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
               })}
             </div>
           ) : null}
-          <IconButton title="新建网页标签" onClick={handleAddWebTab}>
-            <Icon name="plus" size={15} />
-          </IconButton>
         </div>
         {props.narrow ? null : (
           <IconButton title="收起工作区" active onClick={() => togglePanel(session.id, false)}>

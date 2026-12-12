@@ -122,29 +122,32 @@ describe("工作区套件、提问卡片与服务日志", () => {
     } finally {tree.mockRestore();logs.mockRestore();stop.mockRestore();}
   });
 
-  it("Workspace 单层顶栏直连宿主机浏览器：真实标题上移顶栏、桌面端隐藏多余前往/键盘按钮", async () => {
+  it("Workspace 单层顶栏直连宿主机浏览器：无新建网页入口、关闭后保留网页观察入口", async () => {
     const session = useMesh.getState().sessions[0]!;
+    const rawInvoke = bridge!.invoke.bind(bridge);
+    const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(rawInvoke);
     useMesh.setState({ activeId: session.id, mode: "chat" });
     togglePanel(session.id, false);
     selectTab(session.id, "web");
-    const { findByText, queryByText, queryByTitle, getByTitle } = render(
+    const { findByText, queryByText, queryByTitle, getByLabelText } = render(
       <Workspace narrow={false} />,
     );
     await findByText("MeshAgent Preview");
     expect(queryByText("供 Agent 共控")).toBeNull();
     expect(queryByText("前往")).toBeNull();
     expect(queryByTitle("输入键盘")).toBeNull();
+    expect(queryByTitle("新建网页标签")).toBeNull();
+    expect("createCdpTab" in workspace).toBe(false);
 
     expect(queryByText("终端")).toBeNull();
     expect(queryByText("任务")).toBeTruthy();
-    fireEvent.click(getByTitle("新建网页标签"));
-    await findByText("新标签页");
-    // 关闭新建标签后自动退回已有标签
-    fireEvent.click(getByTitle("新标签页").nextElementSibling as HTMLElement);
+    // 关闭最后一个真实网页标签后，不发建标签指令并保留「网页」观察入口
+    fireEvent.click(getByLabelText("关闭 MeshAgent Preview"));
     await waitFor(() => {
-      expect(queryByText("新标签页")).toBeNull();
+      expect(queryByText("MeshAgent Preview")).toBeNull();
     });
-    expect(queryByText("MeshAgent Preview")).not.toBeNull();
+    expect(queryByText("网页")).not.toBeNull();
+    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_new_tab")).toBe(false);
   });
 
   it("Workspace 顶栏按根会话隔离网页标签：切换顶层会话互不串台且同步 Agent 新开页面", async () => {
@@ -170,9 +173,14 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await view.findByText("MeshAgent Preview");
     expect(view.queryByText("新标签页")).toBeNull();
 
-    // 模拟本会话 Agent 通过 MCP 新开页面（触发 web_targets_changed），顶栏自动同步显示
-    const { createCdpTab } = await import("../src/state/workspace");
-    await createCdpTab(9222, "https://docs.example.com/", rootA.id);
+    // 模拟本会话 Agent 在 Hub 侧通过 MCP 新开页面（触发 web_targets_changed），顶栏自动同步显示
+    const hubId = useMesh.getState().hubId!;
+    await bridge!.invoke(hubId, {
+      type: "web_cdp_new_tab",
+      port: 9222,
+      url: "https://docs.example.com/",
+      session_id: rootA.id,
+    });
     await view.findByText("https://docs.example.com/");
   });
 

@@ -162,17 +162,6 @@ export async function listCdpTargets(port: number, sessionId: string): Promise<C
   return reply.targets;
 }
 
-export async function createCdpTab(
-  port: number,
-  url: string | null = null,
-  sessionId: string | null = null,
-): Promise<CdpTargetInfo> {
-  const reply = await invoke({ type: "web_cdp_new_tab", port, url, session_id: sessionId });
-  if (reply.type !== "web_cdp_target") throw unexpected(reply);
-  const { type: _, ...target } = reply;
-  return target;
-}
-
 export async function closeCdpTab(port: number, targetId: string): Promise<void> {
   const reply = await invoke({ type: "web_cdp_close_tab", port, target_id: targetId });
   if (reply.type !== "ok") throw unexpected(reply);

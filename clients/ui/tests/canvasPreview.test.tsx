@@ -79,7 +79,6 @@ it("文件默认渲染画布，交互更新并可切换源码", async () => {
       }}
       onBack={() => {}}
       onRefresh={() => {}}
-      onQuote={() => {}}
     />,
   );
   const control = await findByRole("switch");
