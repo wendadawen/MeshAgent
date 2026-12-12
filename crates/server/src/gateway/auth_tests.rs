@@ -3,22 +3,42 @@ use mesh_protocol::{Command, PermissionMode};
 use super::*;
 use crate::storage::SqliteStore;
 
-async fn setup() -> Result<(AuthService, PathBuf), String> {
+async fn setup() -> Result<(AuthService, Arc<dyn Store>, PathBuf), String> {
     let dir = std::env::temp_dir().join(format!("mesh-auth-{}", Uuid::new_v4()));
     let store: Arc<dyn Store> = Arc::new(
         SqliteStore::open_in_memory()
             .await
             .map_err(|err| err.to_string())?,
     );
-    let auth = AuthService::open(store, &dir)
+    let auth = AuthService::open(Arc::clone(&store), &dir)
         .await
         .map_err(|err| err.to_string())?;
-    Ok((auth, dir))
+    Ok((auth, store, dir))
+}
+
+async fn seed_legacy_write(store: &dyn Store, name: &str) -> Result<(LinkInfo, String), String> {
+    let token = random_token();
+    let seen = now_ms();
+    let info = LinkInfo {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_owned(),
+        level: LinkLevel::Write,
+        paired_at: seen,
+        last_seen_at: seen,
+    };
+    store
+        .save_link(&StoredLink {
+            info: info.clone(),
+            token_hash: token_hash(&token),
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok((info, token))
 }
 
 #[tokio::test]
 async fn first_code_pairs_an_ordinary_admin_link_once() -> Result<(), String> {
-    let (auth, dir) = setup().await?;
+    let (auth, _, dir) = setup().await?;
     let addrs = vec!["127.0.0.1:1".to_owned()];
     auth.issue_first_code("测试 Hub", &addrs, None)
         .await
@@ -65,36 +85,43 @@ async fn first_code_pairs_an_ordinary_admin_link_once() -> Result<(), String> {
 }
 
 #[tokio::test]
-async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
-    let (auth, dir) = setup().await?;
+async fn equal_pairing_legacy_write_upgrade_and_last_admin_protection() -> Result<(), String> {
+    let (auth, store, dir) = setup().await?;
     let addrs = vec!["127.0.0.1:1".to_owned()];
-    let pair = |level| {
-        let auth = &auth;
-        let addrs = &addrs;
-        async move {
-            let (code, _) = auth
-                .create_pairing_code(level, "测试 Hub", addrs, None)
-                .await?;
-            auth.redeem_pairing_code("127.0.0.1:10002", &code, " 手机 ")
-                .await
-        }
-    };
-    let (admin, _) = pair(LinkLevel::Admin)
-        .await
-        .map_err(|err| err.to_string())?;
-    let (phone, phone_token) = pair(LinkLevel::Write)
-        .await
-        .map_err(|err| err.to_string())?;
-    assert_eq!(phone.name, "手机");
 
+    // 新配对仅签发平等 Admin 凭证，显式请求旧版 Write 配对码必须拒绝而非静默换出 Admin。
+    assert!(matches!(
+        auth.create_pairing_code(LinkLevel::Write, "测试 Hub", &addrs, None)
+            .await,
+        Err(AuthError::Invalid(_))
+    ));
+    let (admin_code, _) = auth
+        .create_pairing_code(LinkLevel::Admin, "测试 Hub", &addrs, None)
+        .await
+        .map_err(|err| err.to_string())?;
+    let (admin, _) = auth
+        .redeem_pairing_code("127.0.0.1:10002", &admin_code, " 桌面端 ")
+        .await
+        .map_err(|err| err.to_string())?;
+    assert_eq!(admin.name, "桌面端");
+    assert_eq!(admin.level, LinkLevel::Admin);
+
+    // 历史库中的旧版 Write 凭证保持受限，不静默提权。
+    let (phone, phone_token) = seed_legacy_write(store.as_ref(), "手机").await?;
     let principal = auth
         .authenticate("127.0.0.1:10002", &phone_token)
         .await
         .map_err(|err| err.to_string())?;
-    let revoke = Command::RevokeLink {
-        link_id: admin.id.clone(),
-    };
-    assert!(authorize(&principal, &revoke).is_err());
+    assert_eq!(principal.level, LinkLevel::Write);
+    assert!(
+        authorize(
+            &principal,
+            &Command::RevokeLink {
+                link_id: admin.id.clone(),
+            }
+        )
+        .is_err()
+    );
     assert!(
         authorize(
             &principal,
@@ -105,6 +132,16 @@ async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
         )
         .is_err()
     );
+    assert!(
+        authorize(
+            &principal,
+            &Command::CreatePairingCode {
+                level: LinkLevel::Admin,
+            }
+        )
+        .is_err()
+    );
+    assert!(authorize(&principal, &Command::StopHub).is_err());
     assert!(authorize(&principal, &Command::CurrentLink).is_ok());
 
     let renamed = auth
@@ -114,6 +151,7 @@ async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
     assert_eq!(renamed.name, "工作手机");
     assert!(auth.rename_link(&phone.id, "  ").await.is_err());
 
+    // 保留当前端自撤保护、最后管理端保护，以及禁止任何降级到 Write。
     assert!(matches!(
         auth.revoke_link(&admin.id, &admin.id).await,
         Err(AuthError::SelfRevoke)
@@ -124,32 +162,53 @@ async fn levels_rename_and_last_admin_protection() -> Result<(), String> {
     ));
     assert!(matches!(
         auth.update_link_level(&admin.id, LinkLevel::Write).await,
-        Err(AuthError::LastAdmin)
+        Err(AuthError::Invalid(_))
     ));
+    assert!(matches!(
+        auth.update_link_level(&phone.id, LinkLevel::Write).await,
+        Err(AuthError::Invalid(_))
+    ));
+
+    // 仅明确管理员批准可将旧 Write 单向升级为 Admin，且之后仍禁止降级。
+    let mut changes = auth.subscribe_revocations();
     let promoted = auth
         .update_link_level(&phone.id, LinkLevel::Admin)
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(promoted.level, LinkLevel::Admin);
-    let demoted = auth
-        .update_link_level(&admin.id, LinkLevel::Write)
-        .await
-        .map_err(|err| err.to_string())?;
-    assert_eq!(demoted.level, LinkLevel::Write);
-    let _ = auth
-        .update_link_level(&admin.id, LinkLevel::Admin)
-        .await
-        .map_err(|err| err.to_string())?;
-    assert!(
-        auth.revoke_link(&admin.id, &phone.id)
+    assert!(matches!(
+        changes.try_recv(),
+        Ok(LinkChange::LevelChanged { ref link_id, level: LinkLevel::Admin }) if link_id == &phone.id
+    ));
+    assert!(matches!(
+        auth.update_link_level(&admin.id, LinkLevel::Write).await,
+        Err(AuthError::Invalid(_))
+    ));
+    assert_eq!(
+        auth.update_link_level(&admin.id, LinkLevel::Admin)
             .await
             .map_err(|err| err.to_string())?
+            .level,
+        LinkLevel::Admin
     );
-    assert!(
-        auth.authenticate("127.0.0.1:10002", &phone_token)
-            .await
-            .is_err()
+
+    // 并发互撤最后两台管理员时，串行锁保证至少留存一台管理端。
+    let (r1, r2) = tokio::join!(
+        auth.revoke_link(&admin.id, &phone.id),
+        auth.revoke_link(&phone.id, &admin.id)
     );
+    let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|v| *v).count();
+    assert_eq!(ok_count, 1);
+    let remaining = auth.list_links().await.map_err(|err| err.to_string())?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].level, LinkLevel::Admin);
+    if remaining[0].id == admin.id {
+        assert!(
+            auth.authenticate("127.0.0.1:10002", &phone_token)
+                .await
+                .is_err()
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

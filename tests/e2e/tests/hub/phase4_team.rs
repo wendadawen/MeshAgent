@@ -2,11 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, wait_for_event};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, legacy_link, wait_for_event};
 use mesh_connector::{ConnectorError, HubConnector};
 use mesh_protocol::{
-    Command, ErrorCode, Event, ExternalMcpServer, HubScope, LinkLevel, PermissionMode,
-    ProviderKind, Reply,
+    Command, ErrorCode, Event, ExternalMcpServer, HubScope, PermissionMode, ProviderKind, Reply,
 };
 
 #[tokio::test]
@@ -109,40 +108,13 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         "修改 enabled_models 不得隐式开启 delegated_models"
     );
 
-    // 3. 普通读写 Link 禁止修改外部 MCP 或全局派工授权。
-    let Reply::PairingCode { code, .. } = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::CreatePairingCode {
-                level: LinkLevel::Write,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("生成读写配对码失败".into());
-    };
-    let (write_pool, _write_events) =
-        connect(running.ws_url(), running.pub_key(), None, "e2e-p4-write").await?;
-    let Reply::Paired { token, .. } = write_pool
-        .send_command(
-            "e2e-p4-write",
-            Command::RedeemPairingCode {
-                code,
-                link_name: "普通手机".into(),
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("兑换普通读写凭证失败".into());
-    };
-    let _ = write_pool.disconnect("e2e-p4-write").await;
-    let (write_authed, _) = connect(
+    // 3. 历史读写 Link 禁止修改外部 MCP 或全局派工授权。
+    let (_, _, write_authed, _) = legacy_link::connect_legacy_write_link(
+        data.path(),
         running.ws_url(),
         running.pub_key(),
-        Some(&token),
         "e2e-p4-write-2",
+        "普通手机",
     )
     .await?;
 

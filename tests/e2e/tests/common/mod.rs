@@ -15,6 +15,8 @@ use mesh_transport::{MeshTransport, Transport};
 use tokio::sync::broadcast;
 use tokio::time::{Duration, Instant, timeout};
 
+pub mod legacy_link;
+
 pub const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

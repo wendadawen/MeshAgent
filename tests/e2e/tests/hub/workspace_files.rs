@@ -4,7 +4,7 @@ use crate::common::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use mesh_connector::{ConnectorError, HubConnector, HubPool};
-use mesh_protocol::{Command, ErrorCode, Event, LinkLevel, Reply};
+use mesh_protocol::{Command, ErrorCode, Event, Reply};
 
 fn preview(session: &str, path: &str) -> Command {
     Command::WorkspaceReadFile {
@@ -38,7 +38,8 @@ async fn assert_denied(pool: &HubPool, hub: &str, command: Command, code: ErrorC
 #[tokio::test]
 async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> Result<(), String> {
     let tmp = TempDir::create()?;
-    let running = Running::boot(&tmp.path().join("hub")).await?;
+    let hub_dir = tmp.path().join("hub");
+    let running = Running::boot(&hub_dir).await?;
     let (admin, mut events) = connect(
         running.ws_url(),
         running.pub_key(),
@@ -46,31 +47,14 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
         "admin",
     )
     .await?;
-    let Reply::PairingCode { code, .. } = rpc(
-        &admin,
-        "admin",
-        Command::CreatePairingCode {
-            level: LinkLevel::Write,
-        },
+    let (_, _, writer, _) = legacy_link::connect_legacy_write_link(
+        &hub_dir,
+        running.ws_url(),
+        running.pub_key(),
+        "writer",
+        "测试手机",
     )
-    .await?
-    else {
-        return Err("没有返回读写配对码".into());
-    };
-    let (pair, _) = connect(running.ws_url(), running.pub_key(), None, "pair").await?;
-    let Reply::Paired { token, .. } = rpc(
-        &pair,
-        "pair",
-        Command::RedeemPairingCode {
-            code,
-            link_name: "测试手机".into(),
-        },
-    )
-    .await?
-    else {
-        return Err("没有返回读写凭证".into());
-    };
-    let (writer, _) = connect(running.ws_url(), running.pub_key(), Some(&token), "writer").await?;
+    .await?;
 
     let project = tmp.path().join("project");
     std::fs::create_dir(&project).map_err(|err| err.to_string())?;

@@ -62,7 +62,7 @@ pub enum AuthError {
     Unauthorized,
     #[error("不能踢掉当前正在使用的 Link")]
     SelfRevoke,
-    #[error("最后一个管理员 Link 不能降级或被踢下线")]
+    #[error("最后一个管理员 Link 不能被踢下线")]
     LastAdmin,
     #[error("{0}")]
     Storage(String),
@@ -76,7 +76,6 @@ impl From<StoreError> for AuthError {
 
 struct PendingCode {
     secret: String,
-    level: LinkLevel,
     expires_at: i64,
 }
 
@@ -145,7 +144,7 @@ impl AuthService {
             return Ok(());
         }
         let code = self
-            .issue(LinkLevel::Admin, hub_name, lan_addrs, relay_url, i64::MAX)
+            .issue(hub_name, lan_addrs, relay_url, i64::MAX)
             .await
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
         write_private(&self.first_code_path, &code)?;
@@ -156,7 +155,7 @@ impl AuthService {
         Ok(())
     }
 
-    /// 生成 10 分钟有效、最多 16 个待用的一次性配对码。
+    /// 生成 10 分钟有效、最多 16 个待用的一次性平等配对码；显式请求旧版低权限码时拒绝。
     pub async fn create_pairing_code(
         &self,
         level: LinkLevel,
@@ -164,16 +163,20 @@ impl AuthService {
         lan_addrs: &[String],
         relay_url: Option<&str>,
     ) -> Result<(String, i64), AuthError> {
+        if level != LinkLevel::Admin {
+            return Err(AuthError::Invalid(
+                "新配对设备一律平等，不支持创建低权限配对码，请升级客户端后重试".into(),
+            ));
+        }
         let expires_at = now_secs() + PAIRING_TTL_SECS;
         let code = self
-            .issue(level, hub_name, lan_addrs, relay_url, expires_at)
+            .issue(hub_name, lan_addrs, relay_url, expires_at)
             .await?;
         Ok((code, expires_at))
     }
 
     async fn issue(
         &self,
-        level: LinkLevel,
         hub_name: &str,
         lan_addrs: &[String],
         relay_url: Option<&str>,
@@ -201,11 +204,7 @@ impl AuthService {
         }
         .encode()
         .map_err(|err| AuthError::Invalid(err.to_string()))?;
-        pending.push_back(PendingCode {
-            secret,
-            level,
-            expires_at,
-        });
+        pending.push_back(PendingCode { secret, expires_at });
         Ok(code)
     }
 
@@ -267,7 +266,7 @@ impl AuthService {
         let info = LinkInfo {
             id: Uuid::new_v4().to_string(),
             name: link_name,
-            level: consumed.level,
+            level: LinkLevel::Admin,
             paired_at: seen,
             last_seen_at: seen,
         };
@@ -381,27 +380,28 @@ impl AuthService {
         self.link(link_id).await
     }
 
-    /// 调整指定 Link 的权限级别；禁止降级最后一个管理员。
+    /// 单向批准旧版读写 Link 升级为平等管理级；禁止降级为读写权限。
     pub async fn update_link_level(
         &self,
         link_id: &str,
         level: LinkLevel,
     ) -> Result<LinkInfo, AuthError> {
+        if level != LinkLevel::Admin {
+            return Err(AuthError::Invalid(
+                "个人设备一律平等，不支持降级为读写权限；如需取消授权请撤销该 Link".into(),
+            ));
+        }
         let _guard = self.write_lock.lock().await;
         let links = self.list_links().await?;
         let Some(target) = links.iter().find(|link| link.id == link_id) else {
             return Err(AuthError::NotFound(link_id.to_owned()));
         };
-        if target.level == LinkLevel::Admin && level != LinkLevel::Admin {
-            let admins = links
-                .iter()
-                .filter(|link| link.level == LinkLevel::Admin)
-                .count();
-            if admins <= 1 {
-                return Err(AuthError::LastAdmin);
-            }
+        if target.level == LinkLevel::Admin {
+            return Ok(target.clone());
         }
-        self.store.update_link_level(link_id, level).await?;
+        self.store
+            .update_link_level(link_id, LinkLevel::Admin)
+            .await?;
         let updated = self.link(link_id).await?;
         let _ = self.revoked_tx.send(LinkChange::LevelChanged {
             link_id: updated.id.clone(),
@@ -421,6 +421,9 @@ impl AuthService {
         }
         let _guard = self.write_lock.lock().await;
         let links = self.list_links().await?;
+        if !links.iter().any(|link| link.id == caller_link_id) {
+            return Err(AuthError::Unauthorized);
+        }
         let Some(target) = links.iter().find(|link| link.id == link_id) else {
             return Ok(false);
         };
@@ -428,7 +431,7 @@ impl AuthService {
             .iter()
             .filter(|link| link.level == LinkLevel::Admin)
             .count();
-        if target.level == LinkLevel::Admin && admins == 1 {
+        if target.level == LinkLevel::Admin && admins <= 1 {
             return Err(AuthError::LastAdmin);
         }
         let removed = self.store.delete_link(link_id).await?;
