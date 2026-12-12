@@ -7,6 +7,7 @@ pub(crate) mod mcp_bridge;
 mod rpc;
 mod scheduler;
 mod schema;
+mod state;
 mod tools;
 
 use std::collections::HashMap;
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 use crate::ServerError;
 use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
-use crate::team::scheduler::TeamState;
+use crate::team::state::TeamState;
 use crate::workspace::GitOps;
 
 /// 内置总控 MCP 保留名称（禁止外部 MCP 冲突）。
