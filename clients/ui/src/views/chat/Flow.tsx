@@ -2,22 +2,15 @@
 
 import { memo } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
-import {
-  clock,
-  dayLabel,
-  fullTime,
-  modelLabel,
-  sessionDir,
-  tailPath,
-  VENDOR_NAME,
-} from "../../state/format";
+import { dayLabel, modelLabel, sessionDir, tailPath, VENDOR_NAME } from "../../state/format";
 import { useModels, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Entry, ModelInfo, Session, SwitchNoteMeta } from "../../state/types";
-import { copyText, fillComposer, openLightbox, openWorkspaceFile } from "../../state/ui";
+import { fillComposer, openWorkspaceFile } from "../../state/ui";
 import { useNow } from "../hooks";
+import { UserMessage } from "./UserMessage";
 import { TurnView } from "./TurnView";
 import styles from "./Flow.module.css";
 
@@ -87,38 +80,7 @@ const EntryView = memo(function EntryView(props: {
   const { entry } = props;
   switch (entry.kind) {
     case "user":
-      return (
-        <div className={styles.user}>
-          {entry.images.length > 0 ? (
-            <div className={styles.atts}>
-              {entry.images.map((img, i) => {
-                const src = `data:${img.mime_type};base64,${img.data_base64}`;
-                return (
-                  <button
-                    key={`${img.name}${i}`}
-                    type="button"
-                    className={styles.att}
-                    title={img.name}
-                    onClick={() => openLightbox(src)}
-                  >
-                    <img className={styles.attThumb} src={src} alt="" />
-                    <span className={styles.attName}>{img.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-          {entry.text ? <div className={styles.bubble}>{entry.text}</div> : null}
-          <div className={styles.umeta}>
-            <span title={fullTime(entry.ts)}>{clock(entry.ts)}</span>
-            {entry.text ? (
-              <IconButton size="sm" title="复制" onClick={() => copyText(entry.text)}>
-                <Icon name="copy" size={12} />
-              </IconButton>
-            ) : null}
-          </div>
-        </div>
-      );
+      return <UserMessage entry={entry} />;
     case "turn":
       return (
         <TurnView

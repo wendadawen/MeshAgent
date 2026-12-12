@@ -3,6 +3,7 @@
 mod conn;
 mod map;
 mod quota;
+mod routing;
 mod session;
 mod tools;
 mod usage;
@@ -75,6 +76,8 @@ async fn probe_codex_cli() -> ProviderInfo {
             version: None,
             default_model: None,
             models: Vec::new(),
+            native_steer: false,
+            native_compact: false,
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
         };
     };
@@ -89,6 +92,8 @@ async fn probe_codex_cli() -> ProviderInfo {
         version,
         default_model,
         models,
+        native_steer: true,
+        native_compact: true,
         auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
     }
 }

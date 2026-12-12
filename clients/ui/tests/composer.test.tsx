@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { makeSession } from "../src/bridge/mockData";
+import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
@@ -11,6 +11,7 @@ const session = makeSession({ id: "s1", title: "输入测试", provider: "codex"
 beforeEach(() => {
   useMesh.setState({
     sessions: [session],
+    providers: PROVIDERS,
     activeId: session.id,
     timelines: {},
     drafts: {},
@@ -111,4 +112,32 @@ it("忙时空白回车不会提升队列里的消息或中断执行", () => {
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
   expect(connection.invoke).not.toHaveBeenCalled();
   expect(screen.queryByTitle("立即发送")).toBeNull();
+});
+
+it.each([
+  ["插话", true],
+  ["加入排队", false],
+] as const)("支持原生插话时可独立选择%s，绝不先停止", async (action, steer) => {
+  const running = { ...session, status: "running" as const };
+  render(<Composer session={running} />);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "追加要求" } });
+  fireEvent.click(screen.getByRole("button", { name: action }));
+  await waitFor(() =>
+    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "send_message", session_id: session.id, steer }),
+    ),
+  );
+});
+
+it("没有原生插话或压缩能力的 Agent 只能排队，不能展示模拟能力", () => {
+  const running = { ...session, provider: "cursor" as const, status: "running" as const };
+  render(
+    <>
+      <Composer session={running} />
+      <SessionInfo session={running} />
+    </>,
+  );
+  expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
+  expect(screen.getByRole("button", { name: "加入排队" })).toBeTruthy();
 });

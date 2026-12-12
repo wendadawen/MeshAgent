@@ -228,6 +228,8 @@ mod tests {
                 version: Some(format!("v{n}")),
                 default_model: models.first().map(|m| m.id.clone()),
                 models,
+                native_steer: false,
+                native_compact: false,
                 auto_compact: crate::auto_compact::auto_compact_spec(self.kind),
             }
         }

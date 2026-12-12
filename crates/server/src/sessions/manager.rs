@@ -332,13 +332,11 @@ impl SessionManager {
             }
         }
         if busy {
-            let queue_id = enqueue(&self.engine, &live, text.to_owned(), images, steer).await?;
-            if steer {
-                let driver = live.inner.lock().await.driver.clone();
-                if let Some(driver) = driver {
-                    driver.interrupt().await.map_err(provider_err)?;
-                }
+            if steer && crate::sessions::turn::try_steer(&self.engine, &live, text, &images).await?
+            {
+                return Ok((false, None));
             }
+            let queue_id = enqueue(&self.engine, &live, text.to_owned(), images).await?;
             return Ok((true, Some(queue_id)));
         }
         live.ensure_driver(&self.engine).await?;
@@ -346,7 +344,7 @@ impl SessionManager {
         Ok((false, None))
     }
 
-    /// 原子将排队中的消息提为立即插话/发送：忙时原地移至队首并打断，闲时先就绪驱动再出队防丢失。
+    /// 仅在空闲时立即发送指定排队消息。若点击后已进入下一轮，保留原队列，不打断新任务。
     pub async fn promote_queued_message(
         &self,
         session_id: &str,
@@ -355,33 +353,17 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let busy_promote = {
-            let mut state = live.inner.lock().await;
+        {
+            let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
+            if !state.queue.iter().any(|item| item.id == queue_id) {
                 return Err(SessionError::NotFound(queue_id.to_owned()));
-            };
+            }
             if is_busy(state.session.status) {
-                if let Some(item) = state.queue.remove(pos) {
-                    state.hold_queue = false;
-                    state.queue.push_front(item);
-                }
-                let sid = state.session.id.clone();
-                let queue = live::queue_snapshot(&state.queue);
-                let driver = state.driver.clone();
-                Some((sid, queue, driver))
-            } else {
-                None
+                return Err(SessionError::Busy);
             }
-        };
-        if let Some((sid, queue, driver)) = busy_promote {
-            engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-            if let Some(driver) = driver {
-                driver.interrupt().await.map_err(provider_err)?;
-            }
-            return Ok((true, Some(queue_id.to_owned())));
         }
         // 空闲态先拉起驱动，成功后再出队发送，确保拉起失败时不丢排队消息。
         live.ensure_driver(&self.engine).await?;

@@ -151,7 +151,9 @@ fn render_priority_history(turns: &[&[EventEnvelope]], budget: usize) -> String 
         .iter()
         .flat_map(|turn| turn.iter())
         .filter_map(|env| match &env.event {
-            Event::UserMessage { text, .. } => Some(format!("### 用户\n{}\n\n", text.trim())),
+            Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
+                Some(format!("### 用户\n{}\n\n", text.trim()))
+            }
             Event::QuestionResolved { answer, .. } => {
                 Some(format!("### 用户回答\n{}\n\n", answer.trim()))
             }
@@ -235,7 +237,7 @@ fn render_single_turn(events: &[EventEnvelope], from_end: usize, budget: ToolBud
 
     for env in events {
         match &env.event {
-            Event::UserMessage { text, images } => {
+            Event::UserMessage { text, images } | Event::UserSteered { text, images, .. } => {
                 flush_assistant(&mut assistant_buf, &mut out);
                 if images.is_empty() {
                     let _ = writeln!(out, "### 用户\n{}\n", text.trim());

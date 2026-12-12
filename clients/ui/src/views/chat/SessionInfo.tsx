@@ -41,6 +41,9 @@ function Row(props: { label: string; children: ReactNode; title?: string }) {
 export function SessionInfo(props: { session: Session }) {
   const { session } = props;
   const models = useModels(session.provider);
+  const canCompact = useMesh(
+    (s) => s.providers.find((p) => p.kind === session.provider)?.native_compact,
+  );
   const timeline = useTimeline(session.id);
   const parent = useSession(session.parent_id);
   const proc = useMesh((s) => s.processes.find((p) => p.session_id === session.id) ?? null);
@@ -89,7 +92,7 @@ export function SessionInfo(props: { session: Session }) {
     <>
       <div className={styles.uh}>
         用量
-        {session.provider !== "cursor" ? (
+        {canCompact ? (
           <Button
             size="xs"
             disabled={!online || session.archived || busy || compacting}

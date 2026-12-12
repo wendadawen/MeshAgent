@@ -22,7 +22,7 @@ export function entrySearchText(entry: Entry): string {
       for (const p of entry.parts) {
         if (p.kind === "text") {
           chunks.push(assistantReplyText(p.text, entry.state === "live"));
-        } else if (p.kind === "think") {
+        } else if (p.kind === "think" || p.kind === "steer") {
           chunks.push(p.text);
         } else if (p.kind === "tool") {
           chunks.push(p.name, p.input);

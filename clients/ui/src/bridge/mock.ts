@@ -15,6 +15,7 @@ import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
 import { createMockWorkspaceHandler } from "./mockWorkspace";
 
 interface Run {
+  turnId: string;
   stopped: boolean;
   resolve: ((answer: string | null) => void) | null;
 }
@@ -95,10 +96,10 @@ export function createMockBridge(): ClientBridge {
   }
 
   async function turn(sid: string, text: string) {
-    const run: Run = { stopped: false, resolve: null };
-    runs.set(sid, run);
     const started = Date.now();
     const turnId = `t${started}`;
+    const run: Run = { turnId, stopped: false, resolve: null };
+    runs.set(sid, run);
     patch(sid, { status: "running", unread: false });
     push(sid, { type: "turn_started", turn_id: turnId, kind: "chat" });
     await stream(
@@ -211,11 +212,20 @@ export function createMockBridge(): ClientBridge {
       startTurn(sid, text, images);
       return { type: "message_accepted", queued: false, queue_id: null };
     }
+    const session = find(sid);
+    if (
+      steer &&
+      session?.status === "running" &&
+      !run.stopped &&
+      PROVIDERS.find((p) => p.kind === session.provider)?.native_steer
+    ) {
+      push(sid, { type: "user_steered", turn_id: run.turnId, text, images });
+      return { type: "message_accepted", queued: false, queue_id: null };
+    }
     const item = { id: `q${Date.now()}`, text, images, queued_at: Date.now() };
     const list = queues.get(sid) ?? [];
-    queues.set(sid, steer ? [item, ...list] : [...list, item]);
+    queues.set(sid, [...list, item]);
     push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
-    if (steer) stop(sid);
     return { type: "message_accepted", queued: true, queue_id: item.id };
   }
 
@@ -319,6 +329,7 @@ export function createMockBridge(): ClientBridge {
       case "send_message":
         return send(command.session_id, command.text, command.images, command.steer);
       case "promote_queued_message": {
+        if (runs.has(command.session_id)) throw mockError("session_busy");
         const list = queues.get(command.session_id) ?? [];
         const idx = list.findIndex((q) => q.id === command.queue_id);
         if (idx < 0) throw mockError("not_found");

@@ -205,13 +205,59 @@ async fn finish_launch(
     Err(provider_err(err))
 }
 
-/// 将忙时消息加入队列（`front = true` 用于中途插话，插到队首并清除暂停标记）。
+/// 调用方持有本会话 action 锁，保证插话回执先于该轮结束事件落库。只在明确未投递时才排队。
+pub(super) async fn try_steer(
+    engine: &Engine,
+    live: &LiveSession,
+    text: &str,
+    images: &[ImageAttachment],
+) -> Result<bool, SessionError> {
+    let (session_id, turn_id, driver) = {
+        let state = live.inner.lock().await;
+        if state.session.status != SessionStatus::Running
+            || state.hold_queue
+            || state.turn_input_seq.is_none()
+        {
+            return Ok(false);
+        }
+        let (Some(driver), Some(turn_id)) = (&state.driver, &state.turn_id) else {
+            return Ok(false);
+        };
+        (
+            state.session.id.clone(),
+            turn_id.clone(),
+            Arc::clone(driver),
+        )
+    };
+    let input = TurnInput {
+        text: text.to_owned(),
+        images: images.to_vec(),
+    };
+    match driver.steer(&input).await {
+        Ok(()) => {
+            engine::publish(
+                engine,
+                Some(&session_id),
+                Event::UserSteered {
+                    turn_id,
+                    text: input.text,
+                    images: input.images,
+                },
+            )
+            .await?;
+            Ok(true)
+        }
+        Err(ProviderError::Unsupported(_)) => Ok(false),
+        Err(err) => Err(provider_err(err)),
+    }
+}
+
+/// 不支持原生插话时与显式排队使用相同的 FIFO 顺序。
 pub(super) async fn enqueue(
     engine: &Engine,
     live: &LiveSession,
     text: String,
     images: Vec<ImageAttachment>,
-    front: bool,
 ) -> Result<String, SessionError> {
     let id = Uuid::new_v4().to_string();
     let (session_id, queue) = {
@@ -222,12 +268,7 @@ pub(super) async fn enqueue(
             images,
             queued_at: now_ms(),
         };
-        if front {
-            state.hold_queue = false;
-            state.queue.push_front(message);
-        } else {
-            state.queue.push_back(message);
-        }
+        state.queue.push_back(message);
         (state.session.id.clone(), queue_snapshot(&state.queue))
     };
     engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;

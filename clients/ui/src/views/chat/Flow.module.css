@@ -419,3 +419,8 @@
   font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
+
+.steer {
+  font-size: var(--fs-xs);
+  color: var(--color-text-3);
+}

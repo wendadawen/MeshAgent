@@ -177,6 +177,8 @@ impl SessionDriver for FakeDriver {
                 default_context_tier: None,
             }],
             default_model: Some("fake-model".into()),
+            native_steer: false,
+            native_compact: false,
             auto_compact: mesh_providers::auto_compact::auto_compact_spec(ProviderKind::Mock),
         }
     }
@@ -498,18 +500,38 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         .await
         .map_err(|err| err.to_string())?;
     assert!(queued);
+    let queued = manager
+        .get_session_detail(&session.id, None, None)
+        .await
+        .map_err(|err| err.to_string())?
+        .queue;
+    assert_eq!(
+        queued.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(),
+        ["later", "now"]
+    );
+    assert!(
+        manager
+            .promote_queued_message(&session.id, &queued[1].id)
+            .await
+            .is_err()
+    );
+    assert_eq!(interrupts.load(Ordering::SeqCst), 0);
+    manager
+        .respond_approval(&session.id, "ap-1", ApprovalDecision::Allow)
+        .await
+        .map_err(|err| err.to_string())?;
     let mut finished = 0;
     wait_event(&mut rx, |event| {
         if matches!(event, Event::TurnFinished { ok: true, .. }) {
             finished += 1;
         }
-        finished == 2
+        finished == 3
     })
     .await?;
-    assert_eq!(interrupts.load(Ordering::SeqCst), 1);
+    assert_eq!(interrupts.load(Ordering::SeqCst), 0);
     assert_eq!(
         log.lock().await.clone(),
-        vec!["block".to_owned(), "now".to_owned(), "later".to_owned()]
+        vec!["block".to_owned(), "later".to_owned(), "now".to_owned()]
     );
     let detail = manager
         .get_session_detail(&session.id, None, None)

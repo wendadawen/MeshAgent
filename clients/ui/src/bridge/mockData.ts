@@ -8,6 +8,8 @@ export const PROJECT = `${HOME}/code/MeshAgent`;
 export const PROVIDERS: ProviderInfo[] = [
   {
     kind: "cursor",
+    native_steer: false,
+    native_compact: false,
     label: "Cursor CLI",
     protocol: "ACP",
     available: true,
@@ -43,6 +45,8 @@ export const PROVIDERS: ProviderInfo[] = [
   },
   {
     kind: "agy",
+    native_steer: false,
+    native_compact: true,
     label: "Antigravity CLI",
     protocol: "ACP",
     available: true,
@@ -66,6 +70,8 @@ export const PROVIDERS: ProviderInfo[] = [
   },
   {
     kind: "codex",
+    native_steer: true,
+    native_compact: true,
     label: "Codex CLI",
     protocol: "JSON-RPC",
     available: true,
@@ -107,6 +113,8 @@ export const PROVIDERS: ProviderInfo[] = [
   },
   {
     kind: "claude",
+    native_steer: false,
+    native_compact: true,
     label: "Claude Code",
     protocol: "Stream",
     available: true,

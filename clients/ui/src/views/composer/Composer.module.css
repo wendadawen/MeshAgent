@@ -438,3 +438,21 @@
     min-height: var(--touch-target);
   }
 }
+
+.queueSend,
+.actionName {
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.queueSend,
+.send:has(.actionName) {
+  min-inline-size: var(--touch-target);
+  min-block-size: var(--touch-target);
+}
+.queueSend {
+  flex: none;
+  color: var(--color-text-2);
+}
+.queueSend:disabled {
+  color: var(--color-text-4);
+}

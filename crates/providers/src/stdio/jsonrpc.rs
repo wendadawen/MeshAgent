@@ -246,7 +246,13 @@ async fn dispatch_frame(msg: Value, pending: &PendingMap, inbound_tx: &mpsc::Sen
         return;
     };
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-        let _ = waiter.send(Err(ProviderError::Process(format_rpc_error(err))));
+        let detail = format_rpc_error(err);
+        let failure = if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+            ProviderError::Unsupported(detail)
+        } else {
+            ProviderError::Process(detail)
+        };
+        let _ = waiter.send(Err(failure));
     } else {
         let result = msg.get("result").cloned().unwrap_or(Value::Null);
         let _ = waiter.send(Ok(result));

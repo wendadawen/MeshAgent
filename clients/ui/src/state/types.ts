@@ -103,6 +103,7 @@ export interface QuestionPart {
 }
 
 export type Part =
+  | { kind: "steer"; id: string; text: string; images: ImageAttachment[]; ts: number }
   | { kind: "think"; id: string; text: string }
   | { kind: "text"; id: string; text: string }
   | ToolPart
@@ -125,6 +126,7 @@ export type OrphanDecision =
   | { kind: "escalated" };
 
 export interface TurnEntry {
+  turnId?: string;
   kind: "turn";
   key: string;
   ts: number;

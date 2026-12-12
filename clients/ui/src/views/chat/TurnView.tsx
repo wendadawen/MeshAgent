@@ -13,6 +13,7 @@ import type { Part, ToolPart, TurnEntry } from "../../state/types";
 import { useMesh } from "../../state/store";
 import { writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
+import { UserMessage } from "./UserMessage";
 import { TurnFooter } from "./TurnFooter";
 import styles from "./Flow.module.css";
 
@@ -77,13 +78,19 @@ export const TurnView = memo(function TurnView(props: {
     turn.state === "done" &&
     tail?.kind === "text" &&
     Boolean(assistantReplyText(tail.text, false).trim());
-  const foldable = answered && turn.parts.length > 1 && !turn.parts.some(pending);
+  const foldable =
+    answered &&
+    turn.parts.some((part) => part !== tail && part.kind !== "steer") &&
+    !turn.parts.some(pending);
   const showSteps = !foldable || expanded || props.searching;
   const tools = foldable ? turn.parts.filter((p) => p.kind === "tool") : [];
   const summary = tools.length ? toolSummary(tools) : null;
   // 已按整轮展开时直接还原每个工具，不再要求用户点第二层分组。
   const blocks: RenderBlock[] = foldable
-    ? (showSteps ? turn.parts : turn.parts.slice(-1)).map((part) => ({
+    ? (showSteps
+        ? turn.parts
+        : turn.parts.filter((part) => part === tail || part.kind === "steer")
+      ).map((part) => ({
         kind: "part",
         part,
         isTail: part === tail,
@@ -160,6 +167,8 @@ export const TurnView = memo(function TurnView(props: {
 function PartView(props: { sessionId: string; isChild: boolean; part: Part; live: boolean }) {
   const { part, sessionId, isChild } = props;
   switch (part.kind) {
+    case "steer":
+      return <UserMessage steer entry={part} />;
     case "think":
       return <Thinking text={part.text} live={props.live} />;
     case "text": {

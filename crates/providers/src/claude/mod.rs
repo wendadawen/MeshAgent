@@ -75,6 +75,8 @@ async fn probe_claude_cli() -> ProviderInfo {
             version: None,
             default_model: None,
             models: Vec::new(),
+            native_steer: false,
+            native_compact: false,
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
         };
     };
@@ -145,6 +147,8 @@ async fn probe_claude_cli() -> ProviderInfo {
         version,
         default_model: Some("sonnet".into()),
         models,
+        native_steer: false,
+        native_compact: true,
         auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
     }
 }

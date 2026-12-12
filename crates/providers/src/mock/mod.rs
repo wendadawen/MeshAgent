@@ -31,6 +31,8 @@ impl SessionDriver for MockDriver {
             protocol: "Mock".into(),
             available: true,
             version: Some("0.1.0".into()),
+            native_steer: false,
+            native_compact: true,
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Mock),
             models: vec![
                 ModelInfo {

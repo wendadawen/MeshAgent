@@ -127,3 +127,35 @@ it("初次加载定位长回复开头，之后事件不抢走手动滚动的位�
   expect(box.scrollTop).toBe(120);
   size.mockRestore();
 });
+
+it("插话留在原轮，折叠后仍可看到用户输入；来自其他轮次的内容不显示", () => {
+  const events: MeshEvent[] = [
+    { type: "turn_started", turn_id: "here", kind: "chat" },
+    { type: "text_delta", text: "进度" },
+    { type: "user_steered", turn_id: "elsewhere", text: "其他会话", images: [] },
+    { type: "user_steered", turn_id: "here", text: "只改必要的内容", images: [] },
+    { type: "text_delta", text: "已完成" },
+    {
+      type: "turn_finished",
+      turn_id: "here",
+      ok: true,
+      interrupted: false,
+      error: null,
+      duration_ms: 200,
+      wait_ms: 0,
+      model: null,
+      provider: null,
+      usage: null,
+    },
+  ];
+  const t = foldEvents(
+    events.map((event, i) => ({ event, ts: 1000 + i, seq: i + 1, session_id: "s1" })),
+  );
+  expect(t.entries).toHaveLength(1);
+  useMesh.setState({ timelines: { s1: { ...t, loaded: true } } });
+  render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+  expect(screen.getByText("只改必要的内容")).toBeTruthy();
+  expect(screen.queryByText("其他会话")).toBeNull();
+  expect(screen.queryByText("进度")).toBeNull();
+  expect(screen.getByText("已完成")).toBeTruthy();
+});

@@ -72,7 +72,7 @@ async fn load_events_since_clear(
             .filter(|env| env.seq > after_seq)
             .filter_map(|mut env| {
                 match &mut env.event {
-                    Event::UserMessage { images, .. } => {
+                    Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => {
                         // 历史图片仍在原会话，交接渲染只需要文件名。
                         for image in images {
                             image.data_base64 = String::new();

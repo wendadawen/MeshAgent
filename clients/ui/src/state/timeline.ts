@@ -150,6 +150,19 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         },
       );
     }
+    case "user_steered": {
+      const current = openTurn(t);
+      if (current?.turnId && current.turnId !== ev.turn_id) return t;
+      return withOpenTurn(t, env, (turn) => ({
+        ...turn,
+        turnId: ev.turn_id,
+        lastStreamAt: null,
+        parts: [
+          ...turn.parts,
+          { kind: "steer", id: `steer:${env.seq}`, text: ev.text, images: ev.images, ts: env.ts },
+        ],
+      }));
+    }
     case "turn_started": {
       const c = closeOpen(t);
       return {
@@ -379,6 +392,7 @@ function newTurn(t: Timeline, env: EventEnvelope, isCompact: boolean): TurnEntry
   return {
     kind: "turn",
     key: `t${env.seq}`,
+    turnId: env.event.type === "turn_started" ? env.event.turn_id : undefined,
     ts: env.ts,
     parts: [],
     state: "live",

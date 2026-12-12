@@ -71,6 +71,11 @@ export function Composer(
   useDismiss(modelRef, modelOpen, closeModel);
 
   const busy = isBusy(props.session);
+  const nativeSteer = useMesh(
+    (s) => s.providers.find((p) => p.kind === session.provider)?.native_steer,
+  );
+  const steer = Boolean(nativeSteer && props.session?.status === "running");
+  const primary = steer ? "插话" : busy ? "加入排队" : "发送";
   const model = models.find((m) => m.id === session.model);
   const imagesOk = model?.supports_image ?? true;
   const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
@@ -88,9 +93,10 @@ export function Composer(
 
   const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draft, ...patch });
 
-  const submit = async () => {
-    if (archived || sendingRef.current) return;
-    if (!hasInput || !connected || !ready || (!imagesOk && draft.images.length)) return;
+  const canSend =
+    !archived && connected && ready && hasInput && (imagesOk || draft.images.length === 0);
+  const submit = async (inline = steer) => {
+    if (!canSend || sendingRef.current) return;
     const rawText = draft.text;
     const images = draft.images;
     sendingRef.current = true;
@@ -100,7 +106,7 @@ export function Composer(
         await props.start.onSend(draft);
         return;
       }
-      const ok = await send(sid, rawText, images);
+      const ok = await send(sid, rawText, images, inline);
       if (ok) {
         const latest = draftOf(sid);
         if (latest.text === rawText && latest.images === images) {
@@ -338,25 +344,34 @@ export function Composer(
               <Icon name="stop" size={14} />
             </button>
           ) : null}
+          {steer ? (
+            <button
+              type="button"
+              title="加入排队"
+              aria-label="加入排队"
+              className={styles.queueSend}
+              disabled={!canSend || sending}
+              onClick={() => void submit(false)}
+            >
+              排队
+            </button>
+          ) : null}
           <button
             type="button"
             className={styles.send}
-            disabled={
-              archived ||
-              !connected ||
-              sending ||
-              !hasInput ||
-              !ready ||
-              (!imagesOk && draft.images.length > 0)
-            }
-            title={busy ? "加入排队" : "发送"}
-            aria-label={busy ? "加入排队" : "发送"}
+            disabled={!canSend || sending}
+            title={primary}
+            aria-label={primary}
             onClick={() => {
               void submit();
               if (hasKeyboard) input.current?.focus({ preventScroll: true });
             }}
           >
-            <Icon name={busy ? "queue" : "up"} size={16} />
+            {busy ? (
+              <span className={styles.actionName}>{steer ? "插话" : "排队"}</span>
+            ) : (
+              <Icon name="up" size={16} />
+            )}
           </button>
         </div>
       </div>

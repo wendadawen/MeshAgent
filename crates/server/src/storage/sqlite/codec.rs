@@ -119,6 +119,7 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::SessionUpdated { .. } => "session_updated",
         Event::ChildArchiveFailed { .. } => "child_archive_failed",
         Event::UserMessage { .. } => "user_message",
+        Event::UserSteered { .. } => "user_steered",
         Event::QueueUpdated { .. } => "queue_updated",
         Event::TurnStarted { .. } => "turn_started",
         Event::TextDelta { .. } => "text_delta",
