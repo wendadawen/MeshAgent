@@ -38,9 +38,11 @@ pub(super) struct LiveConn {
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
     available_models: Vec<AcpModel>,
-    applied_model: Mutex<Option<String>>,
+    parameterized: bool,
+    applied_model: Mutex<Option<DesiredModel>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct DesiredModel {
     pub model: String,
     pub effort: Option<String>,
@@ -112,10 +114,16 @@ impl<A: AcpAdapter> AcpState<A> {
             pump_inbound(state_for_inbound, rpc_for_inbound, inbound_rx).await;
         });
 
+        let supports_parameters = self.adapter.parameterized_picker();
+        let capabilities = if supports_parameters {
+            json!({"_meta":{"parameterizedModelPicker": true}})
+        } else {
+            json!({})
+        };
         let init = rpc
             .call(
                 "initialize",
-                json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+                json!({ "protocolVersion": 1, "clientCapabilities": capabilities }),
                 Some(INIT_TIMEOUT),
             )
             .await;
@@ -150,6 +158,7 @@ impl<A: AcpAdapter> AcpState<A> {
             rpc: Arc::clone(&rpc),
             session_id: session_id.clone(),
             available_models,
+            parameterized: supports_parameters && super::parameters::available(&session_res),
             applied_model: Mutex::new(None),
         });
         if let Err(err) = self.sync_model(&live).await {
@@ -188,16 +197,16 @@ impl<A: AcpAdapter> AcpState<A> {
     }
 
     pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<(), ProviderError> {
-        let (requested, effort, fast, thinking, context_tier) = {
-            let guard = self.desired_model.lock().await;
-            (
-                guard.model.clone(),
-                guard.effort.clone(),
-                guard.fast,
-                guard.thinking,
-                guard.context_tier.clone(),
-            )
-        };
+        let mut applied = live.applied_model.lock().await;
+        let desired = self.desired_model.lock().await.clone();
+        if applied.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+        let requested = &desired.model;
+        let effort = &desired.effort;
+        let fast = desired.fast;
+        let thinking = desired.thinking;
+        let context_tier = &desired.context_tier;
         let req_trimmed = requested.trim();
         if req_trimmed.is_empty() || req_trimmed == "default" {
             return Ok(());
@@ -222,8 +231,11 @@ impl<A: AcpAdapter> AcpState<A> {
                 "ACP 服务端未提供匹配的模型变体: {req_trimmed}"
             )));
         };
-        let mut applied = live.applied_model.lock().await;
-        if applied.as_deref() == Some(resolved.as_str()) {
+        // 切换可能只完成部分选项，失败时不能继续信任旧缓存。
+        *applied = None;
+        if live.parameterized {
+            super::parameters::apply(live, &resolved, &desired).await?;
+            *applied = Some(desired);
             return Ok(());
         }
         let set_res = live
@@ -239,7 +251,7 @@ impl<A: AcpAdapter> AcpState<A> {
                 .available_models
                 .iter()
                 .any(|m| m.id.eq_ignore_ascii_case(&resolved));
-            let fallback = (!in_whitelist)
+            let fallback = (!in_whitelist && !self.adapter.parameterized_picker())
                 .then(|| {
                     find_exact_available_model(
                         req_trimmed,
@@ -274,7 +286,7 @@ impl<A: AcpAdapter> AcpState<A> {
                 )));
             }
         }
-        *applied = Some(resolved);
+        *applied = Some(desired);
         Ok(())
     }
 
@@ -348,7 +360,7 @@ async fn pump_inbound<A: AcpAdapter>(
                 if let Some(prompt) = state.active_prompt.lock().await.as_mut()
                     && prompt.owns(&rpc, &params)
                 {
-                    prompt.update(state.adapter.as_ref(), &params);
+                    prompt.update(state.adapter.as_ref(), &params).await;
                 }
             }
             RpcInbound::Request { id, method, params }

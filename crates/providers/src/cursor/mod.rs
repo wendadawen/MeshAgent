@@ -70,6 +70,10 @@ impl SessionDriver for CursorDriver {
 
 #[async_trait]
 impl AcpAdapter for CursorAdapter {
+    fn parameterized_picker(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> ProviderKind {
         ProviderKind::Cursor
     }
@@ -383,11 +387,11 @@ mod tests {
             auto_compact: None,
         };
         let (sess, _rx) = driver.open(spec).await.expect("open");
-        sess.warm_up().await.expect(
-            "warm_up with grok-4.7 medium/fast=false must fallback to whitelist and succeed",
-        );
+        sess.warm_up()
+            .await
+            .expect("必须能够以 Grok 4.7 medium/fast=false 完成预热");
         sess.stop().await.expect("stop");
         std::fs::remove_dir_all(data_dir).expect("清理冒烟测试目录");
-        eprintln!("[smoke] Cursor grok-4.7 warm_up + whitelist fallback OK!");
+        eprintln!("[smoke] Cursor grok-4.7 warm_up OK!");
     }
 }

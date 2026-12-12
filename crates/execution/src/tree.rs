@@ -49,6 +49,7 @@ mod snapshot {
         unistd::Pid,
     };
     use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
     use std::time::Duration;
     use tokio::process::Command;
     use tokio::time::timeout;
@@ -106,6 +107,8 @@ mod snapshot {
     pub struct Children {
         root: Identity,
         members: HashSet<Identity>,
+        // 仅随本次基线存活；不将曾经归属的进程当成新的树根。
+        observed: Mutex<HashSet<Identity>>,
     }
     impl Children {
         fn from_snapshot(pid: u32, owner: u32, all: &Processes) -> Option<Self> {
@@ -131,6 +134,7 @@ mod snapshot {
             Some(Self {
                 root: root.clone(),
                 members,
+                observed: Mutex::default(),
             })
         }
 
@@ -138,13 +142,23 @@ mod snapshot {
             Self::from_snapshot(pid?, std::process::id(), &processes().await?)
         }
 
-        /// 只选择本轮新出现的后代；原先常驻的 MCP 和并列的托管任务均不在其中。
+        /// 同一基线上多次观察取并集，保留已脱离但身份仍匹配的本轮后代。
         pub async fn since(&self) -> Option<Self> {
-            let mut current = Self::capture(Some(self.root.pid)).await?;
+            self.since_snapshot(std::process::id(), &processes().await?)
+        }
+
+        fn since_snapshot(&self, owner: u32, all: &Processes) -> Option<Self> {
+            let mut current = Self::from_snapshot(self.root.pid, owner, all)?;
             if current.root != self.root {
                 return None;
             }
-            current.members.retain(|p| !self.members.contains(p));
+            // 基线常驻进程即使换组也不纳入；其 PID 若被复用，宁可本轮漏收。
+            let resident: HashSet<_> = self.members.iter().map(|p| p.pid).collect();
+            current.members.retain(|p| !resident.contains(&p.pid));
+            let mut observed = self.observed.lock().ok()?;
+            observed.retain(|p| all.get(&p.pid).is_some_and(|(_, live)| live == p));
+            observed.extend(current.members.drain());
+            current.members.clone_from(&observed);
             Some(current)
         }
 
@@ -167,6 +181,36 @@ mod snapshot {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn observed_orphans_must_keep_their_identity_and_turn() {
+            let baseline = parse("100 10 100 cli\n101 100 100 resident");
+            let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+            let during = parse(
+                "100 10 100 cli\n101 100 101 resident\n102 100 100 wrapper\n103 102 103 tool\n104 102 104 tool\n105 102 105 tool",
+            );
+            before.since_snapshot(10, &during).expect("工具仍在树内");
+            let after = parse(
+                "100 10 100 cli\n101 100 101 resident\n103 1 103 tool\n104 1 104 reused\n105 1 106 tool\n106 103 103 unknown\n107 10 107 peer\n108 100 108 new",
+            );
+            let got = before.since_snapshot(10, &after).expect("取消");
+            assert_eq!(
+                got.members.iter().map(|p| p.pid).collect::<HashSet<_>>(),
+                HashSet::from([103, 108])
+            );
+            assert!(
+                before
+                    .since_snapshot(10, &parse("100 10 100 replacement\n103 1 103 tool"))
+                    .is_none()
+            );
+            let next = Children::from_snapshot(100, 10, &after).expect("下一轮");
+            assert!(
+                next.since_snapshot(10, &after)
+                    .expect("取消")
+                    .members
+                    .is_empty()
+            );
+        }
+
         #[test]
         fn ancestry_includes_detached_tools_not_peer_jobs_or_reused_pids() {
             let all = parse(

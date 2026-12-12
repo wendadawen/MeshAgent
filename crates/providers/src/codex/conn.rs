@@ -442,6 +442,10 @@ async fn pump_inbound(
                     }
                 }
                 for event in map_notification(&method, &params) {
+                    if method == "item/started" && matches!(event, DriverEvent::ToolStarted { .. })
+                    {
+                        rpc.observe_tool_start().await;
+                    }
                     let _ = state.events.send(event);
                 }
             }

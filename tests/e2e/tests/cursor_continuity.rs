@@ -42,12 +42,41 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (method === 'session/prompt') {
     const text = p.prompt[0].text;
     const failure = '\n\nError: RetriableError: Connection stalled';
-    if (text.startsWith('独立进程组:')) {
+    if (text.startsWith('提前脱离:')) {
+      // 工具就绪后通过中间进程通知 ACP。只有测试端收到 ToolStarted 并发 D 才让中间进程退出。
+      const port = Number(text.split(':')[1]);
+      const tool = `const parent = process.ppid;
+        const s = require('node:net').connect(${port},'127.0.0.1',()=>process.send('ready'));
+        s.on('data', b=>b.toString()==='D' ? process.send('detach') : s.write(process.ppid===parent?'N':'Y'));
+        s.on('close',()=>process.exit());s.on('error',()=>process.exit());`;
+      const wrapper = `const child = require('node:child_process').spawn(process.execPath,
+        ['-e',process.argv[1]], {detached:true,stdio:['ignore','ignore','ignore','ipc']});
+        child.on('message', m=>m==='ready' ? console.log('ready') : process.exit());
+        child.on('exit',()=>process.exit(1));`;
+      // 测试端确认思考、正文均已到达后才放行，确保首帧采样不可能看见工具。
+      send({method:'session/update',params:{sessionId:p.sessionId,update:{
+        sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'准备启动工具'}
+      }}});
+      update(p.sessionId,'即将执行');
+      const gate = require('node:net').connect(port,'127.0.0.1');
+      const report = (sessionUpdate,status)=>send({method:'session/update', params:{sessionId:p.sessionId,
+        update:{sessionUpdate,status,kind:'execute',toolCallId:'wrapper'}}});
+      gate.once('data',()=>{
+        gate.end();
+        const parent = require('node:child_process').spawn(process.execPath, ['-e',wrapper,tool],
+          {stdio:['ignore','pipe','ignore']});
+        parent.stdout.once('data',()=>report('tool_call','in_progress'));
+        parent.once('exit',code=>report('tool_call_update',code===0?'completed':'failed'));
+      });
+      pending = id;
+      return;
+    } else if (text.startsWith('独立进程组:') || text.startsWith('常驻进程:')) {
       // 真实工具另建进程组。ACP 确认取消，但故意不回收这个工具。
       const port = Number(text.split(':')[1]);
       const script = `const s=require('node:net').connect(${port},'127.0.0.1');
         s.on('data', b=>s.write(b));s.on('error',()=>process.exit());`;
       require('node:child_process').spawn(process.execPath, ['-e',script], {stdio:'ignore', detached:true}).unref();
+      if (text.startsWith('常驻进程:')) return send({id,result:{stopReason:'end_turn'}});
       pending = id;
       return;
     } else if (text === '验证文件边界') {
@@ -252,6 +281,7 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
             .any(|ev| matches!(ev.event, Event::ToolStarted { .. }))
     );
     check_cancel(&pool, &mut events, &a, &b, data.path()).await?;
+    check_orphan(&pool, &mut events, &a).await?;
     rpc(
         &pool,
         "hub",
@@ -396,6 +426,73 @@ async fn check_cancel(
     assert_eq!(
         joined_text(&turn(pool, events, a, "确认热进程").await?),
         "确认热进程"
+    );
+    Ok(())
+}
+
+async fn check_orphan(
+    pool: &HubPool,
+    events: &mut broadcast::Receiver<HubEvent>,
+    a: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let port = server.local_addr()?.port();
+    turn(pool, events, a, &format!("常驻进程:{port}")).await?;
+    let (mut resident, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
+    send_text(pool, "hub", a, &format!("提前脱离:{port}"), false).await?;
+    let (mut gate, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
+    wait_for_event(events, EVENT_TIMEOUT, |e| {
+        e.session_id.as_deref() == Some(a)
+            && matches!(&e.event, Event::ThinkingDelta { text } if text == "准备启动工具")
+    })
+    .await?;
+    wait_for_event(events, EVENT_TIMEOUT, |e| {
+        e.session_id.as_deref() == Some(a)
+            && matches!(&e.event, Event::TextDelta { text } if text == "即将执行")
+    })
+    .await?;
+    gate.write_all(b"G").await?;
+    let (mut tool, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
+    wait_for_event(events, EVENT_TIMEOUT, |e| {
+        e.session_id.as_deref() == Some(a) && matches!(e.event, Event::ToolStarted { .. })
+    })
+    .await?;
+    tool.write_all(b"D").await?;
+    wait_for_event(events, EVENT_TIMEOUT, |e| {
+        e.session_id.as_deref() == Some(a)
+            && matches!(e.event, Event::ToolFinished { ok: true, .. })
+    })
+    .await?;
+    tool.write_all(b"P").await?;
+    assert_eq!(
+        timeout(EVENT_TIMEOUT, tool.read_u8()).await??,
+        b'Y',
+        "取消前必须已经换父进程"
+    );
+    rpc(
+        pool,
+        "hub",
+        Command::InterruptSession {
+            session_id: a.to_owned(),
+        },
+    )
+    .await?;
+    wait_for_event(events, EVENT_TIMEOUT, |e| is_turn_finished(e, a)).await?;
+    let mut buf = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(3), tool.read(&mut buf))
+            .await
+            .map_err(|_| "取消前已脱离的本轮工具仍在运行")??,
+        0
+    );
+    resident.write_all(b"R").await?;
+    assert_eq!(
+        timeout(EVENT_TIMEOUT, resident.read_u8()).await??,
+        b'R',
+        "前一轮的常驻工具不应被取消"
     );
     Ok(())
 }

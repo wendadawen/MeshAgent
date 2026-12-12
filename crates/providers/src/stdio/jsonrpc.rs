@@ -204,6 +204,10 @@ impl JsonRpcClient {
         self.channel.begin_turn().await;
     }
 
+    pub(crate) async fn observe_tool_start(&self) {
+        self.channel.observe_tool_start().await;
+    }
+
     pub(crate) async fn turn_children(&self) -> Option<mesh_execution::Children> {
         self.channel.turn_children().await
     }

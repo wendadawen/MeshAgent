@@ -6,6 +6,7 @@
 pub(crate) mod conn;
 pub(crate) mod map;
 pub(crate) mod models;
+mod parameters;
 mod prompt;
 pub(crate) mod session;
 
@@ -28,6 +29,10 @@ pub(crate) use map::AcpModel;
 pub(crate) trait AcpAdapter: Send + Sync + 'static {
     /// 厂商标识。
     fn kind(&self) -> ProviderKind;
+    /// 是否协商参数化模型选择，未提供分项配置回执的旧版 CLI 仍走原来的变体接口。
+    fn parameterized_picker(&self) -> bool {
+        false
+    }
     /// 探测本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
     /// 探测本机官方额度快照（默认空快照，各 ACP 厂商按需覆盖）。

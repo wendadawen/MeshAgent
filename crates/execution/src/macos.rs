@@ -12,6 +12,8 @@ use tokio::process::Command;
 
 use super::SessionScope;
 
+mod native;
+
 #[derive(Default)]
 struct Policy {
     paths: Vec<PathBuf>,
@@ -42,8 +44,12 @@ impl Policy {
             .push_str(&format!("(deny file-read* file-write* {filter})\n"));
         // Node 的 realpath 和 SQLite 会逐级 lstat；禁止祖先元数据会让 Cursor 静默降级为内存库。
         // 仅允许精确路径的元数据，不允许枚举目录，也不放开同级会话或文件的访问。
+        let mut parents = std::collections::BTreeSet::new();
         for path in exceptions {
             for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+                if !parents.insert(parent) {
+                    continue;
+                }
                 let literal = self.parameter(parent);
                 self.rules
                     .push_str(&format!("(allow file-read-metadata (literal {literal}))\n"));
@@ -199,7 +205,6 @@ pub(super) fn command(
     if data != default_data && !data.starts_with(&default_data) {
         policy.protect(&default_data, &[]);
     }
-    let provider = agent.map(|a| a.0);
     let (cursor, legacy) = if let Some((ProviderKind::Cursor, id)) = agent {
         let (profile, legacy) = cursor_profile(&home, &own, id)?;
         (Some(profile), legacy)
@@ -211,45 +216,9 @@ pub(super) fn command(
     for path in [".cursor/chats", ".cursor/projects"] {
         policy.protect(&physical(&home.join(path))?, &[]);
     }
-    // 其余厂商仍需使用各自的原生续聊库，先关闭跨厂商及后台工具访问。
-    for (owner, paths) in [
-        (
-            ProviderKind::Codex,
-            &[
-                ".codex/sessions",
-                ".codex/archived_sessions",
-                ".codex/history.jsonl",
-                ".codex/session_index.jsonl",
-                ".codex/state_5.sqlite",
-                ".codex/state_5.sqlite-wal",
-                ".codex/log",
-            ][..],
-        ),
-        (
-            ProviderKind::Claude,
-            &[".claude/projects", ".claude/history.jsonl"][..],
-        ),
-        (
-            ProviderKind::Agy,
-            &[
-                ".gemini/antigravity/conversations",
-                ".gemini/antigravity/brain",
-                ".gemini/antigravity-cli/brain",
-                ".gemini/antigravity-cli/conversations",
-                ".gemini/antigravity-cli/history.jsonl",
-                ".gemini/antigravity-cli/conversation_summaries.db",
-                ".gemini/antigravity-cli/conversation_summaries.db-wal",
-                ".gemini/history",
-            ][..],
-        ),
-    ] {
-        if provider != Some(owner) {
-            for path in paths {
-                policy.protect(&physical(&home.join(path))?, &[]);
-            }
-        }
-    }
+    let env = native::configure(&mut policy, &home, &own, agent)?;
     let mut cmd = policy.command(bin);
+    cmd.envs(env);
     if let Some(dir) = cursor {
         cmd.env("CURSOR_CONFIG_DIR", &dir)
             .env("CURSOR_DATA_DIR", dir);

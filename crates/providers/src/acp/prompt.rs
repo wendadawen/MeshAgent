@@ -55,7 +55,7 @@ impl ActivePrompt {
         self.rpc.is_closed()
     }
 
-    pub(super) fn update(&mut self, adapter: &dyn AcpAdapter, params: &Value) {
+    pub(super) async fn update(&mut self, adapter: &dyn AcpAdapter, params: &Value) {
         let Some(update) = params.get("update") else {
             return;
         };
@@ -71,7 +71,7 @@ impl ActivePrompt {
                     self.ignored_hooks.insert(id.to_owned());
                     return;
                 }
-                self.started_tools.insert(id.to_owned());
+                let first = self.started_tools.insert(id.to_owned());
                 if is_ask_question_tool(update) {
                     let raw_questions = update
                         .get("rawInput")
@@ -85,6 +85,9 @@ impl ActivePrompt {
                             text: String::new(),
                         },
                     );
+                } else if first {
+                    // 只认首次 tool_call，终态回填的 ToolStarted 不代表刚启动。
+                    self.rpc.observe_tool_start().await;
                 }
             }
             (Some("tool_call_update"), id)

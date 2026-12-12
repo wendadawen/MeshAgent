@@ -6,6 +6,7 @@ use common::*;
 use mesh_connector::{HubConnector, HubPool};
 use mesh_protocol::{ApprovalDecision, Command, Event, PermissionMode, ProviderKind};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,7 +16,7 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MODEL: &str = "gpt-5.4-nano";
+const MODEL: &str = "grok-4.7";
 const TURN: Duration = Duration::from_secs(60);
 const CMD: &str = "node mesh-probe.cjs";
 const TOOL_PROMPT: &str = "这是一个本地回环集成测试。只调用一次终端，直接在当前目录前台运行以下原样命令，不加 cd、管道或其他参数，不读文件、不重试。等待命令完成后只回复标准输出。\nnode mesh-probe.cjs";
@@ -66,7 +67,10 @@ impl Chat {
             )
             .await?,
         )?;
-        if session.model != MODEL
+        if session.provider != ProviderKind::Cursor
+            || session.model != MODEL
+            || session.fast
+            || session.thinking
             || session.effort.as_deref() != Some("low")
             || session.permission != permission
         {
@@ -289,7 +293,7 @@ async fn stop_only_foreground(pool: &HubPool, a: &Chat, b: &Chat, root: &Path) -
 #[tokio::test]
 #[ignore = "本机 Cursor 登录态；会产生四次低档模型请求"]
 async fn cursor_scoped_dialogues() -> Result {
-    with_pair(async |pool, a, b, _| {
+    with_pair("cursor_scoped_dialogues", 2, async |pool, a, b, _| {
         let (id_a, id_b) = tokio::try_join!(a.recall(pool, false), b.recall(pool, false))?;
         if id_a == id_b {
             return Err("复用了另一会话的原生 ID".into());
@@ -318,7 +322,7 @@ async fn cursor_scoped_dialogues() -> Result {
 #[tokio::test]
 #[ignore = "本机 Cursor 登录态；会产生两次低档模型请求并执行临时回环探针"]
 async fn cursor_scoped_tools() -> Result {
-    with_pair(async |pool, a, b, root| {
+    with_pair("cursor_scoped_tools", 1, async |pool, a, b, root| {
         a.fixture()?;
         b.fixture()?;
         stop_only_foreground(pool, a, b, root).await
@@ -326,9 +330,51 @@ async fn cursor_scoped_tools() -> Result {
     .await
 }
 
-async fn with_pair(run: impl AsyncFnOnce(&HubPool, &Chat, &Chat, &Path) -> Result) -> Result {
+async fn with_pair(
+    case: &str,
+    turns: usize,
+    run: impl AsyncFnOnce(&HubPool, &Chat, &Chat, &Path) -> Result,
+) -> Result {
     if std::env::var("MESH_CURSOR_LIVE").as_deref() != Ok("1") {
         return Err("需显式指定 MESH_CURSOR_LIVE=1".into());
+    }
+    // 仅修改测试子进程的 CLI 入口。保留 HOME 和登录态，不继承现有 Hub 目录。
+    const GUARD: &str = include_str!("cursor_live/guard.mjs");
+    if std::env::var_os("MESH_LIVE_WORKER").is_none() {
+        let temp = TempDir::create()?;
+        let guard = temp.path().join("guard.mjs");
+        fs::write(&guard, GUARD)?;
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o700))?;
+        let status = timeout(
+            Duration::from_secs(210),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", case, "--ignored", "--nocapture"])
+                .env_remove("MESHAGENT_HOME")
+                .env("MESHAGENT_CURSOR_BIN", guard)
+                .env("MESH_LIVE_WORKER", case)
+                .env(
+                    "MESH_LIVE_PROBE",
+                    if case == "cursor_scoped_tools" {
+                        CMD
+                    } else {
+                        ""
+                    },
+                )
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await??;
+        if !status.success() {
+            return Err(format!("{case} 真机验收失败").into());
+        }
+        return Ok(());
+    }
+    let guard = std::env::var_os("MESHAGENT_CURSOR_BIN").ok_or("缺少真机守卫")?;
+    if std::env::var_os("MESHAGENT_HOME").is_some()
+        || std::env::var("MESH_LIVE_WORKER").as_deref() != Ok(case)
+        || fs::read_to_string(guard)? != GUARD
+    {
+        return Err("真机守卫环境不匹配".into());
     }
     let data = TempDir::create()?;
     let mut hub = Running::boot(data.path()).await?;
@@ -336,6 +382,7 @@ async fn with_pair(run: impl AsyncFnOnce(&HubPool, &Chat, &Chat, &Path) -> Resul
     let a = Chat::new(&pool, data.path(), PermissionMode::Auto).await?;
     let b = Chat::new(&pool, data.path(), PermissionMode::Ask).await?;
     let result = run(&pool, &a, &b, data.path()).await;
+    let mut verified = true;
     for c in [&a, &b] {
         let _ = rpc(
             &pool,
@@ -353,8 +400,16 @@ async fn with_pair(run: impl AsyncFnOnce(&HubPool, &Chat, &Chat, &Path) -> Resul
             },
         )
         .await;
+        let trace = fs::read_to_string(c.dir.join("live-acp.log")).unwrap_or_default();
+        eprintln!("{:?} ACP：{}", c.permission, trace.trim());
+        verified &=
+            trace.lines().count() == turns && trace.lines().all(|line| line.starts_with("prompt "));
     }
     pool.disconnect("hub").await?;
     hub.shutdown();
-    result
+    result?;
+    if !verified {
+        return Err("ACP 未逐轮确认 Grok 4.7 低档".into());
+    }
+    Ok(())
 }

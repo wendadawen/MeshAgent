@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -28,12 +28,41 @@ const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 
 type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
+struct TurnProcesses {
+    before: mesh_execution::Children,
+    samples: ToolSamples,
+}
+
+/// 仅驱动确认工具启动时消耗额度；密集并发工具共享一次快照。
+#[derive(Default)]
+struct ToolSamples {
+    last_sample: Option<Instant>,
+    count: u8,
+}
+
+impl ToolSamples {
+    const LIMIT: u8 = 8;
+
+    fn take(&mut self, now: Instant) -> bool {
+        if self.count >= Self::LIMIT
+            || self
+                .last_sample
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.last_sample = Some(now);
+        self.count += 1;
+        true
+    }
+}
+
 /// 常驻双向 NDJSON 通道句柄。
 pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
     child: Arc<Mutex<Option<Child>>>,
     pid: Option<u32>,
-    before_turn: Mutex<Option<mesh_execution::Children>>,
+    turn: Mutex<Option<TurnProcesses>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     closed: Arc<AtomicBool>,
 }
@@ -185,7 +214,7 @@ impl NdjsonChannel {
             writer: Mutex::new(Some(writer)),
             child: child_slot,
             pid,
-            before_turn: Mutex::new(None),
+            turn: Mutex::new(None),
             stderr,
             closed,
         };
@@ -193,13 +222,27 @@ impl NdjsonChannel {
     }
 
     pub(crate) async fn begin_turn(&self) {
+        // 建立新基线期间若收到取消，不可沿用上一轮的快照。
+        self.turn.lock().await.take();
         let before = mesh_execution::Children::capture(self.pid()).await;
-        *self.before_turn.lock().await = before;
+        *self.turn.lock().await = before.map(|before| TurnProcesses {
+            before,
+            samples: ToolSamples::default(),
+        });
+    }
+
+    /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID。
+    pub(crate) async fn observe_tool_start(&self) {
+        if let Some(turn) = self.turn.lock().await.as_mut()
+            && turn.samples.take(Instant::now())
+        {
+            let _ = turn.before.since().await;
+        }
     }
 
     pub(crate) async fn turn_children(&self) -> Option<mesh_execution::Children> {
-        let before = self.before_turn.lock().await.take()?;
-        before.since().await
+        let turn = self.turn.lock().await.take()?;
+        turn.before.since().await
     }
 
     /// 发送一条 JSON 消息（单行序列化 + `\n` + flush，带写超时防卡死管道永久挂起）。
@@ -336,6 +379,18 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+
+    #[test]
+    fn tool_samples_bound_bursts_and_total_per_turn() {
+        let mut samples = ToolSamples::default();
+        let start = Instant::now();
+        assert!(samples.take(start));
+        assert!(!samples.take(start + Duration::from_secs(2)));
+        for tick in 1..ToolSamples::LIMIT {
+            assert!(samples.take(start + Duration::from_secs(5 * u64::from(tick))));
+        }
+        assert!(!samples.take(start + Duration::from_secs(3600)));
+    }
 
     #[tokio::test]
     async fn roundtrips_ndjson_and_ignores_non_json_lines() {

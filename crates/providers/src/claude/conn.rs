@@ -347,6 +347,12 @@ async fn pump_claude(
             if let DriverEvent::ExternalId { external_id } = &event {
                 *state.external_id.lock().await = Some(external_id.clone());
             }
+            if matches!(event, DriverEvent::ToolStarted { .. })
+                && state.turn_active.load(Ordering::SeqCst)
+                && !state.cancelled.load(Ordering::SeqCst)
+            {
+                channel.observe_tool_start().await;
+            }
             if state.events.send(event).is_err() {
                 receiver_closed = true;
                 break;
