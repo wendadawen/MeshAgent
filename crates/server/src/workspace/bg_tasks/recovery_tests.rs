@@ -345,7 +345,14 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
         hf.wake_rx.try_recv().is_err(),
         "完成态未落盘时绝不能触发唤醒回调"
     );
-    assert_eq!(hf.mgr.list("s1").await[0].status, BgTaskStatus::Running);
+    let after_due = hf.mgr.list("s1").await;
+    assert_eq!(after_due[0].status, BgTaskStatus::Failed);
+    assert!(after_due[0].log_preview.contains("状态落盘失败"));
+    assert!(after_due[0].log_preview.contains("未发送唤醒通知"));
+    assert!(
+        hf.mgr.ensure_capacity("s1").await.is_ok(),
+        "运行槽位应已释放"
+    );
 
     // 3. 逾期恢复落盘失败（只读目录阻止原子写）：绝不补发未落盘的逾期唤醒。
     #[cfg(unix)]
@@ -372,6 +379,8 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
             }],
         );
         let bg_dir = ro.path().join("runtime").join("bg-tasks");
+        let ro_snap = snapshot_file(ro.path(), "s1");
+        let before = std::fs::read(&ro_snap).map_err(|e| e.to_string())?;
         std::fs::set_permissions(&bg_dir, std::fs::Permissions::from_mode(0o500))
             .map_err(|e| e.to_string())?;
         let mut hro = RecoveryHarness::open(ro.path());
@@ -382,6 +391,11 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
             "逾期恢复未落盘时绝不能补发唤醒"
         );
         assert!(hro.mgr.list("s1").await.is_empty());
+        assert_eq!(
+            std::fs::read(&ro_snap).map_err(|e| e.to_string())?,
+            before,
+            "写入失败时必须完整保留原有快照"
+        );
     }
     Ok(())
 }

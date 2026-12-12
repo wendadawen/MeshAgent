@@ -22,9 +22,9 @@ use self::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, SnapshotStore, is_valid_session_id,
 };
 use self::task::{
-    MAX_FINISHED_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask, SessionTasks,
-    build_updated_snapshot, check_capacity_locked, prune_finished_locked, prune_persisted_tasks,
-    spawn_log_pump,
+    CommandOutcome, MAX_FINISHED_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask, SessionTasks,
+    TimerOutcome, build_updated_snapshot, check_capacity_locked, prune_finished_locked,
+    prune_persisted_tasks, spawn_log_pump, wait_cancelled,
 };
 
 /// 后台任务完成或定时器触发后发往会话层的唤醒负载。
@@ -422,6 +422,7 @@ impl BackgroundTaskManager {
             None => None,
         };
 
+        let mut persist_failed = false;
         if should_persist {
             let prospective = {
                 let guard = self.tasks.lock().await;
@@ -437,7 +438,7 @@ impl BackgroundTaskManager {
                 }
                 build_updated_snapshot(session_id, bucket, task, status, exit_code, finished_at)
             };
-            // 终态未成功落盘时绝不提交完成状态或触发唤醒回调，防止重启重复唤醒。
+            // 终态落盘失败时必须释放运行槽位并标为失败未送达，但绝不触发唤醒回调。
             if let Err(err) = self
                 .store
                 .write_or_remove(session_id.to_owned(), Some(prospective))
@@ -447,12 +448,20 @@ impl BackgroundTaskManager {
                     session_id,
                     task_id = %task.id,
                     error = %err,
-                    "后台任务终态落盘失败，中止提交与唤醒"
+                    "后台任务终态落盘失败，标记未送达并跳过唤醒"
                 );
-                return;
+                persist_failed = true;
             }
         }
 
+        let (commit_status, commit_note) = if persist_failed {
+            (
+                BgTaskStatus::Failed,
+                Some("[状态落盘失败] 任务已结束，但结果未能持久化且未发送唤醒通知。"),
+            )
+        } else {
+            (status, None)
+        };
         let transitioned = {
             let mut guard = self.tasks.lock().await;
             let still_present = guard
@@ -461,7 +470,7 @@ impl BackgroundTaskManager {
             if !still_present {
                 task.finish(BgTaskStatus::Stopped, None, finished_at);
                 false
-            } else if task.finish(status, exit_code, finished_at) {
+            } else if task.finish_with_note(commit_status, exit_code, finished_at, commit_note) {
                 prune_finished_locked(&mut guard, session_id);
                 true
             } else {
@@ -473,7 +482,7 @@ impl BackgroundTaskManager {
             return;
         }
         self.emit_changed(session_id);
-        if let Some(build) = build_wake {
+        if !persist_failed && let Some(build) = build_wake {
             self.fire_wake(session_id, build(finished_at));
         }
     }
@@ -569,22 +578,6 @@ impl BackgroundTaskManager {
             });
         }
     }
-}
-
-enum CommandOutcome {
-    Cancelled,
-    Shutdown,
-    Exited(std::io::Result<std::process::ExitStatus>),
-}
-
-enum TimerOutcome {
-    Cancelled,
-    Shutdown,
-    Fired,
-}
-
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|&cancelled| cancelled).await;
 }
 
 #[cfg(test)]

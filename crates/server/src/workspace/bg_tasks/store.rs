@@ -152,7 +152,8 @@ impl SnapshotStore {
             let mut file = open_private_new(&tmp_path)?;
             file.write_all(&payload)?;
             file.flush()?;
-            replace_file(&tmp_path, &target)
+            // 仅允许原子 rename 替换；失败时绝不删除原 target 重试，保住旧快照。
+            fs::rename(&tmp_path, &target)
         })();
         if write_res.is_err() {
             let _ = fs::remove_file(&tmp_path);
@@ -354,18 +355,6 @@ fn open_private_new(path: &Path) -> io::Result<fs::File> {
 #[cfg(not(unix))]
 fn open_private_new(path: &Path) -> io::Result<fs::File> {
     OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-fn replace_file(tmp: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(_) if target.exists() => {
-            fs::remove_file(target)?;
-            fs::rename(tmp, target)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 async fn run_blocking<T, F>(op: F) -> io::Result<T>

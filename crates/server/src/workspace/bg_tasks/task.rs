@@ -133,6 +133,16 @@ impl ManagedTask {
         exit_code: Option<i32>,
         finished_at: i64,
     ) -> bool {
+        self.finish_with_note(status, exit_code, finished_at, None)
+    }
+
+    pub(super) fn finish_with_note(
+        &self,
+        status: BgTaskStatus,
+        exit_code: Option<i32>,
+        finished_at: i64,
+        note: Option<&str>,
+    ) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.status != BgTaskStatus::Running {
             return false;
@@ -140,6 +150,9 @@ impl ManagedTask {
         guard.status = status;
         guard.exit_code = exit_code;
         guard.finished_at = Some(finished_at);
+        if let Some(line) = note {
+            guard.log.append_line(line);
+        }
         true
     }
 
@@ -289,6 +302,22 @@ pub(super) fn prune_persisted_tasks(tasks: &mut Vec<PersistedTask>) {
     }
     keep.reverse();
     *tasks = keep;
+}
+
+pub(super) enum CommandOutcome {
+    Cancelled,
+    Shutdown,
+    Exited(std::io::Result<std::process::ExitStatus>),
+}
+
+pub(super) enum TimerOutcome {
+    Cancelled,
+    Shutdown,
+    Fired,
+}
+
+pub(super) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&cancelled| cancelled).await;
 }
 
 pub(super) fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(
