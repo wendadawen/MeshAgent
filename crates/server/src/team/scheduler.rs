@@ -255,7 +255,7 @@ async fn launch_reserved_child(
         let short_parent: String = parent.id.chars().take(8).collect();
         let short_child: String = child_id.chars().take(8).collect();
         let branch = format!("mesh/{short_parent}-{short_child}");
-        let wt_dir = worktree_dir_for(&coord.data_dir, &child_id);
+        let wt_dir = coord.sessions.child_worktree_dir(&child_id);
         let handle = coord
             .git
             .create_worktree(&repo_root, &wt_dir, &branch)
@@ -324,8 +324,14 @@ async fn launch_reserved_child(
         .send_message(&child_id, &task, Vec::new(), false)
         .await
     {
-        let _ = coord.sessions.stop_and_archive_session(&child_id).await;
-        rollback_worktree(coord, created_worktree).await;
+        // 子会话已落盘，归档会保留快照分支；不能再按未创建成功的目录回滚。
+        if let Err(archive_error) = coord
+            .sessions
+            .archive_managed_child(&session, coord.git.as_ref())
+            .await
+        {
+            return Err(format!("启动子会话首轮失败: {err}；{archive_error}"));
+        }
         return Err(format!("启动子会话首轮失败: {err}"));
     }
     Ok(session)
@@ -363,11 +369,6 @@ async fn rollback_worktree(
             .remove_worktree(&repo_root, &wt_dir, &branch, true)
             .await;
     }
-}
-
-/// 推演子会话隔离 worktree 磁盘目录：`~/.meshagent/sessions/<child_id>/worktree/`。
-pub(super) fn worktree_dir_for(data_dir: &Path, child_id: &str) -> PathBuf {
-    data_dir.join("sessions").join(child_id).join("worktree")
 }
 
 enum ReservedDequeued {

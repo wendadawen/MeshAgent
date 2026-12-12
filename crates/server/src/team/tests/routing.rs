@@ -378,3 +378,120 @@ async fn read_child_with_archive_flag_archives_idle_child_in_one_step() -> Resul
     let _ = tokio::fs::remove_dir_all(&base).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_child_archive_preserves_work_and_reports_manual_tool_and_cascade_errors()
+-> Result<(), String> {
+    let (_, sessions, coord, git, repo_dir, base) = make_harness(Duration::from_secs(5)).await?;
+    let mut rx = sessions.subscribe();
+    let parent = sessions
+        .create_session(CreateSessionParams {
+            provider: ProviderKind::Mock,
+            model: None,
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: Some(repo_dir.to_string_lossy().into_owned()),
+            title: Some("归档测试".into()),
+            permission: Some(PermissionMode::Auto),
+            roster: Some(mock_roster(1, None, 5)),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let spawned: serde_json::Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_spawn_child",
+                &json!({"row_id":"worker", "title":"有改动", "task":"hello", "use_worktree":true}),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    let id = spawned["child_id"].as_str().ok_or("缺少子会话 ID")?;
+    wait_ev(&mut rx, |e| {
+        e.session_id.as_deref() == Some(id)
+            && matches!(e.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let work = sessions.child_worktree_dir(id).join("work.txt");
+    tokio::fs::write(&work, "保留")
+        .await
+        .map_err(|e| e.to_string())?;
+    *git.archive_failure.lock().await = Some("无法保存快照".into());
+    let manual = sessions.archive_session(id, true, git.as_ref()).await;
+    assert!(
+        matches!(manual, Err(crate::sessions::SessionError::Workspace(msg)) if msg.contains("无法保存快照"))
+    );
+    assert!(
+        !sessions
+            .get_session(id)
+            .await
+            .map_err(|e| e.to_string())?
+            .archived
+    );
+
+    let read: serde_json::Value = serde_json::from_str(
+        &coord
+            .call_tool(
+                &parent.id,
+                "mesh_team_read_child",
+                &json!({"child_id":id, "archive":true}),
+            )
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(read["archived"], false);
+    assert!(
+        read["archive_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("无法保存快照"))
+    );
+    wait_ev(&mut rx, |e| {
+        matches!(&e.event, Event::ChildArchiveFailed{child_id, title, detail}
+        if child_id == id && title == "有改动" && detail.contains("无法保存快照"))
+    })
+    .await?;
+
+    *git.archive_failure.lock().await = Some("清理工作目录失败".into());
+    sessions
+        .archive_session(&parent.id, true, git.as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_ev(&mut rx, |e| {
+        matches!(&e.event, Event::ChildArchiveFailed{child_id, detail, ..}
+        if child_id == id && detail.contains("清理工作目录失败"))
+    })
+    .await?;
+    assert_eq!(
+        tokio::fs::read_to_string(&work)
+            .await
+            .map_err(|e| e.to_string())?,
+        "保留"
+    );
+    assert!(
+        !sessions
+            .get_session(id)
+            .await
+            .map_err(|e| e.to_string())?
+            .archived
+    );
+    *git.archive_failure.lock().await = None;
+    for _ in 0..2 {
+        let child = sessions
+            .archive_session(id, true, git.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(child.archived);
+    }
+    assert_eq!(
+        git.removed.lock().await.len(),
+        4,
+        "三次失败、重试一次，重复归档不能再次清理"
+    );
+    assert!(!work.exists());
+    coord.shutdown();
+    let _ = tokio::fs::remove_dir_all(base).await;
+    Ok(())
+}

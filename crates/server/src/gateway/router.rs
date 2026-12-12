@@ -400,7 +400,11 @@ pub(crate) async fn dispatch(
         Command::ArchiveSession {
             session_id,
             archived,
-        } => match state.sessions.archive_session(&session_id, archived).await {
+        } => match state
+            .sessions
+            .archive_session(&session_id, archived, state.git.as_ref())
+            .await
+        {
             Ok(session) => {
                 if archived {
                     workspace::cleanup_session_resources(

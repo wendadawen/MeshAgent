@@ -193,6 +193,10 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
     if (isEphemeralWorkspaceEvent(env)) {
       emitWorkspaceEvent(env);
     } else {
+      const ev = env.event;
+      if (ev.type === "child_archive_failed") {
+        toast(`子会话「${ev.title || ev.child_id}」归档失败`, "alert", ev.detail, "error");
+      }
       regular.push(env);
     }
   }

@@ -73,15 +73,16 @@ impl LocalGitOps {
             ));
         }
 
-        let meta = tokio::fs::symlink_metadata(worktree_dir).await.ok();
-        let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
-        let is_real_dir = meta.as_ref().is_some_and(|m| m.is_dir()) && !is_symlink;
-
-        if is_symlink {
+        let meta = match tokio::fs::symlink_metadata(worktree_dir).await {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(WorkspaceError::Io(format!("检查 worktree 失败: {e}"))),
+        };
+        if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
             tokio::fs::remove_file(worktree_dir)
                 .await
                 .map_err(|err| WorkspaceError::Io(format!("移除异常符号链接失败: {err}")))?;
-        } else if is_real_dir {
+        } else if meta.is_some_and(|m| m.is_dir()) {
             // 归档保留分支场景：若工作区有未提交改动，先自动提交快照到子分支再清目录，确保不丢代码。
             if !delete_branch && !branch.trim().is_empty() {
                 auto_commit_dirty(
@@ -91,19 +92,18 @@ impl LocalGitOps {
                 .await?;
             }
             let dir_str = worktree_dir.to_string_lossy().into_owned();
-            let _ = run_git(
-                repo_root,
-                &["worktree", "remove", "--force", "--force", "--", &dir_str],
-            )
-            .await;
-            if tokio::fs::symlink_metadata(worktree_dir).await.is_ok() {
-                tokio::fs::remove_dir_all(worktree_dir)
-                    .await
-                    .map_err(|err| {
-                        WorkspaceError::Io(format!(
-                            "删除 worktree 目录失败（可能有进程占用）: {err}"
-                        ))
-                    })?;
+            // 只有明确丢弃或合并后才允许强制清理。归档时 Git 拒绝删除就保留现场。
+            let mut args = vec!["worktree", "remove"];
+            if delete_branch {
+                args.extend(["--force", "--force"]);
+            }
+            args.extend(["--", &dir_str]);
+            let removed = run_git(repo_root, &args).await?;
+            if !removed.ok {
+                return Err(WorkspaceError::Git(format!(
+                    "清理 worktree 失败: {}",
+                    removed.message()
+                )));
             }
         }
 

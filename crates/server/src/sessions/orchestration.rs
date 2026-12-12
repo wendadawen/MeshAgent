@@ -465,44 +465,4 @@ impl SessionManager {
         }
         Ok(changed)
     }
-
-    /// 级联停止并归档子会话（父会话归档或总控显式归档子会话时调用）。
-    pub async fn stop_and_archive_session(
-        &self,
-        session_id: &str,
-    ) -> Result<Session, SessionError> {
-        let live = self.live_for(session_id).await?;
-        let _action = live.action.lock().await;
-        let _ = live.force_stop().await;
-        let (updated, had_queue) = {
-            let mut state = live.inner.lock().await;
-            let had_queue = !state.queue.is_empty();
-            state.queue.clear();
-            state.system_queue.clear();
-            state.pending.clear();
-            state.pending_questions.clear();
-            state.pending_handoff = None;
-            state.in_flight_handoff = None;
-            state.hold_queue = false;
-            state.session.archived = true;
-            state.session.unread = false;
-            state.session.pinned_at = None;
-            state.session.status = SessionStatus::Idle;
-            state.session.process_alive = false;
-            state.session.updated_at = now_ms();
-            (state.session.clone(), had_queue)
-        };
-        engine::persist(&self.engine, &updated).await?;
-        engine::publish_session(&self.engine, &updated).await?;
-        if had_queue {
-            let _ = engine::publish(
-                &self.engine,
-                Some(session_id),
-                Event::QueueUpdated { queue: Vec::new() },
-            )
-            .await;
-        }
-        self.lives.lock().await.remove(session_id);
-        Ok(updated)
-    }
 }

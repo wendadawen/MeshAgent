@@ -25,6 +25,7 @@ use crate::workspace::{GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary};
 pub(super) struct FakeGitOps {
     git_roots: Mutex<HashMap<PathBuf, PathBuf>>,
     pub(super) removed: Mutex<Vec<(String, bool)>>,
+    pub(super) archive_failure: Mutex<Option<String>>,
     pub(super) merged: Mutex<Vec<(String, Option<String>)>>,
 }
 
@@ -108,6 +109,9 @@ impl GitOps for FakeGitOps {
             .lock()
             .await
             .push((branch.to_owned(), delete_branch));
+        if let Some(detail) = self.archive_failure.lock().await.clone() {
+            return Err(WorkspaceError::Git(detail));
+        }
         let _ = tokio::fs::remove_dir_all(worktree_dir).await;
         Ok(())
     }
@@ -511,7 +515,7 @@ async fn concurrency_send_to_child_single_layer_and_true_archive_cascade() -> Re
     assert_eq!(q3["status"], "queued");
 
     sessions
-        .archive_session(&parent.id, true)
+        .archive_session(&parent.id, true, git.as_ref())
         .await
         .map_err(|e| e.to_string())?;
     wait_ev(&mut rx, |e| {

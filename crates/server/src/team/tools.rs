@@ -5,12 +5,9 @@ use std::sync::Arc;
 
 use mesh_protocol::{ApprovalDecision, DecisionActor, Event, Session, SessionStatus};
 use serde_json::{Value, json};
-use tracing::warn;
 
 use crate::team::TeamCoordinator;
-use crate::team::scheduler::{
-    ChildTaskKind, drain_row_queue, send_or_queue_followup, spawn_or_queue_child, worktree_dir_for,
-};
+use crate::team::scheduler::{send_or_queue_followup, spawn_or_queue_child};
 
 const READ_CHILD_TEXT_GUARD: usize = 16_000;
 
@@ -233,64 +230,27 @@ async fn handle_read_child(
         )
         && detail.pending_approvals.is_empty()
         && detail.pending_questions.is_empty();
-    let archived = if can_archive {
-        archive_owned_child(coord, parent, &detail.session)
+    let archive_error = if can_archive {
+        coord
+            .sessions
+            .archive_managed_child(&detail.session, coord.git.as_ref())
             .await
-            .is_ok()
+            .err()
     } else {
-        detail.session.archived
+        None
     };
     Ok(json!({
         "child_id": detail.session.id,
         "title": detail.session.title,
         "status": detail.session.status,
-        "archived": archived,
+        "archived": detail.session.archived || (can_archive && archive_error.is_none()),
+        "archive_error": archive_error,
         "worktree_branch": detail.session.worktree_branch,
         "latest_output": latest_text,
         "last_error": last_error,
         "pending_approvals": detail.pending_approvals,
         "pending_questions": detail.pending_questions,
     }))
-}
-
-async fn archive_owned_child(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-    child: &Session,
-) -> Result<(), String> {
-    coord
-        .sessions
-        .stop_and_archive_session(&child.id)
-        .await
-        .map_err(|err| err.to_string())?;
-    // 无论 worktree 清理是否出错，先无条件回收槽位、待上报记录与关联排队追问，绝不泄漏槽位。
-    let removed = {
-        let mut state = coord.state.lock().await;
-        state
-            .pending_escalations
-            .retain(|_, e| e.child_id != child.id);
-        state.queued_tasks.retain(|t| match &t.kind {
-            ChildTaskKind::FollowUp { child_id, .. } => child_id != &child.id,
-            ChildTaskKind::Spawn { .. } => true,
-        });
-        state.running_children.remove(&child.id)
-    };
-    if let Some(entry) = removed {
-        drain_row_queue(coord, &entry.parent_id, &entry.row_id).await;
-    }
-    if let Some(branch) = child.worktree_branch.as_deref()
-        && let Ok(Some(root)) = parent_repo_root(coord, parent).await
-    {
-        let wt_dir = worktree_dir_for(&coord.data_dir, &child.id);
-        if let Err(err) = coord
-            .git
-            .remove_worktree(&root, &wt_dir, branch, false)
-            .await
-        {
-            warn!(child_id = %child.id, "归档子会话清理 worktree 失败: {err}");
-        }
-    }
-    Ok(())
 }
 
 async fn handle_stop_child(
@@ -304,7 +264,10 @@ async fn handle_stop_child(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if archive {
-        archive_owned_child(coord, parent, &child).await?;
+        coord
+            .sessions
+            .archive_managed_child(&child, coord.git.as_ref())
+            .await?;
         return Ok(json!({ "status": "archived", "child_id": child.id }));
     }
     let _ = coord.sessions.interrupt_session(&child.id).await;
@@ -519,7 +482,7 @@ async fn resolve_child_worktree(
     let Some(root) = parent_repo_root(coord, parent).await? else {
         return Err("父会话目录不是有效的 Git 仓库".into());
     };
-    let wt_dir = worktree_dir_for(&coord.data_dir, &child.id);
+    let wt_dir = coord.sessions.child_worktree_dir(&child.id);
     Ok((child, root, branch, wt_dir))
 }
 
