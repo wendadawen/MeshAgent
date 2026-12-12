@@ -45,7 +45,10 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   const dock = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const jumping = useRef(false);
+  const jumpTarget = useRef(0);
   const touching = useRef(false);
+  const touchScrolled = useRef(false);
+  const touchDeferredPin = useRef(false);
   const lastClientH = useRef(0);
   const lastScrollH = useRef(0);
   const lastScrollTop = useRef(0);
@@ -61,6 +64,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   const visible = topLoad?.visible ?? true;
 
   const pinBottom = (box: HTMLDivElement) => {
+    jumping.current = false;
     box.scrollTop = Math.max(0, box.scrollHeight - box.clientHeight);
     lastScrollTop.current = box.scrollTop;
     lastScrollH.current = box.scrollHeight;
@@ -231,30 +235,35 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
       lastScrollH.current = el.scrollHeight;
       lastScrollTop.current = el.scrollTop;
     }
-    if (typeof ResizeObserver === "undefined") return;
-    const pinIfSticky = () => {
-      const box = scroll.current;
-      if (!box) return;
-      if (stick.current && !touching.current) {
-        pinBottom(box);
-      } else {
-        lastScrollH.current = box.scrollHeight;
-      }
-    };
-    const onContent = new ResizeObserver(pinIfSticky);
-    const onViewport = new ResizeObserver(() => {
-      const box = scroll.current;
-      if (!box) return;
-      lastClientH.current = box.clientHeight;
-      if (stick.current && !touching.current) {
-        pinBottom(box);
-      } else {
-        lastScrollH.current = box.scrollHeight;
-      }
-    });
-    if (flow.current) onContent.observe(flow.current);
-    if (dock.current) onContent.observe(dock.current);
-    if (el) onViewport.observe(el);
+    let onContent: ResizeObserver | null = null;
+    let onViewport: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      const pinIfSticky = () => {
+        const box = scroll.current;
+        if (!box) return;
+        if (stick.current && !touching.current) {
+          pinBottom(box);
+        } else {
+          if (stick.current && touching.current) touchDeferredPin.current = true;
+          lastScrollH.current = box.scrollHeight;
+        }
+      };
+      onContent = new ResizeObserver(pinIfSticky);
+      onViewport = new ResizeObserver(() => {
+        const box = scroll.current;
+        if (!box) return;
+        lastClientH.current = box.clientHeight;
+        if (stick.current && !touching.current) {
+          pinBottom(box);
+        } else {
+          if (stick.current && touching.current) touchDeferredPin.current = true;
+          lastScrollH.current = box.scrollHeight;
+        }
+      });
+      if (flow.current) onContent.observe(flow.current);
+      if (dock.current) onContent.observe(dock.current);
+      if (el) onViewport.observe(el);
+    }
     const abortJump = (box: HTMLDivElement) => {
       if (!jumping.current) return;
       jumping.current = false;
@@ -273,12 +282,25 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     };
     const onTouchStart = () => {
       touching.current = true;
+      touchScrolled.current = false;
+      touchDeferredPin.current = false;
       if (scroll.current) abortJump(scroll.current);
     };
     const onTouchEnd = () => {
+      if (!touching.current) return;
       touching.current = false;
+      const box = scroll.current;
+      // 仅按住或轻点、并未实际向上滚离底部，且期间推迟过贴底时，松手后恢复贴底，不干扰正常上拂惯性。
+      if (box && stick.current && !touchScrolled.current && touchDeferredPin.current) {
+        pinBottom(box);
+      }
+      touchScrolled.current = false;
+      touchDeferredPin.current = false;
     };
     const onPointerDown = () => {
+      if (scroll.current) abortJump(scroll.current);
+    };
+    const onKeyDown = () => {
       if (scroll.current) abortJump(scroll.current);
     };
     const onScrollEnd = () => {
@@ -290,19 +312,21 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     };
     el?.addEventListener("wheel", onWheel, { passive: true });
     el?.addEventListener("touchstart", onTouchStart, { passive: true });
-    el?.addEventListener("touchend", onTouchEnd, { passive: true });
-    el?.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    window.addEventListener("touchend", onTouchEnd, { passive: true });
+    window.addEventListener("touchcancel", onTouchEnd, { passive: true });
     el?.addEventListener("pointerdown", onPointerDown, { passive: true });
+    el?.addEventListener("keydown", onKeyDown, { passive: true });
     el?.addEventListener("scrollend", onScrollEnd, { passive: true });
     return () => {
       el?.removeEventListener("wheel", onWheel);
       el?.removeEventListener("touchstart", onTouchStart);
-      el?.removeEventListener("touchend", onTouchEnd);
-      el?.removeEventListener("touchcancel", onTouchEnd);
+      window.removeEventListener("touchend", onTouchEnd);
+      window.removeEventListener("touchcancel", onTouchEnd);
       el?.removeEventListener("pointerdown", onPointerDown);
+      el?.removeEventListener("keydown", onKeyDown);
       el?.removeEventListener("scrollend", onScrollEnd);
-      onContent.disconnect();
-      onViewport.disconnect();
+      onContent?.disconnect();
+      onViewport?.disconnect();
     };
   }, []);
 
@@ -328,13 +352,22 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
         stick.current = true;
         return;
       }
-      if (!movingUp) return;
+      // 不依赖 scrollend：已抵达本次跳底目标时立刻解锁并补齐期间新增高度；停止向下推进则立即释放锁定。
+      if (el.scrollTop >= jumpTarget.current - BOTTOM_EPSILON) {
+        pinBottom(el);
+        stick.current = true;
+        return;
+      }
+      if (el.scrollTop > prevTop) return;
       jumping.current = false;
       stick.current = false;
     }
-    // 用户明确向上滚离底部（哪怕小于 NEAR_BOTTOM）立即松开吸底；仅在未上滚时按阈值恢复吸底，兼顾底部弹性回弹。
+    // 用户明确向上滚离底部（哪怕小于 NEAR_BOTTOM）立即松开吸底；仅按住未上滚时保持原贴底状态。
     if (movingUp && dist > BOTTOM_EPSILON) {
+      if (touching.current) touchScrolled.current = true;
       stick.current = false;
+    } else if (touching.current && stick.current) {
+      return;
     } else {
       stick.current = dist < NEAR_BOTTOM;
     }
@@ -369,6 +402,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     setAway(false);
     setFresh(false);
     const targetTop = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+    jumpTarget.current = targetTop;
     el?.scrollTo({ top: targetTop, behavior: "smooth" });
     if (el) {
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;

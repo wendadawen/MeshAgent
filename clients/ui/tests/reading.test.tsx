@@ -218,23 +218,27 @@ it("微幅上滑或手机手指按住时，流式增高不抢视图；滚回底�
   act(() => FakeResizeObserver.flush());
   expect(box.scrollTop).toBe(1200);
 
-  // 手机手指按住屏幕期间，即使原本在底部，流式增高也不抢改滚动位置。
+  // 手机手指仅按住未实际滚动期间，流式增高暂不抢视图；松手后补回贴底，不永久脱底。
   fireEvent.touchStart(box);
   metrics.scrollHeight = 1850;
   act(() => FakeResizeObserver.flush());
   expect(box.scrollTop).toBe(1200);
-  fireEvent.touchEnd(box);
+  // 按住期间即便收到同位置 scroll 也不误判脱底。
+  fireEvent.scroll(box);
+  fireEvent.touchEnd(window);
+  expect(box.scrollTop).toBe(1350);
+  metrics.scrollHeight = 1900;
+  act(() => FakeResizeObserver.flush());
+  expect(box.scrollTop).toBe(1400);
 
   // 向上拨动滚轮即使尚未触发 scroll，也会立即松开吸底。
-  box.scrollTop = 1350;
-  fireEvent.scroll(box);
   fireEvent.wheel(box, { deltaY: -40 });
   metrics.scrollHeight = 1950;
   act(() => FakeResizeObserver.flush());
-  expect(box.scrollTop).toBe(1350);
+  expect(box.scrollTop).toBe(1400);
 });
 
-it("跳底途中被滚轮或手动上滚打断后不再强拉回底", () => {
+it("跳底途中被滚轮、按键或手动上滚打断后不再强拉回底；无 scrollend 时也不锁定", () => {
   FakeResizeObserver.instances = [];
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   act(() => useMesh.setState({ timelines: { s1: reply(false) } }));
@@ -252,12 +256,30 @@ it("跳底途中被滚轮或手动上滚打断后不再强拉回底", () => {
   fireEvent.click(jumpBtn);
   expect(box.scrollTo).toHaveBeenCalledWith({ top: 1500, behavior: "smooth" });
 
-  // 中途向上滑出或拨滚轮：立刻取消跳底并松开吸底。
+  // 中途向上滚：立刻取消跳底并松开吸底。
   box.scrollTop = 580;
   fireEvent.scroll(box);
   metrics.scrollHeight = 2200;
   act(() => FakeResizeObserver.flush());
   expect(box.scrollTop).toBe(580);
+
+  // 不触发 scrollend：再次点击跳底，抵达原目标 1700 时期间流式又长到 2400，仍立刻解锁并补齐贴底。
+  const jumpBtn2 = screen.getByRole("button", { name: "回到底部" });
+  fireEvent.click(jumpBtn2);
+  expect(box.scrollTo).toHaveBeenLastCalledWith({ top: 1700, behavior: "smooth" });
+  metrics.scrollHeight = 2400;
+  box.scrollTop = 1700;
+  fireEvent.scroll(box);
+  expect(box.scrollTop).toBe(1900);
+
+  // 再次离开底部后跳底，若平滑滚动未推进并被键盘打断，不锁定跳底状态且不抢视图。
+  box.scrollTop = 700;
+  fireEvent.scroll(box);
+  fireEvent.click(screen.getByRole("button", { name: "回到底部" }));
+  fireEvent.keyDown(box, { key: "PageUp" });
+  metrics.scrollHeight = 2500;
+  act(() => FakeResizeObserver.flush());
+  expect(box.scrollTop).toBe(700);
 });
 
 it("切换会话不沿用上个会话滚动位置；略超一屏已完成答复保留开头，流式会话直达底部", () => {
