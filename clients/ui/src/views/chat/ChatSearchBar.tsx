@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
+import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry } from "../../state/types";
 import styles from "./ChatView.module.css";
 
@@ -19,7 +20,9 @@ export function entrySearchText(entry: Entry): string {
     case "turn": {
       const chunks: string[] = [];
       for (const p of entry.parts) {
-        if (p.kind === "text" || p.kind === "think") {
+        if (p.kind === "text") {
+          chunks.push(assistantReplyText(p.text, entry.state === "live"));
+        } else if (p.kind === "think") {
           chunks.push(p.text);
         } else if (p.kind === "tool") {
           chunks.push(p.name, p.input);
