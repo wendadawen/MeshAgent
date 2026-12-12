@@ -105,10 +105,12 @@ impl LocalHub {
         }
 
         if self.need_spawn()? {
-            // 仅确认旧进程已完全退出且服务不可达时，才清理陈旧的 server.json。
-            if !proc::is_ready(&dir).await {
-                let _ = std::fs::remove_file(dir.join("server.json"));
+            // 仅确认旧进程已完全退出且服务不可达时，才清理陈旧的 server.json；
+            // 若等待期间外部 Hub 已就绪，则直接复用，不再重复拉起。
+            if proc::is_ready(&dir).await {
+                return Ok(());
             }
+            let _ = std::fs::remove_file(dir.join("server.json"));
             let binary = match &self.options.server_bin {
                 Some(path) => path.clone(),
                 None => proc::locate_server()?,
