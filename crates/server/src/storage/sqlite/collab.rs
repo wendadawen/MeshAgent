@@ -155,6 +155,28 @@ pub(super) async fn upsert_turn(
 
     let saved = match existing {
         None => {
+            let ownership: Option<(Option<String>, i64, Option<String>, i64)> = sqlx::query_as(
+                "SELECT p.parent_id, p.archived, c.parent_id, c.archived \
+                 FROM sessions p JOIN sessions c ON c.id = ?2 WHERE p.id = ?1",
+            )
+            .bind(&turn.parent_id)
+            .bind(&turn.child_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(query_err)?;
+            let Some((p_parent, p_archived, c_parent, c_archived)) = ownership else {
+                return Err(StoreError::Conflict("协作轮次的父或子会话不存在".into()));
+            };
+            if p_parent.is_some() || p_archived != 0 {
+                return Err(StoreError::Conflict(
+                    "协作轮次的父会话必须为未归档顶层会话".into(),
+                ));
+            }
+            if c_parent.as_deref() != Some(turn.parent_id.as_str()) || c_archived != 0 {
+                return Err(StoreError::Conflict(
+                    "协作轮次的子会话不属于该父会话或已归档".into(),
+                ));
+            }
             sqlx::query(
                 "INSERT INTO collab_turns (
                     turn_id, parent_id, child_id, round, status, start_seq, end_seq,
@@ -319,7 +341,7 @@ pub(super) async fn mark_turns_handled(
         }
         let res = sqlx::query(
             "UPDATE collab_turns SET handled_at = ?1 \
-             WHERE turn_id = ?2 AND parent_id = ?3 AND handled_at IS NULL",
+             WHERE turn_id = ?2 AND parent_id = ?3 AND handled_at IS NULL AND status <> 'running'",
         )
         .bind(now)
         .bind(turn_id)
