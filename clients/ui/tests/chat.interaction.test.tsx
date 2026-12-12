@@ -9,7 +9,7 @@ import * as actionsMod from "../src/state/actions";
 import * as hubActionsMod from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
-import type { EventEnvelope, RosterRow, Session } from "../src/state/types";
+import type { EventEnvelope, QuotaBucket, RosterRow, Session } from "../src/state/types";
 import { ChatView } from "../src/views/chat/ChatView";
 import { Composer } from "../src/views/composer/Composer";
 import { RosterEditor } from "../src/views/dialogs/RosterDialogs";
@@ -69,7 +69,10 @@ beforeEach(() => {
   });
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("ChatView & Sidebar core interactions", () => {
   it("连续切换多个会话时 DOM 始终只保留唯一顶栏且无 React 重复 key 警告", () => {
@@ -189,74 +192,59 @@ describe("ChatView & Sidebar core interactions", () => {
     cursorView.unmount();
   });
 
-  it("用量页同时渲染官方剩余百分比、重置倒计时与本机近 7 天统计费用", () => {
+  it("额度页仅渲染官方百分比、官方余额、重置时间与不可用状态，忽略本机统计且离线不刷新", () => {
     const future = Date.now() + 3 * 60 * 60 * 1000;
+    const refreshSpy = vi.spyOn(hubActionsMod, "refreshQuotas");
+    const mk = (p: Partial<QuotaBucket> & Pick<QuotaBucket, "label" | "source">): QuotaBucket => ({
+      remaining_percent: null, resets_at: null, input_tokens: 0, output_tokens: 0,
+      cache_read_tokens: 0, cache_creation_tokens: 0, has_token_usage: false, turns: 0, cost_usd_micros: 0,
+      ...p,
+    });
     useMesh.setState({
       quotas: [
         {
-          provider: "agy",
-          logged_in: true,
-          plan_label: "Antigravity",
+          provider: "agy", logged_in: true, plan_label: "Antigravity",
           buckets: [
-            {
-              label: "Gemini · 5 小时",
-              source: "official",
-              remaining_percent: 84,
-              resets_at: future,
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              has_token_usage: false,
-              turns: 0,
-              cost_usd_micros: 0,
-            },
-            {
-              label: "",
-              source: "local_stats",
-              window: "days7",
-              remaining_percent: null,
-              resets_at: null,
-              input_tokens: 200_000,
-              output_tokens: 15_000,
-              cache_read_tokens: 120_000,
-              cache_creation_tokens: 0,
-              has_token_usage: true,
-              turns: 8,
-              cost_usd_micros: 1_250_000,
-            },
+            mk({ label: "Gemini · 5 小时", source: "official", remaining_percent: 84, resets_at: future }),
+            mk({ label: "Claude / GPT · 5 小时", source: "official", detail: "受周额度限制，暂不适用" }),
+            mk({
+              label: "", source: "local_stats", window: "days7", input_tokens: 200_000, output_tokens: 15_000,
+              cache_read_tokens: 120_000, has_token_usage: true, turns: 8, cost_usd_micros: 1_250_000,
+            }),
           ],
         },
         {
-          provider: "cursor",
-          logged_in: true,
-          plan_label: "Team",
+          provider: "cursor", logged_in: true, plan_label: "Team",
           buckets: [
-            {
-              label: "本账期套餐",
-              source: "official",
-              remaining_percent: 24,
-              resets_at: future,
-              detail: "剩余 $4.84 / $20.00",
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              has_token_usage: false,
-              turns: 0,
-              cost_usd_micros: 0,
-            },
+            mk({ label: "本账期套餐", source: "official", remaining_percent: 24, resets_at: future, detail: "剩余 $4.84 / $20.00" }),
+            mk({ label: "按量上限", source: "official", detail: "已用 $2.50" }),
           ],
+        },
+        {
+          provider: "codex", logged_in: true, plan_label: null,
+          buckets: [mk({ label: "", source: "local_stats", window: "days7", input_tokens: 50_000, has_token_usage: true, turns: 4, cost_usd_micros: 450_000 })],
+        },
+        {
+          provider: "claude", logged_in: false, plan_label: null,
+          buckets: [mk({ label: "", source: "local_stats", window: "days7", turns: 3, cost_usd_micros: 320_000 })],
         },
       ],
     });
-    const view = render(<UsagePage />);
-    expect(view.container.textContent).toContain("剩余 84%");
-    expect(view.container.textContent).toContain("剩余 24%");
-    expect(view.container.textContent).toContain("剩余 $4.84 / $20.00");
-    expect(view.container.textContent).toContain("$1.25");
-    expect(view.container.textContent).toContain("后重置");
-    view.unmount();
+    try {
+      const view = render(<UsagePage />);
+      const text = view.container.textContent ?? "";
+      for (const expected of ["剩余 84%", "剩余 24%", "剩余 $4.84 / $20.00", "已用 $2.50", "后重置", "暂不适用", "受周额度限制，暂不适用", "暂无官方额度", "未登录"]) {
+        expect(text).toContain(expected);
+      }
+      for (const forbidden of ["$1.25", "$0.45", "200.0k", "8 轮", "本机近 7 天汇总", "按 Agent 本地统计", "会话用量排行"]) {
+        expect(text).not.toContain(forbidden);
+      }
+      expect(view.container.querySelector("button")?.disabled).toBe(true);
+      expect(refreshSpy).not.toHaveBeenCalled();
+      view.unmount();
+    } finally {
+      refreshSpy.mockRestore();
+    }
   });
 
   it("工具调用组即使包含失败项也默认收起，点击后再展开", () => {
