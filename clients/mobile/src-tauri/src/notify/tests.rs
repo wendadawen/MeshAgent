@@ -4,7 +4,7 @@ use mesh_protocol::{
     SessionStatus,
 };
 
-use super::{MobileNotifier, NotificationPayload, NotifyPrefs};
+use super::{MobileNotifier, NotifyPrefs};
 
 fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session {
     Session {
@@ -99,11 +99,8 @@ fn escalated(request_id: &str, is_question: bool) -> Event {
     }
 }
 
-fn note(title: &str, body: &str) -> NotificationPayload {
-    NotificationPayload {
-        title: title.to_owned(),
-        body: body.to_owned(),
-    }
+fn note(title: &str, body: &str) -> (String, String) {
+    (title.to_owned(), body.to_owned())
 }
 
 fn send(
@@ -112,8 +109,11 @@ fn send(
     seq: u64,
     sid: Option<&str>,
     event: Event,
-) -> Vec<NotificationPayload> {
+) -> Vec<(String, String)> {
     n.process_envelope(hub, &env(seq, sid, event))
+        .into_iter()
+        .map(|payload| (payload.title, payload.body))
+        .collect()
 }
 
 #[test]
@@ -401,7 +401,10 @@ fn preserves_pending_across_interrupted_catchup_lag_and_skipped_target_seq() {
     n.on_connected("h1", 40);
     assert!(send(&n, "h1", 25, Some("s2"), question("q1", "s2", false, false)).is_empty());
     assert_eq!(
-        n.drain_catchups(),
+        n.drain_catchups()
+            .into_iter()
+            .map(|payload| (payload.title, payload.body))
+            .collect::<Vec<_>>(),
         vec![note("MeshAgent", "有 2 条待处理的审批或提问")]
     );
     assert!(n.drain_catchups().is_empty());
