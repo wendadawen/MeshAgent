@@ -50,6 +50,7 @@ export type { SessionProcessInfo } from "./generated/SessionProcessInfo";
 export type { SessionRoster } from "./generated/SessionRoster";
 export type { SessionStats } from "./generated/SessionStats";
 export type { SessionStatus } from "./generated/SessionStatus";
+export type { TurnInference } from "./generated/TurnInference";
 export type { TurnKind } from "./generated/TurnKind";
 export type { TurnUsage } from "./generated/TurnUsage";
 export type { CdpTargetInfo } from "./generated/CdpTargetInfo";

@@ -1,8 +1,9 @@
 //! Claude Code 双向 `stream-json` 事件映射（原文落库、零 I/O，可独立单测）。
 
 use std::collections::HashSet;
+use std::time::Instant;
 
-use mesh_protocol::TurnUsage;
+use mesh_protocol::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 use serde_json::Value;
 
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
@@ -11,15 +12,99 @@ use crate::traits::DriverEvent;
 /// 单轮结束摘要：`(ok, error, usage)`。
 pub(crate) type TurnOutcome = (bool, Option<String>, Option<TurnUsage>);
 
+/// 单次正在进行的流式模型响应状态（仅配对 `message_start` → `message_stop` 时落成一条观测步）。
+struct ActiveStream {
+    started_at: Instant,
+    model: Option<String>,
+    synthetic: bool,
+    has_input: bool,
+    has_final_output: bool,
+    raw_input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    output_tokens: u64,
+}
+
+impl ActiveStream {
+    fn new(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            model: None,
+            synthetic: false,
+            has_input: false,
+            has_final_output: false,
+            raw_input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    fn observe_usage(&mut self, raw: &Value, is_message_delta: bool) {
+        // 流式后续帧可分别补报各字段，计数在单次请求内只前进不累加。
+        if let Some(n) = raw.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cache_read_tokens = self.cache_read_tokens.max(n);
+        }
+        if let Some(n) = raw
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.cache_creation_tokens = self.cache_creation_tokens.max(n);
+        }
+        if let Some(n) = raw.get("input_tokens").and_then(Value::as_u64) {
+            self.has_input = true;
+            self.raw_input_tokens = self.raw_input_tokens.max(n);
+        }
+        if let Some(n) = raw.get("output_tokens").and_then(Value::as_u64) {
+            if is_message_delta {
+                self.has_final_output = true;
+            }
+            self.output_tokens = self.output_tokens.max(n);
+        }
+    }
+
+    fn input_tokens(&self) -> u64 {
+        self.raw_input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens)
+    }
+
+    fn total_tokens(&self) -> u64 {
+        self.input_tokens().saturating_add(self.output_tokens)
+    }
+
+    fn into_inference(self, stopped_at: Instant) -> Option<TurnInference> {
+        if self.synthetic || !self.has_input || !self.has_final_output {
+            return None;
+        }
+        let input_tokens = self.input_tokens();
+        if input_tokens == 0 {
+            return None;
+        }
+        let stream_ms = stopped_at
+            .checked_duration_since(self.started_at)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .filter(|&ms| ms > 0);
+        Some(TurnInference {
+            model: self.model,
+            input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
+            stream_ms,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ClaudeTurnParser {
     last_session_id: Option<String>,
     streamed_text: bool,
     started_tools: HashSet<String>,
-    /// 最近一次模型调用的水位与尚未流完的单次请求用量。
+    /// 最近一次模型调用的水位与尚未流完的单次请求观测态。
     last_context_used: Option<u64>,
-    stream_active: bool,
-    stream_usage: Option<TurnUsage>,
+    active_stream: Option<ActiveStream>,
+    inferences: Vec<TurnInference>,
     model: Option<String>,
 }
 
@@ -37,12 +122,16 @@ impl ClaudeTurnParser {
         self.streamed_text = false;
         self.started_tools.clear();
         self.last_context_used = None;
-        self.stream_active = false;
-        self.stream_usage = None;
+        self.active_stream = None;
+        self.inferences.clear();
         self.model = None;
     }
 
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
+        self.push_at(msg, Instant::now())
+    }
+
+    fn push_at(&mut self, msg: &Value, now: Instant) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         // 忽略 Claude Code 子代理（Task/Agent）透传的内部事件，避免其小上下文覆盖主会话水位或混入正文。
         if msg
             .get("parent_tool_use_id")
@@ -53,7 +142,7 @@ impl ClaudeTurnParser {
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "system" => (self.on_system(msg), None),
-            "stream_event" => (self.on_stream_event(msg), None),
+            "stream_event" => (self.on_stream_event(msg, now), None),
             "assistant" => (self.on_assistant(msg), None),
             "user" => (self.on_user(msg), None),
             "result" => self.on_result(msg),
@@ -64,7 +153,7 @@ impl ClaudeTurnParser {
     fn on_system(&mut self, msg: &Value) -> Vec<DriverEvent> {
         if msg.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
             self.last_context_used = None;
-            self.stream_usage = None;
+            self.active_stream = None;
             return vec![DriverEvent::ContextCompacted];
         }
         if msg.get("subtype").and_then(Value::as_str) != Some("init") {
@@ -86,7 +175,7 @@ impl ClaudeTurnParser {
         }]
     }
 
-    fn on_stream_event(&mut self, msg: &Value) -> Vec<DriverEvent> {
+    fn on_stream_event(&mut self, msg: &Value, now: Instant) -> Vec<DriverEvent> {
         let Some(event) = msg.get("event") else {
             return Vec::new();
         };
@@ -94,23 +183,40 @@ impl ClaudeTurnParser {
             "message_start" => {
                 // 每条新的 assistant 消息重置流式标记，防止同轮多步工具调用后吞掉非流式正文。
                 self.streamed_text = false;
-                self.stream_active = true;
-                self.stream_usage = None;
-                let Some(message) = event.get("message") else {
-                    return Vec::new();
-                };
-                self.record_model(message);
-                self.observe_stream_usage(message.get("usage"));
+                let mut step = ActiveStream::new(now);
+                if let Some(message) = event.get("message") {
+                    if message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+                        step.synthetic = true;
+                    } else {
+                        if let Some(model) = extract_model(message) {
+                            self.model = Some(model.to_owned());
+                            step.model = Some(model.to_owned());
+                        }
+                        if let Some(usage) = message.get("usage") {
+                            step.observe_usage(usage, false);
+                        }
+                    }
+                }
+                self.active_stream = Some(step);
                 self.emit_stream_context()
             }
             "message_delta" => {
-                self.observe_stream_usage(event.get("usage"));
+                if let Some(step) = self.active_stream.as_mut()
+                    && !step.synthetic
+                    && let Some(usage) = event.get("usage")
+                {
+                    step.observe_usage(usage, true);
+                }
                 Vec::new()
             }
             "message_stop" => {
-                self.stream_active = false;
                 let result = self.emit_stream_context();
-                self.stream_usage = None;
+                if let Some(step) = self.active_stream.take()
+                    && self.inferences.len() < MAX_TURN_INFERENCES
+                    && let Some(inference) = step.into_inference(now)
+                {
+                    self.inferences.push(inference);
+                }
                 result
             }
             "content_block_delta" => {
@@ -169,13 +275,22 @@ impl ClaudeTurnParser {
             return Vec::new();
         }
         self.record_model(message);
-        let mut out = if self.stream_active {
-            self.observe_stream_usage(message.get("usage"));
+        let mut out = if let Some(step) = self.active_stream.as_mut() {
+            if !step.synthetic {
+                if step.model.is_none()
+                    && let Some(model) = extract_model(message)
+                {
+                    step.model = Some(model.to_owned());
+                }
+                if let Some(usage) = message.get("usage") {
+                    step.observe_usage(usage, false);
+                }
+            }
             Vec::new()
         } else {
             message
                 .get("usage")
-                .and_then(|usage| parse_usage(usage, None))
+                .and_then(parse_usage)
                 .filter(|usage| usage.input_tokens != 0)
                 .and_then(|usage| self.emit_context(usage.total_tokens))
                 .into_iter()
@@ -211,42 +326,16 @@ impl ClaudeTurnParser {
     }
 
     fn record_model(&mut self, message: &Value) {
-        if let Some(model) = message.get("model").and_then(Value::as_str)
-            && !model.is_empty()
-            && model != "<synthetic>"
-        {
+        if let Some(model) = extract_model(message) {
             self.model = Some(model.to_owned());
         }
     }
 
-    fn observe_stream_usage(&mut self, usage: Option<&Value>) {
-        let Some(raw) = usage else { return };
-        let current = self.stream_usage.get_or_insert_with(TurnUsage::default);
-        let read = current.cache_read_tokens;
-        let created = current.cache_creation_tokens;
-        let input = current
-            .input_tokens
-            .saturating_sub(read.saturating_add(created));
-        // 流式后续帧可分别补报各字段，计数在单次请求内只前进。
-        let count = |field, previous| {
-            raw.get(field)
-                .and_then(Value::as_u64)
-                .map_or(previous, |next| next.max(previous))
-        };
-        current.cache_read_tokens = count("cache_read_input_tokens", read);
-        current.cache_creation_tokens = count("cache_creation_input_tokens", created);
-        current.input_tokens = count("input_tokens", input)
-            .saturating_add(current.cache_read_tokens)
-            .saturating_add(current.cache_creation_tokens);
-        current.output_tokens = count("output_tokens", current.output_tokens);
-        current.total_tokens = current.input_tokens.saturating_add(current.output_tokens);
-    }
-
     fn emit_stream_context(&mut self) -> Vec<DriverEvent> {
-        self.stream_usage
+        self.active_stream
             .as_ref()
-            .filter(|usage| usage.input_tokens != 0)
-            .map(|usage| usage.total_tokens)
+            .filter(|step| !step.synthetic && step.input_tokens() != 0)
+            .map(ActiveStream::total_tokens)
             .and_then(|used| self.emit_context(used))
             .into_iter()
             .collect()
@@ -294,20 +383,14 @@ impl ClaudeTurnParser {
 
     fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         let mut out = self.emit_stream_context();
-        let cost_counter_usd_micros = msg
-            .get("total_cost_usd")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| (v * 1_000_000.0).round() as u64);
-        let usage = msg
-            .get("usage")
-            .and_then(|u| parse_usage(u, cost_counter_usd_micros))
-            .or_else(|| {
-                cost_counter_usd_micros.map(|counter| TurnUsage {
-                    cost_counter_usd_micros: Some(counter),
-                    ..TurnUsage::default()
-                })
-            });
+        self.active_stream = None;
+        let inferences = std::mem::take(&mut self.inferences);
+        let mut usage = msg.get("usage").and_then(parse_usage);
+        if let Some(ref mut turn_usage) = usage
+            && !inferences.is_empty()
+        {
+            turn_usage.inferences = Some(inferences);
+        }
         if let Some(limit) = parse_context_window(msg, self.model.as_deref()) {
             out.push(match self.last_context_used {
                 Some(used) => DriverEvent::ContextUpdated {
@@ -427,7 +510,14 @@ fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-fn parse_usage(usage: &Value, cost_counter_usd_micros: Option<u64>) -> Option<TurnUsage> {
+fn extract_model(message: &Value) -> Option<&str> {
+    message
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty() && *m != "<synthetic>")
+}
+
+fn parse_usage(usage: &Value) -> Option<TurnUsage> {
     let raw_input = usage
         .get("input_tokens")
         .and_then(Value::as_u64)
@@ -448,14 +538,13 @@ fn parse_usage(usage: &Value, cost_counter_usd_micros: Option<u64>) -> Option<Tu
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let total = input.saturating_add(output);
-    (total > 0 || cost_counter_usd_micros.is_some()).then_some(TurnUsage {
+    (total > 0).then_some(TurnUsage {
         input_tokens: input,
         output_tokens: output,
         total_tokens: total,
         cache_read_tokens: cache_read,
         cache_creation_tokens: cache_creation,
-        cost_usd_micros: None,
-        cost_counter_usd_micros,
+        inferences: None,
     })
 }
 
