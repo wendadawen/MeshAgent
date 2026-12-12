@@ -57,6 +57,7 @@ const ISOLATED_BASE_KEYS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "CURSOR_CONFIG_DIR",
+    "CURSOR_DATA_DIR",
     "AGY_CONFIG_DIR",
     "GEMINI_CLI_HOME",
 ];
@@ -103,7 +104,10 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
         cmd.env_remove(key);
     }
     for key in ISOLATED_BASE_KEYS {
-        cmd.env_remove(key);
+        // 清理继承值，不覆盖由执行边界显式设置的独立目录。
+        if !cmd.as_std().get_envs().any(|(k, _)| k == *key) {
+            cmd.env_remove(key);
+        }
     }
     if let Some(path) = extended_path() {
         cmd.env("PATH", path);
@@ -182,14 +186,14 @@ pub(crate) async fn run_short_with_stdin(
     let (status, stdout, stderr) = match tokio::time::timeout(time_limit, wait_all).await {
         Ok(Ok(triple)) => triple,
         Ok(Err(err)) => {
-            kill_and_wait(&mut child).await;
+            mesh_execution::terminate(&mut child).await;
             return Err(ProviderError::Process(format!(
                 "等待 {} 失败: {err}",
                 bin.display()
             )));
         }
         Err(_) => {
-            kill_and_wait(&mut child).await;
+            mesh_execution::terminate(&mut child).await;
             return Err(ProviderError::Process(format!(
                 "执行 {} 超时",
                 bin.display()
@@ -205,12 +209,11 @@ pub(crate) async fn run_short_with_stdin(
 
 /// 启动带完整标准输入/输出/错误管道的常驻子进程（Unix 独立进程组，便于回收整棵孙进程树）。
 pub(crate) fn spawn_piped(
-    bin: &Path,
+    mut cmd: Command,
     args: &[String],
     cwd: &Path,
     extra_env: &[(String, String)],
 ) -> Result<Child, ProviderError> {
-    let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -221,47 +224,7 @@ pub(crate) fn spawn_piped(
     cmd.process_group(0);
     configure_command(&mut cmd, extra_env);
     cmd.spawn()
-        .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))
-}
-
-/// 进程组级优雅转强杀（`SIGTERM` 宽限 → `SIGKILL` 兜底清空整棵子孙进程树），杜绝孤儿与僵尸进程。
-pub(crate) async fn kill_and_wait(child: &mut Child) {
-    #[cfg(unix)]
-    let pgid = child.id();
-
-    #[cfg(unix)]
-    if let Some(pgid) = pgid {
-        signal_process_group(pgid, "TERM").await;
-        if tokio::time::timeout(Duration::from_millis(400), child.wait())
-            .await
-            .is_ok()
-        {
-            // 即便直接子进程已优雅退出，仍补发 SIGKILL 清理同进程组残留的孤儿孙进程。
-            signal_process_group(pgid, "KILL").await;
-            return;
-        }
-        signal_process_group(pgid, "KILL").await;
-    }
-
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-}
-
-#[cfg(unix)]
-async fn signal_process_group(pgid: u32, signal: &str) {
-    if pgid == 0 {
-        return;
-    }
-    let _ = tokio::time::timeout(
-        Duration::from_millis(500),
-        Command::new("/bin/kill")
-            .args(["-s", signal, &format!("-{pgid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    )
-    .await;
+        .map_err(|err| ProviderError::Process(format!("启动 CLI 失败: {err}")))
 }
 
 /// 有界捕获异步字节流并在超限后继续排空到 sink，防止提前关闭管道向健康 CLI 触发 SIGPIPE。

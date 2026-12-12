@@ -1,10 +1,6 @@
 //! 托管后台任务辅助模块：有界环形日志缓冲、跨平台 Shell 构造与进程组清理。
 
 use std::path::Path;
-#[cfg(unix)]
-use std::process::Stdio;
-#[cfg(unix)]
-use std::time::Duration;
 
 use tokio::process::Command;
 use uuid::Uuid;
@@ -65,45 +61,18 @@ impl LogBuf {
     }
 }
 
-pub(super) fn build_shell_command(command: &str, cwd: &Path) -> Command {
+pub(super) fn build_shell_command(
+    scope: &mesh_execution::SessionScope,
+    command: &str,
+    cwd: &Path,
+) -> std::io::Result<Command> {
     #[cfg(unix)]
-    {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(command).current_dir(cwd);
-        cmd.process_group(0);
-        cmd
-    }
+    let (shell, option) = ("/bin/sh", "-c");
     #[cfg(windows)]
-    {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command).current_dir(cwd);
-        cmd
-    }
-}
-
-#[cfg_attr(not(unix), allow(unused_variables))]
-pub(super) async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(p) = pid {
-        let _ = Command::new("kill")
-            .args(["-TERM", "--", &format!("-{p}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        // 宽限期满后向整棵进程组发送 SIGKILL，杜绝抗 SIGTERM 孙进程变孤儿泄漏。
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{p}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let (shell, option) = ("cmd", "/C");
+    let mut cmd = scope.background(Path::new(shell), cwd)?;
+    cmd.arg(option).arg(command);
+    Ok(cmd)
 }
 
 pub(super) fn short_task_id(prefix: &str) -> String {

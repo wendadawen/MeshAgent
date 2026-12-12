@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 const STUB: &str = r#"#!/usr/bin/env node
 if (process.argv.at(-1) !== 'acp') process.exit(0);
 if (process.argv.includes('disabled')) process.exit(1);
-let permission;
+let permission, pending;
 const send = value => console.log(JSON.stringify({jsonrpc:'2.0', ...value}));
 const update = (sessionId, text) => send({method:'session/update', params:{sessionId,
   update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text}}}});
@@ -27,6 +27,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     send({id:permission.id,result:{stopReason:'end_turn'}});
     return;
   }
+  if (method === 'session/cancel' && pending !== undefined) {
+    send({id:pending,result:{stopReason:'cancelled'}});
+    pending = undefined;
+    return;
+  }
   if (!method || id === undefined) return;
   let result = {};
   if (method === 'session/new') result = {sessionId:'mock-' + process.pid};
@@ -34,7 +39,28 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (method === 'session/prompt') {
     const text = p.prompt[0].text;
     const failure = '\n\nError: RetriableError: Connection stalled';
-    if (text === '仅此会话的未完成请求') {
+    if (text.startsWith('独立进程组:')) {
+      // 真实工具另建进程组。ACP 确认取消，但故意不回收这个工具。
+      const port = Number(text.split(':')[1]);
+      const script = `const s=require('node:net').connect(${port},'127.0.0.1');
+        s.on('data', b=>s.write(b));s.on('error',()=>process.exit());`;
+      require('node:child_process').spawn(process.execPath, ['-e',script], {stdio:'ignore', detached:true}).unref();
+      pending = id;
+      return;
+    } else if (text === '验证文件边界') {
+      // 第二层由 CLI 启动的真实工具，直接尝试读取会话外数据，不能依赖模型遵循指令。
+      const probe = `
+        const fs = require('node:fs'), path = require('node:path');
+        const files = JSON.parse(fs.readFileSync('probe.json', 'utf8'));
+        const read = f => { try { fs.readFileSync(f); return true; } catch (e) { return e.code; } };
+        const blocked = files.filter(f => !['EPERM','EACCES'].includes(read(f)));
+        fs.writeFileSync('allowed.txt','工具工作区');
+        const msg = [fs.readFileSync('../handoff-raw.md','utf8'), fs.readFileSync('allowed.txt','utf8')];
+        process.stdout.write(blocked.length ? '未隔离：' + blocked.join(',') : msg.join('/'));
+      `;
+      const outcome = require('node:child_process').spawnSync(process.execPath, ['-e', probe], {encoding:'utf8'});
+      update(p.sessionId, outcome.stdout || outcome.stderr || '测试进程失败');
+    } else if (text === '仅此会话的未完成请求') {
       update(p.sessionId, failure);
     } else if (text === '已执行工具后断流') {
       send({method:'session/update',params:{sessionId:p.sessionId,update:{
@@ -102,6 +128,7 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
             Duration::from_secs(55),
             tokio::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "cursor_continuity", "--nocapture"])
+                .env_remove("MESHAGENT_HOME")
                 .env("HOME", home.path())
                 .env("MESHAGENT_CURSOR_BIN", &stub)
                 .env("MESH_TEST_ACP_WORKER", "1")
@@ -136,6 +163,8 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
     assert!(joined_text(&failed).is_empty(), "故障帧不能当作模型答复");
     let other = turn(&pool, &mut events, &b, "来自另一个任务").await?;
     assert_eq!(joined_text(&other), "来自另一个任务");
+    #[cfg(target_os = "macos")]
+    verify_files(data.path(), &pool, &mut events, &a, &b).await?;
     let sleep = session_from(
         rpc(
             &pool,
@@ -219,6 +248,101 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .any(|ev| matches!(ev.event, Event::ToolStarted { .. }))
     );
+    check_cancel(&pool, &mut events, &a, &b).await?;
     pool.disconnect("hub").await?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn verify_files(
+    data: &std::path::Path,
+    pool: &HubPool,
+    events: &mut broadcast::Receiver<HubEvent>,
+    a: &str,
+    b: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("缺少测试 HOME")?);
+    assert!(
+        home.starts_with(std::env::temp_dir())
+            && home
+                .file_name()
+                .is_some_and(|f| f.to_string_lossy().starts_with("meshagent-e2e-"))
+    );
+    let other = data.join("sessions").join(a).join("handoff-raw.md");
+    let own = data.join("sessions").join(b);
+    let cwd = own.join("workspace");
+    fs::write(&other, "其他会话")?;
+    fs::write(own.join("handoff-raw.md"), "自己的历史")?;
+    let alias = cwd.join("alias");
+    std::os::unix::fs::symlink(&other, &alias)?;
+    let mut files = vec![other, alias, data.join("mesh.db")];
+    for name in [
+        ".codex/sessions/other/log.jsonl",
+        ".cursor/acp-sessions/other/store.db",
+        ".claude/projects/other/log.jsonl",
+        ".gemini/antigravity-cli/conversations/other.pb",
+    ] {
+        let path = home.join(name);
+        fs::create_dir_all(path.parent().ok_or("测试文件必须有上级目录")?)?;
+        fs::write(&path, "其他线程")?;
+        files.push(path);
+    }
+    fs::write(cwd.join("probe.json"), serde_json::to_vec(&files)?)?;
+    for permission in [PermissionMode::Auto, PermissionMode::Ask] {
+        rpc(
+            pool,
+            "hub",
+            Command::SetSessionPermission {
+                session_id: b.to_string(),
+                permission,
+            },
+        )
+        .await?;
+        let probe = turn(pool, events, b, "验证文件边界").await?;
+        assert_eq!(joined_text(&probe), "自己的历史/工具工作区");
+    }
+    Ok(())
+}
+
+async fn check_cancel(
+    pool: &HubPool,
+    events: &mut broadcast::Receiver<HubEvent>,
+    a: &str,
+    b: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let msg = format!("独立进程组:{}", server.local_addr()?.port());
+    send_text(pool, "hub", a, &msg, false).await?;
+    let (mut first, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
+    send_text(pool, "hub", b, &msg, false).await?;
+    let (mut other, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
+    let interrupt = |id: &str| Command::InterruptSession {
+        session_id: id.to_string(),
+    };
+    rpc(pool, "hub", interrupt(a)).await?;
+    wait_for_event(events, EVENT_TIMEOUT, |env| is_turn_finished(env, a)).await?;
+    let mut buf = [0u8; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(3), first.read(&mut buf))
+            .await
+            .map_err(|_| "前台已停止，另起进程组的工具仍在运行")??,
+        0
+    );
+    other.write_all(b"B").await?;
+    timeout(EVENT_TIMEOUT, other.read_exact(&mut buf)).await??;
+    assert_eq!(buf, [b'B']);
+    rpc(pool, "hub", interrupt(b)).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), other.read(&mut buf)).await??,
+        0
+    );
+    assert_eq!(
+        joined_text(&turn(pool, events, a, "确认热进程").await?),
+        "确认热进程"
+    );
     Ok(())
 }

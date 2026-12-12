@@ -1036,10 +1036,12 @@ version = "0.5.30"
 dependencies = [
  "base64 0.22.1",
  "mesh-connector",
+ "mesh-execution",
  "mesh-protocol",
  "mesh-server",
  "mesh-transport",
  "mesh-wss-relay",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -1049,6 +1051,7 @@ name = "mesh-execution"
 version = "0.5.30"
 dependencies = [
  "mesh-protocol",
+ "nix",
  "tokio",
 ]
 

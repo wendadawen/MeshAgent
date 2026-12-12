@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 #[tokio::test]
 async fn bg_command_captures_output_and_triggers_wake_notice() -> Result<(), String> {
     let (tx, _rx) = broadcast::channel(16);
-    let mgr = BackgroundTaskManager::new(tx);
+    let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
     mgr.set_wake_callback(Arc::new(move |n| {
         let _ = wake_tx.send(n);
@@ -41,7 +41,7 @@ async fn bg_command_captures_output_and_triggers_wake_notice() -> Result<(), Str
 #[tokio::test]
 async fn bg_timer_fires_and_cancel_suppresses_wakeup() -> Result<(), String> {
     let (tx, _rx) = broadcast::channel(16);
-    let mgr = BackgroundTaskManager::new(tx);
+    let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
     mgr.set_wake_callback(Arc::new(move |n| {
         let _ = wake_tx.send(n);

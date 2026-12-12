@@ -51,6 +51,7 @@ pub(super) struct DesiredModel {
 
 pub(super) struct AcpState<A: AcpAdapter> {
     pub adapter: Arc<A>,
+    pub scope: mesh_execution::SessionScope,
     pub cwd: PathBuf,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
@@ -97,7 +98,11 @@ impl<A: AcpAdapter> AcpState<A> {
 
         let (bin, args) = self.adapter.launch_command()?;
         let cwd_text = utf8_path(&self.cwd)?;
-        let (channel, raw_rx) = NdjsonChannel::spawn(&bin, &args, &self.cwd, &[])?;
+        let saved_id = self.external_id.lock().await.clone();
+        let cmd = self
+            .scope
+            .agent(&bin, &self.cwd, self.adapter.kind(), saved_id.as_deref());
+        let (channel, raw_rx) = NdjsonChannel::session(cmd, &args, &self.cwd, &[])?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
         let rpc = Arc::new(rpc);
 
@@ -120,7 +125,6 @@ impl<A: AcpAdapter> AcpState<A> {
         }
 
         let mcp_json = map_mcp_servers(&self.mcp_servers);
-        let saved_id = self.external_id.lock().await.clone();
         let opened = open_or_load_session(&rpc, saved_id, &cwd_text, &mcp_json).await;
         let (session_id, session_res, reset_reason) = match opened {
             Ok(triple) => triple,
@@ -153,7 +157,7 @@ impl<A: AcpAdapter> AcpState<A> {
             return Err(err);
         }
         // session/load 可回放历史。先消费完回放帧，再允许同一原生 ID 开始新一轮。
-        rpc.flush_inbound().await;
+        rpc.flush_inbound().await?;
         {
             let mut guard = self.conn.lock().await;
             if self.stopped.load(Ordering::SeqCst) {
@@ -301,7 +305,16 @@ async fn open_or_load_session(
             )
             .await
         {
-            Ok(res) => return Ok((existing_id, res, None)),
+            Ok(res) => {
+                if let Some(actual) = res.get("sessionId")
+                    && actual.as_str() != Some(existing_id.as_str())
+                {
+                    return Err(ProviderError::Process(
+                        "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
+                    ));
+                }
+                return Ok((existing_id, res, None));
+            }
             Err(err) => {
                 warn!("ACP session/load 失败，回退新建会话: {err}");
                 reset_reason = Some(format!("ACP 续聊失败已重建会话: {err}"));

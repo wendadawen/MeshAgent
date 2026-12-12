@@ -1,7 +1,14 @@
 //! Agent 与 Hub 托管命令的进程边界。工作目录可以共享，历史读取范围不能从目录推断。
 
+#[cfg(target_os = "macos")]
+mod macos;
+mod tree;
+pub use tree::{Children, terminate};
+
+use mesh_protocol::ProviderKind;
 use std::io;
 use std::path::{Path, PathBuf};
+use tokio::process::Command;
 
 /// 由 Hub 根据已加载的会话创建，不接受工具参数提供的归属或路径。
 #[derive(Debug, Clone)]
@@ -26,6 +33,41 @@ impl SessionScope {
             data_dir: data_dir.to_owned(),
             session_id: session_id.to_owned(),
         })
+    }
+
+    /// 所有携带用户指令的进程都从此处创建；仅探测版本与模型的进程不属于会话。
+    pub fn agent(
+        &self,
+        bin: &Path,
+        cwd: &Path,
+        provider: ProviderKind,
+        external_id: Option<&str>,
+    ) -> io::Result<Command> {
+        self.command(bin, cwd, Some((provider, external_id)))
+    }
+
+    pub fn background(&self, bin: &Path, cwd: &Path) -> io::Result<Command> {
+        self.command(bin, cwd, None)
+    }
+
+    fn command(
+        &self,
+        bin: &Path,
+        cwd: &Path,
+        agent: Option<(ProviderKind, Option<&str>)>,
+    ) -> io::Result<Command> {
+        #[cfg(target_os = "macos")]
+        let mut cmd = macos::command(self, bin, cwd, agent)?;
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = {
+            // 非 macOS 的启动路径尚无同等级文件隔离，不能把独立进程组当作隔离验收。
+            let _ = agent;
+            Command::new(bin)
+        };
+        cmd.current_dir(cwd).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        Ok(cmd)
     }
 
     pub fn session_dir(&self) -> PathBuf {

@@ -36,7 +36,7 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
 
     let cwd = std::env::temp_dir();
     let args = vec!["app-server".to_string(), "--stdio".to_string()];
-    let Ok((ch, rx)) = NdjsonChannel::spawn(&bin, &args, &cwd, &[]) else {
+    let Ok((ch, rx)) = NdjsonChannel::probe(&bin, &args, &cwd, &[]) else {
         return ProviderQuotaSnapshot {
             logged_in: true,
             plan_label: None,

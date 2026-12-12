@@ -56,6 +56,7 @@ impl CodexSession {
             });
         let state = Arc::new(CodexState {
             bin,
+            scope: spec.scope,
             cwd: spec.cwd,
             mcp_servers: spec.mcp_servers,
             auto_compact_tokens,
@@ -164,7 +165,9 @@ impl DriverSession for CodexSession {
         let turn_id = self.state.active_turn_id.lock().await.clone();
         if let (Some(live), Some(turn_id)) = (conn, turn_id)
             && !live.rpc.is_closed()
-            && live
+        {
+            let children = live.rpc.turn_children().await;
+            if live
                 .rpc
                 .call(
                     "turn/interrupt",
@@ -173,8 +176,12 @@ impl DriverSession for CodexSession {
                 )
                 .await
                 .is_err()
-        {
-            self.state.finish_turn(false, true, None).await;
+            {
+                self.state.finish_turn(false, true, None).await;
+            }
+            if let Some(children) = children {
+                children.reap().await;
+            }
         }
         Ok(())
     }
@@ -276,6 +283,7 @@ impl DriverSession for CodexSession {
 
 async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), ProviderError> {
     let live = state.ensure_ready().await?;
+    live.rpc.begin_turn().await;
     if state.cancelled.load(Ordering::SeqCst) {
         return Err(ProviderError::Process("已打断".into()));
     }

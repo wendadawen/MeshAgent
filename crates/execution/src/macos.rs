@@ -1,0 +1,246 @@
+//! macOS：仅限制会话私有资料，不改变厂商对项目、网络或普通工具的授权。
+//! 使用独立参数传递路径，绝不将路径或用户输入插值到策略代码中。
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::path::{Path, PathBuf};
+
+use mesh_protocol::ProviderKind;
+use tokio::process::Command;
+
+use super::SessionScope;
+
+#[derive(Default)]
+struct Policy {
+    paths: Vec<PathBuf>,
+    rules: String,
+}
+
+impl Policy {
+    fn parameter(&mut self, path: &Path) -> String {
+        self.paths.push(path.to_owned());
+        format!("(subpath (param \"PATH{}\"))", self.paths.len())
+    }
+
+    fn protect(&mut self, root: &Path, exceptions: &[&Path]) {
+        let tree = self.parameter(root);
+        let filter = if exceptions.is_empty() {
+            tree
+        } else {
+            let mut filter = format!("(require-all {tree}");
+            for allowed in exceptions {
+                filter.push_str(&format!(" (require-not {})", self.parameter(allowed)));
+            }
+            format!("{filter})")
+        };
+        self.rules
+            .push_str(&format!("(deny file-read* file-write* {filter})\n"));
+    }
+
+    fn command(self, bin: &Path) -> Command {
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        for (i, path) in self.paths.into_iter().enumerate() {
+            let mut arg = OsString::from(format!("PATH{}=", i + 1));
+            arg.push(path);
+            cmd.arg("-D").arg(arg);
+        }
+        cmd.arg("-p")
+            .arg(format!("(version 1)\n(allow default)\n{}", self.rules))
+            .arg(bin);
+        cmd
+    }
+}
+
+/// 目录允许尚未创建；解析已存在的前缀以覆盖 /var 与 /private/var 等别名。
+fn physical(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(err);
+            };
+            Ok(physical(parent)?.join(name))
+        }
+        result => result,
+    }
+}
+
+fn private_dir(dir: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(dir)?.is_dir() =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// 旧版的 Cursor 会话仍通过原始 ID 续聊，仅允许该线程。新建线程的整个存储根归当前会话。
+fn cursor_profile(
+    home: &Path,
+    own: &Path,
+    external_id: Option<&str>,
+) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let original = home.join(".cursor");
+    let profile = own.join("cursor");
+    private_dir(&profile)?;
+    let sessions = profile.join("acp-sessions");
+    private_dir(&sessions)?;
+    // 只复用显式配置，不复制账号凭据，不把全局历史库挂进工作区。
+    for name in [
+        "cli-config.json",
+        "acp-config.json",
+        "mcp.json",
+        "hooks.json",
+        "rules",
+        "skills",
+        "agents",
+        "plugins",
+    ] {
+        let source = original.join(name);
+        let dest = profile.join(name);
+        if source.try_exists()?
+            && fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            symlink(source, dest)?;
+        }
+    }
+    let mut permitted = None;
+    if let Some(id) = external_id.filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) {
+        let legacy = physical(&original.join("acp-sessions"))?.join(id);
+        let target = sessions.join(id);
+        if fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir()) {
+            match fs::symlink_metadata(&target) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    symlink(&legacy, &target)?;
+                    permitted = Some(legacy);
+                }
+                Ok(meta) if meta.is_symlink() && fs::read_link(&target)? == legacy => {
+                    permitted = Some(legacy)
+                }
+                Err(e) => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok((profile, permitted))
+}
+
+pub(super) fn command(
+    scope: &SessionScope,
+    bin: &Path,
+    cwd: &Path,
+    agent: Option<(ProviderKind, Option<&str>)>,
+) -> io::Result<Command> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位 HOME"))?;
+    let home = PathBuf::from(home).canonicalize()?;
+    let data = scope.data_dir.canonicalize()?;
+    let sessions = data.join("sessions");
+    let own = sessions.join(&scope.session_id);
+    let cwd = cwd.canonicalize()?;
+    let mut policy = Policy::default();
+    let mut allow = vec![own.as_path()];
+    // 无项目子会话可共享父会话的工作目录，但不获得其上级的交接文件或其他会话目录。
+    if let Ok(relative) = cwd.strip_prefix(&sessions) {
+        let mut components = relative.iter();
+        if components.next().is_some()
+            && components
+                .next()
+                .is_some_and(|d| d == "workspace" || d == "worktree")
+        {
+            allow.push(&cwd);
+        }
+    }
+    if agent.is_some() {
+        private_dir(&sessions)?;
+        private_dir(&own)?;
+    }
+    policy.protect(&sessions, &allow);
+    for name in [
+        "mesh.db",
+        "mesh.db-shm",
+        "mesh.db-wal",
+        "mesh.db-journal",
+        "server.log",
+        "server.log.1",
+        "pairing.code",
+    ] {
+        policy.protect(&data.join(name), &[]);
+    }
+    for (dir, file) in [
+        ("bg-tokens", format!("{}.token", scope.session_id)),
+        ("runtime", format!("team-{}.token", scope.session_id)),
+    ] {
+        let root = data.join(dir);
+        policy.protect(&root, &[&root.join(file)]);
+    }
+    let default_data = physical(&home.join(".meshagent"))?;
+    if data != default_data && !data.starts_with(&default_data) {
+        policy.protect(&default_data, &[]);
+    }
+    let provider = agent.map(|a| a.0);
+    let (cursor, legacy) = if let Some((ProviderKind::Cursor, id)) = agent {
+        let (profile, legacy) = cursor_profile(&home, &own, id)?;
+        (Some(profile), legacy)
+    } else {
+        (None, None)
+    };
+    let allowed: Vec<_> = legacy.as_deref().into_iter().collect();
+    policy.protect(&physical(&home.join(".cursor/acp-sessions"))?, &allowed);
+    for path in [".cursor/chats", ".cursor/projects"] {
+        policy.protect(&physical(&home.join(path))?, &[]);
+    }
+    // 其余厂商仍需使用各自的原生续聊库，先关闭跨厂商及后台工具访问。
+    for (owner, paths) in [
+        (
+            ProviderKind::Codex,
+            &[
+                ".codex/sessions",
+                ".codex/archived_sessions",
+                ".codex/history.jsonl",
+                ".codex/session_index.jsonl",
+                ".codex/state_5.sqlite",
+                ".codex/state_5.sqlite-wal",
+                ".codex/log",
+            ][..],
+        ),
+        (
+            ProviderKind::Claude,
+            &[".claude/projects", ".claude/history.jsonl"][..],
+        ),
+        (
+            ProviderKind::Agy,
+            &[
+                ".gemini/antigravity/conversations",
+                ".gemini/antigravity/brain",
+                ".gemini/antigravity-cli/brain",
+                ".gemini/antigravity-cli/conversations",
+                ".gemini/antigravity-cli/history.jsonl",
+                ".gemini/antigravity-cli/conversation_summaries.db",
+                ".gemini/antigravity-cli/conversation_summaries.db-wal",
+                ".gemini/history",
+            ][..],
+        ),
+    ] {
+        if provider != Some(owner) {
+            for path in paths {
+                policy.protect(&physical(&home.join(path))?, &[]);
+            }
+        }
+    }
+    let mut cmd = policy.command(bin);
+    if let Some(dir) = cursor {
+        cmd.env("CURSOR_CONFIG_DIR", &dir)
+            .env("CURSOR_DATA_DIR", dir);
+    }
+    Ok(cmd)
+}

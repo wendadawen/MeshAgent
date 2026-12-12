@@ -45,6 +45,7 @@ pub(super) struct LiveCodex {
 
 pub(super) struct CodexState {
     pub bin: PathBuf,
+    pub scope: mesh_execution::SessionScope,
     pub cwd: PathBuf,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub auto_compact_tokens: Option<u64>,
@@ -81,7 +82,13 @@ impl CodexState {
 
         let (args, extra_env) = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens);
         let cwd_text = utf8_path(&self.cwd)?;
-        let (channel, raw_rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &extra_env)?;
+        let cmd = self.scope.agent(
+            &self.bin,
+            &self.cwd,
+            mesh_protocol::ProviderKind::Codex,
+            self.external_id.lock().await.as_deref(),
+        );
+        let (channel, raw_rx) = NdjsonChannel::session(cmd, &args, &self.cwd, &extra_env)?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
         let rpc = Arc::new(rpc);
 

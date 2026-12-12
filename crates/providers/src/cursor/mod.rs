@@ -167,7 +167,7 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
         return Vec::new();
     };
     let args = ["acp".to_owned()];
-    let Ok((channel, inbound)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
+    let Ok((channel, inbound)) = NdjsonChannel::probe(bin, &args, &cwd, &[]) else {
         return Vec::new();
     };
     let (rpc, rx) = JsonRpcClient::new(channel, inbound);
@@ -363,12 +363,10 @@ mod tests {
         assert!(!info.models.iter().any(|m| m.id.starts_with("claude-")));
         assert!(info.models.iter().any(|m| m.id == "grok-4.7"));
 
+        let data_dir = std::env::temp_dir().join(format!("mesh-smoke-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&data_dir).expect("创建隔离数据目录");
         let spec = SessionLaunchSpec {
-            scope: mesh_execution::SessionScope::new(
-                &std::env::temp_dir().join(format!("mesh-smoke-{}", uuid::Uuid::new_v4())),
-                "cursor",
-            )
-            .expect("测试范围"),
+            scope: mesh_execution::SessionScope::new(&data_dir, "cursor").expect("测试范围"),
             cwd: std::env::temp_dir(),
             model: "grok-4.7".into(),
             effort: Some("medium".into()),
@@ -385,6 +383,7 @@ mod tests {
             "warm_up with grok-4.7 medium/fast=false must fallback to whitelist and succeed",
         );
         sess.stop().await.expect("stop");
+        std::fs::remove_dir_all(data_dir).expect("清理冒烟测试目录");
         eprintln!("[smoke] Cursor grok-4.7 warm_up + whitelist fallback OK!");
     }
 }

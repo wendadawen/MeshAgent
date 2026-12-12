@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::workspace::bg_util::{
-    LogBuf, build_shell_command, clean_name, format_elapsed, short_task_id, terminate_child,
+    LogBuf, build_shell_command, clean_name, format_elapsed, short_task_id,
 };
 use crate::workspace::traits::WorkspaceError;
 
@@ -73,6 +73,7 @@ impl ManagedTask {
 
 /// Hub 托管后台命令与定时唤醒管理器。
 pub struct BackgroundTaskManager {
+    data_dir: PathBuf,
     tasks: Arc<Mutex<HashMap<String, Vec<Arc<ManagedTask>>>>>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
     on_wake: Arc<StdMutex<Option<BgWakeCallback>>>,
@@ -80,8 +81,9 @@ pub struct BackgroundTaskManager {
 }
 
 impl BackgroundTaskManager {
-    pub fn new(ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Arc<Self> {
+    pub fn new(ephemeral_tx: broadcast::Sender<EventEnvelope>, data_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
+            data_dir,
             tasks: Arc::new(Mutex::new(HashMap::new())),
             ephemeral_tx,
             on_wake: Arc::new(StdMutex::new(None)),
@@ -120,7 +122,10 @@ impl BackgroundTaskManager {
         }
         self.ensure_capacity(session_id).await?;
 
-        let mut proc_cmd = build_shell_command(&cmd_text, &cwd);
+        let scope = mesh_execution::SessionScope::new(&self.data_dir, session_id)
+            .map_err(|e| WorkspaceError::InvalidPath(e.to_string()))?;
+        let mut proc_cmd = build_shell_command(&scope, &cmd_text, &cwd)
+            .map_err(|e| WorkspaceError::Io(format!("建立后台任务隔离失败: {e}")))?;
         proc_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -169,12 +174,12 @@ impl BackgroundTaskManager {
             let status_res = tokio::select! {
                 res = child.wait() => Some(res),
                 _ = wait_cancelled(&mut cancel_rx) => {
-                    terminate_child(&mut child, pid).await;
+                    mesh_execution::terminate(&mut child).await;
                     None
                 }
                 _ = shutdown.notified() => {
                     task_run.stopped.store(true, Ordering::SeqCst);
-                    terminate_child(&mut child, pid).await;
+                    mesh_execution::terminate(&mut child).await;
                     None
                 }
             };

@@ -62,6 +62,7 @@ impl ClaudeSession {
         let parser_ext_id = external_id.clone();
         let state = Arc::new(ClaudeState {
             bin,
+            scope: spec.scope,
             cwd: spec.cwd,
             env,
             mcp_servers: spec.mcp_servers,
@@ -120,6 +121,7 @@ impl DriverSession for ClaudeSession {
                     return;
                 }
             };
+            channel.begin_turn().await;
             if state.cancelled.load(Ordering::SeqCst) {
                 state.finish_turn(false, true, None, None).await;
                 return;
@@ -180,7 +182,11 @@ impl DriverSession for ClaudeSession {
                 &Uuid::new_v4().to_string(),
                 json!({ "subtype": "interrupt" }),
             );
+            let children = ch.turn_children().await;
             let _ = ch.send(&frame).await;
+            if let Some(children) = children {
+                children.reap().await;
+            }
         }
         Ok(())
     }

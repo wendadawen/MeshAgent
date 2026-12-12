@@ -104,6 +104,15 @@ impl LiveState {
         (total_ms.saturating_sub(wait_ms), wait_ms)
     }
 
+    /// 轮次未确认时保留最早断点，下次由本会话的事件重建输入，不根据原生 ID 猜测。
+    pub(super) fn preserve_turn_input(&mut self) {
+        if let Some(seq) = self.turn_input_seq {
+            self.session
+                .handoff_after_seq
+                .get_or_insert(seq.saturating_sub(1));
+        }
+    }
+
     /// 统一收尾本轮状态：清空审批/提问与回合记账字段，按结果结清或回滚交接，并切换会话状态。
     pub(super) fn finish_turn_state(&mut self, ok: bool, interrupted: bool) -> FinishedTurn {
         self.turn_input_seq = None;

@@ -46,6 +46,7 @@ impl<A: AcpAdapter> AcpSession<A> {
         }
         let state = Arc::new(AcpState {
             adapter,
+            scope: spec.scope,
             cwd: spec.cwd,
             mcp_servers: spec.mcp_servers,
             events,
@@ -132,10 +133,14 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
         if let Some(live) = conn
             && !live.rpc.is_closed()
         {
+            let children = live.rpc.turn_children().await;
             let _ = live
                 .rpc
                 .notify("session/cancel", json!({ "sessionId": live.session_id }))
                 .await;
+            if let Some(children) = children {
+                children.reap().await;
+            }
         }
         Ok(())
     }
@@ -248,13 +253,13 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
             (false, false, Some(ErrorPayload::new(code, detail)), None)
         }
     };
+    state.turn_active.store(false, Ordering::SeqCst);
     let _ = state.events.send(DriverEvent::TurnFinished {
         ok,
         interrupted,
         error,
         usage,
     });
-    state.turn_active.store(false, Ordering::SeqCst);
 }
 
 async fn execute_turn<A: AcpAdapter>(
@@ -272,6 +277,7 @@ async fn execute_turn<A: AcpAdapter>(
         return Ok(("cancelled".into(), None));
     }
     state.sync_model(&live).await?;
+    live.rpc.begin_turn().await;
     if state.cancelled.load(Ordering::SeqCst) {
         return Ok(("cancelled".into(), None));
     }
@@ -293,7 +299,7 @@ async fn execute_turn<A: AcpAdapter>(
         )
         .await?;
     // 通过入站栅栏确保 session/prompt 回包前排队的尾帧 session/update 全部处理完毕，再判定本轮结果。
-    live.rpc.flush_inbound().await;
+    live.rpc.flush_inbound().await?;
     let reason = res
         .get("stopReason")
         .and_then(Value::as_str)

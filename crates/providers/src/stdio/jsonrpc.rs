@@ -93,11 +93,21 @@ impl JsonRpcClient {
     }
 
     /// 投递并等待入站同步栅栏，保证此前全部 `Notification` 已由 `pump_inbound` 消费完毕。
-    pub(crate) async fn flush_inbound(&self) {
+    pub(crate) async fn flush_inbound(&self) -> Result<(), ProviderError> {
         let (tx, rx) = oneshot::channel();
-        if self.inbound_tx.send(RpcInbound::Barrier(tx)).await.is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        let drained = tokio::time::timeout(Duration::from_secs(2), async {
+            self.inbound_tx.send(RpcInbound::Barrier(tx)).await.ok()?;
+            rx.await.ok()
+        })
+        .await;
+        if matches!(drained, Ok(Some(()))) {
+            return Ok(());
         }
+        // 不能确认历史已排空时绝不复用这条连接，否则迟到的回放帧可能混入新轮次。
+        self.shutdown().await;
+        Err(ProviderError::Process(
+            "无法确认入站消息已处理完毕，已关闭连接".into(),
+        ))
     }
 
     /// 发送 JSON-RPC 请求并等待匹配响应（可选超时）。
@@ -190,6 +200,14 @@ impl JsonRpcClient {
         (!self.is_closed()).then(|| self.channel.pid()).flatten()
     }
 
+    pub(crate) async fn begin_turn(&self) {
+        self.channel.begin_turn().await;
+    }
+
+    pub(crate) async fn turn_children(&self) -> Option<mesh_execution::Children> {
+        self.channel.turn_children().await
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.channel.shutdown().await;
@@ -263,6 +281,17 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+
+    #[tokio::test]
+    async fn lost_inbound_consumer_fails_closed() {
+        let (io, _peer) = tokio::io::duplex(512);
+        let (reader, writer) = tokio::io::split(io);
+        let (ch, rx) = NdjsonChannel::from_streams(writer, reader);
+        let (rpc, inbound) = JsonRpcClient::new(ch, rx);
+        drop(inbound);
+        assert!(rpc.flush_inbound().await.is_err());
+        assert!(rpc.is_closed());
+    }
 
     #[tokio::test]
     async fn handles_call_notification_and_reverse_request() {

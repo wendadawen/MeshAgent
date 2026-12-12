@@ -43,6 +43,7 @@ type ControlWaiter = (usize, oneshot::Sender<Result<Value, ProviderError>>);
 
 pub(super) struct ClaudeState {
     pub bin: PathBuf,
+    pub scope: mesh_execution::SessionScope,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
@@ -170,7 +171,13 @@ impl ClaudeState {
             mcp_path.as_deref(),
             self.auto_compact_tokens.as_deref(),
         );
-        let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
+        let cmd = self.scope.agent(
+            &self.bin,
+            &self.cwd,
+            mesh_protocol::ProviderKind::Claude,
+            resume_id,
+        );
+        let (channel, rx) = NdjsonChannel::session(cmd, &args, &self.cwd, &self.env)?;
         let channel = Arc::new(channel);
         let state_loop = Arc::clone(self);
         let ch_loop = Arc::clone(&channel);

@@ -154,7 +154,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     )
     .await?;
     let (ephemeral_tx, _) = tokio::sync::broadcast::channel(512);
-    let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone());
+    let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), config.data_dir.clone());
     let sessions_for_wake = Arc::clone(&sessions);
     bg_tasks.set_wake_callback(Arc::new(move |notice| {
         let s = Arc::clone(&sessions_for_wake);

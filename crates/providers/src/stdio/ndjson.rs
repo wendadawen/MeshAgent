@@ -13,7 +13,7 @@ use tokio::process::Child;
 use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
-use crate::process::{kill_and_wait, spawn_piped};
+use crate::process::spawn_piped;
 use crate::traits::ProviderError;
 
 const STDERR_CAP: usize = 8 * 1024;
@@ -33,6 +33,7 @@ pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
     child: Arc<Mutex<Option<Child>>>,
     pid: Option<u32>,
+    before_turn: Mutex<Option<mesh_execution::Children>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     closed: Arc<AtomicBool>,
 }
@@ -52,14 +53,34 @@ impl Drop for NdjsonChannel {
 }
 
 impl NdjsonChannel {
-    /// 拉起常驻子进程并建立双向 NDJSON 通道。
-    pub(crate) fn spawn(
+    /// 短命探测不接收用户输入，与会话启动路径分开。
+    pub(crate) fn probe(
         bin: &Path,
         args: &[String],
         cwd: &Path,
         extra_env: &[(String, String)],
     ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
-        let mut child = spawn_piped(bin, args, cwd, extra_env)?;
+        Self::spawn(tokio::process::Command::new(bin), args, cwd, extra_env)
+    }
+
+    /// 执行带有会话归属的命令，不能隐式回退到没有隔离的启动方式。
+    pub(crate) fn session(
+        program: std::io::Result<tokio::process::Command>,
+        args: &[String],
+        cwd: &Path,
+        extra_env: &[(String, String)],
+    ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
+        let cmd = program.map_err(|e| ProviderError::Process(format!("建立会话隔离失败: {e}")))?;
+        Self::spawn(cmd, args, cwd, extra_env)
+    }
+
+    fn spawn(
+        cmd: tokio::process::Command,
+        args: &[String],
+        cwd: &Path,
+        extra_env: &[(String, String)],
+    ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
+        let mut child = spawn_piped(cmd, args, cwd, extra_env)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -156,7 +177,7 @@ impl NdjsonChannel {
                 None
             };
             if let Some(mut exited) = exited {
-                kill_and_wait(&mut exited).await;
+                mesh_execution::terminate(&mut exited).await;
             }
         });
 
@@ -164,10 +185,21 @@ impl NdjsonChannel {
             writer: Mutex::new(Some(writer)),
             child: child_slot,
             pid,
+            before_turn: Mutex::new(None),
             stderr,
             closed,
         };
         (channel, rx)
+    }
+
+    pub(crate) async fn begin_turn(&self) {
+        let before = mesh_execution::Children::capture(self.pid()).await;
+        *self.before_turn.lock().await = before;
+    }
+
+    pub(crate) async fn turn_children(&self) -> Option<mesh_execution::Children> {
+        let before = self.before_turn.lock().await.take()?;
+        before.since().await
     }
 
     /// 发送一条 JSON 消息（单行序列化 + `\n` + flush，带写超时防卡死管道永久挂起）。
@@ -227,7 +259,7 @@ impl NdjsonChannel {
         self.closed.store(true, Ordering::SeqCst);
         let child = self.child.lock().await.take();
         if let Some(mut child) = child {
-            kill_and_wait(&mut child).await;
+            mesh_execution::terminate(&mut child).await;
         }
         if let Ok(mut guard) = tokio::time::timeout(WRITER_CLOSE_TIMEOUT, self.writer.lock()).await
         {
