@@ -1,5 +1,6 @@
-//! 单个托管后台任务状态机与会话任务桶。
+//! 单个托管后台任务状态机、会话任务桶与有界快照辅助。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -9,8 +10,15 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::workspace::bg_tasks::store::{MAX_PERSISTED_LOG_BYTES, PersistedTask};
-use crate::workspace::bg_util::{LogBuf, clean_name, short_task_id};
+use crate::workspace::bg_tasks::store::{
+    MAX_PERSISTED_LOG_BYTES, PersistedTask, SNAPSHOT_VERSION, SessionSnapshot,
+};
+use crate::workspace::bg_util::{LogBuf, clean_name, format_elapsed, short_task_id};
+use crate::workspace::traits::WorkspaceError;
+
+pub(super) const MAX_RUNNING_PER_SESSION: usize = 16;
+pub(super) const MAX_FINISHED_PER_SESSION: usize = 20;
+const WAKE_TAIL_CHARS: usize = 3_000;
 
 pub(super) struct TaskState {
     pub(super) status: BgTaskStatus,
@@ -165,6 +173,35 @@ impl ManagedTask {
             log_preview: guard.log.preview(),
         }
     }
+
+    pub(super) fn format_command_wake(
+        &self,
+        final_status: BgTaskStatus,
+        exit_code: Option<i32>,
+        finished_at: i64,
+    ) -> String {
+        let tail_log = self.tail_log(WAKE_TAIL_CHARS);
+        let dur = format_elapsed(finished_at.saturating_sub(self.started_at));
+        let state_text = if final_status == BgTaskStatus::Completed {
+            "成功"
+        } else {
+            "失败"
+        };
+        let code_text = exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "未知".into());
+        let mut msg = format!(
+            "[后台任务完成] 「{}」（task_id: {}），状态：{}（退出码 {}），耗时 {}。",
+            self.name, self.id, state_text, code_text, dur
+        );
+        let trimmed_tail = tail_log.trim();
+        if !trimmed_tail.is_empty() {
+            msg.push_str("\n最近输出：\n```\n");
+            msg.push_str(trimmed_tail);
+            msg.push_str("\n```");
+        }
+        msg
+    }
 }
 
 #[derive(Default)]
@@ -172,6 +209,86 @@ pub(super) struct SessionTasks {
     pub(super) items: Vec<Arc<ManagedTask>>,
     /// 按会话隔离的唤醒闸门：避免在全局任务表锁下执行外部回调，同时保证归档等待在途唤醒完成。
     pub(super) wake_gate: Arc<Mutex<()>>,
+}
+
+pub(super) fn check_capacity_locked(
+    tasks: &HashMap<String, SessionTasks>,
+    session_id: &str,
+) -> Result<(), WorkspaceError> {
+    let running = tasks
+        .get(session_id)
+        .map(|bucket| bucket.items.iter().filter(|t| t.is_running()).count())
+        .unwrap_or(0);
+    if running >= MAX_RUNNING_PER_SESSION {
+        return Err(WorkspaceError::InvalidPath(format!(
+            "单会话最多同时运行 {MAX_RUNNING_PER_SESSION} 个后台任务"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn build_updated_snapshot(
+    session_id: &str,
+    bucket: &SessionTasks,
+    target: &Arc<ManagedTask>,
+    status: BgTaskStatus,
+    exit_code: Option<i32>,
+    finished_at: i64,
+) -> SessionSnapshot {
+    let mut tasks: Vec<PersistedTask> = bucket
+        .items
+        .iter()
+        .map(|item| {
+            let mut rec = item.to_persisted();
+            if Arc::ptr_eq(item, target) {
+                rec.status = status;
+                rec.exit_code = exit_code;
+                rec.finished_at = Some(finished_at);
+            }
+            rec
+        })
+        .collect();
+    prune_persisted_tasks(&mut tasks);
+    SessionSnapshot {
+        version: SNAPSHOT_VERSION,
+        session_id: session_id.to_owned(),
+        tasks,
+    }
+}
+
+pub(super) fn prune_finished_locked(tasks: &mut HashMap<String, SessionTasks>, session_id: &str) {
+    let Some(bucket) = tasks.get_mut(session_id) else {
+        return;
+    };
+    let mut finished_count = 0usize;
+    let mut keep = Vec::with_capacity(bucket.items.len());
+    for task in bucket.items.iter().rev() {
+        let is_run = task.is_running();
+        if is_run || finished_count < MAX_FINISHED_PER_SESSION {
+            if !is_run {
+                finished_count += 1;
+            }
+            keep.push(Arc::clone(task));
+        }
+    }
+    keep.reverse();
+    bucket.items = keep;
+}
+
+pub(super) fn prune_persisted_tasks(tasks: &mut Vec<PersistedTask>) {
+    let mut finished_count = 0usize;
+    let mut keep = Vec::with_capacity(tasks.len());
+    for task in tasks.drain(..).rev() {
+        let is_run = task.status == BgTaskStatus::Running;
+        if is_run || finished_count < MAX_FINISHED_PER_SESSION {
+            if !is_run {
+                finished_count += 1;
+            }
+            keep.push(task);
+        }
+    }
+    keep.reverse();
+    *tasks = keep;
 }
 
 pub(super) fn spawn_log_pump<R: AsyncRead + Unpin + Send + 'static>(

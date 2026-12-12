@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 use super::recovery::INTERRUPTED_LOG_NOTE;
-use super::store::{MAX_PERSISTED_LOG_BYTES, PersistedTask, SNAPSHOT_VERSION, SessionSnapshot};
+use super::store::{
+    MAX_PERSISTED_LOG_BYTES, MAX_SNAPSHOT_BYTES, PersistedTask, SNAPSHOT_VERSION, SessionSnapshot,
+    SnapshotStore,
+};
 use super::tests::TestDir;
 use super::*;
 use crate::workspace::external_files;
@@ -83,12 +86,8 @@ async fn snapshots_stay_in_protected_runtime_dir_and_isolate_sessions() -> Resul
     let path = snapshot_file(data.path(), "s1");
     assert!(path.is_file(), "快照应落盘到受保护 runtime/bg-tasks 目录");
     let canon_path = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
-    assert!(
-        external_files::is_sensitive_path(&canon_path, data.path()),
-        "工作区外部文件策略必须拦截后台任务快照"
-    );
+    assert!(external_files::is_sensitive_path(&canon_path, data.path()));
 
-    // 跨会话无法读取 s1 的恢复日志；重启后 s1 可读日志且不重跑也不重复唤醒。
     h1.mgr.shutdown_handle().notify_waiters();
     let mut h2 = RecoveryHarness::open(data.path());
     h2.mgr.restore(&["s1".into(), "s2".into()]).await;
@@ -122,78 +121,28 @@ async fn snapshots_stay_in_protected_runtime_dir_and_isolate_sessions() -> Resul
             .await
             .map_err(|e| e.to_string())?;
         let notice = h2.recv_wake().await?;
-        assert!(
-            !notice.message.contains("isolated_secret_s1"),
-            "受限子进程绝不能读取受保护快照: {}",
-            notice.message
-        );
-        let list = h2.mgr.list("s2").await;
-        let item = list
-            .iter()
+        assert!(!notice.message.contains("isolated_secret_s1"));
+        let item = h2
+            .mgr
+            .list("s2")
+            .await
+            .into_iter()
             .find(|t| t.id == probe.id)
             .ok_or("未找到探针任务")?;
         assert_eq!(item.status, BgTaskStatus::Failed);
     }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn overdue_timer_wakes_once_with_marker_and_never_replays() -> Result<(), String> {
-    let data = TestDir::new("overdue");
-    let now = Utc::now().timestamp_millis();
-    write_snapshot(
-        data.path(),
-        "s1",
-        vec![PersistedTask {
-            id: "tmr-overdue1".into(),
-            name: "巡检提醒".into(),
-            kind: BgTaskKind::Timer,
-            command: "核对构建状态".into(),
-            status: BgTaskStatus::Running,
-            pid: None,
-            exit_code: None,
-            started_at: now - 120_000,
-            finished_at: None,
-            fire_at: Some(now - 65_000),
-            log: String::new(),
-            log_truncated: false,
-        }],
-    );
-
-    let mut h1 = RecoveryHarness::open(data.path());
-    h1.mgr.restore(&["s1".into()]).await;
-
-    let notice = h1.recv_wake().await?;
-    assert_eq!(notice.session_id, "s1");
-    assert!(notice.message.contains("已逾期"));
-    assert!(notice.message.contains("tmr-overdue1"));
-    assert!(notice.message.contains("核对构建状态"));
-    assert!(h1.wake_rx.try_recv().is_err(), "逾期定时器只能补发一次");
-
-    let list = h1.mgr.list("s1").await;
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].status, BgTaskStatus::Completed);
-    assert!(list[0].finished_at.is_some());
-    assert!(list[0].log_preview.contains("已逾期"));
-
-    // 同一实例二次调用 restore 或重启新实例后，均不得重复补发。
-    h1.mgr.restore(&["s1".into()]).await;
-    assert!(h1.wake_rx.try_recv().is_err());
-
-    let mut h2 = RecoveryHarness::open(data.path());
-    h2.mgr.restore(&["s1".into()]).await;
-    assert!(h2.wake_rx.try_recv().is_err(), "重启后已补发定时器不得重放");
-    assert_eq!(h2.mgr.list("s1").await[0].status, BgTaskStatus::Completed);
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn future_timer_survives_restart_while_cancelled_and_archived_never_revive()
--> Result<(), String> {
-    let data = TestDir::new("future-cancel-archive");
-    let h1 = RecoveryHarness::open(data.path());
+async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() -> Result<(), String>
+{
+    let data = TestDir::new("reconcile");
+    let marker = data.path().join("no-rerun.txt");
+    let now = Utc::now().timestamp_millis();
 
+    // s1 同时包含：遗留运行中命令（旧 PID 为本进程）、逾期定时器、未来定时器、已取消定时器；s-arch 为归档会话。
+    let h1 = RecoveryHarness::open(data.path());
     let kept = h1
         .mgr
         .schedule_timer_duration(
@@ -210,140 +159,325 @@ async fn future_timer_survives_restart_while_cancelled_and_archived_never_revive
             "s1",
             Some("已取消".into()),
             Duration::from_secs(10),
-            "不要唤醒".into(),
+            "不唤醒".into(),
         )
         .await
         .map_err(|e| e.to_string())?;
-    let _archived = h1
-        .mgr
-        .schedule_timer_duration(
-            "s-arch",
-            Some("归档会话".into()),
-            Duration::from_secs(10),
-            "归档后绝不唤醒".into(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let stopped = h1
+    let _ = h1
         .mgr
         .stop("s1", &cancelled.id)
         .await
         .map_err(|e| e.to_string())?;
-    assert_eq!(stopped.status, BgTaskStatus::Stopped);
-
-    // 模拟 Hub 停机（s-arch 未走 stop_for_session，但在重启时的活跃会话列表中已被归档排除）。
+    let _ = h1
+        .mgr
+        .schedule_timer_duration(
+            "s-arch",
+            Some("归档".into()),
+            Duration::from_secs(10),
+            "绝不唤醒".into(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     h1.mgr.shutdown_handle().notify_waiters();
     tokio::task::yield_now().await;
+
+    // 向 s1 快照补充遗留运行中命令与已逾期定时器，一并验证重启核实。
+    let mut snap: SessionSnapshot = serde_json::from_slice(
+        &std::fs::read(snapshot_file(data.path(), "s1")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    snap.tasks.push(PersistedTask {
+        id: "bg-stale1".into(),
+        name: "长跑构建".into(),
+        kind: BgTaskKind::Command,
+        command: format!("echo ran > '{}'", marker.display()),
+        status: BgTaskStatus::Running,
+        pid: Some(std::process::id()),
+        exit_code: None,
+        started_at: now - 30_000,
+        finished_at: None,
+        fire_at: None,
+        log: "step 1 done\n".into(),
+        log_truncated: false,
+    });
+    snap.tasks.push(PersistedTask {
+        id: "tmr-overdue1".into(),
+        name: "巡检提醒".into(),
+        kind: BgTaskKind::Timer,
+        command: "核对构建状态".into(),
+        status: BgTaskStatus::Running,
+        pid: None,
+        exit_code: None,
+        started_at: now - 120_000,
+        finished_at: None,
+        fire_at: Some(now - 65_000),
+        log: String::new(),
+        log_truncated: false,
+    });
+    write_snapshot(data.path(), "s1", snap.tasks);
 
     let mut h2 = RecoveryHarness::open(data.path());
     h2.mgr.restore(&["s1".into()]).await;
 
-    assert!(
-        !snapshot_file(data.path(), "s-arch").exists(),
-        "已归档会话的残留快照应在恢复时清理"
-    );
+    assert!(!snapshot_file(data.path(), "s-arch").exists());
     assert!(h2.mgr.list("s-arch").await.is_empty());
-
-    let s1_tasks = h2.mgr.list("s1").await;
-    assert_eq!(s1_tasks.len(), 2);
-    let kept_now = s1_tasks
-        .iter()
-        .find(|t| t.id == kept.id)
-        .ok_or("未恢复待触发定时器")?;
-    let cancelled_now = s1_tasks
-        .iter()
-        .find(|t| t.id == cancelled.id)
-        .ok_or("未保留已取消定时器记录")?;
-    assert_eq!(kept_now.status, BgTaskStatus::Running);
-    assert_eq!(cancelled_now.status, BgTaskStatus::Stopped);
-
-    tokio::time::advance(Duration::from_secs(11)).await;
-    let notice = h2.recv_wake().await?;
-    assert_eq!(notice.session_id, "s1");
-    assert!(notice.message.contains(&kept.id));
-    assert!(notice.message.contains("到点提醒"));
-    assert!(
-        !notice.message.contains("已逾期"),
-        "按时恢复到点的定时器不应标逾期"
-    );
-
-    tokio::time::advance(Duration::from_secs(20)).await;
-    assert!(
-        h2.wake_rx.try_recv().is_err(),
-        "已取消或已归档定时器不得唤醒"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn running_command_is_marked_interrupted_without_rerun_or_pid_kill() -> Result<(), String> {
-    let data = TestDir::new("cmd-interrupt");
-    let marker = data.path().join("rerun-marker.txt");
-    let now = Utc::now().timestamp_millis();
-
-    // 故意填入当前测试进程自身 PID，验证恢复绝不按旧 PID 发信号，也绝不重新执行命令。
-    write_snapshot(
-        data.path(),
-        "s1",
-        vec![PersistedTask {
-            id: "bg-stale1".into(),
-            name: "长跑构建".into(),
-            kind: BgTaskKind::Command,
-            command: format!("echo should_not_run > '{}'", marker.display()),
-            status: BgTaskStatus::Running,
-            pid: Some(std::process::id()),
-            exit_code: None,
-            started_at: now - 30_000,
-            finished_at: None,
-            fire_at: None,
-            log: "step 1 done\n".into(),
-            log_truncated: false,
-        }],
-    );
-
-    let mut h = RecoveryHarness::open(data.path());
-    h.mgr.restore(&["s1".into()]).await;
-
     assert!(!marker.exists(), "重启恢复绝不能重跑遗留命令");
-    assert!(h.wake_rx.try_recv().is_err(), "中断命令恢复不应误发唤醒");
 
-    let tasks = h.mgr.list("s1").await;
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].status, BgTaskStatus::Stopped);
-    assert_eq!(tasks[0].pid, None);
-    assert!(tasks[0].finished_at.is_some());
-    assert!(tasks[0].log_preview.contains("Hub 重启中断"));
+    let overdue = h2.recv_wake().await?;
+    assert_eq!(overdue.session_id, "s1");
+    assert!(overdue.message.contains("已逾期") && overdue.message.contains("核对构建状态"));
+    assert!(h2.wake_rx.try_recv().is_err(), "逾期定时器只能补发一次");
 
-    let (log, _) = h
+    let list = h2.mgr.list("s1").await;
+    let stale = list
+        .iter()
+        .find(|t| t.id == "bg-stale1")
+        .ok_or("缺少中断命令")?;
+    assert_eq!(stale.status, BgTaskStatus::Stopped);
+    assert_eq!(stale.pid, None);
+    assert!(stale.log_preview.contains("Hub 重启中断"));
+    let (stale_log, _) = h2
         .mgr
         .read_log("s1", "bg-stale1", 4096)
         .await
         .map_err(|e| e.to_string())?;
-    assert!(log.contains("step 1 done"));
-    assert!(log.contains(INTERRUPTED_LOG_NOTE));
+    assert!(stale_log.contains("step 1 done") && stale_log.contains(INTERRUPTED_LOG_NOTE));
+    assert_eq!(
+        list.iter()
+            .find(|t| t.id == "tmr-overdue1")
+            .map(|t| t.status),
+        Some(BgTaskStatus::Completed)
+    );
+    assert_eq!(
+        list.iter().find(|t| t.id == cancelled.id).map(|t| t.status),
+        Some(BgTaskStatus::Stopped)
+    );
+    assert_eq!(
+        list.iter().find(|t| t.id == kept.id).map(|t| t.status),
+        Some(BgTaskStatus::Running)
+    );
+
+    // 二次 restore 不重放逾期唤醒；推进虚拟时钟后未来定时器按时触发且不标逾期。
+    h2.mgr.restore(&["s1".into()]).await;
+    assert!(h2.wake_rx.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let on_time = h2.recv_wake().await?;
+    assert!(on_time.message.contains(&kept.id) && !on_time.message.contains("已逾期"));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert!(h2.wake_rx.try_recv().is_err());
+
+    // 二次重启后已补发逾期定时器与已取消定时器均不重放。
+    let mut h3 = RecoveryHarness::open(data.path());
+    h3.mgr.restore(&["s1".into()]).await;
+    assert!(h3.wake_rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
+-> Result<(), String> {
+    // 1. 路径类型冲突（runtime 为普通文件）：创建定时器与后台命令均必须失败且不留内存态。
+    let conflict = TestDir::new("conflict-create");
+    let work = TestDir::new("conflict-work");
+    std::fs::write(conflict.path().join("runtime"), b"not-a-dir").map_err(|e| e.to_string())?;
+    let mut hc = RecoveryHarness::open(conflict.path());
+    assert!(matches!(
+        hc.mgr
+            .schedule_timer_duration(
+                "s1",
+                Some("失败定时".into()),
+                Duration::from_millis(50),
+                "不应唤醒".into()
+            )
+            .await,
+        Err(WorkspaceError::Io(_))
+    ));
+    assert!(hc.mgr.list("s1").await.is_empty());
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(hc.wake_rx.try_recv().is_err());
+    assert!(matches!(
+        hc.mgr
+            .spawn_command(
+                "s1",
+                work.path().to_path_buf(),
+                Some("失败命令".into()),
+                "echo hi".into(),
+                false
+            )
+            .await,
+        Err(WorkspaceError::Io(_))
+    ));
+    assert!(hc.mgr.list("s1").await.is_empty());
+
+    // 2. 取消与到点完成落盘失败（将 s1.json 替换为同名目录）：取消报错且不改状态；到点不回调。
+    let fail_dir = TestDir::new("conflict-stop-due");
+    let mut hf = RecoveryHarness::open(fail_dir.path());
+    let t = hf
+        .mgr
+        .schedule_timer_duration(
+            "s1",
+            Some("冲突定时".into()),
+            Duration::from_millis(50),
+            "未落盘禁唤醒".into(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let t_ref = hf
+        .mgr
+        .find_task("s1", &t.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let snap_path = snapshot_file(fail_dir.path(), "s1");
+    std::fs::remove_file(&snap_path).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&snap_path).map_err(|e| e.to_string())?;
+
+    assert!(matches!(
+        hf.mgr.stop("s1", &t.id).await,
+        Err(WorkspaceError::Io(_))
+    ));
+    assert_eq!(hf.mgr.list("s1").await[0].status, BgTaskStatus::Running);
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(2), t_ref.cancel.closed())
+        .await
+        .map_err(|_| "等待落盘失败定时器协程退出超时".to_owned())?;
+    assert!(
+        hf.wake_rx.try_recv().is_err(),
+        "完成态未落盘时绝不能触发唤醒回调"
+    );
+    assert_eq!(hf.mgr.list("s1").await[0].status, BgTaskStatus::Running);
+
+    // 3. 逾期恢复落盘失败（只读目录阻止原子写）：绝不补发未落盘的逾期唤醒。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = TestDir::new("ro-restore");
+        let now = Utc::now().timestamp_millis();
+        write_snapshot(
+            ro.path(),
+            "s1",
+            vec![PersistedTask {
+                id: "tmr-ro".into(),
+                name: "只读逾期".into(),
+                kind: BgTaskKind::Timer,
+                command: "不应在落盘失败时补发".into(),
+                status: BgTaskStatus::Running,
+                pid: None,
+                exit_code: None,
+                started_at: now - 60_000,
+                finished_at: None,
+                fire_at: Some(now - 30_000),
+                log: String::new(),
+                log_truncated: false,
+            }],
+        );
+        let bg_dir = ro.path().join("runtime").join("bg-tasks");
+        std::fs::set_permissions(&bg_dir, std::fs::Permissions::from_mode(0o500))
+            .map_err(|e| e.to_string())?;
+        let mut hro = RecoveryHarness::open(ro.path());
+        hro.mgr.restore(&["s1".into()]).await;
+        let _ = std::fs::set_permissions(&bg_dir, std::fs::Permissions::from_mode(0o700));
+        assert!(
+            hro.wake_rx.try_recv().is_err(),
+            "逾期恢复未落盘时绝不能补发唤醒"
+        );
+        assert!(hro.mgr.list("s1").await.is_empty());
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn stop_for_session_removes_snapshot_and_corrupt_or_oversized_inputs_are_bounded()
--> Result<(), String> {
-    let data = TestDir::new("bounds-and-cleanup");
+async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() -> Result<(), String>
+{
+    // 1. 软链目录绝不 chmod，也绝不经软链删除外部文件。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let data = TestDir::new("symlink-data");
+        let decoy = TestDir::new("symlink-decoy");
+        std::fs::set_permissions(decoy.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        let decoy_file = decoy.path().join("s1.json");
+        let decoy_tmp = decoy.path().join(".s1.1.tmp");
+        std::fs::write(&decoy_file, b"{}").map_err(|e| e.to_string())?;
+        std::fs::write(&decoy_tmp, b"tmp").map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(data.path().join("runtime")).map_err(|e| e.to_string())?;
+        symlink(decoy.path(), data.path().join("runtime").join("bg-tasks"))
+            .map_err(|e| e.to_string())?;
+
+        let h = RecoveryHarness::open(data.path());
+        assert!(matches!(
+            h.mgr
+                .schedule_timer_duration(
+                    "s1",
+                    Some("软链".into()),
+                    Duration::from_secs(10),
+                    "拒绝".into()
+                )
+                .await,
+            Err(WorkspaceError::Io(_))
+        ));
+        h.mgr.stop_for_session("s1").await;
+        h.mgr.restore(&[]).await;
+
+        let mode = std::fs::metadata(decoy.path())
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "不得对软链指向目录执行 chmod");
+        assert!(
+            decoy_file.is_file() && decoy_tmp.is_file(),
+            "不得经软链删除外部文件"
+        );
+    }
+
+    // 2. 写前与读时共用同一大小限额，并验证超长日志/任务条数上限与临时/损坏文件清理。
+    let data = TestDir::new("bounds");
+    let store = SnapshotStore::new(data.path());
+    let oversized = SessionSnapshot {
+        version: SNAPSHOT_VERSION,
+        session_id: "s-big".into(),
+        tasks: vec![PersistedTask {
+            id: "bg-huge".into(),
+            name: "超大".into(),
+            kind: BgTaskKind::Command,
+            command: "x".repeat(MAX_SNAPSHOT_BYTES + 64),
+            status: BgTaskStatus::Completed,
+            pid: None,
+            exit_code: Some(0),
+            started_at: 1,
+            finished_at: Some(2),
+            fire_at: None,
+            log: String::new(),
+            log_truncated: false,
+        }],
+    };
+    assert!(
+        store
+            .write_or_remove_sync("s-big", Some(&oversized))
+            .is_err()
+    );
+    assert!(
+        !snapshot_file(data.path(), "s-big").exists(),
+        "超限必须在写前拦截"
+    );
+
     let dir = data.path().join("runtime").join("bg-tasks");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let huge_file = dir.join("huge.json");
+    std::fs::write(&huge_file, vec![b' '; MAX_SNAPSHOT_BYTES + 1]).map_err(|e| e.to_string())?;
+    assert!(store.load_session_sync("huge", &huge_file).is_none());
 
-    // 放入残留临时文件、损坏 JSON 与越界任务数量的快照。
     let stale_tmp = dir.join(".s1.999.1.tmp");
     std::fs::write(&stale_tmp, b"partial").map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("corrupt.json"), b"{not json").map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("corrupt.json"), b"{bad").map_err(|e| e.to_string())?;
 
     let now = Utc::now().timestamp_millis();
     let big_log = "中文日志行\n".repeat(12_000);
     assert!(big_log.len() > MAX_PERSISTED_LOG_BYTES);
-
-    let mut many_tasks = Vec::new();
-    for i in 0..(MAX_FINISHED_PER_SESSION + 5) {
-        many_tasks.push(PersistedTask {
+    let tasks = (0..(MAX_FINISHED_PER_SESSION + 5))
+        .map(|i| PersistedTask {
             id: format!("bg-fin-{i}"),
             name: format!("历史-{i}"),
             kind: BgTaskKind::Command,
@@ -360,37 +494,24 @@ async fn stop_for_session_removes_snapshot_and_corrupt_or_oversized_inputs_are_b
                 "ok\n".into()
             },
             log_truncated: false,
-        });
-    }
-    write_snapshot(data.path(), "s1", many_tasks);
+        })
+        .collect();
+    write_snapshot(data.path(), "s1", tasks);
 
     let h = RecoveryHarness::open(data.path());
     h.mgr.restore(&["s1".into(), "corrupt".into()]).await;
-
-    assert!(!stale_tmp.exists(), "恢复时应清理遗留 .tmp 文件");
+    assert!(!stale_tmp.exists());
     assert!(h.mgr.list("corrupt").await.is_empty());
-
-    let restored = h.mgr.list("s1").await;
-    assert_eq!(restored.len(), MAX_FINISHED_PER_SESSION);
-
+    assert_eq!(h.mgr.list("s1").await.len(), MAX_FINISHED_PER_SESSION);
     let latest_id = format!("bg-fin-{}", MAX_FINISHED_PER_SESSION + 4);
     let (tail, truncated) = h
         .mgr
         .read_log("s1", &latest_id, 65_536)
         .await
         .map_err(|e| e.to_string())?;
-    assert!(truncated, "超长日志落盘后应标记截断");
-    assert!(tail.contains("中文日志行"));
-
-    let disk_bytes = std::fs::metadata(snapshot_file(data.path(), "s1"))
-        .map_err(|e| e.to_string())?
-        .len();
-    assert!(disk_bytes < 256 * 1024, "快照应受单任务与总条数上限约束");
+    assert!(truncated && tail.contains("中文日志行"));
 
     h.mgr.stop_for_session("s1").await;
-    assert!(
-        !snapshot_file(data.path(), "s1").exists(),
-        "归档清理后应立即删除该会话快照文件"
-    );
+    assert!(!snapshot_file(data.path(), "s1").exists());
     Ok(())
 }

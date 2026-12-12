@@ -2,8 +2,8 @@
 //!
 //! 所有记录按会话隔离落盘于 `<data_dir>/runtime/bg-tasks/<session_id>.json`：
 //! - 复用 Hub 既有受保护 `runtime/` 目录（macOS 沙盒与工作区外部文件策略均禁止会话进程和工作区接口访问）；
-//! - 写入统一走同目录唯一临时文件原子替换，避免半写入或公共临时目录串扰；
-//! - 单任务日志与单会话快照均设严格字节上限，防止异常文件放大内存。
+//! - 每步先核实真实目录与普通文件（拒绝软链，绝不对软链执行 `chmod` 或删除）；
+//! - 写前与读时共用同一大小上限，通过同目录唯一临时文件原子替换，磁盘 I/O 卸载到 `spawn_blocking`。
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const SNAPSHOT_VERSION: u32 = 1;
 pub(super) const MAX_PERSISTED_LOG_BYTES: usize = 64 * 1024;
-const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -54,40 +54,117 @@ pub(super) fn is_valid_session_id(session_id: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub(super) struct SnapshotStore {
-    root: PathBuf,
+    data_dir: PathBuf,
 }
 
 impl SnapshotStore {
     pub(super) fn new(data_dir: &Path) -> Self {
         Self {
-            root: data_dir.join("runtime").join("bg-tasks"),
+            data_dir: data_dir.to_owned(),
         }
     }
 
-    pub(super) fn session_path(&self, session_id: &str) -> Option<PathBuf> {
-        is_valid_session_id(session_id).then(|| self.root.join(format!("{session_id}.json")))
+    fn runtime_dir(&self) -> PathBuf {
+        self.data_dir.join("runtime")
     }
 
-    /// 原子更新单个会话的快照；当会话已移除或任务列表为空时删除对应文件。
-    pub(super) fn write_or_remove(&self, session_id: &str, snapshot: Option<&SessionSnapshot>) {
-        let Some(target) = self.session_path(session_id) else {
-            tracing::warn!(session_id, "忽略非法会话编号的后台任务快照写入");
-            return;
-        };
+    fn root_dir(&self) -> PathBuf {
+        self.runtime_dir().join("bg-tasks")
+    }
+
+    pub(super) async fn write_or_remove(
+        &self,
+        session_id: String,
+        snapshot: Option<SessionSnapshot>,
+    ) -> io::Result<()> {
+        let store = self.clone();
+        run_blocking(move || store.write_or_remove_sync(&session_id, snapshot.as_ref())).await
+    }
+
+    pub(super) async fn list_session_files(&self) -> Vec<(String, PathBuf)> {
+        let store = self.clone();
+        run_blocking(move || Ok(store.list_session_files_sync()))
+            .await
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn load_session(
+        &self,
+        session_id: String,
+        path: PathBuf,
+    ) -> Option<SessionSnapshot> {
+        let store = self.clone();
+        run_blocking(move || Ok(store.load_session_sync(&session_id, &path)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub(super) async fn remove_session_file(&self, path: PathBuf) {
+        let store = self.clone();
+        let _ = run_blocking(move || {
+            store.remove_verified_file_sync(&path)?;
+            Ok(())
+        })
+        .await;
+    }
+
+    pub(super) fn write_or_remove_sync(
+        &self,
+        session_id: &str,
+        snapshot: Option<&SessionSnapshot>,
+    ) -> io::Result<()> {
+        if !is_valid_session_id(session_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("非法会话编号: {session_id}"),
+            ));
+        }
+        let target = self.root_dir().join(format!("{session_id}.json"));
         let Some(snapshot) = snapshot.filter(|s| !s.tasks.is_empty()) else {
-            if let Err(err) = remove_if_exists(&target) {
-                tracing::warn!(session_id, error = %err, "删除空后台任务快照失败");
-            }
-            return;
+            return self.remove_verified_file_sync(&target);
         };
-        if let Err(err) = self.write_atomic(&target, session_id, snapshot) {
-            tracing::warn!(session_id, error = %err, "保存后台任务快照失败");
+        let payload = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
+        if payload.len() > MAX_SNAPSHOT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "后台任务快照超出大小上限（{} > {} 字节）",
+                    payload.len(),
+                    MAX_SNAPSHOT_BYTES
+                ),
+            ));
         }
+        self.ensure_protected_dirs()?;
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "快照目标为符号链接或非普通文件",
+            ));
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .root_dir()
+            .join(format!(".{session_id}.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> io::Result<()> {
+            let mut file = open_private_new(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.flush()?;
+            replace_file(&tmp_path, &target)
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_res
     }
 
-    /// 枚举快照目录下的全部 `.json` 文件，并顺手清理异常退出遗留的 `.tmp` 文件。
-    pub(super) fn list_session_files(&self) -> Vec<(String, PathBuf)> {
-        let Ok(entries) = fs::read_dir(&self.root) else {
+    fn list_session_files_sync(&self) -> Vec<(String, PathBuf)> {
+        if !self.verify_existing_protected_dirs().unwrap_or(false) {
+            return Vec::new();
+        }
+        let Ok(entries) = fs::read_dir(self.root_dir()) else {
             return Vec::new();
         };
         let mut found = Vec::new();
@@ -114,23 +191,22 @@ impl SnapshotStore {
         found
     }
 
-    /// 读取并校验单个会话快照（防符号链接、超大文件与会话错配）。
-    pub(super) fn load_session(&self, session_id: &str, path: &Path) -> Option<SessionSnapshot> {
-        if !is_valid_session_id(session_id) {
+    pub(super) fn load_session_sync(
+        &self,
+        session_id: &str,
+        path: &Path,
+    ) -> Option<SessionSnapshot> {
+        if !is_valid_session_id(session_id)
+            || !self.verify_existing_protected_dirs().unwrap_or(false)
+        {
             return None;
         }
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(err) => {
-                tracing::warn!(session_id, error = %err, "读取后台任务快照元数据失败");
-                return None;
-            }
-        };
+        let meta = fs::symlink_metadata(path).ok()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
-            tracing::warn!(session_id, "跳过非普通文件的后台任务快照");
+            tracing::warn!(session_id, "跳过符号链接或非普通文件的后台任务快照");
             return None;
         }
-        if meta.len() > MAX_SNAPSHOT_BYTES {
+        if meta.len() > MAX_SNAPSHOT_BYTES as u64 {
             tracing::warn!(
                 session_id,
                 bytes = meta.len(),
@@ -138,13 +214,10 @@ impl SnapshotStore {
             );
             return None;
         }
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
-            Err(err) => {
-                tracing::warn!(session_id, error = %err, "读取后台任务快照失败");
-                return None;
-            }
-        };
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return None;
+        }
         let snapshot: SessionSnapshot = match serde_json::from_slice(&bytes) {
             Ok(s) => s,
             Err(err) => {
@@ -153,73 +226,120 @@ impl SnapshotStore {
             }
         };
         if snapshot.version != SNAPSHOT_VERSION || snapshot.session_id != session_id {
-            tracing::warn!(
-                session_id,
-                version = snapshot.version,
-                recorded = %snapshot.session_id,
-                "后台任务快照版本或归属不匹配，已忽略"
-            );
+            tracing::warn!(session_id, "后台任务快照版本或归属不匹配，已忽略");
             return None;
         }
         Some(snapshot)
     }
 
-    pub(super) fn remove_file(&self, path: &Path) {
-        if let Err(err) = remove_if_exists(path) {
-            tracing::warn!(path = %path.display(), error = %err, "清理失效后台任务快照失败");
-        }
+    fn ensure_protected_dirs(&self) -> io::Result<()> {
+        ensure_real_dir(&self.data_dir, false)?;
+        ensure_real_dir(&self.runtime_dir(), true)?;
+        ensure_real_dir(&self.root_dir(), true)?;
+        Ok(())
     }
 
-    fn write_atomic(
-        &self,
-        target: &Path,
-        session_id: &str,
-        snapshot: &SessionSnapshot,
-    ) -> io::Result<()> {
-        ensure_private_dir(&self.root)?;
-        let payload = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{session_id}.{}.{seq}.tmp", std::process::id());
-        let tmp_path = self.root.join(tmp_name);
-        let write_result = (|| -> io::Result<()> {
-            let mut file = open_private_new(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.flush()?;
-            replace_file(&tmp_path, target)
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+    /// 核实 `runtime/` 与 `runtime/bg-tasks/` 若已存在则均为真实目录（绝不穿越软链）。
+    fn verify_existing_protected_dirs(&self) -> io::Result<bool> {
+        for dir in [self.runtime_dir(), self.root_dir()] {
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("受保护目录异常（软链或非目录）: {}", dir.display()),
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            }
         }
-        write_result
+        Ok(true)
+    }
+
+    fn remove_verified_file_sync(&self, path: &Path) -> io::Result<()> {
+        if !self.verify_existing_protected_dirs()? {
+            return Ok(());
+        }
+        if path.parent() != Some(self.root_dir().as_path()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "快照路径越界"));
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => fs::remove_file(path),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "拒绝删除符号链接或非普通文件",
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 
-fn remove_if_exists(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+/// 仅对已核实非软链的真实目录建目录/收敛权限，新建时原子指定 `0o700`。
+fn ensure_real_dir(dir: &Path, private: bool) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+            if private {
+                restrict_verified_dir_mode(dir)?;
+            }
+            Ok(())
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("路径为符号链接或非目录: {}", dir.display()),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => create_dir_atomic(dir, private),
         Err(err) => Err(err),
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
-        restrict_dir_mode(parent);
+fn create_dir_atomic(dir: &Path, private: bool) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    fs::create_dir_all(dir)?;
-    restrict_dir_mode(dir);
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = private;
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("路径为符号链接或非目录: {}", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(unix)]
-fn restrict_dir_mode(dir: &Path) {
+fn restrict_verified_dir_mode(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "拒绝修改符号链接或非目录权限",
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn restrict_dir_mode(_dir: &Path) {}
+fn restrict_verified_dir_mode(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 #[cfg(unix)]
 fn open_private_new(path: &Path) -> io::Result<fs::File> {
@@ -246,4 +366,14 @@ fn replace_file(tmp: &Path, target: &Path) -> io::Result<()> {
         }
         Err(err) => Err(err),
     }
+}
+
+async fn run_blocking<T, F>(op: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|err| io::Error::other(format!("后台快照工作线程异常: {err}")))?
 }
