@@ -1,33 +1,21 @@
-//! 桌面端系统通知定位契约与点击转发状态机。
+//! 桌面端系统通知定位目标与点击转发状态。
 //!
-//! 锁定插件核实结论（`tauri-plugin-notification 2.8.1` + `notify-rust 4.19.0` + `mac-notification-sys 0.6.15`）：
-//! - `NotificationBuilder::extra` 会随 `NotificationData` 序列化后留在插件内存跟踪线程中；
-//! - 必须先调用 `Notification::on_action` 注册回调，`desktop.rs::show` 才会走 `show_tracked` 并在用户点击通知时
-//!   将 `NotificationResponse::Default` 映射为 `actionId = "tap"` 连同 `extra` 回传；
-//! - `notify-rust` 默认走 `NSUserNotificationCenter` 且依赖进程内等待线程，因此进程退出后的跨重启冷启动点击、
-//!   历史旧通知点击以及 `remove_active` 撤回均不受锁定插件支持；`mesh_take_pending_notification` 仅承接
-//!   当前进程启动或主窗口重建期间前端尚未就绪时的待消费点击。
+//! 锁定插件核实（`tauri-plugin-notification 2.8.1` + `notify-rust 4.19.0`）：
+//! `show_tracked` 为单条通知起独立线程等待一次 `wait_for_response`，不支持退出后冷启动/重启旧通知
+//! 与 `remove_active`；此处仅维护单个就绪位与单条 `pending`，实现启动/重建期与运行态互斥投递。
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::Runtime;
-use tauri_plugin_notification::{ActionPerformed, NotificationBuilder};
+use tauri_plugin_notification::ActionPerformed;
 
-/// 写入插件 `extra` 的导航目标键名（仅含定位 ID，不含消息正文、路径或凭据）。
+/// 写入插件 `extra` 的导航目标键名（仅含白名单定位 ID）。
 pub const EXTRA_TARGET_KEY: &str = "meshTarget";
-/// 写入插件 `extra` 的进程内点击去重序号键名（仅用于桌面壳内部去重，不转发给前端）。
-pub const EXTRA_CLICK_ID_KEY: &str = "meshClickId";
-/// 锁定插件在桌面端点击通知本体时上报的动作标识。
-pub const TAP_ACTION_ID: &str = "tap";
-
+const TAP_ACTION_ID: &str = "tap";
 const MAX_ID_LEN: usize = 256;
-const MAX_DEDUP_IDS: usize = 128;
 
-/// 通知定位类型（与 `docs/DESIGN.md` §6.4 冻结契约一致，小写序列化）。
+/// 通知定位类型（与 `docs/DESIGN.md` §6.4 一致，全小写序列化）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotifyTargetKind {
@@ -37,7 +25,7 @@ pub enum NotifyTargetKind {
     Question,
 }
 
-/// 通知点击定位载荷（camelCase，仅包含真实导航 ID，严禁携带消息正文、文件路径或凭据）。
+/// 通知点击导航载荷（camelCase，仅含真实导航 ID，不含正文/路径/凭据）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotifyTarget {
@@ -52,16 +40,21 @@ pub struct NotifyTarget {
 }
 
 impl NotifyTarget {
-    /// 清洗并校验导航 ID：必须存在合法 `hub_id`，可选 ID 若含控制字符、空白或超长则丢弃。
+    /// 清洗并校验导航 ID；`hub_id` 非法时返回 `None`，可选字段非法则丢弃。
     pub fn sanitize(self) -> Option<Self> {
-        let hub_id = sanitize_id(&self.hub_id)?;
         Some(Self {
-            hub_id,
-            session_id: sanitize_opt_id(self.session_id.as_deref()),
+            hub_id: sanitize_id(&self.hub_id)?,
+            session_id: self.session_id.as_deref().and_then(sanitize_id),
             kind: self.kind,
-            turn_id: sanitize_opt_id(self.turn_id.as_deref()),
-            request_id: sanitize_opt_id(self.request_id.as_deref()),
+            turn_id: self.turn_id.as_deref().and_then(sanitize_id),
+            request_id: self.request_id.as_deref().and_then(sanitize_id),
         })
+    }
+
+    /// 校验后编码为插件 `extra` 载荷；非法目标返回 `None` 以退化为普通通知。
+    pub fn into_extra_value(self) -> Option<Value> {
+        let clean = self.sanitize()?;
+        serde_json::to_value(&clean).ok()
     }
 }
 
@@ -78,169 +71,61 @@ fn sanitize_id(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn sanitize_opt_id(raw: Option<&str>) -> Option<String> {
-    raw.and_then(sanitize_id)
-}
-
-/// 从 `ActionPerformed` 解析出的点击结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedNotificationTap {
-    pub click_id: Option<u64>,
-    pub target: Option<NotifyTarget>,
-}
-
-/// 解析插件回调：仅接受点击通知本体（`"tap"`），且只从 `extra` 读取白名单导航目标与去重编号，
-/// 绝不读取或转发通知 `title`、`body` 或任何未声明字段。
-pub fn parse_action(action: &ActionPerformed) -> Option<ParsedNotificationTap> {
+/// 解析插件动作：仅处理 `"tap"`（返回 `Some(target)`，`target = None` 表示普通无目标通知）；
+/// 只读 `extra[EXTRA_TARGET_KEY]` 白名单字段，绝不透传通知标题、正文或其他键。
+pub fn parse_tap(action: &ActionPerformed) -> Option<Option<NotifyTarget>> {
     if action.action_id() != TAP_ACTION_ID {
         return None;
     }
-    let Some(extra) = action.notification().map(|n| n.extra()) else {
-        return Some(ParsedNotificationTap {
-            click_id: None,
-            target: None,
-        });
-    };
-    let click_id = extra.get(EXTRA_CLICK_ID_KEY).and_then(Value::as_u64);
-    let target = extra
-        .get(EXTRA_TARGET_KEY)
-        .and_then(|value| serde_json::from_value::<NotifyTarget>(value.clone()).ok())
+    let target = action
+        .notification()
+        .and_then(|n| n.extra().get(EXTRA_TARGET_KEY))
+        .and_then(|v| serde_json::from_value::<NotifyTarget>(v.clone()).ok())
         .and_then(NotifyTarget::sanitize);
-    Some(ParsedNotificationTap { click_id, target })
+    Some(target)
 }
 
-/// 编码合法导航目标与进程内去重编号；普通无目标通知或无效目标返回 `None`，调用方照常展示普通通知。
-pub fn encode_target_extra(
-    relay: &NotificationClickRelay,
-    target: Option<NotifyTarget>,
-) -> Option<(Value, u64)> {
-    let raw = target?;
-    let Some(clean) = raw.sanitize() else {
-        tracing::warn!("忽略无效通知定位目标，降级发送普通通知");
-        return None;
-    };
-    match serde_json::to_value(&clean) {
-        Ok(value) => Some((value, relay.allocate_click_id())),
-        Err(err) => {
-            tracing::warn!("序列化通知定位目标失败，降级发送普通通知: {err}");
+/// 通知点击分发槽：单个 `ready` 就绪位与单条 `pending` 目标，保证启动/重建期与运行态互斥。
+#[derive(Default)]
+pub struct NotificationRelay {
+    state: Mutex<(bool, Option<NotifyTarget>)>,
+}
+
+impl NotificationRelay {
+    fn lock(&self) -> MutexGuard<'_, (bool, Option<NotifyTarget>)> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 主窗销毁时复位就绪位，使重建前到达的点击进入 `pending`。
+    pub fn mark_not_ready(&self) {
+        self.lock().0 = false;
+    }
+
+    /// 前端显式取走暂存目标并标记就绪；二次调用返回 `None`。
+    pub fn take_pending(&self) -> Option<NotifyTarget> {
+        let mut guard = self.lock();
+        guard.0 = true;
+        guard.1.take()
+    }
+
+    /// 路由一次已校验点击：就绪且主窗存活时清空残留并直接返回供 `emit`，否则暂存单条 `pending`。
+    pub fn route(&self, target: NotifyTarget, window_existed: bool) -> Option<NotifyTarget> {
+        let mut guard = self.lock();
+        if !window_existed {
+            guard.0 = false;
+        }
+        if guard.0 {
+            guard.1 = None;
+            Some(target)
+        } else {
+            guard.1 = Some(target);
             None
         }
     }
-}
 
-/// 将合法的导航目标与进程内去重编号写入 `NotificationBuilder::extra`；
-/// 普通无目标通知或目标非法时保持原 builder 不变，绝不吞掉通知展示。
-pub fn attach_target_extra<R: Runtime>(
-    builder: NotificationBuilder<R>,
-    relay: &NotificationClickRelay,
-    target: Option<NotifyTarget>,
-) -> NotificationBuilder<R> {
-    let Some((value, click_id)) = encode_target_extra(relay, target) else {
-        return builder;
-    };
-    builder
-        .extra(EXTRA_TARGET_KEY, value)
-        .extra(EXTRA_CLICK_ID_KEY, click_id)
-}
-
-/// 通知点击分发决策。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClickDispatch {
-    /// 前端已就绪且主窗口存活：直接通过 `mesh://bridge-event` 推送 `notification_clicked`。
-    Emit(NotifyTarget),
-    /// 前端尚未就绪（启动期或窗口重建期）：仅写入单条 `pending`，等待显式 take。
-    StoredPending,
-    /// 同一通知点击已处理过，或目标无效：忽略，防止重复导航。
-    Duplicate,
-}
-
-#[derive(Default)]
-struct RelayState {
-    frontend_ready: bool,
-    pending: Option<NotifyTarget>,
-    handled_click_ids: VecDeque<u64>,
-}
-
-/// 桌面端通知点击转发与冷启动/运行态去重状态机。
-///
-/// 规则：
-/// - 启动或主窗口销毁重建前（`frontend_ready == false`）：点击只暂存单条最新目标到 `pending`，不同时 `emit`；
-/// - 前端调用 `mesh_take_pending_notification`：原子取走并清空 `pending`，同时标记 `frontend_ready = true`；
-/// - 运行态（`frontend_ready == true` 且主窗口存活）：点击直接 `emit`，不写 `pending`，避免运行态与 take 重复；
-/// - 相同 `click_id` 跨冷启动与运行态均只处理一次。
-#[derive(Default)]
-pub struct NotificationClickRelay {
-    next_click_id: AtomicU64,
-    inner: Mutex<RelayState>,
-}
-
-impl NotificationClickRelay {
-    /// 分配进程内单调递增的通知点击去重编号（从 1 开始）。
-    pub fn allocate_click_id(&self) -> u64 {
-        self.next_click_id.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// 主窗口销毁或需要重建时复位就绪态，使新窗口加载前的点击进入 `pending`。
-    pub fn mark_not_ready(&self) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.frontend_ready = false;
-    }
-
-    /// 前端显式取走待消费的冷启动/窗口重建点击目标，并切换为运行态。
-    pub fn take_pending(&self) -> Option<NotifyTarget> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.frontend_ready = true;
-        guard.pending.take()
-    }
-
-    /// 处理一次带导航目标的通知点击，返回应立即 `emit`、已暂存 `pending` 还是去重忽略。
-    pub fn on_click(
-        &self,
-        click_id: Option<u64>,
-        target: NotifyTarget,
-        window_existed: bool,
-    ) -> ClickDispatch {
-        let Some(clean) = target.sanitize() else {
-            return ClickDispatch::Duplicate;
-        };
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(id) = click_id {
-            if guard.handled_click_ids.contains(&id) {
-                return ClickDispatch::Duplicate;
-            }
-            if guard.handled_click_ids.len() >= MAX_DEDUP_IDS {
-                guard.handled_click_ids.pop_front();
-            }
-            guard.handled_click_ids.push_back(id);
-        }
-        if !window_existed {
-            guard.frontend_ready = false;
-        }
-        if guard.frontend_ready {
-            ClickDispatch::Emit(clean)
-        } else {
-            guard.pending = Some(clean);
-            ClickDispatch::StoredPending
-        }
-    }
-
-    /// 运行态 `emit` 失败时回退到 `pending` 并复位就绪态，防止窗口异常瞬间丢点击。
-    pub fn restore_pending_if_emit_failed(&self, target: NotifyTarget) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.frontend_ready = false;
-        guard.pending = Some(target);
+    /// 单次 `emit` 失败时暂存目标供重挂载取走，同时保持 `ready`，不阻断后续点击直接送达。
+    pub fn stash_failed_emit(&self, target: NotifyTarget) {
+        self.lock().1 = Some(target);
     }
 }
 
@@ -250,210 +135,107 @@ mod tests {
 
     use super::*;
 
-    fn sample_target(kind: NotifyTargetKind, hub: &str, session: Option<&str>) -> NotifyTarget {
+    fn target(kind: NotifyTargetKind, hub: &str, session: Option<&str>) -> NotifyTarget {
         NotifyTarget {
-            hub_id: hub.to_owned(),
+            hub_id: hub.into(),
             session_id: session.map(str::to_owned),
             kind,
-            turn_id: Some("turn-1".to_owned()),
+            turn_id: Some("turn-1".into()),
             request_id: None,
         }
     }
 
     #[test]
-    fn target_serializes_as_camel_case_with_lowercase_kind_and_omits_empty_optionals()
+    fn target_extra_and_tap_parsing_keep_only_whitelisted_ids()
     -> Result<(), Box<dyn std::error::Error>> {
-        let target = NotifyTarget {
-            hub_id: "hub-1".to_owned(),
-            session_id: Some("sess-2".to_owned()),
+        let approval = NotifyTarget {
+            hub_id: "hub-1".into(),
+            session_id: Some("sess-2".into()),
             kind: NotifyTargetKind::Approval,
             turn_id: None,
-            request_id: Some("req-9".to_owned()),
+            request_id: Some("req-9".into()),
         };
-        let value = serde_json::to_value(&target)?;
         assert_eq!(
-            value,
-            json!({
-                "hubId": "hub-1",
-                "sessionId": "sess-2",
-                "kind": "approval",
-                "requestId": "req-9",
-            })
+            approval.into_extra_value(),
+            Some(
+                json!({ "hubId": "hub-1", "sessionId": "sess-2", "kind": "approval", "requestId": "req-9" })
+            )
         );
-        for (kind, expected) in [
+        for (k, s) in [
             (NotifyTargetKind::Done, "done"),
             (NotifyTargetKind::Failed, "failed"),
             (NotifyTargetKind::Approval, "approval"),
             (NotifyTargetKind::Question, "question"),
         ] {
-            assert_eq!(serde_json::to_value(kind)?, json!(expected));
+            assert_eq!(serde_json::to_value(k)?, json!(s));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn parse_action_extracts_only_whitelisted_ids_and_preserves_plain_tap()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let performed: ActionPerformed = serde_json::from_value(json!({
-            "actionId": "tap",
-            "notification": {
-                "id": 7,
-                "title": "敏感标题不应透传",
-                "body": "secret=token-123 /etc/passwd",
-                "extra": {
-                    "meshClickId": 42,
-                    "meshTarget": {
-                        "hubId": " hub-1 ",
-                        "sessionId": "sess-1",
-                        "kind": "question",
-                        "requestId": "req-3",
-                        "turnId": "bad id with space",
-                        "body": "不应被保留的正文",
-                        "token": "不应被保留的凭据"
-                    },
-                    "secret": "drop-me"
-                }
-            }
-        }))?;
-
-        let parsed = parse_action(&performed);
         assert_eq!(
-            parsed,
-            Some(ParsedNotificationTap {
-                click_id: Some(42),
-                target: Some(NotifyTarget {
-                    hub_id: "hub-1".to_owned(),
-                    session_id: Some("sess-1".to_owned()),
-                    kind: NotifyTargetKind::Question,
-                    turn_id: None,
-                    request_id: Some("req-3".to_owned()),
-                }),
-            })
-        );
-
-        // 普通无目标通知点击不能被吞掉：仍返回 tap（target = None），供上层激活窗口。
-        let plain: ActionPerformed = serde_json::from_value(json!({
-            "actionId": "tap",
-            "notification": { "id": 8, "title": "普通提示", "body": "无目标" }
-        }))?;
-        assert_eq!(
-            parse_action(&plain),
-            Some(ParsedNotificationTap {
-                click_id: None,
-                target: None,
-            })
-        );
-
-        // 非点击动作（如 dismiss）不触发导航或窗口激活。
-        let dismissed: ActionPerformed = serde_json::from_value(json!({
-            "actionId": "dismiss",
-            "notification": { "id": 9 }
-        }))?;
-        assert_eq!(parse_action(&dismissed), None);
-        Ok(())
-    }
-
-    #[test]
-    fn relay_deduplicates_cold_start_and_runtime_without_double_delivery() {
-        let relay = NotificationClickRelay::default();
-        let t1 = sample_target(NotifyTargetKind::Done, "hub-a", Some("sess-1"));
-        let t2 = sample_target(NotifyTargetKind::Failed, "hub-a", Some("sess-2"));
-        let t3 = sample_target(NotifyTargetKind::Approval, "hub-b", Some("sess-3"));
-
-        // 冷启动未就绪：暂存单条最新目标，不提前 emit；相同 click_id 重复回调去重。
-        assert_eq!(
-            relay.on_click(Some(1), t1.clone(), true),
-            ClickDispatch::StoredPending
-        );
-        assert_eq!(relay.on_click(Some(1), t1, true), ClickDispatch::Duplicate);
-        assert_eq!(
-            relay.on_click(Some(2), t2.clone(), true),
-            ClickDispatch::StoredPending
-        );
-
-        // 显式 take 只消费一次，且不会因之前的点击再次返回。
-        assert_eq!(relay.take_pending(), Some(t2.clone()));
-        assert_eq!(relay.take_pending(), None);
-
-        // 已经消费过的冷启动 click_id 在运行态再次到达也会被去重拦截。
-        assert_eq!(relay.on_click(Some(2), t2, true), ClickDispatch::Duplicate);
-
-        // 运行态：直接 Emit，且不写入 pending，后续 take_pending 返回 None。
-        assert_eq!(
-            relay.on_click(Some(3), t3.clone(), true),
-            ClickDispatch::Emit(t3.clone())
-        );
-        assert_eq!(relay.on_click(Some(3), t3, true), ClickDispatch::Duplicate);
-        assert_eq!(relay.take_pending(), None);
-    }
-
-    #[test]
-    fn relay_falls_back_to_pending_on_window_rebuild_or_emit_failure() {
-        let relay = NotificationClickRelay::default();
-        assert_eq!(relay.take_pending(), None);
-
-        // 主窗口被重建（window_existed = false）时退回 pending，等新 WebView 显式 take。
-        let rebuilt = sample_target(NotifyTargetKind::Done, "hub-r", Some("sess-r"));
-        assert_eq!(
-            relay.on_click(Some(10), rebuilt.clone(), false),
-            ClickDispatch::StoredPending
-        );
-        assert_eq!(relay.take_pending(), Some(rebuilt));
-
-        // emit 失败时回退到 pending，并避免丢目标。
-        let failed_emit = sample_target(NotifyTargetKind::Question, "hub-q", Some("sess-q"));
-        assert_eq!(
-            relay.on_click(Some(11), failed_emit.clone(), true),
-            ClickDispatch::Emit(failed_emit.clone())
-        );
-        relay.restore_pending_if_emit_failed(failed_emit.clone());
-        assert_eq!(relay.take_pending(), Some(failed_emit));
-        assert_eq!(relay.take_pending(), None);
-    }
-
-    #[test]
-    fn encode_target_extra_drops_invalid_targets_and_roundtrips_via_action_performed()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let relay = NotificationClickRelay::default();
-        assert_eq!(encode_target_extra(&relay, None), None);
-        assert_eq!(
-            encode_target_extra(
-                &relay,
-                Some(NotifyTarget {
-                    hub_id: "   ".to_owned(),
-                    session_id: Some("sess-1".to_owned()),
-                    kind: NotifyTargetKind::Done,
-                    turn_id: None,
-                    request_id: None,
-                })
-            ),
+            target(NotifyTargetKind::Done, "   ", None).into_extra_value(),
             None
         );
 
-        let target = sample_target(NotifyTargetKind::Done, "hub-1", Some("sess-1"));
-        let Some((value, click_id)) = encode_target_extra(&relay, Some(target.clone())) else {
-            return Err("有效导航目标应编码为 extra 载荷".into());
-        };
-        assert_eq!(click_id, 1);
-        let performed: ActionPerformed = serde_json::from_value(json!({
+        let tap: ActionPerformed = serde_json::from_value(json!({
             "actionId": "tap",
             "notification": {
-                "id": 1,
-                "title": "任务完成",
-                "body": "正文不应出现在导航目标里",
+                "id": 7, "title": "敏感标题", "body": "secret=token-123",
                 "extra": {
-                    EXTRA_TARGET_KEY: value,
-                    EXTRA_CLICK_ID_KEY: click_id,
+                    EXTRA_TARGET_KEY: {
+                        "hubId": " hub-1 ", "sessionId": "sess-1", "kind": "question",
+                        "requestId": "req-3", "turnId": "bad id", "body": "drop", "token": "drop"
+                    },
+                    "secret": "drop"
                 }
             }
         }))?;
         assert_eq!(
-            parse_action(&performed),
-            Some(ParsedNotificationTap {
-                click_id: Some(1),
-                target: Some(target),
-            })
+            parse_tap(&tap),
+            Some(Some(NotifyTarget {
+                hub_id: "hub-1".into(),
+                session_id: Some("sess-1".into()),
+                kind: NotifyTargetKind::Question,
+                turn_id: None,
+                request_id: Some("req-3".into()),
+            }))
         );
+        let plain: ActionPerformed = serde_json::from_value(
+            json!({ "actionId": "tap", "notification": { "id": 8, "title": "普通", "body": "无目标" } }),
+        )?;
+        assert_eq!(parse_tap(&plain), Some(None));
+        let dismiss: ActionPerformed =
+            serde_json::from_value(json!({ "actionId": "dismiss", "notification": { "id": 9 } }))?;
+        assert_eq!(parse_tap(&dismiss), None);
         Ok(())
+    }
+
+    #[test]
+    fn relay_separates_pending_and_emit_and_recovers_after_emit_failure() {
+        let relay = NotificationRelay::default();
+        let (t1, t2, t3, t4) = (
+            target(NotifyTargetKind::Done, "hub-a", Some("s1")),
+            target(NotifyTargetKind::Failed, "hub-a", Some("s2")),
+            target(NotifyTargetKind::Approval, "hub-b", Some("s3")),
+            target(NotifyTargetKind::Question, "hub-c", Some("s4")),
+        );
+
+        assert_eq!(relay.route(t1, true), None);
+        assert_eq!(relay.route(t2.clone(), true), None);
+        assert_eq!(relay.take_pending(), Some(t2));
+        assert_eq!(relay.take_pending(), None);
+
+        assert_eq!(relay.route(t3.clone(), true), Some(t3.clone()));
+        assert_eq!(relay.take_pending(), None);
+
+        // 单次 emit 失败仅暂存，不锁死 ready；后续点击直接送达并清空旧残留。
+        relay.stash_failed_emit(t3);
+        assert_eq!(relay.route(t4.clone(), true), Some(t4));
+        assert_eq!(relay.take_pending(), None);
+
+        let rebuilt = target(NotifyTargetKind::Done, "hub-r", Some("sr"));
+        assert_eq!(relay.route(rebuilt.clone(), false), None);
+        assert_eq!(relay.take_pending(), Some(rebuilt));
+        relay.mark_not_ready();
+        let after = target(NotifyTargetKind::Failed, "hub-d", None);
+        assert_eq!(relay.route(after.clone(), true), None);
+        assert_eq!(relay.take_pending(), Some(after));
     }
 }

@@ -27,7 +27,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::commands::{DesktopState, HubConnectionStateDto};
 use crate::local_hub::LocalHub;
-use crate::notify::{ClickDispatch, NotificationClickRelay, NotifyTarget, parse_action};
+use crate::notify::{NotificationRelay, NotifyTarget, parse_tap};
 use crate::updater::UpdaterState;
 
 pub(crate) const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
@@ -113,7 +113,7 @@ pub fn run() {
             let hubs = Arc::new(FileHubStore::new(
                 app.path().app_data_dir()?.join("hubs.json"),
             ));
-            let notify = Arc::new(NotificationClickRelay::default());
+            let notify = Arc::new(NotificationRelay::default());
             app.manage(DesktopState {
                 pool: Arc::clone(&pool),
                 hubs: Arc::clone(&hubs),
@@ -187,23 +187,21 @@ pub fn run() {
 
 const MAIN_WINDOW: &str = "main";
 
-/// 注册系统通知点击监听：激活主窗口，并仅对带有效定位 ID 的点击执行去重与 `notification_clicked` 转发。
-/// 必须在发送通知前注册，锁定插件 `tauri-plugin-notification 2.8.1` 才会启用点击跟踪。
-fn register_notification_action_handler(app: &AppHandle, relay: Arc<NotificationClickRelay>) {
+/// 注册系统通知点击监听：唤起主窗，并按就绪态转发 `notification_clicked` 或暂存单条待取目标。
+fn register_notification_action_handler(app: &AppHandle, relay: Arc<NotificationRelay>) {
     let handle = app.clone();
     if let Err(err) = app.notification().on_action(move |action| {
-        let Some(tap) = parse_action(action) else {
+        let Some(target) = parse_tap(action) else {
             return;
         };
         let ui_handle = handle.clone();
         let ui_relay = Arc::clone(&relay);
         if let Err(err) = handle.run_on_main_thread(move || {
             let window_existed = reveal_main_window(&ui_handle);
-            let Some(target) = tap.target else {
+            let Some(target) = target else {
                 return;
             };
-            if let ClickDispatch::Emit(target) =
-                ui_relay.on_click(tap.click_id, target, window_existed)
+            if let Some(target) = ui_relay.route(target, window_existed)
                 && let Err(err) = ui_handle.emit(
                     BRIDGE_EVENT_NAME,
                     BridgeEventDto::NotificationClicked {
@@ -211,8 +209,8 @@ fn register_notification_action_handler(app: &AppHandle, relay: Arc<Notification
                     },
                 )
             {
-                tracing::warn!("转发通知点击事件失败，回退至待消费队列: {err}");
-                ui_relay.restore_pending_if_emit_failed(target);
+                tracing::warn!("转发通知点击事件失败，暂存待取: {err}");
+                ui_relay.stash_failed_emit(target);
             }
         }) {
             tracing::warn!("调度通知点击主线程处理失败: {err}");
@@ -319,33 +317,23 @@ fn reveal_main_window(handle: &AppHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
     use crate::notify::NotifyTargetKind;
 
     #[test]
-    fn notification_clicked_bridge_event_matches_frozen_schema()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let event = BridgeEventDto::NotificationClicked {
-            target: NotifyTarget {
-                hub_id: "hub-1".to_owned(),
-                session_id: Some("sess-9".to_owned()),
-                kind: NotifyTargetKind::Done,
-                turn_id: Some("turn-3".to_owned()),
-                request_id: None,
-            },
+    fn notification_clicked_event_schema() -> Result<(), Box<dyn std::error::Error>> {
+        let target = NotifyTarget {
+            hub_id: "hub-1".into(),
+            session_id: Some("sess-9".into()),
+            kind: NotifyTargetKind::Done,
+            turn_id: Some("turn-3".into()),
+            request_id: None,
         };
         assert_eq!(
-            serde_json::to_value(&event)?,
-            json!({
+            serde_json::to_value(BridgeEventDto::NotificationClicked { target })?,
+            serde_json::json!({
                 "kind": "notification_clicked",
-                "target": {
-                    "hubId": "hub-1",
-                    "sessionId": "sess-9",
-                    "kind": "done",
-                    "turnId": "turn-3",
-                }
+                "target": { "hubId": "hub-1", "sessionId": "sess-9", "kind": "done", "turnId": "turn-3" }
             })
         );
         Ok(())
