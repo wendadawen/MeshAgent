@@ -16,8 +16,8 @@
   let changed = false;
   let sequence = 0;
   let root;
-  let action = null;
   let view = [];
+  const noop = () => {};
   let themeKind = "light";
   let nodeCount = 0;
 
@@ -159,9 +159,8 @@
     ...React,
     useCanvasState,
     useHostTheme: theme,
-    useCanvasAction: () => (value) => {
-      action = value;
-    },
+    // 画布仅负责展示与本地交互；保留空实现以免载入已有内容时报错。
+    useCanvasAction: () => noop,
     mergeStyle: (base, override) => ({ ...base, ...override }),
     colorPalette: tokens.category,
     categoryPaletteDark: tokens.category,
@@ -318,11 +317,9 @@
         const state = JSON.stringify(localState);
         const result = JSON.stringify({
           tree,
-          action,
           view,
           state: state.length <= 262144 ? state : "",
         });
-        action = null;
         view = [];
         if (result.length > 4000000) throw new Error("画布渲染数据超出预览上限");
         return result;

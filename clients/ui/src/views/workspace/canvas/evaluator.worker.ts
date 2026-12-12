@@ -69,13 +69,11 @@ async function handle(request: CanvasRequest) {
         `meshCanvasStart(${JSON.stringify(request.theme)}, ${JSON.stringify(request.data)}, ${JSON.stringify(request.localState)})`,
         true,
       ),
-      interaction: false,
     });
   } else if (request.type === "theme") {
     scope.postMessage({
       type: "render",
       payload: evaluate(`meshCanvasTheme(${JSON.stringify(request.theme)})`, true),
-      interaction: false,
     });
   } else {
     scope.postMessage({
@@ -84,7 +82,6 @@ async function handle(request: CanvasRequest) {
         `meshCanvasEvent(${JSON.stringify(request.id)}, ${JSON.stringify(request.value)})`,
         true,
       ),
-      interaction: request.userAction,
     });
   }
 }

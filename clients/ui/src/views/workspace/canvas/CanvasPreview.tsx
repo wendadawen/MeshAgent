@@ -25,7 +25,6 @@ export default function CanvasPreview(props: {
   identity: string;
   loadData: () => Promise<string>;
   onOpenLink: CanvasRenderer["onOpenLink"];
-  onAction: (action: Record<string, unknown>) => void;
   onSource: () => void;
 }) {
   const { source, identity, loadData } = props;
@@ -36,8 +35,6 @@ export default function CanvasPreview(props: {
   const [attempt, setAttempt] = useState(0);
   const container = useRef<HTMLDivElement>(null);
   const sendRequest = useRef<((request: CanvasRequest) => void) | null>(null);
-  const actionRef = useRef(props.onAction);
-  actionRef.current = props.onAction;
 
   useEffect(() => {
     let disposed = false;
@@ -102,9 +99,6 @@ export default function CanvasPreview(props: {
                 /* 存储空间不足时继续本次预览。 */
               }
             }
-            // 只有明确的用户动作能触发打开文件或新建会话。
-            if (reply.interaction && Object.keys(result.action).length)
-              actionRef.current(result.action);
           } catch (err) {
             finishError(err instanceof Error ? err.message : String(err));
           }
@@ -173,8 +167,8 @@ export default function CanvasPreview(props: {
           value={tree}
           renderer={{
             onOpenLink: props.onOpenLink,
-            onEvent: (id, value, userAction) => {
-              const request: CanvasRequest = { type: "event", id, value, userAction };
+            onEvent: (id, value) => {
+              const request: CanvasRequest = { type: "event", id, value };
               sendRequest.current?.(request);
             },
           }}
