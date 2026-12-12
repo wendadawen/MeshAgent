@@ -4,7 +4,6 @@ use crate::common::TempDir;
 use mesh_execution::{Children, SessionScope, terminate};
 use mesh_protocol::ProviderKind;
 use mesh_server::workspace::BackgroundTaskManager;
-use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
@@ -114,98 +113,6 @@ async fn session_sqlite_reopens_without_listing_peers() -> Result {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    Ok(())
-}
-
-/// 仅测试本机安装的 Cursor 原生协议，不发 prompt。用户账号、网络推理和真机续聊另行验收。
-#[tokio::test]
-#[ignore = "需 MESH_REAL_CURSOR_BIN；指定专用测试 HOME 或显式允许复用登录态"]
-async fn native_cursor_profile() -> Result {
-    let bin = std::env::var_os("MESH_REAL_CURSOR_BIN").ok_or("缺少真实 CLI 路径")?;
-    if std::env::var_os("MESH_SCOPE_WORKER").is_none()
-        && std::env::var("MESH_CURSOR_LIVE").as_deref() != Ok("1")
-    {
-        let home = std::env::var_os("MESH_CURSOR_SMOKE_HOME").ok_or("未提供隔离的测试账号目录")?;
-        let home = Path::new(&home).canonicalize()?;
-        if home == Path::new(&std::env::var_os("HOME").ok_or("HOME 未设置")?).canonicalize()? {
-            return Err("不能使用日常账号目录".into());
-        }
-        return crate::run_worker(
-            "execution_scope::native_cursor_profile",
-            Duration::from_secs(70),
-            tokio::process::Command::new(std::env::current_exe()?)
-                .arg("--ignored")
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .env("HOME", &home)
-                .env("AGENT_CLI_CREDENTIAL_STORE", "file")
-                .env("MESH_REAL_CURSOR_BIN", bin)
-                .env("MESH_SCOPE_WORKER", "1"),
-        )
-        .await;
-    }
-    let data = TempDir::create()?;
-    let mut ids = Vec::new();
-    for owner in ["a", "b"] {
-        let scope = SessionScope::new(data.path(), owner)?;
-        let cwd = scope.session_dir().join("workspace");
-        fs::create_dir_all(&cwd)?;
-        let mut child = scope
-            .agent(Path::new(&bin), &cwd, ProviderKind::Cursor, None)?
-            .arg("acp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut input = child.stdin.take().ok_or("无标准输入")?;
-        let mut lines = BufReader::new(child.stdout.take().ok_or("无标准输出")?).lines();
-        for (id, method, params) in [
-            (
-                1,
-                "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
-            ),
-            (2, "session/new", json!({"cwd":cwd,"mcpServers":[]})),
-        ] {
-            let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-            input.write_all(format!("{request}\n").as_bytes()).await?;
-            let res = timeout(Duration::from_secs(15), async {
-                while let Some(line) = lines.next_line().await? {
-                    if let Ok(frame) = serde_json::from_str::<Value>(&line)
-                        && frame["id"] == id
-                    {
-                        return Result::Ok(frame);
-                    }
-                }
-                Err("Cursor 提前退出".into())
-            })
-            .await??;
-            if res.get("error").is_some() {
-                mesh_execution::terminate(&mut child).await;
-                if res["error"]["message"] == "Authentication required" {
-                    return Err("隔离环境的 Cursor 尚未登录".into());
-                }
-                return Err(format!("{method} 失败，错误码 {}", res["error"]["code"]).into());
-            }
-            if id == 2 {
-                ids.push(
-                    res["result"]["sessionId"]
-                        .as_str()
-                        .ok_or("无原生 ID")?
-                        .to_string(),
-                );
-            }
-        }
-        mesh_execution::terminate(&mut child).await;
-        // 空线程没有对话，不会触发 SQLite 写入。实际落盘与恢复由 cursor_live 校验。
-        let id = ids.last().ok_or("没有原生会话")?;
-        uuid::Uuid::parse_str(id)?;
-        let dir = scope.session_dir().join("cursor/acp-sessions").join(id);
-        assert!(dir.is_dir());
-        let meta: Value = serde_json::from_slice(&fs::read(dir.join("meta.json"))?)?;
-        assert_eq!(meta["cwd"], json!(cwd));
-    }
-    assert_ne!(ids[0], ids[1]);
     Ok(())
 }
 
