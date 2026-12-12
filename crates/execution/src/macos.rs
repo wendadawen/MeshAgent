@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, symlink};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use mesh_protocol::ProviderKind;
 use tokio::process::Command;
@@ -95,110 +95,17 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn join_clean(mut base: PathBuf, rel: &Path) -> PathBuf {
-    for comp in rel.components() {
-        match comp {
-            Component::Prefix(p) => base.push(p.as_os_str()),
-            Component::RootDir => base = PathBuf::from("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                base.pop();
-            }
-            Component::Normal(part) => base.push(part),
-        }
-    }
-    base
-}
-
-/// 目录允许尚未创建；解析已存在的前缀与悬空符号链接，以覆盖 /var 与 /private/var 等别名。
+/// 目录允许尚未创建；解析已存在的前缀以覆盖 /var 与 /private/var 等别名。
 fn physical(path: &Path) -> io::Result<PathBuf> {
-    physical_depth(path, 32)
-}
-
-fn physical_depth(path: &Path, depth: usize) -> io::Result<PathBuf> {
-    if depth == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "符号链接层级过深",
-        ));
-    }
     match path.canonicalize() {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-                let link = fs::read_link(path)?;
-                let target = if link.is_absolute() {
-                    join_clean(PathBuf::new(), &link)
-                } else {
-                    let parent = match path.parent() {
-                        Some(parent) if !parent.as_os_str().is_empty() => {
-                            physical_depth(parent, depth - 1)?
-                        }
-                        _ => PathBuf::new(),
-                    };
-                    join_clean(parent, &link)
-                };
-                return physical_depth(&target, depth - 1);
-            }
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 return Err(err);
             };
-            Ok(physical_depth(parent, depth - 1)?.join(name))
+            Ok(physical(parent)?.join(name))
         }
         result => result,
     }
-}
-
-fn is_symlink_loop(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::InvalidInput
-        || err.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32)
-}
-
-/// 递归封锁受保护目录内指向外部的符号链接（含悬空链接），避免绕过根目录 subpath 规则。
-fn protect_symlinks(
-    policy: &mut Policy,
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    allowed: &[PathBuf],
-    guards: &[&Path],
-    seen: &mut BTreeSet<PathBuf>,
-) -> io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            let actual = match physical(&path) {
-                Ok(actual) => actual,
-                Err(e) if is_symlink_loop(&e) => continue,
-                Err(e) => return Err(e),
-            };
-            if actual == path
-                || actual.starts_with(root)
-                || guards.iter().any(|g| g.starts_with(&actual))
-                || !seen.insert(actual.clone())
-            {
-                continue;
-            }
-            let mapped: Vec<_> = allowed
-                .iter()
-                .filter_map(|p| p.strip_prefix(&path).ok())
-                .map(|suffix| actual.join(suffix))
-                .collect();
-            policy.protect(
-                &actual,
-                &mapped.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
-            );
-        } else if depth > 1 && file_type.is_dir() {
-            protect_symlinks(policy, root, &path, depth - 1, allowed, guards, seen)?;
-        }
-    }
-    Ok(())
 }
 
 fn private_dir(dir: &Path) -> io::Result<()> {
@@ -321,6 +228,7 @@ pub(super) fn command(
         "server.log.1",
         "pairing.code",
         "secrets",
+        "background-tasks",
     ] {
         policy.protect(&physical(&data.join(name))?, &[]);
     }
@@ -347,35 +255,12 @@ pub(super) fn command(
     } else {
         (None, None)
     };
-    let guards = [home.as_path(), data.as_path(), cwd.as_path(), own.as_path()];
-    let mut seen_symlinks = BTreeSet::new();
-    let cursor_acp = physical(&home.join(".cursor/acp-sessions"))?;
     let allowed: Vec<_> = legacy.as_deref().into_iter().collect();
-    policy.protect(&cursor_acp, &allowed);
-    let cursor_allowed: Vec<_> = legacy.into_iter().collect();
-    protect_symlinks(
-        &mut policy,
-        &cursor_acp,
-        &cursor_acp,
-        1,
-        &cursor_allowed,
-        &guards,
-        &mut seen_symlinks,
-    )?;
+    policy.protect(&physical(&home.join(".cursor/acp-sessions"))?, &allowed);
     for path in [".cursor/chats", ".cursor/projects"] {
-        let root = physical(&home.join(path))?;
-        policy.protect(&root, &[]);
-        protect_symlinks(
-            &mut policy,
-            &root,
-            &root,
-            1,
-            &[],
-            &guards,
-            &mut seen_symlinks,
-        )?;
+        policy.protect(&physical(&home.join(path))?, &[]);
     }
-    let env = native::configure(&mut policy, &home, &own, &guards, agent)?;
+    let env = native::configure(&mut policy, &home, &own, &cwd, agent)?;
     let mut cmd = policy.command(bin);
     cmd.envs(env);
     if let Some(dir) = cursor {
