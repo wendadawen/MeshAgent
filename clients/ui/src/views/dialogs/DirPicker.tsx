@@ -1,6 +1,6 @@
 // 目录选择：最近项目芯片 + 以 ~ 开头的可点击面包屑 + 子目录列表 + 已选路径。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
@@ -12,9 +12,10 @@ import styles from "./Dialogs.module.css";
 
 export function DirPicker(props: {
   initial: string | null;
+  selected: string | null;
   onChange: (dir: string | null) => void;
 }) {
-  const { onChange } = props;
+  const { onChange, selected } = props;
   const [listing, setListing] = useState<DirListing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -30,34 +31,35 @@ export function DirPicker(props: {
 
   const reqIdRef = useRef(0);
 
-  const enter = (path: string | null) => {
-    const reqId = (reqIdRef.current += 1);
-    setError(null);
-    setFilter("");
-    listDirs(path)
-      .then((next) => {
+  const enter = useCallback(
+    async function load(path: string | null, initial = false): Promise<void> {
+      const reqId = ++reqIdRef.current;
+      // 切换中、加载失败或退回主目录时，不能沿用上一次的项目。
+      onChange(null);
+      setFilter("");
+      setError(null);
+      try {
+        const next = await listDirs(path);
         if (reqId !== reqIdRef.current) return;
         setListing(next);
-        onChange(next.current);
-      })
-      .catch((err: unknown) => {
-        if (reqId === reqIdRef.current) setError(errorText(err));
-      });
-  };
+        if (path && !next.selection_error) {
+          onChange(next.current);
+        }
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
+        if (initial && path) return load(null);
+        setError(errorText(err));
+      }
+    },
+    [onChange],
+  );
 
   useEffect(() => {
-    const reqId = (reqIdRef.current += 1);
-    listDirs(props.initial)
-      .catch(() => listDirs(null))
-      .then((next) => {
-        if (reqId !== reqIdRef.current) return;
-        setListing(next);
-        onChange(next.current);
-      })
-      .catch((err: unknown) => {
-        if (reqId === reqIdRef.current) setError(errorText(err));
-      });
-  }, [props.initial, onChange]);
+    void enter(props.initial, true);
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [enter, props.initial]);
 
   const crumbs = useMemo(() => {
     if (!listing) return [];
@@ -117,9 +119,7 @@ export function DirPicker(props: {
               key={dir}
               type="button"
               title={dir}
-              className={
-                listing?.current === dir ? `${styles.recentChip} ${styles.on}` : styles.recentChip
-              }
+              className={selected === dir ? `${styles.recentChip} ${styles.on}` : styles.recentChip}
               onClick={() => enter(dir)}
             >
               <Icon name="folder" size={13} />
@@ -208,8 +208,20 @@ export function DirPicker(props: {
           ))}
         </div>
         <div className={styles.fsFoot}>
-          <Icon name="check" size={13} className={styles.ok} />
-          <span className={styles.mono}>{listing ? homePath(listing.current) : "读取中…"}</span>
+          {selected ? (
+            <>
+              <Icon name="check" size={13} className={styles.ok} />
+              <span className={styles.mono}>{homePath(selected)}</span>
+            </>
+          ) : (
+            <span title={listing?.selection_error}>
+              {listing?.selection_error
+                ? "此目录只能浏览，请选择其他目录"
+                : listing || error
+                  ? "请选择项目目录，或切换为「不选」"
+                  : "读取中…"}
+            </span>
+          )}
         </div>
       </div>
     </>

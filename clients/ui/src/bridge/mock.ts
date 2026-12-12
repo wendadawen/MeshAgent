@@ -464,7 +464,13 @@ export function createMockBridge(): ClientBridge {
       case "list_dirs": {
         const current = command.path || HOME;
         const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
-        return { type: "dirs", current, parent, entries: DIRS[current] ?? [] };
+        return {
+          type: "dirs",
+          current,
+          parent,
+          entries: DIRS[current] ?? [],
+          selection_error: current === HOME ? "主目录包含 Hub 数据目录" : undefined,
+        };
       }
       case "set_session_roster": {
         const s = find(command.session_id);

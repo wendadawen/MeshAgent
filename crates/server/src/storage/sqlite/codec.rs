@@ -117,6 +117,7 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
     match event {
         Event::HubInvalidated { .. } => "hub_invalidated",
         Event::SessionUpdated { .. } => "session_updated",
+        Event::ChildArchiveFailed { .. } => "child_archive_failed",
         Event::UserMessage { .. } => "user_message",
         Event::QueueUpdated { .. } => "queue_updated",
         Event::TurnStarted { .. } => "turn_started",

@@ -2,10 +2,10 @@
 
 import type { HubNetworkPatch } from "../bridge/interface";
 import type {
-  DirEntryInfo,
   ExternalMcpServer,
   LinkLevel,
   ProviderKind,
+  Reply,
   SessionUsageRank,
 } from "../protocol";
 import {
@@ -347,20 +347,12 @@ export async function updateLinkLevel(linkId: string, level: LinkLevel) {
   }
 }
 
-export interface DirListing {
-  current: string;
-  parent: string | null;
-  entries: DirEntryInfo[];
-}
+export type DirListing = Extract<Reply, { type: "dirs" }>;
 
 export async function listDirs(path: string | null): Promise<DirListing> {
   const reply = await invoke({ type: "list_dirs", path });
   if (reply.type !== "dirs") throw unexpected(reply);
-  return {
-    current: reply.current,
-    parent: reply.parent,
-    entries: reply.entries,
-  };
+  return reply;
 }
 
 /** 汇总当前 Hub 所有等待处理的审批与提问（最新的在前，单个会话失败不影响其余汇总）。 */
