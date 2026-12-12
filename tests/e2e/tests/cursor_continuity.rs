@@ -35,7 +35,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (!method || id === undefined) return;
   let result = {};
   if (method === 'session/new') result = {sessionId:'mock-' + process.pid};
-  if (method === 'session/load') update(p.sessionId, '加载时回放的历史');
+  if (method === 'session/load') {
+    update(p.sessionId, '加载时回放的历史');
+    if (require('node:fs').existsSync('mismatched-id')) result={sessionId:'not-the-resumed-thread'};
+  }
   if (method === 'session/prompt') {
     const text = p.prompt[0].text;
     const failure = '\n\nError: RetriableError: Connection stalled';
@@ -248,7 +251,34 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .any(|ev| matches!(ev.event, Event::ToolStarted { .. }))
     );
-    check_cancel(&pool, &mut events, &a, &b).await?;
+    check_cancel(&pool, &mut events, &a, &b, data.path()).await?;
+    rpc(
+        &pool,
+        "hub",
+        Command::SleepSession {
+            session_id: a.clone(),
+        },
+    )
+    .await?;
+    std::fs::write(
+        data.path()
+            .join("sessions")
+            .join(&a)
+            .join("workspace/mismatched-id"),
+        "test",
+    )?;
+    let failed_wake = rpc(
+        &pool,
+        "hub",
+        Command::WakeSession {
+            session_id: a.clone(),
+        },
+    )
+    .await;
+    assert!(
+        failed_wake.is_err(),
+        "原生续聊返回错误会话 ID 时必须拒绝，不能向它发送用户输入"
+    );
     pool.disconnect("hub").await?;
     Ok(())
 }
@@ -310,6 +340,7 @@ async fn check_cancel(
     events: &mut broadcast::Receiver<HubEvent>,
     a: &str,
     b: &str,
+    data: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -320,6 +351,23 @@ async fn check_cancel(
     let (mut first, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
     send_text(pool, "hub", b, &msg, false).await?;
     let (mut other, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
+    // 同一会话交给 Hub 托管的任务也必须独立存活，不能按会话名或目录批量终止。
+    let (tx, _rx) = broadcast::channel(8);
+    let tasks = mesh_server::workspace::BackgroundTaskManager::new(tx, data.to_path_buf());
+    let port = server.local_addr()?.port();
+    let command = format!(
+        r#"exec node -e "const s=require('node:net').connect({port},'127.0.0.1');s.on('data',b=>s.write(b))""#
+    );
+    let task = tasks
+        .spawn_command(
+            a,
+            data.join("sessions").join(a).join("workspace"),
+            None,
+            command,
+            false,
+        )
+        .await?;
+    let (mut managed, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
     let interrupt = |id: &str| Command::InterruptSession {
         session_id: id.to_string(),
     };
@@ -335,6 +383,11 @@ async fn check_cancel(
     other.write_all(b"B").await?;
     timeout(EVENT_TIMEOUT, other.read_exact(&mut buf)).await??;
     assert_eq!(buf, [b'B']);
+    managed.write_all(b"M").await?;
+    timeout(EVENT_TIMEOUT, managed.read_exact(&mut buf)).await??;
+    assert_eq!(buf, [b'M']);
+    tasks.stop(a, &task.id).await?;
+    assert_eq!(timeout(EVENT_TIMEOUT, managed.read(&mut buf)).await??, 0);
     rpc(pool, "hub", interrupt(b)).await?;
     assert_eq!(
         timeout(Duration::from_secs(3), other.read(&mut buf)).await??,
