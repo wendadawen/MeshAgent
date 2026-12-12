@@ -79,6 +79,8 @@
   overflow-y: auto;
   /* 禁用浏览器原生 scroll anchoring，避免与向前翻页时的手动 scrollTop 补偿叠加造成「双倍回弹时间循环」。 */
   overflow-anchor: none;
+  /* 阻止触屏与触控板滚动穿透到外层骨架。 */
+  overscroll-behavior-y: contain;
 }
 
 .column {
@@ -155,5 +157,12 @@
 
   .dock {
     padding: 0 var(--radius-lg) var(--radius-lg);
+  }
+
+  .jump {
+    justify-content: center;
+    min-width: 36px;
+    height: 36px;
+    border-radius: var(--radius-full);
   }
 }

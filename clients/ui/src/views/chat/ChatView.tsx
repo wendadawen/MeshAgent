@@ -1,6 +1,12 @@
 // 对话页：顶栏 + 消息流 + 底部悬浮输入舱；不在底部时显示「回到底部 / 新消息」胶囊。
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded, loadEarlier, markSessionRead, openNewChat } from "../../state/actions";
@@ -18,6 +24,7 @@ import { useChatScroll } from "./useChatScroll";
 import styles from "./ChatView.module.css";
 
 export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
+  const hubId = useMesh((s) => s.hubId);
   const session = useActiveSession();
   const start = useMesh((s) => s.newChat);
   const connected = useMesh((s) => s.connection.state === "connected");
@@ -71,7 +78,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   }
   return (
     <ActiveChatView
-      key={session.id}
+      key={`${hubId ?? ""}:${session.id}`}
       session={session}
       narrow={props.narrow}
       collapsed={props.collapsed}
@@ -161,23 +168,44 @@ function ActiveChatView(props: {
         />
       ) : null}
       <div className={styles.stage}>
-        <ChatScroll session={session} matchedKeys={matchedSet} activeMatchKey={activeMatchKey} />
+        <ChatScroll
+          session={session}
+          narrow={props.narrow}
+          matchedKeys={matchedSet}
+          activeMatchKey={activeMatchKey}
+        />
       </div>
     </section>
   );
 }
 
+const MODIFIER_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock"]);
+
 function ChatScroll(props: {
   session: Session;
+  narrow: boolean;
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
 }) {
   const loaded = useMesh((s) => s.timelines[props.session.id]?.loaded === true);
+  const narrowView = useMesh((s) => s.narrowView);
+  const visible = !props.narrow || narrowView !== "list";
   const read = () => {
     const s = useMesh.getState();
-    if (s.mode === "chat" && s.activeId === props.session.id && !s.dialog && !s.lightbox) {
+    if (
+      s.mode === "chat" &&
+      s.activeId === props.session.id &&
+      (!props.narrow || s.narrowView === "chat") &&
+      !s.dialog &&
+      !s.lightbox
+    ) {
       void markSessionRead(props.session.id);
     }
+  };
+  const onReadKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    // 忽略纯修饰键与系统/窗口级组合键（如 Cmd+Tab），避免切窗时替用户自动标记已读。
+    if (MODIFIER_KEYS.has(e.key) || e.metaKey || e.ctrlKey || e.altKey) return;
+    read();
   };
   const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
   const lastChatSeq = useMesh((s) => s.timelines[props.session.id]?.lastChatSeq ?? 0);
@@ -186,20 +214,27 @@ function ChatScroll(props: {
   const onLoadEarlier = useCallback(() => {
     void loadEarlier(props.session.id);
   }, [props.session.id]);
-  const { scroll, flow, dock, away, fresh, onScroll, jump } = useChatScroll(firstSeq, lastChatSeq, {
-    loaded,
-    hasMore,
-    loadingMore,
-    onLoadEarlier,
-  });
+  const { scroll, flow, dock, away, fresh, onScroll, jump, unstick } = useChatScroll(
+    firstSeq,
+    lastChatSeq,
+    {
+      loaded,
+      hasMore,
+      loadingMore,
+      visible,
+      onLoadEarlier,
+    },
+  );
 
   useEffect(() => {
     if (!props.activeMatchKey || !flow.current) return;
     const target = flow.current.querySelector(
       `[data-entry-key="${CSS.escape(props.activeMatchKey)}"]`,
     );
-    target?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [props.activeMatchKey, flow]);
+    if (!target) return;
+    unstick();
+    target.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [props.activeMatchKey, flow, unstick]);
 
   return (
     <div
@@ -207,8 +242,9 @@ function ChatScroll(props: {
       ref={scroll}
       onScroll={onScroll}
       onPointerDownCapture={read}
+      onTouchStartCapture={read}
       onWheelCapture={read}
-      onKeyDownCapture={read}
+      onKeyDownCapture={onReadKey}
       onInputCapture={read}
     >
       <div className={styles.column}>
@@ -225,6 +261,7 @@ function ChatScroll(props: {
               <button
                 type="button"
                 className={fresh ? `${styles.jump} ${styles.jumpNew}` : styles.jump}
+                aria-label={fresh ? "查看新消息" : "回到底部"}
                 onClick={jump}
               >
                 <Icon name="down" size={14} />
