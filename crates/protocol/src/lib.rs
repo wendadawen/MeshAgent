@@ -4,6 +4,7 @@
 //! 并通过 `ts-rs` 自动导出前端 TypeScript 类型定义到 `clients/ui/src/protocol/generated/`。
 
 mod agent;
+pub mod collab;
 pub mod command;
 pub mod error;
 pub mod event;
@@ -13,6 +14,7 @@ pub mod wire;
 pub mod workspace;
 
 pub use agent::{AgentProfile, NativeAgentProgress, NativeAgentStatus};
+pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, TurnKind};
@@ -40,15 +42,16 @@ mod ts_export {
 
     use crate::{
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
-        CdpTargetInfo, ClientFrame, Command, ContextResetKind, ContextSample, DecisionActor,
-        DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope, ExternalMcpServer,
-        FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo,
-        GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment, LinkInfo, LinkLevel,
-        ModelInfo, PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
-        QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource,
-        Reply, RosterRow, RpcResult, ServerFrame, ServerInfo, Session, SessionProcessEntry,
-        SessionProcessInfo, SessionRoster, SessionStats, SessionStatus, TurnKind, TurnUsage,
-        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+        CdpTargetInfo, ClientFrame, CollabChild, CollabTurn, CollabTurnStatus, Command,
+        ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
+        Event, EventEnvelope, ExternalMcpServer, FileContent, FileEntry, FileSearchMatch,
+        GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile, HubScope,
+        HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PairingPayload,
+        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
+        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RosterRow, RpcResult,
+        ServerFrame, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionRoster,
+        SessionStats, SessionStatus, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent,
+        WebCdpNavAction,
     };
 
     #[test]
@@ -85,6 +88,9 @@ mod ts_export {
             LinkInfo::export_all_to(&out_dir),
             ServerInfo::export_all_to(&out_dir),
             HubSettings::export_all_to(&out_dir),
+            CollabTurnStatus::export_all_to(&out_dir),
+            CollabTurn::export_all_to(&out_dir),
+            CollabChild::export_all_to(&out_dir),
             QuotaSource::export_all_to(&out_dir),
             QuotaBucket::export_all_to(&out_dir),
             ProviderQuota::export_all_to(&out_dir),

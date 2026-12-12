@@ -47,6 +47,10 @@ pub enum Command {
         idle_minutes: Option<u32>,
         #[serde(default)]
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+        /// 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
+        #[serde(default)]
+        #[ts(optional)]
+        delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         /// 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
         #[serde(default)]
         relay_url: Option<String>,

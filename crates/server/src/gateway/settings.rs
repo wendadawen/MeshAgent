@@ -16,6 +16,7 @@ use crate::storage::{Store, StoreError};
 const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
 const ENABLED_MODELS_KEY: &str = "enabled_models";
+const DELEGATED_MODELS_KEY: &str = "delegated_models";
 const RELAY_URL_KEY: &str = "hub_relay_url";
 const AUTO_COMPACT_KEY: &str = "hub_auto_compact";
 const NAME_MAX_CHARS: usize = 32;
@@ -54,6 +55,12 @@ impl SettingsService {
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let delegated_models = store
+            .get_meta(DELEGATED_MODELS_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .map(clean_delegated_models)
+            .unwrap_or_default();
         let relay_url = store
             .get_meta(RELAY_URL_KEY)
             .await?
@@ -71,6 +78,7 @@ impl SettingsService {
                 name,
                 idle_minutes,
                 enabled_models,
+                delegated_models,
                 relay_url,
                 auto_compact,
             }),
@@ -92,6 +100,7 @@ impl SettingsService {
         name: Option<String>,
         idle_minutes: Option<u32>,
         enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+        delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
         relay_url: Option<String>,
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
     ) -> Result<(HubSettings, Vec<ProviderKind>), SettingsError> {
@@ -116,6 +125,9 @@ impl SettingsService {
         }
         if let Some(map) = enabled_models {
             next.enabled_models = clean_enabled_models(map);
+        }
+        if let Some(map) = delegated_models {
+            next.delegated_models = clean_delegated_models(map);
         }
         if let Some(raw_relay) = relay_url {
             let trimmed = raw_relay.trim();
@@ -144,6 +156,8 @@ impl SettingsService {
         let idle_str = next.idle_minutes.to_string();
         let encoded_models = serde_json::to_string(&next.enabled_models)
             .map_err(|err| SettingsError::Invalid(format!("模型列表序列化失败: {err}")))?;
+        let encoded_delegated = serde_json::to_string(&next.delegated_models)
+            .map_err(|err| SettingsError::Invalid(format!("派工授权列表序列化失败: {err}")))?;
         let encoded_auto_compact = serde_json::to_string(&next.auto_compact)
             .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))?;
         let relay_str = next.relay_url.as_deref().unwrap_or("");
@@ -152,6 +166,7 @@ impl SettingsService {
                 (NAME_KEY, &next.name),
                 (IDLE_KEY, &idle_str),
                 (ENABLED_MODELS_KEY, &encoded_models),
+                (DELEGATED_MODELS_KEY, &encoded_delegated),
                 (RELAY_URL_KEY, relay_str),
                 (AUTO_COMPACT_KEY, &encoded_auto_compact),
             ])
@@ -187,19 +202,37 @@ fn clean_enabled_models(
         .collect()
 }
 
+/// 清洗全局派工授权模型列表：去首尾空白、去重并丢弃空厂商桶（空集合即全拒绝）。
+fn clean_delegated_models(
+    raw: BTreeMap<ProviderKind, Vec<String>>,
+) -> BTreeMap<ProviderKind, Vec<String>> {
+    clean_enabled_models(raw)
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect()
+}
+
 /// 保存修改并同步到会话层休眠阈值、空闲驱动重载、中继监听与服务发现文件。
 pub(crate) async fn apply(
     state: &AppState,
     name: Option<String>,
     idle_minutes: Option<u32>,
     enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+    delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     relay_url: Option<String>,
     auto_compact: Option<BTreeMap<ProviderKind, String>>,
 ) -> Result<HubSettings, SettingsError> {
     let renamed = name.is_some();
     let (settings, changed_providers) = state
         .settings
-        .update(name, idle_minutes, enabled_models, relay_url, auto_compact)
+        .update(
+            name,
+            idle_minutes,
+            enabled_models,
+            delegated_models,
+            relay_url,
+            auto_compact,
+        )
         .await?;
     state.sessions.set_idle_minutes(settings.idle_minutes);
     state
@@ -267,6 +300,7 @@ mod tests {
         let initial = service.get().await;
         assert_eq!(initial.name, "MacBook");
         assert_eq!(initial.idle_minutes, DEFAULT_IDLE_MINUTES);
+        assert!(initial.delegated_models.is_empty());
 
         let mut models = BTreeMap::new();
         models.insert(
@@ -285,6 +319,7 @@ mod tests {
                 Some("  工作站 ".into()),
                 Some(0),
                 Some(models),
+                None,
                 Some("wss://relay.example.com".into()),
                 Some(auto_compact),
             )
@@ -299,6 +334,10 @@ mod tests {
         assert_eq!(
             updated.enabled_models.get(&ProviderKind::Cursor),
             Some(&vec!["grok-4.7".to_string(), "claude-opus-5".to_string()])
+        );
+        assert!(
+            updated.delegated_models.is_empty(),
+            "更新其他设置和 enabled_models 时绝不能静默授予 delegated_models"
         );
         assert_eq!(
             updated
@@ -320,32 +359,33 @@ mod tests {
         unsupported_agy.insert(ProviderKind::Agy, "80%".into());
         assert!(
             service
-                .update(None, None, None, None, Some(unsupported_agy))
+                .update(None, None, None, None, None, Some(unsupported_agy))
                 .await
                 .is_err()
         );
 
         assert!(
             service
-                .update(Some("   ".into()), None, None, None, None)
+                .update(Some("   ".into()), None, None, None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None, None)
+                .update(None, Some(IDLE_MAX_MINUTES + 1), None, None, None, None)
                 .await
                 .is_err()
         );
         assert!(
             service
-                .update(None, None, None, Some("https://invalid".into()), None)
+                .update(None, None, None, None, Some("https://invalid".into()), None)
                 .await
                 .is_err()
         );
         assert!(
             service
                 .update(
+                    None,
                     None,
                     None,
                     None,
@@ -362,6 +402,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Some(BTreeMap::from([(ProviderKind::Cursor, "85%".into())]))
                 )
                 .await
@@ -373,6 +414,124 @@ mod tests {
             .await
             .map_err(|err| err.to_string())?;
         assert_eq!(reloaded.get().await, updated);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delegated_models_isolated_persisted_and_revoked() -> Result<(), String> {
+        let store: Arc<dyn Store> = Arc::new(
+            SqliteStore::open_in_memory()
+                .await
+                .map_err(|err| err.to_string())?,
+        );
+        // 模拟旧库已有 enabled_models 且 delegated_models 损坏或缺失：必须默认空（全拒绝）。
+        store
+            .set_meta_batch(&[
+                (ENABLED_MODELS_KEY, r#"{"claude":["sonnet"]}"#),
+                (DELEGATED_MODELS_KEY, "{invalid-json"),
+            ])
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let service = SettingsService::load(Arc::clone(&store), "Hub".into())
+            .await
+            .map_err(|err| err.to_string())?;
+        let initial = service.get().await;
+        assert_eq!(
+            initial.enabled_models.get(&ProviderKind::Claude),
+            Some(&vec!["sonnet".to_string()])
+        );
+        assert!(initial.delegated_models.is_empty());
+
+        // 显式写入派工授权：清洗空白/重复/空厂商桶，且不影响 enabled_models。
+        let (granted, _) = service
+            .update(
+                None,
+                None,
+                None,
+                Some(BTreeMap::from([
+                    (
+                        ProviderKind::Codex,
+                        vec![" gpt-5.4 ".into(), "gpt-5.4".into(), "  ".into()],
+                    ),
+                    (ProviderKind::Cursor, vec![" ".into()]),
+                ])),
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(
+            granted.delegated_models,
+            BTreeMap::from([(ProviderKind::Codex, vec!["gpt-5.4".to_string()])])
+        );
+        assert_eq!(granted.enabled_models, initial.enabled_models);
+
+        // 更新其他字段（delegated_models = None）不能重置既有授权。
+        let (after_other, _) = service
+            .update(
+                Some("新名称".into()),
+                Some(30),
+                Some(BTreeMap::from([(
+                    ProviderKind::Claude,
+                    vec!["opus".into()],
+                )])),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(after_other.delegated_models, granted.delegated_models);
+        assert_eq!(
+            after_other.enabled_models,
+            BTreeMap::from([(ProviderKind::Claude, vec!["opus".to_string()])])
+        );
+
+        // 同次请求其它字段校验失败时，不能静默变更授权。
+        assert!(
+            service
+                .update(
+                    Some("   ".into()),
+                    None,
+                    None,
+                    Some(BTreeMap::from([(
+                        ProviderKind::Claude,
+                        vec!["sonnet".into()],
+                    )])),
+                    None,
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            service.get().await.delegated_models,
+            granted.delegated_models
+        );
+
+        // 重载后持久化一致。
+        let reloaded = SettingsService::load(Arc::clone(&store), "Hub".into())
+            .await
+            .map_err(|err| err.to_string())?;
+        assert_eq!(reloaded.get().await, after_other);
+
+        // 显式传空集合可撤销全部派工授权，且不影响 enabled_models。
+        let (revoked, _) = reloaded
+            .update(None, None, None, Some(BTreeMap::new()), None, None)
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(revoked.delegated_models.is_empty());
+        assert_eq!(revoked.enabled_models, after_other.enabled_models);
+
+        let after_revoke = SettingsService::load(store, "Hub".into())
+            .await
+            .map_err(|err| err.to_string())?;
+        assert!(after_revoke.get().await.delegated_models.is_empty());
+        assert_eq!(
+            after_revoke.get().await.enabled_models,
+            after_other.enabled_models
+        );
         Ok(())
     }
 }

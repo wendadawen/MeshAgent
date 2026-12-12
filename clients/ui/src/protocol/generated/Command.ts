@@ -14,6 +14,10 @@ import type { WebCdpNavAction } from "./WebCdpNavAction";
  */
 export type Command = { "type": "ping" } | { "type": "server_info" } | { "type": "stop_hub" } | { "type": "get_hub_settings" } | { "type": "update_hub_settings", name: string | null, idle_minutes: number | null, enabled_models: { [key in ProviderKind]?: Array<string> } | null, 
 /**
+ * 更新全局允许主 Agent 调度的模型清单（省略保持不变；显式传空集合清空授权）。
+ */
+delegated_models?: { [key in ProviderKind]?: Array<string> }, 
+/**
  * 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
  */
 relay_url: string | null, 

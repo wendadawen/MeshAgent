@@ -464,6 +464,9 @@ pub struct HubSettings {
     /// 各厂商自定义启用的模型 ID 列表（未包含某个厂商键表示该厂商全部启用）。
     #[serde(default)]
     pub enabled_models: BTreeMap<ProviderKind, Vec<String>>,
+    /// 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝，与 `enabled_models` 独立）。
+    #[serde(default)]
+    pub delegated_models: BTreeMap<ProviderKind, Vec<String>>,
     /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
     #[serde(default)]
     pub relay_url: Option<String>,
