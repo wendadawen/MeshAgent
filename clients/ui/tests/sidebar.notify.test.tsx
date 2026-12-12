@@ -11,7 +11,7 @@ import { ingest, useMesh } from "../src/state/store";
 import * as connection from "../src/state/connection";
 import type { Session } from "../src/state/types";
 import { TopBar } from "../src/views/chat/TopBar";
-import { AddHubDialog } from "../src/views/dialogs/RosterDialogs";
+import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { SessionList } from "../src/views/sidebar/SessionList";
 
 function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {

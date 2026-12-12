@@ -9,11 +9,13 @@ import * as actionsMod from "../src/state/actions";
 import * as hubActionsMod from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
-import type { EventEnvelope, QuotaBucket, RosterRow, Session } from "../src/state/types";
+import { VENDOR_NAME } from "../src/state/format";
+import type { EventEnvelope, QuotaBucket, Session } from "../src/state/types";
 import { ChatView } from "../src/views/chat/ChatView";
+import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
-import { RosterEditor } from "../src/views/dialogs/RosterDialogs";
 import { AgentDetail } from "../src/views/settings/AgentPages";
+import { Delegation } from "../src/views/settings/Delegation";
 import { McpPage } from "../src/views/settings/MorePages";
 import { UsagePage } from "../src/views/settings/UsagePage";
 import { SessionList } from "../src/views/sidebar/SessionList";
@@ -274,10 +276,23 @@ describe("ChatView & Sidebar core interactions", () => {
     view.unmount();
   });
 
-  it("子会话编组编辑器可增删行与调并发，外部 MCP 页校验参数/环境变量，审批卡区分来源与上报", () => {
+  it("会话信息不再提供旧编组入口且全局模型授权可用，外部 MCP 页校验参数/环境变量，审批卡区分来源与上报", () => {
     useMesh.setState({
       hubId: "h1",
-      connection: { state: "connected", reason: null },
+      connection: {
+        state: "connected",
+        via: "lan",
+        latestSeq: 0,
+        server: {
+          hub_id: "h1",
+          name: "Hub",
+          version: "1",
+          protocol_version: 4,
+          platform: "macos",
+          data_dir: "/tmp",
+          log_path: "",
+        },
+      },
       currentLink: {
         id: "l1",
         name: "Admin",
@@ -322,38 +337,36 @@ describe("ChatView & Sidebar core interactions", () => {
         },
       ],
     });
-    let latest = { rows: [] as RosterRow[], silent_wake_minutes: 5 };
-    const { container, rerender, unmount } = render(
-      <RosterEditor
-        value={latest}
-        onChange={(next) => {
-          latest = next;
-        }}
-        parentPermission="ask"
-      />,
+    vi.spyOn(hubActionsMod, "refreshProcesses").mockResolvedValue();
+    const infoView = render(<SessionInfo session={makeSession("s-legacy", "旧会话", "codex")} />);
+    expect(infoView.container.textContent).not.toContain("子会话编组");
+    expect(infoView.container.textContent).not.toContain("无输出唤醒");
+    infoView.unmount();
+
+    const onToggle = vi.fn();
+    const onClear = vi.fn();
+    const providers = useMesh.getState().providers;
+    const base = {
+      providers,
+      vendorNames: VENDOR_NAME,
+      ready: true,
+      canEdit: true,
+      busy: false,
+      onToggle,
+      onClear,
+    };
+    const { container, rerender, unmount } = render(<Delegation {...base} delegatedModels={{}} />);
+    expect(container.textContent).toContain("默认全部禁止");
+    const box = container.querySelector('[role="checkbox"]');
+    if (box) fireEvent.click(box);
+    expect(onToggle).toHaveBeenCalledWith("codex", "gpt-5");
+    rerender(<Delegation {...base} delegatedModels={{ codex: ["gpt-5"] }} />);
+    expect(container.textContent).toContain("已授权 1 个模型");
+    const clearBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "清空",
     );
-    expect(container.textContent).toContain("未配置");
-    const addBtn = container.querySelector("button");
-    if (addBtn) fireEvent.click(addBtn);
-    expect(latest.rows).toHaveLength(1);
-    expect(latest.rows[0]?.count).toBe(1);
-    rerender(
-      <RosterEditor
-        value={latest}
-        onChange={(next) => {
-          latest = next;
-        }}
-        parentPermission="ask"
-      />,
-    );
-    const plusBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "+",
-    );
-    if (plusBtn) fireEvent.click(plusBtn);
-    expect(latest.rows[0]?.count).toBe(2);
-    const delRowBtn = container.querySelector('button[title="删除此行"]');
-    if (delRowBtn) fireEvent.click(delRowBtn);
-    expect(latest.rows).toHaveLength(0);
+    if (clearBtn) fireEvent.click(clearBtn);
+    expect(onClear).toHaveBeenCalledTimes(1);
     unmount();
 
     const apWait = render(
