@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
-import { archive, openNewChat, pin, selectSession } from "../../state/actions";
+import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
@@ -17,7 +17,18 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const [archOpen, setArchOpen] = useState(false);
   const sessions = useMesh((s) => s.sessions);
   const aliveCount = useMemo(() => sessions.filter((x) => x.process_alive).length, [sessions]);
-  const archived = useMemo(() => sessions.filter((x) => x.archived && !x.parent_id), [sessions]);
+  const { archived, legacy, kidsByParent } = useMemo(() => {
+    const kids = new Map<string, number>();
+    for (const s of sessions) {
+      if (s.parent_id && s.archived) kids.set(s.parent_id, (kids.get(s.parent_id) ?? 0) + 1);
+    }
+    return {
+      archived: sessions.filter((x) => x.archived && !x.parent_id),
+      legacy: sessions.filter((x) => !x.archived && !x.parent_id && (kids.get(x.id) ?? 0) > 0),
+      kidsByParent: kids,
+    };
+  }, [sessions]);
+  const archivedTotal = archived.length + legacy.length;
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
   const online = useMesh((s) => s.connection.state === "connected");
@@ -76,28 +87,45 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
         <SessionList query={query} narrow={props.narrow} />
       </div>
 
-      {archived.length > 0 && !query.trim() ? (
+      {archivedTotal > 0 && !query.trim() ? (
         <div className={styles.arch}>
           <button type="button" className={styles.archHead} onClick={() => setArchOpen((v) => !v)}>
             <Icon name={archOpen ? "chevD" : "chevR"} size={13} />
             已归档
-            <span className={styles.archCount}>{archived.length}</span>
+            <span className={styles.archCount}>{archivedTotal}</span>
           </button>
-          {archOpen
-            ? archived.map((s) => (
+          {archOpen ? (
+            <>
+              {archived.map((s) => {
+                const count = kidsByParent.get(s.id) ?? 0;
+                return (
+                  <SessionRow
+                    key={s.id}
+                    session={s}
+                    active={!props.narrow && s.id === activeId}
+                    unread={false}
+                    pinned={false}
+                    runStartedAt={null}
+                    note={count > 0 ? `含 ${count} 条归档协作` : undefined}
+                    onSelect={() => selectSession(s.id)}
+                    onArchive={() => void archive(s.id, false)}
+                  />
+                );
+              })}
+              {legacy.map((s) => (
                 <SessionRow
-                  key={s.id}
+                  key={`legacy:${s.id}`}
                   session={s}
                   active={!props.narrow && s.id === activeId}
                   unread={false}
                   pinned={false}
                   runStartedAt={null}
+                  note={`原主会话 · 含 ${kidsByParent.get(s.id) ?? 0} 条旧归档协作`}
                   onSelect={() => selectSession(s.id)}
-                  onPin={() => void pin(s.id, s.pinned_at === null)}
-                  onArchive={() => void archive(s.id, false)}
                 />
-              ))
-            : null}
+              ))}
+            </>
+          ) : null}
         </div>
       ) : null}
 
