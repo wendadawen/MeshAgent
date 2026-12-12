@@ -7,6 +7,7 @@ use std::time::Duration;
 use mesh_connector::{HubConnector, HubPool};
 use mesh_protocol::{Command, Event, PermissionMode, ProviderKind, Reply};
 use serde_json::{Value, json};
+use tokio::process::Command as ProcessCommand;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -14,6 +15,33 @@ use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, rpc, session_from,
 use crate::{Chat, MODEL, Result, smoke_home};
 
 pub(crate) const CASE: &str = "profile::native_cursor_profile";
+
+// libtest 的 --exact 写错名称也会以 0 退出，必须核对确有 1 条用例通过。
+async fn run_ignored_case(case: &str, limit: Duration, cmd: &mut ProcessCommand) -> Result {
+    let out = timeout(
+        limit,
+        cmd.args([
+            "--exact",
+            case,
+            "--ignored",
+            "--nocapture",
+            "--format=pretty",
+        ])
+        .kill_on_drop(true)
+        .output(),
+    )
+    .await??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !stdout.contains("test result: ok. 1 passed;") {
+        return Err(format!(
+            "隔离进程未成功执行 {case}：{}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
 
 /// 零推理探测与预热：校验旧 `claude-*` 过滤、`grok-4.7 low / fast=false` 预热、主动停止、双会话独立原生 ID 与 `meta.json`。
 #[tokio::test]
@@ -30,25 +58,15 @@ async fn native_cursor_profile() -> Result {
             std::env::var_os("MESH_REAL_CURSOR_BIN").as_deref(),
             search.as_deref(),
         )?;
-        let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
-        cmd.args(["--exact", CASE, "--ignored", "--nocapture"])
-            .kill_on_drop(true);
+        let mut cmd = ProcessCommand::new(std::env::current_exe()?);
         smoke_home::configure_worker(&mut cmd, smoke)?;
-        let status = timeout(
-            Duration::from_secs(90),
-            cmd.env("MESH_REAL_CURSOR_BIN", &real_bin)
-                .env("MESHAGENT_CURSOR_BIN", &real_bin)
-                .env("MESHAGENT_CLAUDE_BIN", "/usr/bin/false")
-                .env("MESHAGENT_CODEX_BIN", "/usr/bin/false")
-                .env("MESHAGENT_AGY_BIN", "/usr/bin/false")
-                .env("MESH_LIVE_WORKER", CASE)
-                .status(),
-        )
-        .await??;
-        if !status.success() {
-            return Err(format!("{CASE} 真机零推理探测失败").into());
-        }
-        return Ok(());
+        cmd.env("MESH_REAL_CURSOR_BIN", &real_bin)
+            .env("MESHAGENT_CURSOR_BIN", &real_bin)
+            .env("MESHAGENT_CLAUDE_BIN", "/usr/bin/false")
+            .env("MESHAGENT_CODEX_BIN", "/usr/bin/false")
+            .env("MESHAGENT_AGY_BIN", "/usr/bin/false")
+            .env("MESH_LIVE_WORKER", CASE);
+        return run_ignored_case(CASE, Duration::from_secs(90), &mut cmd).await;
     }
     let real_bin = std::env::var_os("MESH_REAL_CURSOR_BIN").ok_or("缺少真实 CLI 路径")?;
     if std::env::var_os("MESHAGENT_HOME").is_some()
@@ -85,30 +103,21 @@ async fn verify_profile(pool: &HubPool, root: &Path) -> Result {
         .into_iter()
         .find(|p| p.kind == ProviderKind::Cursor)
         .ok_or("缺少 Cursor 厂商信息")?;
-    eprintln!(
-        "[probe] Cursor: available={}, version={:?}, models={}, default={:?}",
-        cursor.available,
-        cursor.version,
-        cursor.models.len(),
-        cursor.default_model
-    );
-    if !cursor.available {
-        return Err("Cursor CLI 不可用".into());
-    }
-    if cursor.models.iter().any(|m| m.id.starts_with("claude-")) {
-        return Err("Cursor ACP 模型列表未过滤旧 claude-* 模型".into());
-    }
-    if !cursor.models.iter().any(|m| m.id == MODEL) {
-        return Err(format!("Cursor 模型列表缺少 {MODEL}").into());
+    if !cursor.available
+        || cursor.models.iter().any(|m| m.id.starts_with("claude-"))
+        || !cursor.models.iter().any(|m| m.id == MODEL)
+    {
+        return Err(format!(
+            "Cursor 探测异常：available={}，models={}",
+            cursor.available,
+            cursor.models.len()
+        )
+        .into());
     }
 
     let a = Chat::new(pool, root, PermissionMode::Auto).await?;
     let b = Chat::new(pool, root, PermissionMode::Auto).await?;
-    let mut ids = Vec::with_capacity(2);
-    for chat in [&a, &b] {
-        ids.push(warm_and_stop(pool, chat).await?);
-    }
-    if ids[0] == ids[1] {
+    if warm_and_stop(pool, &a).await? == warm_and_stop(pool, &b).await? {
         return Err("两个独立会话复用了同一个原生 ID".into());
     }
     Ok(())
@@ -126,73 +135,49 @@ async fn warm_and_stop(pool: &HubPool, chat: &Chat) -> Result<String> {
         )
         .await?,
     )?;
-    if !woken.process_alive {
-        let _ = rpc(
-            pool,
-            "hub",
-            Command::SleepSession {
-                session_id: chat.id.clone(),
-            },
-        )
-        .await;
-        return Err("WakeSession 后进程未处于活跃状态".into());
-    }
-    let id = match woken.external_id {
-        Some(id) => id,
-        None => match wait_for_event(&mut rx, EVENT_TIMEOUT, |e| {
+    let id: Result<String> = async {
+        if !woken.process_alive {
+            return Err("WakeSession 后进程未处于活跃状态".into());
+        }
+        if let Some(id) = woken.external_id {
+            return Ok(id);
+        }
+        let env = wait_for_event(&mut rx, EVENT_TIMEOUT, |e| {
             matches!(
                 &e.event,
                 Event::SessionUpdated { session }
                     if session.id == chat.id && session.external_id.is_some()
             )
         })
-        .await
-        {
-            Ok(env) => match env.event {
-                Event::SessionUpdated { session } => {
-                    session.external_id.ok_or("唤醒后缺少原生 ID")?
-                }
-                _ => return Err("等待原生 ID 收到意外事件".into()),
-            },
-            Err(err) => {
-                let _ = rpc(
-                    pool,
-                    "hub",
-                    Command::SleepSession {
-                        session_id: chat.id.clone(),
-                    },
-                )
-                .await;
-                return Err(err.into());
-            }
-        },
-    };
-    let slept = session_from(
-        rpc(
-            pool,
-            "hub",
-            Command::SleepSession {
-                session_id: chat.id.clone(),
-            },
-        )
-        .await?,
-    )?;
-    if slept.process_alive {
-        return Err("SleepSession 后进程未主动停止".into());
+        .await?;
+        let Event::SessionUpdated { session } = env.event else {
+            return Err("等待原生 ID 收到意外事件".into());
+        };
+        session
+            .external_id
+            .ok_or_else(|| "唤醒后缺少原生 ID".into())
     }
-    if slept.external_id.as_deref() != Some(id.as_str()) {
-        return Err("SleepSession 后原生 ID 丢失或变更".into());
+    .await;
+    let slept = rpc(
+        pool,
+        "hub",
+        Command::SleepSession {
+            session_id: chat.id.clone(),
+        },
+    )
+    .await
+    .and_then(session_from);
+    let id = id?;
+    let slept = slept?;
+    if slept.process_alive || slept.external_id.as_deref() != Some(id.as_str()) {
+        return Err("SleepSession 未主动停止进程或丢失原生 ID".into());
     }
     Uuid::parse_str(&id)?;
     // 空线程没有对话，不会触发 SQLite 写入；此处校验独立落盘目录与工作目录元数据。
     let dir = chat.dir.join("cursor/acp-sessions").join(&id);
-    if !dir.is_dir() {
-        return Err("原生会话目录未写入当前会话隔离目录".into());
-    }
-    let cwd = chat.dir.join("workspace");
     let meta: Value = serde_json::from_slice(&fs::read(dir.join("meta.json"))?)?;
-    if meta["cwd"] != json!(cwd) {
-        return Err("原生会话 meta.json 的 cwd 不匹配".into());
+    if !dir.is_dir() || meta["cwd"] != json!(chat.dir.join("workspace")) {
+        return Err("原生会话目录或 meta.json 的 cwd 不匹配".into());
     }
     Ok(id)
 }
@@ -201,7 +186,6 @@ async fn warm_and_stop(pool: &HubPool, chat: &Chat) -> Result<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use tokio::process::Command as ProcessCommand;
 
     /// 无账号合成验证：专用目录优先于 `MESH_CURSOR_LIVE=1`，过滤旧模型并以低档完成零推理预热与停机。
     #[tokio::test]
@@ -271,22 +255,25 @@ rl.createInterface({{ input: process.stdin }}).on('line', (line) => {{
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_else(|| "/usr/bin:/bin".into());
         let mut cmd = ProcessCommand::new(std::env::current_exe()?);
-        cmd.args(["--exact", CASE, "--ignored"])
-            .env_clear()
+        cmd.env_clear()
             .env("PATH", &path_env)
             .env("HOME", real.path())
             .env("MESH_CURSOR_SMOKE_HOME", smoke.path())
             .env("MESH_CURSOR_LIVE", "1")
             .env("MESH_REAL_CURSOR_BIN", &fake)
             .env("MESHAGENT_HOME", real.path().join("active-hub"))
-            .env("CURSOR_API_KEY", "should-be-cleared")
-            .kill_on_drop(true);
-        let out = timeout(Duration::from_secs(45), cmd.output()).await??;
+            .env("CURSOR_API_KEY", "should-be-cleared");
+        run_ignored_case(CASE, Duration::from_secs(45), &mut cmd).await?;
+
+        let mut bogus = ProcessCommand::new(std::env::current_exe()?);
         assert!(
-            out.status.success(),
-            "合成零推理验证失败:\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            run_ignored_case(
+                "profile::missing_case_name",
+                Duration::from_secs(10),
+                &mut bogus
+            )
+            .await
+            .is_err()
         );
         Ok(())
     }
