@@ -59,6 +59,10 @@ pub(super) struct LiveState {
     pub in_flight_handoff: Option<PendingHandoff>,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
     pub mcp_dirty: bool,
+    /// 当前存活驱动启动时实际传入的自动压缩参数，用于窗口确认或切模型后重建驱动。
+    pub applied_auto_compact: Option<String>,
+    /// 本轮执行中发生切模型/切档位，收尾时清零 `context_limit`，防旧模型尾包污染新模型。
+    pub reset_context_on_finish: bool,
 }
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
@@ -141,6 +145,9 @@ impl LiveState {
             }
         }
         self.dispatched = false;
+        if std::mem::take(&mut self.reset_context_on_finish) {
+            self.session.context_limit = 0;
+        }
         let turn_id = self.turn_id.take().unwrap_or_else(|| "turn".to_owned());
         let model_label = self
             .turn_model_label
@@ -224,6 +231,8 @@ impl LiveSession {
                 pending_handoff: None,
                 in_flight_handoff: None,
                 mcp_dirty: false,
+                applied_auto_compact: None,
+                reset_context_on_finish: false,
             }),
             action: Mutex::new(()),
         }
@@ -243,9 +252,25 @@ impl LiveSession {
                     "Hub 正在停机，已拒绝启动新进程".into(),
                 ));
             }
+            let session = self.inner.lock().await.session.clone();
+            let raw_auto_compact = engine
+                .auto_compact
+                .read()
+                .await
+                .get(&session.provider)
+                .cloned();
+            let auto_compact = mesh_providers::auto_compact::resolve_launch_auto_compact(
+                session.provider,
+                raw_auto_compact.as_deref(),
+                session.context_limit,
+            );
             let stale_driver = {
                 let mut state = self.inner.lock().await;
-                if state.driver.is_some() && !state.mcp_dirty {
+                let auto_compact_dirty = state.applied_auto_compact != auto_compact;
+                let in_use = is_busy(state.session.status)
+                    || !state.pending.is_empty()
+                    || !state.pending_questions.is_empty();
+                if state.driver.is_some() && (in_use || (!state.mcp_dirty && !auto_compact_dirty)) {
                     return Ok(());
                 }
                 state.mcp_dirty = false;
@@ -253,6 +278,7 @@ impl LiveSession {
                     state.driver_gen = state.driver_gen.wrapping_add(1);
                     state.session.process_alive = false;
                     state.driver_started_at = None;
+                    state.applied_auto_compact = None;
                     state.driver.take()
                 } else {
                     None
@@ -262,18 +288,10 @@ impl LiveSession {
             if let Some(old_driver) = stale_driver {
                 stop_driver(old_driver).await;
             }
-            let session = self.inner.lock().await.session.clone();
             let provider = engine.providers.get(session.provider).ok_or_else(|| {
                 SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
             })?;
             let cwd = engine.resolve_working_dir(&session).await?;
-            let auto_compact = engine
-                .auto_compact
-                .read()
-                .await
-                .get(&session.provider)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty());
             let mut mcp_servers = engine
                 .store
                 .list_external_mcps()
@@ -302,7 +320,7 @@ impl LiveSession {
                 permission: session.permission,
                 external_id: session.external_id.clone(),
                 mcp_servers,
-                auto_compact,
+                auto_compact: auto_compact.clone(),
             };
             let (boxed, mut rx) = match provider.open(spec).await {
                 Ok(pair) => pair,
@@ -348,6 +366,7 @@ impl LiveSession {
                 state.driver_gen = state.driver_gen.saturating_add(1);
                 let generation = state.driver_gen;
                 state.driver = Some(Arc::clone(&driver));
+                state.applied_auto_compact = auto_compact;
                 state.mark_active(now);
                 let emit = if alive_now && !state.session.process_alive {
                     state.session.process_alive = true;
@@ -412,6 +431,7 @@ impl LiveSession {
             }
             state.driver_gen = state.driver_gen.saturating_add(1);
             state.driver_started_at = None;
+            state.applied_auto_compact = None;
             let emit = if state.session.process_alive {
                 state.session.process_alive = false;
                 Some(state.session.clone())
@@ -439,6 +459,7 @@ impl LiveSession {
             let was_alive = state.session.process_alive;
             state.session.process_alive = false;
             state.driver_started_at = None;
+            state.applied_auto_compact = None;
             let emit = was_alive.then(|| state.session.clone());
             (state.driver.take(), emit)
         };
@@ -518,5 +539,56 @@ mod tests {
         assert!(state.idle_elapsed(after_sleep) >= Duration::from_secs(20 * 60));
         // 若系统时间回调，不产生负值，仍按单调时钟保底。
         assert!(state.idle_elapsed(5_000) < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn wake_while_busy_defers_auto_compact_rebuild_until_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::sessions::SessionManager;
+        use crate::storage::{SqliteStore, Store};
+        use std::collections::BTreeMap;
+        let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await?;
+        let store = Arc::new(SqliteStore::open_in_memory().await?);
+        let mut s = sample_session();
+        s.cwd = None;
+        store.save_session(&s).await?;
+        let mut reg = mesh_providers::ProviderRegistry::new();
+        reg.register(Arc::new(mesh_providers::MockDriver::new()));
+        let manager = SessionManager::new(store, Arc::new(reg), root.clone());
+        manager.wake_session(&s.id).await?;
+        let live = manager.live_for(&s.id).await?;
+        let first = {
+            let mut st = live.inner.lock().await;
+            assert_eq!(st.driver_gen, 1);
+            assert_eq!(st.applied_auto_compact, None);
+            st.session.status = SessionStatus::Running;
+            st.driver.clone().ok_or("缺少已启动驱动")?
+        };
+        // 忙中压缩参数变化（如首轮上报窗口改变换算结果）：重复 wake 不得重建并中断当前驱动。
+        let cfg = BTreeMap::from([(ProviderKind::Mock, "85%".into())]);
+        manager.set_auto_compact(cfg).await;
+        manager.wake_session(&s.id).await?;
+        {
+            let mut st = live.inner.lock().await;
+            assert_eq!(st.driver_gen, 1);
+            assert_eq!(st.applied_auto_compact, None);
+            let cur = st.driver.as_ref().ok_or("驱动被意外卸载")?;
+            assert!(Arc::ptr_eq(&first, cur));
+            st.session.status = SessionStatus::Idle;
+        }
+        // 回到空闲后再次唤醒，延迟生效并重建为新压缩参数。
+        manager.wake_session(&s.id).await?;
+        let st = live.inner.lock().await;
+        assert_eq!(st.driver_gen, 3);
+        assert!(!Arc::ptr_eq(
+            &first,
+            st.driver.as_ref().ok_or("驱动未重建")?
+        ));
+        assert_eq!(st.applied_auto_compact.as_deref(), Some("85%"));
+        drop(st);
+        manager.shutdown_all().await;
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        Ok(())
     }
 }

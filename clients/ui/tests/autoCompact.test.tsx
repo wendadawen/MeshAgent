@@ -1,0 +1,95 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PROVIDERS } from "../src/bridge/mockData";
+import { useMesh } from "../src/state/store";
+import type { ProviderInfo } from "../src/state/types";
+import { AgentDetail } from "../src/views/settings/AgentPages";
+
+const hubActions = vi.hoisted(() => ({
+  setProviderAutoCompact: vi.fn(async () => {}),
+}));
+
+vi.mock("../src/state/hubActions", async (original) => ({
+  ...(await original<typeof import("../src/state/hubActions")>()),
+  ...hubActions,
+}));
+
+const codexWithPercent: ProviderInfo = {
+  ...PROVIDERS.find((p) => p.kind === "codex")!,
+  auto_compact: {
+    mode: "configurable",
+    supports_off: true,
+    supports_percent: true,
+    min_tokens: 1000,
+    presets: ["off", "85%", "95%"],
+  },
+};
+
+beforeEach(() => {
+  hubActions.setProviderAutoCompact.mockClear();
+  useMesh.setState({
+    providers: PROVIDERS.map((p) => (p.kind === "codex" ? codexWithPercent : p)),
+    enabledModels: {},
+    autoCompact: {},
+    connection: { state: "connected", hubId: "h1", hubName: "测试 Hub", mode: "lan" },
+    currentLink: {
+      id: "link-1",
+      name: "Mac",
+      level: "admin",
+      created_at: 0,
+      last_seen_at: 0,
+      online: true,
+    },
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("自动压缩百分比设置", () => {
+  it("Codex 支持百分比预设、窗口未知提示，并保留关闭与旧绝对值输入", async () => {
+    useMesh.setState({ autoCompact: { codex: "900000" } });
+    render(<AgentDetail kind="codex" onBack={() => {}} />);
+
+    expect(screen.getByText(/窗口未知时暂用原生默认/)).toBeTruthy();
+    const input = screen.getByPlaceholderText("如 off / 85% / 900K") as HTMLInputElement;
+    expect(input.value).toBe("900000");
+
+    fireEvent.click(screen.getByRole("button", { name: "85%" }));
+    await waitFor(() =>
+      expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("codex", "85%"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭（仅手动）" }));
+    await waitFor(() =>
+      expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("codex", "off"),
+    );
+
+    fireEvent.change(input, { target: { value: "800K" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("codex", "800K"),
+    );
+  });
+
+  it("Claude 原生透传百分比，Cursor 与 Agy 不提供虚假输入框或开关", async () => {
+    const { rerender } = render(<AgentDetail kind="claude" onBack={() => {}} />);
+    expect(screen.queryByText(/窗口未知时暂用原生默认/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "85%" }));
+    await waitFor(() =>
+      expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("claude", "85%"),
+    );
+
+    rerender(<AgentDetail kind="cursor" onBack={() => {}} />);
+    expect(screen.getByText("云端托管")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+
+    rerender(<AgentDetail kind="agy" onBack={() => {}} />);
+    expect(screen.getByText("默认 (~512K)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+});

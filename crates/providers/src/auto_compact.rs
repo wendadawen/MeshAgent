@@ -21,9 +21,9 @@ pub fn auto_compact_spec(provider: ProviderKind) -> AutoCompactSpec {
         },
         ProviderKind::Codex => AutoCompactSpec::Configurable {
             supports_off: true,
-            supports_percent: false,
+            supports_percent: true,
             min_tokens: MIN_AUTO_COMPACT_TOKENS,
-            presets: vec!["off".into(), "900000".into()],
+            presets: vec!["off".into(), "85%".into(), "95%".into()],
         },
         ProviderKind::Mock => AutoCompactSpec::Configurable {
             supports_off: true,
@@ -68,17 +68,76 @@ pub fn normalize_auto_compact(provider: ProviderKind, raw: &str) -> Result<Optio
             if trimmed.eq_ignore_ascii_case("off") {
                 return Ok(Some("off".into()));
             }
-            if trimmed.ends_with('%') {
-                return Err(
-                    "Codex 自动压缩仅支持 off 或具体 token 上限（如 900K），不支持百分比".into(),
-                );
+            if let Some(pct) = parse_percent(trimmed) {
+                return Ok(Some(format!("{pct}%")));
             }
-            if let Some(tokens) = parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS) {
+            if !trimmed.ends_with('%')
+                && let Some(tokens) = parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS)
+            {
                 return Ok(Some(tokens.to_string()));
             }
-            Err("Codex 自动压缩仅支持 off 或 token 上限（如 900K、900000）".into())
+            Err(
+                "Codex 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 1K 的 token 上限（如 900K）"
+                    .into(),
+            )
         }
     }
+}
+
+/// 将厂商级自动压缩策略按当前会话已确认的上下文窗口解析为 `SessionLaunchSpec.auto_compact`。
+///
+/// - Claude 原生支持百分比、`"off"` 与绝对 token，直接透传；
+/// - Codex：`"off"` 与合法绝对 token 保留透传；整数百分比仅在窗口可靠（`context_limit >= 1K`）
+///   时换算为 token 阈值，窗口未知时返回 `None`（使用原生默认，不写入猜测阈值）；
+/// - Cursor / Agy 不支持自定义覆盖，始终返回 `None`。
+pub fn resolve_launch_auto_compact(
+    provider: ProviderKind,
+    policy: Option<&str>,
+    context_limit: u64,
+) -> Option<String> {
+    let trimmed = policy.map(str::trim).filter(|s| !s.is_empty())?;
+    match provider {
+        ProviderKind::Cursor | ProviderKind::Agy => None,
+        ProviderKind::Claude | ProviderKind::Mock => Some(trimmed.to_owned()),
+        ProviderKind::Codex => {
+            if trimmed.eq_ignore_ascii_case("off") {
+                return Some("off".into());
+            }
+            if let Some(pct) = parse_percent(trimmed) {
+                return percent_to_tokens(context_limit, pct).map(|n| n.to_string());
+            }
+            if trimmed.ends_with('%') {
+                return None;
+            }
+            parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS).map(|n| n.to_string())
+        }
+    }
+}
+
+/// 将传给 Codex 驱动的启动策略解析为 `model_auto_compact_token_limit` 整数参数：
+/// - `"off"` -> `Some(0)`（显式关闭自动压缩）；
+/// - 合法绝对 token（`>= 1K`）-> `Some(tokens)`；
+/// - 未换算百分比或空值/非法值 -> `None`（回退原生默认，绝不猜测或误传 0 关闭）。
+pub(crate) fn parse_codex_launch_auto_compact(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Some(0);
+    }
+    if trimmed.ends_with('%') {
+        return None;
+    }
+    parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS)
+}
+
+fn percent_to_tokens(context_limit: u64, pct: u32) -> Option<u64> {
+    if context_limit < MIN_AUTO_COMPACT_TOKENS || !(1..=100).contains(&pct) {
+        return None;
+    }
+    let scaled = ((u128::from(context_limit) * u128::from(pct)) + 50) / 100;
+    let upper = context_limit.min(MAX_AUTO_COMPACT_TOKENS);
+    u64::try_from(scaled)
+        .ok()
+        .map(|n| n.clamp(MIN_AUTO_COMPACT_TOKENS, upper))
 }
 
 fn parse_percent(raw: &str) -> Option<u32> {
@@ -144,11 +203,81 @@ mod tests {
             Ok(Some("off".into()))
         );
         assert_eq!(
+            normalize_auto_compact(ProviderKind::Codex, "85%"),
+            Ok(Some("85%".into()))
+        );
+        assert_eq!(
             normalize_auto_compact(ProviderKind::Codex, "900K"),
             Ok(Some("900000".into()))
         );
-        assert!(normalize_auto_compact(ProviderKind::Codex, "80%").is_err());
+        assert!(normalize_auto_compact(ProviderKind::Codex, "0%").is_err());
+        assert!(normalize_auto_compact(ProviderKind::Codex, "101%").is_err());
+        assert!(normalize_auto_compact(ProviderKind::Codex, "85.5%").is_err());
+        assert!(normalize_auto_compact(ProviderKind::Codex, "500").is_err());
 
         assert!(normalize_auto_compact(ProviderKind::Cursor, "90%").is_err());
+    }
+
+    #[test]
+    fn resolves_launch_policy_by_provider_and_confirmed_window() {
+        // Claude 原生透传百分比与关闭，不依赖会话窗口。
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Claude, Some("85%"), 0),
+            Some("85%".into())
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Claude, Some("off"), 0),
+            Some("off".into())
+        );
+
+        // Codex 百分比仅在有可靠窗口时换算，窗口未知或过小回退原生默认。
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("85%"), 0),
+            None
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("85%"), 500),
+            None
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("85%"), 258_400),
+            Some("219640".into())
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("1%"), 50_000),
+            Some("1000".into())
+        );
+        // 保留关闭与旧绝对配置。
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("off"), 0),
+            Some("off".into())
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("900K"), 0),
+            Some("900000".into())
+        );
+        // Cursor / Agy 不伪造覆盖。
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Cursor, Some("85%"), 200_000),
+            None
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Agy, Some("85%"), 512_000),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_codex_launch_tokens_safely() {
+        assert_eq!(parse_codex_launch_auto_compact(None), None);
+        assert_eq!(parse_codex_launch_auto_compact(Some("  ")), None);
+        assert_eq!(parse_codex_launch_auto_compact(Some("OFF")), Some(0));
+        assert_eq!(
+            parse_codex_launch_auto_compact(Some("219640")),
+            Some(219_640)
+        );
+        assert_eq!(parse_codex_launch_auto_compact(Some("900K")), Some(900_000));
+        assert_eq!(parse_codex_launch_auto_compact(Some("85%")), None);
+        assert_eq!(parse_codex_launch_auto_compact(Some("0")), None);
     }
 }
