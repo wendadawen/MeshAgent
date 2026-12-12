@@ -6,7 +6,7 @@
 
 1. **克制与必要**：每个包、模块与抽象层都必须有明确必要性；拒绝空壳目录、历史兼容补丁与过度设计。
 2. **含义统一、职责单一**：命名清晰无歧义，不把不同层次的功能塞进同一个杂物目录。
-3. **充分解耦、接口高度抽象**：跨层与跨模块交接**只通过 7 个核心抽象接口文件**（见 `docs/DESIGN.md`），严禁绕过接口直调内部实现。
+3. **充分解耦、接口高度抽象**：跨层与跨模块交接**只通过已冻结的显式契约**（见 `docs/DESIGN.md`），严禁绕过接口直调内部实现。
 4. **中文注释优先**：代码注释、设计文档与界面文案统一使用简体中文（简明直白，代码标识符与协议字段保持标准英文）。
 5. **追根因、不敷衍**：测试或守卫变红只修根因，严禁放宽阈值、删除测试或打表面补丁。
 6. **核心纯净、重外围外置**：浏览器控制等重型外围能力通过标准外部 MCP 挂载，绝不侵入主程序。
@@ -16,10 +16,11 @@
 - **Rust Workspace 单向无环依赖**：
   - `crates/protocol`：零内部依赖，唯一数据契约源，自动导出前端 TypeScript 类型至 `clients/ui/src/protocol/generated/`。
   - `crates/transport`：仅依赖 `protocol`。
-  - `crates/providers`：仅依赖 `protocol`。
+  - `crates/execution`：仅依赖 `protocol`，统一约束会话 CLI 与托管命令的进程边界。
+  - `crates/providers`：仅依赖 `protocol`、`execution`。
   - `crates/connector`：仅依赖 `protocol`、`transport`。
   - `crates/updater`：零内部依赖，桌面端与移动端共用的更新镜像路由、minisign 验签与安全下载引擎。
-  - `crates/server`：依赖 `protocol`、`transport`、`providers`。
+  - `crates/server`：依赖 `protocol`、`transport`、`providers`、`execution`。
     - 内部严格三层单向：`[storage, workspace]`（互不依赖）→ `sessions` → `[team, gateway]`（互不依赖）。
   - `clients/desktop`、`clients/mobile`：仅依赖 `protocol`、`connector`、`updater`（严禁触碰 `transport` 或 `server` 内部实现）。
 - **前端 `clients/ui` 四层单向解耦**：
@@ -30,7 +31,7 @@
 
 ## 3. 并行开发契约
 
-1. **先冻契约、再并行派工**：修改 `crates/protocol` 或 7 个核心抽象接口文件必须先在主分支落地冻结。
+1. **先冻契约、再并行派工**：修改 `crates/protocol` 或跨模块抽象接口必须先在主分支落地冻结。
 2. **独立 worktree 严格划界**：并行任务在各自独立 worktree 中开发指定包，严禁修改范围外的包与公共契约。
 3. **先审阅再合入**：每个分支合入主分支前必须通过架构守卫、测试验证与架构一致性审阅。
 
