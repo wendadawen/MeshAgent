@@ -258,19 +258,9 @@ function HistoryApproval({ sessionId, part }: { sessionId: string; part: Approva
     ? sessions.find((s) => s.id === part.historySourceId)
     : undefined;
   const reason = part.reason || part.command;
-  const scopeKey = JSON.stringify([
-    hubId,
-    serverNodeId,
-    linkId,
-    sessionId,
-    part.id,
-    part.ts,
-    reason,
-    blocked,
-  ]);
+  const scopeKey = JSON.stringify([hubId, serverNodeId, linkId, sessionId, part.id, part.ts]);
   return (
     <HistoryApprovalCard
-      key={scopeKey}
       scopeKey={scopeKey}
       reason={reason}
       decision={part.decision}

@@ -60,13 +60,15 @@ export function ApprovalCard(props: {
   );
 }
 
+type HistorySource = { value: string; label: string; description: string };
+
 export function HistoryApprovalCard(props: {
   scopeKey?: string;
   reason: string;
   decision: ApprovalDecision | null;
   cancelled: boolean;
   blocked: string | null;
-  sources: { value: string; label: string; description: string }[];
+  sources: HistorySource[];
   grantedSource?: string;
   onRespond: (sourceId: string | null) => Promise<boolean>;
 }) {
@@ -78,69 +80,8 @@ export function HistoryApprovalCard(props: {
     seen.add(s.value);
     return true;
   });
-  const resetKey = JSON.stringify([props.scopeKey ?? null, props.blocked, props.reason, pending]);
-
-  const [prevResetKey, setPrevResetKey] = useState(resetKey);
-  const [picked, setPicked] = useState<{ value: string; description: string } | null>(null);
-  const [sending, setSending] = useState(false);
-  const lockRef = useRef<{ resetKey: string; token: number } | null>(null);
-  const tokenRef = useRef(0);
-
-  // 同位置切换 Hub、会话、审批卡、理由或禁用态时同步清空，不留异步窗口。
-  if (prevResetKey !== resetKey) {
-    setPrevResetKey(resetKey);
-    if (picked !== null) setPicked(null);
-    if (sending) setSending(false);
-  }
-
-  const selected = picked
-    ? sources.find((s) => s.value === picked.value && s.description === picked.description)
-    : undefined;
-  // 来源移除、归档或描述变化后立即清选，即使恢复也必须重新人工确认。
-  if (picked !== null && !selected) {
-    setPicked(null);
-  }
-
-  useEffect(() => {
-    tokenRef.current += 1;
-    lockRef.current = null;
-    return () => {
-      tokenRef.current += 1;
-      lockRef.current = null;
-    };
-  }, [resetKey]);
-
-  const disabled = !pending || sending || Boolean(props.blocked);
-  const placeholder = props.blocked ?? (sources.length ? "请选择来源会话" : "暂无可选会话");
-
-  function onSelectSource(value: string) {
-    if (disabled || !value) {
-      setPicked(null);
-      return;
-    }
-    const match = sources.find((s) => s.value === value);
-    setPicked(match ? { value: match.value, description: match.description } : null);
-  }
-
-  async function respond(id: string | null) {
-    if (disabled || lockRef.current?.resetKey === resetKey) return;
-    if (id !== null && (!id || !sources.some((s) => s.value === id))) return;
-    const token = (tokenRef.current += 1);
-    lockRef.current = { resetKey, token };
-    setSending(true);
-    let ok = false;
-    try {
-      // 成功后等待 Hub 的审批结果，不用本地选择冒充已授权来源。
-      ok = await props.onRespond(id);
-    } catch {
-      ok = false;
-    }
-    if (!ok && tokenRef.current === token) {
-      lockRef.current = null;
-      setPicked(null);
-      setSending(false);
-    }
-  }
+  // 单一边界隔离表单局部状态：上下文、理由或禁用态变化时重新挂载表单。
+  const formKey = JSON.stringify([props.scopeKey ?? null, props.blocked, props.reason]);
 
   return (
     <div className={`${styles.card} ${styles.history} ${pending ? styles.warn : styles.settled}`}>
@@ -164,38 +105,100 @@ export function HistoryApprovalCard(props: {
         </div>
       ) : null}
       {pending ? (
-        <>
-          <div>
-            仅本次授权，只读。当前会话可反复查阅你确认时已保存的对话正文，不含思考、附件、工具记录或后续消息。
-          </div>
-          <label className={styles.source}>
-            来源会话
-            <Select
-              wide
-              value={selected?.value ?? ""}
-              disabled={disabled || !sources.length}
-              onChange={onSelectSource}
-              groups={[{ options: [{ value: "", label: placeholder }, ...sources] }]}
-            />
-          </label>
-          {selected ? <div className={styles.reason}>{selected.description}</div> : null}
-          <div className={styles.actions}>
-            <Button
-              variant="primary"
-              disabled={disabled || !selected}
-              onClick={() => selected && void respond(selected.value)}
-            >
-              仅允许本次查阅
-            </Button>
-            <Button disabled={disabled} onClick={() => void respond(null)}>
-              拒绝
-            </Button>
-          </div>
-        </>
+        <HistoryApprovalForm
+          key={formKey}
+          blocked={props.blocked}
+          sources={sources}
+          onRespond={props.onRespond}
+        />
       ) : props.decision === "allow" && props.grantedSource ? (
         <div className={styles.reason}>只读来源：{props.grantedSource}</div>
       ) : null}
     </div>
+  );
+}
+
+function HistoryApprovalForm(props: {
+  blocked: string | null;
+  sources: HistorySource[];
+  onRespond: (sourceId: string | null) => Promise<boolean>;
+}) {
+  const [picked, setPicked] = useState<{ value: string; description: string } | null>(null);
+  const [sending, setSending] = useState(false);
+  const busy = useRef(false);
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const selected = picked
+    ? props.sources.find((s) => s.value === picked.value && s.description === picked.description)
+    : undefined;
+  // 来源移除、归档或描述变化后清选，即使恢复也必须重新人工确认。
+  useEffect(() => {
+    if (picked && !selected) setPicked(null);
+  }, [picked, selected]);
+
+  const disabled = sending || Boolean(props.blocked);
+  const placeholder = props.blocked ?? (props.sources.length ? "请选择来源会话" : "暂无可选会话");
+
+  function selectSource(value: string) {
+    const match = value ? props.sources.find((s) => s.value === value) : undefined;
+    setPicked(match ? { value: match.value, description: match.description } : null);
+  }
+
+  async function respond(id: string | null) {
+    if (disabled || busy.current) return;
+    if (id !== null && (!id || !props.sources.some((s) => s.value === id))) return;
+    busy.current = true;
+    setSending(true);
+    let ok = false;
+    try {
+      // 成功后等待 Hub 的审批结果，不用本地选择冒充已授权来源。
+      ok = await props.onRespond(id);
+    } catch {
+      ok = false;
+    }
+    if (!ok && alive.current) {
+      busy.current = false;
+      setPicked(null);
+      setSending(false);
+    }
+  }
+
+  return (
+    <>
+      <div>
+        仅本次授权，只读。当前会话可反复查阅你确认时已保存的对话正文，不含思考、附件、工具记录或后续消息。
+      </div>
+      <label className={styles.source}>
+        来源会话
+        <Select
+          wide
+          value={selected?.value ?? ""}
+          disabled={disabled || !props.sources.length}
+          onChange={selectSource}
+          groups={[{ options: [{ value: "", label: placeholder }, ...props.sources] }]}
+        />
+      </label>
+      {selected ? <div className={styles.reason}>{selected.description}</div> : null}
+      <div className={styles.actions}>
+        <Button
+          variant="primary"
+          disabled={disabled || !selected}
+          onClick={() => selected && void respond(selected.value)}
+        >
+          仅允许本次查阅
+        </Button>
+        <Button disabled={disabled} onClick={() => void respond(null)}>
+          拒绝
+        </Button>
+      </div>
+    </>
   );
 }
 

@@ -423,19 +423,16 @@ describe("单次查阅授权", () => {
   });
 
   it("展示卡同位置复用防错批：空来源不默认放行，切换/失活清选择，连点与异常不穿透不锁死", async () => {
-    const sources = [
-      { value: "", label: "异常空项", description: "空" },
-      { value: a.id, label: "a · 会话 A", description: "会话 A · /p1 · a" },
-      { value: b.id, label: "b · 会话 B", description: "会话 B · /p2 · b" },
-    ];
+    const srcA = { value: a.id, label: "a · 会话 A", description: "会话 A · /p1 · a" };
+    const srcB = { value: b.id, label: "b · 会话 B", description: "会话 B · /p2 · b" };
+    const sources = [{ value: "", label: "异常空项", description: "空" }, srcA, srcB];
     let resolveFirst!: (ok: boolean) => void;
     const onRespond = vi
       .fn<(id: string | null) => Promise<boolean>>()
       .mockImplementationOnce(() => new Promise<boolean>((r) => (resolveFirst = r)))
       .mockRejectedValueOnce(new Error("网络中断"))
       .mockResolvedValueOnce(true);
-
-    const view = render(
+    const card = (patch: Partial<Parameters<typeof HistoryApprovalCard>[0]> = {}) => (
       <HistoryApprovalCard
         scopeKey="hub1:s1:a1"
         reason="理由一"
@@ -444,102 +441,50 @@ describe("单次查阅授权", () => {
         blocked={null}
         sources={sources}
         onRespond={onRespond}
-      />,
+        {...patch}
+      />
     );
-    // 空值来源被过滤，无默认选中且不能直接授权。
+
+    const view = render(card());
     expect(Array.from(select().options, (o) => o.value)).toEqual(["", a.id, b.id]);
     expect(select().value).toBe("");
     expect(grant().disabled).toBe(true);
     expect(screen.queryByText("允许执行")).toBeNull();
 
-    // 同位置切换 scopeKey / 理由 / 来源描述变化 / 失活再恢复，均清掉旧选择。
+    // 同位置切换 scopeKey、来源失活再恢复、同 ID 描述变化，均清空旧选择。
     choose(a.id);
-    view.rerender(
-      <HistoryApprovalCard
-        scopeKey="hub2:s1:a1"
-        reason="理由一"
-        decision={null}
-        cancelled={false}
-        blocked={null}
-        sources={sources}
-        onRespond={onRespond}
-      />,
-    );
+    view.rerender(card({ scopeKey: "hub2:s1:a1" }));
     expect(select().value).toBe("");
-    expect(grant().disabled).toBe(true);
+
+    choose(a.id);
+    view.rerender(card({ scopeKey: "hub2:s1:a1", sources: [srcB] }));
+    view.rerender(card({ scopeKey: "hub2:s1:a1", sources }));
+    expect(select().value).toBe("");
 
     choose(a.id);
     view.rerender(
-      <HistoryApprovalCard
-        scopeKey="hub2:s1:a1"
-        reason="理由一"
-        decision={null}
-        cancelled={false}
-        blocked={null}
-        sources={[sources[2]!]}
-        onRespond={onRespond}
-      />,
-    );
-    expect(select().value).toBe("");
-    view.rerender(
-      <HistoryApprovalCard
-        scopeKey="hub2:s1:a1"
-        reason="理由一"
-        decision={null}
-        cancelled={false}
-        blocked={null}
-        sources={sources}
-        onRespond={onRespond}
-      />,
-    );
-    expect(select().value).toBe("");
-    expect(grant().disabled).toBe(true);
-
-    choose(a.id);
-    view.rerender(
-      <HistoryApprovalCard
-        scopeKey="hub2:s1:a1"
-        reason="理由一"
-        decision={null}
-        cancelled={false}
-        blocked={null}
-        sources={[
-          { value: a.id, label: "a · 已被替身替换", description: "新标题 · /p9 · a" },
-          { value: b.id, label: "b · 会话 B", description: "会话 B · /p2 · b" },
-        ]}
-        onRespond={onRespond}
-      />,
+      card({
+        scopeKey: "hub2:s1:a1",
+        sources: [{ ...srcA, description: "新标题 · /p9 · a" }, srcB],
+      }),
     );
     expect(select().value).toBe("");
 
-    // 同一渲染帧内同步连点授权与拒绝，只发送一次；在途切卡后旧回包不污染新卡。
+    // 同帧同步连点只触发一次；在途切卡后旧回包不污染新卡。
     choose(b.id);
     act(() => {
       fireEvent.click(grant());
       fireEvent.click(deny());
     });
-    expect(onRespond).toHaveBeenCalledTimes(1);
-    expect(onRespond).toHaveBeenLastCalledWith(b.id);
+    expect(onRespond.mock.calls).toEqual([[b.id]]);
 
-    view.rerender(
-      <HistoryApprovalCard
-        scopeKey="hub2:s1:a2"
-        reason="理由二"
-        decision={null}
-        cancelled={false}
-        blocked={null}
-        sources={sources}
-        onRespond={onRespond}
-      />,
-    );
+    view.rerender(card({ scopeKey: "hub2:s1:a2", reason: "理由二" }));
     choose(a.id);
-    await act(async () => {
-      resolveFirst(false);
-    });
+    await act(async () => resolveFirst(false));
     expect(select().value).toBe(a.id);
     expect(grant().disabled).toBe(false);
 
-    // onRespond 抛出异常后清空选择并恢复可拒绝，绝不永久锁死。
+    // 异常时清空选择并恢复可拒绝，不锁死。
     fireEvent.click(grant());
     await waitFor(() => expect(deny().disabled).toBe(false));
     expect(select().value).toBe("");
