@@ -225,22 +225,10 @@ describe("本机登录时启动 Hub 开关", () => {
   });
 
   it("远端主机与无能力端隐藏开关，且动作层拒绝误改本机登录项", async () => {
-    const remoteEnv = await setupMock({
-      hub: REMOTE_HUB,
-      hubs: [LOCAL_HUB, REMOTE_HUB],
-    });
-    try {
-      render(<HubServicePage />);
-      expect(screen.queryByRole("switch", { name: "登录时启动 Hub" })).toBeNull();
-      expect(await setHubAutoStart(true)).toBe(false);
-      expect(remoteEnv.setLocalHubAutoStart).not.toHaveBeenCalled();
-    } finally {
-      remoteEnv.stop();
-      cleanup();
-    }
-
-    const unsupportedCases = [
+    const blockedCases = [
+      { hub: REMOTE_HUB, hubs: [LOCAL_HUB, REMOTE_HUB] },
       {
+        hub: LOCAL_HUB,
         localHub: {
           supported: true,
           running: true,
@@ -249,19 +237,16 @@ describe("本机登录时启动 Hub 开关", () => {
           autoStartEnabled: false,
         },
       },
+      { hub: LOCAL_HUB, localHub: { supported: true, running: true, pairingCode: null } },
+      { hub: LOCAL_HUB, omitSetter: true },
       {
-        localHub: { supported: true, running: true, pairingCode: null },
-      },
-      {
-        omitSetter: true,
-      },
-      {
+        hub: LOCAL_HUB,
         caps: { platform: "android" as const, canStartLocalHub: false },
         localHub: { supported: false, running: false, pairingCode: null },
       },
     ];
-    for (const extra of unsupportedCases) {
-      const env = await setupMock({ hub: LOCAL_HUB, ...extra });
+    for (const item of blockedCases) {
+      const env = await setupMock(item);
       try {
         render(<HubServicePage />);
         expect(screen.queryByRole("switch", { name: "登录时启动 Hub" })).toBeNull();
@@ -313,8 +298,11 @@ describe("本机登录时启动 Hub 开关", () => {
 
       useMesh.setState({ toasts: [] });
       mode = "defer";
+      const callsBefore = env.setLocalHubAutoStart.mock.calls.length;
       fireEvent.click(toggle);
       await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(true));
+      expect(await setHubAutoStart(true)).toBe(false);
+      expect(env.setLocalHubAutoStart).toHaveBeenCalledTimes(callsBefore + 1);
 
       await act(async () => {
         await connectHub(REMOTE_HUB.hubId);

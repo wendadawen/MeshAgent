@@ -6,6 +6,7 @@ import type {
   HubConnectionState,
   HubEntry,
   HubNetworkPatch,
+  LocalHubStatus,
   SaveFileInput,
   WorkspaceEditor,
 } from "../bridge/interface";
@@ -13,7 +14,14 @@ import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../p
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { fail, reportError } from "./errors";
-import { adoptLocalHub, bindLocalHub, refreshLocalHub } from "./localHub";
+import {
+  EMPTY_LOCAL_HUB,
+  adoptLocalHubWith,
+  isOnThisMachine,
+  refreshLocalHubStatus,
+  restartLocalHubWith,
+  startLocalHubWith,
+} from "./localHub";
 import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
 import { ingest, loadingBuffers, restoreSessionList, toast, useMesh } from "./store";
@@ -59,6 +67,10 @@ export const subscribeHostResume = (handler: () => void) =>
 export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.resolve(true));
 export const canOpenLocalPath = () => Boolean(bridge?.openLocalPath);
 export const canOpenWorkspaceEditor = () => Boolean(bridge?.openWorkspaceEditor);
+export const canSetLocalHubAutoStart = () =>
+  Boolean(bridge?.capabilities.canStartLocalHub && bridge.setLocalHubAutoStart);
+export const canAutoStartLocalHub = (status: LocalHubStatus) =>
+  canSetLocalHubAutoStart() && status.supported && status.autoStartSupported === true;
 export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
   bridge?.saveFile ? bridge.saveFile(input) : Promise.resolve(null);
 export const writeNativeClipboard = (text: string): Promise<boolean | null> =>
@@ -110,12 +122,7 @@ export function openWorkspaceEditor(
     void bridge.openWorkspaceEditor(hubId, sessionId, editor, relativePath).catch(reportError);
 }
 
-/** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
-export function isOnThisMachine(hub: HubEntry | undefined): boolean {
-  return (
-    hub?.lanUrls.some((url) => /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(url)) ?? false
-  );
-}
+export { isOnThisMachine };
 
 function requireBridge(): ClientBridge {
   if (!bridge) throw new Error("通信桥未就绪");
@@ -205,17 +212,10 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = usePrefs.subscribe((state, prev) => {
     if (state.notify !== prev.notify) pushNotifyPrefs();
   });
-  const offLocalHub = bindLocalHub({
-    bridge: b,
-    connectHub,
-    stopHub: async () => {
-      await invoke({ type: "stop_hub" });
-    },
-  });
+  useMesh.setState({ localHub: EMPTY_LOCAL_HUB });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
-    offLocalHub();
     offPrefs();
     offBack();
     offResume();
@@ -228,10 +228,10 @@ export function startConnection(b: ClientBridge): () => void {
 
 async function bootstrap(b: ClientBridge, gen: number) {
   try {
-    await refreshLocalHub();
+    await refreshLocalHub(gen);
     const saved = await b.listHubs();
     if (gen !== generation) return;
-    const hubs = saved.length > 0 ? saved : await adoptLocalHub();
+    const hubs = saved.length > 0 ? saved : await adoptLocalHubWith(b);
     if (gen !== generation) return;
     useMesh.setState({ hubs });
     const lastId = usePrefs.getState().lastHubId;
@@ -319,7 +319,42 @@ export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): P
   return updated;
 }
 
-export { restartLocalHub, startLocalHub } from "./localHub";
+/** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则立即重连当前 Hub（不等重连退避）。 */
+export function startLocalHub() {
+  const gen = generation;
+  return startLocalHubWith(requireBridge(), connectHub, () => gen === generation);
+}
+
+/** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起并重连。 */
+export function restartLocalHub() {
+  const gen = generation;
+  return restartLocalHubWith(
+    requireBridge(),
+    async () => {
+      await invoke({ type: "stop_hub" });
+    },
+    connectHub,
+    () => gen === generation,
+  );
+}
+
+/** 显式开启或关闭同机 Hub 登录自启（不启停服务，仅在当前连接周期有效时写回 useMesh.localHub）。 */
+export async function setLocalHubAutoStart(enabled: boolean): Promise<LocalHubStatus | null> {
+  const b = bridge;
+  const gen = generation;
+  const setter = b?.setLocalHubAutoStart;
+  if (!b || !b.capabilities.canStartLocalHub || !setter) {
+    throw fail("unsupported", "当前平台不支持设置登录时启动 Hub");
+  }
+  const next = await setter(enabled);
+  if (gen !== generation) return null;
+  useMesh.setState({ localHub: next });
+  return next;
+}
+
+function refreshLocalHub(gen = generation) {
+  return refreshLocalHubStatus(bridge, () => gen === generation);
+}
 
 /** 用配对码添加或重新配对 Hub：无当前 Hub 或重配当前 Hub（如被踢后重连）时立即用新凭证连接。 */
 export async function pairHub(code: string): Promise<HubEntry> {

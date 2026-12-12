@@ -48,29 +48,17 @@ function idleOptions(current: number | null) {
   }));
 }
 
-function CopyPathButton(props: { path?: string; notice: string }) {
-  return (
-    <Button
-      size="xs"
-      disabled={!props.path}
-      onClick={() => props.path && copyText(props.path, props.notice)}
-    >
-      复制
-    </Button>
-  );
-}
-
 export function HubServicePage() {
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
   const busy = useMesh((s) => s.localHubBusy);
+  const localHub = useMesh((s) => s.localHub);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
   const delegatedModels = useMesh((s) => s.delegatedModels);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
-  const autoStart = hubActions.useLocalHubAutoStart();
   const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
   const canEdit = online && isAdmin;
   const server = connection.state === "connected" ? connection.server : null;
@@ -79,27 +67,34 @@ export function HubServicePage() {
   const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
   const canRestartLocal = isLocal && canLocalStart;
   const canStartHere = localStopped && canLocalStart;
-  const canAutoStart = isLocal && autoStart.supported;
+  const canAutoStart = isLocal && conn.canAutoStartLocalHub(localHub);
+  const autoStartOn = localHub.autoStartEnabled === true;
   const dotTone =
     connection.state !== "connected" ? "offline" : connection.via === "relay" ? "relay" : "online";
   const [logOpen, setLogOpen] = useState(false);
-  const [delegationBusy, setDelegationBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<"delegation" | "autoStart" | null>(null);
+  const autoStartBusy = busyKey === "autoStart";
 
   useEffect(() => {
-    setDelegationBusy(false);
+    setBusyKey(null);
     disarmStop();
   }, [hubId, canEdit, disarmStop]);
 
-  const runDelegation = async (task: () => Promise<boolean>) => {
-    if (delegationBusy) return;
+  const runGuard = async (key: "delegation" | "autoStart", task: () => Promise<boolean>) => {
+    if (busyKey !== null) return;
     const epoch = conn.currentHubEpoch();
-    setDelegationBusy(true);
+    setBusyKey(key);
     try {
       await task();
     } finally {
-      if (conn.isHubEpoch(epoch)) setDelegationBusy(false);
+      if (conn.isHubEpoch(epoch)) setBusyKey(null);
     }
   };
+  const copyPath = (p: string | undefined, notice: string) => (
+    <Button size="xs" disabled={!p} onClick={() => p && copyText(p, notice)}>
+      复制
+    </Button>
+  );
   return (
     <>
       <Card>
@@ -176,14 +171,14 @@ export function HubServicePage() {
         {canAutoStart ? (
           <Row
             label="登录时启动 Hub"
-            sub={autoStart.busy ? "正在更新…" : autoStart.enabled ? "已开启" : "已关闭"}
+            sub={autoStartBusy ? "正在更新…" : autoStartOn ? "已开启" : "已关闭"}
             hint="仅配置本机系统登录项，不会立即启动或停止 Hub；打开 Link 也不会自动启动 Hub。"
           >
             <Switch
-              on={autoStart.enabled}
+              on={autoStartOn}
               label="登录时启动 Hub"
-              disabled={autoStart.busy}
-              onChange={(on) => void hubActions.setHubAutoStart(on)}
+              disabled={autoStartBusy}
+              onChange={(on) => void runGuard("autoStart", () => hubActions.setHubAutoStart(on))}
             />
           </Row>
         ) : null}
@@ -204,7 +199,7 @@ export function HubServicePage() {
               打开
             </Button>
           ) : (
-            <CopyPathButton path={server?.data_dir} notice="已复制数据目录路径" />
+            copyPath(server?.data_dir, "已复制数据目录路径")
           )}
         </Row>
         <Row label="日志" sub={server?.log_path ? homePath(server.log_path) : "—"} mono>
@@ -213,7 +208,7 @@ export function HubServicePage() {
               查看
             </Button>
           ) : (
-            <CopyPathButton path={server?.log_path} notice="已复制日志路径" />
+            copyPath(server?.log_path, "已复制日志路径")
           )}
         </Row>
       </Card>
@@ -223,11 +218,11 @@ export function HubServicePage() {
         delegatedModels={delegatedModels}
         ready={idleMinutes !== null}
         canEdit={canEdit}
-        busy={delegationBusy}
+        busy={busyKey === "delegation"}
         onToggle={(provider, modelId) =>
-          void runDelegation(() => hubActions.toggleDelegatedModel(provider, modelId))
+          void runGuard("delegation", () => hubActions.toggleDelegatedModel(provider, modelId))
         }
-        onClear={() => void runDelegation(() => hubActions.clearDelegatedModels())}
+        onClear={() => void runGuard("delegation", hubActions.clearDelegatedModels)}
       />
       <ProcessCard online={online} />
       {logOpen ? (

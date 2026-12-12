@@ -4,6 +4,7 @@ import type { HubNetworkPatch } from "../bridge/interface";
 import type { ExternalMcpServer, ProviderKind, Reply } from "../protocol";
 import {
   applyHubSettingsReply,
+  canSetLocalHubAutoStart,
   connectHub,
   currentHubEpoch,
   invoke,
@@ -11,21 +12,16 @@ import {
   isOnThisMachine,
   pairHub,
   removeHub,
-  updateHubNetwork,
-} from "./connection";
-import { alertError, fail, reportError, unexpected } from "./errors";
-import {
-  canSetLocalHubAutoStart,
   restartLocalHub,
   setLocalHubAutoStart,
   startLocalHub,
-  useLocalHubAutoStart,
-  useLocalHubAutoStartState,
-} from "./localHub";
+  updateHubNetwork,
+} from "./connection";
+import { alertError, fail, reportError, unexpected } from "./errors";
 import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
 
-export { useLocalHubAutoStart };
+let autoStartInFlight = false;
 
 /** 启动同机 Hub（只有 Hub 所在机器能启动）。 */
 export async function startHub() {
@@ -59,15 +55,16 @@ export async function setHubAutoStart(enabled: boolean): Promise<boolean> {
   const { hubs, hubId, localHub } = useMesh.getState();
   const current = hubs.find((item) => item.hubId === hubId);
   if (
+    autoStartInFlight ||
     !isOnThisMachine(current) ||
     !canSetLocalHubAutoStart() ||
     !localHub.supported ||
-    localHub.autoStartSupported !== true ||
-    useLocalHubAutoStartState.getState().busy
+    localHub.autoStartSupported !== true
   ) {
     return false;
   }
   const epoch = currentHubEpoch();
+  autoStartInFlight = true;
   try {
     const next = await setLocalHubAutoStart(enabled);
     if (!next || !isHubEpoch(epoch)) return false;
@@ -80,6 +77,8 @@ export async function setHubAutoStart(enabled: boolean): Promise<boolean> {
   } catch (err) {
     if (isHubEpoch(epoch)) alertError(err);
     return false;
+  } finally {
+    autoStartInFlight = false;
   }
 }
 
