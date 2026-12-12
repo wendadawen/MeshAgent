@@ -258,7 +258,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
             data_dir: config.data_dir,
             node_name: config.node_name,
         },
-        store,
+        Arc::clone(&store) as Arc<dyn storage::Store>,
         fs,
         git,
         providers,
@@ -272,6 +272,14 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     handle.team_stop = Some(team.shutdown_handle());
     handle.bg_stop = Some(bg_mcp.shutdown_handle());
     handle.web_proxy_stop = Some(web_proxy.shutdown_handle());
+    let active_sessions: Vec<String> = match store.list_sessions(false, None).await {
+        Ok(list) => list.into_iter().map(|s| s.id).collect(),
+        Err(err) => {
+            handle.shutdown();
+            return Err(ServerError::Storage(err.to_string()));
+        }
+    };
+    bg_tasks.restore(&active_sessions).await;
     Ok(handle)
 }
 
