@@ -278,16 +278,32 @@ async fn verify_daily(
 }
 
 async fn verify_pairing(
+    data_dir: &Path,
     admin: &HubPool,
     hub_id: &str,
     ws_url: &str,
     pub_key: &str,
 ) -> Result<(), String> {
+    // 显式请求旧版低权限配对码必须返回 InvalidInput，禁止换出 Admin。
+    match admin
+        .send_command(
+            hub_id,
+            Command::CreatePairingCode {
+                level: LinkLevel::Write,
+            },
+        )
+        .await
+    {
+        Err(ConnectorError::Remote(ref e)) if e.code == ErrorCode::InvalidInput => {}
+        other => return Err(format!("请求旧版低权限配对码应被拒绝: {other:?}")),
+    }
+
+    // 新配对统一签发平等 Admin 凭证，可独立访问管理接口并可被另一端撤销。
     let (code, _) = match rpc(
         admin,
         hub_id,
         Command::CreatePairingCode {
-            level: LinkLevel::Write,
+            level: LinkLevel::Admin,
         },
     )
     .await?
@@ -313,15 +329,34 @@ async fn verify_pairing(
         Reply::Paired { link, token } => (link, token),
         other => return Err(format!("兑换配对码失败: {other:?}")),
     };
-    if link.level != LinkLevel::Write || link.name != "e2e-phone" || token.trim().is_empty() {
-        return Err(format!("配对结果不正确: {link:?}"));
+    if link.level != LinkLevel::Admin || link.name != "e2e-phone" || token.trim().is_empty() {
+        return Err(format!("新配对应返回平等管理级凭证: {link:?}"));
     }
     pair_pool
         .disconnect("e2e-pair")
         .await
         .map_err(|err| format!("断开配对连接失败: {err}"))?;
 
-    let (writer, _events) = connect(ws_url, pub_key, Some(&token), "e2e-writer").await?;
+    let (peer, _events) = connect(ws_url, pub_key, Some(&token), "e2e-peer").await?;
+    if !matches!(
+        rpc(&peer, "e2e-peer", Command::ListLinks).await?,
+        Reply::Links { .. }
+    ) {
+        return Err("新配对平等 Link 无法调用管理接口".into());
+    }
+    peer.disconnect("e2e-peer")
+        .await
+        .map_err(|err| format!("断开平等连接失败: {err}"))?;
+
+    // 历史库中的旧版 Write 凭证保持受限，不静默提权，仍可被正常撤销。
+    let (legacy, _legacy_token, writer, _events) = legacy_link::connect_legacy_write_link(
+        data_dir,
+        ws_url,
+        pub_key,
+        "e2e-writer",
+        "e2e-legacy-phone",
+    )
+    .await?;
     match rpc(
         &writer,
         "e2e-writer",
@@ -333,52 +368,59 @@ async fn verify_pairing(
     .await?
     {
         Reply::Sessions { .. } => {}
-        other => return Err(format!("读写 Link 无法列出会话: {other:?}")),
+        other => return Err(format!("旧版读写 Link 无法列出会话: {other:?}")),
     }
     match writer
         .send_command(
             "e2e-writer",
             Command::CreatePairingCode {
-                level: LinkLevel::Write,
+                level: LinkLevel::Admin,
             },
         )
         .await
     {
         Err(ConnectorError::Remote(ref e)) if e.code == ErrorCode::Forbidden => {}
-        Ok(reply) => return Err(format!("读写 Link 不应创建配对码: {reply:?}")),
-        Err(err) => return Err(format!("读写 Link 被拒绝的方式不正确: {err}")),
+        Ok(reply) => return Err(format!("旧版读写 Link 不应创建配对码: {reply:?}")),
+        Err(err) => return Err(format!("旧版读写 Link 被拒绝的方式不正确: {err}")),
     }
     writer
         .disconnect("e2e-writer")
         .await
-        .map_err(|err| format!("断开读写连接失败: {err}"))?;
+        .map_err(|err| format!("断开旧版读写连接失败: {err}"))?;
 
     let links = match rpc(admin, hub_id, Command::ListLinks).await? {
         Reply::Links { links } => links,
         other => return Err(format!("ListLinks 失败: {other:?}")),
     };
-    if !links.iter().any(|item| item.id == link.id) {
-        return Err("Link 列表缺少刚配对的 Link".into());
+    if !links.iter().any(|item| item.id == link.id)
+        || !links.iter().any(|item| item.id == legacy.id)
+    {
+        return Err("Link 列表缺少新配对端或历史读写端".into());
     }
-    rpc(
-        admin,
-        hub_id,
-        Command::RevokeLink {
-            link_id: link.id.clone(),
-        },
-    )
-    .await?;
+    for id in [&link.id, &legacy.id] {
+        rpc(
+            admin,
+            hub_id,
+            Command::RevokeLink {
+                link_id: id.clone(),
+            },
+        )
+        .await?;
+    }
     let links = match rpc(admin, hub_id, Command::ListLinks).await? {
         Reply::Links { links } => links,
         other => return Err(format!("撤销后 ListLinks 失败: {other:?}")),
     };
-    if links.iter().any(|item| item.id == link.id) {
+    if links
+        .iter()
+        .any(|item| item.id == link.id || item.id == legacy.id)
+    {
         return Err("撤销后 Link 仍在列表中".into());
     }
     Ok(())
 }
 
-async fn verify_lifecycle(running: &Running, cwd: &Path) -> Result<(), String> {
+async fn verify_lifecycle(data_dir: &Path, running: &Running, cwd: &Path) -> Result<(), String> {
     let (pool, mut events) = connect(
         running.ws_url(),
         running.pub_key(),
@@ -398,7 +440,14 @@ async fn verify_lifecycle(running: &Running, cwd: &Path) -> Result<(), String> {
     verify_queue_interrupt(&pool, &mut events, "e2e-admin", &session_id).await?;
     verify_approval(&pool, &mut events, "e2e-admin", &session_id).await?;
     verify_daily(&pool, &mut events, "e2e-admin", &session_id).await?;
-    verify_pairing(&pool, "e2e-admin", running.ws_url(), running.pub_key()).await?;
+    verify_pairing(
+        data_dir,
+        &pool,
+        "e2e-admin",
+        running.ws_url(),
+        running.pub_key(),
+    )
+    .await?;
     pool.disconnect("e2e-admin")
         .await
         .map_err(|err| format!("断开管理连接失败: {err}"))?;
@@ -410,7 +459,7 @@ async fn full_phase1_session_lifecycle() -> Result<(), String> {
     let temp = TempDir::create()?;
     let work = TempDir::create()?;
     let mut running = Running::boot(temp.path()).await?;
-    let result = verify_lifecycle(&running, work.path()).await;
+    let result = verify_lifecycle(temp.path(), &running, work.path()).await;
     running.shutdown();
     result
 }

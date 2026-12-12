@@ -20,6 +20,11 @@ use crate::workspace::{
     WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
 };
 
+/// 新配对统一平等，省略 `CreatePairingCode.level` 时默认 `Admin`。
+fn default_pairing_level() -> LinkLevel {
+    LinkLevel::Admin
+}
+
 /// RPC 调用结果（前后端统一判别联合体）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
@@ -60,8 +65,11 @@ pub enum Command {
         #[ts(optional)]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
     },
-    /// 生成一次性 Link 配对码。
-    CreatePairingCode { level: LinkLevel },
+    /// 生成一次性 Link 配对码（新配对统一平等，默认 `Admin`；显式传 `Write` 将被拒绝）。
+    CreatePairingCode {
+        #[serde(default = "default_pairing_level")]
+        level: LinkLevel,
+    },
     /// 使用一次性配对码换取 Link 凭证。
     RedeemPairingCode { code: String, link_name: String },
     /// 列出已配对 Link。
@@ -72,7 +80,7 @@ pub enum Command {
     RenameCurrentLink { name: String },
     /// 撤销指定 Link 凭证（一键踢下线）。
     RevokeLink { link_id: String },
-    /// 调整指定 Link 的权限级别（仅管理级可操作，禁止降级最后一个管理级 Link）。
+    /// 调整指定 Link 的权限级别（仅用于管理员明确批准旧版读写 Link 升级为平等管理级，禁止降级）。
     UpdateLinkLevel { link_id: String, level: LinkLevel },
     /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单（`force_refresh` 跳过短缓存强制重探）。
     ListProviders {
@@ -571,6 +579,20 @@ mod tests {
                 serde_json::from_value::<Command>(json!({"type": action, "session_id":"test"}))
                     .is_ok()
             );
+        }
+    }
+
+    #[test]
+    fn create_pairing_code_defaults_to_admin_and_preserves_explicit_level() {
+        for (raw, level) in [
+            (json!({"type": "create_pairing_code"}), LinkLevel::Admin),
+            (
+                json!({"type": "create_pairing_code", "level": "write"}),
+                LinkLevel::Write,
+            ),
+        ] {
+            let parsed: Command = serde_json::from_value(raw).unwrap();
+            assert_eq!(parsed, Command::CreatePairingCode { level });
         }
     }
 }

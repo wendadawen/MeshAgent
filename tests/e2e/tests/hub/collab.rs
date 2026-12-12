@@ -4,7 +4,7 @@
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, wait_for_event};
 use mesh_connector::{ConnectorError, HubConnector, HubEvent, HubPool};
 use mesh_protocol::{
-    CollabChild, CollabTurn, CollabTurnStatus, Command, ErrorCode, Event, EventEnvelope, LinkLevel,
+    CollabChild, CollabTurn, CollabTurnStatus, Command, ErrorCode, Event, EventEnvelope,
     PermissionMode, ProviderKind, Reply, Session, SessionStatus, TurnKind,
 };
 use mesh_server::storage::{SqliteStore, Store};
@@ -220,30 +220,6 @@ async fn seed_collab_turn(
         .await
         .map_err(|e| e.to_string())?;
     Ok((turn_id, finished.seq))
-}
-
-async fn pair_write_link(
-    admin_pool: &HubPool,
-    admin_hub: &str,
-    running: &Running,
-    write_hub: &str,
-) -> Result<(HubPool, broadcast::Receiver<HubEvent>), String> {
-    let cmd = Command::CreatePairingCode {
-        level: LinkLevel::Write,
-    };
-    let Reply::PairingCode { code, .. } = rpc(admin_pool, admin_hub, cmd).await? else {
-        return Err("生成读写配对码失败".into());
-    };
-    let (tmp, _) = connect(running.ws_url(), running.pub_key(), None, "pair-tmp").await?;
-    let redeem = Command::RedeemPairingCode {
-        code,
-        link_name: "协作测试端".into(),
-    };
-    let Reply::Paired { token, .. } = rpc(&tmp, "pair-tmp", redeem).await? else {
-        return Err("兑换读写凭证失败".into());
-    };
-    let _ = tmp.disconnect("pair-tmp").await;
-    connect(running.ws_url(), running.pub_key(), Some(&token), write_hub).await
 }
 
 fn find_collab<'a>(items: &'a [CollabChild], child_id: &str) -> Result<&'a CollabChild, String> {
@@ -515,8 +491,14 @@ async fn write_link_collab_auth_follows_real_state() -> Result<(), String> {
         admin_hub,
     )
     .await?;
-    let (write_pool, _write_events) =
-        pair_write_link(&admin_pool, admin_hub, &running, write_hub).await?;
+    let (_, _, write_pool, _write_events) = crate::common::legacy_link::connect_legacy_write_link(
+        data.path(),
+        running.ws_url(),
+        running.pub_key(),
+        write_hub,
+        "协作测试端",
+    )
+    .await?;
 
     // 1. 含 Auto 权限的父子家族均禁止读写 Link 单独继续或停止全部。
     for cmd in [

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::{Running, TempDir, connect, server_config, wait_connected};
+use crate::common::{Running, TempDir, connect, legacy_link, server_config, wait_connected};
 use mesh_connector::{ConnectionState, ConnectionVia, ConnectorError, HubConnector, HubPool};
 use mesh_protocol::{Command, ErrorCode, LinkLevel, PairingPayload, ProviderKind, Reply};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
@@ -81,13 +81,27 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
             if s.relay_url.as_deref() == Some(format!("ws://{relay_addr}").as_str())
     ));
 
+    // 旧低权限配对码请求必须被 InvalidInput 拒绝，不得静默换出平等 Admin 配对码。
+    let write_code_err = admin_pool
+        .send_command(
+            &hub_node_id,
+            Command::CreatePairingCode {
+                level: LinkLevel::Write,
+            },
+        )
+        .await
+        .expect_err("请求旧版 Write 配对码必须被拒绝");
+    assert!(
+        matches!(write_code_err, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
+    );
+
     let Reply::PairingCode {
         code: mobile_code, ..
     } = admin_pool
         .send_command(
             &hub_node_id,
             Command::CreatePairingCode {
-                level: LinkLevel::Write,
+                level: LinkLevel::Admin,
             },
         )
         .await
@@ -148,7 +162,7 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
     else {
         return Err("CurrentLink 返回类型不符".into());
     };
-    assert_eq!(mobile_info.level, LinkLevel::Write);
+    assert_eq!(mobile_info.level, LinkLevel::Admin);
 
     // 4.5 验证经 WSS 中继双向传输 > 64 KiB 大帧（覆盖 /hub 显式 unlock 放行与 RFC 6455 64 KiB 分片重组）
     let work_dir = TempDir::create()?;
@@ -213,7 +227,7 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
     .await
     .map_err(|_| "错误公钥未被拒绝".to_string())?;
 
-    // 6. Link 权限升降级 + 最后一个管理员保护 + 降级即时生效
+    // 6. 新端平等、禁止降级、旧 Write 重启不静默提权、显式批准升级即时生效与自撤/最后管理端保护
     let Reply::Link(admin_info) = admin_pool
         .send_command(&hub_node_id, Command::CurrentLink)
         .await
@@ -221,25 +235,104 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
     else {
         return Err("查询管理员 Link 失败".into());
     };
-    let last_admin_err = admin_pool
+    for target_id in [&admin_info.id, &mobile_info.id] {
+        let demote_err = admin_pool
+            .send_command(
+                &hub_node_id,
+                Command::UpdateLinkLevel {
+                    link_id: target_id.clone(),
+                    level: LinkLevel::Write,
+                },
+            )
+            .await
+            .expect_err("平等设备一律禁止降级为 Write");
+        assert!(
+            matches!(demote_err, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
+        );
+    }
+    let self_revoke = admin_pool
         .send_command(
             &hub_node_id,
-            Command::UpdateLinkLevel {
+            Command::RevokeLink {
                 link_id: admin_info.id.clone(),
-                level: LinkLevel::Write,
             },
         )
         .await
-        .expect_err("最后一个管理员禁止降级");
+        .expect_err("禁止撤销当前正在使用的 Link");
     assert!(
-        matches!(last_admin_err, ConnectorError::Remote(ref e) if e.code == ErrorCode::LastAdmin)
+        matches!(self_revoke, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
     );
+    // 撤销新配对端后只剩单个管理员，在线连接立刻失效。
+    assert_eq!(
+        admin_pool
+            .send_command(
+                &hub_node_id,
+                Command::RevokeLink {
+                    link_id: mobile_info.id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?,
+        Reply::Ok
+    );
+    assert!(
+        mobile_pool
+            .send_command(&hub_node_id, Command::ListLinks)
+            .await
+            .is_err()
+    );
+    let _ = admin_pool.disconnect(&hub_node_id).await;
+    let _ = mobile_pool.disconnect(&hub_node_id).await;
+    handle.shutdown_async().await;
+    relay_task.abort();
 
-    let Reply::Link(promoted) = admin_pool
+    // 注入历史遗留 Write 凭证后重启 Hub：升级不得静默提权，仅管理员明确批准可单向升级。
+    let (legacy_info, legacy_token) =
+        legacy_link::seed_legacy_write_link(dir.path(), "旧版手机").await?;
+    let admin_token = admin_cfg.token.ok_or("缺少管理员凭证")?;
+    let mut restarted = Running::restart(dir.path(), admin_token).await?;
+    let (admin2, _) = connect(
+        restarted.ws_url(),
+        restarted.pub_key(),
+        Some(restarted.token()),
+        "hub-admin2",
+    )
+    .await?;
+    let (legacy_pool, _) = connect(
+        restarted.ws_url(),
+        restarted.pub_key(),
+        Some(&legacy_token),
+        "hub-legacy",
+    )
+    .await?;
+    let Reply::Link(checked_legacy) = legacy_pool
+        .send_command("hub-legacy", Command::CurrentLink)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("CurrentLink 返回类型不符".into());
+    };
+    assert_eq!(checked_legacy.level, LinkLevel::Write);
+    for cmd in [
+        Command::ListLinks,
+        Command::StopHub,
+        Command::UpdateLinkLevel {
+            link_id: legacy_info.id.clone(),
+            level: LinkLevel::Admin,
+        },
+    ] {
+        let denied = legacy_pool
+            .send_command("hub-legacy", cmd)
+            .await
+            .expect_err("旧版 Write 仍应被拒绝管理指令");
+        assert!(matches!(denied, ConnectorError::Remote(ref e) if e.code == ErrorCode::Forbidden));
+    }
+
+    let Reply::Link(promoted) = admin2
         .send_command(
-            &hub_node_id,
+            "hub-admin2",
             Command::UpdateLinkLevel {
-                link_id: mobile_info.id.clone(),
+                link_id: legacy_info.id.clone(),
                 level: LinkLevel::Admin,
             },
         )
@@ -249,33 +342,29 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
         return Err("提权返回类型不符".into());
     };
     assert_eq!(promoted.level, LinkLevel::Admin);
-
-    // 新管理员降级原管理员，原管理员在线连接应立刻丧失管理权限
-    let Reply::Link(demoted) = mobile_pool
+    assert!(matches!(
+        legacy_pool
+            .send_command("hub-legacy", Command::ListLinks)
+            .await
+            .map_err(|e| e.to_string())?,
+        Reply::Links { .. }
+    ));
+    let demote_after = legacy_pool
         .send_command(
-            &hub_node_id,
+            "hub-legacy",
             Command::UpdateLinkLevel {
                 link_id: admin_info.id.clone(),
                 level: LinkLevel::Write,
             },
         )
         .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("降级返回类型不符".into());
-    };
-    assert_eq!(demoted.level, LinkLevel::Write);
-
-    let forbidden = admin_pool
-        .send_command(&hub_node_id, Command::ListLinks)
-        .await
-        .expect_err("被降级的在线 Link 应立刻失去管理权限");
-    assert!(matches!(forbidden, ConnectorError::Remote(ref e) if e.code == ErrorCode::Forbidden));
-
-    let _ = admin_pool.disconnect(&hub_node_id).await;
-    let _ = mobile_pool.disconnect(&hub_node_id).await;
-    handle.shutdown_async().await;
-    relay_task.abort();
+        .expect_err("升级后同样禁止降级原管理员");
+    assert!(
+        matches!(demote_after, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
+    );
+    let _ = admin2.disconnect("hub-admin2").await;
+    let _ = legacy_pool.disconnect("hub-legacy").await;
+    restarted.shutdown();
     Ok(())
 }
 
@@ -330,34 +419,16 @@ async fn delegated_models_settings_isolation_permissions_and_persistence() -> Re
     );
     assert!(after_enabled.delegated_models.is_empty());
 
-    // 3. 配对读写级 Link：允许读设置，但修改 delegated_models 必须被 Forbidden 拒绝。
-    let Reply::PairingCode {
-        code: write_code, ..
-    } = admin_pool
-        .send_command(
-            "hub",
-            Command::CreatePairingCode {
-                level: LinkLevel::Write,
-            },
-        )
-        .await
-        .map_err(|e| format!("生成读写配对码失败: {e}"))?
-    else {
-        return Err("CreatePairingCode 返回类型不符".into());
-    };
-    let write_transport: Arc<dyn Transport> = Arc::new(MeshTransport::client());
-    let write_pool = HubPool::new(write_transport);
-    let write_cfg = write_pool
-        .pair(&write_code, "只读设备")
-        .await
-        .map_err(|e| format!("读写 Link 配对失败: {e}"))?;
-    let write_hub_id = write_cfg.hub_id.clone();
-    let mut write_events = write_pool.subscribe();
-    write_pool
-        .connect(write_cfg)
-        .await
-        .map_err(|e| format!("读写 Link 连接失败: {e}"))?;
-    wait_connected(&write_pool, &write_hub_id, &mut write_events).await?;
+    // 3. 历史读写级 Link：允许读设置，但修改 delegated_models 必须被 Forbidden 拒绝。
+    let write_hub_id = "legacy-write-hub".to_owned();
+    let (_, _, write_pool, _write_events) = legacy_link::connect_legacy_write_link(
+        dir.path(),
+        running.ws_url(),
+        running.pub_key(),
+        &write_hub_id,
+        "旧版读写设备",
+    )
+    .await?;
 
     let forbidden = write_pool
         .send_command(
