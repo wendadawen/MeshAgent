@@ -113,7 +113,7 @@ test-sessions:
 	cargo test -p mesh-execution -p mesh-providers --lib
 	cargo test -p mesh-server --lib history
 	cargo test -p mesh-e2e --test codex_ownership --test cursor_continuity --test native_steer \
-		--test history_access --test native_profiles --test execution_scope
+		--test history_access --test native_profiles --test execution_scope --test background_path
 
 # 运行全部检查、测试与前端构建（本机提交前与云端 CI 都跑这一条）
 test:

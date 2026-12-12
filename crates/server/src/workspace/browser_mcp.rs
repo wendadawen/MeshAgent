@@ -39,7 +39,7 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Res
             (format!("http://127.0.0.1:{port}"), Some(port))
         }
     };
-    let enriched_path = build_enriched_path();
+    let enriched_path = mesh_execution::tool_search_path().unwrap_or_default();
     let npx = find_npx_binary(&enriched_path)
         .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
 
@@ -126,42 +126,6 @@ fn is_tools_call_line(line: &str) -> bool {
         .ok()
         .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_owned))
         .is_some_and(|m| m == "tools/call")
-}
-
-/// 补齐 GUI 应用启动时缺失的常见 Node/Homebrew/nvm PATH 目录，确保能找到 `npx` 与 `node`。
-fn build_enriched_path() -> OsString {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    let mut extras: Vec<PathBuf> = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        extras.push(home.join(".volta/bin"));
-        extras.push(home.join(".fnm/current/bin"));
-        extras.push(home.join(".local/bin"));
-        if let Some(nvm_bin) = newest_nvm_node_bin(&home) {
-            extras.push(nvm_bin);
-        }
-    }
-    for dir in extras {
-        if dir.is_dir() && !dirs.iter().any(|d| d == &dir) {
-            dirs.push(dir);
-        }
-    }
-    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
-}
-
-fn newest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
-    let versions = home.join(".nvm/versions/node");
-    let entries = std::fs::read_dir(&versions).ok()?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|item| item.path().join("bin")))
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    dirs.pop()
 }
 
 fn find_npx_binary(enriched_path: &OsString) -> Option<PathBuf> {

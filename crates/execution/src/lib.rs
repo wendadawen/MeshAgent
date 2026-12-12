@@ -2,7 +2,9 @@
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod search_path;
 mod tree;
+pub use search_path::{agent_search_path, tool_search_path};
 pub use tree::{Children, terminate};
 
 use mesh_protocol::ProviderKind;
@@ -47,7 +49,11 @@ impl SessionScope {
     }
 
     pub fn background(&self, bin: &Path, cwd: &Path) -> io::Result<Command> {
-        self.command(bin, cwd, None)
+        let mut cmd = self.command(bin, cwd, None)?;
+        if let Some(path) = tool_search_path() {
+            cmd.env("PATH", path);
+        }
+        Ok(cmd)
     }
 
     fn command(

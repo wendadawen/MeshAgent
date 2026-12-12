@@ -1,6 +1,6 @@
 //! OS 子进程基础设施：可执行文件探测、敏感环境变量清理、短命令执行与常驻子进程拉起。
 
-use std::ffi::OsString;
+use mesh_execution::agent_search_path;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -86,7 +86,7 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
             return Some(path);
         }
     }
-    let path_var = extended_path()?;
+    let path_var = agent_search_path()?;
     for dir in std::env::split_paths(&path_var) {
         for name in candidates {
             let candidate = dir.join(name);
@@ -109,7 +109,7 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
             cmd.env_remove(key);
         }
     }
-    if let Some(path) = extended_path() {
+    if let Some(path) = agent_search_path() {
         cmd.env("PATH", path);
     }
     for (key, value) in QUIET_CLI_ENV {
@@ -318,86 +318,6 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn extended_path() -> Option<OsString> {
-    let base = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut parts: Vec<PathBuf> = Vec::new();
-    // 顺序：`~/.local/bin` → 宿主机已有 `PATH` → 桌面图形启动常缺失的包管理器/nvm 兜底目录。
-    if let Some(home) = home.as_deref() {
-        parts.push(home.join(".local/bin"));
-    }
-    if let Some(base) = base.as_deref() {
-        for dir in std::env::split_paths(base) {
-            if !parts.contains(&dir) {
-                parts.push(dir);
-            }
-        }
-    }
-    #[cfg(unix)]
-    for sys in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
-        let dir = PathBuf::from(sys);
-        if dir.is_dir() && !parts.contains(&dir) {
-            parts.push(dir);
-        }
-    }
-    if let Some(home) = home.as_deref() {
-        for dir in collect_extra_bin_dirs(home) {
-            if !parts.contains(&dir) {
-                parts.push(dir);
-            }
-        }
-    }
-    std::env::join_paths(parts).ok()
-}
-
-/// 收集桌面端图形启动时常缺失的 CLI 安装目录（nvm、npm、volta、fnm、cargo 等）。
-fn collect_extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for rel in [
-        ".cargo/bin",
-        ".bun/bin",
-        ".npm-global/bin",
-        ".volta/bin",
-        ".fnm/current/bin",
-        ".nvm/current/bin",
-    ] {
-        let candidate = home.join(rel);
-        if candidate.is_dir() && !dirs.contains(&candidate) {
-            dirs.push(candidate);
-        }
-    }
-    if let Some(nvm_bin) = latest_nvm_node_bin(home)
-        && !dirs.contains(&nvm_bin)
-    {
-        dirs.push(nvm_bin);
-    }
-    dirs
-}
-
-/// 在 `~/.nvm/versions/node/` 中选取版本号最新的 `bin` 目录，兼容 macOS 桌面端脱离 Shell 启动。
-fn latest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
-    let root = home.join(".nvm/versions/node");
-    let entries = std::fs::read_dir(root).ok()?;
-    let mut versions: Vec<(Vec<u32>, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let bin = entry.path().join("bin");
-            if !bin.is_dir() {
-                return None;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let key: Vec<u32> = name
-                .trim_start_matches(['v', 'V'])
-                .split('.')
-                .map(|part| part.parse::<u32>().unwrap_or(0))
-                .collect();
-            Some((key, bin))
-        })
-        .collect();
-    versions.sort_by(|a, b| b.0.cmp(&a.0));
-    versions.into_iter().next().map(|(_, bin)| bin)
-}
-
 fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     match chars.next() {
         Some('[') => {
@@ -488,23 +408,5 @@ mod tests {
             strip_noise("\u{feff}\u{1b}[32mhello\u{1b}[0m\u{200b}"),
             "hello"
         );
-    }
-
-    #[test]
-    fn collect_extra_bin_dirs_picks_newest_nvm_version() {
-        let dir = std::env::temp_dir().join(format!("mesh-path-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let old_bin = dir.join(".nvm/versions/node/v18.20.0/bin");
-        let new_bin = dir.join(".nvm/versions/node/v22.14.0/bin");
-        let cargo_bin = dir.join(".cargo/bin");
-        assert!(std::fs::create_dir_all(&old_bin).is_ok());
-        assert!(std::fs::create_dir_all(&new_bin).is_ok());
-        assert!(std::fs::create_dir_all(&cargo_bin).is_ok());
-
-        let found = collect_extra_bin_dirs(&dir);
-        assert!(found.contains(&cargo_bin));
-        assert!(found.contains(&new_bin));
-        assert!(!found.contains(&old_bin));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
