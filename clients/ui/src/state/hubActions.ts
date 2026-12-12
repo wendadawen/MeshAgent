@@ -1,7 +1,7 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
 import type { HubNetworkPatch } from "../bridge/interface";
-import type { ExternalMcpServer, LinkLevel, ProviderKind, Reply } from "../protocol";
+import type { ExternalMcpServer, ProviderKind, Reply } from "../protocol";
 import {
   applyHubSettingsReply,
   connectHub,
@@ -317,12 +317,12 @@ export async function sleepSession(sessionId: string) {
   }
 }
 
-export async function createPairingCode(
-  level: LinkLevel,
-): Promise<{ code: string; expiresAt: number } | null> {
+/** 生成新的一次性配对码（统一签发平等的管理员权限，不再提供读写/管理分级）。 */
+export async function createPairingCode(): Promise<{ code: string; expiresAt: number } | null> {
+  if (useMesh.getState().currentLink?.level !== "admin") return null;
   const epoch = currentHubEpoch();
   try {
-    const reply = await invoke({ type: "create_pairing_code", level });
+    const reply = await invoke({ type: "create_pairing_code", level: "admin" });
     if (reply.type !== "pairing_code") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return null;
     return { code: reply.code, expiresAt: reply.expires_at * 1000 };
@@ -332,38 +332,41 @@ export async function createPairingCode(
   }
 }
 
-export async function revokeLink(linkId: string) {
+export async function revokeLink(linkId: string): Promise<boolean> {
+  const current = useMesh.getState().currentLink;
+  if (current?.level !== "admin" || current.id === linkId) return false;
   const epoch = currentHubEpoch();
   try {
     await invoke({ type: "revoke_link", link_id: linkId });
-    if (!isHubEpoch(epoch)) return;
+    if (!isHubEpoch(epoch)) return false;
     await refreshLinks();
+    return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
+    return false;
   }
 }
 
-/** 调整指定 Link 的权限级别（管理 / 读写）；若将自身降级为读写则清空管理列表避免触发 Forbidden。 */
-export async function updateLinkLevel(linkId: string, level: LinkLevel) {
+/** 由已授权管理员明确批准旧版读写 Link 升级为平等 Link（单向升级，不支持降级）。 */
+export async function approveLinkUpgrade(linkId: string): Promise<boolean> {
+  const { currentLink, links } = useMesh.getState();
+  if (currentLink?.level !== "admin" || currentLink.id === linkId) return false;
+  const target = links.find((item) => item.id === linkId);
+  if (target && target.level === "admin") return false;
   const epoch = currentHubEpoch();
   try {
-    const reply = await invoke({ type: "update_link_level", link_id: linkId, level });
-    if (!isHubEpoch(epoch)) return;
-    let stillAdmin = useMesh.getState().currentLink?.level === "admin";
-    if (reply.type === "link") {
-      const { type: _, ...updated } = reply;
-      if (useMesh.getState().currentLink?.id === updated.id) {
-        stillAdmin = updated.level === "admin";
-        useMesh.setState({
-          currentLink: updated,
-          links: stillAdmin ? useMesh.getState().links : [],
-          externalMcps: stillAdmin ? useMesh.getState().externalMcps : [],
-        });
-      }
-    }
-    if (stillAdmin) await refreshLinks();
+    const reply = await invoke({ type: "update_link_level", link_id: linkId, level: "admin" });
+    if (!isHubEpoch(epoch)) return false;
+    if (reply.type !== "link") throw unexpected(reply);
+    const { type: _, ...updated } = reply;
+    useMesh.setState((s) => ({
+      links: s.links.map((item) => (item.id === updated.id ? updated : item)),
+    }));
+    await refreshLinks();
+    return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
+    return false;
   }
 }
 

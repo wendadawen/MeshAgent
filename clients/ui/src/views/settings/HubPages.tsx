@@ -28,6 +28,7 @@ import { reportError } from "../../state/errors";
 import { homePath, relAgo, VENDOR_NAME } from "../../state/format";
 import { readServerLog } from "../../state/workspace";
 import {
+  approveLinkUpgrade,
   clearDelegatedModels,
   createPairingCode,
   revokeLink,
@@ -36,12 +37,10 @@ import {
   stopHub,
   toggleDelegatedModel,
   updateHubSettings,
-  updateLinkLevel,
   upgradeLocalHub,
 } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { LinkLevel } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useNow } from "../hooks";
 import { Delegation } from "./Delegation";
@@ -49,11 +48,11 @@ import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
 
-const LEVELS = [
-  ["write", "读写"],
-  ["admin", "管理"],
+const NETWORK_MODES = [
+  ["auto", "自动"],
+  ["lan_only", "仅局域网"],
+  ["relay_only", "仅中继"],
 ] as const;
-const LEVEL_LABEL: Record<LinkLevel, string> = { write: "读写", admin: "管理" };
 
 /** 空闲休眠可选档位；当前值不在档位里时也一并列出。 */
 function idleOptions(current: number | null) {
@@ -76,18 +75,22 @@ export function HubServicePage() {
   const delegatedModels = useMesh((s) => s.delegatedModels);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
-  const stopConfirm = useConfirmAction();
+  const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
   const canEdit = online && isAdmin;
   const server = connection.state === "connected" ? connection.server : null;
-  const dataDirText = server?.data_dir ? homePath(server.data_dir) : "—";
-  const logPathText = server?.log_path ? homePath(server.log_path) : "—";
+  const canLocalStart = capabilities().canStartLocalHub;
   const canOpenLocal = Boolean(server && isOnThisMachine(current) && canOpenLocalPath());
+  const canRestartLocal = isOnThisMachine(current) && canLocalStart;
+  const canStartHere = localStopped && canLocalStart;
+  const dotTone =
+    connection.state !== "connected" ? "offline" : connection.via === "relay" ? "relay" : "online";
   const [logOpen, setLogOpen] = useState(false);
   const [delegationBusy, setDelegationBusy] = useState(false);
 
   useEffect(() => {
     setDelegationBusy(false);
-  }, [hubId]);
+    disarmStop();
+  }, [hubId, canEdit, disarmStop]);
 
   const runDelegation = async (task: () => Promise<boolean>) => {
     if (delegationBusy) return;
@@ -103,16 +106,7 @@ export function HubServicePage() {
     <>
       <Card>
         <div className={styles.hstat}>
-          <StatusDot
-            tone={
-              connection.state === "connected"
-                ? connection.via === "relay"
-                  ? "relay"
-                  : "online"
-                : "offline"
-            }
-            large
-          />
+          <StatusDot tone={dotTone} large />
           <div className={styles.rowText}>
             <b>
               <EditableText
@@ -129,37 +123,45 @@ export function HubServicePage() {
                 ? `${meta} · ${connection.server.platform} · v${connection.server.version}`
                 : meta}
             </small>
-            {stopConfirm.armed === "stop_hub" && !canOpenLocal ? (
-              <small role="alert">停止后将断开所有设备，只能在 Hub 所在电脑重新启动。</small>
+            {stopArmed === "stop_hub" ? (
+              <small role="alert" className={canRestartLocal ? undefined : styles.warnText}>
+                {canRestartLocal
+                  ? "停止后将断开所有已连接设备，可在当前机器重新启动。"
+                  : "停止后将断开所有设备，无法远程重新启动，只能在 Hub 所在机器重新启动。"}
+              </small>
             ) : null}
           </div>
-          {localOutdated ? (
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={busy}
-              onClick={() => void upgradeLocalHub()}
-            >
-              <Icon name="restore" size={14} />
-              {busy ? "重启中…" : "重启换新"}
-            </Button>
-          ) : null}
-          {canEdit ? (
-            <Button
-              variant="danger"
-              size="sm"
-              disabled={busy}
-              onClick={() => stopConfirm.trigger("stop_hub", () => stopHub())}
-            >
-              <Icon name="power" size={14} />
-              {stopConfirm.armed === "stop_hub" ? "确认停止" : "停止"}
-            </Button>
-          ) : null}
-          {localStopped && capabilities().canStartLocalHub ? (
-            <Button variant="primary" size="sm" disabled={busy} onClick={() => void startHub()}>
-              <Icon name="power" size={14} />
-              启动
-            </Button>
+          {localOutdated || canEdit || canStartHere ? (
+            <div className={styles.linkActs}>
+              {localOutdated ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void upgradeLocalHub()}
+                >
+                  <Icon name="restore" size={14} />
+                  {busy ? "重启中…" : "重启换新"}
+                </Button>
+              ) : null}
+              {canEdit ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => triggerStop("stop_hub", stopHub)}
+                >
+                  <Icon name="power" size={14} />
+                  {stopArmed === "stop_hub" ? "确认停止" : "停止"}
+                </Button>
+              ) : null}
+              {canStartHere ? (
+                <Button variant="primary" size="sm" disabled={busy} onClick={() => void startHub()}>
+                  <Icon name="power" size={14} />
+                  启动
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </Card>
@@ -179,7 +181,7 @@ export function HubServicePage() {
             onChange={(v) => void updateHubSettings({ idleMinutes: Number(v) })}
           />
         </Row>
-        <Row label="数据目录" sub={dataDirText} mono>
+        <Row label="数据目录" sub={server?.data_dir ? homePath(server.data_dir) : "—"} mono>
           {canOpenLocal && server?.data_dir ? (
             <Button size="xs" onClick={() => openLocalPath(server.data_dir)}>
               打开
@@ -194,7 +196,7 @@ export function HubServicePage() {
             </Button>
           )}
         </Row>
-        <Row label="日志" sub={logPathText} mono>
+        <Row label="日志" sub={server?.log_path ? homePath(server.log_path) : "—"} mono>
           {canEdit ? (
             <Button size="xs" onClick={() => setLogOpen(true)}>
               查看
@@ -367,34 +369,48 @@ function ServerLogModal(props: {
 }
 
 export function LinksPage() {
+  const hubId = useMesh((s) => s.hubId);
   const links = useMesh((s) => s.links);
-  const selfId = useMesh((s) => s.currentLink?.id);
-  const online = useMesh((s) => s.connection.state === "connected");
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
-  const canEdit = online && isAdmin;
-  const [level, setLevel] = useState<LinkLevel>("write");
-  const [issuing, setIssuing] = useState(false);
-  const [pair, setPair] = useState<{ code: string; expiresAt: number; level: LinkLevel } | null>(
-    null,
-  );
-  const revokeConfirm = useConfirmAction();
+  const currentLink = useMesh((s) => s.currentLink);
+  const canEdit =
+    useMesh((s) => s.connection.state === "connected") && currentLink?.level === "admin";
+  const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const { armed, trigger, disarm } = useConfirmAction();
   const now = useNow(pair ? 1000 : links.length > 0 ? 30_000 : null);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
+  const legacyCount = links.filter((d) => d.level === "write").length;
 
   useEffect(() => {
     if (pair && left === 0) setPair(null);
   }, [pair, left]);
 
-  const issue = async () => {
-    if (issuing) return;
-    setIssuing(true);
+  useEffect(() => {
+    setPair(null);
+    setBusyKey(null);
+    disarm();
+  }, [hubId, canEdit, disarm]);
+
+  const run = async <T,>(key: string, task: () => Promise<T>, onDone?: (res: T) => void) => {
+    if (busyKey || !canEdit) return;
+    const epoch = currentHubEpoch();
+    setBusyKey(key);
     try {
-      const res = await createPairingCode(level);
-      if (res) setPair({ ...res, level });
+      const res = await task();
+      if (isHubEpoch(epoch)) onDone?.(res);
     } finally {
-      setIssuing(false);
+      if (isHubEpoch(epoch)) setBusyKey(null);
     }
   };
+
+  const busy = busyKey !== null;
+  const act = (key: string, task: () => Promise<unknown>) => trigger(key, () => run(key, task));
+  const extra =
+    legacyCount > 0 ? <span className={styles.warnTag}>{legacyCount} 台待升级</span> : null;
+  const pairSub =
+    currentLink?.level === "write"
+      ? "当前为旧版读写 Link（待升级），请由已有平等设备批准升级，或移除后用新配对码重配。"
+      : "新配对的手机、平板和电脑与当前设备完全平等，不再区分读写与管理。";
 
   return (
     <>
@@ -406,8 +422,7 @@ export function LinksPage() {
             <div className={styles.pairBody}>
               <div className={styles.pairHead}>
                 <span className={styles.pairMeta}>
-                  剩余 {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} ·{" "}
-                  {LEVEL_LABEL[pair.level]}
+                  剩余 {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} · 一次性配对码
                 </span>
                 <span className={styles.spacer} />
                 <Button size="xs" onClick={() => copyText(pair.code)}>
@@ -421,62 +436,82 @@ export function LinksPage() {
               <div className={styles.pairCode} title={pair.code}>
                 {pair.code}
               </div>
-              <div className={styles.pairHint}>用手机扫码，或复制配对码在新客户端里粘贴连接</div>
+              <div className={styles.pairHint}>
+                新配对的手机、平板和电脑权限完全平等；用新客户端扫码或粘贴配对码连接
+              </div>
             </div>
           </div>
         ) : (
-          <Row label="权限">
-            <Segmented<LinkLevel> value={level} options={LEVELS} onChange={setLevel} />
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!canEdit || issuing}
-              onClick={() => void issue()}
-            >
-              {issuing ? "生成中…" : "生成配对码"}
-            </Button>
+          <Row label="添加新 Link" sub={pairSub}>
+            <div className={styles.linkActs}>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!canEdit || busy}
+                onClick={() => void run("pair", createPairingCode, (res) => res && setPair(res))}
+              >
+                {busyKey === "pair" ? "生成中…" : "生成配对码"}
+              </Button>
+            </div>
           </Row>
         )}
       </Card>
-      <Group title="已配对" />
+      <Group title="已配对" extra={extra} />
       <Card>
         {links.length === 0 ? <EmptyRow>无</EmptyRow> : null}
-        {links.map((d) => (
-          <Row
-            key={d.id}
-            icon={
-              <Icon
-                name={/mac|pc|windows/i.test(d.name) ? "monitor" : "phone"}
-                size={18}
-                className={styles.rowIco}
-              />
-            }
-            label={
-              <>
-                {d.name}
-                {d.id === selfId ? <Tag accent>本 Link</Tag> : null}
-              </>
-            }
-            sub={`${LEVEL_LABEL[d.level]} · 最近在线 ${relAgo(d.last_seen_at, now)}`}
-          >
-            <Select
-              value={d.level}
-              disabled={!canEdit}
-              groups={[{ options: LEVELS.map(([value, label]) => ({ value, label })) }]}
-              onChange={(next) => void updateLinkLevel(d.id, next as LinkLevel)}
-            />
-            {d.id === selfId ? null : (
-              <Button
-                size="xs"
-                variant={revokeConfirm.armed === d.id ? "danger" : undefined}
-                disabled={!canEdit}
-                onClick={() => revokeConfirm.trigger(d.id, () => revokeLink(d.id))}
-              >
-                {revokeConfirm.armed === d.id ? "确认踢出" : "踢下线"}
-              </Button>
-            )}
-          </Row>
-        ))}
+        {links.map((d) => {
+          const isSelf = d.id === currentLink?.id;
+          const legacy = d.level === "write";
+          const ak = `a:${d.id}`;
+          const rk = `r:${d.id}`;
+          const approving = armed === ak;
+          const revoking = armed === rk;
+          const sub = approving ? (
+            <span className={styles.warnText} role="alert">
+              批准后将升级为平等 Link，可管理 Hub 与其他设备，且不可降级。
+            </span>
+          ) : (
+            `${legacy ? "旧版读写 Link · 保持受限，等待已授权设备批准或移除" : "平等 Link"} · 最近在线 ${relAgo(d.last_seen_at, now)}`
+          );
+          const iconName = /mac|pc|windows/i.test(d.name) ? "monitor" : "phone";
+          return (
+            <Row
+              key={d.id}
+              icon={<Icon name={iconName} size={18} className={styles.rowIco} />}
+              label={
+                <>
+                  {d.name}
+                  {isSelf ? <Tag accent>本 Link</Tag> : null}
+                  {legacy ? <span className={styles.warnTag}>待升级</span> : null}
+                </>
+              }
+              sub={sub}
+            >
+              {isSelf ? null : (
+                <div className={styles.linkActs}>
+                  {legacy ? (
+                    <Button
+                      size="xs"
+                      variant={approving ? "primary" : undefined}
+                      disabled={!canEdit || busy}
+                      onClick={() => act(ak, () => approveLinkUpgrade(d.id))}
+                    >
+                      {busyKey === ak ? "批准中…" : approving ? "确认批准" : "批准升级"}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="xs"
+                    variant={revoking ? "danger" : undefined}
+                    disabled={!canEdit || busy}
+                    onClick={() => act(rk, () => revokeLink(d.id))}
+                  >
+                    {busyKey === rk ? "踢出中…" : revoking ? "确认踢出" : "踢下线"}
+                  </Button>
+                </div>
+              )}
+            </Row>
+          );
+        })}
       </Card>
     </>
   );
@@ -507,13 +542,7 @@ export function NetworkPage() {
           {current ? (
             <Segmented
               value={current.networkMode}
-              options={
-                [
-                  ["auto", "自动"],
-                  ["lan_only", "仅局域网"],
-                  ["relay_only", "仅中继"],
-                ] as const
-              }
+              options={NETWORK_MODES}
               onChange={(networkMode) => {
                 if (networkMode !== current.networkMode) void setHubNetwork({ networkMode });
               }}
