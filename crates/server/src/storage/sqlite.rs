@@ -427,10 +427,13 @@ impl Store for SqliteStore {
     }
 
     async fn latest_seq(&self) -> Result<u64, StoreError> {
-        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(query_err)?;
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MAX(seq), 0) FROM events \
+             WHERE event_type <> 'child_archive_failed'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(query_err)?;
         as_u64(row.0, "seq")
     }
 

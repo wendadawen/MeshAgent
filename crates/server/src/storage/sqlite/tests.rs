@@ -408,6 +408,14 @@ async fn retired_child_archive_failed_is_preserved_and_excluded_before_limit()
         .map_err(query_err)?;
     }
 
+    // 0. 末行 6 为退役事件时，对外 latest_seq 为实际可投递的最大序号 5（库内原序号 6 保持不变）。
+    assert_eq!(store.latest_seq().await?, 5);
+    let raw_max: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
+        .fetch_one(&store.pool)
+        .await
+        .map_err(query_err)?;
+    assert_eq!(raw_max.0, 6);
+
     // 1. 跨会话补齐（limit = 1 逐页推进，不丢夹在中间的有效事件，尾部直接返回空不空转）。
     let p1 = store.list_events_since(0, 1).await?;
     assert_eq!(p1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2]);
@@ -449,19 +457,31 @@ async fn retired_child_archive_failed_is_preserved_and_excluded_before_limit()
         .await?;
     assert_eq!(r_all.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 5]);
 
-    // 4. 数据库原行必须保留。
+    // 4. 数据库原行与原序号必须保留；后续新写入有效事件沿用原自增序号 7，对外 latest_seq 随之推进至 7。
     let preserved: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM events WHERE event_type = 'child_archive_failed'")
             .fetch_one(&store.pool)
             .await
             .map_err(query_err)?;
     assert_eq!(preserved.0, 4);
+    let after_retired = store
+        .append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "after".into(),
+            },
+        )
+        .await?;
+    assert_eq!(after_retired.seq, 7);
+    assert_eq!(store.latest_seq().await?, 7);
+    let tail_next = store.list_events_since(5, 10).await?;
+    assert_eq!(tail_next.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![7]);
 
     // 5. 其他坏行绝不静默吞掉异常。
     sqlx::query(
         "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
     )
-    .bind(70)
+    .bind(80)
     .bind(Some("s1"))
     .bind("unknown_future_event")
     .bind(r#"{"type":"unknown_future_event"}"#)
@@ -469,7 +489,7 @@ async fn retired_child_archive_failed_is_preserved_and_excluded_before_limit()
     .await
     .map_err(query_err)?;
     assert!(matches!(
-        store.list_events_since(5, 10).await,
+        store.list_events_since(7, 10).await,
         Err(StoreError::Codec(_))
     ));
     assert!(matches!(
