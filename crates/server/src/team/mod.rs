@@ -57,6 +57,8 @@ pub struct TeamCoordinator {
     rpc_addr: SocketAddr,
     tokens: StdMutex<SessionTokenBook>,
     delegation_enabled: Arc<AtomicBool>,
+    /// 串行化全局派工授权刷新，并记录会话侧最近已同步的 MCP 入口模式（`true` = `mesh_team`）。
+    delegation_refresh: Mutex<bool>,
     escalation_timeout: Duration,
     pending_questions: Arc<Mutex<HashMap<String, PendingQuestion>>>,
     shutdown: Arc<Notify>,
@@ -101,6 +103,7 @@ impl TeamCoordinator {
             rpc_addr,
             tokens: StdMutex::new(SessionTokenBook::default()),
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
+            delegation_refresh: Mutex::new(initial_enabled),
             escalation_timeout,
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             shutdown: Arc::new(Notify::new()),
@@ -135,32 +138,55 @@ impl TeamCoordinator {
         })
     }
 
-    /// 刷新全局派工授权缓存并吊销模式不匹配的旧令牌（`mesh_team` ↔ `mesh_history`）。
+    /// 串行刷新全局派工授权并在锁内读取最新配置；
+    /// 仅在内置 MCP 入口模式（`mesh_team` ↔ `mesh_history`）真实变化时触发会话重载。
     pub async fn refresh_delegation(&self) -> bool {
+        let mut mounted_enabled = self.delegation_refresh.lock().await;
         let enabled = self
             .sessions
             .delegated_models()
             .await
             .map(|m| !m.is_empty())
             .unwrap_or(false);
-        self.sync_delegation_flag(enabled);
+        self.apply_delegation_flag(enabled);
+        if *mounted_enabled != enabled {
+            self.sessions.mark_all_mcp_dirty().await;
+            *mounted_enabled = enabled;
+        }
         enabled
     }
 
-    pub(super) fn sync_delegation_flag(&self, enabled: bool) {
-        self.delegation_enabled.store(enabled, Ordering::SeqCst);
+    /// 工具异步查库发现结果与当前缓存不一致时，仅调度串行重刷收敛，
+    /// 绝不直接拿未加锁的过期查询结果反向覆盖最新授权状态。
+    pub(super) fn sync_delegation_flag(self: &Arc<Self>, enabled: bool) {
+        if self.delegation_enabled.load(Ordering::SeqCst) == enabled {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let coord = Arc::clone(self);
+            handle.spawn(async move {
+                let _ = coord.refresh_delegation().await;
+            });
+        }
+    }
+
+    /// 在持有令牌簿锁期间原子更新授权标志并吊销模式不匹配的旧令牌，避免与签发竞态。
+    fn apply_delegation_flag(&self, enabled: bool) {
         let history_only = !enabled;
-        if let Ok(mut book) = self.tokens.lock() {
-            let stale_ids: Vec<String> = book
-                .by_parent
-                .iter()
-                .filter(|(_, token)| token.history_only != history_only)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in stale_ids {
-                if let Some(token) = book.by_parent.remove(&id) {
-                    let _ = std::fs::remove_file(token.file);
-                }
+        let Ok(mut book) = self.tokens.lock() else {
+            self.delegation_enabled.store(enabled, Ordering::SeqCst);
+            return;
+        };
+        self.delegation_enabled.store(enabled, Ordering::SeqCst);
+        let stale_ids: Vec<String> = book
+            .by_parent
+            .iter()
+            .filter(|(_, token)| token.history_only != history_only)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale_ids {
+            if let Some(token) = book.by_parent.remove(&id) {
+                let _ = std::fs::remove_file(token.file);
             }
         }
     }
@@ -171,11 +197,10 @@ impl TeamCoordinator {
         if session.archived || session.parent_id.is_some() {
             return Vec::new();
         }
-        let history_only = !self.delegation_enabled.load(Ordering::SeqCst);
         let Ok(exe) = std::env::current_exe() else {
             return Vec::new();
         };
-        let Some(token_path) = self.ensure_session_token_file(&session.id, history_only) else {
+        let Some((token_path, history_only)) = self.ensure_session_token_file(&session.id) else {
             return Vec::new();
         };
         let mut args = vec![
@@ -201,14 +226,15 @@ impl TeamCoordinator {
         }]
     }
 
-    /// 为指定顶层父会话签发或复用独立令牌，并持久化至 `0o600` 私有文件。
-    fn ensure_session_token_file(&self, parent_id: &str, history_only: bool) -> Option<PathBuf> {
+    /// 为指定顶层父会话按当前生效授权签发或复用独立令牌，并持久化至 `0o600` 私有文件。
+    fn ensure_session_token_file(&self, parent_id: &str) -> Option<(PathBuf, bool)> {
         let mut book = self.tokens.lock().ok()?;
+        let history_only = !self.delegation_enabled.load(Ordering::SeqCst);
         if let Some(token) = book.by_parent.get(parent_id)
             && token.history_only == history_only
             && write_private_token(&token.file, &token.value).is_ok()
         {
-            return Some(token.file.clone());
+            return Some((token.file.clone(), history_only));
         }
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let path = token_file_path(&self.data_dir, parent_id);
@@ -223,7 +249,7 @@ impl TeamCoordinator {
                 history_only,
             },
         );
-        Some(path)
+        Some((path, history_only))
     }
 
     /// 按恒定时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id` 或越权调用。

@@ -57,7 +57,6 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet, env:
         let (c, n) = (Arc::clone(coord), Arc::clone(notified));
         tokio::spawn(async move {
             let enabled = c.refresh_delegation().await;
-            c.sessions.mark_all_mcp_dirty().await;
             if !enabled {
                 escalate_matching_questions(&c, &n, |_| true).await;
             }

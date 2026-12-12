@@ -1,6 +1,7 @@
 mod collab_flow;
 mod history;
 mod receipts;
+mod refresh;
 mod routing;
 
 use std::collections::BTreeMap;
@@ -86,7 +87,6 @@ pub(super) async fn set_delegated_models(
         .await
         .map_err(|e| e.to_string())?;
     coord.refresh_delegation().await;
-    sessions.mark_all_mcp_dirty().await;
     Ok(())
 }
 
