@@ -16,20 +16,52 @@ pub(super) struct LogBuf {
 }
 
 impl LogBuf {
+    pub(super) fn from_persisted(text: &str, truncated: bool) -> Self {
+        let mut buf = Self {
+            data: Vec::new(),
+            truncated,
+        };
+        buf.append(text.as_bytes());
+        buf
+    }
+
     pub(super) fn append(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
         self.data.extend_from_slice(chunk);
         if self.data.len() > MAX_LOG_BYTES {
-            let mut excess = self.data.len() - MAX_LOG_BYTES;
-            // 对齐 UTF-8 字符首字节，避免截断把多字节中文切半产生乱码。
-            while excess < self.data.len() && (self.data[excess] & 0b1100_0000) == 0b1000_0000 {
-                excess += 1;
-            }
+            let excess = align_utf8_start(&self.data, self.data.len() - MAX_LOG_BYTES);
             self.data.drain(..excess);
             self.truncated = true;
         }
+    }
+
+    pub(super) fn append_line(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        if !self.data.is_empty() && !self.data.ends_with(b"\n") {
+            self.append(b"\n");
+        }
+        self.append(line.as_bytes());
+        if !line.ends_with('\n') {
+            self.append(b"\n");
+        }
+    }
+
+    pub(super) fn persisted_tail(&self, max_bytes: usize) -> (String, bool) {
+        if self.data.len() <= max_bytes {
+            return (
+                String::from_utf8_lossy(&self.data).into_owned(),
+                self.truncated,
+            );
+        }
+        let start = align_utf8_start(&self.data, self.data.len() - max_bytes);
+        (
+            String::from_utf8_lossy(&self.data[start..]).into_owned(),
+            true,
+        )
     }
 
     pub(super) fn text_and_truncated(&self, max_chars: usize) -> (String, bool) {
@@ -59,6 +91,14 @@ impl LogBuf {
             s
         }
     }
+}
+
+/// 将字节偏移向前对齐到 UTF-8 字符首字节，避免切半多字节字符。
+fn align_utf8_start(bytes: &[u8], mut offset: usize) -> usize {
+    while offset < bytes.len() && (bytes[offset] & 0b1100_0000) == 0b1000_0000 {
+        offset += 1;
+    }
+    offset
 }
 
 pub(super) fn build_shell_command(

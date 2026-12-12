@@ -1,11 +1,34 @@
+use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 
 use futures_util::poll;
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 use super::*;
 
+pub(super) struct TestDir(PathBuf);
+
+impl TestDir {
+    pub(super) fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mesh-bg-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("创建测试独立临时目录失败");
+        Self(dir)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Harness {
+    _data_dir: TestDir,
     mgr: Arc<BackgroundTaskManager>,
     wake_rx: mpsc::UnboundedReceiver<BgWakeNotice>,
     ev_rx: broadcast::Receiver<EventEnvelope>,
@@ -13,8 +36,9 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        let data_dir = TestDir::new("unit");
         let (tx, ev_rx) = broadcast::channel(32);
-        let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
+        let mgr = BackgroundTaskManager::new(tx, data_dir.path().to_path_buf());
         let (wake_tx, wake_rx) = mpsc::unbounded_channel();
         let mgr_cb = Arc::downgrade(&mgr);
         mgr.set_wake_callback(Arc::new(move |n| {
@@ -30,6 +54,7 @@ impl Harness {
             let _ = wake_tx.send(n);
         }));
         Self {
+            _data_dir: data_dir,
             mgr,
             wake_rx,
             ev_rx,
@@ -103,11 +128,12 @@ async fn wait_task_exit(task: &Arc<ManagedTask>) -> Result<(), String> {
 #[tokio::test]
 async fn bg_command_captures_output_and_triggers_wake_notice() -> Result<(), String> {
     let mut h = Harness::new();
+    let work_dir = TestDir::new("cmd-work");
     let info = h
         .mgr
         .spawn_command(
             "s1",
-            std::env::temp_dir(),
+            work_dir.path().to_path_buf(),
             Some("打印测试".into()),
             "echo hello_mesh_bg".into(),
             true,
@@ -399,8 +425,9 @@ async fn stop_for_session_preserves_completed_and_stops_running() -> Result<(), 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_waits_for_inflight_wake_outside_tasks_lock() -> Result<(), String> {
+    let data_dir = TestDir::new("inflight-archive");
     let (tx, _rx) = broadcast::channel(16);
-    let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
+    let mgr = BackgroundTaskManager::new(tx, data_dir.path().to_path_buf());
     let (entered_tx, entered_rx) = oneshot::channel();
     let entered_tx = StdMutex::new(Some(entered_tx));
     let (release_tx, release_rx) = std_mpsc::channel();
