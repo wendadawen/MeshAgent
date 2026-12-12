@@ -326,11 +326,18 @@ fn skips_incomplete_unclosed_fallback_steps_and_isolates_turns() {
     );
     parser.push_at(&stop_msg(), t0 + Duration::from_millis(400));
 
-    // 2. 缺输入计数（仅 message_delta 有 output_tokens）不得造样本。
-    parser.push_at(
-        &start_msg(Some("claude-sonnet"), None),
+    // 2. 缺原始 input_tokens（仅有缓存子集与 message_delta.output_tokens）仍保持水位逻辑，但不得造逐次明细。
+    let (cache_ctx, _) = parser.push_at(
+        &start_msg(
+            Some("claude-sonnet"),
+            Some(json!({ "cache_read_input_tokens": 4_000, "cache_creation_input_tokens": 500 })),
+        ),
         t0 + Duration::from_millis(500),
     );
+    assert!(matches!(
+        cache_ctx.as_slice(),
+        [DriverEvent::ContextUpdated { used: 4_500, .. }]
+    ));
     parser.push_at(&delta_msg(60), t0 + Duration::from_millis(850));
     parser.push_at(&stop_msg(), t0 + Duration::from_millis(900));
 

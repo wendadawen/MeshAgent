@@ -43,14 +43,12 @@ impl ActiveStream {
     fn observe_usage(&mut self, raw: &Value, is_message_delta: bool) {
         // 流式后续帧可分别补报各字段，计数在单次请求内只前进不累加。
         if let Some(n) = raw.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.has_input = true;
             self.cache_read_tokens = self.cache_read_tokens.max(n);
         }
         if let Some(n) = raw
             .get("cache_creation_input_tokens")
             .and_then(Value::as_u64)
         {
-            self.has_input = true;
             self.cache_creation_tokens = self.cache_creation_tokens.max(n);
         }
         if let Some(n) = raw.get("input_tokens").and_then(Value::as_u64) {
