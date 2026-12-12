@@ -13,12 +13,22 @@ use nix::{
 pub async fn terminate(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id().filter(|p| *p > 1 && *p <= i32::MAX as u32) {
-        let children = Children::capture(Some(pid)).await;
+        let mut children = Children::capture(Some(pid)).await;
         let group = Pid::from_raw(pid as i32);
         let _ = killpg(group, Signal::SIGTERM);
-        let _ = timeout(Duration::from_millis(400), child.wait()).await;
+        let exited = timeout(Duration::from_millis(400), child.wait())
+            .await
+            .is_ok();
+        if !exited {
+            match children.as_mut() {
+                Some(captured) => captured.refresh().await,
+                None => children = Children::capture(Some(pid)).await,
+            }
+        }
         let _ = killpg(group, Signal::SIGKILL);
-        if let Some(children) = children {
+        if let Some(children) = children
+            && (!exited || !children.is_empty())
+        {
             children.reap().await;
         }
     }
@@ -69,6 +79,7 @@ mod snapshot {
             Command::new("/bin/ps")
                 .args(["-axo", "pid=,ppid=,pgid=,lstart="])
                 .env("LC_ALL", "C")
+                .env("TZ", "UTC")
                 .kill_on_drop(true)
                 .output(),
         )
@@ -104,9 +115,67 @@ mod snapshot {
             .collect()
     }
 
+    /// 收集当前进程（owner）及其全部祖先，避免异常快照下误伤父进程链。
+    fn owner_ancestors(owner: u32, all: &Processes) -> HashSet<u32> {
+        let mut protected = HashSet::from([owner]);
+        let mut cur = owner;
+        while let Some((ppid, _)) = all.get(&cur) {
+            if *ppid <= 1 || !protected.insert(*ppid) {
+                break;
+            }
+            cur = *ppid;
+        }
+        protected
+    }
+
+    /// 进程若沿父链回到 owner 却未经过当前仍有效的 root，说明属于其他会话、新根或独立托管任务。
+    fn is_under_peer_of_root(pid: u32, root: &Identity, owner: u32, all: &Processes) -> bool {
+        let root_alive = all
+            .get(&root.pid)
+            .is_some_and(|(ppid, live)| *ppid == owner && live == root);
+        let mut cur = pid;
+        let mut seen = HashSet::new();
+        while seen.insert(cur) {
+            if root_alive && cur == root.pid {
+                return false;
+            }
+            if cur == owner {
+                return true;
+            }
+            let Some((ppid, _)) = all.get(&cur) else {
+                return false;
+            };
+            if *ppid <= 1 {
+                return false;
+            }
+            cur = *ppid;
+        }
+        false
+    }
+
+    /// 按当前快照的祖先深度自顶向下排序，先结束父进程，避免子进程退出瞬间再拉起后续命令。
+    fn depth_in(pid: u32, all: &Processes) -> usize {
+        let mut depth = 0;
+        let mut cur = pid;
+        let mut seen = HashSet::new();
+        while seen.insert(cur) {
+            let Some((ppid, _)) = all.get(&cur) else {
+                break;
+            };
+            if *ppid <= 1 {
+                break;
+            }
+            depth += 1;
+            cur = *ppid;
+        }
+        depth
+    }
+
     pub struct Children {
         root: Identity,
         members: HashSet<Identity>,
+        // 由 since 继承的基线常驻 PID；在取消至回收窗口内继续排除，避免误伤常驻子进程。
+        baseline: HashSet<u32>,
         // 仅随本次基线存活；不将曾经归属的进程当成新的树根。
         observed: Mutex<HashSet<Identity>>,
     }
@@ -116,6 +185,7 @@ mod snapshot {
             if *parent != owner || root.group != pid {
                 return None;
             }
+            let protected = owner_ancestors(owner, all);
             let mut by_parent: HashMap<u32, Vec<&Identity>> = HashMap::new();
             for (parent, p) in all.values() {
                 by_parent.entry(*parent).or_default().push(p);
@@ -125,7 +195,10 @@ mod snapshot {
             while let Some(parent) = todo.pop() {
                 if let Some(children) = by_parent.remove(&parent) {
                     for child in children {
-                        if child.pid != pid && child.pid != owner && members.insert(child.clone()) {
+                        if child.pid != pid
+                            && !protected.contains(&child.pid)
+                            && members.insert(child.clone())
+                        {
                             todo.push(child.pid);
                         }
                     }
@@ -134,6 +207,7 @@ mod snapshot {
             Some(Self {
                 root: root.clone(),
                 members,
+                baseline: HashSet::new(),
                 observed: Mutex::default(),
             })
         }
@@ -156,24 +230,86 @@ mod snapshot {
             let resident: HashSet<_> = self.members.iter().map(|p| p.pid).collect();
             current.members.retain(|p| !resident.contains(&p.pid));
             let mut observed = self.observed.lock().ok()?;
-            observed.retain(|p| all.get(&p.pid).is_some_and(|(_, live)| live == p));
+            observed.retain(|p| {
+                all.get(&p.pid).is_some_and(|(_, live)| live == p)
+                    && !is_under_peer_of_root(p.pid, &self.root, owner, all)
+            });
             observed.extend(current.members.drain());
             current.members.clone_from(&observed);
+            current.baseline = resident;
             Some(current)
+        }
+
+        pub(super) async fn refresh(&mut self) {
+            let Some(now) = processes().await else {
+                return;
+            };
+            self.refresh_snapshot(std::process::id(), &now);
+        }
+
+        fn refresh_snapshot(&mut self, owner: u32, all: &Processes) {
+            let Some(current) = Self::from_snapshot(self.root.pid, owner, all) else {
+                return;
+            };
+            if current.root != self.root {
+                return;
+            }
+            let protected = owner_ancestors(owner, all);
+            let root = &self.root;
+            let baseline = &self.baseline;
+            self.members.retain(|p| {
+                p.pid != root.pid
+                    && !protected.contains(&p.pid)
+                    && !baseline.contains(&p.pid)
+                    && all.get(&p.pid).is_some_and(|(_, live)| live == p)
+                    && !is_under_peer_of_root(p.pid, root, owner, all)
+            });
+            self.members.extend(
+                current
+                    .members
+                    .into_iter()
+                    .filter(|p| !self.baseline.contains(&p.pid)),
+            );
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.members.is_empty()
+        }
+
+        fn reap_plan(&self, owner: u32, now: &Processes) -> Vec<u32> {
+            let protected = owner_ancestors(owner, now);
+            let mut targets = HashSet::new();
+            for p in &self.members {
+                if p.pid != self.root.pid
+                    && !protected.contains(&p.pid)
+                    && !self.baseline.contains(&p.pid)
+                    && now.get(&p.pid).is_some_and(|(_, live)| live == p)
+                    && !is_under_peer_of_root(p.pid, &self.root, owner, now)
+                {
+                    targets.insert(p.pid);
+                }
+            }
+            if let Some(current) = Self::from_snapshot(self.root.pid, owner, now)
+                && current.root == self.root
+            {
+                for p in current.members {
+                    if !self.baseline.contains(&p.pid) {
+                        targets.insert(p.pid);
+                    }
+                }
+            }
+            let mut ordered: Vec<u32> = targets.into_iter().collect();
+            ordered.sort_by_key(|&pid| (depth_in(pid, now), pid));
+            ordered
         }
 
         /// 取消可能导致工具被重新托管。复核 PID、启动时间及组号，绝不按组误杀无关进程。
         pub async fn reap(self) {
-            if self.members.is_empty() {
-                return;
-            }
             let Some(now) = processes().await else {
                 return;
             };
-            for p in self.members {
-                if now.get(&p.pid).is_some_and(|(_, live)| *live == p) {
-                    let _ = kill(Pid::from_raw(p.pid as i32), Signal::SIGKILL);
-                }
+            for pid in self.reap_plan(std::process::id(), &now) {
+                let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
             }
         }
     }
@@ -224,6 +360,107 @@ mod snapshot {
             assert!(Children::from_snapshot(101, 10, &all).is_none());
             let recycled = parse("102 1 102 other-start");
             assert!(!got.members.contains(&recycled[&102].1));
+        }
+
+        #[test]
+        fn reap_plan_catches_late_and_regrouped_children_under_root_and_orders_top_down() {
+            let baseline = parse("100 10 100 cli\n101 100 100 resident");
+            let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+            let during = parse(
+                "100 10 100 cli\n101 100 101 resident\n102 100 100 shell\n103 102 103 detached",
+            );
+            let turn = before.since_snapshot(10, &during).expect("取消前");
+            // 取消到回收窗口内：102 仍在根树下但已换组并新派生 109；103 已脱离父树但身份未变；101 换组但属基线。
+            let now = parse(
+                "100 10 100 cli\n101 100 101 resident\n102 100 102 shell\n103 1 103 detached\n107 10 107 peer\n109 102 109 late",
+            );
+            let plan = turn.reap_plan(10, &now);
+            assert_eq!(
+                plan.iter().copied().collect::<HashSet<_>>(),
+                HashSet::from([102, 103, 109])
+            );
+            let pos_parent = plan.iter().position(|&pid| pid == 102).expect("父工具");
+            let pos_child = plan.iter().position(|&pid| pid == 109).expect("孙工具");
+            assert!(
+                pos_parent < pos_child,
+                "应先结束父进程再结束子进程: {plan:?}"
+            );
+        }
+
+        #[test]
+        fn reap_plan_orders_detached_chain_parents_before_children() {
+            let baseline = parse("100 10 100 cli");
+            let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+            let during =
+                parse("100 10 100 cli\n102 100 102 wrap\n103 102 102 mid\n104 103 104 leaf");
+            let turn = before.since_snapshot(10, &during).expect("采样");
+            let detached =
+                parse("100 10 100 cli\n102 1 102 wrap\n103 102 102 mid\n104 103 104 leaf");
+            assert_eq!(turn.reap_plan(10, &detached), vec![102, 103, 104]);
+        }
+
+        #[test]
+        fn same_second_pid_reuse_under_peer_or_replaced_root_is_rejected() {
+            let baseline = parse("100 10 100 cli");
+            let before = Children::from_snapshot(100, 10, &baseline).expect("基线");
+            let during =
+                parse("100 10 100 cli\n103 100 103 tool\n104 100 104 tool\n105 100 105 tool");
+            let turn = before.since_snapshot(10, &during).expect("采样");
+            // 103 被 Hub 直接托管任务同秒复用，104 被另一会话 200 的子进程同秒复用，105 仍为已脱离后代。
+            let peer_reused = parse(
+                "100 10 100 cli\n200 10 200 other_cli\n103 10 103 tool\n104 200 104 tool\n105 1 105 tool",
+            );
+            let second = before.since_snapshot(10, &peer_reused).expect("二次采样");
+            assert_eq!(
+                second.members.iter().map(|p| p.pid).collect::<HashSet<_>>(),
+                HashSet::from([105])
+            );
+            assert_eq!(turn.reap_plan(10, &peer_reused), vec![105]);
+
+            // 根进程被同秒替换后，新根下的 103 与新子进程 110 都不能回收；仅已核实的脱离 105 可回收。
+            let replaced_root = parse(
+                "100 10 100 replacement\n103 100 103 tool\n105 1 105 tool\n110 100 110 fresh",
+            );
+            assert_eq!(turn.reap_plan(10, &replaced_root), vec![105]);
+        }
+
+        #[test]
+        fn owner_ancestors_and_cycles_are_never_targeted() {
+            // 父链 5 -> 10(owner) -> 100(root)；若异常快照把祖先 5 挂到根子树下，绝不可误伤父进程链。
+            let normal = parse(
+                "5 1 5 terminal\n10 5 10 hub\n100 10 100 cli\n102 100 102 a\n103 102 103 b\n104 103 104 c",
+            );
+            let captured = Children::from_snapshot(100, 10, &normal).expect("快照");
+            assert_eq!(captured.reap_plan(10, &normal), vec![102, 103, 104]);
+
+            // 祖先 5 出现在 root 子树内时被保护，不影响正常后代 104。
+            let ancestor_under_root =
+                parse("5 100 5 terminal\n10 5 10 hub\n100 10 100 cli\n104 100 104 c");
+            assert_eq!(captured.reap_plan(10, &ancestor_under_root), vec![104]);
+
+            // 脱离后的异常父子环 102 <-> 103 不能导致死循环，且不误伤 5/10/100。
+            let cyclic =
+                parse("5 1 5 terminal\n10 5 10 hub\n100 10 100 cli\n102 103 102 a\n103 102 103 b");
+            let plan = captured.reap_plan(10, &cyclic);
+            assert!(!plan.contains(&5) && !plan.contains(&10) && !plan.contains(&100));
+            assert_eq!(
+                plan.into_iter().collect::<HashSet<_>>(),
+                HashSet::from([102, 103])
+            );
+        }
+
+        #[test]
+        fn refresh_merges_sigterm_window_descendants_without_losing_verified_orphans() {
+            let initial = parse("100 10 100 cli\n101 100 100 child\n102 100 102 detached");
+            let mut captured = Children::from_snapshot(100, 10, &initial).expect("初采");
+            let grace = parse(
+                "100 10 100 cli\n101 100 101 child\n102 1 102 detached\n103 100 103 spawned\n104 10 104 peer",
+            );
+            captured.refresh_snapshot(10, &grace);
+            // 随后 100 被 SIGKILL 结束，reap_plan 应同时命中换组的 101、脱离的 102 与宽限期新生的 103，不碰 104。
+            let after_kill =
+                parse("101 1 101 child\n102 1 102 detached\n103 1 103 spawned\n104 10 104 peer");
+            assert_eq!(captured.reap_plan(10, &after_kill), vec![101, 102, 103]);
         }
     }
 }
