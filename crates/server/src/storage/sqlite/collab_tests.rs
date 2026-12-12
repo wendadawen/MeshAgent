@@ -1,3 +1,5 @@
+mod legacy;
+
 use super::tests::sample_session;
 use super::*;
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, SessionStatus};
@@ -502,98 +504,5 @@ async fn detach_collab_child_is_atomic_truncates_scope_and_handles_legacy() -> R
         .list_session_events_range("c-legacy", snap[0].start_seq, snap[0].end_seq, 10)
         .await?;
     assert!(zero_ev.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn migrates_legacy_db_archived_children_and_uses_indexes() -> Result<(), StoreError> {
-    let dir = std::env::temp_dir().join(format!("mesh-collab-legacy-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| StoreError::Init(e.to_string()))?;
-    let db_path = dir.join("mesh.db");
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&db_path)
-                .create_if_missing(true),
-        )
-        .await
-        .map_err(|e| StoreError::Init(e.to_string()))?;
-
-    // 构造不含 collab_turns 和 auto_continue_paused 的旧版库，并写入已归档与活跃子会话。
-    for ddl in [
-        "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
-         model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, status TEXT NOT NULL, \
-         external_id TEXT, parent_id TEXT, archived INTEGER NOT NULL, context_used INTEGER, \
-         context_limit INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, \
-         updated_at INTEGER NOT NULL, effort TEXT, fast INTEGER NOT NULL DEFAULT 0, \
-         thinking INTEGER NOT NULL DEFAULT 0, worktree_branch TEXT, roster_row_id TEXT)",
-        "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
-         session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
-        "INSERT INTO sessions (id, title, provider, model, cwd, permission, status, parent_id, archived, created_at, updated_at) VALUES
-         ('p1', '主会话', 'codex', 'gpt-5', '/w', 'ask', 'idle', NULL, 0, 10, 20),
-         ('c-old-arch', '旧归档子', 'codex', 'gpt-5', '/w', 'ask', 'idle', 'p1', 1, 11, 30),
-         ('c-old-live', '旧活跃子', 'codex', 'gpt-5', '/w', 'ask', 'idle', 'p1', 0, 12, 31)",
-        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES
-         (100, 'c-old-arch', 'text_delta', '{\"type\":\"text_delta\",\"text\":\"old\"}')",
-    ] {
-        sqlx::query(ddl).execute(&pool).await.map_err(query_err)?;
-    }
-    pool.close().await;
-
-    let store = SqliteStore::open(&dir).await?;
-    assert!(!store.is_auto_continue_paused("p1").await?);
-    assert_eq!(store.list_child_sessions("p1", true).await?.len(), 2);
-    assert_eq!(store.list_child_sessions("p1", false).await?.len(), 1);
-
-    let migrated = store.list_collab_turns("p1", None, false).await?;
-    assert_eq!(migrated.len(), 1);
-    assert_eq!(
-        (
-            migrated[0].child_id.as_str(),
-            migrated[0].status,
-            migrated[0].end_seq,
-            migrated[0].handled_at
-        ),
-        ("c-old-arch", CollabTurnStatus::Done, Some(1), Some(30))
-    );
-    assert!(store.list_collab_turns("p1", None, true).await?.is_empty());
-
-    // 核验关键查询全部命中索引，不扫描全表。
-    for query in [
-        "EXPLAIN QUERY PLAN SELECT seq, ts, session_id, payload_json FROM events \
-         WHERE session_id = 'c-old-arch' AND seq >= 1 AND seq <= 10 ORDER BY seq ASC LIMIT 10",
-        "EXPLAIN QUERY PLAN SELECT turn_id FROM collab_turns \
-         WHERE parent_id = 'p1' ORDER BY created_at ASC, round ASC, turn_id ASC",
-        "EXPLAIN QUERY PLAN SELECT turn_id FROM collab_turns \
-         WHERE parent_id = 'p1' AND child_id = 'c-old-arch' ORDER BY created_at ASC, round ASC, turn_id ASC",
-        "EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE parent_id = 'p1'",
-        "EXPLAIN QUERY PLAN SELECT turn_id FROM collab_turns WHERE status = 'running'",
-    ] {
-        let plans: Vec<(i64, i64, i64, String)> = sqlx::query_as(query)
-            .fetch_all(&store.pool)
-            .await
-            .map_err(query_err)?;
-        let summary = plans
-            .into_iter()
-            .map(|r| r.3)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        assert!(
-            summary.contains("USING INDEX") || summary.contains("USING COVERING INDEX"),
-            "{query} -> {summary}"
-        );
-        assert!(!summary.contains("SCAN "), "全表扫描: {query} -> {summary}");
-    }
-
-    // 重复打开幂等，不重复生成迁移行。
-    drop(store);
-    let reopened = SqliteStore::open(&dir).await?;
-    let reopened_turns = reopened.list_collab_turns("p1", None, false).await?;
-    assert_eq!(reopened_turns.len(), 1);
-    drop(reopened);
-    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }

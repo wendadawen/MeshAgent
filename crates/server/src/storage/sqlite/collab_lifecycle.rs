@@ -1,4 +1,4 @@
-//! 协作生命周期事务：启动恢复闭合、原子脱离截断与旧版已归档记录迁移。
+//! 协作生命周期事务：启动恢复闭合、原子脱离截断与旧版协作快照迁移。
 
 use mesh_protocol::{CollabTurnStatus, Session, SessionStatus};
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -16,7 +16,8 @@ fn legacy_snapshot_status(status: SessionStatus) -> CollabTurnStatus {
     }
 }
 
-/// 一次性幂等迁移旧库中已归档的子会话，补记一条已处理历史快照，不重复存原文也不扫描全表事件。
+/// 一次性幂等迁移旧库中无轮次的直属旧协作（已归档或有历史内容的未归档子会话），
+/// 补记一条已处理的历史只读快照，不重复存原文也不扫描全表事件。
 pub(super) async fn migrate_legacy_archived(pool: &SqlitePool) -> Result<(), StoreError> {
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
@@ -37,7 +38,10 @@ pub(super) async fn migrate_legacy_archived(pool: &SqlitePool) -> Result<(), Sto
             error, handled_at, created_at, finished_at
          )
          SELECT
-            'legacy-archived:' || s.id,
+            CASE
+                WHEN s.archived = 1 THEN 'legacy-archived:' || s.id
+                ELSE 'legacy-snapshot:' || s.id
+            END,
             s.parent_id,
             s.id,
             1,
@@ -47,15 +51,30 @@ pub(super) async fn migrate_legacy_archived(pool: &SqlitePool) -> Result<(), Sto
                 ELSE 'done'
             END,
             NULL,
-            (SELECT MAX(e.seq) FROM events e WHERE e.session_id = s.id),
+            COALESCE((SELECT MAX(e.seq) FROM events e WHERE e.session_id = s.id), 0),
             NULL,
             s.updated_at,
             s.created_at,
             s.updated_at
          FROM sessions s
+         JOIN sessions p ON p.id = s.parent_id
          WHERE s.parent_id IS NOT NULL
            AND TRIM(s.parent_id) <> ''
-           AND s.archived = 1
+           AND (p.parent_id IS NULL OR TRIM(p.parent_id) = '')
+           AND (
+               s.archived = 1
+               OR EXISTS (
+                   SELECT 1 FROM events e
+                   WHERE e.session_id = s.id
+                     AND e.event_type NOT IN (
+                         'session_updated',
+                         'queue_updated',
+                         'hub_invalidated',
+                         'collab_turn_updated',
+                         'child_archive_failed'
+                     )
+               )
+           )
            AND NOT EXISTS (
                SELECT 1 FROM collab_turns ct
                WHERE ct.parent_id = s.parent_id AND ct.child_id = s.id
