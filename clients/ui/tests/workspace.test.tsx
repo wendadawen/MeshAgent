@@ -1,6 +1,6 @@
-// 工作区套件（文件多格式渲染/图标、Git 分支与未提交 diff、进程树观测、宿主机 Chrome 实况、用量排行、服务日志与多题提问卡）回归测试。
+// 工作区套件（文件多格式渲染/图标、Git 分支与未提交 diff、进程树观测、宿主机 Chrome 实况、官方额度页、服务日志与多题提问卡）回归测试。
 
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import { QuestionCard } from "../src/components/DecisionCards";
@@ -18,10 +18,11 @@ import { selectTab, togglePanel } from "../src/state/ui";
 
 describe("工作区套件、提问卡片与服务日志", () => {
   let stopBoot: (() => void) | null = null;
+  let bridge: ReturnType<typeof createMockBridge> | null = null;
 
   beforeEach(async () => {
-    useMesh.setState({ panels: {}, mode: "chat" });
-    const bridge = createMockBridge();
+    useMesh.setState({ panels: {}, mode: "chat", quotas: [] });
+    bridge = createMockBridge();
     stopBoot = startConnection(bridge);
     await waitFor(() => {
       expect(useMesh.getState().connection.state).toBe("connected");
@@ -31,8 +32,10 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     stopBoot?.();
     stopBoot = null;
+    bridge = null;
   });
 
   it("FilesTab 默认渲染 Markdown 预览，切源码后点击行号可插入引用", async () => {
@@ -171,10 +174,55 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await findByText(/MeshAgent Hub 已启动/);
   });
 
-  it("UsagePage 展示会话用量排行", async () => {
-    const { findByText } = render(<UsagePage />);
-    await findByText("会话用量排行（近 7 天）");
-    await findByText(useMesh.getState().sessions[0]!.title);
+  it("UsagePage 经真实 bridge 首载与手动刷新，展示加载态且不发送排行请求", async () => {
+    useMesh.setState({ quotas: [] });
+    const rawInvoke = bridge!.invoke.bind(bridge);
+    let release: (() => void) | null = null;
+    const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(async (hubId, cmd) => {
+      if (cmd.type === "probe_provider_quotas") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return rawInvoke(hubId, cmd);
+    });
+    try {
+      const view = render(<UsagePage />);
+      await view.findByText("正在读取各 Agent 官方额度…");
+      expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(true);
+
+      await waitFor(() => expect(release).not.toBeNull());
+      await act(async () => {
+        release?.();
+        release = null;
+      });
+      await view.findByText("Claude Code");
+      await view.findByText("首轮对话后同步");
+      const refreshBtn = (await view.findByRole("button", { name: "刷新" })) as HTMLButtonElement;
+      expect(refreshBtn.disabled).toBe(false);
+      expect(view.queryByText("会话用量排行（近 7 天）")).toBeNull();
+      expect(view.queryByText(useMesh.getState().sessions[0]!.title)).toBeNull();
+
+      fireEvent.click(refreshBtn);
+      await waitFor(() => {
+        expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(true);
+        expect(release).not.toBeNull();
+      });
+      await act(async () => {
+        release?.();
+        release = null;
+      });
+      await waitFor(() =>
+        expect((view.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false),
+      );
+
+      const commandTypes = invokeSpy.mock.calls.map((c) => c[1].type);
+      expect(commandTypes.filter((t) => t === "probe_provider_quotas")).toHaveLength(2);
+      expect(commandTypes).not.toContain("session_usage_ranking");
+    } finally {
+      release?.();
+      invokeSpy.mockRestore();
+    }
   });
 
   it("QuestionCard 支持多题与多选组合提交", () => {
