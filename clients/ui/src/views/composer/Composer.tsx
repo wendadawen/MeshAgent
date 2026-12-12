@@ -13,7 +13,13 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { cancelQueued, interrupt, send, sendQueuedNow, setPermission } from "../../state/actions";
-import { capabilities } from "../../state/connection";
+import {
+  capabilities,
+  currentHubEpoch,
+  currentHubGen,
+  isHubEpoch,
+  isHubGen,
+} from "../../state/connection";
 import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
@@ -25,7 +31,7 @@ import type {
   QueuedMessage,
   Session,
 } from "../../state/types";
-import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
+import { clearComposerInsert, draftOf, prependDraftForHub, setDraft } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar, readImage, resolveImageMime } from "./ComposerParts";
 import { type AgentSelection, ModelMenu } from "./ModelMenu";
@@ -119,8 +125,6 @@ export function Composer(
     const canSubmit =
       !archived && connected && ready && liveInput && (imagesOk || current.images.length === 0);
     if (!canSubmit || sendingRef.current) return;
-    const rawText = current.text;
-    const images = current.images;
     sendingRef.current = true;
     setSending(true);
     try {
@@ -128,13 +132,7 @@ export function Composer(
         await props.start.onSend(current);
         return;
       }
-      const ok = await send(sid, rawText, images, inline);
-      if (ok) {
-        const latest = draftOf(sid);
-        if (latest.text === rawText && latest.images === images) {
-          setDraft(sid, { text: "", images: [] });
-        }
-      }
+      await send(sid, current.text, current.images, inline, current);
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -154,6 +152,8 @@ export function Composer(
   };
 
   const addImages = async (files: File[]) => {
+    const epoch = currentHubEpoch();
+    const originHubId = useMesh.getState().hubId;
     const resolved = files.map((f) => ({ file: f, info: resolveImageMime(f) }));
     const supported = resolved.filter(
       (x): x is { file: File; info: { kind: "ok"; mime: string } } =>
@@ -181,7 +181,8 @@ export function Composer(
         .map(({ file: f, info }) => readImage(f, info.mime)),
     );
     const added = read.filter((x): x is ImageAttachment => x !== null);
-    if (added.length === 0) return;
+    if (added.length === 0 || !isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId)
+      return;
     const latest = draftOf(sid);
     setDraft(sid, { ...latest, images: [...latest.images, ...added].slice(0, MAX_IMAGES) });
   };
@@ -208,16 +209,13 @@ export function Composer(
   });
 
   const recallQueued = async (item: QueuedMessage) => {
+    const epoch = currentHubEpoch();
+    const targetHubId = useMesh.getState().hubId;
+    const gen = currentHubGen(targetHubId);
     const ok = await cancelQueued(sid, item.id);
-    if (!ok) return;
-    const latest = draftOf(sid);
-    const mergedText =
-      latest.text.trim().length > 0 && item.text.trim().length > 0
-        ? `${item.text}\n${latest.text}`
-        : item.text || latest.text;
-    const mergedImages = [...item.images, ...latest.images].slice(0, MAX_IMAGES);
-    setDraft(sid, { text: mergedText, images: mergedImages });
-    input.current?.focus({ preventScroll: true });
+    if (!ok || !isHubGen(targetHubId, gen)) return;
+    prependDraftForHub(targetHubId, sid, { text: item.text, images: item.images }, MAX_IMAGES);
+    if (isHubEpoch(epoch)) input.current?.focus({ preventScroll: true });
   };
 
   const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""]

@@ -28,11 +28,14 @@ let bridge: ClientBridge | null = null;
 let generation = 0;
 /** 单调递增的 Hub 切换代际号：切 Hub 或移除 Hub 时立即递增，系统性作废所有在途旧回包。 */
 let hubEpoch = 0;
+const hubGen = new Map<string, number>();
 /** 切 Hub 时同步清空 16ms 事件批处理队列，杜绝旧定时器误丢新 Hub 事件。 */
 let clearPendingBatch: () => void = () => undefined;
 
 export const currentHubEpoch = () => hubEpoch;
 export const isHubEpoch = (epoch: number) => epoch === hubEpoch;
+export const currentHubGen = (hubId: string | null) => (hubId ? (hubGen.get(hubId) ?? 0) : 0);
+export const isHubGen = (hubId: string | null, gen: number) => currentHubGen(hubId) === gen;
 const advanceHubEpoch = () => {
   hubEpoch += 1;
   clearPendingBatch();
@@ -147,6 +150,7 @@ const connectFromNotification = (hubId: string) => connectHub(hubId, { fromNotif
 export function startConnection(b: ClientBridge): () => void {
   bridge = b;
   const gen = (generation += 1);
+  hubGen.clear();
   notifyNav.resetNotificationTarget();
   const pending: EventEnvelope[] = [];
   let timer = 0;
@@ -371,6 +375,7 @@ export async function pairHub(code: string): Promise<HubEntry> {
 export async function removeHub(hubId: string) {
   const b = requireBridge();
   notifyNav.clearNotificationTarget(hubId);
+  hubGen.set(hubId, currentHubGen(hubId) + 1);
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
@@ -385,13 +390,9 @@ export async function removeHub(hubId: string) {
   }
   await b.removeHub(hubId);
   const hubs = await b.listHubs();
-  useMesh.setState((s) => ({ hubs, hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
-  if (hubs.length === 0) {
-    usePrefs.getState().set({ lastHubId: null });
-  }
-  if (wasCurrent && isHubEpoch(epoch) && hubs[0]) {
-    await connectHub(hubs[0].hubId);
-  }
+  useMesh.setState({ hubs });
+  if (hubs.length === 0) usePrefs.getState().set({ lastHubId: null });
+  if (wasCurrent && isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
 }
 
 function onConnection(next: HubConnectionState) {

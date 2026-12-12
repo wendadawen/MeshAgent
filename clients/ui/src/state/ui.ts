@@ -1,7 +1,7 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
 import { writeNativeClipboard } from "./connection";
-import { cloneDraft, EMPTY_DRAFT } from "./drafts";
+import { EMPTY_DRAFT, prependHubDraft } from "./drafts";
 import { toast, useMesh, type Dialog } from "./store";
 import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
 
@@ -10,8 +10,17 @@ export function draftOf(sessionId: string): Draft {
 }
 
 export function setDraft(sessionId: string, draft: Draft) {
-  const next = cloneDraft(draft);
+  const next: Draft = { text: draft.text, images: draft.images };
   useMesh.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: next } }));
+}
+
+export function prependDraftForHub(
+  hubId: string | null,
+  sessionId: string,
+  draft: Draft,
+  maxImages?: number,
+) {
+  useMesh.setState((s) => prependHubDraft(s, hubId, sessionId, draft, maxImages));
 }
 
 const DEFAULT_WEB_TAB: PanelTabItem = { id: "web", title: "网页" };
@@ -169,7 +178,7 @@ export function fillComposer(sessionId: string, text: string) {
   useMesh.setState((s) => ({
     drafts: {
       ...s.drafts,
-      [sessionId]: { text, images: [...(s.drafts[sessionId]?.images ?? EMPTY_DRAFT.images)] },
+      [sessionId]: { text, images: s.drafts[sessionId]?.images ?? EMPTY_DRAFT.images },
     },
     focusTick: s.focusTick + 1,
   }));

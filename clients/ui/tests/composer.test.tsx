@@ -6,17 +6,22 @@ import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
+import * as ComposerParts from "../src/views/composer/ComposerParts";
+import type { ImageAttachment, Reply } from "../src/protocol";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 
 beforeEach(() => {
   usePrefs.setState({ sendKey: "enter" });
   useMesh.setState({
+    hubId: "hub-a",
+    hubs: [],
     sessions: [session],
     providers: PROVIDERS,
     activeId: session.id,
     timelines: {},
     drafts: {},
+    hubDrafts: {},
     dialog: null,
     lightbox: null,
     connection: {
@@ -277,4 +282,40 @@ it("Mac 停止保留草稿与输入框焦点，切换不串草稿，弹窗打开
   });
   expect(document.activeElement).toBe(outside);
   outside.remove();
+});
+
+it("在途发送期间重输相同文案不被旧回包误清；异步读图切 Hub 绝不写入另一主机同名会话", async () => {
+  let finishSend: (reply: Reply) => void = () => undefined;
+  vi.mocked(connection.invoke).mockImplementationOnce(
+    () =>
+      new Promise<Reply>((resolve) => {
+        finishSend = resolve;
+      }),
+  );
+  render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "同样内容" } });
+  fireEvent.click(screen.getByTitle("发送"));
+  fireEvent.change(input, { target: { value: "" } });
+  fireEvent.change(input, { target: { value: "同样内容" } });
+  const freshSnapshot = useMesh.getState().drafts[session.id];
+  finishSend({ type: "ok" });
+  await waitFor(() => expect(screen.getByTitle("发送").hasAttribute("disabled")).toBe(false));
+  expect(useMesh.getState().drafts[session.id]).toBe(freshSnapshot);
+  expect(useMesh.getState().drafts[session.id]?.text).toBe("同样内容");
+
+  let finishRead: (img: ImageAttachment | null) => void = () => undefined;
+  vi.spyOn(ComposerParts, "readImage").mockImplementationOnce(
+    () =>
+      new Promise<ImageAttachment | null>((resolve) => {
+        finishRead = resolve;
+      }),
+  );
+  const file = new File(["png"], "a.png", { type: "image/png" });
+  fireEvent.paste(input, { clipboardData: { files: [file] } });
+  act(() => useMesh.setState({ hubId: "hub-b", drafts: {} }));
+  finishRead({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(useMesh.getState().drafts[session.id]).toBeUndefined();
 });

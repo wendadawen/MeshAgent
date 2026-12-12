@@ -14,12 +14,12 @@ import {
   mergeCollabSnapshot,
   refreshCollabIfDirty,
 } from "./collaboration";
-import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
+import { currentHubEpoch, currentHubGen, invoke, isHubEpoch, isHubGen } from "./connection";
 import {
   clearSentDraft,
   commitCreatedNewChatDraft,
   prepareNewChatState,
-  restoreFailedSessionDraft,
+  prependHubDraft,
   stashCurrentNewChat,
 } from "./drafts";
 import { fail, reportError, toError, unexpected } from "./errors";
@@ -304,6 +304,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
     return false;
   const epoch = currentHubEpoch();
   const targetHubId = state.hubId;
+  const hubGen = currentHubGen(targetHubId);
   startingChats.add(key);
   try {
     const reply = await invoke({
@@ -320,6 +321,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
       idempotency_key: key,
     });
     if (reply.type !== "session") throw unexpected(reply);
+    if (!isHubGen(targetHubId, hubGen)) return false;
     const { type: _t, ...session } = reply;
     if (!isHubEpoch(epoch)) {
       useMesh.setState((s) => {
@@ -346,9 +348,9 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
     );
     prefs.setLastForHub(targetHubId, { permission: input.permission, dir: input.dir ?? prev.dir });
     const ok = await send(session.id, draft.text, draft.images);
-    if (!ok) {
+    if (!ok && isHubGen(targetHubId, hubGen)) {
       // 创建成功后发送失败时，在对应 Hub 真实会话里恢复草稿，重试不再创建空会话。
-      useMesh.setState((s) => restoreFailedSessionDraft(s, targetHubId, session.id, draft));
+      useMesh.setState((s) => prependHubDraft(s, targetHubId, session.id, draft));
     }
     return ok;
   } catch (err) {
@@ -403,12 +405,14 @@ export async function send(
   text: string,
   images: ImageAttachment[],
   steer = false,
+  draftSnapshot?: Draft,
 ): Promise<boolean> {
   clearNotificationTarget();
   const body = text.trim();
   if (!body && images.length === 0) return false;
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
+  const hubGen = currentHubGen(targetHubId);
   try {
     await mutate({
       type: "send_message",
@@ -418,7 +422,9 @@ export async function send(
       steer,
       idempotency_key: makeIdempotencyKey(),
     });
-    useMesh.setState((s) => clearSentDraft(s, targetHubId, sessionId, text, images));
+    if (draftSnapshot && isHubGen(targetHubId, hubGen)) {
+      useMesh.setState((s) => clearSentDraft(s, targetHubId, sessionId, draftSnapshot));
+    }
     return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -434,11 +440,12 @@ export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
 }
 
 export async function cancelQueued(sessionId: string, queueId: string): Promise<boolean> {
+  const epoch = currentHubEpoch();
   try {
     await mutate({ type: "cancel_queued_message", session_id: sessionId, queue_id: queueId });
     return true;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }
