@@ -1,12 +1,27 @@
 //! `interrupt_session_all` 与最后子项自然完成重叠的确定性竞态回归测试（复用真实内存 SQLite 与现有夹具）。
 
-use mesh_protocol::{CollabTurnStatus, Event, SessionStatus};
+use std::collections::BTreeMap;
+
+use mesh_protocol::{CollabTurnStatus, Event, ProviderKind, SessionStatus};
 use uuid::Uuid;
 
 use super::super::extra::mock_params;
 use super::{TestResult, question_manager, spawn_child, wait_done, wait_ev};
-use crate::sessions::SessionError;
-use crate::storage::Store;
+use crate::sessions::{PendingCollabTurn, SessionError};
+use crate::storage::{SqliteStore, Store};
+
+async fn grant_mock_delegation(store: &SqliteStore) -> TestResult {
+    let delegated = BTreeMap::from([(ProviderKind::Mock, vec!["fake-model".to_owned()])]);
+    store
+        .set_meta("delegated_models", &serde_json::to_string(&delegated)?)
+        .await?;
+    Ok(())
+}
+
+fn format_continue_prompt(tag: &str, items: &[PendingCollabTurn]) -> String {
+    let ids: Vec<&str> = items.iter().map(|i| i.turn.turn_id.as_str()).collect();
+    format!("{tag}:{} turns={}", items.len(), ids.join(","))
+}
 
 async fn start_dispatched_ask(
     m: &crate::sessions::SessionManager,
@@ -15,7 +30,7 @@ async fn start_dispatched_ask(
     child_id: &str,
 ) -> TestResult<Uuid> {
     let tid = Uuid::new_v4();
-    m.dispatch_child_turn(parent_id, child_id, tid, "ask")
+    m.dispatch_collab_turn(parent_id, child_id, tid, "ask")
         .await?;
     wait_ev(rx, child_id, |e| {
         matches!(e, Event::QuestionRequested { .. })
@@ -28,6 +43,7 @@ async fn start_dispatched_ask(
 async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_stop() -> TestResult
 {
     let (m, store, root, work_dir) = question_manager(None).await?;
+    grant_mock_delegation(&store).await?;
     let mut rx = m.subscribe();
     let cwd = Some(work_dir.to_string_lossy().into_owned());
 
@@ -50,7 +66,7 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     m.respond_question(&child, "q-1", "子项已完成结果").await?;
     wait_done(&mut rx, &child, false).await?;
     let blocked = m
-        .try_collab_continue(&parent.id, |items| format!("merge:{}", items.len()))
+        .try_collab_continue(&parent.id, |items| format_continue_prompt("merge", items))
         .await?;
     assert!(blocked.is_empty());
 
@@ -59,7 +75,7 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     assert!(store.is_auto_continue_paused(&parent.id).await?);
     assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
     assert!(
-        m.try_collab_continue(&parent.id, |items| format!("late:{}", items.len()))
+        m.try_collab_continue(&parent.id, |items| format_continue_prompt("late", items))
             .await?
             .is_empty()
     );
@@ -85,11 +101,16 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     wait_done(&mut rx, &parent.id, false).await?;
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
     let consumed = m
-        .try_collab_continue(&parent.id, |items| format!("resumed:{}", items.len()))
+        .try_collab_continue(&parent.id, |items| format_continue_prompt("resumed", items))
         .await?;
     assert_eq!(consumed.len(), 1);
     assert_eq!(consumed[0].turn_id, tid.to_string());
     wait_done(&mut rx, &parent.id, false).await?;
+    assert!(
+        m.try_collab_continue(&parent.id, |items| format_continue_prompt("again", items))
+            .await?
+            .is_empty()
+    );
 
     m.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -99,6 +120,7 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
 #[tokio::test]
 async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestResult {
     let (m, store, root, work_dir) = question_manager(None).await?;
+    grant_mock_delegation(&store).await?;
     let mut rx = m.subscribe();
     let cwd = Some(work_dir.to_string_lossy().into_owned());
 
@@ -138,9 +160,11 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
     m.finish_interrupt_all(&parent.id, prepared).await?;
     assert!(store.is_auto_continue_paused(&parent.id).await?);
     assert!(
-        m.try_collab_continue(&parent.id, |items| format!("blocked:{}", items.len()))
-            .await?
-            .is_empty()
+        m.try_collab_continue(&parent.id, |items| {
+            format_continue_prompt("blocked", items)
+        })
+        .await?
+        .is_empty()
     );
 
     // 场景 C：阶段一置暂停后，用户通过提升排队消息恢复且最后子项自然完成 -> 阶段二不覆盖恢复。
@@ -177,6 +201,7 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
 #[tokio::test]
 async fn stop_all_idle_with_unhandled_result_and_parent_interrupt_failure() -> TestResult {
     let (m, store, root, work_dir) = question_manager(None).await?;
+    grant_mock_delegation(&store).await?;
     let mut rx = m.subscribe();
     let cwd = Some(work_dir.to_string_lossy().into_owned());
 
@@ -188,7 +213,7 @@ async fn stop_all_idle_with_unhandled_result_and_parent_interrupt_failure() -> T
     m.detach_session(&detached).await?;
 
     // 制造一条已完成未处理的协作结果，并让脱离会话保持忙碌。
-    m.dispatch_child_turn(&parent.id, &child, Uuid::new_v4(), "done-before-stop")
+    m.dispatch_collab_turn(&parent.id, &child, Uuid::new_v4(), "done-before-stop")
         .await?;
     wait_done(&mut rx, &child, false).await?;
     m.send_message(&detached, "ask", Vec::new(), false).await?;
