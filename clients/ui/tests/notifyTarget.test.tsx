@@ -1,4 +1,4 @@
-// 通知点击定位、跨 Hub 切换等待、冷启动/事件去重、安全退化与纯导航不变量回归测试。
+// 通知点击定位、跨主机切换、冷启动/去重、安全退化与纯导航不变量回归测试。
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,9 +13,9 @@ import { createMockBridge } from "../src/bridge/mock";
 import { makeSession } from "../src/bridge/mockData";
 import { createTauriBridge } from "../src/bridge/tauri";
 import type { Command, Event as MeshEvent, EventEnvelope, Reply, Session } from "../src/protocol";
-import { openNewChat, selectSession } from "../src/state/actions";
+import { openNewChat, selectSession, send } from "../src/state/actions";
 import { removeHub, startConnection } from "../src/state/connection";
-import { resetNotificationNavigation } from "../src/state/notificationTarget";
+import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { useMesh } from "../src/state/store";
 import { openSettings } from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";
@@ -29,13 +29,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: (...args: unknown[]) => tauriListenMock(...args),
 }));
 
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (err: unknown) => void;
-}
-
-function deferred<T>(): Deferred<T> {
+function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (err: unknown) => void;
   const promise = new Promise<T>((res, rej) => {
@@ -44,6 +38,7 @@ function deferred<T>(): Deferred<T> {
   });
   return { promise, resolve, reject };
 }
+type Deferred<T> = ReturnType<typeof deferred<T>>;
 
 const connectedState = (hubId: string, name: string, latestSeq = 10): HubConnectionState => ({
   state: "connected",
@@ -97,13 +92,6 @@ const makeHub = (hubId: string, name: string): HubEntry => ({
   networkMode: "auto",
 });
 
-interface HubFixture {
-  entry: HubEntry;
-  sessions: Session[];
-  eventsBySession: Record<string, EventEnvelope[]>;
-  pendingListSessions?: Deferred<Reply>;
-}
-
 const BASE_REPLIES: Partial<Record<Command["type"], Reply>> = {
   list_providers: { type: "providers", providers: [] },
   list_links: { type: "links", links: [] },
@@ -119,6 +107,21 @@ const BASE_REPLIES: Partial<Record<Command["type"], Reply>> = {
     online: true,
   },
 };
+
+interface HubFixture {
+  entry: HubEntry;
+  sessions: Session[];
+  eventsBySession?: Record<string, EventEnvelope[]>;
+  pendingListSessions?: Deferred<Reply>;
+}
+
+const NO_MUTATION_CMDS = new Set([
+  "mark_session_read",
+  "respond_approval",
+  "respond_question",
+  "send_message",
+  "archive_session",
+]);
 
 function createHarness(
   fixtures: HubFixture[],
@@ -140,17 +143,14 @@ function createHarness(
   const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
   const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
 
+  const base = createMockBridge();
   const bridge: ClientBridge = {
-    ...createMockBridge(),
+    ...base,
     capabilities: {
+      ...base.capabilities,
       platform: "macos",
       canStartLocalHub: false,
       canNativeNotify: true,
-      nativeBackgroundNotify: false,
-      canManageBatteryOptimization: false,
-      canAutoUpdate: false,
-      canScanQr: false,
-      hasHardwareKeyboard: true,
     },
     listHubs: () =>
       options?.deferListHubs ? options.deferListHubs.promise : Promise.resolve([...hubs]),
@@ -193,7 +193,7 @@ function createHarness(
         return {
           type: "session_detail",
           session: { ...session },
-          events: fix.eventsBySession[session.id] ?? [],
+          events: fix.eventsBySession?.[session.id] ?? [],
           has_more: false,
           queue: [],
           pending_approvals: [],
@@ -235,12 +235,11 @@ function createHarness(
     connectDeferred.get(hubId)?.resolve();
     emit({ kind: "state_changed", hubId, connection: next });
   };
-
   return { bridge, emit, tap, invoked, connectCalls, finishConnect, fixtureMap };
 }
 
 function resetStore() {
-  resetNotificationNavigation();
+  resetNotificationTarget();
   useMesh.setState({
     hubs: [],
     hubId: null,
@@ -260,19 +259,23 @@ function resetStore() {
   });
 }
 
-function stubUa(ua: string) {
+const stubUa = (ua: string) =>
   Object.defineProperty(navigator, "userAgent", { configurable: true, value: ua });
-}
 
 describe("通知点击定位与跨主机导航", () => {
   let stopConn: (() => void) | null = null;
-
+  const boot = (fixtures: HubFixture[], options?: Parameters<typeof createHarness>[1]) => {
+    stopConn?.();
+    resetStore();
+    const h = createHarness(fixtures, options);
+    stopConn = startConnection(h.bridge);
+    return h;
+  };
   beforeEach(() => {
     tauriInvokeMock.mockReset();
     tauriListenMock.mockReset();
     resetStore();
   });
-
   afterEach(() => {
     stopConn?.();
     stopConn = null;
@@ -323,7 +326,7 @@ describe("通知点击定位与跨主机导航", () => {
     stubUa(origUa);
   });
 
-  it("按 turnId/requestId 精准定位成果、失败与待办，已解决/超分页安全退化，且不标已读不重放", async () => {
+  it("按 turnId/requestId 精准定位、退化且支持再次点开，定位不置已读也不在重连重放", async () => {
     const s1 = makeSession({ id: "s1", title: "双轮与审批", unread: true });
     const sDone = makeSession({ id: "s-done", title: "已解决审批会话", unread: true });
     const events1 = envelopes("s1", [
@@ -365,77 +368,72 @@ describe("通知点击定位与跨主机导航", () => {
       { type: "text_delta", text: "审批后最终答复" },
       turnFin("td1", true),
     ]);
-    const h = createHarness([
+    const h = boot([
       {
         entry: makeHub("hub-a", "Hub A"),
         sessions: [s1, sDone],
         eventsBySession: { s1: events1, "s-done": eventsDone },
       },
     ]);
-    stopConn = startConnection(h.bridge);
     await waitFor(() => expect(useMesh.getState().sessions).toHaveLength(2));
 
     const rectSpy = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function (this: HTMLElement) {
+        const curBox = this.closest<HTMLElement>('[class*="_scroll_"]');
+        const y = (docTop: number) => docTop - (curBox?.scrollTop ?? 0);
         if (this.dataset.turnReplyStart && this.closest('[data-turn-id="t1"]'))
-          return new DOMRect(0, 320, 600, 120);
-        if (this.dataset.turnId === "t-err") return new DOMRect(0, 440, 600, 120);
-        if (this.dataset.requestId === "ap-live") return new DOMRect(0, 580, 600, 120);
-        if (this.dataset.requestId === "q-live") return new DOMRect(0, 760, 600, 120);
-        if (this.dataset.replyStart) return new DOMRect(0, 490, 600, 120);
+          return new DOMRect(0, y(320), 600, 120);
+        if (this.dataset.turnId === "t-err") return new DOMRect(0, y(440), 600, 120);
+        if (this.dataset.requestId === "ap-live") return new DOMRect(0, y(580), 600, 120);
+        if (this.dataset.requestId === "q-live") return new DOMRect(0, y(760), 600, 120);
+        if (this.dataset.replyStart) return new DOMRect(0, y(490), 600, 120);
         return new DOMRect(0, 20, 600, 400);
       });
 
     const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
     await waitFor(() => expect(useMesh.getState().timelines.s1?.loaded).toBe(true));
-    const box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
+    let box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
     if (!box) throw new Error("缺少滚动容器");
 
-    // 1. 定位非末轮完成答复开头（t1 -> 300）与失败轮次（t-err -> 420）。
+    // 1. 定位非末轮答复开头（300）、失败轮次（420）、未决提问（740），消费后允许用户再次点开同一目标。
     box.scrollTop = 0;
-    h.tap({ hubId: "hub-a", sessionId: "s1", kind: "done", turnId: "t1" });
+    const t1Target: NotifyTarget = { hubId: "hub-a", sessionId: "s1", kind: "done", turnId: "t1" };
+    h.tap(t1Target);
     expect(box.scrollTop).toBe(300);
     expect(useMesh.getState().notificationTarget).toBeNull();
+    box.scrollTop = 40;
+    h.tap(t1Target);
+    expect(box.scrollTop).toBe(300);
 
     box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s1", kind: "failed", turnId: "t-err" });
     expect(box.scrollTop).toBe(420);
 
-    // 2. 精准定位未决提问 q-live（740）；已解决审批 ap-old 退化至其他未决卡片 ap-live（560）。
     box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s1", kind: "question", requestId: "q-live" });
     expect(box.scrollTop).toBe(740);
 
+    // 2. 已解决审批退化至其他未决卡片 ap-live（560）；无其他未决时与超分页 turnId 退化至 [data-reply-start]（470）。
     box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s1", kind: "approval", requestId: "ap-old" });
     expect(box.scrollTop).toBe(560);
 
-    // 3. 无其他未决卡片时已解决审批与超分页 turnId 均退化至 [data-reply-start]（470）。
     h.tap({ hubId: "hub-a", sessionId: "s-done", kind: "approval", requestId: "ap-done" });
     await waitFor(() => expect(useMesh.getState().timelines["s-done"]?.loaded).toBe(true));
-    const box2 = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
-    if (!box2) throw new Error("缺少 s-done 滚动容器");
-    expect(box2.scrollTop).toBe(470);
+    box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
+    if (!box) throw new Error("缺少 s-done 滚动容器");
+    expect(box.scrollTop).toBe(470);
 
-    box2.scrollTop = 0;
+    box.scrollTop = 0;
     h.tap({ hubId: "hub-a", sessionId: "s-done", kind: "done", turnId: "t-older-page" });
-    expect(box2.scrollTop).toBe(470);
+    expect(box.scrollTop).toBe(470);
 
-    // 定位全程不得触发已读、审批、回答、发言或归档恢复指令。
-    const mutations = h.invoked.filter(({ command }) =>
-      [
-        "mark_session_read",
-        "respond_approval",
-        "respond_question",
-        "send_message",
-        "archive_session",
-      ].includes(command.type),
-    );
+    const mutations = h.invoked.filter(({ command }) => NO_MUTATION_CMDS.has(command.type));
     expect(mutations).toHaveLength(0);
 
     // 重连不重放点击；用户在当前对话主动操作才触发一次已读。
-    box2.scrollTop = 90;
+    box.scrollTop = 90;
     act(() => {
       h.emit({
         kind: "state_changed",
@@ -448,30 +446,28 @@ describe("通知点击定位与跨主机导航", () => {
         connection: connectedState("hub-a", "Hub A", 20),
       });
     });
-    expect(box2.scrollTop).toBe(90);
+    expect(box.scrollTop).toBe(90);
     fireEvent.pointerDown(screen.getByText("审批后最终答复"));
     expect(h.invoked.filter(({ command }) => command.type === "mark_session_read")).toHaveLength(1);
     rectSpy.mockRestore();
   });
 
-  it("跨 Hub 切换等待真实状态，已移除配对不打开错误主机，设置态不丢草稿且不抢用户后发选择", async () => {
+  it("跨 Hub 切换等待真实状态，已移除配对不打开错误主机，设置态不丢草稿且显式取消让位", async () => {
     const sA = makeSession({ id: "sa1", title: "主机 A 会话" });
     const sB1 = makeSession({ id: "sb1", title: "主机 B 默认会话" });
     const sB2 = makeSession({ id: "sb2", title: "主机 B 目标会话", unread: true });
     const hubBList = deferred<Reply>();
-    const h = createHarness(
+    const h = boot(
       [
-        { entry: makeHub("hub-a", "Hub A"), sessions: [sA], eventsBySession: { sa1: [] } },
+        { entry: makeHub("hub-a", "Hub A"), sessions: [sA] },
         {
           entry: makeHub("hub-b", "Hub B"),
           sessions: [sB1, sB2],
-          eventsBySession: { sb1: [], sb2: [] },
           pendingListSessions: hubBList,
         },
       ],
       { deferConnectFor: new Set(["hub-b"]) },
     );
-    stopConn = startConnection(h.bridge);
     await waitFor(() => expect(useMesh.getState().activeId).toBe("sa1"));
 
     // 已移除 Hub 来源：静默忽略，不打开当前主机任何会话，也不离开设置态或丢草稿。
@@ -491,10 +487,16 @@ describe("通知点击定位与跨主机导航", () => {
     expect(useMesh.getState().activeId).toBe("sa1");
     expect(useMesh.getState().drafts.sa1?.text).toBe("草稿还在");
 
-    // 跨 Hub 等待真实 connected 与 list_sessions 就绪后才定位 sb2。
-    h.tap({ hubId: "hub-b", sessionId: "sb2", kind: "approval", requestId: "ap-b" });
-    expect(useMesh.getState().hubId).toBe("hub-b");
-    expect(useMesh.getState().activeId).toBeNull();
+    // 跨 Hub 等待真实 connected 与 list_sessions 就绪；在途重复点击只发起一次切换。
+    const crossTarget: NotifyTarget = {
+      hubId: "hub-b",
+      sessionId: "sb2",
+      kind: "approval",
+      requestId: "ap-b",
+    };
+    h.tap(crossTarget);
+    h.tap(crossTarget);
+    await waitFor(() => expect(h.connectCalls.filter((id) => id === "hub-b")).toHaveLength(1));
     act(() => h.finishConnect("hub-b"));
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
     expect(useMesh.getState().activeId).toBeNull();
@@ -503,8 +505,13 @@ describe("通知点击定位与跨主机导航", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("sb2"));
     expect(useMesh.getState().notificationTarget?.requestId).toBe("ap-b");
 
-    // 用户后发主动新建、进设置或移除目标 Hub 均立即让位，不抢选择也不落到剩余主机。
+    // 用户新建、发送输入、切进设置或移除目标 Hub 均显式取消待定位目标，不抢选择也不串主机。
     act(() => openNewChat());
+    expect(useMesh.getState().notificationTarget).toBeNull();
+
+    h.tap({ hubId: "hub-b", sessionId: "sb2", kind: "done", turnId: "t-send" });
+    expect(useMesh.getState().notificationTarget?.turnId).toBe("t-send");
+    await send("sb2", "继续", []);
     expect(useMesh.getState().notificationTarget).toBeNull();
 
     const hubA2 = deferred<Reply>();
@@ -527,7 +534,7 @@ describe("通知点击定位与跨主机导航", () => {
     expect(useMesh.getState().notificationTarget).toBeNull();
   });
 
-  it("冷启动与早到/重复事件只处理一次，移除来源不误开默认主机，汇总与归档安全退化", async () => {
+  it("冷启动与早到事件只处理一次，移除来源不误开默认主机，汇总与归档安全退化", async () => {
     const sArch = makeSession({ id: "s-arch", title: "已归档会话", archived: true });
     const sLive = makeSession({ id: "s-live", title: "活跃会话" });
     const coldTarget: NotifyTarget = {
@@ -539,23 +546,23 @@ describe("通知点击定位与跨主机导航", () => {
     const hubsDeferred = deferred<HubEntry[]>();
     const hubA = makeHub("hub-a", "Hub A");
     const hubB = makeHub("hub-b", "Hub B");
-    const h = createHarness(
+    const h = boot(
       [
-        { entry: hubA, sessions: [sLive], eventsBySession: { "s-live": [] } },
-        { entry: hubB, sessions: [sArch], eventsBySession: { "s-arch": [] } },
+        { entry: hubA, sessions: [sLive] },
+        { entry: hubB, sessions: [sArch] },
       ],
       { pendingNotification: coldTarget, deferListHubs: hubsDeferred },
     );
 
-    stopConn = startConnection(h.bridge);
-    // listHubs 完成前早到事件 + 冷启动 takePendingNotification + 后续重复事件三路同目标只执行一次。
+    // listHubs 完成前早到事件 + 冷启动 takePendingNotification + 未消费重复触达只执行一次。
     h.tap(coldTarget);
     hubsDeferred.resolve([hubA, hubB]);
     await waitFor(() => expect(useMesh.getState().activeId).toBe("s-arch"));
-    act(() => selectSession("s-arch"));
     h.tap(coldTarget);
     expect(h.connectCalls).toEqual(["hub-b"]);
     expect(h.invoked.filter(({ command }) => command.type === "archive_session")).toHaveLength(0);
+    act(() => selectSession("s-arch"));
+    expect(useMesh.getState().notificationTarget).toBeNull();
 
     // 汇总通知（无 sessionId）与不存在会话：退化至会话列表，保留草稿，不新建不重开。
     useMesh.setState({
@@ -574,20 +581,14 @@ describe("通知点击定位与跨主机导航", () => {
     expect(h.invoked.filter(({ command }) => command.type === "archive_session")).toHaveLength(0);
 
     // 冷启动暂存目标来自已移除主机：按正常默认主机启动，绝不把旧 sessionId 落到 Hub A。
-    stopConn();
-    resetStore();
-    const hRemoved = createHarness(
-      [{ entry: hubA, sessions: [sLive], eventsBySession: { "s-live": [] } }],
-      {
-        pendingNotification: {
-          hubId: "hub-gone",
-          sessionId: "s-live",
-          kind: "done",
-          turnId: "t-stale",
-        },
+    boot([{ entry: hubA, sessions: [sLive] }], {
+      pendingNotification: {
+        hubId: "hub-gone",
+        sessionId: "s-live",
+        kind: "done",
+        turnId: "t-stale",
       },
-    );
-    stopConn = startConnection(hRemoved.bridge);
+    });
     await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-a"));
     expect(useMesh.getState().notificationTarget).toBeNull();
   });

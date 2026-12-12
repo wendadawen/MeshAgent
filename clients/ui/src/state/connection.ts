@@ -11,7 +11,6 @@ import type {
   WorkspaceEditor,
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
-import { selectSession } from "./actions";
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { fail, reportError } from "./errors";
@@ -140,18 +139,13 @@ const EMPTY_LIVE_STATE = {
   runStartedAt: {},
 };
 
-const notifyNavDeps: notifyNav.NotificationNavDeps = {
-  connectHub: (hubId) => connectHub(hubId, { fromNotification: true }),
-  openSession: (sessionId) => selectSession(sessionId, { markRead: false, fromNotification: true }),
-  currentHubEpoch,
-  isHubEpoch,
-};
+const connectFromNotification = (hubId: string) => connectHub(hubId, { fromNotification: true });
 
 /** 启动连接，返回停止函数（重复启动时旧的一次自动作废）。 */
 export function startConnection(b: ClientBridge): () => void {
   bridge = b;
   const gen = (generation += 1);
-  notifyNav.resetNotificationNavigation();
+  notifyNav.resetNotificationTarget();
   const pending: EventEnvelope[] = [];
   let timer = 0;
   clearPendingBatch = () => {
@@ -163,23 +157,14 @@ export function startConnection(b: ClientBridge): () => void {
   };
   const off = b.subscribe((event) => {
     if (gen !== generation) return;
-    if (event.kind === "update_changed") {
-      onUpdateEvent(event.update);
-      return;
-    }
-    if (event.kind === "stream_lagged") {
-      onStreamLagged();
-      return;
-    }
+    if (event.kind === "update_changed") return onUpdateEvent(event.update);
+    if (event.kind === "stream_lagged") return onStreamLagged();
     if (event.kind === "notification_clicked") {
-      notifyNav.handleNotificationClick(event.target, notifyNavDeps);
+      notifyNav.receiveNotificationClick(event.target, connectFromNotification, currentHubEpoch);
       return;
     }
     if (event.hubId !== useMesh.getState().hubId) return;
-    if (event.kind === "state_changed") {
-      onConnection(event.connection);
-      return;
-    }
+    if (event.kind === "state_changed") return onConnection(event.connection);
     pending.push(event.envelope);
     if (!timer) {
       const epoch = hubEpoch;
@@ -216,9 +201,7 @@ export function startConnection(b: ClientBridge): () => void {
       connection.state === "reconnecting" ||
       connection.state === "connected" ||
       (connection.state === "disconnected" && connection.reason === null);
-    if (shouldWake) {
-      void b.connect(hubId).catch(() => undefined);
-    }
+    if (shouldWake) void b.connect(hubId).catch(() => undefined);
   });
   const pushNotifyPrefs = () => {
     const { done, failed, approval } = usePrefs.getState().notify;
@@ -240,7 +223,7 @@ export function startConnection(b: ClientBridge): () => void {
     clearPendingBatch = () => undefined;
     if (gen === generation) {
       generation += 1;
-      notifyNav.resetNotificationNavigation();
+      notifyNav.resetNotificationTarget();
     }
   };
 }
@@ -253,7 +236,9 @@ async function bootstrap(b: ClientBridge, gen: number) {
     const hubs = saved.length > 0 ? saved : await localHub.adoptLocalHubWith(b);
     if (gen !== generation) return;
     useMesh.setState({ hubs });
-    if (await notifyNav.handleBootstrapNotification(b, () => gen === generation, notifyNavDeps))
+    const rawCold = await b.takePendingNotification?.().catch(() => null);
+    if (gen !== generation) return;
+    if (notifyNav.resolveBootstrapNotification(rawCold, connectFromNotification, currentHubEpoch))
       return;
     const lastId = usePrefs.getState().lastHubId;
     const target = hubs.find((h) => h.hubId === lastId) ?? hubs[0];
@@ -297,7 +282,7 @@ function clearHubState() {
 
 /** 选中并连接指定 Hub（在首个 await 前同步递增代际号与切换上下文，杜绝连切 Hub 竞态串台）。 */
 export async function connectHub(hubId: string, options?: { fromNotification?: boolean }) {
-  if (!options?.fromNotification) notifyNav.cancelNotificationNavigation();
+  if (!options?.fromNotification) notifyNav.clearNotificationTarget();
   const b = requireBridge();
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
@@ -382,7 +367,7 @@ export async function pairHub(code: string): Promise<HubEntry> {
 
 export async function removeHub(hubId: string) {
   const b = requireBridge();
-  notifyNav.cancelNotificationNavigationForHub(hubId);
+  notifyNav.clearNotificationTarget(hubId);
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
@@ -411,7 +396,7 @@ function onConnection(next: HubConnectionState) {
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
     if (next.state === "disconnected" && next.reason !== null) {
-      notifyNav.cancelNotificationNavigationForEpoch(currentHubEpoch());
+      notifyNav.clearNotificationTargetForEpoch(currentHubEpoch());
     }
     refreshLocalHub().catch(reportError);
     return;
@@ -522,20 +507,27 @@ async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
  */
 async function refreshHub() {
   const epoch = currentHubEpoch();
-  notifyNav.markHubSessionsLoading(epoch);
+  notifyNav.markSessionsLoading(epoch);
   const results = await Promise.allSettled([
     invoke({ type: "list_sessions", include_archived: true, query: null })
       .then((reply) => {
         if (!isHubEpoch(epoch)) return;
         if (reply.type !== "sessions") {
-          notifyNav.markHubSessionsFailed(epoch);
+          notifyNav.clearNotificationTargetForEpoch(epoch);
           return;
         }
         restoreSessionList(reply.sessions);
-        notifyNav.markHubSessionsSynced(useMesh.getState().hubId, epoch, notifyNavDeps);
+        const opened = notifyNav.applyNotificationOnSessionsReady(
+          useMesh.getState().hubId,
+          epoch,
+          isHubEpoch,
+        );
+        if (opened && useMesh.getState().collabDirty[opened]) {
+          void refreshCollabIfDirty(opened, epoch);
+        }
       })
       .catch((err) => {
-        notifyNav.markHubSessionsFailed(epoch);
+        notifyNav.clearNotificationTargetForEpoch(epoch);
         throw err;
       }),
     invoke({ type: "list_providers", force_refresh: false }).then((reply) => {

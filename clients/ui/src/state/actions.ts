@@ -16,7 +16,7 @@ import {
 } from "./collaboration";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, toError, unexpected } from "./errors";
-import { cancelNotificationNavigation } from "./notificationTarget";
+import { clearNotificationTarget } from "./notificationTarget";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isStatusBusy } from "./selectors";
 import { historyBlockReason, loadingBuffers, sortSessions, toast, useMesh } from "./store";
@@ -102,13 +102,10 @@ export async function markSessionRead(sessionId: string) {
   }
 }
 
-export function selectSession(
-  sessionId: string,
-  options?: { markRead?: boolean; fromNotification?: boolean },
-) {
-  if (!options?.fromNotification) cancelNotificationNavigation();
+export function selectSession(sessionId: string) {
+  clearNotificationTarget();
   useMesh.setState({ activeId: sessionId, newChat: null, mode: "chat", narrowView: "chat" });
-  if (options?.markRead !== false) void markSessionRead(sessionId);
+  void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
   void refreshCollabIfDirty(sessionId);
 }
@@ -252,7 +249,7 @@ export interface NewSession {
 export function openNewChat(
   options: { dir?: string | null; noDir?: boolean; initialDraft?: string } = {},
 ) {
-  cancelNotificationNavigation();
+  clearNotificationTarget();
   const state = useMesh.getState();
   const active = state.sessions.find((s) => s.id === state.activeId);
   const parent = active?.parent_id ? state.sessions.find((s) => s.id === active.parent_id) : active;
@@ -294,6 +291,7 @@ export function openNewChat(
 
 /** 先固定新会话归属，再发送首条消息，等待期间切换会话不会改变投递目标。 */
 export async function startChat(key: string, input: NewSession, draft: Draft): Promise<boolean> {
+  clearNotificationTarget();
   const state = useMesh.getState();
   if (
     state.newChat?.key !== key ||
@@ -406,6 +404,7 @@ export async function send(
   images: ImageAttachment[],
   steer = false,
 ): Promise<boolean> {
+  clearNotificationTarget();
   const body = text.trim();
   if (!body && images.length === 0) return false;
   try {
@@ -426,9 +425,9 @@ export async function send(
 
 /** 立即发送一条排队消息：原子从队列移除并作为插话/立即发送，避免双 RPC 断线丢消息。 */
 export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
-  return run(async () => {
-    await mutate({ type: "promote_queued_message", session_id: sessionId, queue_id: item.id });
-  });
+  return run(() =>
+    mutate({ type: "promote_queued_message", session_id: sessionId, queue_id: item.id }),
+  );
 }
 
 export async function cancelQueued(sessionId: string, queueId: string): Promise<boolean> {
@@ -441,15 +440,13 @@ export async function cancelQueued(sessionId: string, queueId: string): Promise<
   }
 }
 
-export function interrupt(sessionId: string) {
-  return run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
-}
+export const interrupt = (sessionId: string) =>
+  run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
 
 export { interruptAll };
 
-export function detachCollabChild(parentId: string, childId: string) {
-  return detachChild(parentId, childId, selectSession);
-}
+export const detachCollabChild = (parentId: string, childId: string) =>
+  detachChild(parentId, childId, selectSession);
 
 function cachedApproval(sessionId: string, approvalId: string) {
   const entries = useMesh.getState().timelines[sessionId]?.entries ?? [];
@@ -468,6 +465,7 @@ export async function decideHistory(
   approval: ApprovalPart,
   sourceId: string | null,
 ): Promise<boolean> {
+  clearNotificationTarget();
   const state = useMesh.getState();
   if (
     state.hubId !== hubId ||
@@ -508,6 +506,7 @@ export async function decideHistory(
 }
 
 export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
+  clearNotificationTarget();
   // 待处理菜单可能仍持有同步前的普通审批，查阅请求只能由专用卡片处理。
   if (cachedApproval(sessionId, approvalId)?.history) return Promise.resolve();
   return run(() =>
@@ -516,6 +515,7 @@ export function decide(sessionId: string, approvalId: string, decision: Approval
 }
 
 export function answer(sessionId: string, questionId: string, text: string) {
+  clearNotificationTarget();
   return run(() =>
     mutate({
       type: "respond_question",
@@ -553,7 +553,7 @@ export function setModel(
         targetHubId ? prefs.lastByHub[targetHubId] : undefined,
         prefs.last,
       );
-      prefs.setLastForHub(targetHubId, {
+      const next = {
         ...prev,
         provider,
         model,
@@ -561,20 +561,20 @@ export function setModel(
         fast,
         thinking,
         contextTier: contextTier ?? null,
-      });
+      };
+      prefs.setLastForHub(targetHubId, next);
     }
   });
 }
 
-export function setPermission(sessionId: string, permission: PermissionMode) {
-  return run(() => mutate({ type: "set_session_permission", session_id: sessionId, permission }));
-}
+export const setPermission = (sessionId: string, permission: PermissionMode) =>
+  run(() => mutate({ type: "set_session_permission", session_id: sessionId, permission }));
 
-export function rename(sessionId: string, title: string) {
-  return run(() => mutate({ type: "rename_session", session_id: sessionId, title }));
-}
+export const rename = (sessionId: string, title: string) =>
+  run(() => mutate({ type: "rename_session", session_id: sessionId, title }));
 
 export async function archive(sessionId: string, archived: boolean) {
+  if (archived) clearNotificationTarget();
   const epoch = currentHubEpoch();
   try {
     await mutate({ type: "archive_session", session_id: sessionId, archived });
@@ -587,13 +587,11 @@ export async function archive(sessionId: string, archived: boolean) {
   }
 }
 
-export function pin(sessionId: string, pinned: boolean) {
-  return run(() => mutate({ type: "pin_session", session_id: sessionId, pinned }));
-}
+export const pin = (sessionId: string, pinned: boolean) =>
+  run(() => mutate({ type: "pin_session", session_id: sessionId, pinned }));
 
-export function compact(sessionId: string) {
-  return run(async () => {
+export const compact = (sessionId: string) =>
+  run(async () => {
     if (isBusy(sessionId)) throw fail("session_busy");
     await mutate({ type: "compact_session", session_id: sessionId });
   });
-}

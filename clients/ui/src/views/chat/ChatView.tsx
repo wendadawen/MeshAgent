@@ -11,7 +11,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded, loadEarlier, markSessionRead, openNewChat } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
-import { consumeNotificationTarget } from "../../state/notificationTarget";
+import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
 import { useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -193,6 +193,7 @@ function ChatScroll(props: {
   const narrowView = useMesh((s) => s.narrowView);
   const visible = !props.narrow || narrowView !== "list";
   const read = () => {
+    clearNotificationTarget();
     const s = useMesh.getState();
     if (
       s.mode === "chat" &&
