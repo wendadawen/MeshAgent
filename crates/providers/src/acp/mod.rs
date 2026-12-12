@@ -6,13 +6,14 @@
 pub(crate) mod conn;
 pub(crate) mod map;
 pub(crate) mod models;
+mod prompt;
 pub(crate) mod session;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mesh_protocol::{ProviderInfo, ProviderKind};
+use mesh_protocol::{ErrorCode, ProviderInfo, ProviderKind};
 use tokio::sync::mpsc;
 
 use crate::traits::{
@@ -35,6 +36,10 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     }
     /// 返回常驻 ACP 启动命令（可执行文件路径与参数）。
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError>;
+    /// 部分 CLI 用最后一帧助手消息报告错误，而非返回 JSON-RPC 异常。
+    fn terminal_error(&self, _chunk: &str) -> Option<ErrorCode> {
+        None
+    }
     /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时退化为中文摘要提示词。
     fn native_compact(&self) -> bool {
         false

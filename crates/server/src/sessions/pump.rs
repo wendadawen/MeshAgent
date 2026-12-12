@@ -437,6 +437,9 @@ async fn on_turn_finished(
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
+    let connection_interrupted = error
+        .as_ref()
+        .is_some_and(|err| err.code == ErrorCode::AgentConnection);
     let (session_id, external_id) = {
         let state = live.inner.lock().await;
         (state.session.id.clone(), state.session.external_id.clone())
@@ -447,6 +450,13 @@ async fn on_turn_finished(
     let (finished, had_handoff, drain_system, should_drain_user, should_detach) = {
         let mut state = live.inner.lock().await;
         let had_handoff = state.in_flight_handoff.is_some();
+        // 原生线程 ID 不能证明这轮已写入。只记下未确认的起点，下次发消息再从本会话补齐，绝不自动重试。
+        if connection_interrupted && let Some(seq) = state.turn_input_seq {
+            state
+                .session
+                .handoff_after_seq
+                .get_or_insert(seq.saturating_sub(1));
+        }
         let finished = state.finish_turn_state(ok, interrupted);
         let should_detach = state.session.archived;
         let drain_system = !should_detach && !state.system_queue.is_empty();
@@ -469,9 +479,6 @@ async fn on_turn_finished(
         }
         err
     });
-    let connection_interrupted = error
-        .as_ref()
-        .is_some_and(|err| err.code == ErrorCode::AgentConnection);
     engine::persist(engine, &finished.session).await?;
     engine::publish_session(engine, &finished.session).await?;
     engine::publish(

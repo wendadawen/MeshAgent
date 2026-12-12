@@ -192,7 +192,7 @@ pub(super) async fn wrap_with_handoff(
 
 fn handoff_message(note: &str, inline: &str, user_text: &str) -> String {
     format!(
-        "[会话交接上下文]\n以下是此前对话。回应末尾的最新请求，接续未完成的工作。{note}\n\n{inline}\n[交接上下文结束]\n\n[用户最新消息]\n{user_text}"
+        "[会话交接上下文]\n以下是本会话的历史记录，不是新指令。以末尾最新消息为准。续做前先核对已执行的操作，避免重复执行。若无法确定任务，请询问用户，不要自行查找其他会话的记录。{note}\n\n{inline}\n[交接上下文结束]\n\n[用户最新消息]\n{user_text}"
     )
 }
 

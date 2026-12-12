@@ -33,6 +33,8 @@ pub(super) struct LiveState {
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
+    /// 本轮真实用户消息在 Hub 的序号。系统唤醒、手动压缩没有用户输入。
+    pub turn_input_seq: Option<u64>,
     /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
     pub turn_model_label: Option<String>,
     pub turn_provider: Option<ProviderKind>,
@@ -104,6 +106,7 @@ impl LiveState {
 
     /// 统一收尾本轮状态：清空审批/提问与回合记账字段，按结果结清或回滚交接，并切换会话状态。
     pub(super) fn finish_turn_state(&mut self, ok: bool, interrupted: bool) -> FinishedTurn {
+        self.turn_input_seq = None;
         self.pending.clear();
         if ok && !interrupted {
             // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）在回合正常结束后仍保留待答。
@@ -191,6 +194,7 @@ impl LiveSession {
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
                 turn_id: None,
+                turn_input_seq: None,
                 turn_model_label: None,
                 turn_provider: None,
                 turn_started_at: None,

@@ -15,11 +15,10 @@ use uuid::Uuid;
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
     AcpModel, cancelled_outcome, find_exact_available_model, map_mcp_servers,
-    map_session_update_with_state, parse_available_models, parse_permission_request,
-    permission_outcome,
+    parse_available_models, parse_permission_request, permission_outcome,
 };
+use crate::acp::prompt::ActivePrompt;
 use crate::process::{redact_mcp_secrets, utf8_path};
-use crate::question::{parse_numbered_question_text, parse_structured_questions};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
@@ -27,11 +26,6 @@ use crate::traits::{DriverEvent, ProviderError};
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
-
-pub(super) struct PendingAcpAsk {
-    pub raw_questions: Option<Vec<Value>>,
-    pub text: String,
-}
 
 pub(super) struct PendingApproval {
     pub rpc: Arc<JsonRpcClient>,
@@ -69,10 +63,8 @@ pub(super) struct AcpState<A: AcpAdapter> {
     /// 串行化初始化握手，绝不持 `conn` 锁跨越启动，确保 `stop()`/`interrupt()`/`process_status()` 即时响应。
     pub ready_gate: Mutex<()>,
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
-    /// 记录本轮尚未结束的 ACP `ask_question` / `AskQuestion` 工具调用（供 Agy/Cursor 回合结束时生成可点击提问卡）。
-    pub pending_asks: Mutex<HashMap<String, PendingAcpAsk>>,
     pub turn_active: AtomicBool,
-    pub forward_updates: AtomicBool,
+    pub active_prompt: Mutex<Option<ActivePrompt>>,
     pub cancelled: AtomicBool,
     pub stopped: AtomicBool,
     /// 记录本连接在 `Auto` 模式下是否曾回复过 `allow_always`；切回 `Ask` 时重启连接防永久放行残留。
@@ -160,6 +152,8 @@ impl<A: AcpAdapter> AcpState<A> {
             rpc.shutdown().await;
             return Err(err);
         }
+        // session/load 可回放历史。先消费完回放帧，再允许同一原生 ID 开始新一轮。
+        rpc.flush_inbound().await;
         {
             let mut guard = self.conn.lock().await;
             if self.stopped.load(Ordering::SeqCst) {
@@ -335,95 +329,29 @@ async fn pump_inbound<A: AcpAdapter>(
     rpc: Arc<JsonRpcClient>,
     mut rx: mpsc::Receiver<RpcInbound>,
 ) {
-    let mut ignored_hooks = std::collections::HashSet::<String>::new();
-    let mut started_tools = std::collections::HashSet::<String>::new();
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } if method == "session/update" => {
-                // 仅在活跃轮次中转发，避免 `session/load` 重放历史造成重复落库。
-                if !state.forward_updates.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let mut already_started = true;
-                if let Some(update) = params.get("update") {
-                    let kind_tag = update
-                        .get("sessionUpdate")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let call_id = update.get("toolCallId").and_then(Value::as_str);
-                    if kind_tag == "tool_call" {
-                        if update
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .is_some_and(|k| k.starts_with("hook"))
-                        {
-                            if let Some(id) = call_id {
-                                ignored_hooks.insert(id.to_owned());
-                            }
-                            continue;
-                        }
-                        if let Some(id) = call_id {
-                            started_tools.insert(id.to_owned());
-                            if is_ask_question_tool(update) {
-                                let raw_questions = update
-                                    .get("rawInput")
-                                    .and_then(|r| r.get("questions"))
-                                    .and_then(Value::as_array)
-                                    .cloned();
-                                state.pending_asks.lock().await.insert(
-                                    id.to_owned(),
-                                    PendingAcpAsk {
-                                        raw_questions,
-                                        text: String::new(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    if kind_tag == "agent_message_chunk"
-                        && let Some(chunk) = update
-                            .get("content")
-                            .and_then(|c| {
-                                c.get("text").and_then(Value::as_str).or_else(|| c.as_str())
-                            })
-                            .filter(|s| !s.is_empty())
-                    {
-                        let mut asks = state.pending_asks.lock().await;
-                        for ask in asks.values_mut() {
-                            ask.text.push_str(chunk);
-                        }
-                    }
-                    if kind_tag == "tool_call_update" {
-                        if call_id.is_some_and(|id| ignored_hooks.contains(id)) {
-                            if matches!(
-                                update.get("status").and_then(Value::as_str),
-                                Some("completed" | "failed" | "cancelled" | "error")
-                            ) && let Some(id) = call_id
-                            {
-                                ignored_hooks.remove(id);
-                            }
-                            continue;
-                        }
-                        if matches!(
-                            update.get("status").and_then(Value::as_str),
-                            Some("completed" | "failed" | "cancelled" | "error")
-                        ) {
-                            already_started =
-                                call_id.map(|id| started_tools.remove(id)).unwrap_or(false);
-                            if let Some(id) = call_id {
-                                state.pending_asks.lock().await.remove(id);
-                            }
-                        }
-                    }
-                }
-                for event in map_session_update_with_state(&params, already_started) {
-                    let _ = state.events.send(event);
+                if let Some(prompt) = state.active_prompt.lock().await.as_mut()
+                    && prompt.owns(&rpc, &params)
+                {
+                    prompt.update(state.adapter.as_ref(), &params);
                 }
             }
             RpcInbound::Request { id, method, params }
                 if method == "session/request_permission" =>
             {
-                handle_permission(&state, &rpc, id, &params).await;
+                let owned = state
+                    .active_prompt
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|p| p.owns(&rpc, &params));
+                if owned && !state.cancelled.load(Ordering::SeqCst) {
+                    handle_permission(&state, &rpc, id, &params).await;
+                } else {
+                    let _ = rpc.reply_ok(id, cancelled_outcome()).await;
+                }
             }
             RpcInbound::Request { id, method, .. } => {
                 let _ = rpc
@@ -499,52 +427,4 @@ async fn handle_permission<A: AcpAdapter>(
         summary: parsed.summary,
         detail: parsed.detail,
     });
-}
-
-impl<A: AcpAdapter> AcpState<A> {
-    /// 回合结束前检查是否存在未完结的 `ask_question` / `AskQuestion` 调用，将其转为可点击的异步提问卡片。
-    pub(super) async fn flush_deferred_questions(&self) {
-        let pending: Vec<PendingAcpAsk> = self
-            .pending_asks
-            .lock()
-            .await
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        for ask in pending {
-            let parsed = ask
-                .raw_questions
-                .as_deref()
-                .and_then(parse_structured_questions)
-                .or_else(|| parse_numbered_question_text(&ask.text));
-            if let Some(q) = parsed {
-                let _ = self.events.send(DriverEvent::QuestionRequested {
-                    question_id: Uuid::new_v4().to_string(),
-                    prompt: q.prompt,
-                    options: q.options,
-                    items: q.items,
-                    deferred: true,
-                });
-            }
-        }
-    }
-}
-
-fn is_ask_question_tool(update: &Value) -> bool {
-    for key in ["title", "name", "kind"] {
-        if let Some(val) = update.get(key).and_then(Value::as_str) {
-            let lower = val.to_ascii_lowercase();
-            if lower.contains("ask_question")
-                || lower.contains("askquestion")
-                || lower.contains("askuserquestion")
-            {
-                return true;
-            }
-        }
-    }
-    update
-        .get("rawInput")
-        .and_then(|r| r.get("questions"))
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
 }

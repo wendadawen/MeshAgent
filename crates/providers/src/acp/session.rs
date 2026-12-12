@@ -13,6 +13,8 @@ use tracing::debug;
 use crate::acp::AcpAdapter;
 use crate::acp::conn::{AcpState, DesiredModel};
 use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, permission_outcome};
+use crate::acp::prompt::ActivePrompt;
+use crate::process::redact_mcp_secrets;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -60,9 +62,8 @@ impl<A: AcpAdapter> AcpSession<A> {
             conn: Mutex::new(None),
             ready_gate: Mutex::new(()),
             approvals: Mutex::new(HashMap::new()),
-            pending_asks: Mutex::new(HashMap::new()),
             turn_active: AtomicBool::new(false),
-            forward_updates: AtomicBool::new(false),
+            active_prompt: Mutex::new(None),
             cancelled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             used_allow_always: AtomicBool::new(false),
@@ -200,7 +201,7 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
     async fn stop(&self) -> Result<(), ProviderError> {
         self.state.stopped.store(true, Ordering::SeqCst);
         self.state.cancelled.store(true, Ordering::SeqCst);
-        self.state.forward_updates.store(false, Ordering::SeqCst);
+        self.state.active_prompt.lock().await.take();
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(300),
             self.state.cancel_pending_approvals(),
@@ -216,7 +217,7 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
 
 async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
     let outcome = execute_turn(&state, &input).await;
-    state.forward_updates.store(false, Ordering::SeqCst);
+    let prompt = state.active_prompt.lock().await.take();
     state.cancel_pending_approvals().await;
     // 若轮次运行期间用户从 Auto 切回 Ask，必须在释放 turn_active 之前清掉曾放行 allow_always 的连接，防止与下一轮竞争。
     state.reset_if_ask_after_allow_always().await;
@@ -227,14 +228,25 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
         {
             (false, true, None, usage)
         }
-        Ok((_, usage)) => (true, false, None, usage),
+        Ok((_, usage)) => {
+            let error = prompt.and_then(ActivePrompt::finish).map(|frame| {
+                ErrorPayload::new(
+                    frame.code,
+                    redact_mcp_secrets(frame.detail.trim(), &state.mcp_servers),
+                )
+            });
+            (error.is_none(), false, error, usage)
+        }
         Err(_) if state.cancelled.load(Ordering::SeqCst) => (false, true, None, None),
-        Err(err) => (
-            false,
-            false,
-            Some(ErrorPayload::new(ErrorCode::TurnFailed, err.to_string())),
-            None,
-        ),
+        Err(err) => {
+            let code = if prompt.is_some_and(|p| p.connection_closed()) {
+                ErrorCode::AgentConnection
+            } else {
+                ErrorCode::TurnFailed
+            };
+            let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
+            (false, false, Some(ErrorPayload::new(code, detail)), None)
+        }
     };
     let _ = state.events.send(DriverEvent::TurnFinished {
         ok,
@@ -263,8 +275,11 @@ async fn execute_turn<A: AcpAdapter>(
     if state.cancelled.load(Ordering::SeqCst) {
         return Ok(("cancelled".into(), None));
     }
-    state.pending_asks.lock().await.clear();
-    state.forward_updates.store(true, Ordering::SeqCst);
+    *state.active_prompt.lock().await = Some(ActivePrompt::new(
+        Arc::clone(&live.rpc),
+        live.session_id.clone(),
+        state.events.clone(),
+    ));
 
     let res = live
         .rpc
@@ -277,9 +292,8 @@ async fn execute_turn<A: AcpAdapter>(
             None,
         )
         .await?;
-    // 通过入站栅栏确保 session/prompt 回包前排队的尾帧 session/update 全部转发完毕，再关闭转发开关。
+    // 通过入站栅栏确保 session/prompt 回包前排队的尾帧 session/update 全部处理完毕，再判定本轮结果。
     live.rpc.flush_inbound().await;
-    state.flush_deferred_questions().await;
     let reason = res
         .get("stopReason")
         .and_then(Value::as_str)

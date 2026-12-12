@@ -207,7 +207,7 @@ async fn reserve_turn(
     engine::persist(engine, &session).await?;
     engine::publish_session(engine, &session).await?;
     if let Some((text, images)) = user_payload {
-        engine::publish(
+        let input = engine::publish(
             engine,
             Some(&session_id),
             Event::UserMessage {
@@ -216,6 +216,9 @@ async fn reserve_turn(
             },
         )
         .await?;
+        if kind == TurnKind::Chat {
+            live.inner.lock().await.turn_input_seq = Some(input.seq);
+        }
     }
     engine::publish(
         engine,

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
+use mesh_protocol::{ErrorCode, ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
@@ -93,9 +93,22 @@ impl AcpAdapter for CursorAdapter {
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
         let bin = find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES)
             .ok_or_else(|| ProviderError::Unavailable("未找到 Cursor CLI (`agent`)".into()))?;
-        // 显式关闭沙箱，避免用户本机配置开启后与其余三家行为不一致。
-        let args = ["--sandbox", "disabled", "acp"];
-        Ok((bin, args.iter().map(|s| (*s).to_string()).collect()))
+        // 不覆盖用户或组织为 Cursor 配置的沙箱策略。
+        Ok((bin, vec!["acp".into()]))
+    }
+
+    fn terminal_error(&self, chunk: &str) -> Option<ErrorCode> {
+        // Cursor ACP 的异常处理会独立发送两个换行开头的错误帧，随后照常返回 end_turn。
+        // 只接受完整的单行异常帧，不在普通正文或工具输出中搜索错误关键词。
+        let reason = chunk.strip_prefix("\n\nError: RetriableError: ")?;
+        if reason.is_empty() || reason.contains(['\n', '\r']) {
+            return None;
+        }
+        Some(if reason.starts_with("Connection ") {
+            ErrorCode::AgentConnection
+        } else {
+            ErrorCode::TurnFailed
+        })
     }
 }
 
@@ -153,10 +166,7 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
     let Ok(cwd_text) = utf8_path(&cwd) else {
         return Vec::new();
     };
-    let args: Vec<String> = ["--sandbox", "disabled", "acp"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let args = ["acp".to_owned()];
     let Ok((channel, inbound)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
         return Vec::new();
     };
