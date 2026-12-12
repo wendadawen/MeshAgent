@@ -274,16 +274,9 @@ describe("搜索与筛选能力", () => {
           buckets: [
             {
               source: "official",
-              window: null,
               label: "Gemini · 7 天",
               remaining_percent: 100,
               resets_at: future,
-              turns: 0,
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              cost_usd_micros: 0,
-              has_token_usage: false,
               detail: null,
             },
           ],

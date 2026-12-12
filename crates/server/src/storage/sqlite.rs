@@ -486,21 +486,6 @@ impl Store for SqliteStore {
         rows.into_iter().map(EventRow::into_envelope).collect()
     }
 
-    async fn list_turn_events_since(
-        &self,
-        since_ts: i64,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let rows: Vec<EventRow> = sqlx::query_as(
-            "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE event_type = 'turn_finished' AND ts >= ?",
-        )
-        .bind(since_ts)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(query_err)?;
-        rows.into_iter().map(EventRow::into_envelope).collect()
-    }
-
     async fn last_cost_counter(
         &self,
         session_id: &str,

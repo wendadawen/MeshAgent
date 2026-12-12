@@ -10,7 +10,6 @@ use crate::gateway::AppState;
 use crate::gateway::auth::{self, Principal};
 use crate::gateway::auth_policy;
 use crate::gateway::mcp::validate_and_normalize_mcp;
-use crate::gateway::quotas;
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
 use crate::gateway::workspace;
@@ -170,10 +169,23 @@ pub(crate) async fn dispatch(
             ok(Reply::Providers { providers })
         }
         Command::ProbeProviderQuotas { provider } => {
-            match quotas::probe_quotas(state, provider).await {
-                Ok(quotas) => ok(Reply::Quotas { quotas }),
-                Err(error) => fail(error),
-            }
+            let quotas = state
+                .providers
+                .probe_quotas(provider)
+                .await
+                .into_iter()
+                .map(|(provider, snap)| mesh_protocol::ProviderQuota {
+                    provider,
+                    logged_in: snap.logged_in,
+                    plan_label: snap.plan_label,
+                    buckets: snap
+                        .buckets
+                        .into_iter()
+                        .filter(|b| b.source == mesh_protocol::QuotaSource::Official)
+                        .collect(),
+                })
+                .collect();
+            ok(Reply::Quotas { quotas })
         }
         Command::ListSessions {
             include_archived,
@@ -516,12 +528,6 @@ pub(crate) async fn dispatch(
                     Ok(latest_seq) => ok(Reply::Events { events, latest_seq }),
                     Err(error) => fail(error),
                 },
-                Err(error) => fail(error),
-            }
-        }
-        Command::SessionUsageRanking { limit, days } => {
-            match quotas::session_usage_ranking(state, limit, days).await {
-                Ok(items) => ok(Reply::SessionUsageRanking { items }),
                 Err(error) => fail(error),
             }
         }

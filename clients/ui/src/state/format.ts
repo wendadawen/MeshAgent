@@ -1,6 +1,6 @@
 // 界面统一的时间、时长、token、路径与模型名格式（纯函数，格式见 UI_SPEC）。
 
-import type { ModelInfo, ProviderKind, QuotaWindow, Session, SessionStatus } from "./types";
+import type { ModelInfo, ProviderKind, Session, SessionStatus } from "./types";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -16,11 +16,6 @@ export const VENDOR_NAME: Record<ProviderKind, string> = {
   claude: "Claude Code",
   mock: "Mock",
 };
-
-/** 本地用量统计窗口枚举到中文标签的唯一映射。 */
-export function quotaWindowLabel(window: QuotaWindow): string {
-  return window === "hours5" ? "近 5 小时" : "近 7 天";
-}
 
 export function clock(ts: number): string {
   const d = new Date(ts);
@@ -117,14 +112,6 @@ export function dayLabel(ts: number, now: number): string {
 export function tokens(n: number): string {
   if (n < 1000) return String(n);
   return n >= 1e6 ? `${(n / 1e6).toFixed(2).replace(/\.?0+$/, "")}M` : `${(n / 1000).toFixed(1)}k`;
-}
-
-/** 将微美元（1_000_000 = $1.00）格式化为可读费用；未上报或为 0 返回 "—"。 */
-export function formatUsd(micros: number | null | undefined): string {
-  if (!micros || micros <= 0) return "—";
-  const usd = micros / 1_000_000;
-  if (usd < 0.01) return "<$0.01";
-  return `$${usd.toFixed(2)}`;
 }
 
 /** 距额度重置的友好倒计时（如「2 小时 20 分后重置」「5 天 18 小时后重置」）。 */

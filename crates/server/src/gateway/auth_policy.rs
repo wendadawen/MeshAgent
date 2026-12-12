@@ -232,7 +232,6 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::WorkspaceGitCommit { .. }
         | Command::SessionProcessTree { .. }
         | Command::BgTaskList { .. }
-        | Command::BgTaskLog { .. }
-        | Command::SessionUsageRanking { .. } => LinkLevel::Write,
+        | Command::BgTaskLog { .. } => LinkLevel::Write,
     }
 }

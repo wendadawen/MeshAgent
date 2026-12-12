@@ -43,7 +43,7 @@ export function createMockBridge(): ClientBridge {
     emit({ kind: "envelope", hubId: HUB, envelope });
   };
   const find = (id: string) => sessions.find((s) => s.id === id);
-  const workspaceAnswer = createMockWorkspaceHandler({ sessions, find, push, pushEphemeral });
+  const workspaceAnswer = createMockWorkspaceHandler({ find, push, pushEphemeral });
   const patch = (id: string, partial: Partial<Session>) => {
     const s = find(id);
     if (!s) return;

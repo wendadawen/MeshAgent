@@ -1,13 +1,7 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
 import type { HubNetworkPatch } from "../bridge/interface";
-import type {
-  ExternalMcpServer,
-  LinkLevel,
-  ProviderKind,
-  Reply,
-  SessionUsageRank,
-} from "../protocol";
+import type { ExternalMcpServer, LinkLevel, ProviderKind, Reply } from "../protocol";
 import {
   applyHubSettingsReply,
   connectHub,
@@ -434,18 +428,5 @@ export async function deleteExternalMcp(name: string): Promise<boolean> {
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
     return false;
-  }
-}
-
-/** 查询近 N 天各会话的 Token 与费用排行（供设置 → 用量页面展示）。 */
-export async function loadSessionUsageRanking(days = 7, limit = 15): Promise<SessionUsageRank[]> {
-  const epoch = currentHubEpoch();
-  try {
-    const reply = await invoke({ type: "session_usage_ranking", days, limit });
-    if (!isHubEpoch(epoch) || reply.type !== "session_usage_ranking") return [];
-    return reply.items;
-  } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
-    return [];
   }
 }

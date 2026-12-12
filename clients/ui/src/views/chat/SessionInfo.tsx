@@ -7,7 +7,6 @@ import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { compact, selectSession } from "../../state/actions";
 import {
-  formatUsd,
   fullTime,
   idleCountdownText,
   memorySize,
@@ -132,7 +131,6 @@ export function SessionInfo(props: { session: Session }) {
       {hasUsage && totalCacheWrite > 0 ? (
         <Row label="缓存写入">{tokens(totalCacheWrite)}</Row>
       ) : null}
-      <Row label="费用">{formatUsd(timeline.totalUsage.cost_usd_micros)}</Row>
       <Row label="回合" title={fullTime(session.created_at)}>
         {timeline.turnCount} 轮 · 创建于 {relAgo(session.created_at, now)}
       </Row>

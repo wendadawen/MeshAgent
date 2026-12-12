@@ -116,10 +116,6 @@ pub trait Store: Send + Sync {
         session_id: &str,
         external_id: &str,
     ) -> Result<Option<u64>, StoreError>;
-    /// 按时间窗口查询回合完成事件（用于多桶额度本地真实统计）。
-    async fn list_turn_events_since(&self, since_ts: i64)
-    -> Result<Vec<EventEnvelope>, StoreError>;
-
     /// 已配对 Link 与凭证管理。
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;
     async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError>;

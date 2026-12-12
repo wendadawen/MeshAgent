@@ -195,10 +195,9 @@ describe("ChatView & Sidebar core interactions", () => {
   it("额度页仅渲染官方百分比、官方余额、重置时间与不可用状态，忽略本机统计且离线不刷新", () => {
     const future = Date.now() + 3 * 60 * 60 * 1000;
     const refreshSpy = vi.spyOn(hubActionsMod, "refreshQuotas");
-    const mk = (p: Partial<QuotaBucket> & Pick<QuotaBucket, "label" | "source">): QuotaBucket => ({
-      remaining_percent: null, resets_at: null, input_tokens: 0, output_tokens: 0,
-      cache_read_tokens: 0, cache_creation_tokens: 0, has_token_usage: false, turns: 0, cost_usd_micros: 0,
-      ...p,
+    // 模拟收到混有旧统计字段的响应，验证页面不会拿本机累计作为官方额度。
+    const mk = <T extends Partial<QuotaBucket> & Pick<QuotaBucket, "label" | "source">>(p: T): QuotaBucket => ({
+      remaining_percent: null, resets_at: null, ...p,
     });
     useMesh.setState({
       quotas: [

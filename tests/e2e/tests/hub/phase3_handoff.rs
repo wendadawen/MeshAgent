@@ -1,8 +1,8 @@
-//! 第 3 阶段端到端测试：会话中途无损切换 Agent 上下文交接 + 厂商额度汇总。
+//! 第 3 阶段端到端测试：会话中途无损切换 Agent 上下文交接 + 厂商额度来源。
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, send_text, wait_for_event};
 use mesh_connector::HubConnector;
-use mesh_protocol::{Command, Event, ProviderKind, QuotaSource, QuotaWindow, Reply};
+use mesh_protocol::{Command, Event, ProviderKind, Reply};
 
 #[tokio::test]
 async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
@@ -109,12 +109,8 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
         .iter()
         .find(|q| q.provider == ProviderKind::Mock)
         .ok_or("未找到 Mock 厂商额度")?;
-    let local_5h = qm
-        .buckets
-        .iter()
-        .find(|b| b.source == QuotaSource::LocalStats && b.window == Some(QuotaWindow::Hours5))
-        .ok_or("未找到近 5 小时本地统计")?;
-    assert_eq!(local_5h.turns, 2);
+    // 有两轮本机用量，但模拟驱动没有官方额度，不能用本机累计冒充。
+    assert!(qm.buckets.is_empty(), "缺少厂商额度时不应拼接本机统计");
 
     let _ = pool.disconnect("e2e-p3").await;
     Ok(())

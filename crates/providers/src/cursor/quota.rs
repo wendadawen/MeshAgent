@@ -268,17 +268,9 @@ fn make_official_bucket(
     QuotaBucket {
         label: label.to_owned(),
         source: QuotaSource::Official,
-        window: None,
         remaining_percent,
         resets_at,
         detail,
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        has_token_usage: false,
-        turns: 0,
-        cost_usd_micros: 0,
     }
 }
 

@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, ProgressBar, Tag } from "../../components/controls";
-import { formatResetIn, tokens, VENDOR_NAME } from "../../state/format";
+import { formatResetIn, VENDOR_NAME } from "../../state/format";
 import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
@@ -120,11 +120,6 @@ function pctTone(rem: number): string | undefined {
 
 function fallbackSummary(q: ProviderQuota): string {
   if (!q.logged_in) return "本机 CLI 未登录";
-  const b7 = q.buckets.find((b) => b.source === "local_stats" && b.window === "days7");
-  if (b7 && b7.turns > 0) {
-    const tok = b7.has_token_usage ? ` · ${tokens(b7.input_tokens + b7.output_tokens)} tokens` : "";
-    return `近 7 天 ${b7.turns} 轮${tok}`;
-  }
   return q.provider === "claude" ? "发送一轮对话后自动捕获限额" : "暂无官方百分比额度";
 }
 
@@ -238,7 +233,7 @@ export function QuotaPopover(props: {
           openSettings("usage");
         }}
       >
-        <span>查看完整用量统计</span>
+        <span>查看官方额度</span>
         <Icon name="chevR" size={13} />
       </button>
     </div>

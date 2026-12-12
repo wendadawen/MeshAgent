@@ -217,13 +217,6 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       source: "official" as const,
       remaining_percent,
       resets_at: future,
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      cache_creation_tokens: 0,
-      has_token_usage: false,
-      turns: 0,
-      cost_usd_micros: 0,
     });
     useMesh.setState({
       sessions: [geminiSession, claudeSession],
@@ -266,7 +259,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(document.body.textContent).toContain("剩余 36%");
 
     const fullBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("查看完整用量统计"),
+      b.textContent?.includes("查看官方额度"),
     );
     expect(fullBtn).toBeDefined();
     if (fullBtn) fireEvent.click(fullBtn);

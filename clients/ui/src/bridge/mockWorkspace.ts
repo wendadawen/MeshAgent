@@ -1,4 +1,4 @@
-// 浏览器模拟桥的工作区、日志与用量排行处理器（文件树、Git、进程树、宿主机浏览器实况）。
+// 浏览器模拟桥的工作区与日志处理器（文件树、Git、进程树、宿主机浏览器实况）。
 
 import type {
   BgTaskInfo,
@@ -16,7 +16,6 @@ import type {
 import { mockError } from "./mockHub";
 
 interface MockWorkspaceDeps {
-  sessions: Session[];
   find: (id: string) => Session | undefined;
   push: (sid: string | null, event: Event) => void;
   pushEphemeral: (sid: string | null, event: Event) => void;
@@ -362,24 +361,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           text: command.selection_only
             ? "MeshAgent Preview"
             : "MeshAgent Preview\nhttps://github.com/wendadawen/MeshAgent",
-        };
-      case "session_usage_ranking":
-        return {
-          type: "session_usage_ranking",
-          items: deps.sessions
-            .filter((s) => !s.archived)
-            .slice(0, command.limit ?? 20)
-            .map((s, idx) => ({
-              session_id: s.id,
-              title: s.title || "未命名会话",
-              provider: s.provider,
-              model: s.model,
-              input_tokens: 18_000 + idx * 4_200,
-              output_tokens: 3_600 + idx * 900,
-              cache_read_tokens: 12_000 + idx * 2_000,
-              turns: 4 + idx,
-              cost_usd_micros: 120_000 + idx * 35_000,
-            })),
         };
       default:
         return null;

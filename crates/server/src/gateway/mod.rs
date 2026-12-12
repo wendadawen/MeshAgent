@@ -4,7 +4,6 @@ pub mod auth;
 mod auth_policy;
 mod errors;
 mod mcp;
-pub(crate) mod quotas;
 pub mod router;
 pub(crate) mod settings;
 pub mod stream;

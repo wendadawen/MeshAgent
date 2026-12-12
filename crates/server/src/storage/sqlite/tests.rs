@@ -140,9 +140,7 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
     let telemetry = store.list_session_telemetry_events("s1").await?;
     assert_eq!(telemetry.len(), 1);
     assert_eq!(telemetry[0].seq, turn.seq);
-    let turns = store.list_turn_events_since(0).await?;
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].seq, turn.seq);
+    assert!(store.list_session_telemetry_events("s2").await?.is_empty());
     Ok(())
 }
 

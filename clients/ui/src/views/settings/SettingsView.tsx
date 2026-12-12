@@ -35,7 +35,7 @@ const HUB_PAGES: [Page, string, IconName][] = [
   ["links", "Link", "phone"],
   ["network", "网络", "globe"],
   ["agents", "Agents", "cpu"],
-  ["usage", "用量", "chart"],
+  ["usage", "额度", "chart"],
   ["mcp", "外部 MCP", "plug"],
 ];
 const TITLES = Object.fromEntries(
