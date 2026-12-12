@@ -11,4 +11,4 @@ mime_type: string | null,
 /**
  * 图片文件的 Base64 编码字节（仅在体积合规时下发）。
  */
-data_base64: string | null, shared_with_write?: boolean, };
+data_base64: string | null, };

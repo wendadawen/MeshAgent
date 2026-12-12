@@ -1,23 +1,19 @@
-//! 通过真实 Hub RPC 验证完整下载与两档 Link 的文件授权。
+//! 通过真实 Hub RPC 验证完整下载、旧读写 Link 外部文件边界、旧共享指令拒绝与敏感路径保护。
 
 use crate::common::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use mesh_connector::{ConnectorError, HubConnector, HubPool};
-use mesh_protocol::{Command, ErrorCode, Event, Reply};
+use mesh_protocol::{
+    ClientFrame, Command, ErrorCode, Event, PROTOCOL_VERSION, Reply, RpcResult, ServerFrame,
+};
+use mesh_transport::{Endpoint, MeshTransport, Transport};
+use tokio::time::timeout;
 
 fn preview(session: &str, path: &str) -> Command {
     Command::WorkspaceReadFile {
         session_id: session.into(),
         path: path.into(),
-    }
-}
-
-fn share(session: &str, path: &str, shared: bool) -> Command {
-    Command::WorkspaceSetFileShared {
-        session_id: session.into(),
-        path: path.into(),
-        shared,
     }
 }
 
@@ -35,8 +31,71 @@ async fn assert_denied(pool: &HubPool, hub: &str, command: Command, code: ErrorC
     assert!(matches!(response, Err(ConnectorError::Remote(ref error)) if error.code == code));
 }
 
+async fn assert_legacy_share_rejected(
+    running: &Running,
+    session_id: &str,
+    path: &str,
+) -> Result<(), String> {
+    let ch = MeshTransport::client()
+        .connect(&Endpoint::LanWs {
+            url: running.ws_url().to_owned(),
+            expected_pub_key: Some(running.pub_key().to_owned()),
+        })
+        .await
+        .map_err(|err| format!("直连旧端验证通道失败: {err}"))?;
+    let hello = serde_json::to_vec(&ClientFrame::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token: Some(running.token().to_owned()),
+        since_seq: None,
+    })
+    .map_err(|err| err.to_string())?;
+    ch.send(hello).await.map_err(|err| err.to_string())?;
+    let welcome_raw = timeout(CONNECT_TIMEOUT, ch.recv())
+        .await
+        .map_err(|_| "等待握手响应超时".to_owned())?
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "握手前连接已关闭".to_owned())?;
+    let welcome: ServerFrame =
+        serde_json::from_slice(&welcome_raw).map_err(|err| err.to_string())?;
+    assert!(matches!(welcome, ServerFrame::Welcome { .. }));
+
+    let legacy_req = serde_json::to_vec(&serde_json::json!({
+        "frame": "request",
+        "id": 99,
+        "command": {
+            "type": "workspace_set_file_shared",
+            "session_id": session_id,
+            "path": path,
+            "shared": true,
+        }
+    }))
+    .map_err(|err| err.to_string())?;
+    ch.send(legacy_req).await.map_err(|err| err.to_string())?;
+    let reply = timeout(CONNECT_TIMEOUT, async {
+        loop {
+            let Some(bytes) = ch.recv().await.map_err(|err| err.to_string())? else {
+                return Err("等待旧指令拒绝响应前通道关闭".to_owned());
+            };
+            let frame: ServerFrame =
+                serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+            if let ServerFrame::Response { id: 99, result } = frame {
+                return Ok(result);
+            }
+        }
+    })
+    .await
+    .map_err(|_| "等待旧共享指令响应超时".to_owned())??;
+    assert!(
+        matches!(reply, RpcResult::Err(ref err) if err.code == ErrorCode::Unsupported),
+        "旧端发送 workspace_set_file_shared 应返回 Unsupported，实际: {reply:?}"
+    );
+    let _ = ch.close().await;
+    Ok(())
+}
+
 #[tokio::test]
-async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> Result<(), String> {
+async fn authorized_files_download_original_bytes_and_legacy_write_stays_scoped()
+-> Result<(), String> {
     let tmp = TempDir::create()?;
     let hub_dir = tmp.path().join("hub");
     let running = Running::boot(&hub_dir).await?;
@@ -148,7 +207,7 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
 
     assert_eq!(offset, size as u64);
 
-    // 外部文件需要管理员授权；同名邻居与其它会话保持独立。
+    // 本会话提及的外部文件：平等 Link 可只读预览与下载且无共享字段残留，未提及会话与旧读写 Link 均拒绝。
     let report = tmp.path().join("外部报告.json");
     let raw = b"{  \"status\" : \"ok\"  }\r\n";
     std::fs::write(&report, raw).map_err(|err| err.to_string())?;
@@ -166,6 +225,30 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
             && matches!(env.event, Event::TurnFinished { ok: true, .. })
     })
     .await?;
+    let Reply::WorkspaceFile(ext_file) = rpc(&admin, "admin", preview(&sid, &absolute)).await?
+    else {
+        return Err("平等 Link 未能预览本会话提及的外部文件".into());
+    };
+    let ext_json = serde_json::to_value(&ext_file).map_err(|err| err.to_string())?;
+    assert!(
+        ext_json.get("shared_with_write").is_none(),
+        "FileContent 不应残留 shared_with_write 字段"
+    );
+    let Reply::FileChunk(part) = rpc(&admin, "admin", chunk(&sid, &absolute, 0, None)).await?
+    else {
+        return Err("没有返回外部报告分片".into());
+    };
+    assert_eq!(
+        BASE64.decode(part.data_base64).map_err(|e| e.to_string())?,
+        raw
+    );
+    assert_denied(
+        &admin,
+        "admin",
+        preview(&other_sid, &absolute),
+        ErrorCode::FileAccessDenied,
+    )
+    .await;
     assert_denied(
         &writer,
         "writer",
@@ -176,18 +259,10 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
     assert_denied(
         &writer,
         "writer",
-        share(&sid, &absolute, true),
-        ErrorCode::Forbidden,
+        chunk(&sid, &absolute, 0, None),
+        ErrorCode::FileAccessDenied,
     )
     .await;
-    assert!(matches!(
-        rpc(&admin, "admin", share(&sid, &absolute, true)).await?,
-        Reply::Ok
-    ));
-    assert!(matches!(
-        rpc(&writer, "writer", preview(&sid, &absolute)).await?,
-        Reply::WorkspaceFile(_)
-    ));
     assert_denied(
         &writer,
         "writer",
@@ -195,54 +270,41 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
         ErrorCode::FileAccessDenied,
     )
     .await;
-    let Reply::FileChunk(part) = rpc(&writer, "writer", chunk(&sid, &absolute, 0, None)).await?
-    else {
-        return Err("没有返回外部报告分片".into());
-    };
-    assert_eq!(
-        BASE64.decode(part.data_base64).map_err(|e| e.to_string())?,
-        raw
-    );
-    assert!(matches!(
-        rpc(&admin, "admin", share(&sid, &absolute, false)).await?,
-        Reply::Ok
-    ));
-    assert_denied(
-        &writer,
-        "writer",
-        chunk(&sid, &absolute, 0, None),
-        ErrorCode::FileAccessDenied,
-    )
-    .await;
+    assert_legacy_share_rejected(&running, &sid, &absolute).await?;
 
     std::fs::write(project.join(".env"), "TEST_VALUE=fixture").map_err(|err| err.to_string())?;
+    let hub_db = hub_dir.join("mesh.db").to_string_lossy().into_owned();
     for (pool, hub) in [(&admin, "admin"), (&writer, "writer")] {
-        assert_denied(
-            pool,
-            hub,
-            preview(&sid, ".env"),
-            ErrorCode::FileAccessDenied,
-        )
-        .await;
-        assert_denied(
-            pool,
-            hub,
-            chunk(&sid, ".env", 0, None),
-            ErrorCode::FileAccessDenied,
-        )
-        .await;
+        for blocked in [".env", hub_db.as_str()] {
+            assert_denied(
+                pool,
+                hub,
+                preview(&sid, blocked),
+                ErrorCode::FileAccessDenied,
+            )
+            .await;
+            assert_denied(
+                pool,
+                hub,
+                chunk(&sid, blocked, 0, None),
+                ErrorCode::FileAccessDenied,
+            )
+            .await;
+        }
     }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&report, project.join("report-link.json"))
             .map_err(|e| e.to_string())?;
-        assert_denied(
-            &writer,
-            "writer",
-            preview(&sid, "report-link.json"),
-            ErrorCode::InvalidInput,
-        )
-        .await;
+        for (pool, hub) in [(&admin, "admin"), (&writer, "writer")] {
+            assert_denied(
+                pool,
+                hub,
+                preview(&sid, "report-link.json"),
+                ErrorCode::InvalidInput,
+            )
+            .await;
+        }
     }
     Ok(())
 }

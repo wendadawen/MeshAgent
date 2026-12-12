@@ -264,29 +264,23 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     expect(view.getByText("slow.txt")).toBeTruthy();
   });
 
-  it("FilePreviewPane 卸载或切换后，延迟返回的逐文件授权结果不触发旧刷新或报错", async () => {
-    const pendingShare = deferred<void>();
-    const shareSpy = vi.spyOn(workspace, "setWorkspaceFileShared").mockReturnValue(pendingShare.promise);
-    const onRefresh = vi.fn();
+  it("外部文件预览不再提供逐文件授权开关，保留刷新、下载原文件与复制全文", async () => {
+    expect("setWorkspaceFileShared" in workspace).toBe(false);
     const view = render(
       <FilePreviewPane
         sessionId={baseSession.id}
-        file={makeFile("/tmp/report.txt", "外部报告", { shared_with_write: false })}
+        file={makeFile("/tmp/report.txt", "外部报告")}
         onBack={() => {}}
-        onRefresh={onRefresh}
+        onRefresh={() => {}}
       />,
     );
 
+    expect(view.getByText("外部")).toBeTruthy();
     fireEvent.click(view.getByTitle("更多操作"));
-    fireEvent.click(await view.findByText("允许读写 Link 查看此文件"));
-    expect(shareSpy).toHaveBeenCalledWith(baseSession.id, "/tmp/report.txt", true);
-
-    view.unmount();
-    await act(async () => {
-      pendingShare.resolve(undefined);
-    });
-    expect(onRefresh).not.toHaveBeenCalled();
-    expect(useMesh.getState().toasts).toHaveLength(0);
+    expect(await view.findByText("刷新")).toBeTruthy();
+    expect(view.getByText("下载原文件")).toBeTruthy();
+    expect(view.getByText("复制全文")).toBeTruthy();
+    expect(view.queryByText(/读写 Link|文件授权/)).toBeNull();
   });
 
   it("Markdown 本地插图按 Hub 与会话隔离，切会话后延迟图片响应不串入缓存", async () => {

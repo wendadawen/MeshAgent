@@ -44,16 +44,6 @@ export async function readWorkspaceFile(sessionId: string, path: string): Promis
   return file;
 }
 
-export async function setWorkspaceFileShared(sessionId: string, path: string, shared: boolean) {
-  const reply = await invoke({
-    type: "workspace_set_file_shared",
-    session_id: sessionId,
-    path,
-    shared,
-  });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
-
 export async function searchWorkspaceFiles(
   sessionId: string,
   query: string,

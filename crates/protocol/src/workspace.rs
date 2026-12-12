@@ -30,10 +30,6 @@ pub struct FileContent {
     /// 图片文件的 Base64 编码字节（仅在体积合规时下发）。
     #[serde(default)]
     pub data_base64: Option<String>,
-    // 仅管理员预览需单独授权的外部文件时返回其共享状态。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub shared_with_write: Option<bool>,
 }
 
 /// 原始文件的有界分片。revision 在整个下载期间必须一致。

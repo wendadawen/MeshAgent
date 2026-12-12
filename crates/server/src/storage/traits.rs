@@ -103,19 +103,6 @@ pub trait Store: Send + Sync {
         now: i64,
     ) -> Result<Session, StoreError>;
 
-    /// 读取或设置管理员对指定会话、规范化路径的单文件只读授权。
-    async fn is_workspace_file_shared(
-        &self,
-        session_id: &str,
-        path: &str,
-    ) -> Result<bool, StoreError>;
-    async fn set_workspace_file_shared(
-        &self,
-        session_id: &str,
-        path: &str,
-        shared: bool,
-    ) -> Result<(), StoreError>;
-
     /// 追加一条带严格自增序号 `seq` 的事件并落盘返回完整信封。
     async fn append_event(
         &self,

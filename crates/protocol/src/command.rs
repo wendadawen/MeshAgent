@@ -272,12 +272,6 @@ pub enum Command {
         offset: u64,
         revision: Option<String>,
     },
-    /// 管理员对会话引用的单个外部文件设置只读共享授权。
-    WorkspaceSetFileShared {
-        session_id: String,
-        path: String,
-        shared: bool,
-    },
     /// 第 5 期：按文件名或文件内容搜索工作区。
     WorkspaceSearchFiles {
         session_id: String,
@@ -567,8 +561,9 @@ mod tests {
             "terminal_resize",
             "terminal_close",
             "terminal_snapshot",
+            "workspace_set_file_shared",
         ] {
-            let frame = json!({"type":action,"session_id":"test","terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA=="});
+            let frame = json!({"type":action,"session_id":"test","terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA==","path":"/tmp/example.txt","shared":true});
             assert!(
                 serde_json::from_value::<Command>(frame).is_err(),
                 "仍能调用 {action}"

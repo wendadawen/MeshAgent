@@ -20,7 +20,6 @@ import { handleCanvasAction, loadCanvasData } from "../../state/canvas";
 import { useMesh } from "../../state/store";
 import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
-import { reportError } from "../../state/errors";
 import {
   handleMarkdownLink,
   isAbsoluteFilePath,
@@ -28,7 +27,7 @@ import {
 } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
-import { readWorkspaceFile, setWorkspaceFileShared } from "../../state/workspace";
+import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
@@ -272,22 +271,6 @@ export function FilePreviewPane(props: {
   const handleDownload = () => {
     void downloadWorkspaceFile(sessionId, file.path, fileName(file.path));
   };
-  const updateSharing = () => {
-    const epoch = currentHubEpoch();
-    const scope = scopeRef.current;
-    const alive = () =>
-      mountedRef.current &&
-      isHubEpoch(epoch) &&
-      scopeRef.current === scope &&
-      useMesh.getState().hubId === scope.hubId;
-    void setWorkspaceFileShared(sessionId, file.path, !file.shared_with_write)
-      .then(() => {
-        if (alive()) props.onRefresh();
-      })
-      .catch((err) => {
-        if (alive()) reportError(err);
-      });
-  };
 
   const endLine = targetLine ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
   const openMdLink = useCallback(
@@ -386,18 +369,6 @@ export function FilePreviewPane(props: {
                   handleDownload();
                 }}
               />
-              {typeof file.shared_with_write === "boolean" ? (
-                <MenuItem
-                  icon="file"
-                  label={
-                    file.shared_with_write ? "取消读写 Link 文件授权" : "允许读写 Link 查看此文件"
-                  }
-                  onClick={() => {
-                    closeMore();
-                    updateSharing();
-                  }}
-                />
-              ) : null}
               {!file.binary ? (
                 <MenuItem
                   icon="copy"

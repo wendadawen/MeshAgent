@@ -1,4 +1,4 @@
-//! 文件预览、下载与单文件共享使用同一套路径授权。
+//! 文件预览与下载使用同一套路径授权。
 
 use super::{fail, ok, session_root_dir};
 use crate::gateway::AppState;
@@ -9,27 +9,22 @@ use std::path::{Component, Path, PathBuf};
 struct ScopedFile {
     path: PathBuf,
     display_path: String,
-    shared_with_write: Option<bool>,
 }
 
 impl ScopedFile {
-    fn new(path: PathBuf, relative_to: Option<&Path>, shared_with_write: Option<bool>) -> Self {
+    fn new(path: PathBuf, relative_to: Option<&Path>) -> Self {
         let shown = relative_to
             .and_then(|root| path.strip_prefix(root).ok())
             .unwrap_or(&path);
         let display_path = shown.to_string_lossy().replace('\\', "/");
-        Self {
-            path,
-            display_path,
-            shared_with_write,
-        }
+        Self { path, display_path }
     }
 }
 
 fn denied() -> ErrorPayload {
     ErrorPayload::new(
         ErrorCode::FileAccessDenied,
-        "请打开当前项目文件、Agent 报告或由管理员授权的会话产物",
+        "请打开当前项目文件、Agent 报告或本会话引用的文件",
     )
 }
 
@@ -78,7 +73,7 @@ async fn resolve_file(
         .handoff_archive(session_id, &requested)
         .await?
     {
-        return Ok(ScopedFile::new(archive, None, None));
+        return Ok(ScopedFile::new(archive, None));
     }
     // 只允许读取本项目、由会话引用的单个 Cursor 画布及配套数据文件。
     if absolute
@@ -91,7 +86,7 @@ async fn resolve_file(
             ))
         && session_mentions_file(state, session_id, &source, &source.to_string_lossy()).await
     {
-        return Ok(ScopedFile::new(target, None, None));
+        return Ok(ScopedFile::new(target, None));
     }
     if external_files::is_sensitive_path(&requested, data_dir) {
         return Err(sensitive());
@@ -102,10 +97,6 @@ async fn resolve_file(
             if !absolute
                 || requested.starts_with(&root)
                 || external_files::is_agent_artifact_path(&requested)
-                || state
-                    .store
-                    .is_workspace_file_shared(session_id, &requested.to_string_lossy())
-                    .await?
                 || (is_admin && session_mentions_file(state, session_id, &requested, raw).await)
             {
                 return Err(ErrorPayload::new(
@@ -124,7 +115,7 @@ async fn resolve_file(
         return Err(sensitive());
     }
     if let Some(root) = canon_root.as_deref().filter(|root| canon.starts_with(root)) {
-        return Ok(ScopedFile::new(canon, Some(root), None));
+        return Ok(ScopedFile::new(canon, Some(root)));
     }
     if !absolute {
         return Err(ErrorPayload::new(
@@ -133,15 +124,11 @@ async fn resolve_file(
         ));
     }
     if external_files::is_agent_artifact_path(&canon) {
-        return Ok(ScopedFile::new(canon, None, None));
+        return Ok(ScopedFile::new(canon, None));
     }
-    // 普通权限按管理员记录的规范化路径读取。会话正文和工具记录仅用于管理员定位外部文件。
-    let shared = state
-        .store
-        .is_workspace_file_shared(session_id, &canon.to_string_lossy())
-        .await?;
-    if shared || (is_admin && session_mentions_file(state, session_id, &canon, raw).await) {
-        return Ok(ScopedFile::new(canon, None, is_admin.then_some(shared)));
+    // 仅平等管理级 Link 可凭本会话 Agent 提及定位项目外文件；旧版读写 Link 不得直读项目外文件。
+    if is_admin && session_mentions_file(state, session_id, &canon, raw).await {
+        return Ok(ScopedFile::new(canon, None));
     }
     Err(denied())
 }
@@ -159,7 +146,6 @@ pub(super) async fn read_workspace_file_scoped(
     match state.fs.read_external_file(&scoped.path).await {
         Ok(mut file) => {
             file.path = scoped.display_path;
-            file.shared_with_write = scoped.shared_with_write;
             ok(Reply::WorkspaceFile(file))
         }
         Err(err) => fail(err),
@@ -184,36 +170,6 @@ pub(super) async fn read_workspace_file_chunk(
         .await
     {
         Ok(chunk) => ok(Reply::FileChunk(chunk)),
-        Err(err) => fail(err),
-    }
-}
-
-pub(super) async fn set_workspace_file_shared(
-    state: &AppState,
-    is_admin: bool,
-    session_id: &str,
-    path: &str,
-    shared: bool,
-) -> RpcResult {
-    if !is_admin {
-        return fail(ErrorCode::Forbidden);
-    }
-    let scoped = match resolve_file(state, true, session_id, path).await {
-        Ok(file) => file,
-        Err(err) => return fail(err),
-    };
-    if scoped.shared_with_write.is_none() || !scoped.path.is_file() {
-        return fail(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "请选择可单独授权的外部文件",
-        ));
-    }
-    match state
-        .store
-        .set_workspace_file_shared(session_id, &scoped.path.to_string_lossy(), shared)
-        .await
-    {
-        Ok(()) => ok(Reply::Ok),
         Err(err) => fail(err),
     }
 }
