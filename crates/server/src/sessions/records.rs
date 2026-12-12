@@ -332,56 +332,6 @@ impl SessionManager {
             .await
     }
 
-    pub async fn archive_session(
-        &self,
-        session_id: &str,
-        archived: bool,
-    ) -> Result<Session, SessionError> {
-        let live = self.lives.lock().await.get(session_id).cloned();
-        let Some(live) = live else {
-            return self
-                .mutate(session_id, move |session| {
-                    session.archived = archived;
-                    if archived {
-                        session.pinned_at = None;
-                        session.unread = false;
-                    }
-                })
-                .await;
-        };
-        let _action = live.action.lock().await;
-        let session = {
-            let mut state = live.inner.lock().await;
-            state.session.archived = archived;
-            if archived {
-                state.session.pinned_at = None;
-                state.session.unread = false;
-                state.pending_questions.clear();
-            }
-            state.session.updated_at = now_ms();
-            state.session.clone()
-        };
-        engine::persist(&self.engine, &session).await?;
-        engine::publish_session(&self.engine, &session).await?;
-        if archived {
-            live.detach_if_idle_locked(&self.engine, None).await;
-            let mut lives = self.lives.lock().await;
-            let snapshot = {
-                let st = live.inner.lock().await;
-                let can_evict = st.session.archived
-                    && st.driver.is_none()
-                    && !is_busy(st.session.status)
-                    && st.queue.is_empty();
-                (can_evict, st.session.clone())
-            };
-            if snapshot.0 {
-                lives.remove(session_id);
-            }
-            return Ok(snapshot.1);
-        }
-        Ok(session)
-    }
-
     /// 置顶或取消置顶顶层未归档会话；不修改 `updated_at`，保持相对活跃时间真实准确。
     pub async fn pin_session(
         &self,

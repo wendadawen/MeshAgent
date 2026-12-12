@@ -9,7 +9,7 @@ import type {
   SessionRoster,
 } from "../protocol";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
-import { fail, reportError, unexpected } from "./errors";
+import { fail, reportError, toError, unexpected } from "./errors";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isStatusBusy } from "./selectors";
 import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
@@ -429,8 +429,17 @@ export function rename(sessionId: string, title: string) {
   return run(() => mutate({ type: "rename_session", session_id: sessionId, title }));
 }
 
-export function archive(sessionId: string, archived: boolean) {
-  return run(() => mutate({ type: "archive_session", session_id: sessionId, archived }));
+export async function archive(sessionId: string, archived: boolean) {
+  const epoch = currentHubEpoch();
+  try {
+    await mutate({ type: "archive_session", session_id: sessionId, archived });
+  } catch (err) {
+    if (!isHubEpoch(epoch)) return;
+    const error = toError(err);
+    if (!archived || error.code !== "workspace") return reportError(error);
+    const session = useMesh.getState().sessions.find((s) => s.id === sessionId);
+    toast(`子会话「${session?.title || sessionId}」归档失败`, "alert", error.detail, "error");
+  }
 }
 
 export function pin(sessionId: string, pinned: boolean) {

@@ -7,7 +7,8 @@ import { Toasts } from "../src/components/overlays";
 import * as actionsMod from "../src/state/actions";
 import { alertError, fail } from "../src/state/errors";
 import { announceAlerts } from "../src/state/notify";
-import { useMesh } from "../src/state/store";
+import { ingest, useMesh } from "../src/state/store";
+import * as connection from "../src/state/connection";
 import type { Session } from "../src/state/types";
 import { TopBar } from "../src/views/chat/TopBar";
 import { AddHubDialog } from "../src/views/dialogs/RosterDialogs";
@@ -56,6 +57,25 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("手动归档与后台级联出错都明确提示子会话及失败原因", async () => {
+    const child = makeSession({ id: "c1", title: "修复任务", parent_id: "p" });
+    useMesh.setState({ sessions: [child], lastSeq: 1 });
+    vi.spyOn(connection, "invoke").mockRejectedValue(fail("workspace", "快照提交失败"));
+    await actionsMod.archive(child.id, true);
+    expect(useMesh.getState().toasts).toMatchObject([
+      { text: "子会话「修复任务」归档失败", tone: "error", detail: "快照提交失败" },
+    ]);
+    expect(useMesh.getState().sessions[0]?.archived).toBe(false);
+    ingest([{
+      seq: 2, ts: 12, session_id: null,
+      event: { type: "child_archive_failed", child_id: "c2", title: "检查任务", detail: "清理目录失败" },
+    }]);
+    expect(useMesh.getState().lastSeq).toBe(2);
+    expect(useMesh.getState().toasts[1]).toMatchObject({
+      text: "子会话「检查任务」归档失败", tone: "error", detail: "清理目录失败",
+    });
   });
 
   it("SessionList 按 pinned_at 倒序置顶，且移动端更多菜单可触发置顶与归档并保留相对时间", async () => {

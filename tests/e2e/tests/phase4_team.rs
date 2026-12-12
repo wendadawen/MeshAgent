@@ -337,3 +337,58 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
     drop(running);
     Ok(())
 }
+
+/// Git 拒绝删除被锁定的隔离目录时，归档必须报错，不得绕过 Git 强删文件。
+#[tokio::test]
+async fn archive_preserves_locked_worktree_and_retries_after_unlock()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mesh_server::workspace::{GitOps, LocalGitOps};
+    use std::process::Command as Git;
+
+    let repo = TempDir::create()?;
+    let temp = TempDir::create()?;
+    let work = temp.path().join("work");
+    let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+        let output = Git::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    git(&["init"])?;
+    git(&[
+        "-c",
+        "user.name=MeshTest",
+        "-c",
+        "user.email=mesh@test.local",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+    ])?;
+    let ops = LocalGitOps::new();
+    let branch = "mesh/archive-test";
+    ops.create_worktree(repo.path(), &work, branch).await?;
+    let path = work.to_str().ok_or("工作目录路径无效")?;
+    std::fs::write(work.join("progress.txt"), "未提交的工作")?;
+    git(&["worktree", "lock", path])?;
+    let failed = ops.remove_worktree(repo.path(), &work, branch, false).await;
+    assert!(failed.is_err());
+    assert_eq!(
+        std::fs::read_to_string(work.join("progress.txt"))?,
+        "未提交的工作"
+    );
+    git(&["worktree", "unlock", path])?;
+    ops.remove_worktree(repo.path(), &work, branch, false)
+        .await?;
+    assert!(!work.exists());
+    git(&["cat-file", "-e", "mesh/archive-test:progress.txt"])?;
+    Ok(())
+}

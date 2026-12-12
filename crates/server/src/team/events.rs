@@ -1,7 +1,6 @@
 //! 总控事件循环与看门狗：处理子会话完工唤醒、审批/提问路由与超时上报、编组与归档联动及无输出看门狗。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,9 +9,7 @@ use tokio::sync::Notify;
 use tracing::{debug, warn};
 
 use crate::team::TeamCoordinator;
-use crate::team::scheduler::{
-    ChildTaskKind, PendingEscalation, RunningChild, drain_row_queue, worktree_dir_for,
-};
+use crate::team::scheduler::{ChildTaskKind, PendingEscalation, RunningChild, drain_row_queue};
 
 /// 订阅全局事件流：轻量内存状态原地更新，重 I/O 处理异步派发防 `broadcast::Lagged` 丢核心事件。
 pub(super) async fn run_event_loop(coord: Arc<TeamCoordinator>, shutdown: Arc<Notify>) {
@@ -145,7 +142,14 @@ async fn on_session_updated(coord: &Arc<TeamCoordinator>, session: Session) {
     if session.parent_id.is_none() {
         if session.archived {
             coord.revoke_session_token(&session.id);
-            cascade_archive_parent(coord, &session).await;
+            let mut state = coord.state.lock().await;
+            state.queued_tasks.retain(|t| t.parent_id != session.id);
+            state
+                .running_children
+                .retain(|_, c| c.parent_id != session.id);
+            state
+                .pending_escalations
+                .retain(|_, e| e.parent_id != session.id);
             return;
         }
         if session.roster.is_empty() {
@@ -178,7 +182,7 @@ async fn on_session_updated(coord: &Arc<TeamCoordinator>, session: Session) {
     }
 }
 
-/// 用户在前端手动归档单个子会话时，自动停机、回收槽位、清理排队追问与未合并 worktree 目录。
+/// 子会话停机归档后，仅回收编组资源，不重复清理工作目录。
 async fn on_child_archived(coord: &Arc<TeamCoordinator>, child: &Session) {
     let removed = {
         let mut state = coord.state.lock().await;
@@ -191,29 +195,6 @@ async fn on_child_archived(coord: &Arc<TeamCoordinator>, child: &Session) {
         });
         state.running_children.remove(&child.id)
     };
-    if child.process_alive
-        || matches!(
-            child.status,
-            SessionStatus::Running | SessionStatus::WaitingApproval
-        )
-    {
-        let _ = coord.sessions.stop_and_archive_session(&child.id).await;
-    }
-    if let Some(branch) = child.worktree_branch.as_deref()
-        && let Some(parent_id) = child.parent_id.as_deref()
-        && let Ok(parent) = coord.sessions.get_session(parent_id).await
-        && let Some(dir) = parent.cwd.as_deref()
-        && let Ok(Some(root)) = coord.git.repo_root(&PathBuf::from(dir)).await
-    {
-        let wt_dir = worktree_dir_for(&coord.data_dir, &child.id);
-        if let Err(err) = coord
-            .git
-            .remove_worktree(&root, &wt_dir, branch, false)
-            .await
-        {
-            warn!(child_id = %child.id, "归档子会话清理 worktree 失败: {err}");
-        }
-    }
     if let Some(entry) = removed {
         drain_row_queue(coord, &entry.parent_id, &entry.row_id).await;
     }
@@ -434,48 +415,6 @@ async fn reconcile_after_lag(coord: &Arc<TeamCoordinator>) {
     }
     for (parent_id, row_id) in rows_to_drain {
         drain_row_queue(coord, &parent_id, &row_id).await;
-    }
-}
-
-/// 父会话归档联动：取消全部排队任务、停掉并归档所有子会话、清理 worktree 目录（保留未合并分支并自动提交快照）。
-async fn cascade_archive_parent(coord: &Arc<TeamCoordinator>, parent: &Session) {
-    {
-        let mut state = coord.state.lock().await;
-        state.queued_tasks.retain(|t| t.parent_id != parent.id);
-        state
-            .running_children
-            .retain(|_, c| c.parent_id != parent.id);
-        state
-            .pending_escalations
-            .retain(|_, e| e.parent_id != parent.id);
-    }
-    let Ok(all) = coord.sessions.list_sessions(false, None).await else {
-        return;
-    };
-    let repo_root = match parent.cwd.as_deref() {
-        Some(dir) => coord
-            .git
-            .repo_root(&PathBuf::from(dir))
-            .await
-            .ok()
-            .flatten(),
-        None => None,
-    };
-    for child in all
-        .into_iter()
-        .filter(|s| s.parent_id.as_deref() == Some(parent.id.as_str()))
-    {
-        let _ = coord.sessions.stop_and_archive_session(&child.id).await;
-        if let (Some(root), Some(branch)) = (&repo_root, child.worktree_branch.as_deref()) {
-            let wt_dir = worktree_dir_for(&coord.data_dir, &child.id);
-            if let Err(err) = coord
-                .git
-                .remove_worktree(root, &wt_dir, branch, false)
-                .await
-            {
-                warn!(child_id = %child.id, "级联归档清理 worktree 失败: {err}");
-            }
-        }
     }
 }
 

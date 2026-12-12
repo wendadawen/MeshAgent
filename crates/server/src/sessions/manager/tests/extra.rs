@@ -1,6 +1,7 @@
 //! 会话管理器单元测试（续）：审批中断、上下文压缩、归档休眠与清空上下文。
 
 use super::*;
+use crate::workspace::LocalGitOps;
 
 pub(super) fn mock_params(
     cwd: Option<String>,
@@ -208,7 +209,7 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<()
     assert!(manager.driver_of(&idle_s.id).await.is_some());
 
     manager
-        .archive_session(&idle_s.id, true)
+        .archive_session(&idle_s.id, true, &LocalGitOps::new())
         .await
         .map_err(|err| err.to_string())?;
     assert!(manager.driver_of(&idle_s.id).await.is_none());
@@ -487,7 +488,7 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
 
     // 归档自动取消置顶，且归档会话禁止置顶
     let archived = manager
-        .archive_session(&session.id, true)
+        .archive_session(&session.id, true, &LocalGitOps::new())
         .await
         .map_err(|err| err.to_string())?;
     assert!(archived.archived);
@@ -496,7 +497,7 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
 
     // 恢复归档后可再次置顶并取消置顶
     let restored = manager
-        .archive_session(&session.id, false)
+        .archive_session(&session.id, false, &LocalGitOps::new())
         .await
         .map_err(|err| err.to_string())?;
     assert!(!restored.archived);
