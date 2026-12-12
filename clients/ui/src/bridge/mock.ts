@@ -10,6 +10,7 @@ import type {
   Session,
 } from "../protocol";
 import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
+import { createMockCollab, resolveMockScenario, type MockScenario } from "./mockCollab";
 import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
 import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
 import { createMockWorkspaceHandler } from "./mockWorkspace";
@@ -20,7 +21,7 @@ interface Run {
   resolve: ((answer: string | null) => void) | null;
 }
 
-export function createMockBridge(): ClientBridge {
+export function createMockBridge(options?: { scenario?: MockScenario }): ClientBridge {
   const listeners = new Set<(event: BridgeEvent) => void>();
   const sessions = initialSessions();
   let externalMcps: import("../protocol").ExternalMcpServer[] = [];
@@ -32,11 +33,12 @@ export function createMockBridge(): ClientBridge {
 
   const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
   const hub = createMockHub(() => emit({ kind: "state_changed", hubId: HUB, connection: state() }));
-  const push = (sid: string | null, event: Event) => {
+  const push = (sid: string | null, event: Event): number => {
     seq += 1;
     const envelope = { seq, ts: Date.now(), session_id: sid, event };
     history.push(envelope);
     emit({ kind: "envelope", hubId: HUB, envelope });
+    return seq;
   };
   const pushEphemeral = (sid: string | null, event: Event) => {
     const envelope = { seq: 0, ts: Date.now(), session_id: sid, event };
@@ -71,6 +73,10 @@ export function createMockBridge(): ClientBridge {
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
   for (const { sessionId, event } of seedEvents()) push(sessionId, event);
+  const collab = createMockCollab(
+    { sessions, history, find, push, patch, stop },
+    resolveMockScenario(options?.scenario),
+  );
 
   async function stream(
     sid: string,
@@ -190,7 +196,7 @@ export function createMockBridge(): ClientBridge {
         cache_creation_tokens: 0,
       },
     });
-    patch(sid, { status: "idle", context_used: used, unread: !run.stopped });
+    patch(sid, { status: "idle", context_used: used, unread: !run.stopped && !s?.parent_id });
     const next = queues.get(sid)?.shift();
     if (next) {
       push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
@@ -229,11 +235,12 @@ export function createMockBridge(): ClientBridge {
     return { type: "message_accepted", queued: true, queue_id: item.id };
   }
 
-  function stop(sid: string) {
+  function stop(sid: string): boolean {
     const run = runs.get(sid);
-    if (!run) return;
+    if (!run) return false;
     run.stopped = true;
     run.resolve?.(null);
+    return true;
   }
 
   function answer(command: Command): Reply {
@@ -244,7 +251,7 @@ export function createMockBridge(): ClientBridge {
         return { type: "sessions", sessions: sessions.map((s) => ({ ...s })) };
       case "get_session": {
         const s = find(command.session_id);
-        if (!s) return { type: "ok" };
+        if (!s) throw mockError("not_found");
         const before = command.before_seq;
         const limit = command.limit ?? 300;
         const matched = history.filter(
@@ -260,6 +267,7 @@ export function createMockBridge(): ClientBridge {
           queue: [...(queues.get(s.id) ?? [])],
           pending_approvals: [],
           pending_questions: [],
+          collab: before === null && !s.parent_id ? collab.listChildren(s.id) : [],
         };
       }
       case "create_session": {
@@ -346,9 +354,6 @@ export function createMockBridge(): ClientBridge {
         push(command.session_id, { type: "queue_updated", queue: [...list] });
         return { type: "ok" };
       }
-      case "interrupt_session":
-        stop(command.session_id);
-        return { type: "ok" };
       case "respond_approval":
       case "respond_question": {
         const isAppr = command.type === "respond_approval";
@@ -396,13 +401,6 @@ export function createMockBridge(): ClientBridge {
       case "rename_session":
         patch(command.session_id, { title: command.title });
         return { type: "ok" };
-      case "archive_session":
-        if (command.archived) stop(command.session_id);
-        patch(command.session_id, {
-          archived: command.archived,
-          ...(command.archived ? { pinned_at: null, unread: false } : {}),
-        });
-        return { type: "ok" };
       case "pin_session": {
         const s = find(command.session_id);
         if (s && !s.archived && !s.parent_id) {
@@ -413,11 +411,12 @@ export function createMockBridge(): ClientBridge {
       }
       case "mark_session_read": {
         const s = find(command.session_id);
-        if (s && s.unread) {
+        if (!s) throw mockError("not_found");
+        if (s.unread) {
           s.unread = false;
           push(command.session_id, { type: "session_updated", session: { ...s } });
         }
-        return { type: "ok" };
+        return { type: "session", ...s };
       }
       case "compact_session": {
         const sid = command.session_id;
@@ -507,10 +506,8 @@ export function createMockBridge(): ClientBridge {
         push(null, { type: "hub_invalidated", scope: "mcps" });
         return { type: "external_mcps", servers: externalMcps };
       }
-      default: {
-        const ws = workspaceAnswer(command);
-        return ws ?? { type: "ok" };
-      }
+      default:
+        return collab.answer(command) ?? workspaceAnswer(command) ?? { type: "ok" };
     }
   }
 
