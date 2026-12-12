@@ -9,7 +9,8 @@ use tokio::sync::Notify;
 use tracing::{debug, warn};
 
 use crate::team::TeamCoordinator;
-use crate::team::scheduler::{ChildTaskKind, PendingEscalation, RunningChild, drain_row_queue};
+use crate::team::scheduler::drain_row_queue;
+use crate::team::state::{PendingEscalation, RunningChild};
 
 /// 订阅全局事件流：轻量内存状态原地更新，重 I/O 处理异步派发防 `broadcast::Lagged` 丢核心事件。
 pub(super) async fn run_event_loop(coord: Arc<TeamCoordinator>, shutdown: Arc<Notify>) {
@@ -33,6 +34,11 @@ pub(super) async fn run_event_loop(coord: Arc<TeamCoordinator>, shutdown: Arc<No
     }
 }
 
+enum FinishedTurnAction {
+    Parent(RunningChild),
+    DrainDirect(Vec<(String, String)>),
+}
+
 async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
     let Some(sid) = env.session_id.clone() else {
         return;
@@ -42,41 +48,86 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
         | Event::ThinkingDelta { .. }
         | Event::ToolStarted { .. }
         | Event::ToolFinished { .. } => {
-            if let Some(entry) = coord.state.lock().await.running_children.get_mut(&sid) {
+            if let Some(entry) = coord.state.lock().await.running_children.get_mut(&sid)
+                && entry.started
+            {
                 entry.last_output_at = Instant::now();
             }
         }
-        Event::TurnStarted { .. } => {
-            let c = Arc::clone(coord);
-            tokio::spawn(async move {
-                on_turn_started(&c, &sid).await;
-            });
+        Event::TurnStarted { turn_id, .. } => {
+            let mut state = coord.state.lock().await;
+            if let Some(entry) = state.running_children.get_mut(&sid)
+                && entry.turn_id == turn_id
+            {
+                entry.started = true;
+                entry.last_output_at = Instant::now();
+            } else {
+                // 不匹配的轮次绝不绑定也不消耗父预留，按非父派发轮次独立记录。
+                state.direct_turns.insert(sid, turn_id);
+            }
         }
         Event::TurnFinished {
+            turn_id,
             ok,
             interrupted,
             error,
             ..
         } => {
-            let c = Arc::clone(coord);
-            let detail = error.map(|e| e.detail);
-            tokio::spawn(async move {
-                on_child_turn_finished(&c, &sid, ok, interrupted, detail).await;
-            });
+            let action = {
+                let mut state = coord.state.lock().await;
+                let matches_parent = state
+                    .running_children
+                    .get(&sid)
+                    .is_some_and(|e| e.turn_id == turn_id);
+                if matches_parent {
+                    state
+                        .running_children
+                        .remove(&sid)
+                        .map(FinishedTurnAction::Parent)
+                } else {
+                    let has_parent_reservation = state.running_children.contains_key(&sid);
+                    if !has_parent_reservation
+                        || state
+                            .direct_turns
+                            .get(&sid)
+                            .is_some_and(|tid| tid == &turn_id)
+                    {
+                        state.direct_turns.remove(&sid);
+                    }
+                    if has_parent_reservation {
+                        None
+                    } else {
+                        let rows = state.queued_followup_rows(&sid);
+                        (!rows.is_empty()).then_some(FinishedTurnAction::DrainDirect(rows))
+                    }
+                }
+            };
+            match action {
+                Some(FinishedTurnAction::Parent(entry)) => {
+                    let c = Arc::clone(coord);
+                    let detail = error.map(|e| e.detail);
+                    tokio::spawn(async move {
+                        on_child_turn_finished(&c, &sid, entry, ok, interrupted, detail).await;
+                    });
+                }
+                Some(FinishedTurnAction::DrainDirect(rows)) => {
+                    let c = Arc::clone(coord);
+                    tokio::spawn(async move {
+                        for (parent_id, row_id) in rows {
+                            drain_row_queue(&c, &parent_id, &row_id).await;
+                        }
+                    });
+                }
+                None => {}
+            }
         }
         Event::ApprovalRequested { request } if request.awaiting_parent => {
-            let c = Arc::clone(coord);
             let summary = format!("工具 `{}` 请求审批：{}", request.tool_name, request.summary);
-            tokio::spawn(async move {
-                on_child_request(&c, &sid, request.id, "approval", summary).await;
-            });
+            dispatch_child_request(coord, sid, request.id, "approval", summary).await;
         }
         Event::QuestionRequested { request } if request.awaiting_parent => {
-            let c = Arc::clone(coord);
             let summary = format!("子会话发起提问：{}", request.prompt);
-            tokio::spawn(async move {
-                on_child_request(&c, &sid, request.id, "question", summary).await;
-            });
+            dispatch_child_request(coord, sid, request.id, "question", summary).await;
         }
         Event::ApprovalResolved { approval_id, .. } => {
             let mut state = coord.state.lock().await;
@@ -110,32 +161,31 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
     }
 }
 
-/// 若用户在前端直接向空闲子会话发消息，补登记到 `running_children` 保证槽位与看门狗视图闭合。
-async fn on_turn_started(coord: &Arc<TeamCoordinator>, sid: &str) {
-    if coord.state.lock().await.running_children.contains_key(sid) {
-        return;
-    }
-    let Ok(session) = coord.sessions.get_session(sid).await else {
-        return;
-    };
-    if session.archived || session.status != SessionStatus::Running {
-        return;
-    }
-    let (Some(parent_id), Some(row_id)) = (session.parent_id, session.roster_row_id) else {
-        return;
-    };
-    coord
+async fn dispatch_child_request(
+    coord: &Arc<TeamCoordinator>,
+    sid: String,
+    req_id: String,
+    kind: &'static str,
+    summary: String,
+) {
+    let is_parent_turn = coord
         .state
         .lock()
         .await
         .running_children
-        .entry(sid.to_owned())
-        .or_insert(RunningChild {
-            parent_id,
-            row_id,
-            last_output_at: Instant::now(),
-            last_wake_at: None,
+        .get(&sid)
+        .is_some_and(|e| e.started);
+    let c = Arc::clone(coord);
+    if is_parent_turn {
+        tokio::spawn(async move {
+            on_child_request(&c, &sid, req_id, kind, summary).await;
         });
+    } else {
+        // 用户直聊子会话触发的审批/提问不唤醒父会话，直接上报给人处理。
+        tokio::spawn(async move {
+            let _ = c.sessions.escalate_request(&sid, &req_id).await;
+        });
+    }
 }
 
 async fn on_session_updated(coord: &Arc<TeamCoordinator>, session: Session) {
@@ -150,6 +200,7 @@ async fn on_session_updated(coord: &Arc<TeamCoordinator>, session: Session) {
             state
                 .pending_escalations
                 .retain(|_, e| e.parent_id != session.id);
+            state.direct_turns.remove(&session.id);
             return;
         }
         if session.status == SessionStatus::Error {
@@ -186,10 +237,8 @@ async fn on_child_archived(coord: &Arc<TeamCoordinator>, child: &Session) {
         state
             .pending_escalations
             .retain(|_, e| e.child_id != child.id);
-        state.queued_tasks.retain(|t| match &t.kind {
-            ChildTaskKind::FollowUp { child_id, .. } => child_id != &child.id,
-            ChildTaskKind::Spawn { .. } => true,
-        });
+        state.drop_followups_for_child(&child.id);
+        state.direct_turns.remove(&child.id);
         state.running_children.remove(&child.id)
     };
     if let Some(entry) = removed {
@@ -200,14 +249,11 @@ async fn on_child_archived(coord: &Arc<TeamCoordinator>, child: &Session) {
 async fn on_child_turn_finished(
     coord: &Arc<TeamCoordinator>,
     child_id: &str,
+    entry: RunningChild,
     ok: bool,
     interrupted: bool,
     error_detail: Option<String>,
 ) {
-    let removed = coord.state.lock().await.running_children.remove(child_id);
-    let Some(entry) = removed else {
-        return;
-    };
     drain_row_queue(coord, &entry.parent_id, &entry.row_id).await;
 
     let Ok(child) = coord.sessions.get_session(child_id).await else {
@@ -359,22 +405,36 @@ async fn escalate_all_for_parent(coord: &Arc<TeamCoordinator>, parent_id: &str) 
 
 /// 事件流滞后后的补偿对账：清理已空闲/已归档但因丢事件滞留在 `running_children` 中的条目并出队。
 async fn reconcile_after_lag(coord: &Arc<TeamCoordinator>) {
-    let tracked: Vec<(String, String, String)> = {
+    let tracked: Vec<(String, String, String, String)> = {
         let state = coord.state.lock().await;
         state
             .running_children
             .iter()
-            .map(|(cid, e)| (cid.clone(), e.parent_id.clone(), e.row_id.clone()))
+            .filter(|(_, e)| e.started)
+            .map(|(cid, e)| {
+                (
+                    cid.clone(),
+                    e.parent_id.clone(),
+                    e.row_id.clone(),
+                    e.turn_id.clone(),
+                )
+            })
             .collect()
     };
     let mut rows_to_drain: HashSet<(String, String)> = HashSet::new();
-    for (child_id, parent_id, row_id) in tracked {
+    for (child_id, parent_id, row_id, turn_id) in tracked {
         match coord.sessions.get_session(&child_id).await {
             Ok(s)
                 if s.archived || matches!(s.status, SessionStatus::Idle | SessionStatus::Error) =>
             {
-                coord.state.lock().await.running_children.remove(&child_id);
-                rows_to_drain.insert((parent_id, row_id));
+                if coord
+                    .state
+                    .lock()
+                    .await
+                    .release_reservation(&child_id, &turn_id)
+                {
+                    rows_to_drain.insert((parent_id, row_id));
+                }
             }
             Ok(s) if matches!(s.status, SessionStatus::WaitingApproval) => {
                 // 广播溢出可能漏掉子会话待审批/提问事件：补扫未登记升级定时器的请求并直接上报给人防死锁。
@@ -405,8 +465,31 @@ async fn reconcile_after_lag(coord: &Arc<TeamCoordinator>) {
             }
             Ok(_) => {}
             Err(_) => {
-                coord.state.lock().await.running_children.remove(&child_id);
-                rows_to_drain.insert((parent_id, row_id));
+                if coord
+                    .state
+                    .lock()
+                    .await
+                    .release_reservation(&child_id, &turn_id)
+                {
+                    rows_to_drain.insert((parent_id, row_id));
+                }
+            }
+        }
+    }
+    let direct_ids: Vec<String> = {
+        let state = coord.state.lock().await;
+        state.direct_turns.keys().cloned().collect()
+    };
+    for sid in direct_ids {
+        let finished = match coord.sessions.get_session(&sid).await {
+            Ok(s) => s.archived || matches!(s.status, SessionStatus::Idle | SessionStatus::Error),
+            Err(_) => true,
+        };
+        if finished {
+            let mut state = coord.state.lock().await;
+            state.direct_turns.remove(&sid);
+            for key in state.queued_followup_rows(&sid) {
+                rows_to_drain.insert(key);
             }
         }
     }
@@ -437,6 +520,7 @@ pub(super) async fn check_silent_children(coord: &Arc<TeamCoordinator>) {
         state
             .running_children
             .iter()
+            .filter(|(cid, c)| c.started || !state.direct_turns.contains_key(*cid))
             .map(|(cid, c)| {
                 (
                     cid.clone(),
