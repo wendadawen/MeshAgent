@@ -1,18 +1,17 @@
-// 工作区「网页」视图：宿主机真实 Chrome 实况（单层顶栏 1 对 1 绑定真实页面，内嵌极简地址栏）。
+// 工作区「网页」视图：观察与接管当前会话已打开页面，不提供通用浏览器任意地址导航。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
+import { Popover } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import { capabilities, openExternalUrl } from "../../state/connection";
-import { directDownloadUrl } from "../../state/linkRouter";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session } from "../../state/types";
-import { clearWebOpenRequest, syncWebTabs } from "../../state/ui";
+import { selectTab, syncWebTabs } from "../../state/ui";
 import {
   attachCdp,
-  createCdpTab,
   detachCdp,
   ensureWebBrowser,
   extractCdpText,
@@ -21,166 +20,214 @@ import {
   onWorkspaceEvent,
   resizeCdp,
 } from "../../state/workspace";
-import { WebStage } from "./WebStage";
-import { WebAddressForm } from "./WebAddressForm";
+import { useDismiss } from "../hooks";
 import { WebDownloadsButton } from "./WebDownloadsButton";
 import { WebKeyboardBar } from "./WebKeyboardBar";
 import { WebPreviewNotice, type WebDownloadNotice } from "./WebPreviewNotice";
+import { WebStage } from "./WebStage";
 import { WebTextReader } from "./WebTextReader";
 import {
+  clearTimerList,
   computeWebViewport,
   dataUrlForFrame,
+  emptyAttachMeta,
+  formatWebDisplayUrl,
   isBlankBrowserUrl,
+  matchesWebTabEvent,
+  observeElementResize,
+  scheduleScopedTimer,
   viewportKey,
+  webStatusCopy,
+  type WebAttachMeta,
+  type WebScopeGuard,
   type WebViewportMode,
 } from "./webViewport";
 import styles from "./WebTab.module.css";
 
+const CLOSED_READER = { open: false, loading: false, text: "" };
+const IDLE_BOOT = { loading: false, error: null as string | null };
+const EMPTY_FRAME = { src: null as string | null, width: 1280, height: 800 };
+
+function isHubOnline(hubId: string | null): boolean {
+  if (!hubId) return false;
+  const s = useMesh.getState();
+  return s.hubId === hubId && s.connection.state === "connected";
+}
+
 export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   const { session } = props;
-  const storeTab = useMesh((s) => {
-    const p = s.panels[session.id];
-    if (!p) return undefined;
-    return p.tabs.find((t) => t.id === p.tab) ?? p.tabs[0];
-  });
+  const hubId = useMesh((s) => s.hubId);
+  const connected = useMesh((s) => s.connection.state === "connected");
+  const panelTabs = useMesh((s) => s.panels[session.id]?.tabs);
+  const panelActiveTabId = useMesh((s) => s.panels[session.id]?.tab);
+
+  const webTabs = useMemo(() => (panelTabs ?? []).filter((t) => Boolean(t.cdpTarget)), [panelTabs]);
+  const storeTab = useMemo(
+    () => panelTabs?.find((t) => t.id === panelActiveTabId) ?? panelTabs?.[0],
+    [panelTabs, panelActiveTabId],
+  );
   const activeTab = props.tab ?? storeTab;
   const target = activeTab?.cdpTarget ?? null;
   const port = activeTab?.cdpPort ?? null;
+  const rootOwnerId = session.parent_id ?? session.id;
   const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
 
-  const [booting, setBooting] = useState(false);
-  const [bootError, setBootError] = useState<string | null>(null);
-  const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [boot, setBoot] = useState(IDLE_BOOT);
+  const [frame, setFrame] = useState(EMPTY_FRAME);
   const [downloadNotice, setDownloadNotice] = useState<WebDownloadNotice | null>(null);
-  const [frameSize, setFrameSize] = useState({ width: 1280, height: 800 });
-  const [urlInput, setUrlInput] = useState("");
+  const [currentUrl, setCurrentUrl] = useState("");
   const [viewportMode, setViewportMode] = useState<WebViewportMode>("fit");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
-  const [readerOpen, setReaderOpen] = useState(false);
-  const [readerLoading, setReaderLoading] = useState(false);
-  const [readerText, setReaderText] = useState("");
+  const [reader, setReader] = useState(CLOSED_READER);
+  const [pageMenuOpen, setPageMenuOpen] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const pageMenuAnchorRef = useRef<HTMLDivElement | null>(null);
   const attachedTabRef = useRef<string | null>(null);
-  const pendingTabRef = useRef<string | null>(null);
-  const waitingFrameRef = useRef<string | null>(null);
-  const attachedTargetIdRef = useRef<string | null>(null);
-  const attachSeqRef = useRef(0);
-  const bootingRef = useRef(false);
-  const mountedRef = useRef(true);
-  const portRef = useRef<number | null>(port);
-  const targetRef = useRef<CdpTargetInfo | null>(target);
-  const pendingUrlRef = useRef<string | null>(null);
-  const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
-  const viewportModeRef = useRef<WebViewportMode>("fit");
-  const lastViewportKeyRef = useRef("");
-  const resizingTabRef = useRef<string | null>(null);
-  const urlEditingRef = useRef(false);
-  const lastSyncedUrlRef = useRef("");
-  const readerSeqRef = useRef(0);
-  const timersRef = useRef<number[]>([]);
-  const webOpenRequest = useMesh((s) => s.webOpenRequest);
+  const metaRef = useRef<WebAttachMeta>(emptyAttachMeta());
+  const lifeRef = useRef({
+    scopeSeq: 0,
+    attachSeq: 0,
+    readerSeq: 0,
+    booting: false,
+    mounted: true,
+    timers: [] as number[],
+  });
+  const liveRef = useRef({ hubId, connected, sessionId: session.id, port, target, viewportMode });
+  liveRef.current = { hubId, connected, sessionId: session.id, port, target, viewportMode };
 
-  portRef.current = port;
-  targetRef.current = target;
-  viewportModeRef.current = viewportMode;
+  const closePageMenu = useCallback(() => setPageMenuOpen(false), []);
+  useDismiss(pageMenuAnchorRef, pageMenuOpen, closePageMenu);
 
-  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
-    const id = window.setTimeout(() => {
-      timersRef.current = timersRef.current.filter((t) => t !== id);
-      if (mountedRef.current) fn();
-    }, ms);
-    timersRef.current.push(id);
+  const captureScope = useCallback((): WebScopeGuard | null => {
+    const { hubId: curHub, connected: isConn, sessionId } = liveRef.current;
+    if (!curHub || !isConn) return null;
+    const seq = lifeRef.current.scopeSeq;
+    return {
+      hubId: curHub,
+      sessionId,
+      isCurrent: () =>
+        lifeRef.current.mounted &&
+        lifeRef.current.scopeSeq === seq &&
+        liveRef.current.connected &&
+        liveRef.current.hubId === curHub &&
+        liveRef.current.sessionId === sessionId,
+    };
   }, []);
-
-  const refreshTargets = useCallback(async () => {
-    const livePort = portRef.current;
-    if (!livePort) return;
-    try {
-      const next = await listCdpTargets(livePort, session.id);
-      if (mountedRef.current) syncWebTabs(session.id, livePort, next);
-    } catch {
-      // 浏览器恢复后端口可能已变化，重新发现会话所属网页。
-      const info = await ensureWebBrowser(session.id).catch(() => null);
-      if (info && mountedRef.current) {
-        portRef.current = info.port;
-        syncWebTabs(session.id, info.port, info.targets);
-      }
-    }
-  }, [session.id]);
 
   const detachCurrent = useCallback(async () => {
-    attachSeqRef.current += 1;
+    lifeRef.current.attachSeq += 1;
+    clearTimerList(lifeRef.current.timers);
     const readyId = attachedTabRef.current;
-    const inflightId = pendingTabRef.current;
+    const inflightId = metaRef.current.pendingTabId;
+    const ownerHubId = metaRef.current.hubId;
     attachedTabRef.current = null;
-    pendingTabRef.current = null;
-    attachedTargetIdRef.current = null;
-    waitingFrameRef.current = null;
-    if (mountedRef.current) {
-      setFrameSrc(null);
+    metaRef.current = emptyAttachMeta();
+    if (lifeRef.current.mounted) {
+      setFrame((f) => (f.src ? { ...f, src: null } : f));
       setDownloadNotice(null);
     }
+    if (!isHubOnline(ownerHubId)) return;
     if (readyId) await detachCdp(readyId).catch(() => undefined);
-    if (inflightId && inflightId !== readyId) {
-      await detachCdp(inflightId).catch(() => undefined);
-    }
+    if (inflightId && inflightId !== readyId) await detachCdp(inflightId).catch(() => undefined);
   }, []);
 
-  const measureViewport = useCallback(
-    () =>
-      computeWebViewport(
-        stageRef.current,
-        viewportModeRef.current,
-        capabilities().hasHardwareKeyboard,
-      ),
-    [],
-  );
+  const resetScope = useCallback(() => {
+    lifeRef.current.scopeSeq += 1;
+    lifeRef.current.readerSeq += 1;
+    lifeRef.current.booting = false;
+    void detachCurrent();
+    if (!lifeRef.current.mounted) return;
+    setBoot(IDLE_BOOT);
+    setFrame(EMPTY_FRAME);
+    setDownloadNotice(null);
+    setCurrentUrl("");
+    setReader(CLOSED_READER);
+    setTextInput("");
+    setShowKeyboard(false);
+    setPageMenuOpen(false);
+  }, [detachCurrent]);
+
+  const refreshTargets = useCallback(async () => {
+    const scope = captureScope();
+    const livePort = liveRef.current.port;
+    if (!scope || !livePort) return;
+    try {
+      const next = await listCdpTargets(livePort, scope.sessionId);
+      if (scope.isCurrent()) syncWebTabs(scope.sessionId, livePort, next);
+    } catch {
+      if (!scope.isCurrent()) return;
+      const info = await ensureWebBrowser(scope.sessionId).catch(() => null);
+      if (info && scope.isCurrent()) {
+        liveRef.current.port = info.port;
+        syncWebTabs(scope.sessionId, info.port, info.targets);
+      }
+    }
+  }, [captureScope]);
 
   const syncViewport = useCallback(async () => {
+    const scope = captureScope();
     const id = attachedTabRef.current;
-    if (!id || resizingTabRef.current === id) return;
-    resizingTabRef.current = id;
+    if (!scope || !id || metaRef.current.resizingTab === id) return;
+    metaRef.current.resizingTab = id;
     try {
-      // 串行同步，等待上一条命令确认后再次测量，确保连接或调整期间的最新尺寸不会丢失。
-      while (attachedTabRef.current === id) {
-        const vp = measureViewport();
+      while (attachedTabRef.current === id && scope.isCurrent()) {
+        const vp = computeWebViewport(
+          stageRef.current,
+          liveRef.current.viewportMode,
+          capabilities().hasHardwareKeyboard,
+        );
         const key = viewportKey(vp);
-        if (key === lastViewportKeyRef.current) return;
+        if (key === metaRef.current.lastViewportKey) return;
         await resizeCdp(id, vp.width, vp.height, vp.dpr, vp.mobile);
-        if (attachedTabRef.current === id) lastViewportKeyRef.current = key;
+        if (attachedTabRef.current === id && scope.isCurrent()) {
+          metaRef.current.lastViewportKey = key;
+        }
       }
     } catch {
       // 保留上次确认的视口，下次尺寸同步时可以重试。
     } finally {
-      if (resizingTabRef.current === id) resizingTabRef.current = null;
+      if (metaRef.current.resizingTab === id) metaRef.current.resizingTab = null;
     }
-  }, [measureViewport]);
+  }, [captureScope]);
 
   const connectTarget = useCallback(
     async (nextTarget: CdpTargetInfo): Promise<string | null> => {
-      const seq = attachSeqRef.current + 1;
+      const scope = captureScope();
+      if (!scope) return null;
+      const seq = lifeRef.current.attachSeq + 1;
       await detachCurrent();
       if (
-        !mountedRef.current ||
-        attachSeqRef.current !== seq ||
-        targetRef.current?.id !== nextTarget.id
-      )
+        !scope.isCurrent() ||
+        lifeRef.current.attachSeq !== seq ||
+        liveRef.current.target?.id !== nextTarget.id
+      ) {
         return null;
-      const tabId = `cdp-${session.id}-${Date.now().toString(36)}-${seq}`;
-      pendingTabRef.current = tabId;
-      waitingFrameRef.current = tabId;
-      attachedTargetIdRef.current = nextTarget.id;
-      lastSyncedUrlRef.current = nextTarget.url;
-      setReaderOpen(false);
-      setBootError(null);
-      setUrlInput(isBlankBrowserUrl(nextTarget.url) ? "" : nextTarget.url);
+      }
+      const tabId = `cdp-${scope.sessionId}-${Date.now().toString(36)}-${seq}`;
+      metaRef.current = {
+        ...emptyAttachMeta(),
+        pendingTabId: tabId,
+        hubId: scope.hubId,
+        targetId: nextTarget.id,
+        waitingFrame: tabId,
+        lastSyncedUrl: nextTarget.url,
+      };
+      lifeRef.current.readerSeq += 1;
+      setReader(CLOSED_READER);
+      setBoot((b) => (b.error ? { ...b, error: null } : b));
+      setDownloadNotice(null);
+      setCurrentUrl(isBlankBrowserUrl(nextTarget.url) ? "" : nextTarget.url);
       try {
-        const vp = measureViewport();
-        setFrameSize({ width: vp.width, height: vp.height });
+        const vp = computeWebViewport(
+          stageRef.current,
+          liveRef.current.viewportMode,
+          capabilities().hasHardwareKeyboard,
+        );
+        setFrame({ src: null, width: vp.width, height: vp.height });
         await attachCdp(
-          session.id,
+          scope.sessionId,
           tabId,
           nextTarget.ws_url,
           vp.width,
@@ -188,319 +235,231 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           vp.dpr,
           vp.mobile,
         );
-        if (!mountedRef.current || attachSeqRef.current !== seq) {
-          if (pendingTabRef.current === tabId) pendingTabRef.current = null;
-          void detachCdp(tabId).catch(() => undefined);
+        if (!scope.isCurrent() || lifeRef.current.attachSeq !== seq) {
+          if (metaRef.current.pendingTabId === tabId) metaRef.current.pendingTabId = null;
+          if (isHubOnline(scope.hubId)) void detachCdp(tabId).catch(() => undefined);
           return null;
         }
-        pendingTabRef.current = null;
-        lastViewportKeyRef.current = viewportKey(vp);
+        metaRef.current.pendingTabId = null;
+        metaRef.current.lastViewportKey = viewportKey(vp);
         attachedTabRef.current = tabId;
-        scheduleTimer(() => {
-          if (waitingFrameRef.current === tabId && attachedTabRef.current === tabId) {
-            void detachCurrent();
-            setBootError("当前网页暂未返回画面，请重试连接");
-          }
-        }, 12000);
-        // ResizeObserver 可能在连接尚未完成时已经通知过最终尺寸，连接成功必须补一次同步。
+        scheduleScopedTimer(
+          lifeRef.current.timers,
+          scope,
+          () => {
+            if (metaRef.current.waitingFrame === tabId && attachedTabRef.current === tabId) {
+              void detachCurrent();
+              setBoot({ loading: false, error: "当前网页暂未返回画面，请重试连接" });
+            }
+          },
+          12000,
+        );
         void syncViewport();
-        const queuedNav = pendingNavRef.current;
-        if (queuedNav && queuedNav.targetId === nextTarget.id) {
-          pendingNavRef.current = null;
-          setUrlInput(queuedNav.url);
-          await navigateCdp(tabId, { kind: "goto", url: queuedNav.url });
-          scheduleTimer(() => void refreshTargets(), 900);
-        }
         return tabId;
       } catch (err) {
-        if (pendingTabRef.current === tabId) pendingTabRef.current = null;
+        if (metaRef.current.pendingTabId === tabId) metaRef.current.pendingTabId = null;
         if (attachedTabRef.current === tabId) attachedTabRef.current = null;
-        if (mountedRef.current && attachSeqRef.current === seq) {
-          // 保留当前目标标记，避免清单刷新时对同一失败页面无限重连。
-          setBootError(errorLine(err));
+        if (scope.isCurrent() && lifeRef.current.attachSeq === seq) {
+          setBoot({ loading: false, error: errorLine(err) });
           if (toError(err).code === "browser_connection") void refreshTargets();
         }
         return null;
       }
     },
-    [detachCurrent, measureViewport, refreshTargets, scheduleTimer, session.id, syncViewport],
-  );
-
-  const queueNavigation = useCallback(
-    async (targetId: string, url: string) => {
-      const id = attachedTargetIdRef.current === targetId ? attachedTabRef.current : null;
-      if (id) {
-        setDownloadNotice(null);
-        setBootError(null);
-        setUrlInput(url);
-        await navigateCdp(id, { kind: "goto", url });
-        scheduleTimer(() => void refreshTargets(), 900);
-      } else {
-        pendingNavRef.current = { targetId, url };
-      }
-    },
-    [refreshTargets, scheduleTimer],
-  );
-
-  const openUrlInBrowser = useCallback(
-    async (livePort: number, url: string) => {
-      try {
-        const curTarget = targetRef.current;
-        const download = directDownloadUrl(url, lastSyncedUrlRef.current);
-        if (download) {
-          openExternalUrl(download);
-          return;
-        }
-        if (curTarget && isBlankBrowserUrl(curTarget.url)) {
-          await queueNavigation(curTarget.id, url);
-          if (!attachedTabRef.current && !pendingTabRef.current) await connectTarget(curTarget);
-          return;
-        }
-        let targetPort = livePort;
-        let created: CdpTargetInfo;
-        try {
-          created = await createCdpTab(targetPort, null, session.id);
-        } catch {
-          // 端口可能因浏览器重启失效，自动回退重新发现并重试。
-          const info = await ensureWebBrowser(session.id);
-          if (!mountedRef.current) return;
-          targetPort = info.port;
-          portRef.current = targetPort;
-          created = await createCdpTab(targetPort, null, session.id);
-        }
-        if (!mountedRef.current) return;
-        const latest = await listCdpTargets(targetPort, session.id).catch(() => [created]);
-        if (!mountedRef.current) return;
-        const merged = latest.some((t) => t.id === created.id) ? latest : [...latest, created];
-        await queueNavigation(created.id, url);
-        syncWebTabs(session.id, targetPort, merged, created.id);
-      } catch (err) {
-        if (mountedRef.current) reportError(err);
-      }
-    },
-    [connectTarget, queueNavigation, session.id],
+    [captureScope, detachCurrent, refreshTargets, syncViewport],
   );
 
   const bootBrowser = useCallback(async () => {
-    const req = useMesh.getState().webOpenRequest;
-    if (req && req.sessionId === session.id) {
-      pendingUrlRef.current = req.url;
-      clearWebOpenRequest(req.tick);
-    }
-    bootingRef.current = true;
-    setBooting(true);
-    setBootError(null);
+    const scope = captureScope();
+    if (!scope) return;
+    const seq = lifeRef.current.scopeSeq;
+    lifeRef.current.booting = true;
+    setBoot({ loading: true, error: null });
     try {
-      const info = await ensureWebBrowser(session.id);
-      if (!mountedRef.current) return;
-      portRef.current = info.port;
-      const pendingUrl = pendingUrlRef.current;
-      if (pendingUrl) {
-        pendingUrlRef.current = null;
-        const blank = info.targets.find((t) => isBlankBrowserUrl(t.url));
-        if (blank) {
-          // 交由 target 监听 effect 单一入口执行 attach + goto，彻底消除重复 attach 竞态。
-          pendingNavRef.current = { targetId: blank.id, url: pendingUrl };
-          syncWebTabs(session.id, info.port, info.targets, blank.id);
-          return;
-        }
-        const created = await createCdpTab(info.port, null, session.id);
-        if (!mountedRef.current) return;
-        const merged = info.targets.some((t) => t.id === created.id)
-          ? info.targets
-          : [...info.targets, created];
-        await queueNavigation(created.id, pendingUrl);
-        syncWebTabs(session.id, info.port, merged, created.id);
-        return;
-      }
-      syncWebTabs(session.id, info.port, info.targets, info.targets[0]?.id ?? null);
+      const info = await ensureWebBrowser(scope.sessionId);
+      if (!scope.isCurrent()) return;
+      liveRef.current.port = info.port;
+      syncWebTabs(scope.sessionId, info.port, info.targets, info.targets[0]?.id ?? null);
     } catch (err) {
-      if (mountedRef.current) setBootError(errorLine(err));
+      if (scope.isCurrent()) setBoot({ loading: false, error: errorLine(err) });
     } finally {
-      bootingRef.current = false;
-      if (mountedRef.current) setBooting(false);
-    }
-  }, [queueNavigation, session.id]);
-
-  // 挂载/卸载生命周期：首次进入未绑定占位标签时拉起并同步 Chrome 标签。
-  useEffect(() => {
-    mountedRef.current = true;
-    if (!targetRef.current) {
-      void bootBrowser();
-    }
-    return () => {
-      mountedRef.current = false;
-      for (const id of timersRef.current) window.clearTimeout(id);
-      timersRef.current = [];
-      void detachCurrent();
-    };
-  }, [bootBrowser, detachCurrent]);
-
-  // 顶栏切换不同网页标签时平滑切换 CDP 推流目标，无需卸载重建。
-  useEffect(() => {
-    if (!target) return;
-    if (attachedTargetIdRef.current === target.id) {
-      if (!urlEditingRef.current && target.url && !isBlankBrowserUrl(target.url)) {
-        setUrlInput(target.url);
+      if (lifeRef.current.scopeSeq === seq) {
+        lifeRef.current.booting = false;
+        if (lifeRef.current.mounted) setBoot((b) => (b.loading ? { ...b, loading: false } : b));
       }
+    }
+  }, [captureScope]);
+
+  // 声明在主生命周期之前，保证 StrictMode 复挂先置 true，卸载时跳过无效 setState。
+  useEffect(() => {
+    lifeRef.current.mounted = true;
+    return () => {
+      lifeRef.current.mounted = false;
+    };
+  }, []);
+
+  // 会话、Hub、连接态或选定页面变化时清理旧画面与连接，再按当前上下文同步或附着。
+  useEffect(() => {
+    if (!hubId || !connected) {
+      resetScope();
       return;
     }
-    void connectTarget(target);
-  }, [connectTarget, target]);
-
-  // 消费来自聊天区点击链接的 webOpenRequest。
-  useEffect(() => {
-    if (!webOpenRequest || webOpenRequest.sessionId !== session.id) return;
-    clearWebOpenRequest(webOpenRequest.tick);
-    const livePort = portRef.current;
-    if (livePort) {
-      void openUrlInBrowser(livePort, webOpenRequest.url);
-    } else {
-      pendingUrlRef.current = webOpenRequest.url;
-      if (!bootingRef.current) void bootBrowser();
-    }
-  }, [webOpenRequest, session.id, openUrlInBrowser, bootBrowser]);
+    if (liveRef.current.target) void connectTarget(liveRef.current.target);
+    else void bootBrowser();
+    return () => resetScope();
+  }, [
+    hubId,
+    connected,
+    session.id,
+    target?.id,
+    target?.ws_url,
+    bootBrowser,
+    connectTarget,
+    resetScope,
+  ]);
 
   useEffect(() => {
-    if (!readerOpen) return;
+    if (connected && target?.url && !isBlankBrowserUrl(target.url)) setCurrentUrl(target.url);
+  }, [connected, target]);
+
+  const setReaderClosed = useCallback(
+    () => setReader((r) => (r.open ? { ...r, open: false } : r)),
+    [],
+  );
+
+  useEffect(() => {
+    if (!reader.open) return;
     return registerBackHandler(() => {
-      setReaderOpen(false);
+      setReaderClosed();
       return true;
     });
-  }, [readerOpen]);
+  }, [reader.open, setReaderClosed]);
 
-  // 订阅实时画面帧，并在页面内跳转链接后自动刷新顶栏真实标题。
+  // 订阅实时画面帧，切会话/切 Hub/断线时立即解绑旧监听并丢弃迟到事件。
   useEffect(() => {
+    if (!hubId || !connected) return;
     return onWorkspaceEvent((env) => {
+      const scope = captureScope();
+      if (!scope || scope.hubId !== hubId) return;
       const event = env.event;
-      if (
-        event.type === "web_targets_changed" &&
-        event.owner_id === (session.parent_id ?? session.id) &&
-        event.active_target_id === targetRef.current?.id &&
-        !attachedTabRef.current &&
-        !pendingTabRef.current &&
-        attachedTargetIdRef.current === event.active_target_id &&
-        targetRef.current
-      ) {
-        // Hub 已原地修复空白标签，跟进一次重新附着。
-        void connectTarget(targetRef.current);
+      if (event.type === "web_targets_changed" && event.owner_id === rootOwnerId) {
+        const curTarget = liveRef.current.target;
+        const canReattach =
+          curTarget &&
+          event.active_target_id === curTarget.id &&
+          !attachedTabRef.current &&
+          !metaRef.current.pendingTabId &&
+          metaRef.current.targetId === event.active_target_id;
+        if (!curTarget && !lifeRef.current.booting) void bootBrowser();
+        else if (canReattach) void connectTarget(curTarget);
         return;
       }
       if (
         event.type !== "web_screencast_frame" &&
         event.type !== "web_download_requested" &&
         event.type !== "web_preview_failed"
-      )
+      ) {
         return;
-      if (event.tab_id !== attachedTabRef.current && event.tab_id !== pendingTabRef.current) return;
-      waitingFrameRef.current = null;
+      }
+      const matched = matchesWebTabEvent(
+        env.session_id,
+        event.tab_id,
+        session.id,
+        rootOwnerId,
+        attachedTabRef.current,
+        metaRef.current.pendingTabId,
+      );
+      if (!matched) return;
+      metaRef.current.waitingFrame = null;
       if (event.type === "web_download_requested") {
-        setBootError(null);
+        setBoot((b) => (b.error ? { ...b, error: null } : b));
         setDownloadNotice(event.download_id ? null : { url: event.url, fileName: event.file_name });
         return;
       }
       if (event.type === "web_preview_failed") {
-        attachSeqRef.current += 1;
+        lifeRef.current.attachSeq += 1;
         attachedTabRef.current = null;
-        pendingTabRef.current = null;
-        setBootError(event.detail);
+        metaRef.current.pendingTabId = null;
+        setBoot({ loading: false, error: event.detail });
         return;
       }
-      setFrameSrc(dataUrlForFrame(event.image_base64));
-      if (event.width > 0 && event.height > 0) {
-        setFrameSize({ width: event.width, height: event.height });
-      }
-      const nextUrl = event.target_url;
-      if (nextUrl && nextUrl !== "about:blank") {
-        if (!urlEditingRef.current) setUrlInput(nextUrl);
-        if (nextUrl !== lastSyncedUrlRef.current) {
-          lastSyncedUrlRef.current = nextUrl;
-          scheduleTimer(() => void refreshTargets(), 500);
+      setFrame((prev) => ({
+        src: dataUrlForFrame(event.image_base64),
+        width: event.width > 0 ? event.width : prev.width,
+        height: event.height > 0 ? event.height : prev.height,
+      }));
+      if (event.target_url && event.target_url !== "about:blank") {
+        setCurrentUrl(event.target_url);
+        if (event.target_url !== metaRef.current.lastSyncedUrl) {
+          metaRef.current.lastSyncedUrl = event.target_url;
+          scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 500);
         }
       }
     });
-  }, [connectTarget, refreshTargets, scheduleTimer, session.id, session.parent_id]);
+  }, [
+    hubId,
+    connected,
+    session.id,
+    rootOwnerId,
+    bootBrowser,
+    captureScope,
+    connectTarget,
+    refreshTargets,
+  ]);
 
-  // 视口自适应同步。
   useEffect(() => {
+    if (!hubId || !connected || !target?.id) return;
     void syncViewport();
-    const el = stageRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let timer = 0;
-    const ro = new ResizeObserver(() => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => void syncViewport(), 220);
-    });
-    ro.observe(el);
-    return () => {
-      window.clearTimeout(timer);
-      ro.disconnect();
-    };
-  }, [viewportMode, target?.id, syncViewport]);
+    return observeElementResize(stageRef.current, () => void syncViewport());
+  }, [hubId, connected, viewportMode, target?.id, syncViewport]);
 
-  const goToUrl = async () => {
-    const raw = urlInput.trim();
-    if (!raw) return;
-    const download = directDownloadUrl(raw, lastSyncedUrlRef.current);
-    if (download) {
-      openExternalUrl(download);
-      setUrlInput(isBlankBrowserUrl(lastSyncedUrlRef.current) ? "" : lastSyncedUrlRef.current);
-      return;
-    }
+  const reloadCurrentPage = async () => {
+    const scope = captureScope();
+    if (!scope) return;
+    if (!target) return bootBrowser();
     try {
-      if (target) {
-        await queueNavigation(target.id, raw);
-        if (!attachedTabRef.current && !pendingTabRef.current) await connectTarget(target);
-      } else {
-        pendingUrlRef.current = raw;
-        await bootBrowser();
+      const id = attachedTabRef.current ?? (await connectTarget(target));
+      if (!id || !scope.isCurrent() || attachedTabRef.current !== id) return;
+      setDownloadNotice(null);
+      await navigateCdp(id, { kind: "reload" });
+      if (scope.isCurrent()) {
+        scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 600);
       }
     } catch (err) {
-      reportError(err);
-    }
-  };
-
-  const navigateHistory = async (kind: "back" | "forward" | "reload") => {
-    try {
-      const id = attachedTabRef.current ?? (target ? await connectTarget(target) : null);
-      if (!id) return;
-      setDownloadNotice(null);
-      await navigateCdp(id, { kind });
-      scheduleTimer(() => void refreshTargets(), 600);
-    } catch (err) {
-      reportError(err);
+      if (scope.isCurrent()) reportError(err);
     }
   };
 
   const openTextReader = async () => {
+    const scope = captureScope();
     const id = attachedTabRef.current;
-    if (!id) return;
-    const seq = (readerSeqRef.current += 1);
-    setReaderOpen(true);
-    setReaderLoading(true);
+    if (!scope || !id) return;
+    const seq = (lifeRef.current.readerSeq += 1);
+    setReader((r) => ({ ...r, open: true, loading: true }));
     try {
       const text = await extractCdpText(id, false);
-      if (mountedRef.current && readerSeqRef.current === seq && attachedTabRef.current === id) {
-        setReaderText(text);
+      if (scope.isCurrent() && lifeRef.current.readerSeq === seq && attachedTabRef.current === id) {
+        setReader({ open: true, loading: false, text });
       }
     } catch (err) {
-      if (mountedRef.current && readerSeqRef.current === seq) {
-        setReaderOpen(false);
+      if (scope.isCurrent() && lifeRef.current.readerSeq === seq) {
+        setReader(CLOSED_READER);
         reportError(err);
       }
     } finally {
-      if (mountedRef.current && readerSeqRef.current === seq) setReaderLoading(false);
+      if (lifeRef.current.mounted && lifeRef.current.readerSeq === seq) {
+        setReader((r) => (r.loading ? { ...r, loading: false } : r));
+      }
     }
   };
 
-  if (booting && !target) {
-    return <div className={styles.empty}>正在启动浏览器…</div>;
+  if (connected && boot.loading && !target) {
+    return <div className={styles.empty}>正在读取已打开页面…</div>;
   }
-
-  if (bootError && !target) {
+  if (connected && boot.error && !target) {
     return (
       <div className={styles.errorWrap}>
-        <div className={styles.errorText}>{bootError}</div>
+        <div className={styles.errorText}>{boot.error}</div>
         <Button size="sm" variant="primary" onClick={() => void bootBrowser()}>
           重试
         </Button>
@@ -508,37 +467,78 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     );
   }
 
+  const status = webStatusCopy(connected, Boolean(target), currentUrl || target?.url || "");
+  const stageScopeKey = `${hubId ?? ""}:${session.id}:${target?.id ?? ""}:${connected ? "1" : "0"}`;
+  const frameSize = { width: frame.width, height: frame.height };
+
   return (
     <div className={styles.root}>
       <div className={styles.navBar}>
-        <IconButton title="后退" disabled={!target} onClick={() => navigateHistory("back")}>
-          <Icon name="back" size={14} />
-        </IconButton>
-        <IconButton title="前进" disabled={!target} onClick={() => navigateHistory("forward")}>
-          <Icon name="chevR" size={14} />
-        </IconButton>
-        <IconButton title="刷新" disabled={!target} onClick={() => navigateHistory("reload")}>
+        <div className={styles.pageMeta}>
+          {connected && webTabs.length > 1 ? (
+            <div ref={pageMenuAnchorRef} className={styles.pagePicker}>
+              <Button
+                size="xs"
+                aria-expanded={pageMenuOpen}
+                aria-haspopup="listbox"
+                onClick={() => setPageMenuOpen((v) => !v)}
+              >
+                已打开页面（{webTabs.length}）
+              </Button>
+              {pageMenuOpen ? (
+                <Popover placement="below-start">
+                  <div className={styles.pageList} role="listbox" aria-label="选择已打开页面">
+                    {webTabs.map((item) => {
+                      const selected = item.id === activeTab?.id;
+                      const urlText = formatWebDisplayUrl(item.cdpTarget?.url ?? "");
+                      const cls = selected
+                        ? `${styles.pageOption} ${styles.pageOptionActive}`
+                        : styles.pageOption;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className={cls}
+                          onClick={() => {
+                            setPageMenuOpen(false);
+                            selectTab(session.id, item.id);
+                          }}
+                        >
+                          <span className={styles.pageOptionTitle}>{item.title}</span>
+                          {urlText ? <span className={styles.pageOptionUrl}>{urlText}</span> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </Popover>
+              ) : null}
+            </div>
+          ) : null}
+          <span className={styles.pageUrl} title={status.fullUrl || undefined}>
+            {status.locationLabel}
+          </span>
+        </div>
+        <IconButton
+          title="刷新"
+          disabled={!connected || (!target && boot.loading)}
+          onClick={() => void reloadCurrentPage()}
+        >
           <Icon name="refresh" size={14} />
         </IconButton>
-        <WebAddressForm
-          value={urlInput}
-          onChange={setUrlInput}
-          onEditing={(editing) => {
-            urlEditingRef.current = editing;
-          }}
-          onSubmit={() => void goToUrl()}
-        />
-        <WebDownloadsButton sessionId={session.id} ownerId={session.parent_id ?? session.id} />
+        <WebDownloadsButton sessionId={session.id} ownerId={rootOwnerId} />
         <IconButton
           title="提取页面正文（便于划选复制）"
-          disabled={!target}
-          active={readerOpen}
-          onClick={() => (readerOpen ? setReaderOpen(false) : void openTextReader())}
+          disabled={!connected || !target}
+          active={reader.open}
+          onClick={() => (reader.open ? setReaderClosed() : void openTextReader())}
         >
           <Icon name="file" size={14} />
         </IconButton>
         <IconButton
           title={viewportMode === "fit" ? "切到桌面宽屏" : "切回自适应视口"}
+          disabled={!connected}
           active={viewportMode === "desktop"}
           onClick={() => setViewportMode((m) => (m === "fit" ? "desktop" : "fit"))}
         >
@@ -547,6 +547,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         {hasHardwareKeyboard ? null : (
           <IconButton
             title="输入键盘"
+            disabled={!connected || !target}
             active={showKeyboard}
             onClick={() => setShowKeyboard((v) => !v)}
           >
@@ -559,31 +560,38 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         <WebStage
           stageRef={stageRef}
           attachedTabRef={attachedTabRef}
-          frameSrc={frameSrc}
+          frameSrc={frame.src}
           frameSize={frameSize}
+          scopeKey={stageScopeKey}
+          emptyText={status.emptyText}
         />
         <WebPreviewNotice
-          error={bootError}
-          download={downloadNotice}
+          error={connected ? boot.error : null}
+          download={connected ? downloadNotice : null}
           onRetry={() => void (target ? connectTarget(target) : bootBrowser())}
           onOpenDownload={openExternalUrl}
           onDismiss={() => {
             setDownloadNotice(null);
-            if (!frameSrc && target) void connectTarget(target);
+            if (connected && !frame.src && target) void connectTarget(target);
           }}
         />
-        {readerOpen ? (
+        {connected && reader.open ? (
           <WebTextReader
-            text={readerText}
-            loading={readerLoading}
+            text={reader.text}
+            loading={reader.loading}
             onRefresh={() => void openTextReader()}
-            onClose={() => setReaderOpen(false)}
+            onClose={setReaderClosed}
           />
         ) : null}
       </div>
 
-      {!hasHardwareKeyboard && showKeyboard ? (
-        <WebKeyboardBar value={textInput} onChange={setTextInput} attachedTabRef={attachedTabRef} />
+      {!hasHardwareKeyboard && connected && showKeyboard ? (
+        <WebKeyboardBar
+          value={textInput}
+          onChange={setTextInput}
+          attachedTabRef={attachedTabRef}
+          disabled={!connected || !target}
+        />
       ) : null}
     </div>
   );

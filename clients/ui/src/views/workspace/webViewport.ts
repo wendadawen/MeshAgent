@@ -15,6 +15,212 @@ export interface StageZoomState {
   ty: number;
 }
 
+export interface WebScopeGuard {
+  hubId: string;
+  sessionId: string;
+  isCurrent: () => boolean;
+}
+
+export interface WebAttachMeta {
+  pendingTabId: string | null;
+  hubId: string | null;
+  targetId: string | null;
+  waitingFrame: string | null;
+  resizingTab: string | null;
+  lastViewportKey: string;
+  lastSyncedUrl: string;
+}
+
+export function emptyAttachMeta(): WebAttachMeta {
+  return {
+    pendingTabId: null,
+    hubId: null,
+    targetId: null,
+    waitingFrame: null,
+    resizingTab: null,
+    lastViewportKey: "",
+    lastSyncedUrl: "",
+  };
+}
+
+export function clearTimerList(timers: number[]) {
+  for (const id of timers) window.clearTimeout(id);
+  timers.length = 0;
+}
+
+export function scheduleScopedTimer(
+  timers: number[],
+  scope: WebScopeGuard,
+  fn: () => void,
+  ms: number,
+) {
+  const id = window.setTimeout(() => {
+    const idx = timers.indexOf(id);
+    if (idx >= 0) timers.splice(idx, 1);
+    if (scope.isCurrent()) fn();
+  }, ms);
+  timers.push(id);
+}
+
+export function observeElementResize(
+  el: HTMLElement | null,
+  onResize: () => void,
+  debounceMs = 220,
+): () => void {
+  if (!el || typeof ResizeObserver === "undefined") return () => undefined;
+  let timer = 0;
+  const ro = new ResizeObserver(() => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(onResize, debounceMs);
+  });
+  ro.observe(el);
+  return () => {
+    window.clearTimeout(timer);
+    ro.disconnect();
+  };
+}
+
+export const IDENTITY_ZOOM: StageZoomState = { scale: 1, tx: 0, ty: 0 };
+
+export interface TouchGesture {
+  tabId: string | null;
+  mode: "tap-or-scroll" | "pan" | "pinch" | "pinch-settled";
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  moved: boolean;
+  pinchDist: number;
+  pinchMidX: number;
+  pinchMidY: number;
+  baseZoom: StageZoomState;
+}
+
+export function touchDistance(a: Touch, b: Touch): number {
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+}
+
+export function startPinchGesture(
+  tabId: string | null,
+  rect: { left: number; top: number },
+  a: Touch,
+  b: Touch,
+  baseZoom: StageZoomState,
+): TouchGesture {
+  const midX = (a.clientX + b.clientX) / 2;
+  const midY = (a.clientY + b.clientY) / 2;
+  return {
+    tabId,
+    mode: "pinch",
+    startX: midX,
+    startY: midY,
+    lastX: midX,
+    lastY: midY,
+    moved: true,
+    pinchDist: Math.max(10, touchDistance(a, b)),
+    pinchMidX: midX - rect.left,
+    pinchMidY: midY - rect.top,
+    baseZoom: { ...baseZoom },
+  };
+}
+
+export function startSingleTouchGesture(
+  tabId: string | null,
+  touch: Touch,
+  baseZoom: StageZoomState,
+): TouchGesture {
+  return {
+    tabId,
+    mode: baseZoom.scale > 1.02 ? "pan" : "tap-or-scroll",
+    startX: touch.clientX,
+    startY: touch.clientY,
+    lastX: touch.clientX,
+    lastY: touch.clientY,
+    moved: false,
+    pinchDist: 0,
+    pinchMidX: 0,
+    pinchMidY: 0,
+    baseZoom: { ...baseZoom },
+  };
+}
+
+export function computePinchZoom(
+  rect: { left: number; top: number; width: number; height: number },
+  gesture: TouchGesture,
+  a: Touch,
+  b: Touch,
+): StageZoomState {
+  const curDist = Math.max(10, touchDistance(a, b));
+  const midX = (a.clientX + b.clientX) / 2 - rect.left;
+  const midY = (a.clientY + b.clientY) / 2 - rect.top;
+  const nextScale = Math.max(
+    1,
+    Math.min(3.5, gesture.baseZoom.scale * (curDist / gesture.pinchDist)),
+  );
+  const ratio = nextScale / gesture.baseZoom.scale;
+  const nextTx = midX - (gesture.pinchMidX - gesture.baseZoom.tx) * ratio;
+  const nextTy = midY - (gesture.pinchMidY - gesture.baseZoom.ty) * ratio;
+  return clampStageZoom(rect, nextScale, nextTx, nextTy);
+}
+
+export function pointerButtonSpec(buttonCode: number): {
+  button: "left" | "middle" | "right";
+  mask: number;
+} {
+  if (buttonCode === 2) return { button: "right", mask: 2 };
+  if (buttonCode === 1) return { button: "middle", mask: 4 };
+  return { button: "left", mask: 1 };
+}
+
+export function keyModifierMask(e: {
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+}): number {
+  return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+}
+
+export function clearStageCanvas(canvas: HTMLCanvasElement | null) {
+  const ctx = canvas?.getContext("2d");
+  if (!canvas || !ctx) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+export function paintStageCanvas(
+  canvas: HTMLCanvasElement,
+  img: HTMLImageElement,
+  zoom: StageZoomState,
+): StageZoomState {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return zoom;
+  const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 2));
+  const targetW = Math.max(1, Math.round(rect.width * dpr));
+  const targetH = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return zoom;
+  const clamped = clampStageZoom(rect, zoom.scale, zoom.tx, zoom.ty);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, targetW, targetH);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.setTransform(
+    clamped.scale * dpr,
+    0,
+    0,
+    clamped.scale * dpr,
+    clamped.tx * dpr,
+    clamped.ty * dpr,
+  );
+  ctx.drawImage(img, 0, 0, rect.width, rect.height);
+  return clamped;
+}
+
 export function computeWebViewport(
   stage: HTMLElement | null,
   mode: WebViewportMode,
@@ -64,6 +270,62 @@ export const SPECIAL_CDP_KEYS = new Set([
 
 export function isBlankBrowserUrl(url: string): boolean {
   return !url || url === "about:blank" || url.startsWith("chrome://newtab");
+}
+
+export function formatWebDisplayUrl(url: string): string {
+  const trimmed = url.trim();
+  if (isBlankBrowserUrl(trimmed)) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      const suffix =
+        parsed.pathname === "/" && !parsed.search ? "" : `${parsed.pathname}${parsed.search}`;
+      return `${parsed.host}${suffix}`;
+    }
+  } catch {
+    // 非标准 URL 原样展示。
+  }
+  return trimmed;
+}
+
+export function webStatusCopy(
+  connected: boolean,
+  hasTarget: boolean,
+  url: string,
+): { fullUrl: string; locationLabel: string; emptyText: string } {
+  if (!connected) {
+    return {
+      fullUrl: "",
+      locationLabel: "连接已断开",
+      emptyText: "连接已断开，重连后恢复页面观察",
+    };
+  }
+  if (!hasTarget) {
+    return {
+      fullUrl: "",
+      locationLabel: "暂无已打开页面",
+      emptyText: "当前会话暂无已打开页面",
+    };
+  }
+  return {
+    fullUrl: url,
+    locationLabel: formatWebDisplayUrl(url) || "等待页面打开",
+    emptyText: "等待画面…",
+  };
+}
+
+export function matchesWebTabEvent(
+  eventSessionId: string | null,
+  eventTabId: string,
+  sessionId: string,
+  rootOwnerId: string,
+  attachedTabId: string | null,
+  pendingTabId: string | null,
+): boolean {
+  if (eventSessionId && eventSessionId !== sessionId && eventSessionId !== rootOwnerId) {
+    return false;
+  }
+  return eventTabId === attachedTabId || eventTabId === pendingTabId;
 }
 
 export function dataUrlForFrame(base64: string): string {
