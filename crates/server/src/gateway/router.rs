@@ -1,5 +1,7 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
+mod collab;
+
 use mesh_protocol::{
     Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkLevel, PermissionMode,
     Reply, RpcResult,
@@ -283,22 +285,7 @@ pub(crate) async fn dispatch(
             session_id,
             before_seq,
             limit,
-        } => match state
-            .sessions
-            .get_session_detail(&session_id, before_seq, limit)
-            .await
-        {
-            Ok(detail) => ok(Reply::SessionDetail {
-                session: Box::new(detail.session),
-                events: detail.events,
-                has_more: detail.has_more,
-                queue: detail.queue,
-                pending_approvals: detail.pending_approvals,
-                pending_questions: detail.pending_questions,
-                stats: detail.stats,
-            }),
-            Err(error) => fail(error),
-        },
+        } => collab::get_session(state, &session_id, before_seq, limit).await,
         Command::SendMessage {
             session_id,
             text,
@@ -351,6 +338,19 @@ pub(crate) async fn dispatch(
             .await),
         Command::InterruptSession { session_id } => {
             ack(state.sessions.interrupt_session(&session_id).await)
+        }
+        Command::InterruptSessionAll { session_id } => {
+            collab::interrupt_session_all(state, &session_id).await
+        }
+        Command::DetachSession { session_id } => collab::detach_session(state, &session_id).await,
+        Command::GetCollabTurnEvents {
+            parent_id,
+            child_id,
+            turn_id,
+            after_seq,
+            limit,
+        } => {
+            collab::get_turn_events(state, &parent_id, &child_id, &turn_id, after_seq, limit).await
         }
         Command::GrantHistory {
             session_id,

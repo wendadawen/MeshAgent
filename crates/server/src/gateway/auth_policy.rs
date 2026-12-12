@@ -57,6 +57,8 @@ pub(crate) async fn authorize_write_target(
         | Command::WakeSession { session_id, .. }
         | Command::SleepSession { session_id, .. }
         | Command::InterruptSession { session_id, .. }
+        | Command::InterruptSessionAll { session_id }
+        | Command::DetachSession { session_id }
         | Command::WorkspaceGitCommit { session_id, .. } => {
             let blocked = session_family_has_auto(state, session_id).await;
             if blocked {
@@ -97,13 +99,21 @@ async fn session_family_has_auto(state: &AppState, session_id: &str) -> bool {
         {
             return true;
         }
-    } else if let Ok(all) = state.store.list_sessions(false, None).await
-        && all.iter().any(|child| {
-            child.parent_id.as_deref() == Some(session_id)
-                && child.permission == PermissionMode::Auto
-        })
-    {
-        return true;
+    } else {
+        match state.store.list_child_sessions(session_id, false).await {
+            Ok(children) => {
+                for child in children {
+                    let live = state.sessions.get_session(&child.id).await.unwrap_or(child);
+                    if live.parent_id.as_deref() == Some(session_id)
+                        && !live.archived
+                        && live.permission == PermissionMode::Auto
+                    {
+                        return true;
+                    }
+                }
+            }
+            Err(_) => return true,
+        }
     }
     false
 }
@@ -199,6 +209,9 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::PromoteQueuedMessage { .. }
         | Command::CancelQueuedMessage { .. }
         | Command::InterruptSession { .. }
+        | Command::InterruptSessionAll { .. }
+        | Command::DetachSession { .. }
+        | Command::GetCollabTurnEvents { .. }
         | Command::RespondQuestion { .. }
         | Command::SetSessionModel { .. }
         | Command::SetSessionPermission { .. }

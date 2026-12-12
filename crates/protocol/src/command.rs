@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::collab::CollabChild;
 use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::{
@@ -162,6 +163,22 @@ pub enum Command {
     },
     /// 打断当前正在执行的轮次。
     InterruptSession { session_id: String },
+    /// 停止全部：打断顶层主会话及其全部仍直属且未归档子会话（不影响已脱离会话与后台任务）。
+    InterruptSessionAll { session_id: String },
+    /// 将未归档子会话脱离原父会话成为独立普通会话（保留原历史、目录与原生线程）。
+    DetachSession { session_id: String },
+    /// 只读分页读取某轮协作的受限事件快照（严格截断至 `[start_seq, end_seq]`，绝不消费 `handled_at`）。
+    GetCollabTurnEvents {
+        parent_id: String,
+        child_id: String,
+        turn_id: String,
+        #[serde(default)]
+        #[ts(optional, type = "number | null")]
+        after_seq: Option<u64>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        limit: Option<u32>,
+    },
     /// 响应工具审批请求。
     RespondApproval {
         session_id: String,
@@ -428,6 +445,16 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         stats: Option<SessionStats>,
+        /// 顶层会话的协作子会话及轮次状态快照（仅顶层最新页下发，向前翻页或子会话省略/为空）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<CollabChild>>", optional)]
+        collab: Vec<CollabChild>,
+    },
+    /// 单轮协作的只读受限事件快照分页结果。
+    CollabTurnEvents {
+        events: Vec<EventEnvelope>,
+        #[serde(default)]
+        has_more: bool,
     },
     MessageAccepted {
         queued: bool,

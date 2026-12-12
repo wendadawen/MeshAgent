@@ -3,7 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use mesh_protocol::{
-    CollabChild, CollabTurn, CollabTurnStatus, Event, EventEnvelope, Session, SessionStatus,
+    CollabChild, CollabTurn, CollabTurnStatus, Event, EventEnvelope, ProviderKind, Session,
+    SessionStatus,
 };
 
 use crate::sessions::SessionError;
@@ -132,22 +133,33 @@ impl SessionManager {
                 },
             };
             let detached = session.parent_id.as_deref() != Some(parent_id);
-            let status = if detached {
-                match child_turns.last().map(|t| t.status) {
+            let (title, provider, model, status, archived) = if detached {
+                let cutoff = child_turns.iter().filter_map(|t| t.end_seq).max();
+                let (title, provider, model, archived) = self
+                    .resolve_detached_snapshot(parent_id, &child_id, cutoff, session.provider)
+                    .await?;
+                let status = match child_turns.last().map(|t| t.status) {
                     Some(CollabTurnStatus::Error) => SessionStatus::Error,
                     _ => SessionStatus::Idle,
-                }
+                };
+                (title, provider, model, status, archived)
             } else {
-                session.status
+                (
+                    session.title,
+                    session.provider,
+                    session.model,
+                    session.status,
+                    session.archived,
+                )
             };
             result.push(CollabChild {
                 child_id,
-                title: session.title,
-                provider: session.provider,
-                model: session.model,
+                title,
+                provider,
+                model,
                 status,
                 detached,
-                archived: session.archived,
+                archived,
                 turns: child_turns,
             });
         }
@@ -345,6 +357,89 @@ impl SessionManager {
         }
         let (text, text_truncated) = buf.into_string();
         Ok((text, text_truncated || hit_page_cap, stream_error))
+    }
+
+    /// 重建已脱离原父会话的子会话在截断点之前的元数据快照，绝不泄露脱离后的新标题、模型、厂商或归档状态。
+    async fn resolve_detached_snapshot(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        cutoff: Option<u64>,
+        fallback_provider: ProviderKind,
+    ) -> Result<(String, ProviderKind, String, bool), SessionError> {
+        let Some(max_seq) = cutoff.filter(|&seq| seq > 0) else {
+            return Ok((String::new(), fallback_provider, String::new(), false));
+        };
+        let mut cursor = Some(max_seq.saturating_add(1));
+        let mut turn_meta: Option<(ProviderKind, String)> = None;
+        for _ in 0..COLLAB_MAX_EVENT_PAGES {
+            let page = self
+                .engine
+                .store
+                .list_session_events_before(child_id, cursor, COLLAB_EVENT_PAGE_LIMIT)
+                .await
+                .map_err(engine::map_store)?;
+            for env in page.iter().rev() {
+                if env.seq > max_seq {
+                    continue;
+                }
+                match &env.event {
+                    Event::SessionUpdated { session }
+                        if session.parent_id.as_deref() == Some(parent_id) =>
+                    {
+                        return Ok((
+                            session.title.clone(),
+                            session.provider,
+                            session.model.clone(),
+                            session.archived,
+                        ));
+                    }
+                    Event::TurnFinished {
+                        provider: Some(provider),
+                        model: Some(model),
+                        ..
+                    } if turn_meta.is_none() => {
+                        turn_meta = Some((*provider, model.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            if page.len() < COLLAB_EVENT_PAGE_LIMIT as usize {
+                let (provider, model) = turn_meta.unwrap_or((fallback_provider, String::new()));
+                return Ok((String::new(), provider, model, false));
+            }
+            let Some(oldest) = page.first().map(|e| e.seq) else {
+                break;
+            };
+            if oldest <= 1 {
+                break;
+            }
+            cursor = Some(oldest);
+        }
+        // 超长轮次导致倒扫触达页上限时，回退读最早一页（创建子会话必落盘归属原父的 SessionUpdated）。
+        let head = self
+            .engine
+            .store
+            .list_session_events_range(child_id, None, Some(max_seq), 32)
+            .await
+            .map_err(engine::map_store)?;
+        if let Some(session) = head.iter().rev().find_map(|env| match &env.event {
+            Event::SessionUpdated { session }
+                if session.parent_id.as_deref() == Some(parent_id) =>
+            {
+                Some(session)
+            }
+            _ => None,
+        }) {
+            return Ok((
+                session.title.clone(),
+                session.provider,
+                session.model.clone(),
+                session.archived,
+            ));
+        }
+        let (provider, model) = turn_meta.unwrap_or((fallback_provider, String::new()));
+        Ok((String::new(), provider, model, false))
     }
 }
 
