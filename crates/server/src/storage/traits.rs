@@ -151,12 +151,6 @@ pub trait Store: Send + Sync {
         &self,
         session_id: &str,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
-    /// 查询一条原生线程上最近落盘的费用计数器。
-    async fn last_cost_counter(
-        &self,
-        session_id: &str,
-        external_id: &str,
-    ) -> Result<Option<u64>, StoreError>;
     /// 已配对 Link 与凭证管理。
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;
     async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError>;

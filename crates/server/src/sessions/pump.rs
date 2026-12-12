@@ -15,7 +15,7 @@ use crate::sessions::SessionError;
 use crate::sessions::collab::{CollabFinish, publish_turn_finished};
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
-use crate::sessions::telemetry::{context_boundary, on_context, settle_cost};
+use crate::sessions::telemetry::{context_boundary, on_context};
 use crate::sessions::turn::{begin_system_turn, begin_turn};
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
@@ -428,7 +428,7 @@ async fn on_turn_finished(
     ok: bool,
     interrupted: bool,
     error: Option<ErrorPayload>,
-    mut usage: Option<TurnUsage>,
+    usage: Option<TurnUsage>,
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
@@ -438,15 +438,9 @@ async fn on_turn_finished(
             ErrorCode::AgentConnection | ErrorCode::AgentExited
         )
     });
-    let (session_id, external_id) = {
-        let state = live.inner.lock().await;
-        (state.session.id.clone(), state.session.external_id.clone())
-    };
-    if let Some(usage) = usage.as_mut() {
-        settle_cost(engine, &session_id, external_id.as_deref(), usage).await?;
-    }
-    let (collab_parent, finished, had_handoff, should_drain_user, drain_system, should_detach) = {
+    let (external_id, collab_parent, finished, had_handoff, drain_user, drain_system, detach) = {
         let mut state = live.inner.lock().await;
+        let external_id = state.session.external_id.clone();
         let had_handoff = state.in_flight_handoff.is_some();
         let collab_parent = state
             .dispatched
@@ -460,19 +454,21 @@ async fn on_turn_finished(
             state.session.unread = false;
             finished.session.unread = false;
         }
-        let should_detach = state.session.archived;
+        let detach = state.session.archived;
         let hold_user = finished.hold_queue || interrupted;
-        let should_drain_user = !should_detach && !hold_user && !state.queue.is_empty();
-        let drain_system = !should_detach && !should_drain_user && !state.system_queue.is_empty();
+        let drain_user = !detach && !hold_user && !state.queue.is_empty();
+        let drain_system = !detach && !drain_user && !state.system_queue.is_empty();
         (
+            external_id,
             collab_parent,
             finished,
             had_handoff,
-            should_drain_user,
+            drain_user,
             drain_system,
-            should_detach,
+            detach,
         )
     };
+    let session_id = &finished.session.id;
     let error = error.map(|mut err| {
         if had_handoff && crate::sessions::handoff::is_context_overflow_error(&err.detail) {
             err.detail = format!(
@@ -500,18 +496,18 @@ async fn on_turn_finished(
         live.force_stop_and_emit(engine).await;
         if connection_interrupted {
             // 原生线程已丢弃，续接时带上断流前收到的正文和工具结果。
-            match crate::sessions::handoff::build_handoff_context(engine, &session_id, 0).await {
+            match crate::sessions::handoff::build_handoff_context(engine, session_id, 0).await {
                 Ok(Some(handoff)) => live.inner.lock().await.pending_handoff = Some(handoff),
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "更新失败轮的交接记录失败"),
             }
         }
     }
-    if should_detach {
+    if detach {
         live.detach_if_idle_locked(engine, None).await;
         return Ok(());
     }
-    if should_drain_user {
+    if drain_user {
         // 用户排队优先于系统续跑：先确保驱动就绪，再出队避免拉起失败丢失排队消息。
         live.ensure_driver(engine).await?;
         let next = {
@@ -521,7 +517,7 @@ async fn on_turn_finished(
             item.map(|msg| (msg.text, msg.images, queue))
         };
         if let Some((text, images, queue)) = next {
-            engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
+            engine::publish(engine, Some(session_id), Event::QueueUpdated { queue }).await?;
             begin_turn(engine, live, &text, images).await?;
         }
         return Ok(());
