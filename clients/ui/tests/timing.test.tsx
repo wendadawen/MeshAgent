@@ -349,7 +349,8 @@ describe("turn timing", () => {
       note: "流式观测估算",
     });
     expect(summary.steps[0]?.tps).toBeCloseTo(20, 4);
-    expect(formatInferenceInput(summary.steps[0]!)).toBe("10.0k（含 缓存读 6.0k · 缓存写 1.5k）");
+    expect(formatInferenceInput(summary.steps[0]!)).toBe("10.0k（含缓存读 6.0k · 写 1.5k）");
+    expect(formatInferenceInput(summary.steps[3]!)).toBe("800（含缓存 200）");
     expect(summary.steps[1]?.tpot.value).toBeNull();
     expect(summary.steps[2]?.tpot.value).toBeNull();
     expect(summary.steps[3]?.streamMs).toBeNull();
@@ -369,12 +370,14 @@ describe("turn timing", () => {
     );
     expect(items).toHaveLength(4);
     expect(items[0]?.textContent).toContain("claude-sonnet-4-5-20250929");
-    expect(items[0]?.textContent).toContain("输入(实测) 10.0k（含 缓存读 6.0k · 缓存写 1.5k）");
+    expect(items[0]?.textContent).toContain("输入 10.0k（含缓存读 6.0k · 写 1.5k）");
     expect(items[0]?.textContent).not.toContain("17.5k");
-    expect(items[0]?.textContent).toContain("流式耗时(观测) 1.0s");
-    expect(items[0]?.textContent).toContain("TTFT 未知");
-    expect(items[0]?.textContent).toContain("TPOT(估算) ~50ms/tok");
-    expect(items[0]?.textContent).toContain("TPS(估算) ~20 tok/s");
+    expect(items[0]?.textContent).toContain("输出 21");
+    expect(items[0]?.textContent).toContain("用时 1.0s");
+    expect(items[0]?.textContent).toContain("TPOT ~50ms/tok");
+    expect(items[0]?.textContent).toContain("TPS ~20 tok/s");
+    expect(items[0]?.textContent).not.toContain("TTFT");
+    expect(within(items[0]!).getByText(/TPOT/).getAttribute("title")).toContain("非服务端实测");
 
     expect(items[1]?.textContent).toContain("未知模型");
     expect(items[1]?.textContent).toContain("TPOT 未知");
@@ -384,10 +387,10 @@ describe("turn timing", () => {
     expect(items[2]?.textContent).toContain("9876.54M");
     expect(items[2]?.textContent).toContain("TPOT 未知");
 
-    expect(items[3]?.textContent).toContain("流式耗时 未知");
+    expect(items[3]?.textContent).toContain("输入 800（含缓存 200）");
+    expect(items[3]?.textContent).toContain("用时 未知");
     expect(items[3]?.textContent).toContain("TPOT 未知");
-    expect(region.textContent).toContain("非服务端实测");
-    expect(region.textContent).toContain("逐次之和可能小于整轮汇总");
+    expect(region.textContent).toContain("单次 TTFT 未上报，速度为估算，仅含完整推理。");
     expect(region.textContent).not.toContain("$");
   });
 

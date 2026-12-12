@@ -50,7 +50,7 @@ export function TurnTiming(props: { turn: TurnEntry }) {
           {inferences.steps.length > 0 ? (
             <>
               <div className={styles.stepsHead}>
-                <span>逐次推理（原生实测 {inferences.steps.length} 步）</span>
+                <span>逐次推理（{inferences.steps.length} 步）</span>
                 {inferences.capped ? (
                   <span className={styles.cap}>仅展示前 {MAX_TURN_INFERENCES} 步</span>
                 ) : null}
@@ -59,6 +59,8 @@ export function TurnTiming(props: { turn: TurnEntry }) {
                 {inferences.steps.map((step) => {
                   const stepTpot = formatTpot(step.tpot);
                   const stepTps = step.tps !== null ? formatTokRate(step.tps, true) : "未知";
+                  const speedTitle =
+                    step.tpot.value !== null ? "流式观测估算，非服务端实测" : step.tpot.note;
                   return (
                     <li key={step.index} className={styles.step}>
                       <div className={styles.stepTop}>
@@ -68,37 +70,31 @@ export function TurnTiming(props: { turn: TurnEntry }) {
                         </span>
                       </div>
                       <div className={styles.stepMeta}>
-                        <span>
-                          输入(实测){" "}
-                          <span className={styles.val}>{formatInferenceInput(step)}</span>
+                        <span title="原生实测输入（缓存含于输入，不重复累加）">
+                          输入 <span className={styles.val}>{formatInferenceInput(step)}</span>
                         </span>
-                        <span>
-                          输出(实测) <span className={styles.val}>{tokens(step.outputTokens)}</span>
+                        <span title="原生实测输出">
+                          输出 <span className={styles.val}>{tokens(step.outputTokens)}</span>
                         </span>
-                        <span>
-                          {step.streamMs !== null ? "流式耗时(观测)" : "流式耗时"}{" "}
-                          <span className={styles.val}>{formatStreamMs(step.streamMs)}</span>
+                        <span title={step.streamMs !== null ? "驱动观测流式耗时" : "缺少流式耗时"}>
+                          用时 <span className={styles.val}>{formatStreamMs(step.streamMs)}</span>
                         </span>
-                        <span>
-                          TTFT <span className={styles.val}>未知</span>
+                        <span title={speedTitle}>
+                          TPOT <span className={styles.val}>{stepTpot}</span>
                         </span>
-                        <span title={step.tpot.note}>
-                          {step.tpot.value !== null ? "TPOT(估算)" : "TPOT"}{" "}
-                          <span className={styles.val}>{stepTpot}</span>
-                        </span>
-                        <span title={step.tpot.note}>
-                          {step.tps !== null ? "TPS(估算)" : "TPS"}{" "}
-                          <span className={styles.val}>{stepTps}</span>
+                        <span title={speedTitle}>
+                          TPS <span className={styles.val}>{stepTps}</span>
                         </span>
                       </div>
                     </li>
                   );
                 })}
               </ol>
-              <div className={styles.scope}>
-                令牌为原生实测（缓存含于输入），流式耗时为驱动观测；单次 TTFT 恒未知，TPOT/TPS
-                仅在流式耗时≥300ms 且输出≥2 tok
-                时按观测推算（估算，非服务端实测）。未闭合步或原生子代理不计入，逐次之和可能小于整轮汇总。
+              <div
+                className={styles.scope}
+                title="令牌为原生实测（缓存含于输入），未闭合步与原生子代理不计入，逐次之和可能小于整轮汇总；速度在流式耗时≥300ms且输出≥2 tok时按观测估算，非服务端实测。"
+              >
+                单次 TTFT 未上报，速度为估算，仅含完整推理。
               </div>
             </>
           ) : (

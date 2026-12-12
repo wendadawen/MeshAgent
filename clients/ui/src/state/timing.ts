@@ -353,11 +353,13 @@ export function formatStreamMs(ms: number | null): string {
 export function formatInferenceInput(
   step: Pick<InferenceStepMetrics, "inputTokens" | "cacheReadTokens" | "cacheCreationTokens">,
 ): string {
-  const cacheParts: string[] = [];
-  if (step.cacheReadTokens > 0) cacheParts.push(`缓存读 ${tokens(step.cacheReadTokens)}`);
-  if (step.cacheCreationTokens > 0) cacheParts.push(`缓存写 ${tokens(step.cacheCreationTokens)}`);
   const base = tokens(step.inputTokens);
-  return cacheParts.length > 0 ? `${base}（含 ${cacheParts.join(" · ")}）` : base;
+  const read = step.cacheReadTokens;
+  const write = step.cacheCreationTokens;
+  if (read > 0 && write > 0) return `${base}（含缓存读 ${tokens(read)} · 写 ${tokens(write)}）`;
+  if (read > 0) return `${base}（含缓存 ${tokens(read)}）`;
+  if (write > 0) return `${base}（含缓存写 ${tokens(write)}）`;
+  return base;
 }
 
 export function formatTpot(tpot: MetricValue): string {
