@@ -17,7 +17,7 @@ import {
   readBgTaskLog,
   stopBgTask,
 } from "../../state/workspace";
-import { useConfirmAction } from "../hooks";
+import { useConfirmAction, useNow } from "../hooks";
 import styles from "./TasksTab.module.css";
 
 function cpuText(tenths: number): string {
@@ -99,111 +99,171 @@ function processDepths(list: SessionProcessEntry[]): Map<number, number> {
 }
 
 type Task = BgTaskInfo & { owner: string; key: string };
+type LogState = { task: Task; text: string; truncated: boolean; loading: boolean; filter: string };
+
+const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
+const procKeyOf = (pid: number) => `proc:${pid}`;
+const emptyLog = (task: Task): LogState => ({
+  task,
+  text: "",
+  truncated: false,
+  loading: false,
+  filter: "",
+});
+
+/** 外壳按 Hub、会话与连接态设 key，切换时由 React 卸载重挂，天然丢弃跨作用域局部状态。 */
+export function TasksTab(props: { session: Session }) {
+  const hubId = useMesh((s) => s.hubId);
+  const connected = useMesh((s) => s.connection.state === "connected");
+  const scopeKey = `${hubId ?? ""}\0${props.session.id}\0${connected ? "1" : "0"}`;
+  return <TasksPane key={scopeKey} session={props.session} connected={connected} />;
+}
 
 /** 主会话只汇总直接子会话。所有后续日志与取消仍发往任务的原始会话。 */
-export function TasksTab(props: { session: Session }) {
-  const { session } = props;
+function TasksPane(props: { session: Session; connected: boolean }) {
+  const { session, connected } = props;
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
-  const connected = useMesh((s) => s.connection.state === "connected");
-  const [list, setList] = useState<SessionProcessEntry[]>([]);
-  const [bgTasks, setBgTasks] = useState<Task[]>([]);
-  const [treeOpen, setTreeOpen] = useState(false);
   const owners = useTaskOwnerIds(session.id);
   const sessions = useMesh((s) => s.sessions);
-  const loadTasks = useCallback(async () => {
-    const groups = await Promise.allSettled(
-      owners.map(async (owner) => {
-        const tasks = await listBgTasks(owner);
-        return tasks.map((task) => ({ ...task, owner, key: `${owner}:${task.id}` }));
-      }),
-    );
-    const items: Task[] = [];
-    for (const group of groups) {
-      if (group.status === "fulfilled") items.push(...group.value);
-      else if (mountedRef.current) reportError(group.reason);
-    }
-    return items.sort(
-      (a, b) =>
-        Number(b.status === "running") - Number(a.status === "running") ||
-        b.started_at - a.started_at,
-    );
-  }, [owners]);
+  const [bgTasks, setBgTasks] = useState<Task[]>([]);
+  const [list, setList] = useState<SessionProcessEntry[]>([]);
+  const [treeOpen, setTreeOpen] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [killingPid, setKillingPid] = useState<number | null>(null);
-  const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
-  const [expandedLog, setExpandedLog] = useState<Task | null>(null);
-  const [logText, setLogText] = useState<string>("");
-  const [logTruncated, setLogTruncated] = useState(false);
-  const [logLoading, setLogLoading] = useState(false);
-  const [logFilter, setLogFilter] = useState("");
-  const [now, setNow] = useState(() => Date.now());
-  const killConfirm = useConfirmAction();
-  const mountedRef = useRef(true);
-  const reqRef = useRef(0);
-  const logReqRef = useRef(0);
-  const expandedRef = useRef<Task | null>(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [busyKeys, setBusyKeys] = useState<string[]>([]);
+  const [logState, setLogState] = useState<LogState | null>(null);
+  const {
+    armed: confirmArmed,
+    trigger: triggerConfirm,
+    disarm: disarmConfirm,
+  } = useConfirmAction();
 
-  expandedRef.current = expandedLog;
+  const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
+  const now = useNow(runningBgCount > 0 ? 1000 : null);
+
+  const mountedRef = useRef(true);
+  const seqRef = useRef({ tasks: 0, log: 0, tree: 0 });
+  const liveRef = useRef({
+    log: logState,
+    owners,
+    confirmArmed,
+    refresh: async () => undefined as void,
+    refreshTree: async () => undefined as void,
+  });
+  liveRef.current.log = logState;
+  liveRef.current.owners = owners;
+  liveRef.current.confirmArmed = confirmArmed;
+
+  const disarmMissing = useCallback(
+    (prefix: string, keep: boolean) => {
+      if (liveRef.current.confirmArmed?.startsWith(prefix) && !keep) disarmConfirm();
+    },
+    [disarmConfirm],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      seqRef.current.tasks += 1;
+      seqRef.current.log += 1;
+      seqRef.current.tree += 1;
     };
   }, []);
 
   const loadLog = useCallback(
     async (task: Task) => {
+      const seq = (seqRef.current.log += 1);
       if (!connected) return;
-      const seq = (logReqRef.current += 1);
-      setLogLoading(true);
+      setLogState((p) => (p ? { ...p, loading: true } : p));
       try {
         const res = await readBgTaskLog(task.owner, task.id);
         if (
           mountedRef.current &&
-          logReqRef.current === seq &&
-          expandedRef.current?.key === task.key
+          seqRef.current.log === seq &&
+          liveRef.current.owners.includes(task.owner) &&
+          liveRef.current.log?.task.key === task.key
         ) {
-          setLogText(res.log);
-          setLogTruncated(res.truncated);
+          setLogState((p) => (p ? { ...p, text: res.log, truncated: res.truncated } : p));
         }
       } catch (err) {
-        if (mountedRef.current && logReqRef.current === seq) reportError(err);
+        if (mountedRef.current && seqRef.current.log === seq) reportError(err);
       } finally {
-        if (mountedRef.current && logReqRef.current === seq) setLogLoading(false);
+        if (mountedRef.current && seqRef.current.log === seq) {
+          setLogState((p) => (p ? { ...p, loading: false } : p));
+        }
       }
     },
-    [session.id, connected],
+    [connected],
   );
 
   const refresh = useCallback(async () => {
     if (!connected) return;
-    const seq = ++reqRef.current;
+    const seq = (seqRef.current.tasks += 1);
     setLoading(true);
     try {
-      const items = await loadTasks();
-      if (!mountedRef.current || reqRef.current !== seq) return;
+      const groups = await Promise.allSettled(
+        owners.map(async (owner) => {
+          const tasks = await listBgTasks(owner);
+          return tasks.map((task) => ({ ...task, owner, key: taskKey(owner, task.id) }));
+        }),
+      );
+      if (!mountedRef.current || seqRef.current.tasks !== seq) return;
+      const items: Task[] = [];
+      for (const g of groups) {
+        if (g.status === "fulfilled") items.push(...g.value);
+        else reportError(g.reason);
+      }
+      items.sort(
+        (a, b) =>
+          Number(b.status === "running") - Number(a.status === "running") ||
+          b.started_at - a.started_at,
+      );
       setBgTasks(items);
-      const current = expandedRef.current;
-      if (current && items.some((t) => t.key === current.key)) void loadLog(current);
-      else if (current) setExpandedLog(null);
+      const curLog = liveRef.current.log;
+      if (curLog) {
+        if (items.some((t) => t.key === curLog.task.key)) void loadLog(curLog.task);
+        else {
+          liveRef.current.log = null;
+          seqRef.current.log += 1;
+          setLogState(null);
+        }
+      }
+      disarmMissing(
+        "bg:",
+        items.some((t) => t.status === "running" && `bg:${t.key}` === liveRef.current.confirmArmed),
+      );
     } finally {
-      if (mountedRef.current && reqRef.current === seq) setLoading(false);
+      if (mountedRef.current && seqRef.current.tasks === seq) setLoading(false);
     }
-  }, [connected, loadTasks, loadLog]);
+  }, [connected, owners, loadLog, disarmMissing]);
 
   const refreshTree = useCallback(async () => {
     if (!treeOpen || !connected) return;
+    const seq = (seqRef.current.tree += 1);
+    setTreeLoading(true);
     try {
       const processes = await listSessionProcessTree(session.id);
-      if (mountedRef.current) setList(processes);
+      if (!mountedRef.current || seqRef.current.tree !== seq) return;
+      setList(processes);
+      disarmMissing(
+        "proc:",
+        processes.some((p) => procKeyOf(p.pid) === liveRef.current.confirmArmed),
+      );
     } catch (err) {
-      if (mountedRef.current) reportError(err);
+      if (mountedRef.current && seqRef.current.tree === seq) reportError(err);
+    } finally {
+      if (mountedRef.current && seqRef.current.tree === seq) setTreeLoading(false);
     }
-  }, [session.id, connected, treeOpen]);
+  }, [session.id, connected, treeOpen, disarmMissing]);
+
+  liveRef.current.refresh = refresh;
+  liveRef.current.refreshTree = refreshTree;
+
   useEffect(() => {
     void refreshTree();
   }, [refreshTree]);
+
   useEffect(() => {
     void refresh();
     if (!connected) return;
@@ -217,61 +277,70 @@ export function TasksTab(props: { session: Session }) {
     });
     return () => {
       off();
-      reqRef.current += 1;
-      logReqRef.current += 1;
+      seqRef.current.tasks += 1;
     };
   }, [connected, owners, refresh]);
 
-  const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
-
-  useEffect(() => {
-    if (runningBgCount === 0) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [runningBgCount]);
-
-  const handleKill = async (pid: number) => {
-    setKillingPid(pid);
+  const runAction = async (
+    key: string,
+    action: () => Promise<void>,
+    onDone: () => Promise<void>,
+  ) => {
+    if (!connected) return;
+    setBusyKeys((cur) => (cur.includes(key) ? cur : [...cur, key]));
     try {
-      await killSessionProcess(session.id, pid);
-      await refreshTree();
+      await action();
+      if (mountedRef.current) await onDone();
     } catch (err) {
-      reportError(err);
+      if (mountedRef.current) reportError(err);
     } finally {
-      if (mountedRef.current) setKillingPid(null);
+      if (mountedRef.current) setBusyKeys((cur) => cur.filter((k) => k !== key));
     }
   };
 
-  const handleStopBg = async (task: Task) => {
-    setStoppingTaskId(task.key);
-    try {
-      await stopBgTask(task.owner, task.id);
-      await refresh();
-    } catch (err) {
-      reportError(err);
-    } finally {
-      if (mountedRef.current) setStoppingTaskId(null);
-    }
-  };
+  const setLogFilter = (filter: string) => setLogState((cur) => (cur ? { ...cur, filter } : cur));
 
   const toggleLog = (task: Task) => {
-    if (expandedLog?.key === task.key) {
-      expandedRef.current = null;
-      logReqRef.current += 1;
-      setExpandedLog(null);
-      setLogLoading(false);
-      setLogFilter("");
+    if (logState?.task.key === task.key) {
+      liveRef.current.log = null;
+      seqRef.current.log += 1;
+      setLogState(null);
       return;
     }
-    expandedRef.current = task;
-    setExpandedLog(task);
-    setLogText("");
-    setLogTruncated(false);
-    setLogFilter("");
+    const next = emptyLog(task);
+    liveRef.current.log = next;
+    setLogState(next);
     void loadLog(task);
   };
 
+  const toggleTree = () => {
+    if (treeOpen) {
+      seqRef.current.tree += 1;
+      setTreeLoading(false);
+      setList([]);
+      setTreeOpen(false);
+      disarmMissing("proc:", false);
+      return;
+    }
+    setTreeOpen(true);
+  };
+
+  const stopTask = (task: Task) =>
+    void runAction(
+      `bg:${task.key}`,
+      () => stopBgTask(task.owner, task.id),
+      () => liveRef.current.refresh(),
+    );
+
+  const killProc = (pid: number) =>
+    void runAction(
+      procKeyOf(pid),
+      () => killSessionProcess(session.id, pid),
+      () => liveRef.current.refreshTree(),
+    );
+
+  const logText = logState?.text ?? "";
+  const logFilter = logState?.filter ?? "";
   const filteredLog = useMemo(() => {
     const tokens = logFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (tokens.length === 0 || !logText) {
@@ -285,6 +354,7 @@ export function TasksTab(props: { session: Session }) {
     return { active: true, text: kept.join("\n"), matched: kept.length, total: lines.length };
   }, [logText, logFilter]);
 
+  const depths = useMemo(() => processDepths(list), [list]);
   const summaryParts: string[] = [];
   if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个后台任务`);
   if (treeOpen && list.length > 0) summaryParts.push(`${list.length} 个进程`);
@@ -313,8 +383,8 @@ export function TasksTab(props: { session: Session }) {
             {bgTasks.map((task) => {
               const badge = bgStatusMeta(task);
               const stopKey = `bg:${task.key}`;
-              const armed = killConfirm.armed === stopKey;
-              const isOpen = expandedLog?.key === task.key;
+              const armed = confirmArmed === stopKey;
+              const isOpen = logState?.task.key === task.key;
               const isRunning = task.status === "running";
               const stopLabel = task.kind === "timer" ? "取消" : "停止";
               return (
@@ -328,7 +398,7 @@ export function TasksTab(props: { session: Session }) {
                     </span>
                     <div className={styles.actions}>
                       {task.kind === "command" ? (
-                        <Button size="xs" onClick={() => toggleLog(task)}>
+                        <Button size="xs" disabled={!connected} onClick={() => toggleLog(task)}>
                           {isOpen ? "收起日志" : "日志"}
                         </Button>
                       ) : null}
@@ -336,12 +406,10 @@ export function TasksTab(props: { session: Session }) {
                         <Button
                           size="xs"
                           variant={armed ? "danger" : undefined}
-                          disabled={stoppingTaskId === task.key}
-                          onClick={() =>
-                            killConfirm.trigger(stopKey, () => void handleStopBg(task))
-                          }
+                          disabled={!connected || busyKeys.includes(stopKey)}
+                          onClick={() => triggerConfirm(stopKey, () => stopTask(task))}
                         >
-                          {stoppingTaskId === task.key
+                          {busyKeys.includes(stopKey)
                             ? "处理中…"
                             : armed
                               ? `确认${stopLabel}`
@@ -369,20 +437,24 @@ export function TasksTab(props: { session: Session }) {
                   {!isOpen && task.log_preview ? (
                     <div className={styles.logPreview}>{task.log_preview}</div>
                   ) : null}
-                  {isOpen ? (
+                  {isOpen && logState ? (
                     <div className={styles.logBox}>
                       <div className={styles.logBar}>
                         <span className={styles.logMeta}>
-                          {logLoading
+                          {logState.loading
                             ? "读取日志中…"
-                            : logTruncated
+                            : logState.truncated
                               ? "尾部日志（已截断）"
                               : "输出日志"}
                           {filteredLog.active
                             ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行`
                             : ""}
                         </span>
-                        <Button size="xs" disabled={logLoading} onClick={() => void loadLog(task)}>
+                        <Button
+                          size="xs"
+                          disabled={logState.loading || !connected}
+                          onClick={() => void loadLog(task)}
+                        >
                           刷新
                         </Button>
                       </div>
@@ -435,51 +507,48 @@ export function TasksTab(props: { session: Session }) {
           <button
             type="button"
             aria-expanded={treeOpen}
-            onClick={() => setTreeOpen((v) => !v)}
+            onClick={toggleTree}
             className={styles.treeToggle}
           >
             <Icon name={treeOpen ? "chevD" : "chevR"} size={14} />
             会话进程树
           </button>
-          {!treeOpen ? null : loading && list.length === 0 ? (
+          {!treeOpen ? null : treeLoading && list.length === 0 ? (
             <div className={styles.empty}>正在扫描…</div>
           ) : list.length === 0 ? (
             <div className={styles.empty}>暂无活跃进程</div>
           ) : (
-            (() => {
-              const depths = processDepths(list);
-              return list.map((p) => {
-                const key = String(p.pid);
-                const armed = killConfirm.armed === key;
-                const depth = depths.get(p.pid) ?? 0;
-                const depthCls =
-                  depth >= 2 ? styles.grandChildRow : depth === 1 ? styles.childRow : "";
-                return (
-                  <div key={p.pid} className={depthCls ? `${styles.row} ${depthCls}` : styles.row}>
-                    <div className={styles.rowTop}>
-                      <span className={styles.procName}>{shortProcessName(p.command)}</span>
-                      {!p.is_root && isAdmin ? (
-                        <Button
-                          size="xs"
-                          variant={armed ? "danger" : undefined}
-                          disabled={killingPid === p.pid}
-                          onClick={() => killConfirm.trigger(key, () => void handleKill(p.pid))}
-                        >
-                          {killingPid === p.pid ? "终止中…" : armed ? "确认终止" : "终止"}
-                        </Button>
-                      ) : null}
-                    </div>
-                    <div className={styles.statsRow}>
-                      <span className={styles.pid}>PID {p.pid}</span>
-                      <span className={styles.stat}>CPU {cpuText(p.cpu_percent_tenths)}</span>
-                      <span className={styles.stat}>{memorySize(p.memory_bytes)}</span>
-                      <span className={styles.stat}>{p.elapsed}</span>
-                    </div>
-                    <div className={styles.cmd}>{p.command}</div>
+            list.map((p) => {
+              const procKey = procKeyOf(p.pid);
+              const armed = confirmArmed === procKey;
+              const depth = depths.get(p.pid) ?? 0;
+              const depthCls =
+                depth >= 2 ? styles.grandChildRow : depth === 1 ? styles.childRow : "";
+              return (
+                <div key={p.pid} className={depthCls ? `${styles.row} ${depthCls}` : styles.row}>
+                  <div className={styles.rowTop}>
+                    <span className={styles.procName}>{shortProcessName(p.command)}</span>
+                    {!p.is_root && isAdmin ? (
+                      <Button
+                        size="xs"
+                        variant={armed ? "danger" : undefined}
+                        disabled={!connected || busyKeys.includes(procKey)}
+                        onClick={() => triggerConfirm(procKey, () => killProc(p.pid))}
+                      >
+                        {busyKeys.includes(procKey) ? "终止中…" : armed ? "确认终止" : "终止"}
+                      </Button>
+                    ) : null}
                   </div>
-                );
-              });
-            })()
+                  <div className={styles.statsRow}>
+                    <span className={styles.pid}>PID {p.pid}</span>
+                    <span className={styles.stat}>CPU {cpuText(p.cpu_percent_tenths)}</span>
+                    <span className={styles.stat}>{memorySize(p.memory_bytes)}</span>
+                    <span className={styles.stat}>{p.elapsed}</span>
+                  </div>
+                  <div className={styles.cmd}>{p.command}</div>
+                </div>
+              );
+            })
           )}
         </div>
       </div>
