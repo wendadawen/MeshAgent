@@ -1,6 +1,7 @@
 //! macOS：仅限制会话私有资料，不改变厂商对项目、网络或普通工具的授权。
 //! 使用独立参数传递路径，绝不将路径或用户输入插值到策略代码中。
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -44,7 +45,7 @@ impl Policy {
             .push_str(&format!("(deny file-read* file-write* {filter})\n"));
         // Node 的 realpath 和 SQLite 会逐级 lstat；禁止祖先元数据会让 Cursor 静默降级为内存库。
         // 仅允许精确路径的元数据，不允许枚举目录，也不放开同级会话或文件的访问。
-        let mut parents = std::collections::BTreeSet::new();
+        let mut parents = BTreeSet::new();
         for path in exceptions {
             for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
                 if !parents.insert(parent) {
@@ -54,6 +55,21 @@ impl Policy {
                 self.rules
                     .push_str(&format!("(allow file-read-metadata (literal {literal}))\n"));
             }
+        }
+    }
+
+    fn protect_readonly_file(&mut self, root: &Path, allowed: Option<&Path>) {
+        self.protect(root, &[]);
+        if let Some(file) = allowed {
+            for parent in file.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+                let literal = self.parameter(parent);
+                self.rules
+                    .push_str(&format!("(allow file-read-metadata (literal {literal}))\n"));
+            }
+            let literal = self.parameter(file);
+            self.rules.push_str(&format!(
+                "(allow file-read-data file-read-metadata (literal {literal}))\n"
+            ));
         }
     }
 
@@ -69,6 +85,14 @@ impl Policy {
             .arg(bin);
         cmd
     }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// 目录允许尚未创建；解析已存在的前缀以覆盖 /var 与 /private/var 等别名。
@@ -127,12 +151,7 @@ fn cursor_profile(
         }
     }
     let mut permitted = None;
-    if let Some(id) = external_id.filter(|id| {
-        !id.is_empty()
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    }) {
+    if let Some(id) = external_id.filter(|id| valid_id(id)) {
         let legacy = physical(&original.join("acp-sessions"))?.join(id);
         let target = sessions.join(id);
         if fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir()) {
@@ -162,8 +181,14 @@ pub(super) fn command(
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位 HOME"))?;
     let home = PathBuf::from(home).canonicalize()?;
     let data = scope.data_dir.canonicalize()?;
-    let sessions = data.join("sessions");
+    let sessions = physical(&data.join("sessions"))?;
     let own = sessions.join(&scope.session_id);
+    if fs::symlink_metadata(&own).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "会话目录不能是符号链接",
+        ));
+    }
     let cwd = cwd.canonicalize()?;
     let mut policy = Policy::default();
     let mut allow = vec![own.as_path()];
@@ -183,6 +208,17 @@ pub(super) fn command(
         private_dir(&own)?;
     }
     policy.protect(&sessions, &allow);
+    // 会话私有厂商目录仅对本会话对应厂商可见；托管命令与同会话其他厂商不得读写。
+    for (kind, subdir) in [
+        (ProviderKind::Cursor, "cursor"),
+        (ProviderKind::Codex, "codex"),
+        (ProviderKind::Claude, "claude"),
+        (ProviderKind::Agy, "agy-home"),
+    ] {
+        if agent.map(|(provider, _)| provider) != Some(kind) {
+            policy.protect(&own.join(subdir), &[]);
+        }
+    }
     for name in [
         "mesh.db",
         "mesh.db-shm",
@@ -191,19 +227,27 @@ pub(super) fn command(
         "server.log",
         "server.log.1",
         "pairing.code",
+        "secrets",
+        "background-tasks",
     ] {
-        policy.protect(&data.join(name), &[]);
+        policy.protect(&physical(&data.join(name))?, &[]);
     }
     for (dir, file) in [
         ("bg-tokens", format!("{}.token", scope.session_id)),
         ("runtime", format!("team-{}.token", scope.session_id)),
     ] {
-        let root = data.join(dir);
-        policy.protect(&root, &[&root.join(file)]);
+        let root = physical(&data.join(dir))?;
+        let token = agent.map(|_| root.join(&file));
+        policy.protect_readonly_file(&root, token.as_deref());
     }
     let default_data = physical(&home.join(".meshagent"))?;
-    if data != default_data && !data.starts_with(&default_data) {
-        policy.protect(&default_data, &[]);
+    if data != default_data {
+        let allow_data: Vec<_> = data
+            .starts_with(&default_data)
+            .then_some(data.as_path())
+            .into_iter()
+            .collect();
+        policy.protect(&default_data, &allow_data);
     }
     let (cursor, legacy) = if let Some((ProviderKind::Cursor, id)) = agent {
         let (profile, legacy) = cursor_profile(&home, &own, id)?;

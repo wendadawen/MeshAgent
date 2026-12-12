@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use mesh_protocol::ProviderKind;
 
-use super::{Policy, physical, private_dir};
+use super::{Policy, physical, private_dir, valid_id};
 
 const CODEX: &[&str] = &[
     "auth.json",
@@ -185,6 +185,7 @@ pub(super) fn configure(
                 "session_index.jsonl",
                 "state_5.sqlite",
                 "state_5.sqlite-wal",
+                "state_5.sqlite-shm",
             ][..],
         ),
         (
@@ -203,6 +204,7 @@ pub(super) fn configure(
                 "history.jsonl",
                 "conversation_summaries.db",
                 "conversation_summaries.db-wal",
+                "conversation_summaries.db-shm",
             ][..],
         ),
     ] {
@@ -251,13 +253,7 @@ pub(super) fn configure(
                 _ => continue,
             };
             config(&root, &profile, names)?;
-            if let Some(id) = id.filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            }) {
+            if let Some(id) = id.filter(|id| valid_id(id)) {
                 for source in legacy_paths(&root, kind, id)? {
                     if mount_legacy(&root, &profile, &source)? {
                         allowed.push(source);
@@ -281,7 +277,13 @@ pub(super) fn configure(
             let dir = root.join(name);
             let actual = physical(&dir)?;
             if actual != dir {
-                // 兼容用户将原生历史目录移到其他卷后再软链回来；只映射同一条旧记录。
+                if home.starts_with(&actual) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "原生历史目录不能指向 HOME 或其上级",
+                    ));
+                }
+                // 兼容用户将已知原生历史目录移到其他卷后再软链回来；只映射同一条旧记录，绝不因 cwd 重叠跳过保护。
                 let mapped: Vec<_> = allowed
                     .iter()
                     .filter_map(|path| path.strip_prefix(&dir).ok())
