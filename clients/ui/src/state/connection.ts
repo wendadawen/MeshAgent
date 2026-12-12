@@ -238,6 +238,7 @@ function clearHubState() {
   useMesh.setState((s) => ({
     idleMinutes: null,
     enabledModels: {},
+    delegatedModels: {},
     autoCompact: {},
     relayUrl: null,
     quotas: [],
@@ -441,6 +442,7 @@ export function applyHubSettingsReply(
   useMesh.setState({
     idleMinutes: reply.idle_minutes,
     enabledModels: reply.enabled_models,
+    delegatedModels: reply.delegated_models ?? {},
     autoCompact: reply.auto_compact ?? {},
     relayUrl: reply.relay_url ?? null,
   });

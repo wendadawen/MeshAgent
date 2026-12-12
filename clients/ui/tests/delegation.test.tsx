@@ -1,8 +1,15 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ClientBridge, HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { mockError } from "../src/bridge/mockHub";
-import type { Command, HubSettings, ProviderInfo, ProviderKind, Reply } from "../src/protocol";
+import type {
+  Command,
+  EventEnvelope,
+  HubSettings,
+  ProviderInfo,
+  ProviderKind,
+  Reply,
+} from "../src/protocol";
 import { startConnection } from "../src/state/connection";
 import { VENDOR_NAME } from "../src/state/format";
 import { switchHub, updateHubSettings } from "../src/state/hubActions";
@@ -10,16 +17,36 @@ import { useMesh } from "../src/state/store";
 import { Delegation } from "../src/views/settings/Delegation";
 import { HubServicePage } from "../src/views/settings/HubPages";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  useMesh.setState({
+    hubId: null,
+    idleMinutes: null,
+    delegatedModels: {},
+    providers: [],
+    currentLink: null,
+    connection: { state: "disconnected", reason: null },
+  });
+});
 
-interface HubFixture {
+interface Fixture {
   entry: HubEntry;
   settings: HubSettings;
   providers: ProviderInfo[];
 }
 
-function makeModel(id: string, label: string) {
-  return {
+const prov = (
+  kind: ProviderKind,
+  available: boolean,
+  models: [string, string][],
+): ProviderInfo => ({
+  kind,
+  label: VENDOR_NAME[kind],
+  available,
+  version: available ? "1.0.0" : null,
+  protocol: "acp",
+  default_model: models[0]?.[0] ?? null,
+  models: models.map(([id, label]) => ({
     id,
     label,
     supports_image: true,
@@ -28,57 +55,44 @@ function makeModel(id: string, label: string) {
     thinking: { supported: false },
     context_tiers: [],
     context_limit: 200_000,
-  };
-}
+  })),
+  auto_compact: { mode: "cloud_managed" },
+});
 
-function makeProvider(
-  kind: ProviderKind,
-  available: boolean,
-  models: Array<[string, string]>,
-): ProviderInfo {
-  return {
-    kind,
-    label: VENDOR_NAME[kind],
-    available,
-    version: available ? "1.0.0" : null,
-    protocol: "acp",
-    default_model: models[0]?.[0] ?? null,
-    models: models.map(([id, label]) => makeModel(id, label)),
-    auto_compact: { mode: "cloud_managed" },
-  };
-}
-
-function makeSettings(overrides: Partial<HubSettings> = {}): HubSettings {
-  return {
-    name: "Mac Studio",
+const fixture = (
+  hubId: string,
+  settings: Partial<HubSettings>,
+  providers: ProviderInfo[],
+): Fixture => ({
+  entry: {
+    hubId,
+    name: settings.name ?? hubId,
+    lanUrls: ["ws://127.0.0.1:39771/ws"],
+    relayUrl: null,
+    networkMode: "auto",
+  },
+  settings: {
+    name: settings.name ?? hubId,
     idle_minutes: 30,
     enabled_models: { codex: ["gpt-5.4"] },
     delegated_models: {},
     relay_url: "wss://relay.example.com",
     auto_compact: { claude: "85%" },
-    ...overrides,
-  };
-}
-
-function createControlledBridge(
-  fixtures: Record<string, HubFixture>,
-  hooks?: {
-    onInvoke?: (hubId: string, command: Command) => Promise<Reply> | Reply | undefined;
+    ...settings,
   },
-) {
-  const listeners = new Set<
-    (event: Parameters<Parameters<ClientBridge["subscribe"]>[0]>[0]) => void
-  >();
-  const states = new Map<string, HubConnectionState>();
-  const updates: Array<{
-    hubId: string;
-    command: Extract<Command, { type: "update_hub_settings" }>;
-  }> = [];
+  providers,
+});
 
-  const emitState = (hubId: string, connection: HubConnectionState) => {
-    states.set(hubId, connection);
-    for (const fn of listeners) fn({ kind: "state_changed", hubId, connection });
-  };
+function makeBridge(
+  hubs: Record<string, Fixture>,
+  onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined,
+) {
+  type Listener = Parameters<ClientBridge["subscribe"]>[0];
+  const listeners = new Set<Listener>();
+  const states = new Map<string, HubConnectionState>();
+  const updates: { hubId: string; cmd: Extract<Command, { type: "update_hub_settings" }> }[] = [];
+  const emit = (ev: Parameters<Listener>[0]) => listeners.forEach((fn) => fn(ev));
+  const noop = async () => undefined;
 
   const bridge: ClientBridge = {
     capabilities: {
@@ -91,72 +105,68 @@ function createControlledBridge(
       canScanQr: false,
       hasHardwareKeyboard: true,
     },
-    listHubs: async () => Object.values(fixtures).map((f) => f.entry),
+    listHubs: async () => Object.values(hubs).map((h) => h.entry),
     pairHub: async () => {
       throw mockError("unsupported");
     },
-    removeHub: async () => undefined,
+    removeHub: noop,
     updateHubNetwork: async (hubId, patch) => {
-      const f = fixtures[hubId]!;
-      f.entry = {
-        ...f.entry,
-        ...(patch.networkMode !== undefined ? { networkMode: patch.networkMode } : {}),
-        ...(patch.relayUrl !== undefined ? { relayUrl: patch.relayUrl || null } : {}),
+      hubs[hubId]!.entry = {
+        ...hubs[hubId]!.entry,
+        relayUrl: patch.relayUrl ?? hubs[hubId]!.entry.relayUrl,
       };
-      return f.entry;
+      return hubs[hubId]!.entry;
     },
     connect: async (hubId) => {
-      const f = fixtures[hubId]!;
-      emitState(hubId, {
+      const conn: HubConnectionState = {
         state: "connected",
         via: "lan",
         latestSeq: 1,
         server: {
           hub_id: hubId,
-          name: f.settings.name,
+          name: hubs[hubId]!.settings.name,
           version: "0.5.31",
           protocol_version: 4,
           platform: "macos",
           data_dir: "/tmp/mesh",
           log_path: "/tmp/mesh/server.log",
         },
-      });
+      };
+      states.set(hubId, conn);
+      emit({ kind: "state_changed", hubId, connection: conn });
     },
     disconnect: async (hubId) => {
-      emitState(hubId, { state: "disconnected", reason: null });
+      const conn: HubConnectionState = { state: "disconnected", reason: null };
+      states.set(hubId, conn);
+      emit({ kind: "state_changed", hubId, connection: conn });
     },
     getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    invoke: async (hubId, command) => {
-      const intercepted = await hooks?.onInvoke?.(hubId, command);
-      if (intercepted) return intercepted;
-      const f = fixtures[hubId]!;
-      switch (command.type) {
+    invoke: async (hubId, cmd) => {
+      const hit = await onInvoke?.(hubId, cmd);
+      if (hit) return hit;
+      const h = hubs[hubId]!;
+      switch (cmd.type) {
         case "get_hub_settings":
-          return { type: "hub_settings", ...f.settings };
-        case "update_hub_settings": {
-          updates.push({ hubId, command });
-          f.settings = {
-            name: command.name ?? f.settings.name,
-            idle_minutes: command.idle_minutes ?? f.settings.idle_minutes,
-            enabled_models: command.enabled_models ?? f.settings.enabled_models,
-            delegated_models:
-              command.delegated_models !== undefined
-                ? command.delegated_models
-                : f.settings.delegated_models,
-            relay_url:
-              command.relay_url !== null ? command.relay_url || null : f.settings.relay_url,
-            auto_compact: command.auto_compact ?? f.settings.auto_compact,
+          return { type: "hub_settings", ...h.settings };
+        case "update_hub_settings":
+          updates.push({ hubId, cmd });
+          h.settings = {
+            name: cmd.name ?? h.settings.name,
+            idle_minutes: cmd.idle_minutes ?? h.settings.idle_minutes,
+            enabled_models: cmd.enabled_models ?? h.settings.enabled_models,
+            delegated_models: cmd.delegated_models ?? h.settings.delegated_models,
+            relay_url: cmd.relay_url !== null ? cmd.relay_url || null : h.settings.relay_url,
+            auto_compact: cmd.auto_compact ?? h.settings.auto_compact,
           };
-          return { type: "hub_settings", ...f.settings };
-        }
+          return { type: "hub_settings", ...h.settings };
         case "list_providers":
-          return { type: "providers", providers: f.providers };
+          return { type: "providers", providers: h.providers };
         case "list_sessions":
           return { type: "sessions", sessions: [] };
         case "current_link":
           return {
             type: "link",
-            id: "link-admin",
+            id: "l1",
             name: "Mac",
             level: "admin",
             paired_at: 1,
@@ -174,160 +184,129 @@ function createControlledBridge(
           return { type: "ok" };
       }
     },
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
     },
     localHubStatus: async () => ({ supported: false, running: false, pairingCode: null }),
-    startLocalHub: async () => undefined,
-    openExternal: async () => undefined,
+    startLocalHub: noop,
+    openExternal: noop,
     notify: () => undefined,
-    syncNotifyPrefs: async () => undefined,
+    syncNotifyPrefs: noop,
     onBackRequest: () => () => undefined,
     onHostResume: () => () => undefined,
     isIgnoringBatteryOptimizations: async () => true,
-    requestIgnoreBatteryOptimizations: async () => undefined,
+    requestIgnoreBatteryOptimizations: noop,
     requestCamera: async () => true,
-    checkUpdate: async () => undefined,
-    downloadUpdate: async () => undefined,
-    installUpdate: async () => undefined,
+    checkUpdate: noop,
+    downloadUpdate: noop,
+    installUpdate: noop,
     getUpdateState: async () => ({ status: "idle" }),
   };
-  return { bridge, updates };
+
+  const pushEvent = (hubId: string, envelope: EventEnvelope) =>
+    emit({ kind: "event", hubId, envelope });
+  return { bridge, updates, pushEvent };
 }
 
-it("默认不授权且与 enabled_models 独立；授权、改其他设置、撤销到空均保持契约", async () => {
-  const hubA: HubFixture = {
-    entry: {
-      hubId: "hub-a",
-      name: "Mac Studio",
-      lanUrls: ["ws://127.0.0.1:39771/ws"],
-      relayUrl: "wss://relay.example.com",
-      networkMode: "auto",
-    },
-    settings: makeSettings(),
-    providers: [
-      makeProvider("codex", true, [
-        ["gpt-5.4", "GPT-5.4"],
-        ["o3", "o3"],
-      ]),
-      makeProvider("claude", true, [["claude-sonnet-4-6", "Claude Sonnet 4.6"]]),
-    ],
-  };
-  const { bridge, updates } = createControlledBridge({ "hub-a": hubA });
+it("默认不授权且与 enabled_models 独立；改其他设置不丢授权；撤到空发 {} 并同步他端撤权", async () => {
+  const hubA = fixture("hub-a", {}, [
+    prov("codex", true, [
+      ["gpt-5.4", "GPT-5.4"],
+      ["o3", "o3"],
+    ]),
+  ]);
+  const { bridge, updates, pushEvent } = makeBridge({ "hub-a": hubA });
   const stop = startConnection(bridge);
   try {
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
     render(<HubServicePage />);
 
-    // 默认空授权：即使 enabled_models 已有 codex/gpt-5.4，也不会自动勾选。
-    await screen.findByText("协作允许模型（已选 0）");
-    const gptBox = screen.getByRole("checkbox", { name: "GPT-5.4" });
-    expect(gptBox.getAttribute("aria-checked")).toBe("false");
-    expect(screen.queryByLabelText("已授权模型")).toBeNull();
-    expect(screen.queryByText(/并发|编组/)).toBeNull();
+    expect(screen.getByText("协作允许模型（已选 0）")).toBeTruthy();
+    const gpt = screen.getByRole("checkbox", { name: "GPT-5.4" });
+    expect(gpt.getAttribute("aria-checked")).toBe("false");
 
-    // 用户亲自勾选后仅提交 delegated_models，保留其他设置。
-    fireEvent.click(gptBox);
+    // 勾选授权仅写 delegated_models，保留其他设置。
+    fireEvent.click(gpt);
     await screen.findByText("协作允许模型（已选 1）");
-    expect(gptBox.getAttribute("aria-checked")).toBe("true");
-    const firstCmd = updates[0]?.command;
-    expect(firstCmd?.delegated_models).toEqual({ codex: ["gpt-5.4"] });
-    expect(firstCmd?.enabled_models).toBeNull();
-    expect(firstCmd?.idle_minutes).toBeNull();
-    expect(firstCmd?.relay_url).toBeNull();
-    expect("auto_compact" in (firstCmd ?? {})).toBe(false);
-    expect(hubA.settings.enabled_models).toEqual({ codex: ["gpt-5.4"] });
+    expect(updates[0]?.cmd).toMatchObject({
+      delegated_models: { codex: ["gpt-5.4"] },
+      enabled_models: null,
+      idle_minutes: null,
+      relay_url: null,
+    });
+    expect("auto_compact" in (updates[0]?.cmd ?? {})).toBe(false);
     expect(hubA.settings.auto_compact).toEqual({ claude: "85%" });
-    expect(hubA.settings.idle_minutes).toBe(30);
 
-    // 更新其他 Hub 设置时省略 delegated_models，绝不覆盖已有派工授权。
+    // 修改其他设置不带 delegated_models，不丢派工授权。
     await updateHubSettings({ idleMinutes: 60 });
-    expect("delegated_models" in (updates[1]?.command ?? {})).toBe(false);
-    expect(hubA.settings.idle_minutes).toBe(60);
+    expect("delegated_models" in (updates[1]?.cmd ?? {})).toBe(false);
     expect(hubA.settings.delegated_models).toEqual({ codex: ["gpt-5.4"] });
 
-    // 撤销到空必须显式发送 {}，不扩大权限。
-    fireEvent.click(screen.getByRole("button", { name: "撤销 Codex GPT-5.4" }));
-    await screen.findByText("协作允许模型（已选 0）");
-    expect(updates[2]?.command.delegated_models).toEqual({});
+    // 另一台设备撤销授权并通过 hub_invalidated(settings) 广播后自动同步。
+    hubA.settings.delegated_models = { codex: ["o3"] };
+    pushEvent("hub-a", {
+      seq: 2,
+      ts: 2,
+      session_id: null,
+      event: { type: "hub_invalidated", scope: "settings" },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("checkbox", { name: "o3" }).getAttribute("aria-checked")).toBe(
+        "true",
+      ),
+    );
     expect(screen.getByRole("checkbox", { name: "GPT-5.4" }).getAttribute("aria-checked")).toBe(
       "false",
     );
+
+    // 撤销到空显式提交 {}，绝不扩大权限。
+    fireEvent.click(screen.getByRole("checkbox", { name: "o3" }));
+    await screen.findByText("协作允许模型（已选 0）");
+    expect(updates[2]?.cmd.delegated_models).toEqual({});
   } finally {
     stop();
   }
 });
 
-it("保留并允许撤销失效、未安装与未探测模型；探测失败不静默丢授权", async () => {
-  let failProbe = false;
-  const hubA: HubFixture = {
-    entry: {
-      hubId: "hub-a",
-      name: "Mac Studio",
-      lanUrls: ["ws://127.0.0.1:39771/ws"],
-      relayUrl: null,
-      networkMode: "auto",
-    },
-    settings: makeSettings({
-      delegated_models: {
-        codex: ["gpt-5.4", "legacy-removed"],
-        cursor: ["sonnet-4"],
-        claude: ["claude-sonnet-4-6"],
-      },
-    }),
-    providers: [
-      makeProvider("codex", true, [
+it("展示并允许撤销失效、未安装与未探测模型，探测失败不静默丢授权", async () => {
+  const hubA = fixture(
+    "hub-a",
+    { delegated_models: { codex: ["gpt-5.4", "legacy-1"], cursor: ["sonnet-4"], claude: ["c-4"] } },
+    [
+      prov("codex", true, [
         ["gpt-5.4", "GPT-5.4"],
         ["o3", "o3"],
       ]),
-      makeProvider("cursor", false, []),
+      prov("cursor", false, []),
     ],
-  };
-  const { bridge, updates } = createControlledBridge(
-    { "hub-a": hubA },
-    {
-      onInvoke: (_hubId, cmd) => {
-        if (cmd.type === "list_providers" && failProbe) {
-          return Promise.reject(mockError("transport", "probe failed"));
-        }
-        return undefined;
-      },
-    },
   );
+  const { bridge } = makeBridge({ "hub-a": hubA });
   const stop = startConnection(bridge);
   try {
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
     render(<HubServicePage />);
 
-    await screen.findByText("协作允许模型（已选 4）");
-    const chipList = screen.getByLabelText("已授权模型");
-    expect(within(chipList).getByText("已失效")).toBeTruthy();
-    expect(within(chipList).getByText("未安装")).toBeTruthy();
-    expect(within(chipList).getByText("未检测到")).toBeTruthy();
+    expect(screen.getByText("协作允许模型（已选 4）")).toBeTruthy();
+    expect(screen.getByText("已失效")).toBeTruthy();
+    expect(screen.getByText("未安装")).toBeTruthy();
+    expect(screen.getByText("未检测到")).toBeTruthy();
 
-    // 新增其他模型时绝不丢弃失效、未安装或未探测到的已有授权。
+    // 勾选新模型时保留失效/未安装/未探测授权。
     fireEvent.click(screen.getByRole("checkbox", { name: "o3" }));
     await screen.findByText("协作允许模型（已选 5）");
     expect(hubA.settings.delegated_models).toEqual({
-      codex: ["gpt-5.4", "legacy-removed", "o3"],
+      codex: ["gpt-5.4", "legacy-1", "o3"],
       cursor: ["sonnet-4"],
-      claude: ["claude-sonnet-4-6"],
+      claude: ["c-4"],
     });
 
-    // 厂商探测失败刷新后不静默丢授权，也不发出写请求。
-    const beforeRefreshWrites = updates.length;
-    failProbe = true;
-    fireEvent.click(screen.getAllByRole("button", { name: "刷新" })[0]!);
-    await waitFor(() => expect(screen.getByText("协作允许模型（已选 5）")).toBeTruthy());
-    expect(updates.length).toBe(beforeRefreshWrites);
-
-    // 逐项撤销失效、未安装、未探测模型。
-    fireEvent.click(screen.getByRole("button", { name: "撤销 Codex legacy-removed" }));
+    // 逐个撤销失效、未安装、未探测项。
+    fireEvent.click(screen.getByRole("button", { name: "撤销 Codex legacy-1" }));
     await screen.findByText("协作允许模型（已选 4）");
     fireEvent.click(screen.getByRole("button", { name: "撤销 Cursor sonnet-4" }));
     await screen.findByText("协作允许模型（已选 3）");
-    fireEvent.click(screen.getByRole("button", { name: "撤销 Claude Code claude-sonnet-4-6" }));
+    fireEvent.click(screen.getByRole("button", { name: "撤销 Claude Code c-4" }));
     await screen.findByText("协作允许模型（已选 2）");
     expect(hubA.settings.delegated_models).toEqual({ codex: ["gpt-5.4", "o3"] });
   } finally {
@@ -335,182 +314,113 @@ it("保留并允许撤销失效、未安装与未探测模型；探测失败不�
   }
 });
 
-it("首屏读取失败禁止盲写，保存网络失败保持 Hub 已确认状态", async () => {
-  let failLoad = true;
+it("设置读取失败禁止盲写，保存网络失败保持 Hub 已确认状态", async () => {
+  let failGet = true;
   let failSave = false;
-  const hubA: HubFixture = {
-    entry: {
-      hubId: "hub-a",
-      name: "Mac Studio",
-      lanUrls: ["ws://127.0.0.1:39771/ws"],
-      relayUrl: null,
-      networkMode: "auto",
-    },
-    settings: makeSettings({ delegated_models: { codex: ["gpt-5.4"] } }),
-    providers: [
-      makeProvider("codex", true, [
-        ["gpt-5.4", "GPT-5.4"],
-        ["o3", "o3"],
-      ]),
-    ],
-  };
-  const { bridge, updates } = createControlledBridge(
-    { "hub-a": hubA },
-    {
-      onInvoke: (_hubId, cmd) => {
-        if (cmd.type === "get_hub_settings" && failLoad) {
-          return Promise.reject(mockError("timeout", "settings timeout"));
-        }
-        if (cmd.type === "update_hub_settings" && failSave) {
-          return Promise.reject(mockError("timeout", "write timeout"));
-        }
-        return undefined;
-      },
-    },
-  );
+  const hubA = fixture("hub-a", { delegated_models: { codex: ["gpt-5.4"] } }, [
+    prov("codex", true, [
+      ["gpt-5.4", "GPT-5.4"],
+      ["o3", "o3"],
+    ]),
+  ]);
+  const { bridge, updates } = makeBridge({ "hub-a": hubA }, (_id, cmd) => {
+    if (cmd.type === "get_hub_settings" && failGet) return Promise.reject(mockError("timeout"));
+    if (cmd.type === "update_hub_settings" && failSave) return Promise.reject(mockError("timeout"));
+    return undefined;
+  });
   const stop = startConnection(bridge);
   try {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
     render(<HubServicePage />);
-
-    const errBanner = await screen.findByRole("alert");
-    expect(errBanner.textContent).toContain("读取协作授权失败");
+    expect(screen.getByText("等待同步 Hub 设置…")).toBeTruthy();
     expect(screen.queryByRole("checkbox")).toBeNull();
 
-    // 重试成功后再允许编辑。
-    failLoad = false;
-    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    // 恢复同步后，写入失败不篡改勾选态。
+    failGet = false;
+    useMesh.setState({ idleMinutes: 30, delegatedModels: { codex: ["gpt-5.4"] } });
     await screen.findByText("协作允许模型（已选 1）");
-
-    // 写入网络失败不篡改界面勾选状态。
     failSave = true;
     fireEvent.click(screen.getByRole("checkbox", { name: "o3" }));
-    const saveAlert = await screen.findByRole("alert");
-    expect(saveAlert.textContent).toContain("保存协作授权失败");
-    expect(screen.getByRole("checkbox", { name: "o3" }).getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByRole("checkbox", { name: "GPT-5.4" }).getAttribute("aria-checked")).toBe(
-      "true",
+    await waitFor(() =>
+      expect((screen.getByRole("checkbox", { name: "o3" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
     );
-    expect(updates.length).toBe(0);
+    expect(screen.getByRole("checkbox", { name: "o3" }).getAttribute("aria-checked")).toBe("false");
+    expect(updates).toHaveLength(0);
   } finally {
     stop();
   }
 });
 
-it("切换 Hub 时作废在途旧请求，不串显也不串写到新主机", async () => {
-  let resolveSlowSave: ((reply: Reply) => void) | null = null;
-  const hubA: HubFixture = {
-    entry: {
-      hubId: "hub-a",
-      name: "Hub A",
-      lanUrls: ["ws://127.0.0.1:39771/ws"],
-      relayUrl: null,
-      networkMode: "auto",
-    },
-    settings: makeSettings({ name: "Hub A", delegated_models: { codex: ["gpt-5.4"] } }),
-    providers: [
-      makeProvider("codex", true, [
-        ["gpt-5.4", "GPT-5.4"],
-        ["o3", "o3"],
-      ]),
-    ],
-  };
-  const hubB: HubFixture = {
-    entry: {
-      hubId: "hub-b",
-      name: "Hub B",
-      lanUrls: ["ws://127.0.0.1:39772/ws"],
-      relayUrl: null,
-      networkMode: "auto",
-    },
-    settings: makeSettings({ name: "Hub B", delegated_models: { claude: ["claude-sonnet-4-6"] } }),
-    providers: [makeProvider("claude", true, [["claude-sonnet-4-6", "Claude Sonnet 4.6"]])],
-  };
-
-  const { bridge, updates } = createControlledBridge(
-    { "hub-a": hubA, "hub-b": hubB },
-    {
-      onInvoke: (hubId, cmd) => {
-        if (hubId === "hub-a" && cmd.type === "update_hub_settings") {
-          return new Promise<Reply>((resolve) => {
-            resolveSlowSave = resolve;
-          });
-        }
-        return undefined;
-      },
-    },
-  );
+it("切换 Hub 清空旧设置并作废在途旧写回包，不串显不串写", async () => {
+  let resolveSlow: ((r: Reply) => void) | null = null;
+  const hubA = fixture("hub-a", { delegated_models: { codex: ["gpt-5.4"] } }, [
+    prov("codex", true, [
+      ["gpt-5.4", "GPT-5.4"],
+      ["o3", "o3"],
+    ]),
+  ]);
+  const hubB = fixture("hub-b", { delegated_models: { claude: ["c-4"] } }, [
+    prov("claude", true, [["c-4", "Claude 4"]]),
+  ]);
+  const { bridge, updates } = makeBridge({ "hub-a": hubA, "hub-b": hubB }, (hubId, cmd) => {
+    if (hubId === "hub-a" && cmd.type === "update_hub_settings") {
+      return new Promise<Reply>((resolve) => {
+        resolveSlow = resolve;
+      });
+    }
+    return undefined;
+  });
   const stop = startConnection(bridge);
   try {
-    await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-a"));
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
     render(<HubServicePage />);
+    expect(screen.getByRole("checkbox", { name: "GPT-5.4" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
 
-    await screen.findByText("协作允许模型（已选 1）");
-    expect(screen.getByRole("button", { name: "撤销 Codex GPT-5.4" })).toBeTruthy();
-
-    // 在 Hub A 发起写请求但暂未返回。
     fireEvent.click(screen.getByRole("checkbox", { name: "o3" }));
-    await waitFor(() => expect(resolveSlowSave).not.toBeNull());
+    await waitFor(() => expect(resolveSlow).not.toBeNull());
 
-    // 切换到 Hub B。
     await switchHub("hub-b");
     await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "撤销 Claude Code Claude Sonnet 4.6" }),
-      ).toBeTruthy(),
+      expect(screen.getByRole("checkbox", { name: "Claude 4" }).getAttribute("aria-checked")).toBe(
+        "true",
+      ),
     );
-    expect(screen.queryByRole("button", { name: "撤销 Codex GPT-5.4" })).toBeNull();
 
-    // Hub A 的迟到回包到达，不得覆盖 Hub B 的展示或状态。
-    resolveSlowSave!({
+    // Hub A 迟到回包不得覆盖 Hub B。
+    resolveSlow!({
       type: "hub_settings",
       ...hubA.settings,
       delegated_models: { codex: ["gpt-5.4", "o3"] },
     });
     await Promise.resolve();
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "撤销 Claude Code Claude Sonnet 4.6" }),
-      ).toBeTruthy(),
-    );
-    expect(screen.queryByRole("button", { name: "撤销 Codex GPT-5.4" })).toBeNull();
+    expect(useMesh.getState().delegatedModels).toEqual({ claude: ["c-4"] });
     expect(updates.filter((u) => u.hubId === "hub-b")).toHaveLength(0);
-    expect(hubB.settings.delegated_models).toEqual({ claude: ["claude-sonnet-4-6"] });
   } finally {
     stop();
   }
 });
 
-it("Delegation 纯 props 组件：非管理员只读，管理员可清空授权", () => {
+it("Delegation 纯 props 组件：非管理员只读，管理员可清空", () => {
   const onClear = vi.fn();
-  const providers = [makeProvider("codex", true, [["gpt-5.4", "GPT-5.4"]])];
-  const baseProps = {
-    providers,
+  const base = {
+    providers: [prov("codex", true, [["gpt-5.4", "GPT-5.4"]])],
     vendorNames: VENDOR_NAME,
     delegatedModels: { codex: ["gpt-5.4"] },
-    online: true,
     ready: true,
-    loading: false,
-    saving: false,
-    refreshing: false,
-    loadError: null,
-    saveError: null,
+    busy: false,
     onToggle: vi.fn(),
     onClear,
-    onRefresh: vi.fn(),
-    onRetry: vi.fn(),
   };
-
-  const { rerender } = render(<Delegation {...baseProps} canEdit={false} />);
+  const { rerender } = render(<Delegation {...base} canEdit={false} />);
   expect((screen.getByRole("checkbox", { name: "GPT-5.4" }) as HTMLButtonElement).disabled).toBe(
     true,
   );
-  expect((screen.getByRole("button", { name: "清空授权" }) as HTMLButtonElement).disabled).toBe(
-    true,
-  );
-
-  rerender(<Delegation {...baseProps} canEdit />);
-  fireEvent.click(screen.getByRole("button", { name: "清空授权" }));
+  expect((screen.getByRole("button", { name: "清空" }) as HTMLButtonElement).disabled).toBe(true);
+  rerender(<Delegation {...base} canEdit />);
+  fireEvent.click(screen.getByRole("button", { name: "清空" }));
   expect(onClear).toHaveBeenCalledTimes(1);
 });

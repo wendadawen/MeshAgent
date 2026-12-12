@@ -20,6 +20,7 @@ import {
   canOpenLocalPath,
   capabilities,
   currentHubEpoch,
+  isHubEpoch,
   isOnThisMachine,
   openLocalPath,
 } from "../../state/connection";
@@ -29,18 +30,14 @@ import { readServerLog } from "../../state/workspace";
 import {
   clearDelegatedModels,
   createPairingCode,
-  refreshDelegation,
   revokeLink,
   setHubNetwork,
   startHub,
   stopHub,
-  syncDelegation,
   toggleDelegatedModel,
   updateHubSettings,
   updateLinkLevel,
   upgradeLocalHub,
-  useDelegation,
-  type DelegatedModelsMap,
 } from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -75,6 +72,8 @@ export function HubServicePage() {
   const busy = useMesh((s) => s.localHubBusy);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
+  const providers = useMesh((s) => s.providers);
+  const delegatedModels = useMesh((s) => s.delegatedModels);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
   const stopConfirm = useConfirmAction();
@@ -84,6 +83,22 @@ export function HubServicePage() {
   const logPathText = server?.log_path ? homePath(server.log_path) : "—";
   const canOpenLocal = Boolean(server && isOnThisMachine(current) && canOpenLocalPath());
   const [logOpen, setLogOpen] = useState(false);
+  const [delegationBusy, setDelegationBusy] = useState(false);
+
+  useEffect(() => {
+    setDelegationBusy(false);
+  }, [hubId]);
+
+  const runDelegation = async (task: () => Promise<boolean>) => {
+    if (delegationBusy) return;
+    const epoch = currentHubEpoch();
+    setDelegationBusy(true);
+    try {
+      await task();
+    } finally {
+      if (isHubEpoch(epoch)) setDelegationBusy(false);
+    }
+  };
   return (
     <>
       <Card>
@@ -195,7 +210,18 @@ export function HubServicePage() {
           )}
         </Row>
       </Card>
-      <HubDelegation hubId={hubId} online={online} canEdit={canEdit} />
+      <Delegation
+        providers={providers}
+        vendorNames={VENDOR_NAME}
+        delegatedModels={delegatedModels}
+        ready={idleMinutes !== null}
+        canEdit={canEdit}
+        busy={delegationBusy}
+        onToggle={(provider, modelId) =>
+          void runDelegation(() => toggleDelegatedModel(provider, modelId))
+        }
+        onClear={() => void runDelegation(() => clearDelegatedModels())}
+      />
       <ProcessCard online={online} />
       {logOpen ? (
         <ServerLogModal
@@ -205,42 +231,6 @@ export function HubServicePage() {
         />
       ) : null}
     </>
-  );
-}
-
-const EMPTY_DELEGATED: DelegatedModelsMap = {};
-
-function HubDelegation(props: { hubId: string | null; online: boolean; canEdit: boolean }) {
-  const providers = useMesh((s) => s.providers);
-  const d = useDelegation();
-
-  useEffect(() => {
-    void syncDelegation(props.hubId, props.online);
-  }, [props.hubId, props.online]);
-
-  const sameTarget =
-    props.hubId !== null && d.hubId === props.hubId && d.epoch === currentHubEpoch();
-  const ready = sameTarget && d.loaded;
-
-  return (
-    <Delegation
-      key={props.hubId ?? "none"}
-      providers={providers}
-      vendorNames={VENDOR_NAME}
-      delegatedModels={ready ? d.delegatedModels : EMPTY_DELEGATED}
-      online={props.online}
-      canEdit={props.canEdit}
-      ready={ready}
-      loading={sameTarget && d.loading}
-      saving={sameTarget && d.saving}
-      refreshing={sameTarget && d.refreshing}
-      loadError={sameTarget ? d.loadError : null}
-      saveError={sameTarget ? d.saveError : null}
-      onToggle={(provider, modelId) => void toggleDelegatedModel(provider, modelId)}
-      onClear={() => void clearDelegatedModels()}
-      onRefresh={() => void refreshDelegation()}
-      onRetry={() => void syncDelegation(props.hubId, props.online)}
-    />
   );
 }
 

@@ -1,6 +1,5 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
-import { create } from "zustand";
 import type { HubNetworkPatch } from "../bridge/interface";
 import type { ExternalMcpServer, LinkLevel, ProviderKind, Reply } from "../protocol";
 import {
@@ -15,7 +14,7 @@ import {
   startLocalHub,
   updateHubNetwork,
 } from "./connection";
-import { alertError, errorLine, reportError, unexpected } from "./errors";
+import { alertError, reportError, unexpected } from "./errors";
 import { useMesh } from "./store";
 import type { PendingItem } from "./types";
 
@@ -104,32 +103,11 @@ export async function renameCurrentLink(name: string) {
   }
 }
 
-export type DelegatedModelsMap = Partial<Record<ProviderKind, string[]>>;
-
-const EMPTY_DELEGATED: DelegatedModelsMap = {};
-const INIT_DELEGATION = {
-  hubId: null as string | null,
-  epoch: -1,
-  delegatedModels: EMPTY_DELEGATED,
-  loaded: false,
-  loading: false,
-  saving: false,
-  refreshing: false,
-  loadError: null as string | null,
-  saveError: null as string | null,
-};
-export type DelegationState = typeof INIT_DELEGATION;
-let delegationSeq = 0;
-
-/** 当前 Hub 的全局派工授权状态（按 hubId 与 hubEpoch 隔离，切 Hub 自动作废旧回包）。 */
-export const useDelegation = create<DelegationState>()(() => INIT_DELEGATION);
-
 /** 规范化全局派工授权表：去首尾空白、去重并移除空数组键（空对象表示全部拒绝）。 */
-export function normalizeDelegatedModels(
-  raw: DelegatedModelsMap | null | undefined,
-): DelegatedModelsMap {
-  const out: DelegatedModelsMap = {};
-  if (!raw) return out;
+function normalizeDelegatedModels(
+  raw: Partial<Record<ProviderKind, string[]>>,
+): Partial<Record<ProviderKind, string[]>> {
+  const out: Partial<Record<ProviderKind, string[]>> = {};
   for (const key of Object.keys(raw) as ProviderKind[]) {
     const ids = raw[key];
     if (!Array.isArray(ids)) continue;
@@ -139,15 +117,12 @@ export function normalizeDelegatedModels(
   return out;
 }
 
-const isCurrentTarget = (hubId: string, epoch: number, seq: number) =>
-  seq === delegationSeq && isHubEpoch(epoch) && useMesh.getState().hubId === hubId;
-
 /** 修改 Hub 名称、空闲休眠时长、自定义启用模型、全局派工授权、自动压缩策略或 WSS 中继地址（只传要改的字段）。 */
 export async function updateHubSettings(patch: {
   name?: string;
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
-  delegatedModels?: DelegatedModelsMap;
+  delegatedModels?: Partial<Record<ProviderKind, string[]>>;
   autoCompact?: Partial<Record<ProviderKind, string>>;
   relayUrl?: string;
 }): Promise<boolean> {
@@ -163,7 +138,7 @@ export async function updateHubSettings(patch: {
         ? { delegated_models: normalizeDelegatedModels(patch.delegatedModels) }
         : {}),
       relay_url: patch.relayUrl ?? null,
-      auto_compact: patch.autoCompact,
+      ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
     });
     if (reply.type === "hub_settings") {
       if (patch.relayUrl !== undefined && targetHubId) {
@@ -173,10 +148,6 @@ export async function updateHubSettings(patch: {
       }
       if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return true;
       applyHubSettingsReply(targetHubId, reply, false);
-      if (targetHubId && useDelegation.getState().hubId === targetHubId) {
-        const delegatedModels = normalizeDelegatedModels(reply.delegated_models);
-        useDelegation.setState({ epoch, delegatedModels, loaded: true });
-      }
       return true;
     }
     return false;
@@ -186,118 +157,26 @@ export async function updateHubSettings(patch: {
   }
 }
 
-async function runDelegationRpc(
-  mode: "load" | "save",
-  targetHubId: string,
-  epoch: number,
-  nextMap?: DelegatedModelsMap,
+/** 切换单个模型的全局派工授权（保留其余厂商及失效/未探测项；设置未拉取前禁止盲写）。 */
+export async function toggleDelegatedModel(
+  provider: ProviderKind,
+  modelId: string,
 ): Promise<boolean> {
-  const seq = (delegationSeq += 1);
-  useDelegation.setState(
-    mode === "load"
-      ? { hubId: targetHubId, epoch, loading: true, loadError: null }
-      : { saving: true, saveError: null },
-  );
-  try {
-    const reply = await invoke(
-      mode === "load"
-        ? { type: "get_hub_settings" }
-        : {
-            type: "update_hub_settings",
-            name: null,
-            idle_minutes: null,
-            enabled_models: null,
-            delegated_models: normalizeDelegatedModels(nextMap),
-            relay_url: null,
-          },
-    );
-    if (!isCurrentTarget(targetHubId, epoch, seq)) return false;
-    if (reply.type !== "hub_settings") throw unexpected(reply);
-    applyHubSettingsReply(targetHubId, reply, false);
-    useDelegation.setState((s) => ({
-      ...INIT_DELEGATION,
-      hubId: targetHubId,
-      epoch,
-      delegatedModels: normalizeDelegatedModels(reply.delegated_models),
-      loaded: true,
-      refreshing: s.refreshing,
-    }));
-    return true;
-  } catch (err) {
-    if (!isCurrentTarget(targetHubId, epoch, seq)) return false;
-    const msg = errorLine(err);
-    if (mode === "save") {
-      reportError(err);
-      useDelegation.setState({ saving: false, saveError: msg });
-    } else {
-      const loaded =
-        useDelegation.getState().loaded && useDelegation.getState().hubId === targetHubId;
-      useDelegation.setState({
-        loading: false,
-        loadError: loaded ? null : msg,
-        saveError: loaded ? msg : null,
-      });
-    }
-    return false;
-  }
-}
-
-/** 随当前 Hub 与连接态同步全局派工授权；切 Hub 时立即清空旧主机视图并作废在途请求。 */
-export async function syncDelegation(hubId: string | null, online: boolean): Promise<boolean> {
-  const epoch = currentHubEpoch();
-  delegationSeq += 1;
-  const prev = useDelegation.getState();
-  const same = hubId !== null && prev.hubId === hubId && prev.epoch === epoch;
-  useDelegation.setState({
-    ...INIT_DELEGATION,
-    hubId,
-    epoch,
-    delegatedModels: same ? prev.delegatedModels : EMPTY_DELEGATED,
-    loaded: same && prev.loaded,
-  });
-  return hubId && online ? runDelegationRpc("load", hubId, epoch) : false;
-}
-
-/** 写入当前 Hub 全局派工授权（仅传 delegated_models，保留其他设置；仅以 Hub 确认回包更新）。 */
-export function saveDelegatedModels(delegatedModels: DelegatedModelsMap): Promise<boolean> {
-  const epoch = currentHubEpoch();
-  const hubId = useMesh.getState().hubId;
-  const c = useDelegation.getState();
-  if (!hubId || !c.loaded || c.hubId !== hubId || c.epoch !== epoch || c.loading || c.saving) {
-    return Promise.resolve(false);
-  }
-  return runDelegationRpc("save", hubId, epoch, delegatedModels);
-}
-
-/** 切换单个模型的全局派工授权，保留其余厂商及失效/未探测项，绝不回落 enabledModels。 */
-export function toggleDelegatedModel(provider: ProviderKind, modelId: string): Promise<boolean> {
   const id = modelId.trim();
-  if (!id) return Promise.resolve(false);
-  const next = normalizeDelegatedModels(useDelegation.getState().delegatedModels);
+  const { idleMinutes, delegatedModels } = useMesh.getState();
+  if (!id || idleMinutes === null) return false;
+  const next = normalizeDelegatedModels(delegatedModels);
   const list = next[provider] ?? [];
   const rest = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
   if (rest.length > 0) next[provider] = rest;
   else delete next[provider];
-  return saveDelegatedModels(next);
+  return updateHubSettings({ delegatedModels: next });
 }
 
-/** 清空当前 Hub 的全部派工授权（显式提交空对象，绝不扩大权限）。 */
-export const clearDelegatedModels = (): Promise<boolean> => saveDelegatedModels(EMPTY_DELEGATED);
-
-/** 刷新厂商探测与全局派工授权；探测失败不会清除已有授权。 */
-export async function refreshDelegation(): Promise<void> {
-  const epoch = currentHubEpoch();
-  const hubId = useMesh.getState().hubId;
-  const cur = useDelegation.getState();
-  if (!hubId || cur.refreshing || cur.saving) return;
-  useDelegation.setState({ refreshing: true });
-  try {
-    await Promise.all([refreshProviders(), runDelegationRpc("load", hubId, epoch)]);
-  } finally {
-    if (isHubEpoch(epoch) && useMesh.getState().hubId === hubId) {
-      useDelegation.setState({ refreshing: false });
-    }
-  }
+/** 清空当前 Hub 的全部派工授权（显式提交 {}，绝不扩大权限）。 */
+export async function clearDelegatedModels(): Promise<boolean> {
+  if (useMesh.getState().idleMinutes === null) return false;
+  return updateHubSettings({ delegatedModels: {} });
 }
 
 export async function refreshQuotas(provider?: ProviderKind, silent = false) {

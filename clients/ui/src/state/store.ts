@@ -37,6 +37,8 @@ export interface MeshState {
   idleMinutes: number | null;
   /** Hub 上各厂商自定义启用的模型 ID 表（未包含某厂商键表示该厂商全部启用）。 */
   enabledModels: Partial<Record<ProviderKind, string[]>>;
+  /** Hub 上全局允许主 Agent 调度的模型 ID 表（默认空表示全部拒绝，与 enabledModels 独立）。 */
+  delegatedModels: Partial<Record<ProviderKind, string[]>>;
   /** Hub 上各厂商自定义的自动压缩策略（未包含某厂商键表示沿用 CLI 默认值）。 */
   autoCompact: Partial<Record<ProviderKind, string>>;
   /** Hub 配置的远程 WSS 中继地址（未配置为 null）。 */
@@ -95,6 +97,7 @@ export const useMesh = create<MeshState>()(() => ({
   hubName: "Hub",
   idleMinutes: null,
   enabledModels: {},
+  delegatedModels: {},
   autoCompact: {},
   relayUrl: null,
   quotas: [],
