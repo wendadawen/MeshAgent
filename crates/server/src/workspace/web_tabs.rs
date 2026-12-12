@@ -39,36 +39,34 @@ impl TabOwnership {
                     return snapshot;
                 }
                 // 老版本只记录归属。保留仍存活的页面，首次同步时补齐 URL。
-                let legacy =
-                    serde_json::from_slice::<HashMap<String, String>>(&bytes).unwrap_or_default();
+                let legacy: HashMap<String, String> =
+                    serde_json::from_slice(&bytes).unwrap_or_default();
+                let tabs = legacy
+                    .into_iter()
+                    .map(|(id, owner_id)| {
+                        (
+                            id,
+                            OwnedTab {
+                                owner_id,
+                                url: None,
+                                restore_pending: false,
+                            },
+                        )
+                    })
+                    .collect();
                 TabSnapshot {
-                    tabs: legacy
-                        .into_iter()
-                        .map(|(id, owner_id)| {
-                            (
-                                id,
-                                OwnedTab {
-                                    owner_id,
-                                    url: None,
-                                    restore_pending: false,
-                                },
-                            )
-                        })
-                        .collect(),
+                    tabs,
                     ..TabSnapshot::default()
                 }
             })
             .unwrap_or_default();
         snapshot.tabs.retain(|id, tab| {
-            if id.is_empty() || tab.owner_id.trim().is_empty() {
-                return false;
-            }
             tab.url = tab
                 .url
                 .as_deref()
                 .and_then(restorable_url)
                 .map(str::to_owned);
-            true
+            !id.is_empty() && !tab.owner_id.trim().is_empty()
         });
         Self {
             storage_path: Some(path),
@@ -209,6 +207,19 @@ impl TabOwnership {
         true
     }
 
+    /// 仅在目标无主或已归属本会话时登记，绝不覆盖其他会话标签。
+    pub(super) fn register_if_unowned(
+        &mut self,
+        target_id: &str,
+        owner_id: &str,
+        url: Option<&str>,
+    ) -> bool {
+        if self.owner_of(target_id).is_some_and(|o| o != owner_id) {
+            return false;
+        }
+        self.register(target_id, owner_id, url) || self.owner_of(target_id) == Some(owner_id)
+    }
+
     pub(super) fn update_url(&mut self, target_id: &str, url: &str) {
         if self.record_url(target_id, url) {
             self.persist();
@@ -243,7 +254,19 @@ impl TabOwnership {
     /// 交互时间不能证明不明标签来源，保留空实现以兼容现有调用方。
     pub(super) fn note_interaction(&mut self, _owner_id: &str) {}
 
-    /// 仅在目标尚无归属且具备可信来源（openerId 或主框架 openerFrameId）时继承原会话归属。
+    fn verified_opener_owner(&self, opener: Option<&str>, frame: Option<&str>) -> Option<&str> {
+        let frame_owner = frame
+            .filter(|s| !s.is_empty())
+            .and_then(|id| self.owner_of(id));
+        match opener.filter(|s| !s.is_empty()) {
+            Some(id) => self
+                .owner_of(id)
+                .filter(|&o| frame_owner.is_none_or(|f| f == o)),
+            None => frame_owner,
+        }
+    }
+
+    /// 仅在目标尚无归属且具备可核实来源（openerId 或主框架 openerFrameId）时继承原会话归属。
     pub(super) fn claim_from_opener(
         &mut self,
         target_id: &str,
@@ -254,22 +277,25 @@ impl TabOwnership {
         if target_id.is_empty() || self.owner_of(target_id).is_some() {
             return None;
         }
-        let source = opener_id
-            .filter(|id| !id.is_empty())
-            .or_else(|| opener_frame_id.filter(|id| !id.is_empty()))?;
-        let owner = self.owner_of(source)?.to_owned();
+        let owner = self
+            .verified_opener_owner(opener_id, opener_frame_id)?
+            .to_owned();
         self.register(target_id, &owner, url);
         Some(owner)
     }
 
+    /// 代理层校验页面归属：仅放行已归属本会话页面或由可核实 openerId / openerFrameId 派生的页面。
     pub(super) fn claim_proxy_page(
         &mut self,
         target_id: &str,
         opener_id: Option<&str>,
+        opener_frame_id: Option<&str>,
         owner_id: &str,
-        creating: bool,
         url: Option<&str>,
     ) -> (bool, bool) {
+        if target_id.is_empty() || owner_id.trim().is_empty() {
+            return (false, false);
+        }
         if let Some(existing) = self.owner_of(target_id) {
             let owned = existing == owner_id;
             if owned && let Some(url) = url {
@@ -277,14 +303,7 @@ impl TabOwnership {
             }
             return (owned, false);
         }
-        if let Some(opener) = opener_id.filter(|id| !id.is_empty()) {
-            if self.owner_of(opener) == Some(owner_id) {
-                self.register(target_id, owner_id, url);
-                return (true, true);
-            }
-            return (false, false);
-        }
-        if creating {
+        if self.verified_opener_owner(opener_id, opener_frame_id) == Some(owner_id) {
             self.register(target_id, owner_id, url);
             return (true, true);
         }
@@ -359,18 +378,13 @@ impl TabOwnership {
 }
 
 fn restorable_url(url: &str) -> Option<&str> {
-    let authority = url
+    let host = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?
         .split(['/', '?', '#'])
         .next()?;
-    (!authority.is_empty()
-        && !authority.contains('@')
-        && url.len() <= 8192
-        && !url
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte == b' '))
-    .then_some(url)
+    let clean = !host.is_empty() && !host.contains('@') && url.len() <= 8192;
+    (clean && !url.bytes().any(|b| b.is_ascii_control() || b == b' ')).then_some(url)
 }
 
 fn is_blank_url(url: &str) -> bool {
@@ -467,38 +481,31 @@ mod tests {
         book.register("t-a", "root-a", None);
         book.register("t-b", "root-b", None);
 
-        assert_eq!(
-            book.claim_proxy_page("t-a", None, "root-a", false, None),
-            (true, false)
-        );
-        assert_eq!(
-            book.claim_proxy_page("t-b", None, "root-a", false, None),
-            (false, false)
-        );
-        assert_eq!(
-            book.claim_proxy_page("t-new", None, "root-a", true, None),
-            (true, true)
-        );
-        assert_eq!(
-            book.claim_proxy_page("t-pop", Some("t-a"), "root-a", false, None),
-            (true, true)
-        );
-        assert_eq!(
-            book.claim_proxy_page("t-pop-b", Some("t-b"), "root-a", true, None),
-            (false, false)
-        );
-        assert_eq!(
-            book.claim_proxy_page("t-pop-ext", Some("t-ext"), "root-a", true, None),
-            (false, false)
-        );
+        let cases = [
+            ("t-a", None, None, (true, false), Some("root-a")),
+            ("t-b", None, None, (false, false), Some("root-b")),
+            ("t-unowned", None, None, (false, false), None),
+            ("t-pop", Some("t-a"), None, (true, true), Some("root-a")),
+            ("t-frame", None, Some("t-a"), (true, true), Some("root-a")),
+            ("t-mismatch", Some("t-a"), Some("t-b"), (false, false), None),
+            ("t-pop-b", Some("t-b"), None, (false, false), None),
+            ("t-frame-b", None, Some("t-b"), (false, false), None),
+            ("t-pop-ext", Some("t-ext"), None, (false, false), None),
+        ];
+        for (tid, op, frame, expect, _) in cases {
+            assert_eq!(
+                book.claim_proxy_page(tid, op, frame, "root-a", None),
+                expect
+            );
+        }
+        assert!(book.register_if_unowned("t-new", "root-a", None));
+        assert!(!book.register_if_unowned("t-b", "root-a", None));
 
         let reloaded = TabOwnership::load(&dir);
-        assert_eq!(reloaded.owner_of("t-a"), Some("root-a"));
-        assert_eq!(reloaded.owner_of("t-b"), Some("root-b"));
         assert_eq!(reloaded.owner_of("t-new"), Some("root-a"));
-        assert_eq!(reloaded.owner_of("t-pop"), Some("root-a"));
-        assert_eq!(reloaded.owner_of("t-pop-b"), None);
-        assert_eq!(reloaded.owner_of("t-pop-ext"), None);
+        for (tid, _, _, _, owner) in cases {
+            assert_eq!(reloaded.owner_of(tid), owner);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -507,10 +514,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mesh-web-restore-{}", uuid::Uuid::new_v4()));
         let mut book = TabOwnership::load(&dir);
         book.select_browser("old", true, &[]);
-        book.register("a", "root-a", Some("https://example.test/old"));
-        book.register("b", "root-b", Some("http://127.0.0.1:18080/report"));
-        book.register("closed", "root-a", Some("https://example.test/closed"));
-        book.register("archived", "root-c", Some("https://example.test/archived"));
+        for (id, owner, url) in [
+            ("a", "root-a", "https://example.test/old"),
+            ("b", "root-b", "http://127.0.0.1:18080/report"),
+            ("closed", "root-a", "https://example.test/closed"),
+            ("archived", "root-c", "https://example.test/archived"),
+        ] {
+            book.register(id, owner, Some(url));
+        }
         book.update_url("a", "https://example.test/current#result");
         book.update_url("a", "about:blank");
         book.remove("closed");
@@ -553,14 +564,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mesh-web-legacy-{}", uuid::Uuid::new_v4()));
         let runtime = dir.join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
-        std::fs::write(
-            runtime.join("web-tabs.json"),
-            r#"{"t-live":"root-a","t-dead":"root-b","t-empty":"  "}"#,
-        )
-        .unwrap();
+        let legacy = r#"{"t-live":"root-a","t-dead":"root-b","t-empty":"  "}"#;
+        std::fs::write(runtime.join("web-tabs.json"), legacy).unwrap();
 
         let mut book = TabOwnership::load(&dir);
-        let live = vec![
+        let live = [
             tab("t-live", "https://a.test/child-work"),
             tab("t-unknown", "https://ext.test/other"),
         ];
