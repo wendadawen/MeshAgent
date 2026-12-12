@@ -69,6 +69,7 @@ impl CodexSession {
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
             active_turn_id: Mutex::new(None),
+            start_gate: Mutex::new(()),
             usage_tracker: Mutex::new(CodexUsageTracker::default()),
             turn_active: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
@@ -294,17 +295,20 @@ async fn start_turn(state: &Arc<CodexState>, input: &TurnInput) -> Result<(), Pr
     if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
         params["effort"] = Value::String(eff);
     }
+    // JSON-RPC 回包和推送由两个任务处理；先绑定真正的轮次，再放行已排队的推送。
+    let start = state.start_gate.lock().await;
     let res = live
         .rpc
         .call("turn/start", params, Some(TURN_START_TIMEOUT))
         .await?;
-    if state.turn_active.load(Ordering::SeqCst)
-        && let Some(tid) = res
-            .get("turn")
-            .and_then(|t| t.get("id"))
-            .and_then(Value::as_str)
-    {
+    let tid = res
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProviderError::Process("Codex turn/start 未返回 turn.id".into()))?;
+    if state.turn_active.load(Ordering::SeqCst) {
         *state.active_turn_id.lock().await = Some(tid.to_string());
+        drop(start);
         // 若在 `turn/start` 往返期间用户已触发打断，拿到 turnId 后立刻补发原生打断。
         if state.cancelled.load(Ordering::SeqCst) && !live.rpc.is_closed() {
             let _ = live

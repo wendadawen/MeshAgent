@@ -59,6 +59,7 @@ pub(super) struct CodexState {
     pub approvals: Mutex<HashMap<String, PendingApproval>>,
     pub questions: Mutex<HashMap<String, PendingQuestion>>,
     pub active_turn_id: Mutex<Option<String>>,
+    pub start_gate: Mutex<()>,
     pub usage_tracker: Mutex<CodexUsageTracker>,
     pub turn_active: AtomicBool,
     /// 是否正在执行显式手动压缩（`/compact`），防止正常轮次中的自动压缩 `thread/compacted` 误截断对话。
@@ -318,7 +319,14 @@ async fn open_or_resume_thread(
             .call("thread/resume", params, Some(THREAD_TIMEOUT))
             .await
         {
-            Ok(_) => return Ok((existing_id, None)),
+            Ok(result) => {
+                if result.pointer("/thread/id").and_then(Value::as_str) != Some(&existing_id) {
+                    return Err(ProviderError::Process(
+                        "恢复的 Codex 线程与当前会话不符".into(),
+                    ));
+                }
+                return Ok((existing_id, None));
+            }
             Err(err) => {
                 warn!("Codex thread/resume 失败，回退新建会话: {err}");
                 reset_reason = Some(format!("Codex 续聊失败已重建会话: {err}"));
@@ -354,6 +362,9 @@ async fn pump_inbound(
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
+                if !super::routing::owns(&state, &rpc, &method, &params).await {
+                    continue;
+                }
                 if !state.turn_active.load(Ordering::SeqCst) {
                     if method == "thread/tokenUsage/updated" {
                         state.usage_tracker.lock().await.observe_idle(&params);
@@ -428,7 +439,14 @@ async fn pump_inbound(
                 }
             }
             RpcInbound::Request { id, method, params } => {
-                handle_server_request(&state, &rpc, id, &method, &params).await;
+                if state.turn_active.load(Ordering::SeqCst)
+                    && !state.cancelled.load(Ordering::SeqCst)
+                    && super::routing::owns(&state, &rpc, &method, &params).await
+                {
+                    handle_server_request(&state, &rpc, id, &method, &params).await;
+                } else {
+                    let _ = rpc.reply_error(id, -32602, "请求不属于当前会话轮次").await;
+                }
             }
             RpcInbound::Barrier(ack) => {
                 let _ = ack.send(());
