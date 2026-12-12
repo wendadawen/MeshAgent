@@ -176,6 +176,14 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     }
   }
 
+  const localHubStatus = (): LocalHubStatus => ({
+    supported: true,
+    running,
+    pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
+    autoStartSupported: true,
+    autoStartEnabled,
+  });
+
   return {
     running: () => running,
     server: () => ({
@@ -202,23 +210,11 @@ export function createMockHub(onRunningChange: () => void): MockHub {
       saved = saved.map((hub) => (hub.hubId === hubId ? next : hub));
       return next;
     },
-    localHubStatus: () => ({
-      supported: true,
-      running,
-      pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
-      autoStartSupported: true,
-      autoStartEnabled,
-    }),
+    localHubStatus,
     startLocalHub: () => setRunning(true),
     setLocalHubAutoStart: (enabled) => {
       autoStartEnabled = Boolean(enabled);
-      return {
-        supported: true,
-        running,
-        pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
-        autoStartSupported: true,
-        autoStartEnabled,
-      };
+      return localHubStatus();
     },
     answer,
   };
