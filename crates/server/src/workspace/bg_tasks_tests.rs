@@ -1,16 +1,110 @@
+use std::sync::mpsc as std_mpsc;
+
+use futures_util::poll;
+use tokio::sync::{mpsc, oneshot};
+
 use super::*;
-use tokio::sync::mpsc;
+
+struct Harness {
+    mgr: Arc<BackgroundTaskManager>,
+    wake_rx: mpsc::UnboundedReceiver<BgWakeNotice>,
+    ev_rx: broadcast::Receiver<EventEnvelope>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let (tx, ev_rx) = broadcast::channel(32);
+        let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
+        let (wake_tx, wake_rx) = mpsc::unbounded_channel();
+        let mgr_cb = Arc::downgrade(&mgr);
+        mgr.set_wake_callback(Arc::new(move |n| {
+            assert!(
+                mgr_cb
+                    .upgrade()
+                    .expect("管理器应存活")
+                    .tasks
+                    .try_lock()
+                    .is_ok(),
+                "唤醒回调不应在全局任务表锁下执行"
+            );
+            let _ = wake_tx.send(n);
+        }));
+        Self {
+            mgr,
+            wake_rx,
+            ev_rx,
+        }
+    }
+
+    async fn schedule_timer(
+        &self,
+        session_id: &str,
+        name: &str,
+        delay: Duration,
+        prompt: &str,
+    ) -> Result<(BgTaskInfo, Arc<ManagedTask>, Arc<Mutex<()>>), String> {
+        let info = self
+            .mgr
+            .schedule_timer_duration(session_id, Some(name.into()), delay, prompt.into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let (task, wake_gate) = {
+            let guard = self.mgr.tasks.lock().await;
+            let bucket = guard
+                .get(session_id)
+                .ok_or_else(|| "会话任务桶缺失".to_owned())?;
+            let task = bucket
+                .items
+                .iter()
+                .find(|t| t.id == info.id)
+                .cloned()
+                .ok_or_else(|| "任务未注册".to_owned())?;
+            (task, Arc::clone(&bucket.wake_gate))
+        };
+        Ok((info, task, wake_gate))
+    }
+
+    async fn recv_wake(&mut self) -> Result<BgWakeNotice, String> {
+        tokio::time::timeout(Duration::from_secs(3), self.wake_rx.recv())
+            .await
+            .map_err(|_| "等待唤醒超时".to_owned())?
+            .ok_or_else(|| "唤醒通道关闭".to_owned())
+    }
+
+    fn drain_changed(&mut self, session_id: &str) -> usize {
+        let mut count = 0;
+        while let Ok(env) = self.ev_rx.try_recv() {
+            if env.session_id.as_deref() == Some(session_id)
+                && matches!(env.event, Event::BgTasksChanged)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+// 时间由测试推进，等到终态提交实际持有会话锁，而不是猜测调度次数。
+async fn wait_for_due_commit(gate: &Mutex<()>) {
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while gate.try_lock().is_ok() {
+        assert!(std::time::Instant::now() < deadline, "定时器未进入终态提交");
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn wait_task_exit(task: &Arc<ManagedTask>) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(2), task.cancel.closed())
+        .await
+        .map_err(|_| "等待任务协程退出超时".to_owned())
+}
 
 #[tokio::test]
 async fn bg_command_captures_output_and_triggers_wake_notice() -> Result<(), String> {
-    let (tx, _rx) = broadcast::channel(16);
-    let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
-    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
-    mgr.set_wake_callback(Arc::new(move |n| {
-        let _ = wake_tx.send(n);
-    }));
-
-    let info = mgr
+    let mut h = Harness::new();
+    let info = h
+        .mgr
         .spawn_command(
             "s1",
             std::env::temp_dir(),
@@ -21,60 +115,354 @@ async fn bg_command_captures_output_and_triggers_wake_notice() -> Result<(), Str
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(info.status, BgTaskStatus::Running);
-
-    let notice = tokio::time::timeout(Duration::from_secs(3), wake_rx.recv())
+    let task = h
+        .mgr
+        .find_task("s1", &info.id)
         .await
-        .map_err(|_| "等待后台任务唤醒超时".to_owned())?
-        .ok_or_else(|| "唤醒通道关闭".to_owned())?;
+        .map_err(|e| e.to_string())?;
+
+    let notice = h.recv_wake().await?;
+    wait_task_exit(&task).await?;
     assert_eq!(notice.session_id, "s1");
     assert!(notice.message.contains("打印测试"));
     assert!(notice.message.contains("hello_mesh_bg"));
 
-    let (log, _) = mgr
+    let (log, _) = h
+        .mgr
         .read_log("s1", &info.id, 4096)
         .await
         .map_err(|e| e.to_string())?;
     assert!(log.contains("hello_mesh_bg"));
+
+    let after_stop = h
+        .mgr
+        .stop("s1", &info.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(after_stop.status, BgTaskStatus::Completed);
+    assert_eq!(after_stop.exit_code, Some(0));
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bg_timer_fires_and_cancel_suppresses_wakeup() -> Result<(), String> {
-    let (tx, _rx) = broadcast::channel(16);
-    let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
-    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
-    mgr.set_wake_callback(Arc::new(move |n| {
-        let _ = wake_tx.send(n);
-    }));
+    let mut h = Harness::new();
+    let (t1, t1_ref, _) = h
+        .schedule_timer("s1", "短定时器", Duration::from_millis(40), "检查构建结果")
+        .await?;
+    let (t2, t2_ref, _) = h
+        .schedule_timer("s1", "取消定时器", Duration::from_millis(120), "不应触发")
+        .await?;
+    let stopped = h.mgr.stop("s1", &t2.id).await.map_err(|e| e.to_string())?;
+    assert_eq!(stopped.status, BgTaskStatus::Stopped);
+    wait_task_exit(&t2_ref).await?;
 
-    let t1 = mgr
-        .schedule_timer_duration(
-            "s1",
-            Some("短定时器".into()),
-            Duration::from_millis(40),
-            "检查构建结果".into(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let t2 = mgr
-        .schedule_timer_duration(
-            "s1",
-            Some("取消定时器".into()),
-            Duration::from_millis(120),
-            "不应触发".into(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    mgr.stop("s1", &t2.id).await.map_err(|e| e.to_string())?;
-
-    let notice = tokio::time::timeout(Duration::from_secs(2), wake_rx.recv())
-        .await
-        .map_err(|_| "定时唤醒超时".to_owned())?
-        .ok_or_else(|| "唤醒通道关闭".to_owned())?;
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let notice = h.recv_wake().await?;
+    wait_task_exit(&t1_ref).await?;
+    assert_eq!(notice.session_id, "s1");
     assert!(notice.message.contains(&t1.id));
     assert!(notice.message.contains("检查构建结果"));
 
-    let extra = tokio::time::timeout(Duration::from_millis(200), wake_rx.recv()).await;
-    assert!(extra.is_err(), "已取消的定时器不应再次唤醒");
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert!(h.wake_rx.try_recv().is_err(), "已取消的定时器不应再次唤醒");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn archive_and_due_conflict_never_wakes_after_stop_for_session() -> Result<(), String> {
+    let mut h = Harness::new();
+    let (_, task, wake_gate) = h
+        .schedule_timer(
+            "s1",
+            "归档冲突",
+            Duration::from_millis(100),
+            "归档后不应唤醒",
+        )
+        .await?;
+
+    // 占住全局任务表锁，显式确认归档先排队，再推进虚拟时钟让定时器到点并排队其后。
+    let guard = h.mgr.tasks.lock().await;
+    let mut archive_fut = Box::pin(h.mgr.stop_for_session("s1"));
+    assert!(poll!(archive_fut.as_mut()).is_pending());
+
+    wait_for_due_commit(&wake_gate).await;
+    drop(guard);
+
+    tokio::time::timeout(Duration::from_secs(2), archive_fut)
+        .await
+        .map_err(|_| "归档执行超时".to_owned())?;
+    wait_task_exit(&task).await?;
+
+    assert!(
+        h.wake_rx.try_recv().is_err(),
+        "会话归档完成后，同一计时器不应再触发唤醒"
+    );
+    assert_eq!(task.snapshot().status, BgTaskStatus::Stopped);
+    assert!(h.mgr.list("s1").await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_and_due_conflict_guarantees_single_terminal_state() -> Result<(), String> {
+    let mut h = Harness::new();
+    let (timer, task, wake_gate) = h
+        .schedule_timer(
+            "s1",
+            "取消冲突",
+            Duration::from_millis(100),
+            "停止后不应唤醒",
+        )
+        .await?;
+    let _ = h.drain_changed("s1");
+
+    // 占住全局任务表锁，显式确认 stop 先排队，再推进虚拟时钟让到点路径紧随竞争。
+    let guard = h.mgr.tasks.lock().await;
+    let mut stop_fut = Box::pin(h.mgr.stop("s1", &timer.id));
+    assert!(poll!(stop_fut.as_mut()).is_pending());
+
+    wait_for_due_commit(&wake_gate).await;
+    drop(guard);
+
+    let stopped = tokio::time::timeout(Duration::from_secs(2), stop_fut)
+        .await
+        .map_err(|_| "stop 执行超时".to_owned())?
+        .map_err(|e| e.to_string())?;
+    wait_task_exit(&task).await?;
+
+    assert_eq!(stopped.status, BgTaskStatus::Stopped);
+    assert!(stopped.finished_at.is_some());
+    assert_eq!(h.drain_changed("s1"), 1);
+
+    let current = task.snapshot();
+    assert_eq!(current.status, BgTaskStatus::Stopped);
+    assert_eq!(current.finished_at, stopped.finished_at);
+    assert!(
+        h.wake_rx.try_recv().is_err(),
+        "stop 返回 Stopped 后绝不能再触发唤醒"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn due_before_stop_keeps_completed_without_reversal() -> Result<(), String> {
+    let mut h = Harness::new();
+    let (timer, task, _) = h
+        .schedule_timer("s1", "已到点定时", Duration::from_millis(50), "只唤醒一次")
+        .await?;
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let notice = h.recv_wake().await?;
+    wait_task_exit(&task).await?;
+    assert!(notice.message.contains(&timer.id));
+
+    let completed = task.snapshot();
+    assert_eq!(completed.status, BgTaskStatus::Completed);
+    let _ = h.drain_changed("s1");
+
+    let after_stop = h
+        .mgr
+        .stop("s1", &timer.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(after_stop.status, BgTaskStatus::Completed);
+    assert_eq!(after_stop.finished_at, completed.finished_at);
+    assert_eq!(h.drain_changed("s1"), 0);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert!(h.wake_rx.try_recv().is_err(), "同一计时器不应重复唤醒");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_delay_cancel_before_first_poll_never_wakes() -> Result<(), String> {
+    let mut h = Harness::new();
+    let (timer, task, _) = h
+        .schedule_timer("s1", "零延迟立即取消", Duration::ZERO, "不应触发")
+        .await?;
+    let _ = h.drain_changed("s1");
+
+    // 首次轮询前取消，sleep(0) 与 cancel 同时就绪时取消必须胜出且不漏收。
+    let stopped = h
+        .mgr
+        .stop("s1", &timer.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(stopped.status, BgTaskStatus::Stopped);
+    assert_eq!(h.drain_changed("s1"), 1);
+
+    let stopped_again = h
+        .mgr
+        .stop("s1", &timer.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(stopped_again.status, BgTaskStatus::Stopped);
+    assert_eq!(stopped_again.finished_at, stopped.finished_at);
+    assert_eq!(h.drain_changed("s1"), 0);
+
+    wait_task_exit(&task).await?;
+    assert!(h.wake_rx.try_recv().is_err(), "立即取消后不应唤醒");
+    assert_eq!(h.drain_changed("s1"), 0);
+    assert_eq!(task.snapshot().status, BgTaskStatus::Stopped);
+    assert_eq!(task.snapshot().finished_at, stopped.finished_at);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_immediately_after_schedule_never_missed() -> Result<(), String> {
+    let mut h = Harness::new();
+    let (_, task, _) = h
+        .schedule_timer(
+            "s1",
+            "即时关闭",
+            Duration::from_millis(100),
+            "关闭后不应唤醒",
+        )
+        .await?;
+
+    h.mgr.shutdown_handle().notify_waiters();
+    wait_task_exit(&task).await?;
+    tokio::time::advance(Duration::from_millis(200)).await;
+
+    assert!(
+        h.wake_rx.try_recv().is_err(),
+        "停机通知不应漏收，定时器不应再唤醒"
+    );
+    assert_eq!(task.snapshot().status, BgTaskStatus::Stopped);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_name_timers_are_isolated_per_session() -> Result<(), String> {
+    let mut h = Harness::new();
+    let (s1_timer, s1_ref, _) = h
+        .schedule_timer("s1", "CI 检查", Duration::from_millis(80), "检查 s1")
+        .await?;
+    let (s2_timer, s2_ref, _) = h
+        .schedule_timer("s2", "CI 检查", Duration::from_millis(80), "检查 s2")
+        .await?;
+
+    let cross = h.mgr.stop("s2", &s1_timer.id).await;
+    assert!(matches!(cross, Err(WorkspaceError::NotFound(_))));
+
+    let s1_stopped = h
+        .mgr
+        .stop("s1", &s1_timer.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(s1_stopped.status, BgTaskStatus::Stopped);
+    h.mgr.stop_for_session("s1").await;
+    wait_task_exit(&s1_ref).await?;
+    assert!(h.mgr.list("s1").await.is_empty());
+    assert_eq!(h.mgr.list("s2").await.len(), 1);
+    assert_eq!(h.mgr.list("s2").await[0].status, BgTaskStatus::Running);
+
+    tokio::time::advance(Duration::from_millis(80)).await;
+    let notice = h.recv_wake().await?;
+    wait_task_exit(&s2_ref).await?;
+    assert_eq!(notice.session_id, "s2");
+    assert!(notice.message.contains(&s2_timer.id));
+    assert!(notice.message.contains("检查 s2"));
+    assert!(h.wake_rx.try_recv().is_err(), "s1 不应产生任何唤醒");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_for_session_preserves_completed_and_stops_running() -> Result<(), String> {
+    let mut h = Harness::new();
+    let (done_info, done_ref, _) = h
+        .schedule_timer("s1", "先完成", Duration::from_millis(30), "先到点")
+        .await?;
+    let (_, running_ref, _) = h
+        .schedule_timer("s1", "后运行", Duration::from_millis(120), "归档前未到点")
+        .await?;
+
+    tokio::time::advance(Duration::from_millis(30)).await;
+    let first = h.recv_wake().await?;
+    wait_task_exit(&done_ref).await?;
+    assert!(first.message.contains(&done_info.id));
+    let done_at = done_ref.snapshot().finished_at;
+
+    h.mgr.stop_for_session("s1").await;
+    wait_task_exit(&running_ref).await?;
+    assert_eq!(done_ref.snapshot().status, BgTaskStatus::Completed);
+    assert_eq!(done_ref.snapshot().finished_at, done_at);
+    assert_eq!(running_ref.snapshot().status, BgTaskStatus::Stopped);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert!(
+        h.wake_rx.try_recv().is_err(),
+        "归档后未到点定时器不应再唤醒"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_waits_for_inflight_wake_outside_tasks_lock() -> Result<(), String> {
+    let (tx, _rx) = broadcast::channel(16);
+    let mgr = BackgroundTaskManager::new(tx, std::env::temp_dir());
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let entered_tx = StdMutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = std_mpsc::channel();
+    let release_rx = StdMutex::new(release_rx);
+    let order = Arc::new(StdMutex::new(Vec::new()));
+
+    let mgr_cb = Arc::downgrade(&mgr);
+    let order_cb = Arc::clone(&order);
+    mgr.set_wake_callback(Arc::new(move |_| {
+        assert!(
+            mgr_cb
+                .upgrade()
+                .expect("管理器应存活")
+                .tasks
+                .try_lock()
+                .is_ok(),
+            "唤醒回调执行期间全局任务表锁必须处于释放状态"
+        );
+        if let Some(tx) = entered_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv_timeout(Duration::from_secs(2));
+        order_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push("wake_done");
+    }));
+
+    let info = mgr
+        .schedule_timer_duration("s1", Some("在途唤醒".into()), Duration::ZERO, "触发".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let task = mgr
+        .find_task("s1", &info.id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .map_err(|_| "等待进入唤醒回调超时".to_owned())?
+        .map_err(|_| "进入唤醒通道关闭".to_owned())?;
+
+    // 唤醒回调在途时，全局任务表可正常查询，但同会话归档必须等待该唤醒完成。
+    assert_eq!(mgr.list("s1").await.len(), 1);
+    let mut archive_fut = Box::pin(mgr.stop_for_session("s1"));
+    assert!(poll!(archive_fut.as_mut()).is_pending());
+    assert!(mgr.list("s1").await.is_empty());
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), archive_fut)
+        .await
+        .map_err(|_| "等待归档完成超时".to_owned())?;
+    order
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push("archive_done");
+    wait_task_exit(&task).await?;
+
+    let recorded = order.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(recorded, vec!["wake_done", "archive_done"]);
     Ok(())
 }
