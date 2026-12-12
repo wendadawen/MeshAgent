@@ -331,44 +331,37 @@ pub(crate) async fn dispatch(
         Command::CancelQueuedMessage {
             session_id,
             queue_id,
-        } => match state
+        } => ack(state
             .sessions
             .cancel_queued_message(&session_id, &queue_id)
-            .await
-        {
-            Ok(()) => ok(Reply::Ok),
-            Err(error) => fail(error),
-        },
+            .await),
         Command::InterruptSession { session_id } => {
-            match state.sessions.interrupt_session(&session_id).await {
-                Ok(()) => ok(Reply::Ok),
-                Err(error) => fail(error),
-            }
+            ack(state.sessions.interrupt_session(&session_id).await)
         }
+        Command::GrantHistory {
+            session_id,
+            approval_id,
+            source_session_id,
+        } => ack(state
+            .sessions
+            .grant_history(&session_id, &approval_id, &source_session_id)
+            .await),
         Command::RespondApproval {
             session_id,
             approval_id,
             decision,
-        } => match state
+        } => ack(state
             .sessions
             .respond_approval(&session_id, &approval_id, decision)
-            .await
-        {
-            Ok(()) => ok(Reply::Ok),
-            Err(error) => fail(error),
-        },
+            .await),
         Command::RespondQuestion {
             session_id,
             question_id,
             answer,
-        } => match state
+        } => ack(state
             .sessions
             .respond_question(&session_id, &question_id, &answer)
-            .await
-        {
-            Ok(()) => ok(Reply::Ok),
-            Err(error) => fail(error),
-        },
+            .await),
         Command::SetSessionModel {
             session_id,
             model,
@@ -552,6 +545,10 @@ pub(crate) async fn dispatch(
         }
         other => workspace::dispatch(state, is_admin, other).await,
     }
+}
+
+fn ack(result: Result<(), crate::sessions::SessionError>) -> RpcResult {
+    result.map_or_else(fail, |()| ok(Reply::Ok))
 }
 
 fn ok(reply: Reply) -> RpcResult {

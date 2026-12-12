@@ -33,6 +33,15 @@ pub(crate) fn validate_and_normalize_mcp(
         ));
     }
     let lower = name.to_ascii_lowercase();
+    if lower == "mesh_history"
+        || lower.starts_with("mesh_history_")
+        || lower.starts_with("mesh_history-")
+    {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "mesh_history 是内置会话查阅服务保留名称",
+        ));
+    }
     if lower == "mesh_team" || lower.starts_with("mesh_team_") || lower.starts_with("mesh_team-") {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,

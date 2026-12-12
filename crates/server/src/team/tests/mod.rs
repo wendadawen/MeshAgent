@@ -1,3 +1,4 @@
+mod history;
 mod routing;
 
 use std::collections::HashMap;

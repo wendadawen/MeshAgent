@@ -90,6 +90,19 @@ impl SessionManager {
                 .await;
         };
         let _action = live.action.lock().await;
+        if archived {
+            let request = live
+                .inner
+                .lock()
+                .await
+                .pending
+                .iter()
+                .find(|r| r.history == Some(true))
+                .map(|r| r.id.clone());
+            if let Some(request) = request {
+                super::history::resolve_locked(&self.engine, &live, &request, None).await?;
+            }
+        }
         let session = {
             let mut state = live.inner.lock().await;
             state.session.archived = archived;

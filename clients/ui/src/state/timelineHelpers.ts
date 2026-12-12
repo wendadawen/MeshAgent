@@ -1,7 +1,7 @@
 // 时间线纯算法辅助：token 累加、上下文采样与跨页回合缝合。
 
 import type { ApprovalRequest, QuestionRequest, TurnUsage } from "../protocol";
-import type { ContextPoint, Part, Timeline, TurnEntry } from "./types";
+import type { ApprovalPart, ContextPoint, Part, Timeline, TurnEntry } from "./types";
 
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
 const MAX_CONTEXT_POINTS = 200;
@@ -111,6 +111,8 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
             output: replacement.output,
             durationMs: Math.max(0, replacement.startedAt - part.startedAt),
           });
+        } else if (part.kind === "approval" && part.history && replacement.kind === "approval") {
+          merged.push({ ...replacement, history: true });
         } else {
           merged.push(replacement);
         }
@@ -125,6 +127,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
           merged.push({
             ...part,
             decision: orphan.decision,
+            historySourceId: orphan.historySourceId,
             by: orphan.by,
             awaitingParent: false,
             resolvedAt: orphan.resolvedAt,
@@ -194,9 +197,9 @@ export function reconcilePending(
       if (part.kind === "approval") {
         existingApprovals.add(part.id);
         const live = approvalById.get(part.id);
-        if (live && part.decision === null && part.awaitingParent !== live.awaiting_parent) {
+        if (live && part.decision === null) {
           turnChanged = true;
-          return { ...part, awaitingParent: live.awaiting_parent };
+          return approvalPart(live, part.ts, part);
         }
       } else if (part.kind === "question") {
         existingQuestions.add(part.id);
@@ -218,19 +221,7 @@ export function reconcilePending(
   const extraParts: Part[] = [];
   for (const req of approvals) {
     if (existingApprovals.has(req.id)) continue;
-    extraParts.push({
-      kind: "approval",
-      id: req.id,
-      ts: req.created_at,
-      tool: req.tool_name,
-      command: req.summary,
-      reason: req.detail,
-      decision: null,
-      by: "human",
-      awaitingParent: req.awaiting_parent,
-      resolvedAt: null,
-      cancelled: false,
-    });
+    extraParts.push(approvalPart(req, req.created_at));
   }
   for (const req of questions) {
     if (existingQuestions.has(req.id)) continue;
@@ -372,38 +363,34 @@ export function calcLiveTokRate(turn: TurnEntry, now: number): number | null {
   return rate > 0.2 ? rate : null;
 }
 
+/** 实时事件、重连快照和补帧共用同一判定。旧帧缺字段时不能把已标记的请求降为普通审批。 */
+function approvalPart(req: ApprovalRequest, ts: number, previous?: ApprovalPart): ApprovalPart {
+  if (previous?.history && req.history !== true) return previous;
+  return {
+    kind: "approval",
+    id: req.id,
+    ts,
+    decision: null,
+    by: "human",
+    resolvedAt: null,
+    cancelled: false,
+    ...previous,
+    tool: req.tool_name,
+    command: req.summary,
+    reason: req.detail,
+    history: req.history === true,
+    awaitingParent: req.awaiting_parent,
+  };
+}
+
 /** 按 `id` 幂等插入或原地更新待审批卡片，杜绝加载窗口与实时推送竞态产生双卡片。 */
 export function upsertApprovalPart(parts: Part[], req: ApprovalRequest, ts: number): Part[] {
-  const exists = parts.some((p) => p.kind === "approval" && p.id === req.id);
-  if (exists) {
-    return parts.map((p) =>
-      p.kind === "approval" && p.id === req.id
-        ? {
-            ...p,
-            tool: req.tool_name,
-            command: req.summary,
-            reason: req.detail,
-            awaitingParent: req.awaiting_parent,
-          }
-        : p,
-    );
-  }
-  return [
-    ...parts,
-    {
-      kind: "approval",
-      id: req.id,
-      ts,
-      tool: req.tool_name,
-      command: req.summary,
-      reason: req.detail,
-      decision: null,
-      by: "human",
-      awaitingParent: req.awaiting_parent,
-      resolvedAt: null,
-      cancelled: false,
-    },
-  ];
+  const index = parts.findIndex((p) => p.kind === "approval" && p.id === req.id);
+  const previous = parts[index];
+  if (previous?.kind !== "approval") return [...parts, approvalPart(req, ts)];
+  const next = parts.slice();
+  next[index] = approvalPart(req, ts, previous);
+  return next;
 }
 
 /** 按 `id` 幂等插入或原地更新待提问卡片。 */

@@ -26,6 +26,8 @@ use crate::workspace::GitOps;
 
 /// 内置总控 MCP 保留名称（禁止外部 MCP 冲突）。
 pub const TEAM_MCP_NAME: &str = "mesh_team";
+pub(super) const HISTORY_MCP_NAME: &str = "mesh_history";
+pub(super) const HISTORY_TOOL: &str = "mesh_history_read";
 /// 子会话待父会话裁决的默认超时时长（90 秒无响应自动升级上报给人）。
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
@@ -33,8 +35,13 @@ const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 /// 每个顶层父会话独立绑定的环回鉴权令牌簿（彻底杜绝跨父会话越权与子会话冒充）。
 #[derive(Default)]
 struct SessionTokenBook {
-    /// `parent_id -> (token, token_file_path)`
-    by_parent: HashMap<String, (String, PathBuf)>,
+    by_parent: HashMap<String, SessionToken>,
+}
+
+struct SessionToken {
+    value: String,
+    file: PathBuf,
+    history_only: bool,
 }
 
 /// 子会话编组总控协调器。
@@ -133,56 +140,83 @@ impl TeamCoordinator {
     ///
     /// 每个父会话使用独立高熵令牌并写入 `0o600` 私有文件，避免令牌进入 CLI `argv` 或进程 `env`。
     pub fn mcp_for_session(&self, session: &Session) -> Vec<ExternalMcpServer> {
-        if session.parent_id.is_some() || session.roster.is_empty() {
+        if session.roster.is_empty() {
             return Vec::new();
         }
+        self.session_bridge(session)
+    }
+
+    /// 未编组的顶层会话只获得查阅工具，不获得子任务调度能力。子会话不继承任何令牌。
+    pub(crate) fn session_bridge(&self, session: &Session) -> Vec<ExternalMcpServer> {
+        if session.archived || session.parent_id.is_some() {
+            return Vec::new();
+        }
+        let history_only = session.roster.is_empty();
         let Ok(exe) = std::env::current_exe() else {
             return Vec::new();
         };
-        let Some(token_path) = self.ensure_session_token_file(&session.id) else {
+        let Some(token_path) = self.ensure_session_token_file(&session.id, history_only) else {
             return Vec::new();
         };
+        let mut args = vec![
+            "mcp-bridge".to_owned(),
+            "--addr".to_owned(),
+            self.rpc_addr.to_string(),
+            "--token-file".to_owned(),
+            token_path.to_string_lossy().into_owned(),
+        ];
+        if history_only {
+            args.push("--history-only".into());
+        }
         vec![ExternalMcpServer {
-            name: TEAM_MCP_NAME.to_owned(),
+            name: if history_only {
+                HISTORY_MCP_NAME
+            } else {
+                TEAM_MCP_NAME
+            }
+            .to_owned(),
             command: exe.to_string_lossy().into_owned(),
-            args: vec![
-                "mcp-bridge".to_owned(),
-                "--addr".to_owned(),
-                self.rpc_addr.to_string(),
-                "--token-file".to_owned(),
-                token_path.to_string_lossy().into_owned(),
-            ],
+            args,
             env: Vec::new(),
         }]
     }
 
     /// 为指定顶层父会话签发或复用独立令牌，并持久化至 `0o600` 私有文件。
-    fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
+    fn ensure_session_token_file(&self, parent_id: &str, history_only: bool) -> Option<PathBuf> {
         let mut book = self.tokens.lock().ok()?;
-        if let Some((tok, path)) = book.by_parent.get(parent_id)
-            && write_private_token(path, tok).is_ok()
+        if let Some(token) = book.by_parent.get(parent_id)
+            && token.history_only == history_only
+            && write_private_token(&token.file, &token.value).is_ok()
         {
-            return Some(path.clone());
+            return Some(token.file.clone());
         }
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let path = token_file_path(&self.data_dir, parent_id);
         if write_private_token(&path, &token).is_err() {
             return None;
         }
-        book.by_parent
-            .insert(parent_id.to_owned(), (token, path.clone()));
+        book.by_parent.insert(
+            parent_id.to_owned(),
+            SessionToken {
+                value: token,
+                file: path.clone(),
+                history_only,
+            },
+        );
         Some(path)
     }
 
     /// 按恒定时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id`。
-    pub(super) fn resolve_parent_by_token(&self, candidate: &str) -> Option<String> {
+    pub(super) fn resolve_parent_by_token(&self, candidate: &str, tool: &str) -> Option<String> {
         if candidate.is_empty() {
             return None;
         }
         let book = self.tokens.lock().ok()?;
         let mut matched: Option<String> = None;
-        for (parent_id, (token, _)) in &book.by_parent {
-            if ct_eq(token.as_bytes(), candidate.as_bytes()) {
+        for (parent_id, token) in &book.by_parent {
+            if ct_eq(token.value.as_bytes(), candidate.as_bytes())
+                && (!token.history_only || tool == HISTORY_TOOL)
+            {
                 matched = Some(parent_id.clone());
             }
         }
@@ -190,19 +224,25 @@ impl TeamCoordinator {
     }
 
     /// 父会话归档或清空编组时立即吊销其独立总控令牌并删除磁盘凭据文件。
-    pub(super) fn revoke_session_token(&self, parent_id: &str) {
+    pub(super) fn revoke_stale_token(&self, session: &Session) {
         if let Ok(mut book) = self.tokens.lock()
-            && let Some((_, path)) = book.by_parent.remove(parent_id)
+            && book
+                .by_parent
+                .get(&session.id)
+                .is_some_and(|t| session.archived || t.history_only != session.roster.is_empty())
+            && let Some(token) = book.by_parent.remove(&session.id)
         {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(token.file);
         }
     }
 
     /// 为测试签发指定父会话的独立总控令牌。
     pub fn issue_session_token(&self, parent_id: &str) -> Option<String> {
-        let _ = self.ensure_session_token_file(parent_id)?;
+        let _ = self.ensure_session_token_file(parent_id, false)?;
         let book = self.tokens.lock().ok()?;
-        book.by_parent.get(parent_id).map(|(tok, _)| tok.clone())
+        book.by_parent
+            .get(parent_id)
+            .map(|token| token.value.clone())
     }
 
     /// 供内部测试或总控桥接直接调用工具入口。
@@ -229,8 +269,8 @@ impl TeamCoordinator {
     pub fn shutdown(&self) {
         self.shutdown.notify_waiters();
         if let Ok(mut book) = self.tokens.lock() {
-            for (_, (_, path)) in book.by_parent.drain() {
-                let _ = std::fs::remove_file(path);
+            for (_, token) in book.by_parent.drain() {
+                let _ = std::fs::remove_file(token.file);
             }
         }
     }

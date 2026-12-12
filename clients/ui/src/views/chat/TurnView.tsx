@@ -1,16 +1,16 @@
 // 助手回答：按发生顺序渲染思考、正文、工具、审批与提问，末尾是回合页脚。
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
+import { ApprovalCard, HistoryApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard, ToolGroup, toolSummary } from "../../components/ToolCard";
-import { answer, decide } from "../../state/actions";
-import { toolDuration } from "../../state/format";
+import { answer, decide, decideHistory } from "../../state/actions";
+import { titleOf, toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
-import type { Part, ToolPart, TurnEntry } from "../../state/types";
-import { useMesh } from "../../state/store";
+import type { ApprovalPart, Part, ToolPart, TurnEntry } from "../../state/types";
+import { historyBlockReason, useMesh } from "../../state/store";
 import { writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
@@ -186,6 +186,7 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
         />
       );
     case "approval":
+      if (part.history === true) return <HistoryApproval sessionId={sessionId} part={part} />;
       return (
         <ApprovalCard
           tool={part.tool}
@@ -228,6 +229,37 @@ function LiveMarkdown(props: { sessionId: string; text: string; live: boolean })
       streaming={props.live || shown !== props.text}
       onOpenLink={openLink}
       onCopy={writeClipboard}
+    />
+  );
+}
+
+function HistoryApproval({ sessionId, part }: { sessionId: string; part: ApprovalPart }) {
+  const hubId = useMesh((s) => s.hubId);
+  const linkId = useMesh((s) => s.currentLink?.id);
+  const blocked = useMesh((s) => historyBlockReason(s, sessionId));
+  const sessions = useMesh((s) => s.sessions);
+  const candidates =
+    part.decision === null && !part.cancelled && !blocked
+      ? sessions.filter((s) => s.id !== sessionId && !s.archived)
+      : [];
+  // 窄屏原生选择器会截掉长标题的尾部，区分信息放在前面；短 ID 碰撞时展示完整 ID。
+  const compact = new Set(candidates.map((s) => s.id.slice(-8))).size === candidates.length;
+  const sources = candidates.map((s) => ({
+    value: s.id,
+    label: `${compact ? s.id.slice(-8) : s.id} · ${titleOf(s)}`,
+    description: `${titleOf(s)} · ${s.cwd || "无项目"} · ${s.id}`,
+  }));
+  const source = sessions.find((s) => s.id === part.historySourceId);
+  return (
+    <HistoryApprovalCard
+      key={JSON.stringify([hubId, linkId, sessionId, part.id, blocked])}
+      reason={part.reason || part.command}
+      decision={part.decision}
+      cancelled={part.cancelled}
+      blocked={blocked}
+      sources={sources}
+      grantedSource={source ? `${titleOf(source)} · ${source.id}` : part.historySourceId}
+      onRespond={(sourceId) => decideHistory(hubId, sessionId, part, sourceId)}
     />
   );
 }

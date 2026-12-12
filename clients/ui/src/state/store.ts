@@ -163,13 +163,22 @@ export function sortSessions(list: Session[]): Session[] {
   return [...list].sort((a, b) => b.updated_at - a.updated_at);
 }
 
-/** 断线补拉列表时，不能用最近会话覆盖用户正在编辑的首条消息。 */
+/** 重连时，离线期间新增或已处理的审批不一定在补帧内。只让涉及等待的缓存会话重拉详情。 */
 export function restoreSessionList(list: Session[]) {
   const sessions = sortSessions(list);
   useMesh.setState((s) => {
     const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
-    if (keepActive || s.newChat) return { sessions };
-    return { sessions, activeId: sessions.find((x) => !x.archived)?.id ?? null };
+    const timelines = { ...s.timelines };
+    for (const session of [...s.sessions, ...sessions]) {
+      if (session.status === "waiting_approval") delete timelines[session.id];
+    }
+    return {
+      sessions,
+      timelines,
+      pendingVersion: s.pendingVersion + 1,
+      activeId:
+        keepActive || s.newChat ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
+    };
   });
 }
 
@@ -179,6 +188,17 @@ function upsert(list: Session[], session: Session): Session[] {
 
 /** 正在加载历史的会话：先缓存期间到达的实时事件，历史到齐后再补上。 */
 export const loadingBuffers = new Map<string, EventEnvelope[]>();
+
+/** 展示与点击时共用资格判定。单次查阅只能在当前 Hub 的接收会话内由管理员决定。 */
+export function historyBlockReason(state: MeshState, sessionId: string): string | null {
+  if (!state.hubId || state.connection.state !== "connected") return "等待 Hub 连接";
+  if (state.currentLink?.level !== "admin") return "仅管理员可决定";
+  const receiver = state.sessions.find((s) => s.id === sessionId);
+  if (state.activeId !== sessionId || !receiver || receiver.archived || receiver.parent_id) {
+    return "当前会话不可审批";
+  }
+  return null;
+}
 
 /** 判断本设备当前是否正在前台直视指定会话（窄屏处于列表页或窗口隐藏时均不算正在查看）。 */
 export function isViewingSession(

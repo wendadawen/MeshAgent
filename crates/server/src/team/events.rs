@@ -140,8 +140,8 @@ async fn on_turn_started(coord: &Arc<TeamCoordinator>, sid: &str) {
 
 async fn on_session_updated(coord: &Arc<TeamCoordinator>, session: Session) {
     if session.parent_id.is_none() {
+        coord.revoke_stale_token(&session);
         if session.archived {
-            coord.revoke_session_token(&session.id);
             let mut state = coord.state.lock().await;
             state.queued_tasks.retain(|t| t.parent_id != session.id);
             state
@@ -151,9 +151,6 @@ async fn on_session_updated(coord: &Arc<TeamCoordinator>, session: Session) {
                 .pending_escalations
                 .retain(|_, e| e.parent_id != session.id);
             return;
-        }
-        if session.roster.is_empty() {
-            coord.revoke_session_token(&session.id);
         }
         if session.status == SessionStatus::Error {
             escalate_all_for_parent(coord, &session.id).await;

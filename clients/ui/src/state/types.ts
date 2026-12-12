@@ -80,6 +80,8 @@ export interface ApprovalPart {
   tool: string;
   command: string;
   reason: string | null;
+  history?: boolean;
+  historySourceId?: string;
   decision: ApprovalDecision | null;
   by: DecisionActor;
   awaitingParent?: boolean;
@@ -121,7 +123,13 @@ export interface StreamSample {
 export type ContextPoint = ContextSample;
 
 export type OrphanDecision =
-  | { kind: "approval"; decision: ApprovalDecision; by: DecisionActor; resolvedAt: number }
+  | {
+      kind: "approval";
+      decision: ApprovalDecision;
+      historySourceId?: string;
+      by: DecisionActor;
+      resolvedAt: number;
+    }
   | { kind: "question"; answer: string; by: DecisionActor; resolvedAt: number }
   | { kind: "escalated" };
 
@@ -247,6 +255,7 @@ export interface PanelState {
 }
 
 export type PendingItem =
+  | { kind: "history"; sessionId: string; ts: number; id: string }
   | {
       kind: "approval";
       sessionId: string;

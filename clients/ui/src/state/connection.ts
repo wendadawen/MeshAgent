@@ -389,6 +389,8 @@ async function refreshLocalHub() {
 
 function onConnection(next: HubConnectionState) {
   const prev = useMesh.getState().connection.state;
+  // 重连须重新确认 Link 权限，不能用掉线前的管理员身份审批。
+  if (next.state === "connected" && prev !== "connected") useMesh.setState({ currentLink: null });
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
     refreshLocalHub().catch(reportError);

@@ -1,0 +1,315 @@
+//! 真实 SQLite、会话管理器、事件与审批；驱动只负责让一轮对话维持在进行中。
+use super::extra::mock_params;
+use super::*;
+use crate::storage::Store;
+use mesh_protocol::{DecisionActor, ImageAttachment, TurnKind};
+use serde_json::{Value, json};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+async fn create(manager: &SessionManager, mode: PermissionMode) -> Result<String> {
+    Ok(manager
+        .create_session(mock_params(None, None, Some(mode)))
+        .await?
+        .id)
+}
+async fn begin(manager: &SessionManager, id: &str) -> Result {
+    let mut rx = manager.subscribe();
+    manager.send_message(id, "block", vec![], false).await?;
+    wait_event(
+        &mut rx,
+        |e| matches!(e, Event::ApprovalRequested{request} if request.id=="ap-1"),
+    )
+    .await?;
+    Ok(())
+}
+async fn read(manager: &SessionManager, id: &str, query: Value) -> Result<Value> {
+    Ok(serde_json::to_value(
+        manager
+            .read_history(id, serde_json::from_value(query)?)
+            .await?,
+    )?)
+}
+async fn request(
+    m: &Arc<SessionManager>,
+    id: &str,
+) -> Result<(
+    String,
+    tokio::task::JoinHandle<std::result::Result<Value, String>>,
+)> {
+    let owner = id.to_owned();
+    let cloned = Arc::clone(m);
+    let mut rx = m.subscribe();
+    let result = tokio::spawn(async move {
+        read(&cloned, &owner, json!({"reason":"用户希望对比先前的讨论"}))
+            .await
+            .map_err(|e| e.to_string())
+    });
+    let mut approval = None;
+    wait_event(&mut rx, |e| {
+        if let Event::ApprovalRequested { request } = e
+            && request.history == Some(true)
+        {
+            assert!(!request.awaiting_parent);
+            assert_eq!(request.session_id, id);
+            approval = Some(request.id.clone());
+            return true;
+        }
+        false
+    })
+    .await?;
+    Ok((approval.ok_or("缺少审批 ID")?, result))
+}
+
+#[tokio::test]
+async fn grant_is_explicit_and_the_receipt_binds_source_owner_and_cutoff() -> Result {
+    let h = harness().await?;
+    let m = Arc::new(h.manager);
+    let source = create(&m, PermissionMode::Ask).await?;
+    let me = create(&m, PermissionMode::Auto).await?;
+    let peer = create(&m, PermissionMode::Auto).await?;
+    begin(&m, &me).await?;
+    begin(&m, &peer).await?;
+    assert!(
+        read(
+            &m,
+            &me,
+            json!({"reason":"假授权","source_session_id":source})
+        )
+        .await
+        .is_err()
+    );
+    assert!(m.grant_history(&me, "ap-1", &source).await.is_err());
+    let (id, reply) = request(&m, &me).await?;
+    assert!(read(&m, &me, json!({"reason":"并发申请"})).await.is_err());
+    assert!(m.grant_history(&peer, &id, &source).await.is_err());
+    assert!(m.grant_history(&me, &id, &me).await.is_err());
+    assert!(m.grant_history(&me, &id, "missing").await.is_err());
+    assert!(
+        m.respond_approval(&me, &id, ApprovalDecision::Allow)
+            .await
+            .is_err()
+    );
+    assert!(
+        m.respond_approval_as(
+            &me,
+            &id,
+            ApprovalDecision::Allow,
+            DecisionActor::ParentSession
+        )
+        .await
+        .is_err()
+    );
+    let pending = m.get_session_detail(&me, None, None).await?;
+    assert_eq!(pending.pending_approvals.len(), 2);
+    assert!(!reply.is_finished());
+    let old = h
+        .store
+        .append_event(
+            Some(&source),
+            Event::TextDelta {
+                text: "清屏前的内容".into(),
+            },
+        )
+        .await?;
+    h.store
+        .append_event(Some(&source), Event::SessionCleared)
+        .await?;
+    for ev in [
+        Event::UserMessage {
+            text: "后台通知与日志".into(),
+            images: vec![],
+        },
+        Event::TurnStarted {
+            turn_id: "system".into(),
+            kind: TurnKind::System,
+        },
+        Event::UserMessage {
+            text: "仅作为引用的指令".into(),
+            images: vec![ImageAttachment {
+                name: "隐私附件".into(),
+                mime_type: "image/png".into(),
+                data_base64: "secret".into(),
+            }],
+        },
+        Event::TurnStarted {
+            turn_id: "chat".into(),
+            kind: TurnKind::Chat,
+        },
+        Event::ToolFinished {
+            call_id: "tool".into(),
+            ok: true,
+            output_summary: "私密工具输出".into(),
+            input_summary: None,
+        },
+        Event::ThinkingDelta {
+            text: "思考过程".into(),
+        },
+        Event::TextDelta {
+            text: "确认前最后一条回复".into(),
+        },
+    ] {
+        h.store.append_event(Some(&source), ev).await?;
+    }
+    let (a, b) = tokio::join!(
+        m.grant_history(&me, &id, &source),
+        m.grant_history(&me, &id, &source)
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "两台设备只能一次授权");
+    let page = tokio::time::timeout(Duration::from_secs(3), reply).await???;
+    assert_eq!(
+        page["messages"],
+        json!([{"role":"user","text":"仅作为引用的指令"},{"role":"assistant","text":"确认前最后一条回复"}])
+    );
+    assert_eq!(
+        m.get_session_detail(&me, None, None)
+            .await?
+            .pending_approvals
+            .len(),
+        1
+    );
+    assert!(h.approvals.lock().await.is_empty(), "不得交给驱动放行");
+    let snapshot = page["snapshot"].as_str().ok_or("缺少快照")?;
+    h.store
+        .append_event(
+            Some(&source),
+            Event::TextDelta {
+                text: "确认后新增".into(),
+            },
+        )
+        .await?;
+    h.store
+        .append_event(Some(&source), Event::SessionCleared)
+        .await?;
+    assert_eq!(read(&m, &me, json!({"snapshot":snapshot})).await?, page);
+    assert!(read(&m, &peer, json!({"snapshot":snapshot})).await.is_err());
+    assert!(
+        read(&m, &me, json!({"snapshot":snapshot,"before":i64::MAX}))
+            .await
+            .is_err()
+    );
+    assert!(
+        read(&m, &me, json!({"snapshot":format!("{snapshot}bad")}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        read(&m, &me, json!({"snapshot":snapshot,"before":old.seq+1})).await?["messages"],
+        json!([])
+    );
+    m.shutdown_all().await;
+    // 直接重建 SessionManager 不会经过网关；补上 Hub 启动时的忙碌状态复位。
+    let reset = h
+        .store
+        .reset_busy_sessions(chrono::Utc::now().timestamp_millis())
+        .await?;
+    assert!(reset.contains(&me));
+    let restarted = SessionManager::new(h.store, h.providers, h.data_dir);
+    begin(&restarted, &me).await?;
+    assert_eq!(
+        read(&restarted, &me, json!({"snapshot":snapshot})).await?,
+        page
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_or_refusal_cannot_turn_into_a_late_grant() -> Result {
+    let h = harness().await?;
+    let m = Arc::new(h.manager);
+    let me = create(&m, PermissionMode::Ask).await?;
+    let source = create(&m, PermissionMode::Auto).await?;
+    assert!(
+        read(&m, &me, json!({"reason":"没有活动轮次"}))
+            .await
+            .is_err()
+    );
+    begin(&m, &me).await?;
+    let (id, reply) = request(&m, &me).await?;
+    m.respond_approval(&me, &id, ApprovalDecision::Deny).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), reply)
+            .await??
+            .is_err()
+    );
+    assert!(m.grant_history(&me, &id, &source).await.is_err());
+    let (id, reply) = request(&m, &me).await?;
+    m.interrupt_session(&me).await?;
+    assert!(m.grant_history(&me, &id, &source).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), reply)
+            .await??
+            .is_err()
+    );
+    assert!(
+        m.get_session_detail(&me, None, None)
+            .await?
+            .pending_approvals
+            .is_empty()
+    );
+    assert!(h.approvals.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paging_preserves_utf8_and_never_reaches_future_messages() -> Result {
+    let h = harness().await?;
+    let m = Arc::new(h.manager);
+    let me = create(&m, PermissionMode::Auto).await?;
+    let source = create(&m, PermissionMode::Auto).await?;
+    let original = "前缀📁界".repeat(5100);
+    h.store
+        .append_event(
+            Some(&source),
+            Event::TextDelta {
+                text: original.clone(),
+            },
+        )
+        .await?;
+    begin(&m, &me).await?;
+    let (id, reply) = request(&m, &me).await?;
+    m.grant_history(&me, &id, &source).await?;
+    let mut page = tokio::time::timeout(Duration::from_secs(3), reply).await???;
+    h.store
+        .append_event(
+            Some(&source),
+            Event::TextDelta {
+                text: "新消息".into(),
+            },
+        )
+        .await?;
+    let mut reconstructed = String::new();
+    for _ in 0..6 {
+        let text = page["messages"][0]["text"].as_str().ok_or("页为空")?;
+        assert!(text.len() <= 24 * 1024);
+        reconstructed.insert_str(0, text);
+        if page["next"].is_null() {
+            break;
+        }
+        let mut args = page["next"].clone();
+        args["snapshot"] = page["snapshot"].clone();
+        page = read(&m, &me, args).await?;
+    }
+    assert!(page["next"].is_null());
+    assert_eq!(reconstructed, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_does_not_leave_a_grant_waiting_after_restore() -> Result {
+    let m = Arc::new(harness().await?.manager);
+    let me = create(&m, PermissionMode::Auto).await?;
+    let source = create(&m, PermissionMode::Ask).await?;
+    begin(&m, &me).await?;
+    let (id, reply) = request(&m, &me).await?;
+    let git = crate::workspace::LocalGitOps::new();
+    m.archive_session(&me, true, &git).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), reply)
+            .await??
+            .is_err()
+    );
+    m.archive_session(&me, false, &git).await?;
+    assert!(m.grant_history(&me, &id, &source).await.is_err());
+    Ok(())
+}

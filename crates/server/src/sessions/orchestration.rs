@@ -294,6 +294,16 @@ impl SessionManager {
             let Some(item) = state.pending.iter().find(|item| item.id == approval_id) else {
                 return Err(SessionError::NotFound(format!("审批不存在: {approval_id}")));
             };
+            if item.history == Some(true) {
+                if actor != DecisionActor::Human || decision != ApprovalDecision::Deny {
+                    return Err(SessionError::InvalidInput(
+                        "跨会话查阅必须由用户明确选择来源".into(),
+                    ));
+                }
+                drop(state);
+                return super::history::resolve_locked(&self.engine, &live, approval_id, None)
+                    .await;
+            }
             if actor == DecisionActor::ParentSession && !item.awaiting_parent {
                 return Err(SessionError::InvalidInput(
                     "该审批已升级给人处理，父会话无权再裁决".into(),

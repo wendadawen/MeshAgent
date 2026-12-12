@@ -31,6 +31,7 @@ pub(super) struct LiveState {
     /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受手动打断 `hold_queue` 搁置。
     pub system_queue: VecDeque<String>,
     pub pending: Vec<ApprovalRequest>,
+    pub(super) history: Option<super::history::PendingHistory>,
     pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
     /// 本轮真实用户消息在 Hub 的序号。系统唤醒、手动压缩没有用户输入。
@@ -117,6 +118,7 @@ impl LiveState {
     pub(super) fn finish_turn_state(&mut self, ok: bool, interrupted: bool) -> FinishedTurn {
         self.turn_input_seq = None;
         self.pending.clear();
+        self.history = None;
         if ok && !interrupted {
             // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）在回合正常结束后仍保留待答。
             self.pending_questions.retain(|q| q.deferred);
@@ -201,6 +203,7 @@ impl LiveSession {
                 queue: VecDeque::new(),
                 system_queue: VecDeque::new(),
                 pending: Vec::new(),
+                history: None,
                 pending_questions: Vec::new(),
                 turn_id: None,
                 turn_input_seq: None,
@@ -427,6 +430,8 @@ impl LiveSession {
         let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
             state.driver_gen = state.driver_gen.saturating_add(1);
+            state.history = None;
+            state.pending.retain(|p| p.history != Some(true));
             let was_alive = state.session.process_alive;
             state.session.process_alive = false;
             state.driver_started_at = None;

@@ -54,17 +54,21 @@ pub(super) async fn serve_loopback(
         let coord = Arc::clone(&coord);
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = tokio::time::timeout(CONN_TIMEOUT, handle_conn(stream, coord)).await;
+            handle_conn(stream, coord).await;
         });
     }
 }
 
 async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
+    let mut deadline = tokio::time::Instant::now() + CONN_TIMEOUT;
     let (reader, mut writer) = stream.into_split();
     // 先套用字节上限再读行，彻底杜绝无换行大数据流在检查前触发 OOM。
     let mut limited = BufReader::new(reader.take((MAX_REQ_BYTES + 1) as u64));
     let mut line = String::new();
-    match limited.read_line(&mut line).await {
+    let Ok(read) = tokio::time::timeout_at(deadline, limited.read_line(&mut line)).await else {
+        return;
+    };
+    match read {
         Ok(0) | Err(_) => return,
         Ok(n) if n > MAX_REQ_BYTES => {
             let _ = write_resp(
@@ -81,14 +85,22 @@ async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
     }
 
     let resp = match serde_json::from_str::<BridgeRequest>(&line) {
-        Ok(req) => match coord.resolve_parent_by_token(&req.token) {
-            Some(parent_id) => match coord.call_tool(&parent_id, &req.tool, &req.arguments).await {
-                Ok(text) => BridgeResponse { ok: true, text },
-                Err(err) => BridgeResponse {
-                    ok: false,
-                    text: err,
-                },
-            },
+        Ok(req) => match coord.resolve_parent_by_token(&req.token, &req.tool) {
+            Some(parent_id) => {
+                if req.tool == super::HISTORY_TOOL {
+                    deadline += crate::sessions::HISTORY_APPROVAL_WINDOW;
+                }
+                match tokio::time::timeout_at(
+                    deadline,
+                    coord.call_tool(&parent_id, &req.tool, &req.arguments),
+                )
+                .await
+                {
+                    Ok(Ok(text)) => BridgeResponse { ok: true, text },
+                    Ok(Err(text)) => BridgeResponse { ok: false, text },
+                    Err(_) => return,
+                }
+            }
             None => BridgeResponse {
                 ok: false,
                 text: "总控鉴权失败或会话令牌已失效".into(),
@@ -102,7 +114,7 @@ async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
             }
         }
     };
-    let _ = write_resp(&mut writer, resp).await;
+    let _ = tokio::time::timeout_at(deadline, write_resp(&mut writer, resp)).await;
 }
 
 async fn write_resp(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: BridgeResponse) {

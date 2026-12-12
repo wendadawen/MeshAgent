@@ -194,7 +194,17 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
             let tools = resp["result"]["tools"]
                 .as_array()
                 .ok_or("tools/list 缺少 tools 数组")?;
-            assert_eq!(tools.len(), 10);
+            assert_eq!(tools.len(), 11);
+            assert_eq!(
+                tools
+                    .iter()
+                    .filter(|t| t["name"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("mesh_team_")))
+                    .count(),
+                10
+            );
+            assert!(tools.iter().any(|t| t["name"] == "mesh_history_read"));
         }
     }
 

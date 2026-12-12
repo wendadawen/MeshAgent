@@ -1,8 +1,8 @@
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色）。
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
-import { Button } from "./controls";
+import { Button, Select } from "./controls";
 import { Icon } from "./Icon";
 import { isPlainEnter } from "./keys";
 import styles from "./DecisionCards.module.css";
@@ -55,6 +55,93 @@ export function ApprovalCard(props: {
             拒绝
           </Button>
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function HistoryApprovalCard(props: {
+  reason: string;
+  decision: ApprovalDecision | null;
+  cancelled: boolean;
+  blocked: string | null;
+  sources: { value: string; label: string; description: string }[];
+  grantedSource?: string;
+  onRespond: (sourceId: string | null) => Promise<boolean>;
+}) {
+  const [sourceId, setSourceId] = useState("");
+  const [sending, setSending] = useState(false);
+  const pending = props.decision === null && !props.cancelled;
+  const selected = props.sources.find((s) => s.value === sourceId);
+  const disabled = sending || Boolean(props.blocked);
+  const placeholder = props.blocked ?? (props.sources.length ? "请选择来源会话" : "暂无可选会话");
+  // 来源移除或归档后，即使恢复也必须重新选择。
+  useEffect(() => {
+    if (!selected) setSourceId("");
+  }, [selected]);
+
+  async function respond(id: string | null) {
+    if (disabled) return;
+    setSending(true);
+    // 成功后等待 Hub 的审批结果，不用本地选择冒充已授权来源。
+    if (!(await props.onRespond(id))) {
+      setSourceId("");
+      setSending(false);
+    }
+  }
+
+  return (
+    <div className={`${styles.card} ${styles.history} ${pending ? styles.warn : styles.settled}`}>
+      <div className={styles.head}>
+        <Icon name="alert" size={15} className={pending ? styles.icoWarn : styles.icoMuted} />
+        <b>单次查阅会话记录</b>
+        {pending ? null : props.cancelled ? (
+          <span className={styles.state}>已取消</span>
+        ) : props.decision === "allow" ? (
+          <span className={`${styles.state} ${styles.allowed}`}>已授权</span>
+        ) : (
+          <span className={`${styles.state} ${styles.denied}`}>已拒绝</span>
+        )}
+      </div>
+      {props.reason ? (
+        <div className={styles.reason}>
+          Agent 提供的理由（未经核实）
+          <pre className={styles.cmd} dir="auto">
+            {props.reason}
+          </pre>
+        </div>
+      ) : null}
+      {pending ? (
+        <>
+          <div>
+            仅本次授权，只读。当前会话可反复查阅你确认时已保存的对话正文，不含思考、附件、工具记录或后续消息。
+          </div>
+          <label className={styles.source}>
+            来源会话
+            <Select
+              wide
+              value={selected?.value ?? ""}
+              disabled={disabled || !props.sources.length}
+              onChange={setSourceId}
+              groups={[{ options: [{ value: "", label: placeholder }, ...props.sources] }]}
+            />
+          </label>
+          {selected ? <div className={styles.reason}>{selected.description}</div> : null}
+          <div className={styles.actions}>
+            <Button
+              variant="primary"
+              disabled={disabled || !selected}
+              onClick={() => selected && void respond(selected.value)}
+            >
+              仅允许本次查阅
+            </Button>
+            <Button disabled={disabled} onClick={() => void respond(null)}>
+              拒绝
+            </Button>
+          </div>
+        </>
+      ) : props.decision === "allow" && props.grantedSource ? (
+        <div className={styles.reason}>只读来源：{props.grantedSource}</div>
       ) : null}
     </div>
   );

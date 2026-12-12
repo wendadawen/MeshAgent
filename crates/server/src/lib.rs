@@ -197,7 +197,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
         has_managed_browser_mcp(store.as_ref()).await,
     ));
 
-    let team_mcp_provider = team.extra_mcp_provider();
+    let team_for_mcp = Arc::clone(&team);
     let bg_for_mcp = Arc::clone(&bg_mcp);
     let proxy_for_mcp = Arc::clone(&web_proxy);
     let browser_flag_for_mcp = Arc::clone(&managed_browser_mcp);
@@ -205,7 +205,11 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
     let enable_mock = config.enable_mock_provider;
     sessions
         .set_extra_mcp_provider(Arc::new(move |session| {
-            let mut list = team_mcp_provider(session);
+            let mut list = if enable_mock {
+                team_for_mcp.mcp_for_session(session)
+            } else {
+                team_for_mcp.session_bridge(session)
+            };
             if !enable_mock {
                 let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
                 let cwd = session
@@ -264,7 +268,12 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
 
 /// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。
 pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
-    team::mcp_bridge::run_mcp_bridge(addr, token).await
+    team::mcp_bridge::run_mcp_bridge(addr, token, false).await
+}
+
+/// 单会话同样复用原有桥接通道，只公布查阅工具。
+pub async fn run_history_bridge(addr: &str, token: &str) -> Result<(), String> {
+    team::mcp_bridge::run_mcp_bridge(addr, token, true).await
 }
 
 /// 供 `mesh-server bg-mcp` 子命令调用的统一入口：向 4 家 Agent 暴露 `mesh_bg` 后台托管与定时唤醒能力。

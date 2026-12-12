@@ -12,7 +12,7 @@ import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, toError, unexpected } from "./errors";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isStatusBusy } from "./selectors";
-import { loadingBuffers, sortSessions, toast, useMesh } from "./store";
+import { historyBlockReason, loadingBuffers, sortSessions, toast, useMesh } from "./store";
 import {
   EMPTY_TIMELINE,
   foldEvents,
@@ -20,7 +20,7 @@ import {
   reconcilePending,
   seedSessionStats,
 } from "./timeline";
-import type { Draft, QueuedMessage } from "./types";
+import type { ApprovalPart, Draft, QueuedMessage } from "./types";
 
 const MAX_CACHED_TIMELINES = 24;
 
@@ -428,7 +428,65 @@ export function interrupt(sessionId: string) {
   return run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
 }
 
+function cachedApproval(sessionId: string, approvalId: string) {
+  const entries = useMesh.getState().timelines[sessionId]?.entries ?? [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.kind !== "turn") continue;
+    const part = entry.parts.find((p) => p.kind === "approval" && p.id === approvalId);
+    if (part?.kind === "approval") return part;
+  }
+}
+
+/** 只接受当前卡片的决定。点击时重新核对归属、权限和来源，不能信任渲染时的候选列表。 */
+export async function decideHistory(
+  hubId: string | null,
+  sessionId: string,
+  approval: ApprovalPart,
+  sourceId: string | null,
+): Promise<boolean> {
+  const state = useMesh.getState();
+  if (
+    state.hubId !== hubId ||
+    historyBlockReason(state, sessionId) ||
+    approval.history !== true ||
+    approval.cancelled ||
+    approval.decision !== null ||
+    cachedApproval(sessionId, approval.id) !== approval
+  )
+    return false;
+  try {
+    if (sourceId === null) {
+      await mutate({
+        type: "respond_approval",
+        session_id: sessionId,
+        approval_id: approval.id,
+        decision: "deny",
+      });
+    } else {
+      if (
+        !sourceId ||
+        sourceId === sessionId ||
+        !state.sessions.some((s) => s.id === sourceId && !s.archived)
+      )
+        return false;
+      await mutate({
+        type: "grant_history",
+        session_id: sessionId,
+        approval_id: approval.id,
+        source_session_id: sourceId,
+      });
+    }
+    return true;
+  } catch (err) {
+    if (useMesh.getState().hubId === hubId) reportError(err);
+    return false;
+  }
+}
+
 export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
+  // 待处理菜单可能仍持有同步前的普通审批，查阅请求只能由专用卡片处理。
+  if (cachedApproval(sessionId, approvalId)?.history) return Promise.resolve();
   return run(() =>
     mutate({ type: "respond_approval", session_id: sessionId, approval_id: approvalId, decision }),
   );

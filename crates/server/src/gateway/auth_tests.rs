@@ -190,6 +190,11 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
     };
 
     for cmd in [
+        Command::GrantHistory {
+            session_id: "target".into(),
+            approval_id: "request".into(),
+            source_session_id: "source".into(),
+        },
         Command::ListExternalMcps,
         Command::SaveExternalMcp {
             server: mcp.clone(),

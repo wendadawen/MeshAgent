@@ -29,6 +29,19 @@ pub(super) async fn call_tool(
     if parent.parent_id.is_some() {
         return Err("子会话不能再调用总控 MCP 拉起孙会话".into());
     }
+    if tool == super::HISTORY_TOOL {
+        let query = serde_json::from_value(args.clone())
+            .map_err(|_| "历史查阅只接受理由或原快照的翻页参数".to_owned())?;
+        let page = coord
+            .sessions
+            .read_history(parent_id, query)
+            .await
+            .map_err(|e| e.to_string())?;
+        return serde_json::to_string(&page).map_err(|e| e.to_string());
+    }
+    if parent.roster.is_empty() {
+        return Err("未配置子会话，禁止调度".into());
+    }
     let result = match tool {
         "mesh_team_list_roster" => handle_list_roster(coord, &parent).await?,
         "mesh_team_list_children" => handle_list_children(coord, &parent).await?,

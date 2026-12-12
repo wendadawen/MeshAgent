@@ -102,6 +102,49 @@
   margin-top: 12px;
 }
 
+.history {
+  font-size: var(--fs-ui);
+  overflow-wrap: anywhere;
+}
+
+.history > .reason,
+.source {
+  margin-top: 0.6em;
+}
+
+.history .cmd {
+  margin-block: 0.4em 0.75em;
+  max-height: 8em;
+  font-family: inherit;
+}
+
+.source {
+  display: flex;
+  align-items: center;
+  gap: 0.75em;
+}
+
+.source select {
+  min-height: 2.5em;
+  font-size: var(--fs-ui);
+}
+
+.history :focus-visible {
+  outline: thin solid var(--color-accent);
+  outline-offset: 0.2em;
+}
+
+@media (pointer: coarse) {
+  .history button,
+  .source select {
+    min-height: 2.75rem;
+  }
+
+  .source select {
+    font-size: var(--fs-lg);
+  }
+}
+
 .question {
   margin: 8px 0 10px;
   font-size: var(--fs-md);
