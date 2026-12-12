@@ -1,0 +1,267 @@
+/* Hub 全局派工授权局部样式（手机触控与 Mac 键鼠共用，仅使用 tokens.css 变量） */
+
+.summary {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.summaryText {
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--color-text-3);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 3px 4px 3px 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  box-shadow: inset 0 0 0 1px var(--color-line-strong);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+}
+
+.chipWarn {
+  background: var(--color-warn-soft);
+  box-shadow: inset 0 0 0 1px var(--color-warn-ring);
+}
+
+.chipLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chipVendor {
+  color: var(--color-text-3);
+}
+
+.chipRemove {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-full);
+  color: var(--color-text-3);
+  transition:
+    background 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.chipRemove:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-accent-ring);
+}
+
+.chipRemove:disabled {
+  opacity: 0.4;
+}
+
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--color-line);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--color-text-2);
+}
+
+.noticeErr {
+  background: var(--color-err-soft);
+  color: var(--color-err);
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--color-line);
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+  transition:
+    background 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.tab:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-accent-ring);
+}
+
+.tabOn {
+  background: var(--color-accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-accent) 34%, transparent);
+  font-weight: 500;
+  color: var(--color-accent);
+}
+
+.tabMuted {
+  color: var(--color-text-3);
+}
+
+.tabCount {
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--color-active);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
+.tabOn .tabCount {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.search {
+  display: flex;
+  padding: 8px 12px;
+  border-top: 1px solid var(--color-line);
+}
+
+.list {
+  max-height: 260px;
+  padding: 4px;
+  overflow-y: auto;
+  border-top: 1px solid var(--color-line);
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+  text-align: left;
+}
+
+.item:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--color-accent-ring);
+}
+
+.item:disabled {
+  opacity: 0.55;
+}
+
+.itemOff {
+  color: var(--color-text-2);
+}
+
+.box {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+  color: var(--color-on-accent);
+}
+
+.boxOn {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+
+.itemText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.itemName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.itemId {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hintRow {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--color-line);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chipRemove:not(:disabled):hover {
+    background: var(--color-hover);
+    color: var(--color-err);
+  }
+
+  .tab:not(.tabOn):hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .item:not(:disabled):hover {
+    background: var(--color-hover);
+  }
+}
+
+@media (max-width: 959px) {
+  .chip {
+    min-height: 36px;
+    padding: 4px 4px 4px 10px;
+  }
+
+  .chipRemove {
+    width: 32px;
+    height: 32px;
+  }
+
+  .tab {
+    min-height: 38px;
+    padding: 6px 12px;
+  }
+
+  .item {
+    min-height: var(--touch-target);
+    padding: 8px 10px;
+  }
+}
