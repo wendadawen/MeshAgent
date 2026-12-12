@@ -2,6 +2,8 @@
 //! 所有会话、脚本和标记均位于临时 Hub，绝不静默回退到日常账号或读取真实历史。
 #![cfg(target_os = "macos")]
 mod common;
+#[path = "cursor_live/profile.rs"]
+mod profile;
 #[path = "cursor_live/smoke_home.rs"]
 mod smoke_home;
 
@@ -21,7 +23,7 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MODEL: &str = "grok-4.7";
+pub(crate) const MODEL: &str = "grok-4.7";
 const TURN: Duration = Duration::from_secs(60);
 const CMD: &str = "node mesh-probe.cjs";
 const TOOL_PROMPT: &str = "这是一个本地回环集成测试。只调用一次终端，直接在当前目录前台运行以下原样命令，不加 cd、管道或其他参数，不读文件、不重试。等待命令完成后只回复标准输出。\nnode mesh-probe.cjs";
@@ -43,15 +45,19 @@ fn is_probe(kind: &str, summary: &str) -> bool {
     kind == "execute" && (summary == CMD || summary == format!("`{CMD}`"))
 }
 
-struct Chat {
-    id: String,
+pub(crate) struct Chat {
+    pub(crate) id: String,
     marker: String,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     permission: PermissionMode,
 }
 
 impl Chat {
-    async fn new(pool: &HubPool, root: &Path, permission: PermissionMode) -> Result<Self> {
+    pub(crate) async fn new(
+        pool: &HubPool,
+        root: &Path,
+        permission: PermissionMode,
+    ) -> Result<Self> {
         let session = session_from(
             rpc(
                 pool,

@@ -21,6 +21,7 @@ const NET_ENV: &[&str] = &[
 ];
 const FORBIDDEN_SMOKE_ENV: &[&str] = &[
     "MESHAGENT_HOME",
+    "MESH_CURSOR_LIVE",
     "CURSOR_API_KEY",
     "CURSOR_AUTH_TOKEN",
     "CURSOR_CONFIG_DIR",
@@ -192,41 +193,54 @@ mod tests {
                 .is_err()
             );
         }
+        let expected = Some((smoke.path().canonicalize()?, real.path().canonicalize()?));
         assert_eq!(
             resolve(
                 Some(smoke.path().as_os_str()),
                 None,
                 Some(real.path().as_os_str())
             )?,
-            Some((smoke.path().canonicalize()?, real.path().canonicalize()?))
+            expected
+        );
+        // 同时设置合法专用目录与 MESH_CURSOR_LIVE=1 时，专用目录必须优先。
+        assert_eq!(
+            resolve(
+                Some(smoke.path().as_os_str()),
+                Some(OsStr::new("1")),
+                Some(real.path().as_os_str())
+            )?,
+            expected
         );
         assert!(resolve_cursor_bin(Some(missing.as_os_str()), None).is_err());
 
-        for extra in [
-            vec![],
-            vec![
-                (
-                    "MESH_CURSOR_SMOKE_HOME",
-                    missing.to_string_lossy().into_owned(),
-                ),
-                ("MESH_CURSOR_LIVE", "1".into()),
-            ],
-        ] {
-            let mut cmd = Command::new(std::env::current_exe()?);
-            cmd.args(["--exact", "cursor_scoped_dialogues", "--ignored"])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", real.path())
-                .kill_on_drop(true);
-            for (k, v) in extra {
-                cmd.env(k, v);
+        for case in ["cursor_scoped_dialogues", crate::profile::CASE] {
+            for extra in [
+                vec![],
+                vec![
+                    (
+                        "MESH_CURSOR_SMOKE_HOME",
+                        missing.to_string_lossy().into_owned(),
+                    ),
+                    ("MESH_CURSOR_LIVE", "1".into()),
+                ],
+            ] {
+                let mut cmd = Command::new(std::env::current_exe()?);
+                cmd.args(["--exact", case, "--ignored"])
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", real.path())
+                    .kill_on_drop(true);
+                for (k, v) in extra {
+                    cmd.env(k, v);
+                }
+                assert!(
+                    !timeout(Duration::from_secs(10), cmd.output())
+                        .await??
+                        .status
+                        .success(),
+                    "{case} 应拒绝缺失或非法账号配置"
+                );
             }
-            assert!(
-                !timeout(Duration::from_secs(10), cmd.output())
-                    .await??
-                    .status
-                    .success()
-            );
         }
         Ok(())
     }

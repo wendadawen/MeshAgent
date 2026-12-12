@@ -354,44 +354,4 @@ mod tests {
             Some("256k")
         );
     }
-
-    #[tokio::test]
-    #[ignore = "需要本机已登录 Cursor CLI，用于真机探测冒烟"]
-    async fn real_cursor_probe_and_grok_switch_succeed() {
-        let driver = CursorDriver::new();
-        let info = driver.probe().await;
-        eprintln!(
-            "[smoke] Cursor probe: available={}, version={:?}, models={}, default={:?}",
-            info.available,
-            info.version,
-            info.models.len(),
-            info.default_model
-        );
-        assert!(info.available);
-        assert!(!info.models.iter().any(|m| m.id.starts_with("claude-")));
-        assert!(info.models.iter().any(|m| m.id == "grok-4.7"));
-
-        let data_dir = std::env::temp_dir().join(format!("mesh-smoke-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&data_dir).expect("创建隔离数据目录");
-        let spec = SessionLaunchSpec {
-            scope: mesh_execution::SessionScope::new(&data_dir, "cursor").expect("测试范围"),
-            cwd: std::env::temp_dir(),
-            model: "grok-4.7".into(),
-            effort: Some("medium".into()),
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            permission: mesh_protocol::PermissionMode::Auto,
-            external_id: None,
-            mcp_servers: Vec::new(),
-            auto_compact: None,
-        };
-        let (sess, _rx) = driver.open(spec).await.expect("open");
-        sess.warm_up()
-            .await
-            .expect("必须能够以 Grok 4.7 medium/fast=false 完成预热");
-        sess.stop().await.expect("stop");
-        std::fs::remove_dir_all(data_dir).expect("清理冒烟测试目录");
-        eprintln!("[smoke] Cursor grok-4.7 warm_up OK!");
-    }
 }
