@@ -1,7 +1,13 @@
 use super::*;
 use mesh_protocol::{LinkLevel, PermissionMode, ProviderKind, SessionStatus};
 
-fn sample_session(id: &str, title: &str, cwd: &str, updated_at: i64, archived: bool) -> Session {
+pub(super) fn sample_session(
+    id: &str,
+    title: &str,
+    cwd: &str,
+    updated_at: i64,
+    archived: bool,
+) -> Session {
     Session {
         id: id.to_owned(),
         title: title.to_owned(),
