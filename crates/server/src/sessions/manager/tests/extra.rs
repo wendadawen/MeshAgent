@@ -1,4 +1,4 @@
-//! 会话管理器单元测试（续）：审批中断、上下文压缩、归档休眠与清空上下文。
+//! 会话管理器单元测试（续）：审批中断、上下文压缩、归档休眠与旧版历史边界。
 
 use super::*;
 use crate::workspace::LocalGitOps;
@@ -223,66 +223,56 @@ async fn archive_and_idle_reap_release_idle_drivers_but_keep_busy() -> Result<()
 }
 
 #[tokio::test]
-async fn clear_session_resets_context_keeps_history_and_rejects_busy() -> Result<(), String> {
+async fn sleep_preserves_thread_and_history_and_rejects_busy() -> Result<(), String> {
     let Harness { manager, dir, .. } = harness().await?;
     let mut rx = manager.subscribe();
     let session = manager
-        .create_session(mock_params(
-            Some(dir.to_string_lossy().into_owned()),
-            None,
-            None,
-        ))
+        .create_session(mock_params(None, None, None))
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|e| e.to_string())?;
     manager
         .send_message(&session.id, "first", Vec::new(), false)
         .await
-        .map_err(|err| err.to_string())?;
-    wait_event(&mut rx, |event| {
-        matches!(event, Event::TurnFinished { ok: true, .. })
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
     })
     .await?;
     let before = manager
-        .get_session_detail(&session.id, None, None)
+        .get_session(&session.id)
         .await
-        .map_err(|err| err.to_string())?;
-    assert!(before.session.external_id.is_some());
-
-    let cleared = manager
-        .clear_session(&session.id)
+        .map_err(|e| e.to_string())?;
+    assert!(before.external_id.is_some());
+    let slept = manager
+        .sleep_session(&session.id)
         .await
-        .map_err(|err| err.to_string())?;
-    assert!(cleared.external_id.is_none());
-    assert_eq!(cleared.context_used, Some(0));
+        .map_err(|e| e.to_string())?;
+    assert_eq!(slept.external_id, before.external_id);
+    assert_eq!(slept.context_used, before.context_used);
     assert!(manager.driver_of(&session.id).await.is_none());
-
     let after = manager
         .get_session_detail(&session.id, None, None)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|e| e.to_string())?;
     assert!(
         after
             .events
             .iter()
-            .any(|env| matches!(env.event, Event::UserMessage { .. }))
+            .any(|env| matches!(&env.event,Event::UserMessage{text,..} if text=="first"))
     );
     assert!(
-        after
+        !after
             .events
             .iter()
             .any(|env| matches!(env.event, Event::SessionCleared))
     );
-
     manager
         .send_message(&session.id, "block", Vec::new(), false)
         .await
-        .map_err(|err| err.to_string())?;
-    wait_event(&mut rx, |event| {
-        matches!(event, Event::ApprovalRequested { .. })
-    })
-    .await?;
-    assert!(manager.clear_session(&session.id).await.is_err());
-
+        .map_err(|e| e.to_string())?;
+    wait_event(&mut rx, |e| matches!(e, Event::ApprovalRequested { .. })).await?;
+    assert!(manager.sleep_session(&session.id).await.is_err());
+    assert!(manager.driver_of(&session.id).await.is_some());
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())

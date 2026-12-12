@@ -9,7 +9,7 @@ use tokio::process::Command;
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::{is_busy, provider_err};
-use crate::sessions::manager::{SessionManager, sweep_idle};
+use crate::sessions::manager::SessionManager;
 
 impl SessionManager {
     /// 列出当前 Hub 下所有存活的后台常驻 CLI 子进程快照。
@@ -119,11 +119,6 @@ impl SessionManager {
         live.detach_if_idle(&self.engine, None).await;
         let session = live.inner.lock().await.session.clone();
         Ok(session)
-    }
-
-    /// 一键休眠当前 Hub 下全部空闲的常驻 CLI 子进程。
-    pub async fn sleep_idle_sessions(&self) -> u32 {
-        sweep_idle(&self.lives, &self.engine, Duration::ZERO).await as u32
     }
 }
 

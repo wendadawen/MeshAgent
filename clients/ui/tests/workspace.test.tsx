@@ -1,17 +1,18 @@
 // 工作区套件（文件多格式渲染/图标、Git 分支与未提交 diff、进程树观测、宿主机 Chrome 实况、用量排行、服务日志与多题提问卡）回归测试。
 
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import { QuestionCard } from "../src/components/DecisionCards";
 import { Markdown } from "../src/components/Markdown";
+import * as workspace from "../src/state/workspace";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import { HubServicePage } from "../src/views/settings/HubPages";
 import { UsagePage } from "../src/views/settings/UsagePage";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
-import { ProcessesTab } from "../src/views/workspace/ProcessesTab";
+import { TasksTab } from "../src/views/workspace/TasksTab";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { selectTab, togglePanel } from "../src/state/ui";
 
@@ -64,9 +65,11 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(useMesh.getState().composerInsert?.text).toBe("crates/server/src/lib.rs");
   });
 
-  it("ProcessesTab 展示会话进程树并可两步确认终止派生子进程", async () => {
+  it("TasksTab 展示会话进程树并可两步确认终止派生子进程", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText, queryByText } = render(<ProcessesTab session={session} />);
+    const { findByText, queryByText } = render(<TasksTab session={session} />);
+    expect(queryByText("cargo test -p mesh-server --lib")).toBeNull();
+    fireEvent.click(await findByText("会话进程树"));
     await findByText("cargo test -p mesh-server --lib");
     fireEvent.click(await findByText("终止"));
     fireEvent.click(await findByText("确认终止"));
@@ -75,15 +78,38 @@ describe("工作区套件、提问卡片与服务日志", () => {
     });
   });
 
-  it("ProcessesTab 展示托管后台任务、展开日志并支持两步确认停止", async () => {
+  it("TasksTab 展示托管后台任务、展开日志并支持两步确认停止", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText } = render(<ProcessesTab session={session} />);
+    const { findByText } = render(<TasksTab session={session} />);
     await findByText("监控发布流水线");
     fireEvent.click(await findByText("日志"));
     await findByText(/正在监听 GitHub Actions 流水线/);
     fireEvent.click(await findByText("停止"));
     fireEvent.click(await findByText("确认停止"));
     await findByText("已停止");
+  });
+
+  it("主会话汇总子任务，重名任务的停止与日志精确路由；进程树未展开时不扫描",async()=>{
+    const session=useMesh.getState().sessions[0]!;
+    const child={...session,id:"child",title:"独立子会话",parent_id:session.id};
+    useMesh.setState({sessions:[session,child]});
+    const tree=vi.spyOn(workspace,"listSessionProcessTree");
+    const logs=vi.spyOn(workspace,"readBgTaskLog");
+    const stop=vi.spyOn(workspace,"stopBgTask");
+    try {
+      const view=render(<TasksTab session={session}/>);
+      const owner=(await view.findAllByText("独立子会话"))[0];
+      const row=owner?.parentElement?.parentElement;
+      if (!row) throw new Error("任务缺少来源");
+      expect(tree).not.toHaveBeenCalled();
+      fireEvent.click(within(row).getByText("日志"));
+      await waitFor(()=>expect(logs).toHaveBeenCalledWith("child","bg-demo01"));
+      fireEvent.click(within(row).getByText("停止"));
+      fireEvent.click(within(row).getByText("确认停止"));
+      await waitFor(()=>expect(stop).toHaveBeenCalledExactlyOnceWith("child","bg-demo01"));
+      await view.findByText("已停止");
+      expect(view.getByText("运行中")).toBeTruthy();
+    } finally {tree.mockRestore();logs.mockRestore();stop.mockRestore();}
   });
 
   it("Workspace 单层顶栏直连宿主机浏览器：真实标题上移顶栏、桌面端隐藏多余前往/键盘按钮", async () => {
@@ -99,9 +125,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(queryByText("前往")).toBeNull();
     expect(queryByTitle("输入键盘")).toBeNull();
 
-    // 通过顶栏「+ → 网页」直接新建第二个真实 Chrome 标签页并挂到顶栏
-    fireEvent.click(getByTitle("新建标签"));
-    fireEvent.click(await findByText("网页"));
+    expect(queryByText("终端")).toBeNull();
+    expect(queryByText("任务")).toBeTruthy();
+    fireEvent.click(getByTitle("新建网页标签"));
     await findByText("新标签页");
     // 关闭新建标签后自动退回已有标签
     fireEvent.click(getByTitle("新标签页").nextElementSibling as HTMLElement);

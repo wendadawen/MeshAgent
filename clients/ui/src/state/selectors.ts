@@ -1,5 +1,6 @@
 // 视图读取仓库的常用选择器（只订阅需要的那一小块，避免无关重绘）。
 
+import { useShallow } from "zustand/react/shallow";
 import { useMemo } from "react";
 import type { HubEntry } from "../bridge/interface";
 import { capabilities, isOnThisMachine } from "./connection";
@@ -114,4 +115,16 @@ export function isStatusBusy(status: SessionStatus | undefined): boolean {
 
 export function isBusy(session: Session | null | undefined): boolean {
   return isStatusBusy(session?.status);
+}
+
+/** 任务面板只汇总当前会话和直属子会话；标题或进度变化不应触发整组任务重拉。 */
+export function useTaskOwnerIds(sessionId: string): string[] {
+  const select = useShallow((s: ReturnType<typeof useMesh.getState>) => [
+    sessionId,
+    ...s.sessions
+      .filter((item) => item.parent_id === sessionId && !item.archived)
+      .map((item) => item.id)
+      .sort(),
+  ]);
+  return useMesh(select);
 }

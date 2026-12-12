@@ -247,3 +247,12 @@
   font-size: var(--fs-sm);
   color: var(--color-text-4);
 }
+
+.treeToggle {
+  display: flex;
+  align-items: center;
+  gap: var(--radius-md);
+  min-height: var(--touch-target);
+  color: var(--color-text-2);
+  font-size: var(--fs-ui);
+}

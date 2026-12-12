@@ -55,7 +55,6 @@ describe("网页视口恢复", () => {
     );
     const tab: PanelTabItem = {
       id: "existing-web",
-      type: "web",
       title: "已有网页",
       cdpPort: 9222,
       cdpTarget: {
@@ -150,7 +149,6 @@ describe("网页视口恢复", () => {
         session={useMesh.getState().sessions[0]!}
         tab={{
           id: "test-web",
-          type: "web",
           title: "测试网页",
           cdpPort: 9222,
           cdpTarget: {
@@ -195,7 +193,7 @@ describe("网页下载与错误恢复", () => {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
     const session = useMesh.getState().sessions[0]!;
     const tab: PanelTabItem = {
-      id:"web",type:"web",title:"页面",cdpPort:9222,
+      id:"web",title:"页面",cdpPort:9222,
       cdpTarget:{id:"t",title:"页面",url:"about:blank",ws_url:"ws://127.0.0.1:9222/devtools/page/t"},
     };
     const view=render(<WebTab session={session} tab={tab}/>);

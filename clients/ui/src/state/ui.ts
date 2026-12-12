@@ -17,14 +17,11 @@ export function setDraft(sessionId: string, draft: Draft) {
 let tabSeq = 0;
 const nextTabId = (prefix: string) => `${prefix}${(tabSeq += 1)}`;
 
-/** 每个会话的工作区初始状态（默认一个网页入口与一个终端）。 */
+/** 每个会话的工作区初始状态（默认一个网页入口）。 */
 export const DEFAULT_PANEL: PanelState = {
   open: false,
   tab: "files",
-  tabs: [
-    { id: "web", type: "web", title: "网页" },
-    { id: "term", type: "term", title: "终端" },
-  ],
+  tabs: [{ id: "web", title: "网页" }],
 };
 
 /** 顶栏网页标签稳定 ID（直接 1 对 1 绑定 Chrome CDP target）。 */
@@ -66,11 +63,9 @@ export function selectTab(sessionId: string, tab: PanelTab) {
   updatePanel(sessionId, (p) => ({ ...p, tab }));
 }
 
-export function addTab(sessionId: string, type: "term" | "web") {
+export function addWebTab(sessionId: string) {
   updatePanel(sessionId, (p) => {
-    const same = p.tabs.filter((t) => t.type === type).length;
-    const title = type === "web" ? "新标签页" : same ? `终端 ${same + 1}` : "终端";
-    const tab = { id: nextTabId(type === "web" ? "w" : "t"), type, title };
+    const tab = { id: nextTabId("w"), title: "新标签页" };
     return { ...p, tabs: [...p.tabs, tab], tab: tab.id };
   });
 }
@@ -79,7 +74,7 @@ export function closeTab(sessionId: string, tabId: string) {
   updatePanel(sessionId, (p) => {
     const index = p.tabs.findIndex((t) => t.id === tabId);
     const tabs = p.tabs.filter((t) => t.id !== tabId);
-    const fallback = tabs[Math.max(0, index - 1)]?.id ?? "proc";
+    const fallback = tabs[Math.max(0, index - 1)]?.id ?? "tasks";
     return { ...p, tabs, tab: p.tab === tabId ? fallback : p.tab };
   });
 }
@@ -100,10 +95,6 @@ export function syncWebTabs(
     let activeWasRemovedWeb = false;
 
     for (const item of p.tabs) {
-      if (item.type !== "web") {
-        nextTabs.push(item);
-        continue;
-      }
       const tid = item.cdpTarget?.id;
       if (!tid) {
         if (placeholderAt < 0) placeholderAt = nextTabs.length;
@@ -128,7 +119,6 @@ export function syncWebTabs(
       .filter((t) => !seenTargetIds.has(t.id))
       .map((t) => ({
         id: webTabIdForTarget(t.id),
-        type: "web",
         title: formatWebTabTitle(t),
         cdpTarget: t,
         cdpPort: port,
@@ -147,20 +137,12 @@ export function syncWebTabs(
     if (activateId && nextTabs.some((t) => t.id === activateId)) {
       nextTab = activateId;
     } else if (activeWasPlaceholder || activeWasRemovedWeb) {
-      const firstWeb = nextTabs.find((t) => t.type === "web");
-      nextTab = firstWeb ? firstWeb.id : "proc";
+      const firstWeb = nextTabs[0];
+      nextTab = firstWeb ? firstWeb.id : "tasks";
     }
 
     return { ...p, tabs: nextTabs, tab: nextTab };
   });
-}
-
-/** 为指定终端标签页记录或清空已绑定的 Hub 远端 PTY ID。 */
-export function bindTabTerminal(sessionId: string, tabId: string, terminalId: string | undefined) {
-  updatePanel(sessionId, (p) => ({
-    ...p,
-    tabs: p.tabs.map((t) => (t.id === tabId ? { ...t, terminalId } : t)),
-  }));
 }
 
 export function setNarrowView(view: NarrowView) {
@@ -325,12 +307,10 @@ export function openWorkspaceWeb(sessionId: string, url: string) {
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
     const prev = s.panels[sessionId] ?? DEFAULT_PANEL;
-    const activeWeb = prev.tabs.find((t) => t.id === prev.tab && t.type === "web");
-    const existingWeb = activeWeb ?? prev.tabs.find((t) => t.type === "web");
+    const activeWeb = prev.tabs.find((t) => t.id === prev.tab);
+    const existingWeb = activeWeb ?? prev.tabs[0];
     const webTabId = existingWeb?.id ?? nextTabId("w");
-    const tabs = existingWeb
-      ? prev.tabs
-      : [...prev.tabs, { id: webTabId, type: "web" as const, title: "网页" }];
+    const tabs = existingWeb ? prev.tabs : [...prev.tabs, { id: webTabId, title: "网页" }];
     return {
       panels: {
         ...s.panels,

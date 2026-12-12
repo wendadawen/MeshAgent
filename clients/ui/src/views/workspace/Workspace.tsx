@@ -1,15 +1,14 @@
-// 右侧工作区（每个会话独立）：文件、Git、进程树观测、远端终端与宿主机真实浏览器实况（单层统一顶栏）。
+// 右侧工作区（每个会话独立）：文件、Git、任务与宿主机真实浏览器实况（单层统一顶栏）。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { MenuItem, Popover } from "../../components/overlays";
 import { reportError } from "../../state/errors";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { PanelState, PanelTabItem, Session } from "../../state/types";
 import {
-  addTab,
+  addWebTab,
   closeTab,
   DEFAULT_PANEL,
   selectTab,
@@ -19,17 +18,14 @@ import {
 } from "../../state/ui";
 import {
   closeCdpTab,
-  closeTerminal,
   createCdpTab,
   ensureWebBrowser,
   listCdpTargets,
   onWorkspaceEvent,
 } from "../../state/workspace";
-import { useDismiss } from "../hooks";
 import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
-import { ProcessesTab } from "./ProcessesTab";
-import { TerminalTab } from "./TerminalTab";
+import { TasksTab } from "./TasksTab";
 import { WebTab } from "./WebTab";
 import styles from "./Workspace.module.css";
 
@@ -46,21 +42,16 @@ export function Workspace(props: { narrow: boolean }) {
 function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) {
   const { session, panel } = props;
   const rootOwnerId = session.parent_id ?? session.id;
-  const [adding, setAdding] = useState(false);
-  const addRef = useRef<HTMLDivElement>(null);
   const activeDynRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef(panel);
   panelRef.current = panel;
-  const closeAdd = useCallback(() => setAdding(false), []);
-  useDismiss(addRef, adding, closeAdd);
 
   const fixed: [string, string][] = [
     ["files", "文件"],
     ...(session.cwd ? [["git", "Git"] as [string, string]] : []),
-    ["proc", "进程"],
+    ["tasks", "任务"],
   ];
-  const tab =
-    panel.tab === "bg" ? "proc" : panel.tab === "git" && !session.cwd ? "files" : panel.tab;
+  const tab = panel.tab === "git" && !session.cwd ? "files" : panel.tab;
   const dynamic = panel.tabs.find((t) => t.id === tab);
 
   useEffect(() => {
@@ -100,9 +91,7 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
           targets = info.targets;
         }
         if (!alive) return;
-        const viewingWeb = panelRef.current.tabs.some(
-          (t) => t.id === panelRef.current.tab && t.type === "web",
-        );
+        const viewingWeb = panelRef.current.tabs.some((t) => t.id === panelRef.current.tab);
         syncWebTabs(session.id, port, targets, viewingWeb ? followId : null);
       } catch {
         // 瞬态刷新失败不打断用户当前页面
@@ -128,17 +117,13 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
   }, [rootOwnerId, session.id]);
 
   const handleCloseTab = (item: PanelTabItem) => {
-    if (item.type === "term" && item.terminalId) {
-      void closeTerminal(item.terminalId).catch(() => undefined);
-    }
-    if (item.type === "web" && item.cdpPort && item.cdpTarget) {
+    if (item.cdpPort && item.cdpTarget) {
       void closeCdpTab(item.cdpPort, item.cdpTarget.id).catch(() => undefined);
     }
     closeTab(session.id, item.id);
   };
 
   const handleAddWebTab = () => {
-    closeAdd();
     const curTabs = panelRef.current.tabs;
     const knownPort = curTabs.find((t) => t.cdpPort)?.cdpPort;
     if (knownPort) {
@@ -163,11 +148,11 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
       })();
       return;
     }
-    const placeholder = curTabs.find((t) => t.type === "web" && !t.cdpTarget);
+    const placeholder = curTabs.find((t) => !t.cdpTarget);
     if (placeholder) {
       selectTab(session.id, placeholder.id);
     } else {
-      addTab(session.id, "web");
+      addWebTab(session.id);
     }
   };
 
@@ -212,7 +197,7 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
                       title={t.title}
                       onClick={() => selectTab(session.id, t.id)}
                     >
-                      <Icon name={t.type === "term" ? "terminal" : "globe"} size={14} />
+                      <Icon name="globe" size={14} />
                       <span className={styles.tabLabel}>{t.title}</span>
                     </button>
                     <button
@@ -228,24 +213,9 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
               })}
             </div>
           ) : null}
-          <div className={styles.anchor} ref={addRef}>
-            <IconButton title="新建标签" onClick={() => setAdding((v) => !v)}>
-              <Icon name="plus" size={15} />
-            </IconButton>
-            {adding ? (
-              <Popover placement="below-end">
-                <MenuItem
-                  icon="terminal"
-                  label="终端"
-                  onClick={() => {
-                    closeAdd();
-                    addTab(session.id, "term");
-                  }}
-                />
-                <MenuItem icon="globe" label="网页" onClick={handleAddWebTab} />
-              </Popover>
-            ) : null}
-          </div>
+          <IconButton title="新建网页标签" onClick={handleAddWebTab}>
+            <Icon name="plus" size={15} />
+          </IconButton>
         </div>
         {props.narrow ? null : (
           <IconButton title="收起工作区" active onClick={() => togglePanel(session.id, false)}>
@@ -254,22 +224,13 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
         )}
       </div>
       <div className={styles.body}>
-        <div key={dynamic?.type === "web" ? "web" : tab} className={styles.tabPane}>
+        <div key={dynamic ? "web" : tab} className={styles.tabPane}>
           {dynamic ? (
-            dynamic.type === "term" ? (
-              <TerminalTab
-                key={`${session.id}:${dynamic.id}`}
-                session={session}
-                tab={dynamic}
-                siblingTabs={panel.tabs}
-              />
-            ) : (
-              <WebTab key={session.id} session={session} tab={dynamic} />
-            )
+            <WebTab key={session.id} session={session} tab={dynamic} />
           ) : tab === "git" ? (
             <GitTab key={session.id} session={session} />
-          ) : tab === "proc" ? (
-            <ProcessesTab key={session.id} session={session} />
+          ) : tab === "tasks" ? (
+            <TasksTab key={session.id} session={session} />
           ) : (
             <FilesTab key={session.id} session={session} />
           )}

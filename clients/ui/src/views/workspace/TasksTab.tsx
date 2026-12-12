@@ -1,11 +1,12 @@
-// 工作区「进程」标签页：统一展示 Hub 托管后台任务/定时器与会话真实 OS 进程树，支持日志查看与安全停止。
+// 工作区「任务」标签页：统一展示 Hub 托管后台任务/定时器与会话真实 OS 进程树，支持日志查看与安全停止。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTaskOwnerIds } from "../../state/selectors";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Tag } from "../../components/controls";
+import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
-import { memorySize } from "../../state/format";
+import { memorySize, titleOf } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { BgTaskInfo, Session, SessionProcessEntry } from "../../state/types";
 import {
@@ -17,7 +18,7 @@ import {
   stopBgTask,
 } from "../../state/workspace";
 import { useConfirmAction } from "../hooks";
-import styles from "./ProcessesTab.module.css";
+import styles from "./TasksTab.module.css";
 
 function cpuText(tenths: number): string {
   return `${(tenths / 10).toFixed(1)}%`;
@@ -97,16 +98,40 @@ function processDepths(list: SessionProcessEntry[]): Map<number, number> {
   return memo;
 }
 
-export function ProcessesTab(props: { session: Session }) {
+type Task = BgTaskInfo & { owner: string; key: string };
+
+/** 主会话只汇总直接子会话。所有后续日志与取消仍发往任务的原始会话。 */
+export function TasksTab(props: { session: Session }) {
   const { session } = props;
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const connected = useMesh((s) => s.connection.state === "connected");
   const [list, setList] = useState<SessionProcessEntry[]>([]);
-  const [bgTasks, setBgTasks] = useState<BgTaskInfo[]>([]);
+  const [bgTasks, setBgTasks] = useState<Task[]>([]);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const owners = useTaskOwnerIds(session.id);
+  const sessions = useMesh((s) => s.sessions);
+  const loadTasks = useCallback(async () => {
+    const groups = await Promise.allSettled(
+      owners.map(async (owner) => {
+        const tasks = await listBgTasks(owner);
+        return tasks.map((task) => ({ ...task, owner, key: `${owner}:${task.id}` }));
+      }),
+    );
+    const items: Task[] = [];
+    for (const group of groups) {
+      if (group.status === "fulfilled") items.push(...group.value);
+      else if (mountedRef.current) reportError(group.reason);
+    }
+    return items.sort(
+      (a, b) =>
+        Number(b.status === "running") - Number(a.status === "running") ||
+        b.started_at - a.started_at,
+    );
+  }, [owners]);
   const [loading, setLoading] = useState(false);
   const [killingPid, setKillingPid] = useState<number | null>(null);
   const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
-  const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
+  const [expandedLog, setExpandedLog] = useState<Task | null>(null);
   const [logText, setLogText] = useState<string>("");
   const [logTruncated, setLogTruncated] = useState(false);
   const [logLoading, setLogLoading] = useState(false);
@@ -116,9 +141,9 @@ export function ProcessesTab(props: { session: Session }) {
   const mountedRef = useRef(true);
   const reqRef = useRef(0);
   const logReqRef = useRef(0);
-  const expandedRef = useRef<string | null>(null);
+  const expandedRef = useRef<Task | null>(null);
 
-  expandedRef.current = expandedLogId;
+  expandedRef.current = expandedLog;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -128,13 +153,17 @@ export function ProcessesTab(props: { session: Session }) {
   }, []);
 
   const loadLog = useCallback(
-    async (taskId: string) => {
+    async (task: Task) => {
       if (!connected) return;
       const seq = (logReqRef.current += 1);
       setLogLoading(true);
       try {
-        const res = await readBgTaskLog(session.id, taskId);
-        if (mountedRef.current && logReqRef.current === seq && expandedRef.current === taskId) {
+        const res = await readBgTaskLog(task.owner, task.id);
+        if (
+          mountedRef.current &&
+          logReqRef.current === seq &&
+          expandedRef.current?.key === task.key
+        ) {
           setLogText(res.log);
           setLogTruncated(res.truncated);
         }
@@ -147,56 +176,51 @@ export function ProcessesTab(props: { session: Session }) {
     [session.id, connected],
   );
 
-  const refreshBgOnly = useCallback(async () => {
-    if (!connected) return;
-    try {
-      const items = await listBgTasks(session.id);
-      if (mountedRef.current) {
-        setBgTasks(items);
-        if (expandedRef.current) void loadLog(expandedRef.current);
-      }
-    } catch (err) {
-      if (mountedRef.current) reportError(err);
-    }
-  }, [session.id, connected, loadLog]);
-
   const refresh = useCallback(async () => {
     if (!connected) return;
-    const seq = (reqRef.current += 1);
+    const seq = ++reqRef.current;
     setLoading(true);
     try {
-      const [procs, tasks] = await Promise.all([
-        listSessionProcessTree(session.id),
-        listBgTasks(session.id),
-      ]);
-      if (mountedRef.current && reqRef.current === seq) {
-        setList(procs);
-        setBgTasks(tasks);
-        if (expandedRef.current) void loadLog(expandedRef.current);
-      }
-    } catch (err) {
-      if (mountedRef.current && reqRef.current === seq) reportError(err);
+      const items = await loadTasks();
+      if (!mountedRef.current || reqRef.current !== seq) return;
+      setBgTasks(items);
+      const current = expandedRef.current;
+      if (current && items.some((t) => t.key === current.key)) void loadLog(current);
+      else if (current) setExpandedLog(null);
     } finally {
       if (mountedRef.current && reqRef.current === seq) setLoading(false);
     }
-  }, [session.id, connected, loadLog]);
+  }, [connected, loadTasks, loadLog]);
 
+  const refreshTree = useCallback(async () => {
+    if (!treeOpen || !connected) return;
+    try {
+      const processes = await listSessionProcessTree(session.id);
+      if (mountedRef.current) setList(processes);
+    } catch (err) {
+      if (mountedRef.current) reportError(err);
+    }
+  }, [session.id, connected, treeOpen]);
   useEffect(() => {
-    setExpandedLogId(null);
-    setLogText("");
-    setLogTruncated(false);
-    setLogFilter("");
+    void refreshTree();
+  }, [refreshTree]);
+  useEffect(() => {
     void refresh();
-  }, [refresh]);
-
-  useEffect(() => {
     if (!connected) return;
-    return onWorkspaceEvent((env) => {
-      if (env.session_id === session.id && env.event.type === "bg_tasks_changed") {
-        void refreshBgOnly();
-      }
+    const off = onWorkspaceEvent((env) => {
+      if (
+        env.session_id &&
+        owners.includes(env.session_id) &&
+        env.event.type === "bg_tasks_changed"
+      )
+        void refresh();
     });
-  }, [session.id, connected, refreshBgOnly]);
+    return () => {
+      off();
+      reqRef.current += 1;
+      logReqRef.current += 1;
+    };
+  }, [connected, owners, refresh]);
 
   const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
 
@@ -211,7 +235,7 @@ export function ProcessesTab(props: { session: Session }) {
     setKillingPid(pid);
     try {
       await killSessionProcess(session.id, pid);
-      await refresh();
+      await refreshTree();
     } catch (err) {
       reportError(err);
     } finally {
@@ -219,10 +243,10 @@ export function ProcessesTab(props: { session: Session }) {
     }
   };
 
-  const handleStopBg = async (taskId: string) => {
-    setStoppingTaskId(taskId);
+  const handleStopBg = async (task: Task) => {
+    setStoppingTaskId(task.key);
     try {
-      await stopBgTask(session.id, taskId);
+      await stopBgTask(task.owner, task.id);
       await refresh();
     } catch (err) {
       reportError(err);
@@ -231,21 +255,21 @@ export function ProcessesTab(props: { session: Session }) {
     }
   };
 
-  const toggleLog = (taskId: string) => {
-    if (expandedLogId === taskId) {
+  const toggleLog = (task: Task) => {
+    if (expandedLog?.key === task.key) {
       expandedRef.current = null;
       logReqRef.current += 1;
-      setExpandedLogId(null);
+      setExpandedLog(null);
       setLogLoading(false);
       setLogFilter("");
       return;
     }
-    expandedRef.current = taskId;
-    setExpandedLogId(taskId);
+    expandedRef.current = task;
+    setExpandedLog(task);
     setLogText("");
     setLogTruncated(false);
     setLogFilter("");
-    void loadLog(taskId);
+    void loadLog(task);
   };
 
   const filteredLog = useMemo(() => {
@@ -263,14 +287,21 @@ export function ProcessesTab(props: { session: Session }) {
 
   const summaryParts: string[] = [];
   if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个后台任务`);
-  if (list.length > 0) summaryParts.push(`${list.length} 个进程`);
-  const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务与进程";
+  if (treeOpen && list.length > 0) summaryParts.push(`${list.length} 个进程`);
+  const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "任务与定时器";
 
   return (
     <div className={styles.root}>
       <div className={styles.header}>
         <span className={styles.summary}>{summaryText}</span>
-        <IconButton title="刷新" disabled={loading || !connected} onClick={() => void refresh()}>
+        <IconButton
+          title="刷新"
+          disabled={loading || !connected}
+          onClick={() => {
+            void refresh();
+            void refreshTree();
+          }}
+        >
           <Icon name="refresh" size={14} />
         </IconButton>
       </div>
@@ -281,13 +312,13 @@ export function ProcessesTab(props: { session: Session }) {
             <div className={styles.sectionTitle}>托管后台任务（{bgTasks.length}）</div>
             {bgTasks.map((task) => {
               const badge = bgStatusMeta(task);
-              const stopKey = `bg:${task.id}`;
+              const stopKey = `bg:${task.key}`;
               const armed = killConfirm.armed === stopKey;
-              const isOpen = expandedLogId === task.id;
+              const isOpen = expandedLog?.key === task.key;
               const isRunning = task.status === "running";
               const stopLabel = task.kind === "timer" ? "取消" : "停止";
               return (
-                <div key={task.id} className={styles.row}>
+                <div key={task.key} className={styles.row}>
                   <div className={styles.rowTop}>
                     <span className={[styles.badge, badge.cls].filter(Boolean).join(" ")}>
                       {badge.label}
@@ -297,7 +328,7 @@ export function ProcessesTab(props: { session: Session }) {
                     </span>
                     <div className={styles.actions}>
                       {task.kind === "command" ? (
-                        <Button size="xs" onClick={() => toggleLog(task.id)}>
+                        <Button size="xs" onClick={() => toggleLog(task)}>
                           {isOpen ? "收起日志" : "日志"}
                         </Button>
                       ) : null}
@@ -305,12 +336,12 @@ export function ProcessesTab(props: { session: Session }) {
                         <Button
                           size="xs"
                           variant={armed ? "danger" : undefined}
-                          disabled={stoppingTaskId === task.id}
+                          disabled={stoppingTaskId === task.key}
                           onClick={() =>
-                            killConfirm.trigger(stopKey, () => void handleStopBg(task.id))
+                            killConfirm.trigger(stopKey, () => void handleStopBg(task))
                           }
                         >
-                          {stoppingTaskId === task.id
+                          {stoppingTaskId === task.key
                             ? "处理中…"
                             : armed
                               ? `确认${stopLabel}`
@@ -320,6 +351,13 @@ export function ProcessesTab(props: { session: Session }) {
                     </div>
                   </div>
                   <div className={styles.statsRow}>
+                    {owners.length > 1 ? (
+                      <span className={styles.stat}>
+                        {task.owner === session.id
+                          ? "本会话"
+                          : titleOf(sessions.find((s) => s.id === task.owner))}
+                      </span>
+                    ) : null}
                     <span className={styles.pid}>{task.id}</span>
                     {task.pid !== null ? <span className={styles.stat}>PID {task.pid}</span> : null}
                     <span className={styles.stat}>{bgTimingText(task, now)}</span>
@@ -344,11 +382,7 @@ export function ProcessesTab(props: { session: Session }) {
                             ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行`
                             : ""}
                         </span>
-                        <Button
-                          size="xs"
-                          disabled={logLoading}
-                          onClick={() => void loadLog(task.id)}
-                        >
+                        <Button size="xs" disabled={logLoading} onClick={() => void loadLog(task)}>
                           刷新
                         </Button>
                       </div>
@@ -394,9 +428,20 @@ export function ProcessesTab(props: { session: Session }) {
           </div>
         ) : null}
 
+        {!loading && !bgTasks.length ? (
+          <div className={styles.empty}>暂无后台任务或定时器</div>
+        ) : null}
         <div className={styles.section}>
-          {bgTasks.length > 0 ? <div className={styles.sectionTitle}>会话进程树</div> : null}
-          {loading && list.length === 0 ? (
+          <button
+            type="button"
+            aria-expanded={treeOpen}
+            onClick={() => setTreeOpen((v) => !v)}
+            className={styles.treeToggle}
+          >
+            <Icon name={treeOpen ? "chevD" : "chevR"} size={14} />
+            会话进程树
+          </button>
+          {!treeOpen ? null : loading && list.length === 0 ? (
             <div className={styles.empty}>正在扫描…</div>
           ) : list.length === 0 ? (
             <div className={styles.empty}>暂无活跃进程</div>
@@ -412,9 +457,6 @@ export function ProcessesTab(props: { session: Session }) {
                 return (
                   <div key={p.pid} className={depthCls ? `${styles.row} ${depthCls}` : styles.row}>
                     <div className={styles.rowTop}>
-                      <Tag accent={p.source === "agent"}>
-                        {p.source === "agent" ? "Agent" : "终端"}
-                      </Tag>
                       <span className={styles.procName}>{shortProcessName(p.command)}</span>
                       {!p.is_root && isAdmin ? (
                         <Button

@@ -89,20 +89,22 @@ export function SessionInfo(props: { session: Session }) {
     <>
       <div className={styles.uh}>
         用量
-        <Button
-          size="xs"
-          disabled={!online || session.archived || busy || compacting}
-          onClick={async () => {
-            setCompacting(true);
-            try {
-              await compact(session.id);
-            } finally {
-              setCompacting(false);
-            }
-          }}
-        >
-          压缩上下文
-        </Button>
+        {session.provider !== "cursor" ? (
+          <Button
+            size="xs"
+            disabled={!online || session.archived || busy || compacting}
+            onClick={async () => {
+              setCompacting(true);
+              try {
+                await compact(session.id);
+              } finally {
+                setCompacting(false);
+              }
+            }}
+          >
+            压缩上下文
+          </Button>
+        ) : null}
       </div>
       <Row label="上下文">{contextText(session)}</Row>
       {pct === null ? null : (

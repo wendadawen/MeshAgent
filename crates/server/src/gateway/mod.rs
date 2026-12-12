@@ -29,9 +29,7 @@ use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
 use crate::storage::Store;
-use crate::workspace::{
-    BackgroundTaskManager, FileSystem, GitOps, TerminalManager, WebPreviewManager,
-};
+use crate::workspace::{BackgroundTaskManager, FileSystem, GitOps, WebPreviewManager};
 use crate::{ServerError, ServerHandle};
 
 /// 网关启动配置。
@@ -93,7 +91,6 @@ pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<dyn FileSystem>,
     pub git: Arc<dyn GitOps>,
-    pub terminals: TerminalManager,
     pub web_preview: WebPreviewManager,
     pub managed_browser_mcp: Arc<AtomicBool>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
@@ -294,12 +291,10 @@ pub async fn serve(
     let (done_tx, done_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_request = Arc::new(Notify::new());
-    let terminals = TerminalManager::new(ephemeral_tx.clone());
     let state = Arc::new(AppState {
         sessions,
         fs,
         git,
-        terminals,
         web_preview,
         managed_browser_mcp,
         bg_tasks,
@@ -336,7 +331,6 @@ pub async fn serve(
         let _ = stop_tx.send(true);
         drop(listener);
         let _ = relay_task.await;
-        state.terminals.shutdown_all();
         state.web_preview.shutdown_all().await;
         state.sessions.shutdown_all().await;
         drop(_discovery);

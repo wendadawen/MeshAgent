@@ -41,9 +41,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
   const storeTab = useMesh((s) => {
     const p = s.panels[session.id];
     if (!p) return undefined;
-    return (
-      p.tabs.find((t) => t.id === p.tab && t.type === "web") ?? p.tabs.find((t) => t.type === "web")
-    );
+    return p.tabs.find((t) => t.id === p.tab) ?? p.tabs[0];
   });
   const activeTab = props.tab ?? storeTab;
   const target = activeTab?.cdpTarget ?? null;

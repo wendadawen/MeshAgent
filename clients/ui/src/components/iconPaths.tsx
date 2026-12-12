@@ -43,12 +43,6 @@ export const ICONS = {
       <path d="M15.5 10.5l4 4-4 4" />
     </>
   ),
-  terminal: (
-    <>
-      <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
-      <path d="M7.5 9.5l3 2.5-3 2.5M13 15h3.5" />
-    </>
-  ),
   keyboard: (
     <>
       <rect x="2.5" y="5.5" width="19" height="13" rx="2.5" />

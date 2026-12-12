@@ -40,7 +40,7 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     fn terminal_error(&self, _chunk: &str) -> Option<ErrorCode> {
         None
     }
-    /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时退化为中文摘要提示词。
+    /// 是否支持原生 `/compact` 斜杠压缩指令（如 `agy acp`）；不支持时明确返回不支持。
     fn native_compact(&self) -> bool {
         false
     }

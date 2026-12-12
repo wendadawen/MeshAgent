@@ -11,7 +11,6 @@ pub mod git;
 mod git_diff_filter;
 pub mod git_graph;
 pub mod proc_tree;
-pub mod terminal;
 pub mod traits;
 pub mod web;
 mod web_browser;
@@ -25,7 +24,6 @@ pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
 pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};
 pub use files::LocalFileSystem;
 pub use git::LocalGitOps;
-pub use terminal::TerminalManager;
 pub use traits::{
     DirListing, FileSystem, GitGraphData, GitOps, WorkspaceError, WorktreeHandle, WorktreeSummary,
 };

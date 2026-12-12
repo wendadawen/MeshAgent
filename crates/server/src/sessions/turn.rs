@@ -105,66 +105,6 @@ pub(super) async fn begin_compact(engine: &Engine, live: &LiveSession) -> Result
     finish_launch(engine, live, &session_id, outcome).await
 }
 
-/// 清空会话上下文：停止旧热进程并清空 `external_id` 与上下文用量，历史事件仍在 SQLite 保留。
-pub(super) async fn reset_context(
-    engine: &Engine,
-    live: &LiveSession,
-) -> Result<Session, SessionError> {
-    {
-        let state = live.inner.lock().await;
-        if state.session.archived {
-            return Err(SessionError::Archived);
-        }
-        if is_busy(state.session.status) {
-            return Err(SessionError::Busy);
-        }
-    }
-    let _ = live.force_stop().await;
-    let (mut session, had_queue) = {
-        let state = live.inner.lock().await;
-        (state.session.clone(), !state.queue.is_empty())
-    };
-    session.external_id = None;
-    session.handoff_after_seq = None;
-    if let Some(profiles) = session.agent_profiles.as_mut() {
-        for profile in profiles {
-            profile.external_id = None;
-            profile.through_seq = 0;
-        }
-    }
-    session.context_used = Some(0);
-    session.status = SessionStatus::Idle;
-    session.updated_at = now_ms();
-
-    let mut events = vec![Event::SessionUpdated {
-        session: Box::new(session.clone()),
-    }];
-    if had_queue {
-        events.push(Event::QueueUpdated { queue: Vec::new() });
-    }
-    events.push(Event::SessionCleared);
-    let _publish = engine.publish_lock.lock().await;
-    let envelopes = engine
-        .store
-        .save_session_events(&session, events)
-        .await
-        .map_err(engine::map_store)?;
-    {
-        let mut state = live.inner.lock().await;
-        state.queue.clear();
-        state.system_queue.clear();
-        state.pending_questions.clear();
-        state.hold_queue = false;
-        state.pending_handoff = None;
-        state.in_flight_handoff = None;
-        state.session = session.clone();
-    }
-    for envelope in envelopes {
-        let _ = engine.events.send(envelope);
-    }
-    Ok(session)
-}
-
 async fn reserve_turn(
     engine: &Engine,
     live: &LiveSession,

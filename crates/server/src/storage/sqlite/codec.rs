@@ -134,8 +134,6 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::AgentSwitched { .. } => "agent_switched",
         Event::ContextUpdated { .. } => "context_updated",
         Event::TurnFinished { .. } => "turn_finished",
-        Event::TerminalOutput { .. } => "terminal_output",
-        Event::TerminalExited { .. } => "terminal_exited",
         Event::WebScreencastFrame { .. } => "web_screencast_frame",
         Event::WebDownloadRequested { .. } => "web_download_requested",
         Event::WebPreviewFailed { .. } => "web_preview_failed",
@@ -316,9 +314,7 @@ pub(super) async fn write_event<'a>(
 ) -> Result<EventEnvelope, StoreError> {
     if matches!(
         event,
-        Event::TerminalOutput { .. }
-            | Event::TerminalExited { .. }
-            | Event::WebScreencastFrame { .. }
+        Event::WebScreencastFrame { .. }
             | Event::WebDownloadRequested { .. }
             | Event::WebPreviewFailed { .. }
             | Event::WebTargetsChanged { .. }

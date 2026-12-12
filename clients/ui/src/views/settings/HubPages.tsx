@@ -184,7 +184,7 @@ export function HubServicePage() {
           )}
         </Row>
       </Card>
-      <ProcessCard online={online} canSleepAll={canEdit} />
+      <ProcessCard online={online} />
       {logOpen ? (
         <ServerLogModal
           logPath={server?.log_path ?? null}

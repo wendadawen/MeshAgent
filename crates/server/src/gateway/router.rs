@@ -436,12 +436,6 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
-        Command::ClearSession { session_id } => {
-            match state.sessions.clear_session(&session_id).await {
-                Ok(session) => ok(Reply::Session(Box::new(session))),
-                Err(error) => fail(error),
-            }
-        }
         Command::ListProcesses => ok(Reply::Processes {
             processes: state.sessions.list_processes().await,
         }),
@@ -457,9 +451,6 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
-        Command::SleepIdleSessions => ok(Reply::Slept {
-            count: state.sessions.sleep_idle_sessions().await,
-        }),
         Command::SetSessionRoster { session_id, roster } => {
             if !is_admin
                 && let Ok(existing) = state.sessions.get_session(&session_id).await

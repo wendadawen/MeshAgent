@@ -13,7 +13,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, now_ms};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{begin_compact, reset_context};
+use crate::sessions::turn::begin_compact;
 
 /// 创建新会话的完整参数。
 #[derive(Debug, Clone)]
@@ -413,12 +413,6 @@ impl SessionManager {
         }
         live.ensure_driver(&self.engine).await?;
         begin_compact(&self.engine, &live).await
-    }
-
-    pub async fn clear_session(&self, session_id: &str) -> Result<Session, SessionError> {
-        let live = self.live_for(session_id).await?;
-        let _action = live.action.lock().await;
-        reset_context(&self.engine, &live).await
     }
 
     /// 卸掉指定厂商当前处于空闲态的常驻驱动，使新修改的厂商级策略在下轮自动热重载生效。

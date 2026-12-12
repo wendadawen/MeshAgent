@@ -1,4 +1,4 @@
-// 工作区辅助套件（文件树、Git 视图、远端终端 PTY、进程树观测、宿主机 Chrome 实况与服务日志）的状态操作层。
+// 工作区辅助套件（文件树、Git 视图、进程树观测、宿主机 Chrome 实况与服务日志）的状态操作层。
 
 import type {
   BgTaskInfo,
@@ -11,7 +11,6 @@ import type {
   GitCommitInfo,
   GitStatusFile,
   SessionProcessEntry,
-  TerminalInfo,
   WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
@@ -113,54 +112,6 @@ export async function loadGitCommit(sessionId: string, sha: string): Promise<Git
   if (reply.type !== "workspace_git_commit") throw unexpected(reply);
   const { type: _, ...detail } = reply;
   return detail;
-}
-
-export async function listTerminals(sessionId: string): Promise<TerminalInfo[]> {
-  const reply = await invoke({ type: "terminal_list", session_id: sessionId });
-  if (reply.type !== "terminals") throw unexpected(reply);
-  return reply.terminals;
-}
-
-export async function createTerminal(
-  sessionId: string,
-  cols: number,
-  rows: number,
-): Promise<TerminalInfo> {
-  const reply = await invoke({ type: "terminal_create", session_id: sessionId, cols, rows });
-  if (reply.type !== "terminal") throw unexpected(reply);
-  const { type: _, ...terminal } = reply;
-  return terminal;
-}
-
-export async function writeTerminal(terminalId: string, dataBase64: string): Promise<void> {
-  const reply = await invoke({
-    type: "terminal_write",
-    terminal_id: terminalId,
-    data_base64: dataBase64,
-  });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
-
-export async function resizeTerminal(
-  terminalId: string,
-  cols: number,
-  rows: number,
-): Promise<void> {
-  const reply = await invoke({ type: "terminal_resize", terminal_id: terminalId, cols, rows });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
-
-export async function closeTerminal(terminalId: string): Promise<void> {
-  const reply = await invoke({ type: "terminal_close", terminal_id: terminalId });
-  if (reply.type !== "ok") throw unexpected(reply);
-}
-
-export async function snapshotTerminal(
-  terminalId: string,
-): Promise<{ data_base64: string; exited: boolean; exit_code: number | null }> {
-  const reply = await invoke({ type: "terminal_snapshot", terminal_id: terminalId });
-  if (reply.type !== "terminal_snapshot") throw unexpected(reply);
-  return { data_base64: reply.data_base64, exited: reply.exited, exit_code: reply.exit_code };
 }
 
 export async function listSessionProcessTree(sessionId: string): Promise<SessionProcessEntry[]> {

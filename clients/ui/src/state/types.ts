@@ -55,7 +55,6 @@ export type {
   SessionStats,
   SessionStatus,
   SessionUsageRank,
-  TerminalInfo,
   TurnUsage,
   WebBrowserInfo,
   WebCdpInputEvent,
@@ -228,14 +227,11 @@ export interface Toast {
   action?: { label: string; onClick: () => void };
 }
 
-export type PanelTab = "files" | "git" | "bg" | string;
+export type PanelTab = string;
 
 export interface PanelTabItem {
   id: string;
-  type: "term" | "web";
   title: string;
-  /** 绑定到 Hub 的真实远端 PTY 终端 ID（按需创建后持久化在标签页上）。 */
-  terminalId?: string;
   /** 绑定到 Hub 宿主机 Chrome 的真实页面目标（与工作区顶栏网页标签一一对应）。 */
   cdpTarget?: CdpTargetInfo;
   /** 该网页标签所在的 Chrome CDP 调试端口。 */

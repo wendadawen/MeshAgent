@@ -1,4 +1,4 @@
-//! 工作区 RPC 分发：将文件浏览、Git 视图、远程 PTY、进程树观测与宿主机浏览器实况路由至 `workspace` 底座。
+//! 工作区 RPC 分发：将文件浏览、Git 视图、进程树观测与宿主机浏览器实况路由至 `workspace` 底座。
 
 use std::path::{Path, PathBuf};
 
@@ -33,7 +33,7 @@ async fn session_root_dir(
     if require_active && session.archived {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
-            "已归档会话不支持启动终端或浏览器实况",
+            "已归档会话不支持启动浏览器实况",
         ));
     }
     if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -69,9 +69,8 @@ async fn session_owner_id(
     Ok(Some(session.parent_id.unwrap_or(session.id)))
 }
 
-/// 统一释放指定会话关联的终端、CDP 投屏与托管后台任务资源；仅根会话归档时一并关闭共享浏览器标签页。
+/// 统一释放指定会话关联的CDP 投屏与托管后台任务资源；仅根会话归档时一并关闭共享浏览器标签页。
 pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str, is_root: bool) {
-    state.terminals.close_for_session(session_id);
     state.web_preview.detach_for_session(session_id).await;
     if is_root {
         state.web_preview.close_tabs_for_owner(session_id).await;
@@ -222,74 +221,12 @@ pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command)
                 Err(err) => fail(err),
             }
         }
-        Command::TerminalList { session_id } => ok(Reply::Terminals {
-            terminals: state.terminals.list(&session_id),
-        }),
-        Command::TerminalCreate {
-            session_id,
-            cols,
-            rows,
-        } => {
-            let root = match session_root_dir(state, &session_id, true).await {
-                Ok(dir) => dir,
-                Err(err) => return fail(err),
-            };
-            let mgr = state.terminals.clone();
-            let res =
-                tokio::task::spawn_blocking(move || mgr.create(&session_id, &root, cols, rows))
-                    .await;
-            match res {
-                Ok(Ok(info)) => ok(Reply::Terminal(info)),
-                Ok(Err(err)) => fail(err),
-                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
-            }
-        }
-        Command::TerminalWrite {
-            terminal_id,
-            data_base64,
-        } => {
-            let mgr = state.terminals.clone();
-            let res =
-                tokio::task::spawn_blocking(move || mgr.write(&terminal_id, &data_base64)).await;
-            match res {
-                Ok(Ok(())) => ok(Reply::Ok),
-                Ok(Err(err)) => fail(err),
-                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
-            }
-        }
-        Command::TerminalResize {
-            terminal_id,
-            cols,
-            rows,
-        } => {
-            let mgr = state.terminals.clone();
-            let res =
-                tokio::task::spawn_blocking(move || mgr.resize(&terminal_id, cols, rows)).await;
-            match res {
-                Ok(Ok(())) => ok(Reply::Ok),
-                Ok(Err(err)) => fail(err),
-                Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
-            }
-        }
-        Command::TerminalClose { terminal_id } => match state.terminals.close(&terminal_id) {
-            Ok(()) => ok(Reply::Ok),
-            Err(err) => fail(err),
-        },
-        Command::TerminalSnapshot { terminal_id } => match state.terminals.snapshot(&terminal_id) {
-            Ok((data_base64, exited, exit_code)) => ok(Reply::TerminalSnapshot {
-                data_base64,
-                exited,
-                exit_code,
-            }),
-            Err(err) => fail(err),
-        },
         Command::SessionProcessTree { session_id } => {
             if let Err(err) = state.sessions.get_session(&session_id).await {
                 return fail(err);
             }
             let agent_pid = state.sessions.agent_pid(&session_id).await;
-            let term_pids = state.terminals.pids_for_session(&session_id);
-            let processes = proc_tree::list_session_processes(agent_pid, &term_pids).await;
+            let processes = proc_tree::list_session_processes(agent_pid).await;
             ok(Reply::SessionProcessTree { processes })
         }
         Command::KillSessionProcess { session_id, pid } => {
@@ -297,8 +234,7 @@ pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command)
                 return fail(err);
             }
             let agent_pid = state.sessions.agent_pid(&session_id).await;
-            let term_pids = state.terminals.pids_for_session(&session_id);
-            match proc_tree::kill_session_child_process(agent_pid, &term_pids, pid).await {
+            match proc_tree::kill_session_child_process(agent_pid, pid).await {
                 Ok(()) => ok(Reply::Ok),
                 Err(err) => fail(err),
             }

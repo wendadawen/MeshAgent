@@ -1,4 +1,4 @@
-// Hub 服务页的「后台进程」卡片：实时列出存活的 CLI 子进程（PID、内存、闲置时长），支持单条休眠、一键休眠与手动启动。
+// Hub 服务页的「后台进程」卡片：实时列出存活的 CLI 子进程（PID、内存、闲置时长），支持逐条休眠与手动启动。
 
 import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
@@ -11,25 +11,19 @@ import {
   titleOf,
   VENDOR_NAME,
 } from "../../state/format";
-import {
-  refreshProcesses,
-  sleepIdleSessions,
-  sleepSession,
-  wakeSession,
-} from "../../state/hubActions";
+import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActions";
 import { isStatusBusy } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { useNow } from "../hooks";
 import { Card, EmptyRow, Group } from "./parts";
 import styles from "./Settings.module.css";
 
-export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
+export function ProcessCard(props: { online: boolean }) {
   const processes = useMesh((s) => s.processes);
   const sessions = useMesh((s) => s.sessions);
   const providers = useMesh((s) => s.providers);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [sleepingAll, setSleepingAll] = useState(false);
   const [showSleeping, setShowSleeping] = useState(false);
   const now = useNow(processes.length > 0 ? 1000 : null);
 
@@ -40,10 +34,6 @@ export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
     return () => window.clearInterval(timer);
   }, [props.online]);
 
-  const idleCount = useMemo(
-    () => processes.filter((p) => !isStatusBusy(p.status)).length,
-    [processes],
-  );
   const sleepingSessions = useMemo(
     () => sessions.filter((s) => !s.archived && !s.process_alive),
     [sessions],
@@ -58,15 +48,6 @@ export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
     }
   };
 
-  const runSleepAll = async () => {
-    setSleepingAll(true);
-    try {
-      await sleepIdleSessions();
-    } finally {
-      setSleepingAll(false);
-    }
-  };
-
   return (
     <>
       <Group
@@ -77,15 +58,6 @@ export function ProcessCard(props: { online: boolean; canSleepAll: boolean }) {
               <Icon name="refresh" size={12} />
               刷新
             </Button>
-            {props.canSleepAll ? (
-              <Button
-                size="xs"
-                disabled={!props.online || idleCount === 0 || sleepingAll}
-                onClick={() => void runSleepAll()}
-              >
-                全部休眠空闲
-              </Button>
-            ) : null}
           </div>
         }
       />

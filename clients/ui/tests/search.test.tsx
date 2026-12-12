@@ -23,7 +23,7 @@ import { HubServicePage } from "../src/views/settings/HubPages";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { findMatchingLineNumbers } from "../src/views/workspace/FileSearchBar";
 import { GitTab } from "../src/views/workspace/GitTab";
-import { ProcessesTab } from "../src/views/workspace/ProcessesTab";
+import { TasksTab } from "../src/views/workspace/TasksTab";
 
 describe("搜索与筛选能力", () => {
   let stopBoot: (() => void) | null = null;
@@ -212,9 +212,9 @@ describe("搜索与筛选能力", () => {
     await findByText(/^1 \/ \d+$/);
   });
 
-  it("ProcessesTab 后台任务日志与 Hub 服务日志均支持按关键词筛选", async () => {
+  it("TasksTab 后台任务日志与 Hub 服务日志均支持按关键词筛选", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const procView = render(<ProcessesTab session={session} />);
+    const procView = render(<TasksTab session={session} />);
     fireEvent.click(await procView.findByText("日志"));
     await procView.findByText(/CI passed/);
     const procFilter = procView.getByPlaceholderText("筛选日志…");

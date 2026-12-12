@@ -21,7 +21,7 @@ import {
   updateHubNetwork,
 } from "./connection";
 import { alertError, reportError, unexpected } from "./errors";
-import { toast, useMesh } from "./store";
+import { useMesh } from "./store";
 import type { PendingItem } from "./types";
 
 /** 启动同机 Hub（只有 Hub 所在机器能启动）。 */
@@ -277,20 +277,6 @@ export async function sleepSession(sessionId: string) {
     const reply = await invoke({ type: "sleep_session", session_id: sessionId });
     if (reply.type !== "session") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return;
-    await refreshProcesses();
-  } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
-  }
-}
-
-/** 一键休眠当前 Hub 下全部空闲的常驻 CLI 子进程。 */
-export async function sleepIdleSessions() {
-  const epoch = currentHubEpoch();
-  try {
-    const reply = await invoke({ type: "sleep_idle_sessions" });
-    if (reply.type !== "slept") throw unexpected(reply);
-    if (!isHubEpoch(epoch)) return;
-    toast(reply.count > 0 ? `已休眠 ${reply.count} 个空闲进程` : "没有可休眠的空闲进程", "check");
     await refreshProcesses();
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);

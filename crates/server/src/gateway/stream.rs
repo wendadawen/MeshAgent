@@ -346,9 +346,7 @@ async fn run_loop(
                         let is_admin = principal.as_ref().is_some_and(|p| p.level == LinkLevel::Admin);
                         let admin_only = matches!(
                             envelope.event,
-                            Event::TerminalOutput { .. }
-                                | Event::TerminalExited { .. }
-                                | Event::WebScreencastFrame { .. }
+                            Event::WebScreencastFrame { .. }
                                 | Event::WebDownloadRequested { .. }
                                 | Event::WebPreviewFailed { .. }
                                 | Event::WebTargetsChanged { .. }

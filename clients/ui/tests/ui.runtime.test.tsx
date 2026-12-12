@@ -327,9 +327,9 @@ describe("核心页面与状态机运行时防回归", () => {
     const { bridge } = makeFakeBridge();
     const stop = startConnection(bridge);
     try {
-      render(<ProcessCard online canSleepAll />);
+      render(<ProcessCard online />);
       expect(screen.getByRole("button", { name: "刷新" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "全部休眠空闲" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "全部休眠空闲" })).toBeNull();
     } finally {
       stop();
     }

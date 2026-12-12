@@ -418,10 +418,6 @@ export function createMockBridge(): ClientBridge {
         patch(sid, { context_used: used });
         return { type: "ok" };
       }
-      case "clear_session":
-        patch(command.session_id, { context_used: 0 });
-        push(command.session_id, { type: "session_cleared" });
-        return { type: "ok" };
       case "list_processes":
         return {
           type: "processes",
@@ -450,16 +446,6 @@ export function createMockBridge(): ClientBridge {
         if (!s) return { type: "ok" };
         patch(s.id, { process_alive: false });
         return { type: "session", ...s };
-      }
-      case "sleep_idle_sessions": {
-        let count = 0;
-        for (const s of sessions) {
-          if (s.process_alive && s.status === "idle") {
-            patch(s.id, { process_alive: false });
-            count += 1;
-          }
-        }
-        return { type: "slept", count };
       }
       case "list_dirs": {
         const current = command.path || HOME;

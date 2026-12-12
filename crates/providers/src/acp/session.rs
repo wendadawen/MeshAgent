@@ -19,9 +19,6 @@ use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
 
-const COMPACT_PROMPT: &str =
-    "请用简洁中文总结截至目前的对话目标、已完成的改动、关键约束与下一步计划，便于继续后续工作。";
-
 /// 对外暴露的 ACP 常驻会话句柄。
 pub(crate) struct AcpSession<A: AcpAdapter> {
     state: Arc<AcpState<A>>,
@@ -176,12 +173,12 @@ impl<A: AcpAdapter> DriverSession for AcpSession<A> {
     }
 
     async fn compact(&self) -> Result<(), ProviderError> {
-        let prompt = if self.state.adapter.native_compact() {
-            "/compact"
-        } else {
-            COMPACT_PROMPT
-        };
-        self.send_turn(TurnInput::text(prompt)).await
+        if !self.state.adapter.native_compact() {
+            return Err(ProviderError::Unsupported(
+                "当前 Agent 不支持原生手动压缩".into(),
+            ));
+        }
+        self.send_turn(TurnInput::text("/compact")).await
     }
 
     async fn process_status(&self) -> DriverProcessStatus {

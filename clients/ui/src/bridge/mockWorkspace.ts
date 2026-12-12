@@ -1,4 +1,4 @@
-// 浏览器模拟桥的工作区、日志与用量排行处理器（文件树、Git、PTY 终端、进程树、宿主机浏览器实况）。
+// 浏览器模拟桥的工作区、日志与用量排行处理器（文件树、Git、进程树、宿主机浏览器实况）。
 
 import type {
   BgTaskInfo,
@@ -12,7 +12,6 @@ import type {
   Reply,
   Session,
   SessionProcessEntry,
-  TerminalInfo,
 } from "../protocol";
 import { mockError } from "./mockHub";
 
@@ -60,15 +59,7 @@ function encodeUtf8Base64(text: string): string {
   return btoa(bin);
 }
 
-function decodeUtf8Base64(b64: string): string {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
-}
-
 export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
-  const terminals = new Map<string, { info: TerminalInfo; buffer: string }>();
   const procKilled = new Set<number>();
   let mockTabs: CdpTargetInfo[] = [
     {
@@ -78,7 +69,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       ws_url: "ws://127.0.0.1:9222/devtools/page/tab-1",
     },
   ];
-  let termSeq = 0;
   let tabSeq = 1;
   const bgStopped = new Set<string>();
   const tabOwners = new Map<string, string>();
@@ -225,70 +215,11 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         };
         return { type: "workspace_git_commit", ...detail };
       }
-      case "terminal_list":
-        return {
-          type: "terminals",
-          terminals: [...terminals.values()]
-            .map((t) => t.info)
-            .filter((t) => t.session_id === command.session_id),
-        };
-      case "terminal_create": {
-        termSeq += 1;
-        const id = `mock-term-${termSeq}`;
-        const info: TerminalInfo = {
-          id,
-          session_id: command.session_id,
-          title: `终端 ${termSeq}`,
-          cols: command.cols,
-          rows: command.rows,
-          exited: false,
-          exit_code: null,
-          created_at: Date.now(),
-        };
-        const banner = "MeshAgent 模拟终端\r\n$ ";
-        terminals.set(id, { info, buffer: banner });
-        return { type: "terminal", ...info };
-      }
-      case "terminal_write": {
-        const entry = terminals.get(command.terminal_id);
-        if (!entry) throw mockError("not_found", command.terminal_id);
-        const text = decodeUtf8Base64(command.data_base64);
-        const echo = text.includes("\r") ? `${text}\r\n$ ` : text;
-        entry.buffer += echo;
-        deps.pushEphemeral(entry.info.session_id, {
-          type: "terminal_output",
-          terminal_id: command.terminal_id,
-          data_base64: encodeUtf8Base64(echo),
-        });
-        return { type: "ok" };
-      }
-      case "terminal_resize": {
-        const entry = terminals.get(command.terminal_id);
-        if (entry) {
-          entry.info.cols = command.cols;
-          entry.info.rows = command.rows;
-        }
-        return { type: "ok" };
-      }
-      case "terminal_close":
-        terminals.delete(command.terminal_id);
-        return { type: "ok" };
-      case "terminal_snapshot": {
-        const entry = terminals.get(command.terminal_id);
-        if (!entry) throw mockError("not_found", command.terminal_id);
-        return {
-          type: "terminal_snapshot",
-          data_base64: encodeUtf8Base64(entry.buffer),
-          exited: entry.info.exited,
-          exit_code: entry.info.exit_code,
-        };
-      }
       case "session_process_tree": {
         const base: SessionProcessEntry[] = [
           {
             pid: 4100,
             ppid: 1,
-            source: "agent",
             command: "agy acp",
             cpu_percent_tenths: 12,
             memory_bytes: 98 * 1024 * 1024,
@@ -298,7 +229,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           {
             pid: 4188,
             ppid: 4100,
-            source: "agent",
             command: "cargo test -p mesh-server --lib",
             cpu_percent_tenths: 45,
             memory_bytes: 214 * 1024 * 1024,
@@ -322,11 +252,11 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
             name: "监控发布流水线",
             kind: "command",
             command: "gh run watch --exit-status",
-            status: bgStopped.has("bg-demo01") ? "stopped" : "running",
+            status: bgStopped.has(`${command.session_id}:bg-demo01`) ? "stopped" : "running",
             pid: 5120,
             exit_code: null,
             started_at: now - 45_000,
-            finished_at: bgStopped.has("bg-demo01") ? now : null,
+            finished_at: bgStopped.has(`${command.session_id}:bg-demo01`) ? now : null,
             fire_at: null,
             log_preview: "✓ CI passed, waiting for Release macOS...",
           },
@@ -341,7 +271,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           truncated: false,
         };
       case "bg_task_stop":
-        bgStopped.add(command.task_id);
+        bgStopped.add(`${command.session_id}:${command.task_id}`);
         deps.pushEphemeral(command.session_id, { type: "bg_tasks_changed" });
         return { type: "ok" };
       case "read_server_log":

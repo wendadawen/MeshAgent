@@ -1,4 +1,4 @@
-//! 会话真实 OS 进程树观测器：扫描指定会话 Agent CLI 与 PTY 终端派生的真实子进程，支持安全终止非根子进程。
+//! 会话真实 OS 进程树观测器：扫描指定会话 Agent CLI派生的真实子进程，支持安全终止非根子进程。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -16,16 +16,12 @@ struct RawProc {
     command: String,
 }
 
-/// 列出指定会话关联的全部真实操作系统进程（Agent 主进程及其子进程树 + 终端根进程及其子进程树）。
-pub async fn list_session_processes(
-    agent_pid: Option<u32>,
-    terminal_pids: &[u32],
-) -> Vec<SessionProcessEntry> {
-    if agent_pid.is_none() && terminal_pids.is_empty() {
+/// 列出指定会话关联的全部真实操作系统进程（Agent 主进程及其子进程树）。
+pub async fn list_session_processes(agent_pid: Option<u32>) -> Vec<SessionProcessEntry> {
+    let Some(root) = agent_pid else {
         return Vec::new();
-    }
-    let term_owned = terminal_pids.to_vec();
-    tokio::task::spawn_blocking(move || collect_tree(agent_pid, &term_owned))
+    };
+    tokio::task::spawn_blocking(move || collect_tree(root))
         .await
         .unwrap_or_default()
 }
@@ -33,13 +29,12 @@ pub async fn list_session_processes(
 /// 优雅终止指定会话进程树中的派生子进程（严格校验必须属于该会话派生树且非根进程，禁止越权杀宿主无关进程）。
 pub async fn kill_session_child_process(
     agent_pid: Option<u32>,
-    terminal_pids: &[u32],
     target_pid: u32,
 ) -> Result<(), WorkspaceError> {
     if target_pid <= 1 {
         return Err(WorkspaceError::InvalidPath("禁止终止系统关键进程".into()));
     }
-    let tree = list_session_processes(agent_pid, terminal_pids).await;
+    let tree = list_session_processes(agent_pid).await;
     let Some(entry) = tree.iter().find(|p| p.pid == target_pid) else {
         return Err(WorkspaceError::NotFound(format!(
             "PID {target_pid} 不在当前会话的进程树内"
@@ -47,13 +42,13 @@ pub async fn kill_session_child_process(
     };
     if entry.is_root {
         return Err(WorkspaceError::InvalidPath(
-            "不能在此终止 Agent 或终端根进程，请使用休眠或关闭终端标签".into(),
+            "不能在此终止 Agent 主进程，请使用休眠".into(),
         ));
     }
     terminate_pid(target_pid).await
 }
 
-fn collect_tree(agent_pid: Option<u32>, terminal_pids: &[u32]) -> Vec<SessionProcessEntry> {
+fn collect_tree(root_pid: u32) -> Vec<SessionProcessEntry> {
     let raw = snapshot_os_processes();
     if raw.is_empty() {
         return Vec::new();
@@ -65,43 +60,30 @@ fn collect_tree(agent_pid: Option<u32>, terminal_pids: &[u32]) -> Vec<SessionPro
         children.entry(proc.ppid).or_default().push(proc.pid);
     }
 
-    let mut roots: Vec<(u32, &'static str)> = Vec::new();
-    if let Some(pid) = agent_pid {
-        roots.push((pid, "agent"));
-    }
-    for &pid in terminal_pids {
-        if Some(pid) != agent_pid {
-            roots.push((pid, "terminal"));
-        }
-    }
-
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (root_pid, source) in roots {
-        let mut queue = VecDeque::new();
-        queue.push_back((root_pid, true));
-        while let Some((pid, is_root)) = queue.pop_front() {
-            if !seen.insert(pid) {
-                continue;
-            }
-            if let Some(info) = by_pid.get(&pid) {
-                out.push(SessionProcessEntry {
-                    pid: info.pid,
-                    ppid: info.ppid,
-                    source: source.to_owned(),
-                    command: info.command.clone(),
-                    cpu_percent_tenths: info.cpu_tenths,
-                    memory_bytes: info.memory_bytes,
-                    elapsed: info.elapsed.clone(),
-                    is_root,
-                });
-            }
-            if let Some(kids) = children.get(&pid) {
-                let mut sorted = kids.clone();
-                sorted.sort_unstable();
-                for kid in sorted {
-                    queue.push_back((kid, false));
-                }
+    let mut queue = VecDeque::new();
+    queue.push_back((root_pid, true));
+    while let Some((pid, is_root)) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(info) = by_pid.get(&pid) {
+            out.push(SessionProcessEntry {
+                pid: info.pid,
+                ppid: info.ppid,
+                command: info.command.clone(),
+                cpu_percent_tenths: info.cpu_tenths,
+                memory_bytes: info.memory_bytes,
+                elapsed: info.elapsed.clone(),
+                is_root,
+            });
+        }
+        if let Some(kids) = children.get(&pid) {
+            let mut sorted = kids.clone();
+            sorted.sort_unstable();
+            for kid in sorted {
+                queue.push_back((kid, false));
             }
         }
     }

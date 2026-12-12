@@ -51,7 +51,6 @@ pub(crate) async fn authorize_write_target(
         | Command::CompactSession { session_id }
         | Command::RenameSession { session_id, .. }
         | Command::ArchiveSession { session_id, .. }
-        | Command::ClearSession { session_id, .. }
         | Command::SwitchSessionAgent { session_id, .. }
         | Command::SetSessionModel { session_id, .. }
         | Command::SetSessionRoster { session_id, .. }
@@ -175,13 +174,6 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::ListExternalMcps
         | Command::SaveExternalMcp { .. }
         | Command::DeleteExternalMcp { .. }
-        | Command::SleepIdleSessions
-        | Command::TerminalList { .. }
-        | Command::TerminalCreate { .. }
-        | Command::TerminalWrite { .. }
-        | Command::TerminalResize { .. }
-        | Command::TerminalClose { .. }
-        | Command::TerminalSnapshot { .. }
         | Command::KillSessionProcess { .. }
         | Command::BgTaskStop { .. }
         | Command::ReadServerLog { .. }
@@ -215,7 +207,6 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::PinSession { .. }
         | Command::MarkSessionRead { .. }
         | Command::CompactSession { .. }
-        | Command::ClearSession { .. }
         | Command::ListProcesses
         | Command::WakeSession { .. }
         | Command::SleepSession { .. }

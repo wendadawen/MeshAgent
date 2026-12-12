@@ -112,10 +112,17 @@ async fn restores_model_and_native_thread_with_only_intervening_history_after_re
         .map_err(|err| err.to_string())?;
     assert_eq!(untouched.external_id.as_deref(), Some("ext-1"));
     assert!(untouched.handoff_after_seq.is_none());
-    manager
-        .clear_session(id)
+    // 旧版本已落盘的清空事件仍是交接边界；不因移除指令而重新带入清空前的对话。
+    manager.shutdown_all().await;
+    let mut legacy = untouched;
+    legacy.external_id = None;
+    legacy.agent_profiles = None;
+    legacy.context_used = Some(0);
+    h.store
+        .save_session_events(&legacy, vec![Event::SessionCleared])
         .await
         .map_err(|err| err.to_string())?;
+    let manager = SessionManager::new(h.store.clone(), h.providers.clone(), h.data_dir.clone());
     let cleared = manager
         .switch_session_agent(switch(id, ProviderKind::Claude))
         .await

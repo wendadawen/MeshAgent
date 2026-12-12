@@ -132,12 +132,6 @@
   }
 }
 
-.anchor {
-  position: relative;
-  flex: none;
-  align-self: center;
-}
-
 .body {
   display: flex;
   flex: 1;
