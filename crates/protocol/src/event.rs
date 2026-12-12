@@ -58,6 +58,12 @@ pub enum Event {
     HubInvalidated { scope: HubScope },
     /// 会话元数据或状态发生变化。
     SessionUpdated { session: Box<Session> },
+    /// 父会话或总控工具发起的子会话归档失败，没有对应的客户端请求可回传错误。
+    ChildArchiveFailed {
+        child_id: String,
+        title: String,
+        detail: String,
+    },
     /// 用户消息正式进入当前轮次开始执行（含可选图片附件）。
     UserMessage {
         text: String,

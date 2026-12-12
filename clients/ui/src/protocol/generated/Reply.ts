@@ -32,7 +32,11 @@ import type { WebDownloadInfo } from "./WebDownloadInfo";
 /**
  * 对应指令的强类型返回载荷。
  */
-export type Reply = { "type": "ok" } | { "type": "pong", server_time: number, } | { "type": "server_info" } & ServerInfo | { "type": "hub_settings" } & HubSettings | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", link: LinkInfo, token: string, } | { "type": "links", links: Array<LinkInfo>, } | { "type": "link" } & LinkInfo | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "quotas", quotas: Array<ProviderQuota>, } | { "type": "dirs", current: string, parent: string | null, entries: Array<DirEntryInfo>, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "session" } & Session | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, 
+export type Reply = { "type": "ok" } | { "type": "pong", server_time: number, } | { "type": "server_info" } & ServerInfo | { "type": "hub_settings" } & HubSettings | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", link: LinkInfo, token: string, } | { "type": "links", links: Array<LinkInfo>, } | { "type": "link" } & LinkInfo | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "quotas", quotas: Array<ProviderQuota>, } | { "type": "dirs", current: string, parent: string | null, entries: Array<DirEntryInfo>, 
+/**
+ * 当前目录可浏览但不能用于新建会话时，给出原因。
+ */
+selection_error?: string, } | { "type": "sessions", sessions: Array<Session>, } | { "type": "session" } & Session | { "type": "session_detail", session: Session, events: Array<EventEnvelope>, 
 /**
  * 是否还有更早的历史事件可继续向前翻页。
  */
