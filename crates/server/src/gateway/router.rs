@@ -64,6 +64,7 @@ pub(crate) async fn dispatch(
             name,
             idle_minutes,
             enabled_models,
+            delegated_models,
             relay_url,
             auto_compact,
         } => match settings::apply(
@@ -71,6 +72,7 @@ pub(crate) async fn dispatch(
             name,
             idle_minutes,
             enabled_models,
+            delegated_models,
             relay_url,
             auto_compact,
         )

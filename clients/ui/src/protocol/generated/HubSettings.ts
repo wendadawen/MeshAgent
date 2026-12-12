@@ -18,6 +18,10 @@ idle_minutes: number,
  */
 enabled_models: { [key in ProviderKind]?: Array<string> }, 
 /**
+ * 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝，与 `enabled_models` 独立）。
+ */
+delegated_models: { [key in ProviderKind]?: Array<string> }, 
+/**
  * 远程 WSS 中继服务地址（未填表示仅局域网直连）。
  */
 relay_url: string | null, 

@@ -118,6 +118,7 @@ function makeFakeBridge(
           name: "主力 Mac",
           idle_minutes: 15,
           enabled_models: {},
+          delegated_models: {},
           relay_url: null,
           auto_compact: {},
         };
@@ -287,6 +288,7 @@ describe("核心页面与状态机运行时防回归", () => {
           name: "主力 Mac",
           idle_minutes: 15,
           enabled_models: {},
+          delegated_models: {},
           relay_url: null,
           auto_compact: {},
         };
@@ -445,6 +447,7 @@ describe("核心页面与状态机运行时防回归", () => {
           name: "客厅 Mac Mini",
           idle_minutes: 15,
           enabled_models: {},
+          delegated_models: {},
           relay_url: null,
           auto_compact: {},
         };

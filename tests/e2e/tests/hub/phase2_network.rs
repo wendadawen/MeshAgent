@@ -1,9 +1,10 @@
 //! 第 2 阶段端到端测试：Noise XX 端到端加密、WSS 中继自动回退、公钥钉扎与 Link 权限升降级。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::{TempDir, server_config, wait_connected};
+use crate::common::{Running, TempDir, connect, server_config, wait_connected};
 use mesh_connector::{ConnectionState, ConnectionVia, ConnectorError, HubConnector, HubPool};
 use mesh_protocol::{Command, ErrorCode, LinkLevel, PairingPayload, ProviderKind, Reply};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
@@ -67,6 +68,7 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
                 name: None,
                 idle_minutes: None,
                 enabled_models: None,
+                delegated_models: None,
                 relay_url: Some(relay_with_token),
                 auto_compact: None,
             },
@@ -274,5 +276,212 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
     let _ = mobile_pool.disconnect(&hub_node_id).await;
     handle.shutdown_async().await;
     relay_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegated_models_settings_isolation_permissions_and_persistence() -> Result<(), String> {
+    let dir = TempDir::create()?;
+    let mut running = Running::boot(dir.path()).await?;
+    let admin_token = running.token().to_owned();
+    let (admin_pool, _admin_events) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(&admin_token),
+        "hub",
+    )
+    .await?;
+
+    // 1. 全新 Hub 默认空授权，不静默放行任何模型。
+    let Reply::HubSettings(initial) = admin_pool
+        .send_command("hub", Command::GetHubSettings)
+        .await
+        .map_err(|e| format!("读取初始设置失败: {e}"))?
+    else {
+        return Err("GetHubSettings 返回类型不符".into());
+    };
+    assert!(initial.delegated_models.is_empty());
+
+    // 2. 更新 enabled_models 与名称（省略 delegated_models）不得静默授权。
+    let Reply::HubSettings(after_enabled) = admin_pool
+        .send_command(
+            "hub",
+            Command::UpdateHubSettings {
+                name: Some("协作主机".into()),
+                idle_minutes: None,
+                enabled_models: Some(BTreeMap::from([(
+                    ProviderKind::Claude,
+                    vec!["sonnet".into()],
+                )])),
+                delegated_models: None,
+                relay_url: None,
+                auto_compact: None,
+            },
+        )
+        .await
+        .map_err(|e| format!("更新启用模型失败: {e}"))?
+    else {
+        return Err("UpdateHubSettings 返回类型不符".into());
+    };
+    assert_eq!(after_enabled.name, "协作主机");
+    assert_eq!(
+        after_enabled.enabled_models.get(&ProviderKind::Claude),
+        Some(&vec!["sonnet".to_string()])
+    );
+    assert!(after_enabled.delegated_models.is_empty());
+
+    // 3. 配对读写级 Link：允许读设置，但修改 delegated_models 必须被 Forbidden 拒绝。
+    let Reply::PairingCode {
+        code: write_code, ..
+    } = admin_pool
+        .send_command(
+            "hub",
+            Command::CreatePairingCode {
+                level: LinkLevel::Write,
+            },
+        )
+        .await
+        .map_err(|e| format!("生成读写配对码失败: {e}"))?
+    else {
+        return Err("CreatePairingCode 返回类型不符".into());
+    };
+    let write_transport: Arc<dyn Transport> = Arc::new(MeshTransport::client());
+    let write_pool = HubPool::new(write_transport);
+    let write_cfg = write_pool
+        .pair(&write_code, "只读设备")
+        .await
+        .map_err(|e| format!("读写 Link 配对失败: {e}"))?;
+    let write_hub_id = write_cfg.hub_id.clone();
+    let mut write_events = write_pool.subscribe();
+    write_pool
+        .connect(write_cfg)
+        .await
+        .map_err(|e| format!("读写 Link 连接失败: {e}"))?;
+    wait_connected(&write_pool, &write_hub_id, &mut write_events).await?;
+
+    let forbidden = write_pool
+        .send_command(
+            &write_hub_id,
+            Command::UpdateHubSettings {
+                name: None,
+                idle_minutes: None,
+                enabled_models: None,
+                delegated_models: Some(BTreeMap::from([(
+                    ProviderKind::Codex,
+                    vec!["gpt-5.4".into()],
+                )])),
+                relay_url: None,
+                auto_compact: None,
+            },
+        )
+        .await
+        .expect_err("读写 Link 不得修改 delegated_models");
+    assert!(matches!(forbidden, ConnectorError::Remote(ref e) if e.code == ErrorCode::Forbidden));
+
+    // 4. 管理员显式授权并清洗空白/重复/空厂商桶，且不影响 enabled_models。
+    let Reply::HubSettings(granted) = admin_pool
+        .send_command(
+            "hub",
+            Command::UpdateHubSettings {
+                name: None,
+                idle_minutes: None,
+                enabled_models: None,
+                delegated_models: Some(BTreeMap::from([
+                    (
+                        ProviderKind::Codex,
+                        vec![" gpt-5.4 ".into(), "gpt-5.4".into(), "".into()],
+                    ),
+                    (ProviderKind::Cursor, vec!["  ".into()]),
+                ])),
+                relay_url: None,
+                auto_compact: None,
+            },
+        )
+        .await
+        .map_err(|e| format!("更新派工授权失败: {e}"))?
+    else {
+        return Err("UpdateHubSettings 返回类型不符".into());
+    };
+    let expected_delegated = BTreeMap::from([(ProviderKind::Codex, vec!["gpt-5.4".to_string()])]);
+    assert_eq!(granted.delegated_models, expected_delegated);
+    assert_eq!(granted.enabled_models, after_enabled.enabled_models);
+
+    let Reply::HubSettings(write_seen) = write_pool
+        .send_command(&write_hub_id, Command::GetHubSettings)
+        .await
+        .map_err(|e| format!("读写 Link 读取设置失败: {e}"))?
+    else {
+        return Err("GetHubSettings 返回类型不符".into());
+    };
+    assert_eq!(write_seen.delegated_models, expected_delegated);
+
+    // 5. 更新其它设置（省略 delegated_models）不得重置既有派工授权。
+    let Reply::HubSettings(after_idle) = admin_pool
+        .send_command(
+            "hub",
+            Command::UpdateHubSettings {
+                name: None,
+                idle_minutes: Some(45),
+                enabled_models: None,
+                delegated_models: None,
+                relay_url: None,
+                auto_compact: None,
+            },
+        )
+        .await
+        .map_err(|e| format!("更新空闲时长失败: {e}"))?
+    else {
+        return Err("UpdateHubSettings 返回类型不符".into());
+    };
+    assert_eq!(after_idle.idle_minutes, 45);
+    assert_eq!(after_idle.delegated_models, expected_delegated);
+
+    // 6. 重启 Hub 后 delegated_models 与 enabled_models 均独立持久化。
+    let _ = write_pool.disconnect(&write_hub_id).await;
+    let _ = admin_pool.disconnect("hub").await;
+    running.shutdown();
+
+    let mut restarted = Running::restart(dir.path(), admin_token).await?;
+    let (admin_pool2, _events2) = connect(
+        restarted.ws_url(),
+        restarted.pub_key(),
+        Some(restarted.token()),
+        "hub",
+    )
+    .await?;
+    let Reply::HubSettings(reloaded) = admin_pool2
+        .send_command("hub", Command::GetHubSettings)
+        .await
+        .map_err(|e| format!("重启后读取设置失败: {e}"))?
+    else {
+        return Err("GetHubSettings 返回类型不符".into());
+    };
+    assert_eq!(reloaded.delegated_models, expected_delegated);
+    assert_eq!(reloaded.enabled_models, after_enabled.enabled_models);
+    assert_eq!(reloaded.idle_minutes, 45);
+
+    // 7. 显式传入空集合撤销全部授权，且不改变 enabled_models。
+    let Reply::HubSettings(revoked) = admin_pool2
+        .send_command(
+            "hub",
+            Command::UpdateHubSettings {
+                name: None,
+                idle_minutes: None,
+                enabled_models: None,
+                delegated_models: Some(BTreeMap::new()),
+                relay_url: None,
+                auto_compact: None,
+            },
+        )
+        .await
+        .map_err(|e| format!("撤销派工授权失败: {e}"))?
+    else {
+        return Err("UpdateHubSettings 返回类型不符".into());
+    };
+    assert!(revoked.delegated_models.is_empty());
+    assert_eq!(revoked.enabled_models, after_enabled.enabled_models);
+
+    let _ = admin_pool2.disconnect("hub").await;
+    restarted.shutdown();
     Ok(())
 }

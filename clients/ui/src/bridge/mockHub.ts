@@ -8,6 +8,7 @@ import type {
   HubSettings,
   LinkInfo,
   LinkLevel,
+  ProviderKind,
   Reply,
   ServerInfo,
 } from "../protocol";
@@ -21,6 +22,23 @@ export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
 export const MOCK_HUB_ID = "mock-hub";
 const FIRST_CODE = "ma1-mock-first";
 const LINK_NAME = "MacBook Pro";
+
+function cleanDelegatedModels(
+  raw: HubSettings["delegated_models"],
+): HubSettings["delegated_models"] {
+  const out: HubSettings["delegated_models"] = {};
+  for (const key of Object.keys(raw) as ProviderKind[]) {
+    const ids = raw[key];
+    if (!ids) continue;
+    const deduped: string[] = [];
+    for (const id of ids) {
+      const trimmed = id.trim();
+      if (trimmed && !deduped.includes(trimmed)) deduped.push(trimmed);
+    }
+    if (deduped.length > 0) out[key] = deduped;
+  }
+  return out;
+}
 
 export interface MockHub {
   running(): boolean;
@@ -45,6 +63,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     name: "MacBook Pro",
     idle_minutes: 15,
     enabled_models: {},
+    delegated_models: {},
     relay_url: null,
     auto_compact: {},
   };
@@ -91,6 +110,10 @@ export function createMockHub(onRunningChange: () => void): MockHub {
           name: command.name?.trim() || settings.name,
           idle_minutes: command.idle_minutes ?? settings.idle_minutes,
           enabled_models: command.enabled_models ?? settings.enabled_models,
+          delegated_models:
+            command.delegated_models != null
+              ? cleanDelegatedModels(command.delegated_models)
+              : settings.delegated_models,
           relay_url:
             command.relay_url !== null ? command.relay_url.trim() || null : settings.relay_url,
           auto_compact: command.auto_compact ?? settings.auto_compact,

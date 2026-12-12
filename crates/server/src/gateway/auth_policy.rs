@@ -235,3 +235,40 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::BgTaskLog { .. } => LinkLevel::Write,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use mesh_protocol::ProviderKind;
+
+    use super::*;
+
+    #[test]
+    fn write_link_cannot_update_delegated_models_but_can_read_settings() {
+        let write = Principal {
+            link_id: "link-write".into(),
+            level: LinkLevel::Write,
+        };
+        let admin = Principal {
+            link_id: "link-admin".into(),
+            level: LinkLevel::Admin,
+        };
+        let update = Command::UpdateHubSettings {
+            name: None,
+            idle_minutes: None,
+            enabled_models: None,
+            delegated_models: Some(BTreeMap::from([(
+                ProviderKind::Claude,
+                vec!["sonnet".into()],
+            )])),
+            relay_url: None,
+            auto_compact: None,
+        };
+
+        let err = authorize(&write, &update).expect_err("读写 Link 不得修改全局派工授权");
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        assert!(authorize(&write, &Command::GetHubSettings).is_ok());
+        assert!(authorize(&admin, &update).is_ok());
+    }
+}
