@@ -107,11 +107,63 @@ case "$mode" in
 esac
 "#;
 
+/// 模拟旧版 Cursor 线程从全局库迁入的第一次续聊与再次打开；只用合成 HOME。
+async fn probe_cursor_legacy(home: &Path, data: &Path, cwd: &Path) -> Result {
+    let root = home.join(".cursor/acp-sessions");
+    let real = home.join("Cursor 临时历史");
+    fs::create_dir_all(root.parent().ok_or("缺少 Cursor 路径")?)?;
+    fs::create_dir(&real)?;
+    symlink(&real, &root)?;
+    let own = root.join(ID).join("history");
+    let peer = root.join(PEER).join("history");
+    marker(&own, "旧线程")?;
+    marker(&peer, "其他线程")?;
+    symlink(&peer, cwd.join("peer-alias"))?;
+    let a = SessionScope::new(data, "cursor-old")?;
+    let b = SessionScope::new(data, "cursor-new")?;
+    for before in ["旧线程", "旧线程+续聊"] {
+        let mut cmd = a.agent(Path::new(SH), cwd, ProviderKind::Cursor, Some(ID))?;
+        cmd.env("thread", ID)
+            .env("before", before)
+            .args([
+                "-c",
+                &format!(
+                    r#"{CHECK}
+                test "$CURSOR_CONFIG_DIR" = "$CURSOR_DATA_DIR"
+                file="$CURSOR_DATA_DIR/acp-sessions/$thread/history"
+                test "$(cat "$file")" = "$before"
+                printf '+续聊' >> "$file"
+                if ls "$HOME/.cursor/acp-sessions" >/dev/null 2>&1; then exit 17; fi
+                blocked "$@" ./peer-alias
+            "#
+                ),
+                "cursor",
+            ])
+            .arg(&peer)
+            .arg(real.join(PEER).join("history"));
+        run(cmd).await?;
+    }
+    for mut cmd in [
+        b.agent(Path::new(SH), cwd, ProviderKind::Cursor, None)?,
+        a.agent(Path::new(SH), cwd, ProviderKind::Cursor, Some("../bad"))?,
+        a.background(Path::new(SH), cwd)?,
+    ] {
+        cmd.args(["-c", &format!("{CHECK}blocked \"$@\""), "cursor"])
+            .arg(&own)
+            .arg(&peer);
+        run(cmd).await?;
+    }
+    assert_eq!(fs::read_to_string(own)?, "旧线程+续聊+续聊");
+    assert_eq!(fs::read_to_string(peer)?, "其他线程");
+    Ok(())
+}
+
 async fn probe_profiles(home: &Path) -> Result {
     let data = home.join("hub");
     let cwd = home.join("project");
     fs::create_dir(&data)?;
     fs::create_dir(&cwd)?;
+    probe_cursor_legacy(home, &data, &cwd).await?;
     for (kind, name, root, auth, settings, record, index) in [
         (
             ProviderKind::Codex,
