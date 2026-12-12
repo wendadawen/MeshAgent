@@ -75,6 +75,7 @@ it("空白聊天只在首次发送时创建；双击不会重复创建，重连�
     1,
     expect.objectContaining({ type: "create_session", cwd: null, idempotency_key: start.key }),
   );
+  expect(vi.mocked(connection.invoke).mock.calls[0]?.[0]).not.toHaveProperty("roster");
   expect(connection.invoke).toHaveBeenNthCalledWith(
     2,
     expect.objectContaining({ type: "send_message", session_id: created.id, text: draft.text }),

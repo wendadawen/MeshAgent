@@ -4,7 +4,7 @@ import { useEffect } from "react";
 import { registerBackHandler } from "../../state/back";
 import { useMesh } from "../../state/store";
 import { closeDialog } from "../../state/ui";
-import { AddHubDialog, RosterDialog } from "./RosterDialogs";
+import { AddHubDialog } from "./AddHubDialog";
 
 export function Dialogs() {
   const dialog = useMesh((s) => s.dialog);
@@ -19,8 +19,6 @@ export function Dialogs() {
 
   if (!dialog) return null;
   switch (dialog.kind) {
-    case "roster":
-      return <RosterDialog sessionId={dialog.sessionId} />;
     case "addHub":
       return <AddHubDialog initialScan={dialog.scan} />;
   }

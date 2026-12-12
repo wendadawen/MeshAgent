@@ -276,7 +276,6 @@ export function createMockBridge(): ClientBridge {
           context_tier: command.context_tier ?? null,
           cwd: command.cwd,
           permission: command.permission ?? "auto",
-          roster: command.roster ?? { rows: [], silent_wake_minutes: 5 },
           updated_at: Date.now(),
           created_at: Date.now(),
         });
@@ -480,13 +479,6 @@ export function createMockBridge(): ClientBridge {
           entries: DIRS[current] ?? [],
           selection_error: current === HOME ? "主目录包含 Hub 数据目录" : undefined,
         };
-      }
-      case "set_session_roster": {
-        const s = find(command.session_id);
-        if (!s) throw mockError("not_found");
-        if (s.parent_id) throw mockError("invalid_input", "子会话不能配置编组");
-        patch(s.id, { roster: command.roster });
-        return { type: "session", ...s };
       }
       case "list_external_mcps":
         return { type: "external_mcps", servers: externalMcps };

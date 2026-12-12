@@ -6,7 +6,6 @@ import type {
   ImageAttachment,
   PermissionMode,
   ProviderKind,
-  SessionRoster,
 } from "../protocol";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { fail, reportError, toError, unexpected } from "./errors";
@@ -322,23 +321,6 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
       });
     }
     return ok;
-  } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
-    return false;
-  }
-}
-
-export async function setSessionRoster(sessionId: string, roster: SessionRoster): Promise<boolean> {
-  const epoch = currentHubEpoch();
-  try {
-    const reply = await invoke({ type: "set_session_roster", session_id: sessionId, roster });
-    if (reply.type !== "session") throw unexpected(reply);
-    if (!isHubEpoch(epoch)) return false;
-    const { type: _t, ...session } = reply;
-    useMesh.setState((s) => ({
-      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
-    }));
-    return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
     return false;

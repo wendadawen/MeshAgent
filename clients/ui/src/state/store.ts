@@ -86,7 +86,7 @@ export interface MeshState {
   lastSeq: number;
 }
 
-export type Dialog = { kind: "roster"; sessionId: string } | { kind: "addHub"; scan?: boolean };
+export type Dialog = { kind: "addHub"; scan?: boolean };
 
 export const useMesh = create<MeshState>()(() => ({
   hubs: [],

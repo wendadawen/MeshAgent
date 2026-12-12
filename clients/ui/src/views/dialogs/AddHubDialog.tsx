@@ -1,0 +1,100 @@
+// 用配对码或扫码添加 Hub 的弹窗。
+
+import { useEffect, useState } from "react";
+import { Icon } from "../../components/Icon";
+import { QrScanner } from "../../components/QrScanner";
+import { Button, TextInput } from "../../components/controls";
+import { isPlainEnter } from "../../components/keys";
+import { Dialog } from "../../components/overlays";
+import { registerBackHandler } from "../../state/back";
+import { capabilities, requestCamera } from "../../state/connection";
+import { addHub } from "../../state/hubActions";
+import { closeDialog } from "../../state/ui";
+import styles from "./Dialogs.module.css";
+
+export function AddHubDialog(props: { initialScan?: boolean }) {
+  const canScan = capabilities().canScanQr;
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
+
+  useEffect(() => {
+    if (!scanning) return;
+    return registerBackHandler(() => {
+      setScanning(false);
+      return true;
+    });
+  }, [scanning]);
+
+  const connectWith = async (raw: string) => {
+    if (!raw.trim()) {
+      setError("请输入配对码");
+      return;
+    }
+    setError("");
+    setBusy(true);
+    const added = await addHub(raw);
+    setBusy(false);
+    if (added) closeDialog();
+  };
+
+  if (scanning) {
+    return (
+      <QrScanner
+        prepareCamera={requestCamera}
+        onClose={() => setScanning(false)}
+        onScanned={(scanned) => {
+          setScanning(false);
+          setCode(scanned);
+          void connectWith(scanned);
+        }}
+      />
+    );
+  }
+
+  return (
+    <Dialog
+      title="添加 Hub"
+      narrow
+      onClose={closeDialog}
+      footer={
+        <>
+          <Button onClick={closeDialog}>取消</Button>
+          <Button variant="primary" disabled={busy} onClick={() => void connectWith(code)}>
+            {busy ? "连接中…" : "连接"}
+          </Button>
+        </>
+      }
+    >
+      <div className={styles.label}>配对码</div>
+      <div className={styles.scanRow}>
+        <TextInput
+          grow
+          autoFocus={!canScan}
+          className={styles.full}
+          value={code}
+          placeholder="ma1-…（在该 Hub 的「Hub → Link」里生成）"
+          onChange={(e) => {
+            setCode(e.target.value);
+            if (error) setError("");
+          }}
+          onKeyDown={(e) => {
+            if (isPlainEnter(e)) void connectWith(code);
+          }}
+        />
+        {canScan ? (
+          <Button disabled={busy} onClick={() => setScanning(true)}>
+            <Icon name="scan" size={14} />
+            扫码
+          </Button>
+        ) : null}
+      </div>
+      {error ? (
+        <div className={styles.fieldErr} role="alert">
+          {error}
+        </div>
+      ) : null}
+    </Dialog>
+  );
+}
