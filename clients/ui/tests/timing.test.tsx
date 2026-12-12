@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Event, EventEnvelope, TurnUsage } from "../src/protocol";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
+import { addUsage } from "../src/state/timelineHelpers";
 import { calcTurnTiming, formatTpot, formatTtft } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
@@ -57,11 +58,7 @@ describe("turn timing", () => {
       env(3, 2100, { type: "text_delta", text: chunk }),
       env(4, 2600, { type: "text_delta", text: chunk }),
       env(5, 3100, { type: "text_delta", text: chunk }),
-      env(
-        6,
-        3200,
-        finish({ duration_ms: 2200, usage: usage(12_000, 40, { cost_usd_micros: 99 }) }),
-      ),
+      env(6, 3200, finish({ duration_ms: 2200, usage: usage(12_000, 40) })),
     ]);
 
     const s = calcTurnTiming(turn);
@@ -234,5 +231,58 @@ describe("turn timing", () => {
       />,
     );
     expect(container.textContent).toContain("TTFT 450ms");
+  });
+
+  it("累计 TurnUsage 时只汇总令牌、不拼接逐次推理明细", () => {
+    const first = usage(1000, 50, {
+      cache_read_tokens: 600,
+      inferences: [
+        {
+          model: "claude-sonnet",
+          input_tokens: 1000,
+          output_tokens: 50,
+          cache_read_tokens: 600,
+          cache_creation_tokens: 0,
+          stream_ms: 480,
+        },
+      ],
+    });
+    const second = usage(2000, 80, {
+      cache_read_tokens: 1200,
+      cache_creation_tokens: 100,
+      inferences: [
+        {
+          input_tokens: 2000,
+          output_tokens: 80,
+          cache_read_tokens: 1200,
+          cache_creation_tokens: 100,
+        },
+      ],
+    });
+
+    const summed = addUsage(first, second);
+    expect(summed).toEqual({
+      input_tokens: 3000,
+      output_tokens: 130,
+      total_tokens: 3130,
+      cache_read_tokens: 1800,
+      cache_creation_tokens: 100,
+    });
+    expect("inferences" in summed).toBe(false);
+
+    const timeline = foldEvents(
+      [
+        env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+        env(2, 1600, finish({ turn_id: "t1", duration_ms: 600, usage: first })),
+        env(3, 2000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
+        env(4, 2700, finish({ turn_id: "t2", duration_ms: 700, usage: second })),
+      ],
+      EMPTY_TIMELINE,
+    );
+    expect(timeline.totalUsage).toEqual(summed);
+    expect(timeline.totalUsage.inferences).toBeUndefined();
+    const turns = timeline.entries.filter((e): e is TurnEntry => e.kind === "turn");
+    expect(turns[0]?.usage?.inferences).toHaveLength(1);
+    expect(turns[1]?.usage?.inferences).toHaveLength(1);
   });
 });

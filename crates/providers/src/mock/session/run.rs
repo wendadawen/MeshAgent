@@ -212,8 +212,7 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
         total_tokens: text.chars().count() as u64 + TURN_OVERHEAD,
         cache_read_tokens: 0,
         cache_creation_tokens: 0,
-        cost_usd_micros: None,
-        cost_counter_usd_micros: None,
+        inferences: None,
     };
     if send(
         shared,

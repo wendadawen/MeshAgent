@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub use crate::model_prefs::{ModelPref, ModelPrefs};
+pub use crate::usage::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 
 fn default_true() -> bool {
     true
@@ -329,36 +330,6 @@ pub struct QuestionRequest {
     pub awaiting_parent: bool,
     #[ts(type = "number")]
     pub created_at: i64,
-}
-
-/// 单轮推理 token 用量统计（用于回答页脚、会话详情与本地用量汇总）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct TurnUsage {
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub input_tokens: u64,
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub output_tokens: u64,
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub total_tokens: u64,
-    /// 命中提示词缓存的输入 token 数（`input_tokens` 的子集，历史记录默认 0）。
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub cache_read_tokens: u64,
-    /// 新写入提示词缓存的输入 token 数（主要为 Claude 上报，`input_tokens` 的子集，默认 0）。
-    #[serde(default)]
-    #[ts(type = "number")]
-    pub cache_creation_tokens: u64,
-    /// 本轮真实费用（微美元，1_000_000 = $1.00；厂商未上报时为空）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number", optional)]
-    pub cost_usd_micros: Option<u64>,
-    // CLI 原生线程的累计估算费用。Hub 结算单轮费用时使用此计数器。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number", optional)]
-    pub cost_counter_usd_micros: Option<u64>,
 }
 
 /// 会话上下文曲线上的回落/重置类型。
