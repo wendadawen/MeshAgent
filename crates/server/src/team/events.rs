@@ -54,10 +54,10 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet, env:
         scope: HubScope::Settings | HubScope::Providers,
     } = env.event
     {
+        let ticket = coord.claim_delegation_refresh_ticket();
         let (c, n) = (Arc::clone(coord), Arc::clone(notified));
         tokio::spawn(async move {
-            let enabled = c.refresh_delegation().await;
-            c.sessions.mark_all_mcp_dirty().await;
+            let enabled = c.refresh_delegation_at(ticket).await;
             if !enabled {
                 escalate_matching_questions(&c, &n, |_| true).await;
             }
