@@ -1,0 +1,115 @@
+//! 按 Hub 与 Agent 隔离的模型偏好配置（仅含用户显式确认的模型参数）。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::ProviderKind;
+
+/// 单个 Agent 最近一次由用户显式确认的模型参数偏好（不含权限、工作目录、密钥或草稿）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ModelPref {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+    #[serde(default)]
+    pub thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_tier: Option<String>,
+}
+
+/// 单个 Hub 内按 Agent 隔离的模型偏好集合（仅记录用户显式确认项）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ModelPrefs {
+    /// 最近一次用户显式确认使用的 Agent。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_provider: Option<ProviderKind>,
+    /// 各 Agent 最近一次显式确认的模型参数。
+    #[serde(default)]
+    pub by_provider: BTreeMap<ProviderKind, ModelPref>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HubSettings;
+
+    #[test]
+    fn model_prefs_roundtrip_and_optional_omission() -> Result<(), serde_json::Error> {
+        let minimal = ModelPref {
+            model: "mock-fast".into(),
+            effort: None,
+            fast: true,
+            thinking: false,
+            context_tier: None,
+        };
+        let encoded = serde_json::to_string(&minimal)?;
+        assert!(!encoded.contains("effort"));
+        assert!(!encoded.contains("context_tier"));
+        assert_eq!(serde_json::from_str::<ModelPref>(&encoded)?, minimal);
+
+        let full = ModelPref {
+            model: "mock-pro".into(),
+            effort: Some("high".into()),
+            fast: false,
+            thinking: true,
+            context_tier: Some("1m".into()),
+        };
+        let prefs = ModelPrefs {
+            last_provider: Some(ProviderKind::Claude),
+            by_provider: BTreeMap::from([
+                (ProviderKind::Mock, minimal),
+                (ProviderKind::Claude, full),
+            ]),
+        };
+        let raw = serde_json::to_string(&prefs)?;
+        assert_eq!(serde_json::from_str::<ModelPrefs>(&raw)?, prefs);
+
+        let empty = ModelPrefs::default();
+        let empty_raw = serde_json::to_string(&empty)?;
+        assert!(!empty_raw.contains("last_provider"));
+        assert_eq!(serde_json::from_str::<ModelPrefs>("{}")?, empty);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_hub_settings_without_model_prefs_defaults_empty() -> Result<(), serde_json::Error> {
+        let legacy_json = r#"{
+            "name": "MacBook",
+            "idle_minutes": 15,
+            "enabled_models": {"claude": ["sonnet"]},
+            "delegated_models": {},
+            "relay_url": null,
+            "auto_compact": {}
+        }"#;
+        let settings: HubSettings = serde_json::from_str(legacy_json)?;
+        assert_eq!(settings.model_prefs, ModelPrefs::default());
+        assert_eq!(settings.model_prefs.last_provider, None);
+        assert!(settings.model_prefs.by_provider.is_empty());
+
+        let legacy_pref: ModelPref = serde_json::from_str(
+            r#"{"model":"sonnet","permission":"auto","dir":"/tmp","drafts":"x"}"#,
+        )?;
+        assert_eq!(
+            legacy_pref,
+            ModelPref {
+                model: "sonnet".into(),
+                effort: None,
+                fast: false,
+                thinking: false,
+                context_tier: None,
+            }
+        );
+        let serialized = serde_json::to_string(&legacy_pref)?;
+        for forbidden in ["permission", "dir", "drafts"] {
+            assert!(!serialized.contains(forbidden));
+        }
+        Ok(())
+    }
+}

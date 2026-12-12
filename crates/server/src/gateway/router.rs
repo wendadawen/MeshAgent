@@ -1,6 +1,7 @@
 //! 将 `Command` 分发到会话、目录、厂商、鉴权与存储。
 
 mod collab;
+mod model_prefs;
 
 use mesh_protocol::{
     Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkLevel, PermissionMode,
@@ -248,10 +249,11 @@ pub(crate) async fn dispatch(
                 .await
             {
                 Ok(session) => {
-                    let reply = Reply::Session(Box::new(session));
+                    let reply = Reply::Session(Box::new(session.clone()));
                     if let Some(key) = idem_key {
                         state.idempotency.put(key, reply.clone()).await;
                     }
+                    model_prefs::remember_session_model(state, &session).await;
                     ok(reply)
                 }
                 Err(error) => fail(error),
@@ -278,7 +280,10 @@ pub(crate) async fn dispatch(
             })
             .await
         {
-            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Ok(session) => {
+                model_prefs::remember_session_model(state, &session).await;
+                ok(Reply::Session(Box::new(session)))
+            }
             Err(error) => fail(error),
         },
         Command::GetSession {
@@ -388,7 +393,10 @@ pub(crate) async fn dispatch(
             .set_model(&session_id, &model, effort, fast, thinking, context_tier)
             .await
         {
-            Ok(session) => ok(Reply::Session(Box::new(session))),
+            Ok(session) => {
+                model_prefs::remember_session_model(state, &session).await;
+                ok(Reply::Session(Box::new(session)))
+            }
             Err(error) => fail(error),
         },
         Command::SetSessionPermission {

@@ -68,6 +68,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     delegated_models: {},
     relay_url: null,
     auto_compact: {},
+    model_prefs: { by_provider: {} },
   };
   const entry = (): HubEntry => ({
     hubId: MOCK_HUB_ID,
@@ -119,6 +120,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
           relay_url:
             command.relay_url !== null ? command.relay_url.trim() || null : settings.relay_url,
           auto_compact: command.auto_compact ?? settings.auto_compact,
+          model_prefs: settings.model_prefs,
         };
         return { type: "hub_settings", ...settings };
       case "probe_provider_quotas":

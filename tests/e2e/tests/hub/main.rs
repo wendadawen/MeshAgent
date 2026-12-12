@@ -6,6 +6,7 @@ mod common;
 const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::MockOnly;
 
 mod collab;
+mod model_prefs;
 mod phase1_lifecycle;
 mod phase1_recovery;
 mod phase2_network;

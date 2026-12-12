@@ -9,6 +9,7 @@ pub mod command;
 pub mod error;
 pub mod event;
 pub mod model;
+mod model_prefs;
 pub mod pairing;
 pub mod wire;
 pub mod workspace;
@@ -21,10 +22,10 @@ pub use event::{Event, EventEnvelope, HubScope, TurnKind};
 pub use model::{
     ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
     DEFAULT_SILENT_WAKE_MINUTES, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings,
-    ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PermissionMode, ProviderInfo, ProviderKind,
-    ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
-    QuotaSource, RosterRow, ServerInfo, Session, SessionProcessInfo, SessionRoster, SessionStats,
-    SessionStatus, TurnUsage,
+    ImageAttachment, LinkInfo, LinkLevel, ModelInfo, ModelPref, ModelPrefs, PermissionMode,
+    ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest,
+    QueuedMessage, QuotaBucket, QuotaSource, RosterRow, ServerInfo, Session, SessionProcessInfo,
+    SessionRoster, SessionStats, SessionStatus, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -46,12 +47,12 @@ mod ts_export {
         ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
         Event, EventEnvelope, ExternalMcpServer, FileContent, FileEntry, FileSearchMatch,
         GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile, HubScope,
-        HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, PairingPayload,
-        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
-        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RosterRow, RpcResult,
-        ServerFrame, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionRoster,
-        SessionStats, SessionStatus, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent,
-        WebCdpNavAction,
+        HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, ModelPref, ModelPrefs,
+        PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem,
+        QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RosterRow,
+        RpcResult, ServerFrame, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
+        SessionRoster, SessionStats, SessionStatus, TurnKind, TurnUsage, WebBrowserInfo,
+        WebCdpInputEvent, WebCdpNavAction,
     };
 
     #[test]
@@ -65,6 +66,8 @@ mod ts_export {
             PermissionMode::export_all_to(&out_dir),
             SessionStatus::export_all_to(&out_dir),
             ModelInfo::export_all_to(&out_dir),
+            ModelPref::export_all_to(&out_dir),
+            ModelPrefs::export_all_to(&out_dir),
             AutoCompactSpec::export_all_to(&out_dir),
             ProviderInfo::export_all_to(&out_dir),
             Session::export_all_to(&out_dir),
