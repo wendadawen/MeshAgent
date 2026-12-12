@@ -11,6 +11,7 @@ import type {
   WorkspaceEditor,
 } from "../bridge/interface";
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
+import { alertBatch } from "./alertBatch";
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
@@ -18,7 +19,7 @@ import { fail, reportError } from "./errors";
 import * as localHub from "./localHub";
 import { EMPTY_MODEL_PREFS, normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
-import { announceAlerts } from "./notify";
+import { announceAlerts, bindNotifyPrefs } from "./notify";
 import { usePrefs } from "./prefs";
 import { ingest, loadingBuffers, restoreSessionList, toast, useMesh } from "./store";
 import { initUpdater, onUpdateEvent } from "./updater";
@@ -150,8 +151,10 @@ const connectFromNotification = (hubId: string) => connectHub(hubId, { fromNotif
 export function startConnection(b: ClientBridge): () => void {
   bridge = b;
   const gen = (generation += 1);
+  advanceHubEpoch();
   hubGen.clear();
   notifyNav.resetNotificationTarget();
+  alertBatch.reset();
   const pending: EventEnvelope[] = [];
   let timer = 0;
   clearPendingBatch = () => {
@@ -186,7 +189,7 @@ export function startConnection(b: ClientBridge): () => void {
             finishedProviders.add(env.event.provider);
           }
         }
-        announceAlerts(bridge, ingest(batch));
+        announceAlerts(bridge, alertBatch.processBatch(event.hubId, batch, ingest(batch)));
         const activeId = useMesh.getState().activeId;
         if (activeId && useMesh.getState().collabDirty[activeId]) {
           void refreshCollabIfDirty(activeId, epoch);
@@ -209,14 +212,7 @@ export function startConnection(b: ClientBridge): () => void {
       (connection.state === "disconnected" && connection.reason === null);
     if (shouldWake) void b.connect(hubId).catch(() => undefined);
   });
-  const pushNotifyPrefs = () => {
-    const { done, failed, approval } = usePrefs.getState().notify;
-    void b.syncNotifyPrefs({ done, failed, approval }).catch(() => undefined);
-  };
-  pushNotifyPrefs();
-  const offPrefs = usePrefs.subscribe((state, prev) => {
-    if (state.notify !== prev.notify) pushNotifyPrefs();
-  });
+  const offPrefs = bindNotifyPrefs(b);
   useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB, hubDrafts: {} });
   void bootstrap(b, gen);
   void initUpdater(b);
@@ -225,11 +221,12 @@ export function startConnection(b: ClientBridge): () => void {
     offBack();
     offResume();
     off();
-    clearPendingBatch();
-    clearPendingBatch = () => undefined;
     if (gen === generation) {
       generation += 1;
+      advanceHubEpoch();
+      clearPendingBatch = () => undefined;
       notifyNav.resetNotificationTarget();
+      alertBatch.reset();
     }
   };
 }
@@ -257,6 +254,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
 /** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，切离主机时保留按 Hub 隔离的内存草稿）。 */
 function clearHubState(prevHubId: string | null, nextHubId: string | null, dropHubId?: string) {
   loadingBuffers.clear();
+  if (prevHubId) alertBatch.leaveHub(prevHubId);
   useMesh.setState((s) => ({
     ...EMPTY_LIVE_STATE,
     idleMinutes: null,
@@ -316,7 +314,8 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
     throw err;
   }
   if (!isHubEpoch(epoch)) return;
-  onConnection(await b.getHubState(hubId));
+  const state = await b.getHubState(hubId);
+  if (isHubEpoch(epoch)) onConnection(state);
 }
 
 /** 更新单个 Hub 在本 Link 保存的网络偏好，并刷新内存中的 Hub 列表。 */
@@ -375,6 +374,7 @@ export async function pairHub(code: string): Promise<HubEntry> {
 export async function removeHub(hubId: string) {
   const b = requireBridge();
   notifyNav.clearNotificationTarget(hubId);
+  alertBatch.clearHub(hubId);
   hubGen.set(hubId, currentHubGen(hubId) + 1);
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
@@ -408,6 +408,7 @@ function onConnection(next: HubConnectionState) {
     return;
   }
   const lastSeq = useMesh.getState().lastSeq;
+  alertBatch.onConnected(useMesh.getState().hubId, next.latestSeq, prev !== "connected");
   // Hub 重建库导致服务端序号倒退时，清空旧时间线与瞬态并重置游标，防止新事件被旧 seq 拦截。
   if (lastSeq > 0 && next.latestSeq < lastSeq) {
     clearPendingBatch();
@@ -430,6 +431,7 @@ function onConnection(next: HubConnectionState) {
 /** 桥接广播溢出导致漏帧时，清空本地过期时间线并触发活跃会话重拉，杜绝界面永久冻结。 */
 function onStreamLagged() {
   if (!useMesh.getState().hubId) return;
+  announceAlerts(bridge, alertBatch.flushCatchup(useMesh.getState().hubId));
   clearPendingBatch();
   loadingBuffers.clear();
   useMesh.setState(EMPTY_LIVE_STATE);

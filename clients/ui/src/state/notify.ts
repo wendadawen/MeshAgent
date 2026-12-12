@@ -1,4 +1,4 @@
-// 前端系统通知与提示音分发：仅负责把状态层产出的 Alert 按偏好投递（不再叠加重复的应用内 Toast）。
+// 前端系统通知与提示音分发：仅负责把状态层产出的 Alert 按偏好投递与同步通知开关。
 
 import type { ClientBridge } from "../bridge/interface";
 import { errorText, fail, reportError } from "./errors";
@@ -14,8 +14,21 @@ const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
 /** 复用单个 AudioContext 实例，避免自动播放受限时反复创建泄露原生音频线程。 */
 let sharedAudioCtx: AudioContext | null = null;
 
+/** 同步本 Link 通知开关到原生宿主并监听后续变更，返回取消订阅函数。 */
+export function bindNotifyPrefs(bridge: ClientBridge): () => void {
+  const push = () => {
+    const { done, failed, approval } = usePrefs.getState().notify;
+    void bridge.syncNotifyPrefs({ done, failed, approval }).catch(() => undefined);
+  };
+  push();
+  return usePrefs.subscribe((state, prev) => {
+    if (state.notify !== prev.notify) push();
+  });
+}
+
 /** 按本 Link 的通知开关决定是否弹系统原生通知与提示音（单通道提醒，避免与应用内 Toast 重复打扰）。 */
 export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
+  if (alerts.length === 0) return;
   // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留提示音避免重复弹出。
   const native =
     bridge?.capabilities.canNativeNotify && !bridge.capabilities.nativeBackgroundNotify

@@ -1,0 +1,293 @@
+// 实时事件批次的通知收敛与重连补齐窗口：按 Hub、会话与真实请求/轮次 ID 建索引去重、
+// 抵消已解决事项，在补齐期间抑制历史完成提醒，同时保留仍需真人决定的未解决审批/提问。
+
+import type { EventEnvelope } from "../protocol";
+import type { Alert } from "./types";
+
+const MAX_DEDUP_KEYS = 512;
+
+interface PendingDecision {
+  sid: string;
+  deferred: boolean;
+  alert: Alert;
+}
+
+interface HubAlertState {
+  lastSeenSeq: number;
+  /** 补齐截止序号；为 null 时表示已进入实时模式。 */
+  catchupUntil: number | null;
+  /** 补齐窗口内仍未解决的真人决策（按 `sessionId\0requestId` 归并，有界 FIFO）。 */
+  catchupPending: Map<string, PendingDecision>;
+  /** 已知异步提问键，用于 `request_escalated` 继承 deferred 属性。 */
+  deferredRequests: Set<string>;
+  /** 已处理/提醒过的轮次键 `sessionId\0turnId`（有界 FIFO）。 */
+  handledTurns: Set<string>;
+  /** 已提醒过的审批/提问键 `sessionId\0requestId`（有界 FIFO）。 */
+  notifiedRequests: Set<string>;
+  /** 已解决的审批/提问键 `sessionId\0requestId`（有界 FIFO）。 */
+  resolvedRequests: Set<string>;
+}
+
+export interface AlertBatcher {
+  onConnected(hubId: string | null, latestSeq: number, enteredConnected: boolean): void;
+  processBatch(hubId: string | null, batch: EventEnvelope[], rawAlerts: Alert[]): Alert[];
+  flushCatchup(hubId: string | null): Alert[];
+  leaveHub(hubId: string | null): void;
+  clearHub(hubId: string | null): void;
+  reset(): void;
+}
+
+const emptyHubState = (): HubAlertState => ({
+  lastSeenSeq: 0,
+  catchupUntil: null,
+  catchupPending: new Map(),
+  deferredRequests: new Set(),
+  handledTurns: new Set(),
+  notifiedRequests: new Set(),
+  resolvedRequests: new Set(),
+});
+
+const cleanId = (value: string | null | undefined): string | undefined => {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+};
+
+const makeKey = (sid: string, id: string) => `${sid}\0${id}`;
+const alertKey = (sid: string, kind: Alert["kind"], id: string) => `${sid}\0${kind}\0${id}`;
+
+/** 按真实 `(sessionId, kind, requestId/turnId)` 一次建索引，避免按位置猜测被前项无匹配卡住。 */
+function indexAlerts(hubId: string, rawAlerts: Alert[]): Map<string, Alert> {
+  const index = new Map<string, Alert>();
+  for (const alert of rawAlerts) {
+    const target = alert.target;
+    if (!target || cleanId(target.hubId) !== hubId) continue;
+    const sid = cleanId(target.sessionId);
+    if (!sid) continue;
+    const id =
+      target.kind === "done" || target.kind === "failed"
+        ? (cleanId(target.turnId) ?? "")
+        : (cleanId(target.requestId) ?? "");
+    const key = alertKey(sid, target.kind, id);
+    if (!index.has(key)) index.set(key, alert);
+  }
+  return index;
+}
+
+/** 有界 FIFO 集合写入：已存在返回 false，新写入返回 true 并在超限时淘汰最旧键。 */
+function addBounded(set: Set<string>, key: string, limit: number): boolean {
+  if (set.has(key)) return false;
+  set.add(key);
+  if (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  return true;
+}
+
+/** 有界 FIFO 映射写入：同键不覆写，超限时淘汰最旧项。 */
+function setBounded<V>(map: Map<string, V>, key: string, value: V, limit: number): void {
+  if (map.has(key)) return;
+  map.set(key, value);
+  if (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function dropSessionPending(
+  pending: Map<string, PendingDecision>,
+  sid: string,
+  keepDeferred: boolean,
+) {
+  for (const [key, item] of pending) {
+    if (item.sid === sid && !(keepDeferred && item.deferred)) pending.delete(key);
+  }
+}
+
+function dropSessionDeferred(deferred: Set<string>, sid: string) {
+  const prefix = `${sid}\0`;
+  for (const key of deferred) {
+    if (key.startsWith(prefix)) deferred.delete(key);
+  }
+}
+
+function flushPendingMap(
+  state: HubAlertState,
+  pending: Map<string, PendingDecision>,
+  out: Alert[],
+  limit: number,
+) {
+  for (const [key, item] of pending) {
+    if (state.resolvedRequests.has(key) || state.notifiedRequests.has(key)) continue;
+    addBounded(state.notifiedRequests, key, limit);
+    out.push(item.alert);
+  }
+  pending.clear();
+}
+
+/** 补齐窗口在批次内结束时把未决项并入本批 livePending，让同批后续解决/结束事件仍能抵消。 */
+function promoteCatchup(
+  state: HubAlertState,
+  livePending: Map<string, PendingDecision>,
+  limit: number,
+) {
+  state.catchupUntil = null;
+  for (const [key, item] of state.catchupPending) {
+    if (state.resolvedRequests.has(key) || state.notifiedRequests.has(key)) continue;
+    setBounded(livePending, key, item, limit);
+  }
+  state.catchupPending.clear();
+}
+
+export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
+  const limit = Math.max(1, maxKeys);
+  const hubs = new Map<string, HubAlertState>();
+  const ensureHub = (hubId: string): HubAlertState => {
+    const existing = hubs.get(hubId);
+    if (existing) return existing;
+    const created = emptyHubState();
+    hubs.set(hubId, created);
+    return created;
+  };
+
+  return {
+    onConnected(hubId, latestSeq, enteredConnected) {
+      const cleanHub = cleanId(hubId);
+      if (!cleanHub) return;
+      let state = ensureHub(cleanHub);
+      if (state.lastSeenSeq > 0 && latestSeq < state.lastSeenSeq) {
+        state = emptyHubState();
+        hubs.set(cleanHub, state);
+      }
+      if (!enteredConnected) return;
+      if (latestSeq > 0 && state.lastSeenSeq < latestSeq) state.catchupUntil = latestSeq;
+      else if (state.catchupPending.size === 0) state.catchupUntil = null;
+    },
+
+    processBatch(hubId, batch, rawAlerts) {
+      const cleanHub = cleanId(hubId);
+      if (!cleanHub || batch.length === 0) return [];
+      const state = ensureHub(cleanHub);
+      const alertIndex = indexAlerts(cleanHub, rawAlerts);
+      const out: Alert[] = [];
+      const livePending = new Map<string, PendingDecision>();
+
+      for (const env of batch) {
+        if (env.seq > 0 && env.seq <= state.lastSeenSeq) continue;
+        if (state.catchupUntil !== null && env.seq > state.catchupUntil) {
+          promoteCatchup(state, livePending, limit);
+        }
+
+        const inCatchup =
+          state.catchupUntil !== null && env.seq > 0 && env.seq <= state.catchupUntil;
+        if (env.seq > 0) state.lastSeenSeq = env.seq;
+
+        const sid = cleanId(env.session_id);
+        const ev = env.event;
+        if (sid) {
+          const markResolved = (id: string | undefined) => {
+            if (!id) return;
+            const key = makeKey(sid, id);
+            addBounded(state.resolvedRequests, key, limit);
+            state.catchupPending.delete(key);
+            livePending.delete(key);
+            state.deferredRequests.delete(key);
+          };
+          const recordDecision = (
+            kind: "approval" | "question",
+            id: string | undefined,
+            deferred: boolean,
+          ) => {
+            const alert = alertIndex.get(alertKey(sid, kind, id ?? ""));
+            if (!alert) return;
+            if (!id) {
+              if (!inCatchup) out.push(alert);
+              return;
+            }
+            const key = makeKey(sid, id);
+            if (state.resolvedRequests.has(key) || state.notifiedRequests.has(key)) return;
+            setBounded(
+              inCatchup ? state.catchupPending : livePending,
+              key,
+              { sid, deferred, alert },
+              limit,
+            );
+          };
+
+          if (ev.type === "approval_resolved") {
+            markResolved(cleanId(ev.approval_id));
+          } else if (ev.type === "question_resolved") {
+            markResolved(cleanId(ev.question_id));
+          } else if (ev.type === "session_cleared") {
+            dropSessionPending(state.catchupPending, sid, false);
+            dropSessionPending(livePending, sid, false);
+            dropSessionDeferred(state.deferredRequests, sid);
+          } else if (ev.type === "question_requested") {
+            const id = cleanId(ev.request.id);
+            if (id && ev.request.deferred)
+              addBounded(state.deferredRequests, makeKey(sid, id), limit);
+            if (!ev.request.awaiting_parent) recordDecision("question", id, ev.request.deferred);
+          } else if (ev.type === "approval_requested") {
+            recordDecision("approval", cleanId(ev.request.id), false);
+          } else if (ev.type === "request_escalated") {
+            const id = cleanId(ev.request_id);
+            const deferred = Boolean(id && state.deferredRequests.has(makeKey(sid, id)));
+            recordDecision(ev.is_question ? "question" : "approval", id, deferred);
+          } else if (ev.type === "turn_finished") {
+            const turnId = cleanId(ev.turn_id);
+            const freshTurn =
+              !turnId || addBounded(state.handledTurns, makeKey(sid, turnId), limit);
+            if (freshTurn) {
+              const keepDeferred = ev.ok && !ev.interrupted;
+              dropSessionPending(state.catchupPending, sid, keepDeferred);
+              dropSessionPending(livePending, sid, keepDeferred);
+              if (!keepDeferred) dropSessionDeferred(state.deferredRequests, sid);
+              if (!inCatchup && !ev.interrupted) {
+                const alert = alertIndex.get(
+                  alertKey(sid, ev.ok ? "done" : "failed", turnId ?? ""),
+                );
+                if (alert) out.push(alert);
+              }
+            }
+          }
+        }
+
+        if (state.catchupUntil !== null && env.seq >= state.catchupUntil) {
+          promoteCatchup(state, livePending, limit);
+        }
+      }
+
+      flushPendingMap(state, livePending, out, limit);
+      return out;
+    },
+
+    flushCatchup(hubId) {
+      const cleanHub = cleanId(hubId);
+      const state = cleanHub ? hubs.get(cleanHub) : undefined;
+      if (!state || state.catchupUntil === null) return [];
+      state.catchupUntil = null;
+      const out: Alert[] = [];
+      flushPendingMap(state, state.catchupPending, out, limit);
+      return out;
+    },
+
+    leaveHub(hubId) {
+      const cleanHub = cleanId(hubId);
+      const state = cleanHub ? hubs.get(cleanHub) : undefined;
+      if (!state) return;
+      state.catchupUntil = null;
+      state.catchupPending.clear();
+    },
+
+    clearHub(hubId) {
+      const cleanHub = cleanId(hubId);
+      if (cleanHub) hubs.delete(cleanHub);
+    },
+
+    reset() {
+      hubs.clear();
+    },
+  };
+}
+
+export const alertBatch = createAlertBatcher();
