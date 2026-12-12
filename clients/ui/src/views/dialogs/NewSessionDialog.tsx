@@ -35,12 +35,15 @@ export function NewSessionDialog(props: {
 }) {
   const hubId = useMesh((s) => s.hubId);
   const providers = useMesh((s) => s.providers);
-  const recentDir = useMesh(
-    (s) =>
-      s.sessions.find((x) => x.id === s.activeId)?.cwd ??
-      s.sessions.find((x) => x.cwd && !x.archived)?.cwd ??
-      null,
-  );
+  const recentDir = useMesh((s) => {
+    const active = s.sessions.find((x) => x.id === s.activeId);
+    const projectId = active?.parent_id ?? active?.id;
+    return (
+      s.sessions.find((x) => x.id === projectId && !x.archived)?.cwd ??
+      s.sessions.find((x) => x.cwd && !x.parent_id && !x.archived)?.cwd ??
+      null
+    );
+  });
   const hubLast = usePrefs((s) => (hubId ? s.lastByHub[hubId] : undefined));
   const fallbackLast = usePrefs((s) => s.last);
   const last = useMemo(() => resolveLastChoice(hubLast, fallbackLast), [hubLast, fallbackLast]);
@@ -99,7 +102,7 @@ export function NewSessionDialog(props: {
       : null;
 
   const create = async () => {
-    if (!model) return;
+    if (!model || (!noDir && !dir)) return;
     setBusy(true);
     const ok = await createSession({
       provider,
@@ -249,10 +252,13 @@ export function NewSessionDialog(props: {
               ["none", "不选"],
             ] as const
           }
-          onChange={(v) => setNoDir(v === "none")}
+          onChange={(v) => {
+            if (v === "none") setDir(null);
+            setNoDir(v === "none");
+          }}
         />
       </div>
-      {noDir ? null : <DirPicker initial={initialDir} onChange={setDir} />}
+      {noDir ? null : <DirPicker initial={initialDir} selected={dir} onChange={setDir} />}
 
       <div className={styles.label}>
         权限

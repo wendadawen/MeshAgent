@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
 
-use crate::gateway::AppState;
+use crate::gateway::{AppState, auth_policy};
 use crate::workspace::{external_files, proc_tree};
 
 #[path = "workspace_files.rs"]
@@ -82,6 +82,32 @@ pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str
 /// 分发全部工作区指令。
 pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command) -> RpcResult {
     match command {
+        Command::ListDirs { path } => {
+            let listing = match state.fs.list_dirs(path.as_deref()).await {
+                Ok(listing) => listing,
+                Err(error) => return fail(error),
+            };
+            let allowed = if is_admin {
+                Ok(())
+            } else {
+                auth_policy::authorize_write_project(state, Path::new(&listing.current))
+            };
+            let selection_error = match allowed {
+                Err(error) => Some(error.detail),
+                Ok(()) => state
+                    .sessions
+                    .validate_project_dir(&listing.current)
+                    .await
+                    .err()
+                    .map(|error| ErrorPayload::from(error).detail),
+            };
+            ok(Reply::Dirs {
+                current: listing.current,
+                parent: listing.parent,
+                entries: listing.entries,
+                selection_error,
+            })
+        }
         Command::WorkspaceListFiles { session_id, path } => {
             let root = match session_root_dir(state, &session_id, false).await {
                 Ok(dir) => dir,

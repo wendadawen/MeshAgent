@@ -76,6 +76,32 @@ async fn authorized_files_download_original_bytes_and_sharing_is_revocable() -> 
 
     let project = tmp.path().join("project");
     std::fs::create_dir(&project).map_err(|err| err.to_string())?;
+    // 包含 Hub 数据目录的上级目录可供浏览，不能用来创建会话；正常子目录可选。
+    for (pool, hub) in [(&admin, "admin"), (&writer, "writer")] {
+        for (dir, allowed) in [(tmp.path(), false), (project.as_path(), true)] {
+            let cmd = Command::ListDirs {
+                path: Some(dir.display().to_string()),
+            };
+            let Reply::Dirs {
+                selection_error, ..
+            } = rpc(pool, hub, cmd).await?
+            else {
+                return Err("未返回目录选择状态".into());
+            };
+            assert_eq!(selection_error.is_none(), allowed);
+        }
+        assert!(create_session(pool, hub, tmp.path()).await.is_err());
+    }
+    let Reply::Dirs {
+        selection_error, ..
+    } = rpc(&writer, "writer", Command::ListDirs { path: None }).await?
+    else {
+        return Err("未返回主目录选择状态".into());
+    };
+    assert!(
+        selection_error.is_some(),
+        "普通 Link 不能选中包含敏感目录的主目录"
+    );
     let sid = create_session(&admin, "admin", &project).await?;
     let other_sid = create_session(&admin, "admin", &project).await?;
     let archive_dir = tmp.path().join("hub").join("sessions").join(&sid);

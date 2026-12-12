@@ -31,6 +31,28 @@ pub struct CreateParams {
 }
 
 impl SessionManager {
+    /// 浏览目录不等于能用它启动 Agent。预选和实际创建都按真实路径校验。
+    pub(crate) async fn validate_project_dir(&self, dir: &str) -> Result<(), SessionError> {
+        let path = tokio::fs::canonicalize(dir)
+            .await
+            .map_err(|_| SessionError::PathNotFound(dir.into()))?;
+        if !tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return Err(SessionError::PathNotFound(dir.into()));
+        }
+        let data = tokio::fs::canonicalize(&self.engine.data_dir)
+            .await
+            .unwrap_or_else(|_| self.engine.data_dir.components().collect());
+        if path.starts_with(&data) || data.starts_with(&path) {
+            return Err(SessionError::InvalidInput(
+                "工作目录不能指向或包含 MeshAgent 内部数据目录".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn insert_session(
         &self,
         params: CreateParams,
@@ -42,17 +64,7 @@ impl SessionManager {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let Some(ref dir) = cwd {
-            if !tokio::fs::metadata(dir)
-                .await
-                .is_ok_and(|meta| meta.is_dir())
-            {
-                return Err(SessionError::PathNotFound(dir.clone()));
-            }
-            if is_inside_data_dir(std::path::Path::new(dir), &self.engine.data_dir).await {
-                return Err(SessionError::InvalidInput(
-                    "工作目录不能指向或包含 MeshAgent 内部数据目录".into(),
-                ));
-            }
+            self.validate_project_dir(dir).await?;
         }
         let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
             &self.engine.providers,
@@ -578,15 +590,4 @@ pub(super) fn normalize_model_params(
         None => cleaned_tier,
     };
     (norm_effort, norm_fast, norm_thinking, norm_tier)
-}
-
-/// 禁止任意会话将工作目录指向或包含 MeshAgent 内部数据目录（防止直接读取库与密钥文件）。
-async fn is_inside_data_dir(cwd: &std::path::Path, data_dir: &std::path::Path) -> bool {
-    let norm_cwd = tokio::fs::canonicalize(cwd)
-        .await
-        .unwrap_or_else(|_| cwd.components().collect());
-    let norm_data = tokio::fs::canonicalize(data_dir)
-        .await
-        .unwrap_or_else(|_| data_dir.components().collect());
-    norm_cwd.starts_with(&norm_data) || norm_data.starts_with(&norm_cwd)
 }

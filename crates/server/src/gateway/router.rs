@@ -175,14 +175,6 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
-        Command::ListDirs { path } => match state.fs.list_dirs(path.as_deref()).await {
-            Ok(listing) => ok(Reply::Dirs {
-                current: listing.current,
-                parent: listing.parent,
-                entries: listing.entries,
-            }),
-            Err(error) => fail(error),
-        },
         Command::ListSessions {
             include_archived,
             query,

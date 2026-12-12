@@ -15,6 +15,8 @@ import { findMatchingEntryKeys } from "../src/views/chat/ChatSearchBar";
 import { QuotaPopover } from "../src/views/chat/QuotaPopover";
 import { resolveImageMime } from "../src/views/composer/ComposerParts";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
+import { NewSessionDialog } from "../src/views/dialogs/NewSessionDialog";
+import * as hub from "../src/state/hubActions";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { HubServicePage } from "../src/views/settings/HubPages";
 import { FilesTab } from "../src/views/workspace/FilesTab";
@@ -37,6 +39,7 @@ describe("搜索与筛选能力", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     stopBoot?.();
     stopBoot = null;
   });
@@ -116,10 +119,11 @@ describe("搜索与筛选能力", () => {
   it("DirPicker 支持目录关键词筛选与绝对路径直跳", async () => {
     const onSelect = vi.fn();
     const { findByPlaceholderText, findByText, queryByText } = render(
-      <DirPicker value="" onSelect={onSelect} />,
+      <DirPicker initial={null} selected={null} onChange={onSelect} />,
     );
     const input = await findByPlaceholderText("筛选子目录，或粘贴路径回车跳转…");
     await findByText("Documents");
+    expect(onSelect).toHaveBeenLastCalledWith(null);
     fireEvent.change(input, { target: { value: "doc" } });
     expect(await findByText("Documents")).toBeTruthy();
     expect(queryByText("code")).toBeNull();
@@ -128,7 +132,37 @@ describe("搜索与筛选能力", () => {
     fireEvent.click(await findByText("跳转"));
     await waitFor(() => {
       expect((input as HTMLInputElement).value).toBe("");
+      expect(onSelect).toHaveBeenLastCalledWith("/Users/me/Documents");
     });
+  });
+
+  it("历史目录失效只退回浏览；不能选中受保护目录，也不能在跳转时沿用旧选择", async () => {
+    const listing = vi.spyOn(hub, "listDirs").mockRejectedValueOnce(new Error("目录已删除"));
+    const view = render(<NewSessionDialog dir="/gone" noDir={false} />);
+    const create = view.getByRole("button", { name: "创建" }) as HTMLButtonElement;
+    await view.findByText("Documents");
+    expect(listing).toHaveBeenCalledWith(null);
+    expect(create.disabled).toBe(true);
+    fireEvent.click(view.getByText("Documents"));
+    await waitFor(() => expect(create.disabled).toBe(false));
+    fireEvent.click(view.getByTitle("上级"));
+    expect(create.disabled).toBe(true);
+    await view.findByText("此目录只能浏览，请选择其他目录");
+    expect(create.disabled).toBe(true);
+    fireEvent.click(view.getByRole("radio", { name: "不选" }));
+    expect(create.disabled).toBe(false);
+  });
+
+  it("新建会话不继承当前子会话的隔离工作目录", async () => {
+    const current = useMesh.getState().sessions[0]!;
+    const child = { ...current, id: "child", parent_id: current.id, cwd: "/private/worktree" };
+    const parent = { ...current, parent_id: null, archived: false, cwd: "/Users/me/Documents" };
+    useMesh.setState({ sessions: [child, parent], activeId: child.id });
+    const listing = vi.spyOn(hub, "listDirs");
+    const view = render(<NewSessionDialog dir={null} noDir={false} />);
+    await waitFor(() => expect(listing).toHaveBeenCalledWith(parent.cwd));
+    expect(listing).not.toHaveBeenCalledWith(child.cwd);
+    await waitFor(() => expect((view.getByText("创建") as HTMLButtonElement).disabled).toBe(false));
   });
 
   it("ChatSearchBar 的匹配函数支持消息、回复与工具内容多关键词匹配", () => {
