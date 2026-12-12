@@ -12,7 +12,7 @@ pub mod pairing;
 pub mod wire;
 pub mod workspace;
 
-pub use agent::AgentProfile;
+pub use agent::{AgentProfile, NativeAgentProgress, NativeAgentStatus};
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, TurnKind};

@@ -178,6 +178,12 @@ async fn handle_event(
             apply_external_id(engine, live, external_id).await
         }
         DriverEvent::SessionReset { reason } => on_session_reset(engine, live, reason).await,
+        DriverEvent::NativeAgentsUpdated { agents } => {
+            if live.inner.lock().await.turn_id.is_some() {
+                relay(engine, live, Event::NativeAgentsUpdated { agents }).await?;
+            }
+            Ok(())
+        }
         DriverEvent::TextDelta { text } => relay(engine, live, Event::TextDelta { text }).await,
         DriverEvent::ThinkingDelta { text } => {
             relay(engine, live, Event::ThinkingDelta { text }).await
