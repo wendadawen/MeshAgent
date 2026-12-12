@@ -74,7 +74,7 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
 
   for (const { sessionId, event } of seedEvents()) push(sessionId, event);
   const collab = createMockCollab(
-    { sessions, history, find, push, patch, stop },
+    { sessions, history, push, patch, stop },
     resolveMockScenario(options?.scenario),
   );
 
