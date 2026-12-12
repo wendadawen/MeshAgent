@@ -8,14 +8,7 @@ use crate::team::{HISTORY_TOOL, schema};
 async fn history_only_token_cannot_be_turned_into_a_team_token()
 -> Result<(), Box<dyn std::error::Error>> {
     let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
-    let session = create_parent(
-        &sessions,
-        &work_dir,
-        "无授权主会话",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let session = create_parent(&sessions, &work_dir, "无授权主会话", PermissionMode::Auto).await?;
 
     let bridge = coord.mcp_for_session(&session).pop().ok_or("缺少桥接")?;
     assert_eq!(bridge.name, "mesh_history");

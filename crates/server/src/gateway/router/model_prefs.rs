@@ -115,7 +115,6 @@ mod tests {
                 cwd: None,
                 title: Some("主会话".into()),
                 permission: Some(PermissionMode::Auto),
-                roster: None,
             })
             .await
             .map_err(|err| err.to_string())?;

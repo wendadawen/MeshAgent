@@ -12,7 +12,7 @@ use crate::model::{
     ApprovalDecision, ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings,
     ImageAttachment, LinkInfo, LinkLevel, PermissionMode, ProviderInfo, ProviderKind,
     ProviderQuota, QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo,
-    SessionRoster, SessionStats,
+    SessionStats,
 };
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
@@ -116,10 +116,6 @@ pub enum Command {
         cwd: Option<String>,
         title: Option<String>,
         permission: Option<PermissionMode>,
-        /// 可选的初始子会话编组配置。
-        #[serde(default)]
-        #[ts(optional)]
-        roster: Option<SessionRoster>,
         #[serde(default)]
         #[ts(optional)]
         idempotency_key: Option<String>,
@@ -223,11 +219,6 @@ pub enum Command {
     SetSessionPermission {
         session_id: String,
         permission: PermissionMode,
-    },
-    /// 更新顶层会话的子会话编组配置。
-    SetSessionRoster {
-        session_id: String,
-        roster: SessionRoster,
     },
     /// 列出 Hub 通用外部 MCP 配置。
     ListExternalMcps,
@@ -562,8 +553,9 @@ mod tests {
             "terminal_close",
             "terminal_snapshot",
             "workspace_set_file_shared",
+            "set_session_roster",
         ] {
-            let frame = json!({"type":action,"session_id":"test","terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA==","path":"/tmp/example.txt","shared":true});
+            let frame = json!({"type":action,"session_id":"test","terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA==","path":"/tmp/example.txt","shared":true,"roster":{"rows":[],"silent_wake_minutes":5}});
             assert!(
                 serde_json::from_value::<Command>(frame).is_err(),
                 "仍能调用 {action}"

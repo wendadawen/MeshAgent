@@ -66,7 +66,6 @@ impl Chat {
                     cwd: None,
                     title: Some("临时隔离测试".into()),
                     permission: Some(permission),
-                    roster: None,
                     idempotency_key: None,
                 },
             )

@@ -492,7 +492,6 @@ async fn switch_archived_source_turns_and_event_paging_hold_boundaries() -> Resu
         .create_child_session(CreateChildParams {
             id: "child-1".into(),
             parent_id: me.clone(),
-            roster_row_id: "r1".into(),
             title: "子".into(),
             provider: ProviderKind::Mock,
             model: "fake-model".into(),
@@ -501,8 +500,6 @@ async fn switch_archived_source_turns_and_event_paging_hold_boundaries() -> Resu
             thinking: false,
             context_tier: None,
             cwd: None,
-            worktree_branch: None,
-            worktree_base_branch: None,
             permission: PermissionMode::Auto,
         })
         .await?

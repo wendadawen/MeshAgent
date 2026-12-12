@@ -30,27 +30,12 @@ describe("移除旧会话编组并保留 Hub 配对", () => {
     });
   });
 
-  it("旧顶层与子会话信息不再呈现编组、并发上限、无输出唤醒和隔离分支，且无编组保存接口", () => {
+  it("顶层与子会话不再携带或呈现编组、并发上限、无输出唤醒和隔离分支，且无编组保存接口", () => {
     const parent = makeSession({
       id: "legacy-parent",
       title: "历史主会话",
       provider: "cursor",
       model: "grok-4.7",
-      roster: {
-        silent_wake_minutes: 5,
-        rows: [
-          {
-            id: "row-1",
-            provider: "cursor",
-            model: "grok-4.7",
-            effort: "high",
-            fast: false,
-            thinking: false,
-            permission: null,
-            count: 3,
-          },
-        ],
-      },
     });
     const child = makeSession({
       id: "legacy-child",
@@ -58,10 +43,11 @@ describe("移除旧会话编组并保留 Hub 配对", () => {
       provider: "cursor",
       model: "grok-4.7",
       parent_id: parent.id,
-      worktree_branch: "mesh/legacy-wt",
-      worktree_base_branch: "main",
-      roster_row_id: "row-1",
     });
+    for (const removed of ["roster", "roster_row_id", "worktree_branch", "worktree_base_branch"]) {
+      expect(removed in parent).toBe(false);
+      expect(removed in child).toBe(false);
+    }
 
     useMesh.setState({
       providers: PROVIDERS,
@@ -136,7 +122,7 @@ describe("移除旧会话编组并保留 Hub 配对", () => {
     expect(useMesh.getState().dialog).toBeNull();
   });
 
-  it("模拟桥创建会话忽略旧编组字段，保留空协议占位且不阻断正常创建", async () => {
+  it("模拟桥创建会话返回不含旧编组与工作树字段，且正常创建", async () => {
     const bridge = createMockBridge();
     await bridge.connect(MOCK_HUB_ID);
 
@@ -150,25 +136,17 @@ describe("移除旧会话编组并保留 Hub 配对", () => {
       cwd: null,
       title: null,
       permission: "auto",
-      roster: {
-        silent_wake_minutes: 15,
-        rows: [
-          {
-            id: "r1",
-            provider: "cursor",
-            model: "grok-4.7",
-            effort: null,
-            fast: false,
-            thinking: false,
-            permission: null,
-            count: 2,
-          },
-        ],
-      },
     });
     expect(reply.type).toBe("session");
     if (reply.type === "session") {
-      expect(reply.roster).toEqual({ rows: [], silent_wake_minutes: 0 });
+      for (const removed of [
+        "roster",
+        "roster_row_id",
+        "worktree_branch",
+        "worktree_base_branch",
+      ]) {
+        expect(removed in reply).toBe(false);
+      }
     }
   });
 });

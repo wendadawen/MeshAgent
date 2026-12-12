@@ -1,24 +1,16 @@
-//! 会话编排支撑原语：编组配置、子会话创建、系统唤醒、归属方审批/提问裁决、请求升级与热进程 MCP 刷新。
-
-use std::collections::HashSet;
+//! 会话编排支撑原语：子会话创建、系统唤醒、归属方审批/提问裁决、请求升级与热进程 MCP 刷新。
 
 use mesh_protocol::{
-    ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, RosterRow, Session,
-    SessionRoster, SessionStatus,
+    ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, Session, SessionStatus,
 };
-use mesh_providers::ProviderRegistry;
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, ExtraMcpProvider, ToolAutoApproveChecker, now_ms};
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::records::resolve_provider_model;
 use crate::sessions::turn::{begin_system_turn, begin_turn};
 
-const MIN_ROW_COUNT: u8 = 1;
-const MAX_ROW_COUNT: u8 = 8;
-const MAX_ROSTER_ROWS: usize = 16;
 const MAX_SYSTEM_QUEUE: usize = 32;
 
 /// 创建受父会话托管的单层子会话参数。
@@ -26,7 +18,6 @@ const MAX_SYSTEM_QUEUE: usize = 32;
 pub struct CreateChildParams {
     pub id: String,
     pub parent_id: String,
-    pub roster_row_id: String,
     pub title: String,
     pub provider: ProviderKind,
     pub model: String,
@@ -35,65 +26,7 @@ pub struct CreateChildParams {
     pub thinking: bool,
     pub context_tier: Option<String>,
     pub cwd: Option<String>,
-    pub worktree_branch: Option<String>,
-    pub worktree_base_branch: Option<String>,
     pub permission: PermissionMode,
-}
-
-/// 校验并规范化编组配置（并发人数 1–8、去重行 ID、按厂商能力归一化模型参数）。
-pub(super) async fn validate_and_normalize_roster(
-    providers: &ProviderRegistry,
-    roster: SessionRoster,
-) -> Result<SessionRoster, SessionError> {
-    if roster.rows.len() > MAX_ROSTER_ROWS {
-        return Err(SessionError::InvalidInput(format!(
-            "子会话编组最多支持 {MAX_ROSTER_ROWS} 行"
-        )));
-    }
-    let mut seen = HashSet::new();
-    let mut normalized = Vec::with_capacity(roster.rows.len());
-    for row in roster.rows {
-        if row.count < MIN_ROW_COUNT || row.count > MAX_ROW_COUNT {
-            return Err(SessionError::InvalidInput(format!(
-                "编组并发人数必须在 {MIN_ROW_COUNT}–{MAX_ROW_COUNT} 之间"
-            )));
-        }
-        let id = {
-            let trimmed = row.id.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
-                let generated = format!("row-{}", &Uuid::new_v4().to_string()[..8]);
-                seen.insert(generated.clone());
-                generated
-            } else {
-                trimmed.to_owned()
-            }
-        };
-        let (model, effort, fast, thinking, context_tier) = resolve_provider_model(
-            providers,
-            row.provider,
-            (!row.model.trim().is_empty()).then_some(row.model),
-            row.effort,
-            row.fast,
-            row.thinking,
-            row.context_tier,
-        )
-        .await?;
-        normalized.push(RosterRow {
-            id,
-            provider: row.provider,
-            model,
-            effort,
-            fast,
-            thinking,
-            context_tier,
-            permission: row.permission,
-            count: row.count,
-        });
-    }
-    Ok(SessionRoster {
-        rows: normalized,
-        silent_wake_minutes: roster.silent_wake_minutes.min(180),
-    })
 }
 
 impl SessionManager {
@@ -116,58 +49,12 @@ impl SessionManager {
         }
     }
 
-    /// 强制停止指定会话的热常驻驱动进程（例如清理 worktree 目录前先释放句柄）。
-    pub async fn force_stop_session(&self, session_id: &str) -> Result<(), SessionError> {
-        let live = self.live_for(session_id).await?;
-        let _action = live.action.lock().await;
-        live.force_stop_and_emit(&self.engine).await;
-        Ok(())
-    }
-
     /// 获取单个会话的最新快照（优先取内存活跃态）。
     pub async fn get_session(&self, session_id: &str) -> Result<Session, SessionError> {
         if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
             return Ok(live.inner.lock().await.session.clone());
         }
         self.load_session(session_id).await
-    }
-
-    /// 更新顶层会话的子会话编组；仅在「空 ↔ 非空」切换时标记并尽量平滑重建热进程以挂载/卸载总控 MCP。
-    pub async fn set_session_roster(
-        &self,
-        session_id: &str,
-        roster: SessionRoster,
-    ) -> Result<Session, SessionError> {
-        let normalized = validate_and_normalize_roster(&self.engine.providers, roster).await?;
-        let live = self.live_for(session_id).await?;
-        let _action = live.action.lock().await;
-        let (updated, toggled_mcp, should_detach_idle) = {
-            let mut state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            if state.session.parent_id.is_some() {
-                return Err(SessionError::InvalidInput(
-                    "子会话不能配置编组或拉起子会话".into(),
-                ));
-            }
-            let was_empty = state.session.roster.is_empty();
-            let now_empty = normalized.is_empty();
-            let toggled = was_empty != now_empty;
-            state.session.roster = normalized;
-            state.session.updated_at = now_ms();
-            if toggled {
-                state.mcp_dirty = true;
-            }
-            let detach_idle = toggled && state.driver.is_some() && !is_busy(state.session.status);
-            (state.session.clone(), toggled, detach_idle)
-        };
-        engine::persist(&self.engine, &updated).await?;
-        engine::publish_session(&self.engine, &updated).await?;
-        if toggled_mcp && should_detach_idle {
-            let _ = live.detach_if_idle_locked(&self.engine, None).await;
-        }
-        Ok(updated)
     }
 
     /// 创建单层子会话（强制校验父会话存在、未归档且本身非子会话）。
@@ -201,10 +88,6 @@ impl SessionManager {
             status: SessionStatus::Idle,
             external_id: None,
             parent_id: Some(params.parent_id),
-            worktree_branch: params.worktree_branch,
-            worktree_base_branch: params.worktree_base_branch,
-            roster_row_id: Some(params.roster_row_id),
-            roster: SessionRoster::default(),
             archived: false,
             unread: false,
             pinned_at: None,
@@ -230,29 +113,6 @@ impl SessionManager {
         self.dispatch_child_turn_inner(parent_id, child_id, turn_id, text, false)
             .await?;
         Ok(())
-    }
-
-    /// 合并或丢弃子会话 worktree 后清空会话上的分支字段，并避免 `cwd` 悬空指向已删除目录。
-    pub async fn clear_worktree_branch(
-        &self,
-        session_id: &str,
-        fallback_cwd: Option<String>,
-    ) -> Result<Session, SessionError> {
-        let live = self.live_for(session_id).await?;
-        let _action = live.action.lock().await;
-        let updated = {
-            let mut state = live.inner.lock().await;
-            state.session.worktree_branch = None;
-            state.session.worktree_base_branch = None;
-            if fallback_cwd.is_some() {
-                state.session.cwd = fallback_cwd;
-            }
-            state.session.updated_at = now_ms();
-            state.session.clone()
-        };
-        engine::persist(&self.engine, &updated).await?;
-        engine::publish_session(&self.engine, &updated).await?;
-        Ok(updated)
     }
 
     /// 由 Hub 自动向父会话发送系统唤醒消息（忙碌时写入专用系统队列保持 `TurnKind::System`，空闲时立即执行）。

@@ -20,7 +20,6 @@ pub(super) fn mock_params(
         cwd,
         title,
         permission,
-        roster: None,
     }
 }
 
@@ -366,7 +365,6 @@ async fn dispatch_is_bound_to_owner_and_never_enters_user_queue() -> TestResult 
         .create_child_session(CreateChildParams {
             id: Uuid::new_v4().to_string(),
             parent_id: parent.id.clone(),
-            roster_row_id: "worker".into(),
             title: "任务".into(),
             provider: ProviderKind::Mock,
             model: "mock-fast".into(),
@@ -376,8 +374,6 @@ async fn dispatch_is_bound_to_owner_and_never_enters_user_queue() -> TestResult 
             context_tier: None,
             permission: PermissionMode::Ask,
             cwd: None,
-            worktree_branch: None,
-            worktree_base_branch: None,
         })
         .await?;
     let id = Uuid::new_v4();

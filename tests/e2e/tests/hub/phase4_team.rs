@@ -199,7 +199,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 cwd: None,
                 title: Some("全局授权热切会话".into()),
                 permission: Some(PermissionMode::Auto),
-                roster: None,
                 idempotency_key: None,
             },
         )

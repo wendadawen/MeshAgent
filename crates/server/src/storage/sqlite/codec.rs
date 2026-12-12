@@ -1,6 +1,6 @@
 //! SQLite 行映射、表结构与枚举编解码。
 
-use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session, SessionRoster};
+use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{Executor, FromRow, Sqlite, SqlitePool};
@@ -19,7 +19,6 @@ pub(super) const SCHEMA: &[&str] = &[
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
         context_tier TEXT, agent_profiles_json TEXT, handoff_after_seq INTEGER, \
-        worktree_branch TEXT, worktree_base_branch TEXT, roster_row_id TEXT, roster_json TEXT, \
         auto_continue_paused INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent_id)",
     "CREATE TABLE IF NOT EXISTS collab_turns (\
@@ -47,22 +46,20 @@ pub(super) const SCHEMA: &[&str] = &[
 ];
 
 pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, handoff_after_seq, cwd, permission, \
-    status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, archived, unread, pinned_at, \
+    status, external_id, parent_id, archived, unread, pinned_at, \
     context_used, context_limit, created_at, updated_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, handoff_after_seq, cwd, \
-    permission, status, external_id, parent_id, worktree_branch, worktree_base_branch, roster_row_id, roster_json, \
+    permission, status, external_id, parent_id, \
     archived, unread, pinned_at, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, context_tier = excluded.context_tier, cwd = excluded.cwd, \
     agent_profiles_json = excluded.agent_profiles_json, handoff_after_seq = excluded.handoff_after_seq, \
     permission = excluded.permission, status = excluded.status, \
     external_id = excluded.external_id, \
-    parent_id = excluded.parent_id, worktree_branch = excluded.worktree_branch, \
-    worktree_base_branch = excluded.worktree_base_branch, \
-    roster_row_id = excluded.roster_row_id, roster_json = excluded.roster_json, archived = excluded.archived, \
+    parent_id = excluded.parent_id, archived = excluded.archived, \
     unread = excluded.unread, pinned_at = excluded.pinned_at, \
     context_used = excluded.context_used, context_limit = excluded.context_limit, \
     created_at = excluded.created_at, updated_at = excluded.updated_at";
@@ -84,10 +81,6 @@ pub(super) struct SessionRow {
     status: String,
     external_id: Option<String>,
     parent_id: Option<String>,
-    worktree_branch: Option<String>,
-    worktree_base_branch: Option<String>,
-    roster_row_id: Option<String>,
-    roster_json: Option<String>,
     archived: i64,
     unread: i64,
     pinned_at: Option<i64>,
@@ -196,10 +189,6 @@ pub(super) fn like_pattern(query: &str) -> String {
 impl SessionRow {
     pub(super) fn into_session(self) -> Result<Session, StoreError> {
         let cwd = (!self.cwd.trim().is_empty()).then_some(self.cwd);
-        let roster: SessionRoster = match self.roster_json.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).map_err(codec_err)?,
-            _ => SessionRoster::default(),
-        };
         Ok(Session {
             id: self.id,
             title: self.title,
@@ -221,10 +210,6 @@ impl SessionRow {
             status: parse_enum(&self.status)?,
             external_id: self.external_id,
             parent_id: self.parent_id,
-            worktree_branch: self.worktree_branch,
-            worktree_base_branch: self.worktree_base_branch,
-            roster_row_id: self.roster_row_id,
-            roster,
             archived: self.archived != 0,
             unread: self.unread != 0,
             pinned_at: self.pinned_at,
@@ -271,8 +256,6 @@ pub(super) async fn migrate_legacy_sessions(pool: &SqlitePool) -> Result<(), Sto
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
     for (name, ddl) in [
-        ("roster_json", "TEXT"),
-        ("worktree_base_branch", "TEXT"),
         ("pinned_at", "INTEGER"),
         ("unread", "INTEGER NOT NULL DEFAULT 0"),
         ("context_tier", "TEXT"),
@@ -331,10 +314,6 @@ pub(super) async fn write_session<'a>(
     let fast: i64 = if session.fast { 1 } else { 0 };
     let thinking: i64 = if session.thinking { 1 } else { 0 };
     let cwd = session.cwd.as_deref().unwrap_or("");
-    let roster_json = (!session.roster.is_empty())
-        .then(|| serde_json::to_string(&session.roster))
-        .transpose()
-        .map_err(codec_err)?;
     sqlx::query(UPSERT_SESSION_SQL)
         .bind(&session.id)
         .bind(&session.title)
@@ -358,10 +337,6 @@ pub(super) async fn write_session<'a>(
         .bind(status)
         .bind(&session.external_id)
         .bind(&session.parent_id)
-        .bind(&session.worktree_branch)
-        .bind(&session.worktree_base_branch)
-        .bind(&session.roster_row_id)
-        .bind(roster_json)
         .bind(archived)
         .bind(unread)
         .bind(session.pinned_at)

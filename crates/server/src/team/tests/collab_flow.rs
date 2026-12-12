@@ -105,7 +105,6 @@ async fn four_children_eight_rounds_actively_read_triggers_zero_wakeups() -> Res
         &work_dir,
         "主动读取4x2父会话",
         PermissionMode::Auto,
-        None,
     )
     .await?;
 
@@ -175,7 +174,6 @@ async fn four_children_eight_rounds_unhandled_merges_into_single_continue() -> R
         &work_dir,
         "合并续跑4x2父会话",
         PermissionMode::Auto,
-        None,
     )
     .await?;
 
@@ -286,7 +284,6 @@ async fn direct_user_chat_and_detach_cutoff_isolation() -> Result<(), String> {
         &work_dir,
         "直聊与脱离隔离父会话",
         PermissionMode::Auto,
-        None,
     )
     .await?;
 

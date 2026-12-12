@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use mesh_protocol::{
-    DecisionActor, PermissionMode, ProviderInfo, ProviderKind, Session, SessionRoster,
-    SessionStatus,
+    DecisionActor, PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus,
 };
 use mesh_providers::ProviderRegistry;
 use uuid::Uuid;
@@ -27,7 +26,6 @@ pub struct CreateParams {
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub permission: Option<PermissionMode>,
-    pub roster: Option<SessionRoster>,
 }
 
 impl SessionManager {
@@ -80,16 +78,6 @@ impl SessionManager {
             .title
             .map(|value| value.trim().to_owned())
             .unwrap_or_default();
-        let roster = match params.roster {
-            Some(r) => {
-                crate::sessions::orchestration::validate_and_normalize_roster(
-                    &self.engine.providers,
-                    r,
-                )
-                .await?
-            }
-            None => SessionRoster::default(),
-        };
         let now = now_ms();
         let session = Session {
             id: Uuid::new_v4().to_string(),
@@ -107,10 +95,6 @@ impl SessionManager {
             status: SessionStatus::Idle,
             external_id: None,
             parent_id: None,
-            worktree_branch: None,
-            worktree_base_branch: None,
-            roster_row_id: None,
-            roster,
             archived: false,
             unread: false,
             pinned_at: None,

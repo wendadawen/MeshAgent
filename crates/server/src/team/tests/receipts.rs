@@ -55,14 +55,7 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
     )
     .await?;
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "撤权保成果父",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let parent = create_parent(&sessions, &work_dir, "撤权保成果父", PermissionMode::Auto).await?;
 
     // 派出处于待提问阻塞的子任务，再撤销全部授权（MCP 切为 history-only）。
     let (child_id, turn_id) =
@@ -182,14 +175,7 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
     )
     .await?;
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "提问边界父",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let parent = create_parent(&sessions, &work_dir, "提问边界父", PermissionMode::Auto).await?;
 
     // 1. 父会话忙且有真人排队时子提问：不写 UserMessage、不塞 system_queue；运行中父仍可直接代答。
     sessions
@@ -513,14 +499,7 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
     )
     .await?;
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "超长分批父",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let parent = create_parent(&sessions, &work_dir, "超长分批父", PermissionMode::Auto).await?;
     let mut child_ids = Vec::with_capacity(45);
     for idx in 0..45 {
         let cid = format!("batch-child-{idx:02}-{}", Uuid::new_v4());
@@ -528,7 +507,6 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
             .create_child_session(CreateChildParams {
                 id: cid.clone(),
                 parent_id: parent.id.clone(),
-                roster_row_id: String::new(),
                 title: format!("批量子{idx}"),
                 provider: ProviderKind::Mock,
                 model: "mock-fast".into(),
@@ -537,8 +515,6 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
                 thinking: false,
                 context_tier: None,
                 cwd: Some(work_dir.to_string_lossy().into_owned()),
-                worktree_branch: None,
-                worktree_base_branch: None,
                 permission: PermissionMode::Auto,
             })
             .await

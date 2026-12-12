@@ -79,7 +79,6 @@ async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error
                 cwd: None,
                 title: None,
                 permission: None,
-                roster: None,
                 idempotency_key: None,
             },
         )

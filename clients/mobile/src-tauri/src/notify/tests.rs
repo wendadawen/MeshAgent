@@ -1,7 +1,6 @@
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ErrorCode, ErrorPayload, Event,
-    EventEnvelope, PermissionMode, ProviderKind, QuestionRequest, Reply, Session, SessionRoster,
-    SessionStatus,
+    EventEnvelope, PermissionMode, ProviderKind, QuestionRequest, Reply, Session, SessionStatus,
 };
 
 use super::{MobileNotifier, NotifyPrefs};
@@ -23,10 +22,6 @@ fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session {
         status: SessionStatus::Idle,
         external_id: None,
         parent_id: parent_id.map(str::to_owned),
-        worktree_branch: None,
-        worktree_base_branch: None,
-        roster_row_id: None,
-        roster: SessionRoster::default(),
         archived: false,
         unread: false,
         pinned_at: None,

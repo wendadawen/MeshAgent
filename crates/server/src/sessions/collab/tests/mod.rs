@@ -325,7 +325,6 @@ pub(super) async fn create_parent_and_child(
             cwd: Some(h.work_dir.to_string_lossy().into_owned()),
             title: Some("主会话".into()),
             permission: Some(PermissionMode::Auto),
-            roster: None,
         })
         .await?;
     let child = create_child(h, &parent.id, title, "mock-a", PermissionMode::Auto).await?;
@@ -344,7 +343,6 @@ pub(super) async fn create_child(
         .create_child_session(CreateChildParams {
             id: Uuid::new_v4().to_string(),
             parent_id: parent_id.to_owned(),
-            roster_row_id: String::new(),
             title: title.to_owned(),
             provider: ProviderKind::Mock,
             model: model.to_owned(),
@@ -353,8 +351,6 @@ pub(super) async fn create_child(
             thinking: false,
             context_tier: None,
             cwd: Some(h.work_dir.to_string_lossy().into_owned()),
-            worktree_branch: None,
-            worktree_base_branch: None,
             permission,
         })
         .await?;

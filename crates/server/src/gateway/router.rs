@@ -213,7 +213,6 @@ pub(crate) async fn dispatch(
             cwd,
             title,
             permission,
-            roster,
             idempotency_key,
         } => {
             let idem_key = idempotency_key
@@ -244,7 +243,6 @@ pub(crate) async fn dispatch(
                     cwd,
                     title,
                     permission,
-                    roster,
                 })
                 .await
             {
@@ -458,22 +456,6 @@ pub(crate) async fn dispatch(
         }
         Command::SleepSession { session_id } => {
             match state.sessions.sleep_session(&session_id).await {
-                Ok(session) => ok(Reply::Session(Box::new(session))),
-                Err(error) => fail(error),
-            }
-        }
-        Command::SetSessionRoster { session_id, roster } => {
-            if !is_admin
-                && let Ok(existing) = state.sessions.get_session(&session_id).await
-                && existing.permission == PermissionMode::Auto
-                && roster.rows.iter().any(|row| row.permission.is_none())
-            {
-                return fail(ErrorPayload::new(
-                    ErrorCode::Forbidden,
-                    "读写权限 Link 不能在全自动会话中配置继承全自动权限的子会话编组行",
-                ));
-            }
-            match state.sessions.set_session_roster(&session_id, roster).await {
                 Ok(session) => ok(Reply::Session(Box::new(session))),
                 Err(error) => fail(error),
             }

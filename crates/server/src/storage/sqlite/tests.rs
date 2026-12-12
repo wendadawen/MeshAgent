@@ -24,10 +24,6 @@ pub(super) fn sample_session(
         status: SessionStatus::Idle,
         external_id: None,
         parent_id: None,
-        worktree_branch: None,
-        worktree_base_branch: None,
-        roster_row_id: None,
-        roster: mesh_protocol::SessionRoster::default(),
         archived,
         unread: false,
         pinned_at: None,
@@ -216,25 +212,23 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     assert!(store.delete_external_mcp("browser").await?);
     assert!(store.list_external_mcps().await?.is_empty());
 
-    let mut with_roster = sample_session("s-roster", "编组会话", "/tmp", 10, false);
-    with_roster.roster.rows.push(mesh_protocol::RosterRow {
-        id: "r1".into(),
-        provider: ProviderKind::Codex,
-        model: "gpt-5".into(),
-        effort: Some("high".into()),
-        fast: false,
-        thinking: true,
-        context_tier: None,
-        permission: Some(PermissionMode::Auto),
-        count: 3,
-    });
-    with_roster.roster.silent_wake_minutes = 8;
-    store.save_session(&with_roster).await?;
-    let loaded = store
-        .get_session("s-roster")
-        .await?
-        .ok_or_else(|| StoreError::NotFound("s-roster".into()))?;
-    assert_eq!(loaded.roster, with_roster.roster);
+    // 新库不创建已删除的旧编组与 worktree 死列。
+    let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(sessions)")
+            .fetch_all(&store.pool)
+            .await
+            .map_err(query_err)?;
+    for removed in [
+        "worktree_branch",
+        "worktree_base_branch",
+        "roster_row_id",
+        "roster_json",
+    ] {
+        assert!(
+            !cols.iter().any(|c| c.1 == removed),
+            "新库不应创建已删除列 {removed}"
+        );
+    }
 
     let dir = std::env::temp_dir().join(format!("mesh-sqlite-{}", uuid::Uuid::new_v4()));
     let opened = SqliteStore::open(&dir).await?;
@@ -253,13 +247,11 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     let reopened = SqliteStore::open(&dir).await?;
     assert_eq!(reopened.get_meta("k").await?.as_deref(), Some("v"));
 
-    // 持久化重开验证：父子会话、编组、worktree 基准分支与外部 MCP 跨重启无损恢复，且 reset_busy_sessions 返回准确 ID。
-    reopened.save_session(&with_roster).await?;
+    // 持久化重开验证：父子会话与外部 MCP 跨重启无损恢复，且 reset_busy_sessions 返回准确 ID。
+    let parent = sample_session("s-parent", "主会话", "/tmp", 10, false);
+    reopened.save_session(&parent).await?;
     let mut busy_child = sample_session("c-busy", "子会话", "/tmp/wt", 20, false);
-    busy_child.parent_id = Some("s-roster".into());
-    busy_child.roster_row_id = Some("r1".into());
-    busy_child.worktree_branch = Some("mesh/p-c".into());
-    busy_child.worktree_base_branch = Some("main".into());
+    busy_child.parent_id = Some("s-parent".into());
     busy_child.status = SessionStatus::Running;
     busy_child.external_id = Some("交接中的原生线程".into());
     busy_child.handoff_after_seq = Some(80);
@@ -282,9 +274,7 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         .get_session("c-busy")
         .await?
         .ok_or_else(|| StoreError::NotFound("c-busy".into()))?;
-    assert_eq!(c_loaded.parent_id.as_deref(), Some("s-roster"));
-    assert_eq!(c_loaded.worktree_branch.as_deref(), Some("mesh/p-c"));
-    assert_eq!(c_loaded.worktree_base_branch.as_deref(), Some("main"));
+    assert_eq!(c_loaded.parent_id.as_deref(), Some("s-parent"));
     assert_eq!(c_loaded.status, SessionStatus::Idle);
     assert_eq!(c_loaded.external_id, None);
     assert_eq!(c_loaded.context_used, None);
@@ -310,7 +300,7 @@ async fn migrates_legacy_sessions_table_missing_phase4_columns() -> Result<(), S
         .connect_with(opts)
         .await
         .map_err(|e| StoreError::Init(e.to_string()))?;
-    // 构造不含 `roster_json` 与 `worktree_base_branch` 的旧版表结构。
+    // 构造含旧版遗留列的表结构：验证遗留列不解析（含损坏 JSON 也不报错）、不删除、更新回写不覆盖。
     sqlx::query(
         "CREATE TABLE sessions (\
             id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
@@ -320,7 +310,19 @@ async fn migrates_legacy_sessions_table_missing_phase4_columns() -> Result<(), S
             context_limit INTEGER NOT NULL DEFAULT 0, \
             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
             effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
-            worktree_branch TEXT, roster_row_id TEXT)",
+            worktree_branch TEXT, worktree_base_branch TEXT, roster_row_id TEXT, roster_json TEXT)",
+    )
+    .execute(&pool)
+    .await
+    .map_err(query_err)?;
+    sqlx::query(
+        "INSERT INTO sessions (\
+            id, title, provider, model, cwd, permission, status, archived, created_at, updated_at, \
+            worktree_branch, worktree_base_branch, roster_row_id, roster_json\
+        ) VALUES (\
+            'legacy-1', '旧库升级', 'cursor', 'grok-4.7', '/tmp', 'ask', 'idle', 0, 1, 5, \
+            'mesh/legacy-wt', 'main', 'row-1', '{not-valid-json'\
+        )",
     )
     .execute(&pool)
     .await
@@ -328,18 +330,45 @@ async fn migrates_legacy_sessions_table_missing_phase4_columns() -> Result<(), S
     pool.close().await;
 
     let migrated = SqliteStore::open(&dir).await?;
-    let mut s = sample_session("legacy-1", "旧库升级", "/tmp", 5, false);
-    s.worktree_base_branch = Some("main".into());
-    s.unread = true;
-    s.pinned_at = Some(123_456);
-    migrated.save_session(&s).await?;
-    let loaded = migrated
+    let mut loaded = migrated
         .get_session("legacy-1")
         .await?
         .ok_or_else(|| StoreError::NotFound("legacy-1".into()))?;
-    assert_eq!(loaded.worktree_base_branch.as_deref(), Some("main"));
-    assert!(loaded.unread);
-    assert_eq!(loaded.pinned_at, Some(123_456));
+    assert_eq!(loaded.title, "旧库升级");
+    loaded.title = "回写更新".into();
+    loaded.unread = true;
+    loaded.pinned_at = Some(123_456);
+    migrated.save_session(&loaded).await?;
+    let reloaded = migrated
+        .get_session("legacy-1")
+        .await?
+        .ok_or_else(|| StoreError::NotFound("legacy-1".into()))?;
+    assert_eq!(reloaded.title, "回写更新");
+    assert!(reloaded.unread);
+    assert_eq!(reloaded.pinned_at, Some(123_456));
+
+    // 直接核对底层 SQLite 列与原始值：遗留列未被删除，且回写后值原样保留。
+    let legacy_vals: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT worktree_branch, worktree_base_branch, roster_row_id, roster_json \
+             FROM sessions WHERE id = 'legacy-1'",
+    )
+    .fetch_one(&migrated.pool)
+    .await
+    .map_err(query_err)?;
+    assert_eq!(
+        legacy_vals,
+        (
+            Some("mesh/legacy-wt".into()),
+            Some("main".into()),
+            Some("row-1".into()),
+            Some("{not-valid-json".into()),
+        )
+    );
     drop(migrated);
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
