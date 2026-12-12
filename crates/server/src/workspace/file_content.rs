@@ -165,7 +165,6 @@ pub(super) async fn read_file_content(
                 size,
                 mime_type: Some(mime.to_owned()),
                 data_base64: Some(BASE64.encode(&raw)),
-                shared_with_write: None,
             });
         }
         return Ok(FileContent {
@@ -177,7 +176,6 @@ pub(super) async fn read_file_content(
             size,
             mime_type: Some(mime.to_owned()),
             data_base64: None,
-            shared_with_write: None,
         });
     }
 
@@ -203,7 +201,6 @@ pub(super) async fn read_file_content(
             size,
             mime_type: None,
             data_base64: None,
-            shared_with_write: None,
         });
     }
     let svg_b64 = if preview_mime == Some("image/svg+xml") && !truncated {
@@ -222,6 +219,5 @@ pub(super) async fn read_file_content(
         size,
         mime_type: preview_mime.map(str::to_owned),
         data_base64: svg_b64,
-        shared_with_write: None,
     })
 }

@@ -80,42 +80,6 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
-    async fn is_workspace_file_shared(
-        &self,
-        session_id: &str,
-        path: &str,
-    ) -> Result<bool, StoreError> {
-        let found: i64 = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM workspace_file_grants WHERE session_id = ? AND path = ?)",
-        )
-        .bind(session_id)
-        .bind(path)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(query_err)?;
-        Ok(found != 0)
-    }
-
-    async fn set_workspace_file_shared(
-        &self,
-        session_id: &str,
-        path: &str,
-        shared: bool,
-    ) -> Result<(), StoreError> {
-        let sql = if shared {
-            "INSERT OR IGNORE INTO workspace_file_grants (session_id, path) VALUES (?, ?)"
-        } else {
-            "DELETE FROM workspace_file_grants WHERE session_id = ? AND path = ?"
-        };
-        sqlx::query(sql)
-            .bind(session_id)
-            .bind(path)
-            .execute(&self.pool)
-            .await
-            .map_err(query_err)?;
-        Ok(())
-    }
-
     async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
         let row: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?")
             .bind(key)
@@ -580,3 +544,51 @@ impl Store for SqliteStore {
 mod collab_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod legacy_grants_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_workspace_file_grants_table_is_ignored_and_preserved() -> Result<(), StoreError>
+    {
+        let fresh = SqliteStore::open_in_memory().await?;
+        let created: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'workspace_file_grants'",
+        )
+        .fetch_one(&fresh.pool)
+        .await
+        .map_err(query_err)?;
+        assert_eq!(created, 0);
+
+        let dir = std::env::temp_dir().join(format!("meshagent-grants-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|err| StoreError::Init(err.to_string()))?;
+        let opts = SqliteConnectOptions::new()
+            .filename(dir.join("mesh.db"))
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+        for sql in [
+            "CREATE TABLE workspace_file_grants (session_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (session_id, path))",
+            "INSERT INTO workspace_file_grants (session_id, path) VALUES ('s1', '/tmp/fixture.txt')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.map_err(query_err)?;
+        }
+        pool.close().await;
+
+        let reopened = SqliteStore::open(&dir).await?;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM workspace_file_grants WHERE session_id = 's1' AND path = '/tmp/fixture.txt'",
+        )
+        .fetch_one(&reopened.pool)
+        .await
+        .map_err(query_err)?;
+        assert_eq!(left, 1);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

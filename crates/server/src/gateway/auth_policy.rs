@@ -201,8 +201,7 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::WebCdpExtractText { .. }
         | Command::WebDownloadList { .. }
         | Command::WebDownloadRead { .. }
-        | Command::WebDownloadRemove { .. }
-        | Command::WorkspaceSetFileShared { .. } => LinkLevel::Admin,
+        | Command::WebDownloadRemove { .. } => LinkLevel::Admin,
         Command::CreateSession { .. }
         | Command::SwitchSessionAgent { .. }
         | Command::SendMessage { .. }
