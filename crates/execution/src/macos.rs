@@ -260,7 +260,7 @@ pub(super) fn command(
     for path in [".cursor/chats", ".cursor/projects"] {
         policy.protect(&physical(&home.join(path))?, &[]);
     }
-    let env = native::configure(&mut policy, &home, &own, &cwd, agent)?;
+    let env = native::configure(&mut policy, &home, &own, agent)?;
     let mut cmd = policy.command(bin);
     cmd.envs(env);
     if let Some(dir) = cursor {

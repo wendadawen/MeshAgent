@@ -169,7 +169,6 @@ pub(super) fn configure(
     policy: &mut Policy,
     home: &Path,
     own: &Path,
-    cwd: &Path,
     agent: Option<(ProviderKind, Option<&str>)>,
 ) -> io::Result<Vec<(&'static str, PathBuf)>> {
     let mut env = Vec::new();
@@ -277,8 +276,14 @@ pub(super) fn configure(
         for name in history {
             let dir = root.join(name);
             let actual = physical(&dir)?;
-            if actual != dir && !home.starts_with(&actual) && !cwd.starts_with(&actual) {
-                // 兼容用户将已知原生历史目录移到其他卷后再软链回来；只映射同一条旧记录，不误封外部项目。
+            if actual != dir {
+                if home.starts_with(&actual) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "原生历史目录不能指向 HOME 或其上级",
+                    ));
+                }
+                // 兼容用户将已知原生历史目录移到其他卷后再软链回来；只映射同一条旧记录，绝不因 cwd 重叠跳过保护。
                 let mapped: Vec<_> = allowed
                     .iter()
                     .filter_map(|path| path.strip_prefix(&dir).ok())

@@ -320,35 +320,43 @@ fn param_count(cmd: &Command) -> usize {
 
 /// 验证会话私有目录、托管命令、凭据、background-tasks 子树与共享工作目录的隔离边界。
 async fn probe_private_and_managed(home: &Path, data: &Path, cwd: &Path) -> Result {
-    let secret = data.join("secrets/noise.key");
-    let bg_log = data.join("background-tasks/job-1.log");
-    let tok_a = data.join("bg-tokens/a-codex.token");
-    let tok_b = data.join("bg-tokens/b-codex.token");
-    let team_a = data.join("runtime/team-a-codex.token");
-    let team_b = data.join("runtime/team-b-codex.token");
-    let tabs = data.join("runtime/web-tabs.json");
-    marker(&secret, "噪声私钥")?;
-    marker(&bg_log, "后台任务快照")?;
-    marker(&tok_a, "令牌A")?;
-    marker(&tok_b, "令牌B")?;
-    marker(&team_a, "协作A")?;
-    marker(&team_b, "协作B")?;
-    marker(&tabs, "标签归属")?;
-
+    let (secret, bg_log) = (
+        data.join("secrets/noise.key"),
+        data.join("background-tasks/job-1.log"),
+    );
+    let (tok_a, tok_b) = (
+        data.join("bg-tokens/a-codex.token"),
+        data.join("bg-tokens/b-codex.token"),
+    );
+    let (team_a, team_b, tabs) = (
+        data.join("runtime/team-a-codex.token"),
+        data.join("runtime/team-b-codex.token"),
+        data.join("runtime/web-tabs.json"),
+    );
     let a = SessionScope::new(data, "a-codex")?;
     let b = SessionScope::new(data, "b-codex")?;
-    let b_record = b
-        .session_dir()
-        .join("codex/sessions/2026/12/12")
-        .join(format!("rollout-2026-12-12T01-02-03-{NEW}.jsonl"));
+    let b_record = b.session_dir().join(format!(
+        "codex/sessions/2026/12/12/rollout-2026-12-12T01-02-03-{NEW}.jsonl"
+    ));
     let a_work = a.session_dir().join("workspace");
     let a_wt = a.session_dir().join("worktree/secret");
     let a_handoff = a.session_dir().join("handoff-raw.md");
     let a_codex_local = a.session_dir().join("codex/local-note");
-    marker(&a_work.join("shared.txt"), "共享工作区")?;
-    marker(&a_wt, "未共享分支")?;
-    marker(&a_handoff, "交接原文")?;
-    marker(&a_codex_local, "本会话Codex私有")?;
+    for (p, v) in [
+        (&secret, "噪声私钥"),
+        (&bg_log, "后台任务快照"),
+        (&tok_a, "令牌A"),
+        (&tok_b, "令牌B"),
+        (&team_a, "协作A"),
+        (&team_b, "协作B"),
+        (&tabs, "标签归属"),
+        (&a_work.join("shared.txt"), "共享工作区"),
+        (&a_wt, "未共享分支"),
+        (&a_handoff, "交接原文"),
+        (&a_codex_local, "本会话Codex私有"),
+    ] {
+        marker(p, v)?;
+    }
     symlink(&a_codex_local, a_work.join("escape-codex"))?;
     symlink(a.session_dir().join("codex"), cwd.join("a-codex-link"))?;
 
@@ -357,24 +365,13 @@ async fn probe_private_and_managed(home: &Path, data: &Path, cwd: &Path) -> Resu
     cmd.args([
         "-c",
         &format!(
-            r#"{CHECK}
-        test "$(cat "$1")" = '令牌A'
-        test "$(cat "$2")" = '协作A'
-        if (echo bad > "$1") 2>/dev/null || (echo bad > "$2") 2>/dev/null; then exit 19; fi
-        shift 2
-        blocked "$@"
-    "#
+            "{CHECK}test \"$(cat \"$1\")\" = '令牌A'; test \"$(cat \"$2\")\" = '协作A'; \
+             if (echo bad > \"$1\") 2>/dev/null || (echo bad > \"$2\") 2>/dev/null; then exit 19; fi; \
+             shift 2; blocked \"$@\""
         ),
         "claude-in-a",
     ])
-    .arg(&tok_a)
-    .arg(&team_a)
-    .arg(&secret)
-    .arg(&bg_log)
-    .arg(&tok_b)
-    .arg(&team_b)
-    .arg(&tabs)
-    .arg(&a_codex_local);
+    .args([&tok_a, &team_a, &secret, &bg_log, &tok_b, &team_b, &tabs, &a_codex_local]);
     run(cmd).await?;
 
     // 2. 托管命令不能读本会话 MCP 令牌、Hub 私钥、background-tasks，也不能读本会话私有厂商目录。
@@ -392,12 +389,8 @@ async fn probe_private_and_managed(home: &Path, data: &Path, cwd: &Path) -> Resu
     cmd.args([
         "-c",
         &format!(
-            r#"{CHECK}
-        test "$(cat ./shared.txt)" = '共享工作区'
-        echo '子写入' > ./child-out
-        if ls .. >/dev/null 2>&1; then exit 20; fi
-        blocked "$@" ./escape-codex
-    "#
+            "{CHECK}test \"$(cat ./shared.txt)\" = '共享工作区'; echo '子写入' > ./child-out; \
+             if ls .. >/dev/null 2>&1; then exit 20; fi; blocked \"$@\" ./escape-codex"
         ),
         "shared-ws",
     ])
@@ -560,18 +553,10 @@ async fn probe_hub_symlinks_and_bulk_home(home: &Path, data: &Path, cwd: &Path) 
     for cmd in [&mut new_cmd, &mut bg_cmd] {
         cmd.args([
             "-c",
-            &format!(
-                r#"{CHECK}
-            test "$(cat ./README.md)" = '外部项目'
-            echo '可写' > ./out.txt
-            blocked "$@"
-        "#
-            ),
+            &format!("{CHECK}test \"$(cat ./README.md)\" = '外部项目'; echo '可写' > ./out.txt; blocked \"$@\""),
             "bulk",
         ])
-        .arg(&sample_codex)
-        .arg(&sample_claude)
-        .arg(&sample_agy);
+        .args([&sample_codex, &sample_claude, &sample_agy]);
     }
     run(new_cmd).await?;
     run(bg_cmd).await?;
@@ -580,19 +565,34 @@ async fn probe_hub_symlinks_and_bulk_home(home: &Path, data: &Path, cwd: &Path) 
         .args([
             "-c",
             &format!(
-                r#"{CHECK}
-            test "$(cat ./README.md)" = '外部项目'
-            test "$(cat "$CODEX_HOME/sessions/2026/12/12/rollout-2026-12-12T01-02-03-{ID}.jsonl")" = '旧记录续聊'
-            if ls "$HOME/.codex/sessions/2026/12/12" >/dev/null 2>&1; then exit 21; fi
-            blocked "$@"
-        "#
+                "{CHECK}test \"$(cat ./README.md)\" = '外部项目'; \
+                 test \"$(cat \"$CODEX_HOME/sessions/2026/12/12/rollout-2026-12-12T01-02-03-{ID}.jsonl\")\" = '旧记录续聊'; \
+                 if ls \"$HOME/.codex/sessions/2026/12/12\" >/dev/null 2>&1; then exit 21; fi; \
+                 blocked \"$@\""
             ),
             "legacy-minimal",
         ])
-        .arg(&codex_peer)
-        .arg(&sample_codex)
-        .arg(&sample_claude)
-        .arg(&sample_agy);
+        .args([&codex_peer, &sample_codex, &sample_claude, &sample_agy]);
     run(legacy_cmd).await?;
+
+    // 4. 外置原生历史目录的子目录作为 cwd 时仍须保留拒绝规则；历史软链指向 HOME 时拒绝启动。
+    let agy_ext_sub = home.join("外置历史/sub");
+    let agy_ext_peer = home.join(format!("外置历史/{PEER}.pb"));
+    fs::create_dir(&agy_ext_sub)?;
+    for cmd in [
+        own_scope.agent(Path::new(SH), &agy_ext_sub, ProviderKind::Agy, None)?,
+        own_scope.background(Path::new(SH), &agy_ext_sub)?,
+    ] {
+        assert_blocked(cmd, &[&agy_ext_peer, &sample_agy]).await?;
+    }
+    let bad_history = codex_root.join("archived_sessions");
+    symlink(home, &bad_history)?;
+    assert!(
+        own_scope
+            .agent(Path::new(SH), &ext_project, ProviderKind::Codex, None)
+            .is_err()
+    );
+    assert!(own_scope.background(Path::new(SH), &ext_project).is_err());
+    fs::remove_file(&bad_history)?;
     Ok(())
 }
