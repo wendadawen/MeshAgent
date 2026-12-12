@@ -1,6 +1,7 @@
 //! 厂商配置与会话存储共用目录时，把存储迁至 Hub 会话下，仅挂回显式配置和已归属的旧线程。
 //! 私有目录只是为了让 CLI 正常建库，真正的读写边界仍由同一份 Seatbelt 策略实施。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use mesh_protocol::ProviderKind;
 
-use super::{Policy, physical, private_dir};
+use super::{Policy, is_symlink_loop, physical, private_dir, protect_symlinks, valid_id};
 
 const CODEX: &[&str] = &[
     "auth.json",
@@ -169,41 +170,29 @@ pub(super) fn configure(
     policy: &mut Policy,
     home: &Path,
     own: &Path,
+    guards: &[&Path],
     agent: Option<(ProviderKind, Option<&str>)>,
 ) -> io::Result<Vec<(&'static str, PathBuf)>> {
     let mut env = Vec::new();
-    for (kind, path, names, history) in [
+    let mut seen_symlinks = BTreeSet::new();
+    for (kind, path, names, nested) in [
         (
             ProviderKind::Codex,
             ".codex",
             CODEX,
-            &[
-                "sessions",
-                "archived_sessions",
-                "log",
-                "history.jsonl",
-                "session_index.jsonl",
-                "state_5.sqlite",
-                "state_5.sqlite-wal",
-            ][..],
+            &[("sessions", 4usize), ("archived_sessions", 1)][..],
         ),
         (
             ProviderKind::Claude,
             ".claude",
             CLAUDE,
-            &["projects", "history.jsonl"][..],
+            &[("projects", 2)][..],
         ),
         (
             ProviderKind::Agy,
             ".gemini/antigravity-cli",
             AGY,
-            &[
-                "conversations",
-                "brain",
-                "history.jsonl",
-                "conversation_summaries.db",
-                "conversation_summaries.db-wal",
-            ][..],
+            &[("conversations", 1), ("brain", 1)][..],
         ),
     ] {
         let root = physical(&home.join(path))?;
@@ -251,13 +240,7 @@ pub(super) fn configure(
                 _ => continue,
             };
             config(&root, &profile, names)?;
-            if let Some(id) = id.filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            }) {
+            if let Some(id) = id.filter(|id| valid_id(id)) {
                 for source in legacy_paths(&root, kind, id)? {
                     if mount_legacy(&root, &profile, &source)? {
                         allowed.push(source);
@@ -271,27 +254,76 @@ pub(super) fn configure(
             &allowed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
         );
         // 外部模型目录在 Codex 配置中使用绝对路径；仅开放精确文件的只读权限，不放开配置根或其他 JSON。
-        if kind == ProviderKind::Codex && agent.is_some_and(|(provider, _)| provider == kind) {
+        let codex_catalog =
+            kind == ProviderKind::Codex && agent.is_some_and(|(provider, _)| provider == kind);
+        if codex_catalog {
             let catalog = policy.parameter(&root.join("cc-switch-model-catalog.json"));
             policy.rules.push_str(&format!(
                 "(allow file-read-data file-read-metadata (literal {catalog}))\n"
             ));
         }
-        for name in history {
-            let dir = root.join(name);
-            let actual = physical(&dir)?;
-            if actual != dir {
-                // 兼容用户将原生历史目录移到其他卷后再软链回来；只映射同一条旧记录。
-                let mapped: Vec<_> = allowed
+        // 兼容用户将任意历史目录或数据库移到外置卷后再软链回来，不靠硬编码文件名猜测。
+        for entry in entries(&root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|n| {
+                names.contains(&n) || (codex_catalog && n == "cc-switch-model-catalog.json")
+            }) {
+                continue;
+            }
+            if !entry.file_type()?.is_symlink() {
+                continue;
+            }
+            let dir = entry.path();
+            let actual = match physical(&dir) {
+                Ok(actual) => actual,
+                Err(e) if is_symlink_loop(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            if actual == dir
+                || actual.starts_with(&root)
+                || guards.iter().any(|g| g.starts_with(&actual))
+                || !seen_symlinks.insert(actual.clone())
+            {
+                continue;
+            }
+            let mapped: Vec<_> = allowed
+                .iter()
+                .filter_map(|path| path.strip_prefix(&dir).ok())
+                .map(|suffix| actual.join(suffix))
+                .collect();
+            policy.protect(
+                &actual,
+                &mapped.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            );
+        }
+        // 同步扫描嵌套历史目录中的外置符号链接（如 projects/-ext、sessions/2025）。
+        for &(subdir, depth) in nested {
+            let dir = root.join(subdir);
+            let actual = match physical(&dir) {
+                Ok(actual) => actual,
+                Err(e) if is_symlink_loop(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            let mapped: Vec<_> = if actual == dir {
+                allowed.clone()
+            } else {
+                allowed
                     .iter()
                     .filter_map(|path| path.strip_prefix(&dir).ok())
                     .map(|suffix| actual.join(suffix))
-                    .collect();
-                policy.protect(
-                    &actual,
-                    &mapped.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
-                );
-            }
+                    .collect()
+            };
+            let base = if actual == dir { &root } else { &actual };
+            protect_symlinks(
+                policy,
+                base,
+                &actual,
+                depth,
+                &mapped,
+                guards,
+                &mut seen_symlinks,
+            )?;
         }
     }
     policy.protect(&physical(&home.join(".gemini/history"))?, &[]);
@@ -306,7 +338,11 @@ pub(super) fn configure(
             "conversation_summaries.db-shm",
             "conversation_summaries.db-journal",
         ] {
-            policy.protect(&physical(&root.join(path))?, &[]);
+            let target = physical(&root.join(path))?;
+            policy.protect(&target, &[]);
+            if matches!(path, "conversations" | "brain") {
+                protect_symlinks(policy, &target, &target, 1, &[], guards, &mut seen_symlinks)?;
+            }
         }
     }
     Ok(env)
