@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
-import { openNewChat, startChat } from "../src/state/actions";
+import { openNewChat, selectSession, startChat } from "../src/state/actions";
 import { EMPTY_MODEL_PREFS } from "../src/state/modelPrefs";
 import { usePrefs } from "../src/state/prefs";
 import { restoreSessionList, useMesh } from "../src/state/store";
@@ -38,6 +38,7 @@ beforeEach(() => {
     newChat: null,
     mode: "chat",
     drafts: {},
+    hubDrafts: {},
     timelines: { new: { ...EMPTY_TIMELINE, loaded: true } },
     connection: {
       state: "connected",
@@ -114,4 +115,30 @@ it("首发等待期间切换会话不串台；发送失败把原文留在新会�
   expect(useMesh.getState().activeId).toBe(previous.id);
   expect(useMesh.getState().drafts[previous.id]).toBeUndefined();
   expect(useMesh.getState().drafts[created.id]).toEqual(draft);
+});
+
+it("新建暂离切回沿用原幂等键；建会话失败留稿可重发，成功发出后不再复活", async () => {
+  openNewChat({ noDir: true });
+  const key = useMesh.getState().newChat!.key;
+  useMesh.setState({ drafts: { [key]: draft } });
+  selectSession(previous.id);
+  expect(useMesh.getState().newChat).toBeNull();
+
+  openNewChat();
+  expect(useMesh.getState().newChat?.key).toBe(key);
+
+  vi.mocked(connection.invoke).mockRejectedValueOnce(new Error("临时失败"));
+  expect(await startChat(key, input, draft)).toBe(false);
+  expect(useMesh.getState().newChat?.key).toBe(key);
+  expect(useMesh.getState().drafts[key]).toEqual(draft);
+
+  vi.mocked(connection.invoke).mockResolvedValueOnce({ type: "session", ...created });
+  expect(await startChat(key, input, draft)).toBe(true);
+  expect(connection.invoke).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({ type: "create_session", idempotency_key: key }),
+  );
+  openNewChat();
+  expect(useMesh.getState().newChat?.key).not.toBe(key);
+  expect(useMesh.getState().drafts[key]).toBeUndefined();
 });

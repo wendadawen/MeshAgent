@@ -1,0 +1,419 @@
+// 跨主机切换、通知跳转、新建暂离、移除配对、排队撤回与并发收尾下的本机内存草稿保护测试。
+
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type {
+  BridgeEvent,
+  ClientBridge,
+  HubConnectionState,
+  HubEntry,
+  NotifyTarget,
+} from "../src/bridge/interface";
+import { createMockBridge } from "../src/bridge/mock";
+import { makeSession, PROVIDERS } from "../src/bridge/mockData";
+import type { Command, ImageAttachment, Reply, Session } from "../src/protocol";
+import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
+import { connectHub, pairHub, removeHub, startConnection } from "../src/state/connection";
+import { resetNotificationTarget } from "../src/state/notificationTarget";
+import { usePrefs } from "../src/state/prefs";
+import { useMesh } from "../src/state/store";
+import { draftOf, setDraft } from "../src/state/ui";
+import { Composer } from "../src/views/composer/Composer";
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
+  return { promise, resolve, reject };
+}
+
+const makeHub = (hubId: string, name: string): HubEntry => ({
+  hubId,
+  name,
+  lanUrls: ["ws://127.0.0.1:9000"],
+  relayUrl: null,
+  networkMode: "auto",
+});
+
+const IMG_A: ImageAttachment = { name: "a.png", mime_type: "image/png", data_base64: "QUFB" };
+const IMG_NEW_A: ImageAttachment = { name: "n.png", mime_type: "image/png", data_base64: "TkVX" };
+const IMG_B: ImageAttachment = { name: "b.jpg", mime_type: "image/jpeg", data_base64: "QkJC" };
+
+const BASE_REPLIES: Partial<Record<Command["type"], Reply>> = {
+  list_providers: { type: "providers", providers: PROVIDERS },
+  list_links: { type: "links", links: [] },
+  list_external_mcps: { type: "external_mcps", servers: [] },
+  probe_provider_quotas: { type: "quotas", quotas: [] },
+  current_link: {
+    type: "link",
+    id: "l1",
+    name: "Mac",
+    level: "admin",
+    created_at: 1,
+    last_seen_at: 1,
+    online: true,
+  },
+};
+
+interface HubFixture {
+  entry: HubEntry;
+  sessions: Session[];
+  pendingList?: ReturnType<typeof deferred<Reply>>;
+  onInvoke?: (command: Command) => Promise<Reply> | Reply | undefined;
+}
+
+function createHarness(fixtures: HubFixture[]) {
+  let hubs = fixtures.map((f) => f.entry);
+  const map = new Map(fixtures.map((f) => [f.entry.hubId, f]));
+  const listeners = new Set<(e: BridgeEvent) => void>();
+  const states = new Map<string, HubConnectionState>();
+  const invoked: Array<{ hubId: string; command: Command }> = [];
+  const emit = (e: BridgeEvent) => listeners.forEach((fn) => fn(e));
+  const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
+  const bridge: ClientBridge = {
+    ...createMockBridge(),
+    listHubs: async () => [...hubs],
+    pairHub: async (code) => {
+      const target = map.get(code)?.entry ?? makeHub(code, code);
+      if (!hubs.some((h) => h.hubId === target.hubId)) hubs = [...hubs, target];
+      return target;
+    },
+    removeHub: async (hubId) => {
+      hubs = hubs.filter((h) => h.hubId !== hubId);
+      states.delete(hubId);
+    },
+    connect: async (hubId) => {
+      const entry = map.get(hubId)!.entry;
+      const next: HubConnectionState = {
+        state: "connected",
+        server: {
+          node_id: `node-${hubId}`,
+          name: entry.name,
+          version: "0.5.31",
+          platform: "macos",
+          data_dir: "/tmp",
+          log_path: "",
+        },
+        latestSeq: 1,
+        latencyMs: 2,
+        via: "lan",
+      };
+      states.set(hubId, next);
+      emit({ kind: "state_changed", hubId, connection: next });
+    },
+    disconnect: async (hubId) => {
+      const next: HubConnectionState = { state: "disconnected", reason: null };
+      states.set(hubId, next);
+      emit({ kind: "state_changed", hubId, connection: next });
+    },
+    getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
+    subscribe: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
+    takePendingNotification: async () => null,
+    invoke: async (hubId, command) => {
+      invoked.push({ hubId, command });
+      const fix = map.get(hubId);
+      const custom = fix?.onInvoke?.(command);
+      if (custom !== undefined) return custom;
+      if (command.type === "list_sessions") {
+        return fix?.pendingList
+          ? fix.pendingList.promise
+          : { type: "sessions", sessions: fix?.sessions ?? [] };
+      }
+      if (command.type === "get_hub_settings") {
+        return {
+          type: "hub_settings",
+          name: fix?.entry.name ?? hubId,
+          idle_minutes: 0,
+          enabled_models: {},
+          delegated_models: {},
+          auto_compact: {},
+          model_prefs: {},
+          relay_url: null,
+        };
+      }
+      if (command.type === "get_session") {
+        return {
+          type: "session_detail",
+          session: fix?.sessions.find((s) => s.id === command.session_id) ?? makeSession(),
+          events: [],
+          has_more: false,
+          queue: [],
+          pending_approvals: [],
+          pending_questions: [],
+        };
+      }
+      return BASE_REPLIES[command.type] ?? { type: "ok" };
+    },
+  };
+  return { bridge, map, invoked, tap };
+}
+
+describe("draftReturn 草稿往返保护", () => {
+  let stopConn: (() => void) | null = null;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    usePrefs.setState({ lastHubId: null, lastByHub: {} });
+    useMesh.setState({
+      hubs: [],
+      hubId: null,
+      connection: { state: "disconnected", reason: null },
+      sessions: [],
+      activeId: null,
+      newChat: null,
+      mode: "chat",
+      settingsPage: null,
+      narrowView: "list",
+      timelines: {},
+      drafts: {},
+      hubDrafts: {},
+      queues: {},
+      notificationTarget: null,
+    });
+    resetNotificationTarget();
+  });
+
+  afterEach(() => {
+    stopConn?.();
+    stopConn = null;
+    resetNotificationTarget();
+    cleanup();
+  });
+
+  const boot = (fixtures: HubFixture[]) => {
+    stopConn?.();
+    const h = createHarness(fixtures);
+    stopConn = startConnection(h.bridge);
+    return h;
+  };
+  const mutations = (invoked: Array<{ command: Command }>) =>
+    invoked.filter(
+      ({ command }) => command.type === "send_message" || command.type === "create_session",
+    );
+
+  it("同 Hub 切会话、即时与待决通知跳离新建后，回原会话和新建都能恢复文字图片且不自动发送", async () => {
+    const s1 = makeSession({ id: "s1", title: "会话1", cwd: "/repo-a" });
+    const s2 = makeSession({ id: "s2", title: "会话2", cwd: "/repo-a" });
+    const h = boot([{ entry: makeHub("hub-a", "Hub A"), sessions: [s1, s2] }]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+
+    setDraft("s1", { text: "原有草稿", images: [IMG_A] });
+    openNewChat({ dir: "/repo-a", noDir: false });
+    const firstKey = useMesh.getState().newChat!.key;
+    setDraft(firstKey, { text: "新建草稿", images: [IMG_NEW_A] });
+
+    h.tap({ hubId: "hub-a", sessionId: "s2", kind: "approval", requestId: "req-1" });
+    expect(useMesh.getState().activeId).toBe("s2");
+    expect(useMesh.getState().newChat).toBeNull();
+
+    selectSession("s1");
+    expect(draftOf("s1")).toEqual({ text: "原有草稿", images: [IMG_A] });
+    openNewChat();
+    expect(useMesh.getState().newChat).toEqual({ key: firstKey, dir: "/repo-a", noDir: false });
+    expect(draftOf(firstKey)).toEqual({ text: "新建草稿", images: [IMG_NEW_A] });
+
+    selectSession("s2");
+    openNewChat();
+    expect(useMesh.getState().newChat?.key).toBe(firstKey);
+
+    const pendingList = deferred<Reply>();
+    h.map.get("hub-a")!.pendingList = pendingList;
+    await connectHub("hub-a");
+    h.tap({ hubId: "hub-a", sessionId: "s2", kind: "done", turnId: "t1" });
+    pendingList.resolve({ type: "sessions", sessions: [s1, s2] });
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s2"));
+
+    openNewChat();
+    expect(useMesh.getState().newChat?.key).toBe(firstKey);
+    expect(draftOf(firstKey)).toEqual({ text: "新建草稿", images: [IMG_NEW_A] });
+    expect(mutations(h.invoked)).toHaveLength(0);
+  });
+
+  it("A→B→A 手动与通知切换均恢复文字图片，同 ID 不串台、不落盘且移除配对即清理不复活", async () => {
+    const h = boot([
+      {
+        entry: makeHub("hub-a", "Hub A"),
+        sessions: [
+          makeSession({ id: "same-id", title: "A 同名", cwd: "/a" }),
+          makeSession({ id: "sa2", title: "A2", cwd: "/a" }),
+        ],
+      },
+      {
+        entry: makeHub("hub-b", "Hub B"),
+        sessions: [
+          makeSession({ id: "same-id", title: "B 同名", cwd: "/b" }),
+          makeSession({ id: "sb2", title: "B2", cwd: "/b" }),
+        ],
+      },
+    ]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+
+    setDraft("same-id", { text: "A 草稿", images: [IMG_A] });
+    openNewChat({ dir: "/a", noDir: false });
+    const keyA = useMesh.getState().newChat!.key;
+    setDraft(keyA, { text: "A 新建", images: [IMG_NEW_A] });
+    expect(JSON.stringify(window.localStorage)).not.toContain("A 草稿");
+
+    await connectHub("hub-b");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    expect(draftOf("same-id")).toEqual({ text: "", images: [] });
+    setDraft("same-id", { text: "B 草稿", images: [IMG_B] });
+
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    expect(draftOf("same-id")).toEqual({ text: "A 草稿", images: [IMG_A] });
+    openNewChat();
+    expect(useMesh.getState().newChat?.key).toBe(keyA);
+
+    h.tap({ hubId: "hub-b", sessionId: "sb2", kind: "approval", requestId: "ap-b" });
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("sb2"));
+    expect(draftOf("same-id")).toEqual({ text: "B 草稿", images: [IMG_B] });
+
+    h.tap({ hubId: "hub-a", sessionId: "sa2", kind: "done", turnId: "t-a" });
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("sa2"));
+    expect(draftOf("same-id")).toEqual({ text: "A 草稿", images: [IMG_A] });
+    expect(mutations(h.invoked)).toHaveLength(0);
+
+    await removeHub("hub-b");
+    expect(draftOf("same-id")).toEqual({ text: "A 草稿", images: [IMG_A] });
+    await pairHub("hub-b");
+    await connectHub("hub-b");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    expect(draftOf("same-id")).toEqual({ text: "", images: [] });
+    setDraft("same-id", { text: "B 新留存", images: [IMG_B] });
+
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    await removeHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-b"));
+    expect(draftOf("same-id")).toEqual({ text: "B 新留存", images: [IMG_B] });
+
+    await pairHub("hub-a");
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    expect(draftOf("same-id")).toEqual({ text: "", images: [] });
+    openNewChat();
+    expect(useMesh.getState().newChat?.key).not.toBe(keyA);
+  });
+
+  it("跨主机在途发送成功不复活/失败保留，新建并发去重且切走不补发，排队撤回还原原 Hub 且移除不复活", async () => {
+    const sA = makeSession({ id: "same-id", title: "A" });
+    const createdA = makeSession({ id: "created-a", title: "新建A" });
+    let sendD = deferred<Reply>();
+    let createD = deferred<Reply>();
+    let cancelD = deferred<Reply>();
+
+    const h = boot([
+      {
+        entry: makeHub("hub-a", "Hub A"),
+        sessions: [sA],
+        onInvoke: (cmd) =>
+          cmd.type === "send_message"
+            ? sendD.promise
+            : cmd.type === "create_session"
+              ? createD.promise
+              : cmd.type === "cancel_queued_message"
+                ? cancelD.promise
+                : undefined,
+      },
+      { entry: makeHub("hub-b", "Hub B"), sessions: [makeSession({ id: "same-id", title: "B" })] },
+    ]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+
+    // 1. 在途发送成功：不误清 B 同名草稿，切回 A 不复活。
+    setDraft("same-id", { text: "相同文案", images: [] });
+    const snapOk = draftOf("same-id");
+    const pOk = send("same-id", snapOk.text, snapOk.images, false, snapOk);
+    await connectHub("hub-b");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    setDraft("same-id", { text: "相同文案", images: [] });
+    sendD.resolve({ type: "ok" });
+    expect(await pOk).toBe(true);
+    expect(draftOf("same-id").text).toBe("相同文案");
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    expect(draftOf("same-id")).toEqual({ text: "", images: [] });
+
+    // 2. 在途发送失败：切回 A 草稿仍在且不自动重发。
+    sendD = deferred<Reply>();
+    setDraft("same-id", { text: "失败留存", images: [IMG_A] });
+    const snapFail = draftOf("same-id");
+    const pFail = send("same-id", snapFail.text, snapFail.images, false, snapFail);
+    await connectHub("hub-b");
+    sendD.reject(new Error("断线"));
+    expect(await pFail).toBe(false);
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    expect(draftOf("same-id")).toEqual({ text: "失败留存", images: [IMG_A] });
+
+    // 3. 排队撤回在途切到 B：成功还原到原 Hub A，绝不写入 B 同名会话。
+    useMesh.setState({
+      queues: { "same-id": [{ id: "q1", text: "撤回内容", images: [IMG_NEW_A], queued_at: 1 }] },
+    });
+    const view = render(<Composer session={sA} />);
+    fireEvent.click(screen.getByTitle("撤回并编辑"));
+    await connectHub("hub-b");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    cancelD.resolve({ type: "ok" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(draftOf("same-id")).toEqual({ text: "相同文案", images: [] });
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
+    expect(draftOf("same-id")).toEqual({
+      text: "撤回内容\n失败留存",
+      images: [IMG_NEW_A, IMG_A],
+    });
+    view.unmount();
+
+    // 4. 新建并发去重，在途切到 B 后建会话成功不后台发消息，回 A 落入新会话不复活旧 key。
+    openNewChat({ noDir: true });
+    const newKey = useMesh.getState().newChat!.key;
+    setDraft(newKey, { text: "首发待发", images: [IMG_NEW_A] });
+    const newDraft = draftOf(newKey);
+    const input = {
+      provider: "codex" as const,
+      model: "mock",
+      effort: null,
+      fast: false,
+      thinking: false,
+      dir: null,
+      permission: "ask" as const,
+    };
+    const c1 = startChat(newKey, input, newDraft);
+    const c2 = startChat(newKey, input, newDraft);
+    expect(await c2).toBe(false);
+    expect(h.invoked.filter(({ command }) => command.type === "create_session")).toHaveLength(1);
+    await connectHub("hub-b");
+    const sendsBefore = h.invoked.filter(({ command }) => command.type === "send_message").length;
+    createD.resolve({ type: "session", ...createdA });
+    expect(await c1).toBe(false);
+    expect(h.invoked.filter(({ command }) => command.type === "send_message")).toHaveLength(
+      sendsBefore,
+    );
+    h.map.get("hub-a")!.sessions = [createdA, sA];
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("created-a"));
+    expect(draftOf("created-a")).toEqual(newDraft);
+    openNewChat();
+    expect(useMesh.getState().newChat?.key).not.toBe(newKey);
+
+    // 5. 撤回在途移除原 Hub：回包成功绝不复活旧草稿。
+    cancelD = deferred<Reply>();
+    selectSession("same-id");
+    useMesh.setState({
+      queues: { "same-id": [{ id: "q2", text: "已删主机撤回", images: [], queued_at: 2 }] },
+    });
+    render(<Composer session={sA} />);
+    fireEvent.click(screen.getByTitle("撤回并编辑"));
+    await removeHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-b"));
+    cancelD.resolve({ type: "ok" });
+    await Promise.resolve();
+    await Promise.resolve();
+    await pairHub("hub-a");
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("created-a"));
+    expect(draftOf("same-id")).toEqual({ text: "", images: [] });
+  });
+});

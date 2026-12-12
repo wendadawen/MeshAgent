@@ -1,6 +1,7 @@
 // 通知点击定位：仅保留单条待定位目标，复用现有 Hub 代际号、会话列表就绪点与对话滚动。
 
 import type { NotifyKind, NotifyTarget } from "../bridge/interface";
+import { stashCurrentNewChat } from "./drafts";
 import { useMesh } from "./store";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
@@ -230,7 +231,8 @@ function applyToCurrentHub(id: number, target: NotifyTarget): string | null {
     return null;
   }
   // 纯导航：复用 ChatView 既有加载与滚动逻辑，不标已读、不改草稿、不自动审批或发言。
-  useMesh.setState({
+  useMesh.setState((s) => ({
+    ...stashCurrentNewChat(s),
     activeId: session.id,
     newChat: null,
     mode: "chat",
@@ -239,6 +241,6 @@ function applyToCurrentHub(id: number, target: NotifyTarget): string | null {
     dialog: null,
     lightbox: null,
     notificationTarget: { ...target, id, sessionId: session.id },
-  });
+  }));
   return session.id;
 }

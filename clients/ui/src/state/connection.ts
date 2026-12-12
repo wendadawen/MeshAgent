@@ -13,6 +13,7 @@ import type {
 import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../protocol";
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
+import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { fail, reportError } from "./errors";
 import * as localHub from "./localHub";
 import { EMPTY_MODEL_PREFS, normalizeModelPrefs } from "./modelPrefs";
@@ -27,11 +28,14 @@ let bridge: ClientBridge | null = null;
 let generation = 0;
 /** 单调递增的 Hub 切换代际号：切 Hub 或移除 Hub 时立即递增，系统性作废所有在途旧回包。 */
 let hubEpoch = 0;
+const hubGen = new Map<string, number>();
 /** 切 Hub 时同步清空 16ms 事件批处理队列，杜绝旧定时器误丢新 Hub 事件。 */
 let clearPendingBatch: () => void = () => undefined;
 
 export const currentHubEpoch = () => hubEpoch;
 export const isHubEpoch = (epoch: number) => epoch === hubEpoch;
+export const currentHubGen = (hubId: string | null) => (hubId ? (hubGen.get(hubId) ?? 0) : 0);
+export const isHubGen = (hubId: string | null, gen: number) => currentHubGen(hubId) === gen;
 const advanceHubEpoch = () => {
   hubEpoch += 1;
   clearPendingBatch();
@@ -146,6 +150,7 @@ const connectFromNotification = (hubId: string) => connectHub(hubId, { fromNotif
 export function startConnection(b: ClientBridge): () => void {
   bridge = b;
   const gen = (generation += 1);
+  hubGen.clear();
   notifyNav.resetNotificationTarget();
   const pending: EventEnvelope[] = [];
   let timer = 0;
@@ -212,7 +217,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = usePrefs.subscribe((state, prev) => {
     if (state.notify !== prev.notify) pushNotifyPrefs();
   });
-  useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB });
+  useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB, hubDrafts: {} });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
@@ -249,8 +254,8 @@ async function bootstrap(b: ClientBridge, gen: number) {
   }
 }
 
-/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据、浮层与工作区白屏）。 */
-function clearHubState() {
+/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，切离主机时保留按 Hub 隔离的内存草稿）。 */
+function clearHubState(prevHubId: string | null, nextHubId: string | null, dropHubId?: string) {
   loadingBuffers.clear();
   useMesh.setState((s) => ({
     ...EMPTY_LIVE_STATE,
@@ -268,8 +273,9 @@ function clearHubState() {
     processes: [],
     sessions: [],
     activeId: null,
-    newChat: null,
-    drafts: {},
+    ...(dropHubId
+      ? { drafts: {}, newChat: null, hubDrafts: dropHubDrafts(s.hubDrafts, dropHubId) }
+      : switchHubDrafts(s, prevHubId, nextHubId)),
     panels: {},
     composerInsert: null,
     fileOpenRequest: null,
@@ -289,9 +295,8 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
   const epoch = advanceHubEpoch();
-  if (prevHubId && prevHubId !== hubId) {
-    clearHubState();
-  }
+  if (prevHubId && prevHubId !== hubId) clearHubState(prevHubId, hubId);
+  else if (!prevHubId) useMesh.setState((s) => switchHubDrafts(s, null, hubId));
   usePrefs.getState().set({ lastHubId: hubId });
   useMesh.setState({
     hubId,
@@ -370,25 +375,24 @@ export async function pairHub(code: string): Promise<HubEntry> {
 export async function removeHub(hubId: string) {
   const b = requireBridge();
   notifyNav.clearNotificationTarget(hubId);
+  hubGen.set(hubId, currentHubGen(hubId) + 1);
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
-    clearHubState();
+    clearHubState(null, null, hubId);
     useMesh.setState({
       hubId: null,
       hubName: "Hub",
       connection: { state: "disconnected", reason: null },
     });
+  } else {
+    useMesh.setState((s) => ({ hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
   }
   await b.removeHub(hubId);
   const hubs = await b.listHubs();
   useMesh.setState({ hubs });
-  if (hubs.length === 0) {
-    usePrefs.getState().set({ lastHubId: null });
-  }
-  if (wasCurrent && isHubEpoch(epoch) && hubs[0]) {
-    await connectHub(hubs[0].hubId);
-  }
+  if (hubs.length === 0) usePrefs.getState().set({ lastHubId: null });
+  if (wasCurrent && isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
 }
 
 function onConnection(next: HubConnectionState) {

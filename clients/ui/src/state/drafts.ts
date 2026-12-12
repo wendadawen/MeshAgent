@@ -1,0 +1,241 @@
+// 仅存本 Link 内存的按 Hub 草稿暂存与新建草稿保护（不落盘、不上传、不跨 Hub 混用）。
+
+import type { Draft } from "./types";
+
+export interface NewChatDraft {
+  key: string;
+  dir: string | null;
+  noDir: boolean;
+}
+
+export interface HubDraftCache {
+  drafts: Record<string, Draft>;
+  newChat: NewChatDraft | null;
+}
+
+interface DraftSlice {
+  hubId: string | null;
+  hubs: ReadonlyArray<{ hubId: string }>;
+  drafts: Record<string, Draft>;
+  newChat: NewChatDraft | null;
+  hubDrafts: Record<string, HubDraftCache>;
+}
+
+type DraftPatch = Partial<Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts">>;
+type NewChatOpts = { dir?: string | null; noDir?: boolean; initialDraft?: string };
+
+export const EMPTY_DRAFT: Draft = { text: "", images: [] };
+
+const hasDraft = (draft: Draft | undefined | null): draft is Draft =>
+  Boolean(draft && (draft.text.length > 0 || draft.images.length > 0));
+
+function mergeDrafts(first: Draft, second: Draft | undefined, maxImages?: number): Draft {
+  const images = hasDraft(second) ? [...first.images, ...second.images] : first.images;
+  const text =
+    hasDraft(second) && first.text.trim() && second.text.trim()
+      ? `${first.text}\n${second.text}`
+      : first.text || second?.text || "";
+  return { text, images: maxImages ? images.slice(0, maxImages) : images };
+}
+
+function pruneDrafts(drafts: Record<string, Draft>): Record<string, Draft> {
+  const next: Record<string, Draft> = {};
+  for (const [id, draft] of Object.entries(drafts)) {
+    if (hasDraft(draft)) next[id] = draft;
+  }
+  return next;
+}
+
+export function dropHubDrafts(
+  hubDrafts: Record<string, HubDraftCache>,
+  hubId: string,
+): Record<string, HubDraftCache> {
+  if (!(hubId in hubDrafts)) return hubDrafts;
+  const { [hubId]: _removed, ...rest } = hubDrafts;
+  return rest;
+}
+
+function setHubCache(
+  hubDrafts: Record<string, HubDraftCache>,
+  hubId: string,
+  cache: HubDraftCache,
+): Record<string, HubDraftCache> {
+  return Object.keys(cache.drafts).length === 0 && !cache.newChat
+    ? dropHubDrafts(hubDrafts, hubId)
+    : { ...hubDrafts, [hubId]: cache };
+}
+
+function clearStashedKey(
+  hubDrafts: Record<string, HubDraftCache>,
+  hubId: string | null,
+  key: string,
+): Record<string, HubDraftCache> {
+  const cache = hubId ? hubDrafts[hubId] : undefined;
+  return cache?.newChat?.key === key
+    ? setHubCache(hubDrafts, hubId!, { ...cache, newChat: null })
+    : hubDrafts;
+}
+
+/** 切离新建页到同 Hub 已有会话或通知目标时，仅暂存非空的新建草稿元信息。 */
+export function stashCurrentNewChat(
+  s: Pick<DraftSlice, "hubId" | "drafts" | "newChat" | "hubDrafts">,
+): DraftPatch {
+  if (!s.newChat) return {};
+  const { key } = s.newChat;
+  if (!s.hubId || !hasDraft(s.drafts[key])) {
+    if (!(key in s.drafts)) return {};
+    const { [key]: _empty, ...drafts } = s.drafts;
+    return { drafts };
+  }
+  const prev = s.hubDrafts[s.hubId];
+  let drafts = s.drafts;
+  if (prev?.newChat && prev.newChat.key !== key && prev.newChat.key in drafts) {
+    const { [prev.newChat.key]: _stale, ...rest } = drafts;
+    drafts = rest;
+  }
+  return {
+    drafts,
+    hubDrafts: setHubCache(s.hubDrafts, s.hubId, {
+      drafts: prev?.drafts ?? {},
+      newChat: s.newChat,
+    }),
+  };
+}
+
+const matchesNewChat = (e: NewChatDraft, o: NewChatOpts, dir: string | null, noDir: boolean) =>
+  !o.initialDraft &&
+  ((o.dir === undefined && o.noDir === undefined) || (e.dir === dir && e.noDir === noDir));
+
+/** 打开新建页时优先恢复当前或暂存的未发新建草稿，否则创建新 key 并保护已有非空草稿。 */
+export function prepareNewChatState(
+  s: Pick<DraftSlice, "hubId" | "drafts" | "newChat" | "hubDrafts">,
+  options: NewChatOpts,
+  dir: string | null,
+  noDir: boolean,
+  makeKey: () => string,
+): DraftPatch {
+  if (s.newChat && matchesNewChat(s.newChat, options, dir, noDir)) return {};
+  const stashed = s.hubId ? (s.hubDrafts[s.hubId]?.newChat ?? null) : null;
+  if (stashed && hasDraft(s.drafts[stashed.key]) && matchesNewChat(stashed, options, dir, noDir)) {
+    return { newChat: stashed, hubDrafts: clearStashedKey(s.hubDrafts, s.hubId, stashed.key) };
+  }
+  const prev = stashCurrentNewChat(s);
+  const key = makeKey();
+  const drafts = options.initialDraft
+    ? { ...(prev.drafts ?? s.drafts), [key]: { text: options.initialDraft, images: [] } }
+    : prev.drafts;
+  return {
+    ...(prev.hubDrafts ? { hubDrafts: prev.hubDrafts } : {}),
+    newChat: { key, dir, noDir },
+    ...(drafts ? { drafts } : {}),
+  };
+}
+
+/** 切换 Hub 时按 Hub 隔离保存旧主机非空草稿并恢复目标主机草稿，保持快照引用不变。 */
+export function switchHubDrafts(
+  s: Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts">,
+  prevHubId: string | null,
+  nextHubId: string | null,
+): Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts"> {
+  let hubDrafts = s.hubDrafts;
+  if (prevHubId) {
+    const saved = pruneDrafts(s.drafts);
+    const prevNew = hubDrafts[prevHubId]?.newChat ?? null;
+    const savedNewChat =
+      s.newChat && hasDraft(saved[s.newChat.key])
+        ? s.newChat
+        : prevNew && hasDraft(saved[prevNew.key])
+          ? prevNew
+          : null;
+    hubDrafts = setHubCache(hubDrafts, prevHubId, { drafts: saved, newChat: savedNewChat });
+  }
+  if (!nextHubId) return { drafts: {}, newChat: null, hubDrafts };
+  const target = hubDrafts[nextHubId];
+  const drafts = target ? pruneDrafts(target.drafts) : {};
+  const restoredNewChat =
+    target?.newChat && hasDraft(drafts[target.newChat.key]) ? target.newChat : null;
+  hubDrafts = setHubCache(hubDrafts, nextHubId, { drafts: {}, newChat: restoredNewChat });
+  return { drafts, newChat: null, hubDrafts };
+}
+
+/** 按归属 Hub 更新草稿（当前 Hub 写 live drafts，后台已配对 Hub 写 hubDrafts，已移除 Hub 忽略）。 */
+function patchTargetHub(
+  s: DraftSlice,
+  targetHubId: string | null,
+  edit: (
+    drafts: Record<string, Draft>,
+    isCurrent: boolean,
+    cache?: HubDraftCache,
+  ) => { drafts: Record<string, Draft>; clearKey?: string } | null,
+): DraftPatch {
+  if (s.hubId === targetHubId) {
+    const res = edit(s.drafts, true, targetHubId ? s.hubDrafts[targetHubId] : undefined);
+    if (!res) return {};
+    return {
+      drafts: res.drafts,
+      ...(res.clearKey
+        ? { hubDrafts: clearStashedKey(s.hubDrafts, targetHubId, res.clearKey) }
+        : {}),
+    };
+  }
+  if (!targetHubId || !s.hubs.some((h) => h.hubId === targetHubId)) return {};
+  const cache = s.hubDrafts[targetHubId];
+  const res = edit(cache?.drafts ?? {}, false, cache);
+  if (!res) return {};
+  const newChat =
+    res.clearKey && cache?.newChat?.key === res.clearKey ? null : (cache?.newChat ?? null);
+  return { hubDrafts: setHubCache(s.hubDrafts, targetHubId, { drafts: res.drafts, newChat }) };
+}
+
+/** 发送成功后仅按不可变草稿快照引用清理一次，重输同文案或跨主机同名会话绝不误清。 */
+export function clearSentDraft(
+  s: DraftSlice,
+  targetHubId: string | null,
+  sessionId: string,
+  expected: Draft,
+): DraftPatch {
+  return patchTargetHub(s, targetHubId, (drafts, isCurrent) => {
+    if (drafts[sessionId] !== expected) return null;
+    if (isCurrent) return { drafts: { ...drafts, [sessionId]: { text: "", images: [] } } };
+    const { [sessionId]: _done, ...rest } = drafts;
+    return { drafts: rest };
+  });
+}
+
+/** 建会话成功后迁出新建草稿 key；切离原 Hub 时将未发内容留在该 Hub 新会话而不自动补发。 */
+export function commitCreatedNewChatDraft(
+  s: DraftSlice,
+  targetHubId: string | null,
+  key: string,
+  sessionId: string,
+  sentDraft: Draft,
+  keepUnsentDraft: boolean,
+): DraftPatch {
+  return patchTargetHub(s, targetHubId, (drafts, isCurrent, cache) => {
+    const latest = drafts[key];
+    const hasKey =
+      hasDraft(latest) || (isCurrent && s.newChat?.key === key) || cache?.newChat?.key === key;
+    if (keepUnsentDraft && !hasKey) return null;
+    const next = { ...drafts };
+    delete next[key];
+    if (keepUnsentDraft) {
+      next[sessionId] = mergeDrafts(hasDraft(latest) ? latest : sentDraft, next[sessionId]);
+    } else if (latest && latest !== sentDraft) {
+      next[sessionId] = latest;
+    }
+    return { drafts: next, clearKey: key };
+  });
+}
+
+/** 将首发失败或排队撤回的内容前置还原到归属 Hub 的目标会话；已移除的 Hub 不再复活。 */
+export function prependHubDraft(
+  s: DraftSlice,
+  targetHubId: string | null,
+  sessionId: string,
+  draft: Draft,
+  maxImages?: number,
+): DraftPatch {
+  return patchTargetHub(s, targetHubId, (drafts) => ({
+    drafts: { ...drafts, [sessionId]: mergeDrafts(draft, drafts[sessionId], maxImages) },
+  }));
+}
