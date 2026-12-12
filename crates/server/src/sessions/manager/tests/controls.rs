@@ -2,7 +2,6 @@
 
 mod boundary;
 mod stop_race;
-mod stop_race_harness;
 
 use std::path::PathBuf;
 
