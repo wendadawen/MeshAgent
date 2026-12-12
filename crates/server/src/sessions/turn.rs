@@ -11,7 +11,9 @@ use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
-use crate::sessions::collab::{CollabDispatch, CollabFinish, publish_turn_finished};
+use crate::sessions::collab::{
+    CollabDispatch, CollabFinish, publish_collab_turn_locked, publish_turn_finished,
+};
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::handoff::{build_handoff_context, wrap_with_handoff};
 use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
@@ -303,6 +305,16 @@ async fn reserve_turn(
             {
                 Ok(saved) => {
                     let _ = engine.events.send(started_env);
+                    if let Err(err) =
+                        publish_collab_turn_locked(engine, &guard, saved.clone()).await
+                    {
+                        tracing::warn!(
+                            parent_id = %saved.parent_id,
+                            child_id = %saved.child_id,
+                            turn_id = %saved.turn_id,
+                            "广播协作开始事件失败: {err}"
+                        );
+                    }
                     Some(saved)
                 }
                 Err(err) => {
