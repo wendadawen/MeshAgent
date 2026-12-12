@@ -56,3 +56,126 @@ async fn attach_retries_http_500_using_current_owned_page() {
         std::fs::remove_dir_all(dir).unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn cdp_targets_and_unmanaged_activate_isolate_unknown_and_concurrent_sessions() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::Message;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let browser_url = format!("ws://127.0.0.1:{port}/devtools/browser/shared");
+        let version = json!({ "webSocketDebuggerUrl": browser_url }).to_string();
+        let initial_list = json!([
+            {
+                "id": "t-a", "type": "page", "title": "A", "url": "https://a.test",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-a"),
+            },
+            {
+                "id": "t-b", "type": "page", "title": "B", "url": "https://b.test",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-b"),
+            },
+            {
+                "id": "t-ext", "type": "page", "title": "Ext", "url": "https://ext.test",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-ext"),
+            },
+            {
+                "id": "t-blank", "type": "page", "title": "Blank", "url": "about:blank",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-blank"),
+            }
+        ])
+        .to_string();
+        let created_c = json!({
+            "id": "t-c", "type": "page", "title": "C", "url": "about:blank",
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-c"),
+        })
+        .to_string();
+
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { break };
+                        let version = version.clone();
+                        let list = initial_list.clone();
+                        let created = created_c.clone();
+                        tokio::spawn(async move {
+                            let mut peek = [0u8; 512];
+                            let Ok(n) = socket.peek(&mut peek).await else { return };
+                            let head = String::from_utf8_lossy(&peek[..n]).to_ascii_lowercase();
+                            if head.contains("upgrade: websocket") {
+                                if let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await {
+                                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                        if let Ok(cmd) = serde_json::from_str::<Value>(&text)
+                                            && let Some(id) = cmd.get("id").and_then(Value::as_u64)
+                                        {
+                                            let _ = ws.send(Message::Text(
+                                                json!({ "id": id, "result": {} }).to_string().into()
+                                            )).await;
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                            let req = request_header(&mut socket).await;
+                            let body = if req.starts_with("GET /json/version") {
+                                version
+                            } else if req.starts_with("GET /json/list") {
+                                list
+                            } else if req.starts_with("PUT /json/new") || req.starts_with("GET /json/new") {
+                                created
+                            } else {
+                                "{}".into()
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("mesh-web-conn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let manager = WebPreviewManager::new(dir.clone(), tx);
+        manager.last_port.store(port, Ordering::Relaxed);
+        {
+            let mut tabs = manager.tab_owners.lock().await;
+            tabs.select_browser(&browser_url, false, &[]);
+            tabs.register("t-a", "root-a", Some("https://a.test"));
+            tabs.register("t-b", "root-b", Some("https://b.test"));
+            tabs.note_interaction("root-a");
+        }
+
+        let a_targets = manager.cdp_targets(port, Some("root-a")).await.unwrap();
+        assert_eq!(a_targets.len(), 1);
+        assert_eq!(a_targets[0].id, "t-a");
+        let b_targets = manager.cdp_targets(port, Some("root-b")).await.unwrap();
+        assert_eq!(b_targets.len(), 1);
+        assert_eq!(b_targets[0].id, "t-b");
+
+        // 外部浏览器上无归属空白页不能被新会话抢占，应新建自有标签。
+        let c_targets = manager
+            .activate_browser(port, false, Some("root-c"))
+            .await
+            .unwrap();
+        assert_eq!(c_targets.len(), 1);
+        assert_eq!(c_targets[0].id, "t-c");
+        assert_eq!(manager.tab_owners.lock().await.owner_of("t-blank"), None);
+
+        manager.monitor.lock().await.take();
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    })
+    .await
+    .unwrap();
+}
