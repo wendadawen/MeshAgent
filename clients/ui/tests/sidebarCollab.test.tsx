@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as actionsMod from "../src/state/actions";
 import * as connection from "../src/state/connection";
-import { useMesh } from "../src/state/store";
+import { restoreSessionList, useMesh } from "../src/state/store";
 import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
@@ -199,7 +199,6 @@ describe("侧栏主会话视图与父归档整体确认", () => {
           summary: "rm -rf build",
           detail: "清理构建目录",
           created_at: Date.now() - 5_000,
-          awaiting_parent: false,
           history: false,
         },
       ],
@@ -368,5 +367,41 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       expect(archiveSpy).toHaveBeenCalledWith("g1", true);
       expect(archiveSpy).toHaveBeenCalledWith("g2", true);
     });
+  });
+
+  it("restoreSessionList 初次只自动选中未归档顶层主会话，同时保留已明确选中的子审批会话", () => {
+    const archivedTop = makeSession({
+      id: "top-arch",
+      title: "已归档顶层",
+      archived: true,
+      updated_at: 5000,
+    });
+    const newerChild = makeSession({
+      id: "child-new",
+      title: "最近更新子审批",
+      parent_id: "top-live",
+      status: "waiting_approval",
+      updated_at: 4000,
+    });
+    const liveTop = makeSession({
+      id: "top-live",
+      title: "活跃主会话",
+      updated_at: 3000,
+    });
+
+    // 初次恢复：即使子会话 updated_at 最新、已归档顶层更新更晚，仍只默认选中未归档顶层主会话
+    useMesh.setState({ activeId: null, newChat: null, sessions: [] });
+    restoreSessionList([archivedTop, newerChild, liveTop]);
+    expect(useMesh.getState().activeId).toBe("top-live");
+
+    // 仅剩子会话与已归档顶层时，不得自动落入隐藏子会话
+    useMesh.setState({ activeId: null, newChat: null, sessions: [] });
+    restoreSessionList([archivedTop, newerChild]);
+    expect(useMesh.getState().activeId).toBeNull();
+
+    // 明确选中待审批子会话后重连刷新，保留该子会话定位
+    useMesh.setState({ activeId: "child-new", newChat: null });
+    restoreSessionList([archivedTop, newerChild, liveTop]);
+    expect(useMesh.getState().activeId).toBe("child-new");
   });
 });

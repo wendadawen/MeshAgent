@@ -227,8 +227,7 @@ impl HubNotifyState {
         match event {
             Event::ApprovalRequested { request } => {
                 let id = request.id.trim();
-                if !request.awaiting_parent
-                    && !id.is_empty()
+                if !id.is_empty()
                     && !self.is_request_resolved(session_id, id)
                     && !self.is_request_notified(session_id, id)
                 {
@@ -423,9 +422,7 @@ impl HubNotifyState {
                 })
             }
             Event::ApprovalRequested { request } => {
-                if request.awaiting_parent
-                    || !self.claim_human_request(prefs, session_id, &request.id)
-                {
+                if !self.claim_human_request(prefs, session_id, &request.id) {
                     return None;
                 }
                 let tool = request.tool_name.trim();

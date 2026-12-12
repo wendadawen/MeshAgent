@@ -315,9 +315,10 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let since = as_i64(since_seq, "since_seq")?;
+        // 在 LIMIT 前排除已退役的 child_archive_failed 旧行，原行仍保留在库中。
         let rows: Vec<EventRow> = sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+             WHERE seq > ? AND event_type <> 'child_archive_failed' ORDER BY seq ASC LIMIT ?",
         )
         .bind(since)
         .bind(i64::from(limit))
@@ -337,7 +338,8 @@ impl Store for SqliteStore {
             Some(cursor) => sqlx::query_as(
                 "SELECT seq, ts, session_id, payload_json FROM ( \
                     SELECT seq, ts, session_id, payload_json FROM events \
-                    WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ? \
+                    WHERE session_id = ? AND seq < ? AND event_type <> 'child_archive_failed' \
+                    ORDER BY seq DESC LIMIT ? \
                  ) ORDER BY seq ASC",
             )
             .bind(session_id)
@@ -349,7 +351,8 @@ impl Store for SqliteStore {
             None => sqlx::query_as(
                 "SELECT seq, ts, session_id, payload_json FROM ( \
                     SELECT seq, ts, session_id, payload_json FROM events \
-                    WHERE session_id = ? ORDER BY seq DESC LIMIT ? \
+                    WHERE session_id = ? AND event_type <> 'child_archive_failed' \
+                    ORDER BY seq DESC LIMIT ? \
                  ) ORDER BY seq ASC",
             )
             .bind(session_id)

@@ -3,7 +3,7 @@ use super::extra::mock_params;
 use super::*;
 use crate::sessions::{CreateChildParams, SwitchAgentParams};
 use crate::storage::Store;
-use mesh_protocol::{DecisionActor, ImageAttachment, TurnKind};
+use mesh_protocol::{ImageAttachment, TurnKind};
 use serde_json::{Value, json};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -51,7 +51,6 @@ async fn request(
         if let Event::ApprovalRequested { request } = e
             && request.history == Some(true)
         {
-            assert!(!request.awaiting_parent);
             assert_eq!(request.session_id, id);
             approval = Some(request.id.clone());
             return true;
@@ -90,16 +89,6 @@ async fn grant_is_explicit_and_the_receipt_binds_source_owner_and_cutoff() -> Re
         m.respond_approval(&me, &id, ApprovalDecision::Allow)
             .await
             .is_err()
-    );
-    assert!(
-        m.respond_approval_as(
-            &me,
-            &id,
-            ApprovalDecision::Allow,
-            DecisionActor::ParentSession
-        )
-        .await
-        .is_err()
     );
     let pending = m.get_session_detail(&me, None, None).await?;
     assert_eq!(pending.pending_approvals.len(), 2);

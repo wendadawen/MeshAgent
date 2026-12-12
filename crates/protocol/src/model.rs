@@ -270,9 +270,6 @@ pub struct ApprovalRequest {
     pub tool_name: String,
     pub summary: String,
     pub detail: Option<String>,
-    /// 子会话请求先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
-    #[serde(default)]
-    pub awaiting_parent: bool,
     #[ts(type = "number")]
     pub created_at: i64,
     // 仅 Hub 发起的跨会话只读请求。必须由人在 Link 上明确选择来源，普通工具审批不能放行。

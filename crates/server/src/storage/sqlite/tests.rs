@@ -373,3 +373,114 @@ async fn migrates_legacy_sessions_table_missing_phase4_columns() -> Result<(), S
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn retired_child_archive_failed_is_preserved_and_excluded_before_limit()
+-> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    let retired_json =
+        r#"{"type":"child_archive_failed","child_id":"c1","title":"旧子","detail":"wt err"}"#;
+    let legacy_ap_json = r#"{"type":"approval_requested","request":{"id":"ap-1","session_id":"s1","tool_name":"shell","summary":"ls","detail":null,"awaiting_parent":true,"created_at":10}}"#;
+    // 构造头、中、尾都夹杂已退役 child_archive_failed 的旧库事件序列：
+    // 1: retired(s1), 2: legacy approval(s1), 3: retired(s1), 4: retired(None), 5: text_delta(s1), 6: retired(s1)
+    for (ts, sid, kind, json) in [
+        (10, Some("s1"), "child_archive_failed", retired_json),
+        (20, Some("s1"), "approval_requested", legacy_ap_json),
+        (30, Some("s1"), "child_archive_failed", retired_json),
+        (40, None, "child_archive_failed", retired_json),
+        (
+            50,
+            Some("s1"),
+            "text_delta",
+            r#"{"type":"text_delta","text":"ok"}"#,
+        ),
+        (60, Some("s1"), "child_archive_failed", retired_json),
+    ] {
+        sqlx::query(
+            "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
+        )
+        .bind(ts)
+        .bind(sid)
+        .bind(kind)
+        .bind(json)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    }
+
+    // 1. 跨会话补齐（limit = 1 逐页推进，不丢夹在中间的有效事件，尾部直接返回空不空转）。
+    let p1 = store.list_events_since(0, 1).await?;
+    assert_eq!(p1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2]);
+    let p2 = store.list_events_since(p1[0].seq, 1).await?;
+    assert_eq!(p2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![5]);
+    assert!(store.list_events_since(p2[0].seq, 1).await?.is_empty());
+
+    // 2. 会话向前分页（limit = 1 逐页向旧翻，跳过尾部与中间旧行，首部旧行不再空转）。
+    let b1 = store.list_session_events_before("s1", None, 1).await?;
+    assert_eq!(b1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![5]);
+    let b2 = store
+        .list_session_events_before("s1", Some(b1[0].seq), 1)
+        .await?;
+    assert_eq!(b2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2]);
+    assert!(
+        store
+            .list_session_events_before("s1", Some(b2[0].seq), 1)
+            .await?
+            .is_empty()
+    );
+
+    // 3. 协作区间查询（含 limit = 1 与不同边界组合）。
+    let r1 = store
+        .list_session_events_range("s1", Some(1), Some(6), 1)
+        .await?;
+    assert_eq!(r1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2]);
+    let r2 = store
+        .list_session_events_range("s1", Some(r1[0].seq + 1), Some(6), 1)
+        .await?;
+    assert_eq!(r2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![5]);
+    assert!(
+        store
+            .list_session_events_range("s1", Some(r2[0].seq + 1), Some(6), 1)
+            .await?
+            .is_empty()
+    );
+    let r_all = store
+        .list_session_events_range("s1", None, None, 10)
+        .await?;
+    assert_eq!(r_all.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 5]);
+
+    // 4. 数据库原行必须保留。
+    let preserved: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM events WHERE event_type = 'child_archive_failed'")
+            .fetch_one(&store.pool)
+            .await
+            .map_err(query_err)?;
+    assert_eq!(preserved.0, 4);
+
+    // 5. 其他坏行绝不静默吞掉异常。
+    sqlx::query(
+        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
+    )
+    .bind(70)
+    .bind(Some("s1"))
+    .bind("unknown_future_event")
+    .bind(r#"{"type":"unknown_future_event"}"#)
+    .execute(&store.pool)
+    .await
+    .map_err(query_err)?;
+    assert!(matches!(
+        store.list_events_since(5, 10).await,
+        Err(StoreError::Codec(_))
+    ));
+    assert!(matches!(
+        store.list_session_events_before("s1", None, 10).await,
+        Err(StoreError::Codec(_))
+    ));
+    assert!(matches!(
+        store
+            .list_session_events_range("s1", Some(6), None, 10)
+            .await,
+        Err(StoreError::Codec(_))
+    ));
+    Ok(())
+}

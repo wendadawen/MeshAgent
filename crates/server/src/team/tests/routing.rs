@@ -22,7 +22,7 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
     .await?;
     let mut rx = sessions.subscribe();
 
-    // 1. Ask 模式父会话：子会话工具审批直达人工（awaiting_parent == false），父会话无权 allow/deny。
+    // 1. Ask 模式父会话：子会话工具审批直达人工，父会话无权 allow/deny。
     let ask_parent = create_parent(&sessions, &work_dir, "Ask父会话", PermissionMode::Ask).await?;
     let (ap_child, ap_turn) =
         spawn_mock_child(&coord, &ask_parent.id, "审批子", "[need_approval] deploy").await?;
@@ -34,10 +34,6 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
         Event::ApprovalRequested { request } => request,
         _ => return Err("预期 ApprovalRequested".into()),
     };
-    assert!(
-        !ap_req.awaiting_parent,
-        "工具权限审批必须直达人工，严禁设置 awaiting_parent"
-    );
     for forbidden in ["allow", "deny"] {
         assert!(
             coord

@@ -302,7 +302,6 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
           tool_name: "shell",
           summary: `/bin/zsh -lc '${cmd}'`,
           detail: `第 ${i + 1} 次审批`,
-          awaiting_parent: false,
           created_at: 0,
         },
       },

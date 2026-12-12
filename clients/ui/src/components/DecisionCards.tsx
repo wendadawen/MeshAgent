@@ -14,7 +14,6 @@ export function ApprovalCard(props: {
   decision: ApprovalDecision | null;
   by: DecisionActor;
   isChild?: boolean;
-  awaitingParent?: boolean;
   cancelled: boolean;
   onDecide: (decision: ApprovalDecision) => void;
 }) {
@@ -24,11 +23,8 @@ export function ApprovalCard(props: {
     <div className={pending ? `${styles.card} ${styles.warn}` : `${styles.card} ${styles.settled}`}>
       <div className={styles.head}>
         <Icon name="alert" size={15} className={pending ? styles.icoWarn : styles.icoMuted} />
-        <b>{pending ? (props.awaitingParent ? "等待父会话审批" : "需要审批") : "审批"}</b>
+        <b>{pending ? "需要审批" : "审批"}</b>
         <span className={styles.chip}>{props.tool}</span>
-        {pending && props.awaitingParent ? (
-          <span className={styles.state}>也可直接人工处理</span>
-        ) : null}
         {pending ? null : props.cancelled ? (
           <span className={styles.state}>已取消</span>
         ) : props.decision === "allow" ? (

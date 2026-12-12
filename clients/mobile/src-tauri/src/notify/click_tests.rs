@@ -56,7 +56,6 @@ fn approval(id: &str, sid: &str, tool: &str, detail: Option<&str>) -> Event {
             tool_name: tool.to_owned(),
             summary: "秘密命令 /Users/alice/.ssh/id_rsa".to_owned(),
             detail: detail.map(str::to_owned),
-            awaiting_parent: false,
             created_at: 0,
             history: None,
         },

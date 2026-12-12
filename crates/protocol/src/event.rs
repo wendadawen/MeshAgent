@@ -61,12 +61,6 @@ pub enum Event {
     SessionUpdated { session: Box<Session> },
     /// 协作轮次状态增量通知（归属父会话落盘以支持断线补齐，不含正文、工具或敏感信息，不进入聊天、交接或历史查阅）。
     CollabTurnUpdated { turn: CollabTurn },
-    /// 父会话或总控工具发起的子会话归档失败，没有对应的客户端请求可回传错误。
-    ChildArchiveFailed {
-        child_id: String,
-        title: String,
-        detail: String,
-    },
     /// 用户消息正式进入当前轮次开始执行（含可选图片附件）。
     UserMessage {
         text: String,
@@ -253,6 +247,50 @@ mod tests {
 
         let decoded: Event = serde_json::from_value(value)?;
         assert_eq!(decoded, Event::CollabTurnUpdated { turn });
+        Ok(())
+    }
+
+    #[test]
+    fn retired_approval_field_and_archive_event_follow_contract() -> Result<(), serde_json::Error> {
+        // 旧 JSON 多余的 awaiting_parent 被忽略，不作为授权字段重新输出。
+        let legacy_ap: Event = serde_json::from_value(serde_json::json!({
+            "type": "approval_requested",
+            "request": {
+                "id": "ap-1",
+                "session_id": "s1",
+                "tool_name": "shell",
+                "summary": "ls",
+                "detail": null,
+                "awaiting_parent": true,
+                "created_at": 100
+            }
+        }))?;
+        let reencoded = serde_json::to_value(&legacy_ap)?;
+        assert!(reencoded["request"].get("awaiting_parent").is_none());
+
+        // 历史 ParentSession 审批回执仍可读。
+        let legacy_res: Event = serde_json::from_value(serde_json::json!({
+            "type": "approval_resolved",
+            "approval_id": "ap-1",
+            "decision": "allow",
+            "resolved_by": "parent_session"
+        }))?;
+        assert!(matches!(
+            legacy_res,
+            Event::ApprovalResolved {
+                resolved_by: DecisionActor::ParentSession,
+                ..
+            }
+        ));
+
+        // 已退役的 child_archive_failed 不能反序列化成其他事件。
+        let retired = serde_json::from_value::<Event>(serde_json::json!({
+            "type": "child_archive_failed",
+            "child_id": "c1",
+            "title": "旧子会话",
+            "detail": "err"
+        }));
+        assert!(retired.is_err());
         Ok(())
     }
 }

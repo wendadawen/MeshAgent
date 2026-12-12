@@ -151,13 +151,12 @@ impl SessionManager {
         Ok(false)
     }
 
-    /// 按指定决策者（`Human` 或 `ParentSession`）响应待处理审批请求。
-    pub async fn respond_approval_as(
+    /// 由用户直接响应待处理审批请求（工具审批仅允许人裁决，历史查阅仅允许拒绝）。
+    pub async fn respond_approval(
         &self,
         session_id: &str,
         approval_id: &str,
         decision: ApprovalDecision,
-        actor: DecisionActor,
     ) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
         live.touch().await;
@@ -168,7 +167,7 @@ impl SessionManager {
                 return Err(SessionError::NotFound(format!("审批不存在: {approval_id}")));
             };
             if item.history == Some(true) {
-                if actor != DecisionActor::Human || decision != ApprovalDecision::Deny {
+                if decision != ApprovalDecision::Deny {
                     return Err(SessionError::InvalidInput(
                         "跨会话查阅必须由用户明确选择来源".into(),
                     ));
@@ -176,11 +175,6 @@ impl SessionManager {
                 drop(state);
                 return super::history::resolve_locked(&self.engine, &live, approval_id, None)
                     .await;
-            }
-            if actor == DecisionActor::ParentSession && !item.awaiting_parent {
-                return Err(SessionError::InvalidInput(
-                    "该审批已升级给人处理，父会话无权再裁决".into(),
-                ));
             }
             state.driver.clone()
         };
@@ -210,7 +204,7 @@ impl SessionManager {
                 approval_id: approval_id.to_owned(),
                 history_source_id: None,
                 decision,
-                resolved_by: actor,
+                resolved_by: DecisionActor::Human,
             },
         )
         .await?;
@@ -401,24 +395,16 @@ impl SessionManager {
             Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
             self.ensure_active_top_parent(parent_id).await?;
         }
-        let (changed, is_question) = {
+        let changed = {
             let mut state = live.inner.lock().await;
             let mut hit = false;
-            let mut question = false;
-            for item in &mut state.pending {
-                if item.id == request_id && item.awaiting_parent {
-                    item.awaiting_parent = false;
-                    hit = true;
-                }
-            }
             for item in &mut state.pending_questions {
                 if item.id == request_id && item.awaiting_parent {
                     item.awaiting_parent = false;
                     hit = true;
-                    question = true;
                 }
             }
-            (hit, question)
+            hit
         };
         if changed {
             engine::publish(
@@ -426,7 +412,7 @@ impl SessionManager {
                 Some(session_id),
                 Event::RequestEscalated {
                     request_id: request_id.to_owned(),
-                    is_question,
+                    is_question: true,
                 },
             )
             .await?;

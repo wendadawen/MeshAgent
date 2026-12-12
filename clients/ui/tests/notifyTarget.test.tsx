@@ -79,7 +79,6 @@ const approvalEv = (id: string, session_id: string, summary = "echo"): MeshEvent
     tool_name: "shell",
     summary,
     detail: null,
-    awaiting_parent: false,
     created_at: 1,
   },
 });

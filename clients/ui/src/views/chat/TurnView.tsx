@@ -203,7 +203,6 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
           decision={part.decision}
           by={part.by}
           isChild={isChild}
-          awaitingParent={part.awaitingParent}
           cancelled={part.cancelled}
           onDecide={(d) => void decide(sessionId, part.id, d)}
         />

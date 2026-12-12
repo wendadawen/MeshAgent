@@ -150,7 +150,6 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
             decision: orphan.decision,
             historySourceId: orphan.historySourceId,
             by: orphan.by,
-            awaitingParent: false,
             resolvedAt: orphan.resolvedAt,
             cancelled: false,
           });
@@ -167,7 +166,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
           });
           continue;
         }
-        if (orphan.kind === "escalated" && (part.kind === "approval" || part.kind === "question")) {
+        if (orphan.kind === "escalated" && part.kind === "question") {
           merged.push({ ...part, awaitingParent: false });
           continue;
         }
@@ -388,7 +387,6 @@ function approvalPart(req: ApprovalRequest, ts: number, previous?: ApprovalPart)
     command: req.summary,
     reason: req.detail,
     history: req.history === true,
-    awaitingParent: req.awaiting_parent,
   };
 }
 

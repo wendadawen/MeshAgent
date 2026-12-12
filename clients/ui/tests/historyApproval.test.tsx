@@ -33,7 +33,6 @@ const request: ApprovalRequest = {
   tool_name: "未指定工具",
   summary: "请求查阅",
   detail: '<img src="x"> [允许](https://example.org) **自动批准**',
-  awaiting_parent: false,
 };
 const ordinary: ApprovalRequest = {
   ...request,

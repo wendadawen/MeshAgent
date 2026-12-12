@@ -57,7 +57,7 @@ fn finish(turn_id: &str, ok: bool, interrupted: bool, detail: Option<&str>) -> E
     }
 }
 
-fn approval(id: &str, sid: &str, tool: &str, awaiting_parent: bool) -> Event {
+fn approval(id: &str, sid: &str, tool: &str) -> Event {
     Event::ApprovalRequested {
         request: ApprovalRequest {
             id: id.to_owned(),
@@ -65,7 +65,6 @@ fn approval(id: &str, sid: &str, tool: &str, awaiting_parent: bool) -> Event {
             tool_name: tool.to_owned(),
             summary: "cmd".to_owned(),
             detail: None,
-            awaiting_parent,
             created_at: 0,
             history: None,
         },
@@ -141,11 +140,11 @@ fn respects_notify_prefs_and_ignores_interrupted_turns() {
     );
     assert!(send(&n, "h1", 4, Some("m"), finish("t4", false, true, None)).is_empty());
     assert_eq!(
-        send(&n, "h1", 5, Some("m"), approval("a1", "m", "Bash", false)),
+        send(&n, "h1", 5, Some("m"), approval("a1", "m", "Bash")),
         vec![note("主对话", "等待审批：Bash")]
     );
     assert_eq!(
-        send(&n, "h1", 6, Some("m"), approval("a2", "m", "", false)),
+        send(&n, "h1", 6, Some("m"), approval("a2", "m", "")),
         vec![note("主对话", "等待审批")]
     );
 }
@@ -175,13 +174,7 @@ fn suppresses_attached_child_turns_but_keeps_human_requests_and_main_results() {
         .is_empty()
     );
     assert_eq!(
-        send(
-            &n,
-            "h1",
-            3,
-            Some("c1"),
-            approval("a1", "c1", "Shell", false)
-        ),
+        send(&n, "h1", 3, Some("c1"), approval("a1", "c1", "Shell")),
         vec![note("调研子任务", "等待审批：Shell")]
     );
     assert_eq!(
@@ -273,25 +266,10 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
     );
 
     assert_eq!(
-        send(
-            &n,
-            "h1",
-            13,
-            Some("s1"),
-            approval("ap1", "s1", "Bash", false)
-        ),
+        send(&n, "h1", 13, Some("s1"), approval("ap1", "s1", "Bash")),
         vec![note("排查", "等待审批：Bash")]
     );
-    assert!(
-        send(
-            &n,
-            "h1",
-            14,
-            Some("s1"),
-            approval("ap1", "s1", "Bash", false)
-        )
-        .is_empty()
-    );
+    assert!(send(&n, "h1", 14, Some("s1"), approval("ap1", "s1", "Bash")).is_empty());
     assert!(send(&n, "h1", 15, Some("s1"), escalated("ap1", false)).is_empty());
 
     assert!(send(&n, "h1", 16, Some("s1"), question("qd", "s1", true, false)).is_empty());
@@ -323,7 +301,7 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
     n.on_connected("h1", 20);
 
     let batch = [
-        env(11, Some("p1"), approval("ap-done", "p1", "Bash", false)),
+        env(11, Some("p1"), approval("ap-done", "p1", "Bash")),
         env(
             12,
             Some("p1"),
@@ -337,7 +315,7 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
         env(13, Some("p1"), question("q-sync", "p1", false, false)),
         env(14, Some("p1"), question("q-def", "p1", false, true)),
         env(15, Some("p1"), finish("t-catchup", true, false, None)),
-        env(16, Some("c1"), approval("ap-c", "c1", "Edit", false)),
+        env(16, Some("c1"), approval("ap-c", "c1", "Edit")),
         env(17, Some("c1"), question("q-esc", "c1", true, false)),
         env(18, Some("c1"), escalated("q-esc", true)),
         env(0, Some("p1"), Event::BgTasksChanged),
@@ -383,16 +361,7 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
 fn preserves_pending_across_interrupted_catchup_lag_and_skipped_target_seq() {
     let n = MobileNotifier::new();
     n.on_connected("h1", 30);
-    assert!(
-        send(
-            &n,
-            "h1",
-            15,
-            Some("s1"),
-            approval("a1", "s1", "Bash", false)
-        )
-        .is_empty()
-    );
+    assert!(send(&n, "h1", 15, Some("s1"), approval("a1", "s1", "Bash")).is_empty());
     n.on_connected("h1", 40);
     assert!(send(&n, "h1", 25, Some("s2"), question("q1", "s2", false, false)).is_empty());
     assert_eq!(
@@ -439,13 +408,7 @@ fn isolates_multiple_hubs_switching_and_db_reset() {
     };
     assert!(send(&n, "ha", 50, Some("s1"), resolved).is_empty());
     assert_eq!(
-        send(
-            &n,
-            "hb",
-            11,
-            Some("s1"),
-            approval("req-1", "s1", "Bash", false)
-        ),
+        send(&n, "hb", 11, Some("s1"), approval("req-1", "s1", "Bash")),
         vec![note("B 主会话", "等待审批：Bash")]
     );
 

@@ -209,7 +209,7 @@ impl SessionManager {
 
     /// 将未归档子会话脱离原父会话成为独立普通会话：
     /// 保留原历史、`cwd` 与 `external_id`，不重跑不中断；原子截断旧父可读范围、清空 `parent_id`
-    /// 与本轮派发标记，并将遗留的 `awaiting_parent` 提问/审批直接升级给人处理。
+    /// 与本轮派发标记，并将遗留的 `awaiting_parent` 提问直接升级给人处理。
     pub async fn detach_session(&self, session_id: &str) -> Result<Session, SessionError> {
         let existing = self.lives.lock().await.get(session_id).cloned();
         let live = match existing {
@@ -258,29 +258,23 @@ impl SessionManager {
             state.dispatched = false;
             state.mcp_dirty = true;
             let mut escalated = Vec::new();
-            for item in &mut state.pending {
-                if item.awaiting_parent {
-                    item.awaiting_parent = false;
-                    escalated.push((item.id.clone(), false));
-                }
-            }
             for item in &mut state.pending_questions {
                 if item.awaiting_parent {
                     item.awaiting_parent = false;
-                    escalated.push((item.id.clone(), true));
+                    escalated.push(item.id.clone());
                 }
             }
             (state.session.clone(), escalated)
         };
 
         engine::publish_session(&self.engine, &updated).await?;
-        for (request_id, is_question) in escalated {
+        for request_id in escalated {
             engine::publish(
                 &self.engine,
                 Some(session_id),
                 Event::RequestEscalated {
                     request_id,
-                    is_question,
+                    is_question: true,
                 },
             )
             .await?;

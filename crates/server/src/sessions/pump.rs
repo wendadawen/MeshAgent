@@ -359,7 +359,6 @@ async fn on_approval(
             tool_name,
             summary,
             detail,
-            awaiting_parent: false,
             created_at: now_ms(),
         };
         state.pending.push(request.clone());

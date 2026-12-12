@@ -218,7 +218,9 @@ export function restoreSessionList(list: Session[]) {
       collabDirty,
       pendingVersion: s.pendingVersion + 1,
       activeId:
-        keepActive || s.newChat ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
+        keepActive || s.newChat
+          ? s.activeId
+          : (sessions.find((x) => !x.archived && !x.parent_id)?.id ?? null),
     };
   });
 }
@@ -283,10 +285,6 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
     if (isEphemeralWorkspaceEvent(env)) {
       emitWorkspaceEvent(env);
     } else {
-      const ev = env.event;
-      if (ev.type === "child_archive_failed") {
-        toast(`子会话「${ev.title || ev.child_id}」归档失败`, "alert", ev.detail, "error");
-      }
       regular.push(env);
     }
   }
@@ -353,15 +351,13 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         }
       } else if (ev.type === "approval_requested") {
         pendingVersion += 1;
-        if (!ev.request.awaiting_parent) {
-          alerts.push({
-            title,
-            kind: "approval",
-            error: null,
-            away,
-            target: buildAlertTarget(s.hubId, sid, "approval", { requestId: ev.request.id }),
-          });
-        }
+        alerts.push({
+          title,
+          kind: "approval",
+          error: null,
+          away,
+          target: buildAlertTarget(s.hubId, sid, "approval", { requestId: ev.request.id }),
+        });
       } else if (ev.type === "question_requested") {
         pendingVersion += 1;
         if (!ev.request.awaiting_parent) {

@@ -272,7 +272,6 @@ impl SessionManager {
                 history: Some(true),
                 summary: "仅可通过选源卡片授权只读快照。普通允许不会授权。".to_owned(),
                 detail: Some(reason.to_owned()),
-                awaiting_parent: false,
                 created_at: now_ms(),
             };
             let mut session = state.session.clone();

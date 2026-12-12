@@ -125,7 +125,6 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
           tool_name: "shell",
           summary: "ls -la",
           detail: "当前为需审批模式",
-          awaiting_parent: false,
           created_at: Date.now(),
         },
       });

@@ -373,13 +373,28 @@ describe("ChatView & Sidebar core interactions", () => {
         decision={null}
         by="human"
         isChild
-        awaitingParent
         cancelled={false}
         onDecide={() => {}}
       />,
     );
-    expect(apWait.container.textContent).toContain("等待父会话审批");
+    expect(apWait.container.textContent).toContain("需要审批");
+    expect(apWait.container.textContent).not.toContain("等待父会话审批");
     apWait.unmount();
+
+    const apLegacyParent = render(
+      <ApprovalCard
+        tool="bash"
+        command="rm -rf tmp"
+        reason={null}
+        decision="allow"
+        by="parent_session"
+        isChild
+        cancelled={false}
+        onDecide={() => {}}
+      />,
+    );
+    expect(apLegacyParent.container.textContent).toContain("父会话已允许");
+    apLegacyParent.unmount();
 
     const apHuman = render(
       <ApprovalCard
@@ -495,7 +510,6 @@ describe("ChatView & Sidebar core interactions", () => {
             tool_name: "shell",
             summary: "echo hi",
             detail: null,
-            awaiting_parent: true,
             created_at: 1100,
           },
         },

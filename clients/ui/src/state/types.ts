@@ -84,7 +84,6 @@ export interface ApprovalPart {
   historySourceId?: string;
   decision: ApprovalDecision | null;
   by: DecisionActor;
-  awaitingParent?: boolean;
   resolvedAt: number | null;
   cancelled: boolean;
 }

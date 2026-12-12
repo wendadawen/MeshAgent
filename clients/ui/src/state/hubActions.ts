@@ -436,7 +436,6 @@ export async function loadPending(): Promise<PendingItem[]> {
           items.push({ kind: "history", sessionId: session.id, ts: a.created_at, id: a.id });
           continue;
         }
-        if (a.awaiting_parent) continue;
         items.push({
           kind: "approval",
           sessionId: session.id,

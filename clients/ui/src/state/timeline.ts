@@ -264,7 +264,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
                 decision: ev.decision,
                 historySourceId: ev.history_source_id,
                 by: ev.resolved_by ?? "human",
-                awaitingParent: false,
                 resolvedAt: env.ts,
               }
             : p,
@@ -310,8 +309,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         t,
         env,
         ev.request_id,
-        (p) =>
-          p.kind === "approval" || p.kind === "question" ? { ...p, awaitingParent: false } : p,
+        (p) => (p.kind === "question" ? { ...p, awaitingParent: false } : p),
         { kind: "escalated" },
       );
     case "context_updated": {

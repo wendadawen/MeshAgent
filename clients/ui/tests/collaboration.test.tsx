@@ -457,7 +457,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
           tool_name: "bash",
           summary: "ls",
           detail: null,
-          awaiting_parent: false,
           created_at: 1027,
         },
       }),

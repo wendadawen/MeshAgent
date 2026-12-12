@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use mesh_protocol::{
-    ApprovalDecision, ApprovalRequest, DecisionActor, Event, EventEnvelope, ImageAttachment,
-    ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStats,
+    ApprovalRequest, Event, EventEnvelope, ImageAttachment, ProviderKind, QuestionRequest,
+    QueuedMessage, Session, SessionStats,
 };
 use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -429,16 +429,6 @@ impl SessionManager {
         )
         .await?;
         Ok(())
-    }
-
-    pub async fn respond_approval(
-        &self,
-        session_id: &str,
-        approval_id: &str,
-        decision: ApprovalDecision,
-    ) -> Result<(), SessionError> {
-        self.respond_approval_as(session_id, approval_id, decision, DecisionActor::Human)
-            .await
     }
 
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中或待审批会话不会被回收。

@@ -373,7 +373,8 @@ pub(super) async fn list_events_range(
     let rows: Vec<EventRow> = match (start_seq, end_seq) {
         (Some(start), Some(end)) => sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE session_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+             WHERE session_id = ? AND seq >= ? AND seq <= ? \
+               AND event_type <> 'child_archive_failed' ORDER BY seq ASC LIMIT ?",
         )
         .bind(session_id)
         .bind(as_i64(start, "start_seq")?)
@@ -384,7 +385,8 @@ pub(super) async fn list_events_range(
         .map_err(query_err)?,
         (Some(start), None) => sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE session_id = ? AND seq >= ? ORDER BY seq ASC LIMIT ?",
+             WHERE session_id = ? AND seq >= ? \
+               AND event_type <> 'child_archive_failed' ORDER BY seq ASC LIMIT ?",
         )
         .bind(session_id)
         .bind(as_i64(start, "start_seq")?)
@@ -394,7 +396,8 @@ pub(super) async fn list_events_range(
         .map_err(query_err)?,
         (None, Some(end)) => sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE session_id = ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+             WHERE session_id = ? AND seq <= ? \
+               AND event_type <> 'child_archive_failed' ORDER BY seq ASC LIMIT ?",
         )
         .bind(session_id)
         .bind(as_i64(end, "end_seq")?)
@@ -404,7 +407,8 @@ pub(super) async fn list_events_range(
         .map_err(query_err)?,
         (None, None) => sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE session_id = ? ORDER BY seq ASC LIMIT ?",
+             WHERE session_id = ? AND event_type <> 'child_archive_failed' \
+             ORDER BY seq ASC LIMIT ?",
         )
         .bind(session_id)
         .bind(i64::from(limit))
