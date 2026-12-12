@@ -13,6 +13,7 @@ import type { Command, EventEnvelope, HubScope, ProviderKind, Reply } from "../p
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { fail, reportError } from "./errors";
+import { adoptLocalHub, bindLocalHub, refreshLocalHub } from "./localHub";
 import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
 import { ingest, loadingBuffers, restoreSessionList, toast, useMesh } from "./store";
@@ -204,9 +205,17 @@ export function startConnection(b: ClientBridge): () => void {
   const offPrefs = usePrefs.subscribe((state, prev) => {
     if (state.notify !== prev.notify) pushNotifyPrefs();
   });
+  const offLocalHub = bindLocalHub({
+    bridge: b,
+    connectHub,
+    stopHub: async () => {
+      await invoke({ type: "stop_hub" });
+    },
+  });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
+    offLocalHub();
     offPrefs();
     offBack();
     offResume();
@@ -231,14 +240,6 @@ async function bootstrap(b: ClientBridge, gen: number) {
   } catch (err) {
     if (gen === generation) reportError(err);
   }
-}
-
-/** 本 Link 还没有任何 Hub、而同机 Hub 正在等待首次配对时，用首次配对码把本 Link 配对上。 */
-async function adoptLocalHub(): Promise<HubEntry[]> {
-  const code = useMesh.getState().localHub.pairingCode;
-  if (!code) return [];
-  await requireBridge().pairHub(code);
-  return requireBridge().listHubs();
 }
 
 /** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，避免残留旧 Hub 数据、浮层与工作区白屏）。 */
@@ -318,45 +319,7 @@ export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): P
   return updated;
 }
 
-/** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则立即重连当前 Hub（不等重连退避）。 */
-export async function startLocalHub() {
-  useMesh.setState({ localHubBusy: true });
-  try {
-    await requireBridge().startLocalHub();
-    await refreshLocalHub();
-    const { hubs, hubId } = useMesh.getState();
-    if (hubId) {
-      await connectHub(hubId);
-      return;
-    }
-    const adopted = hubs.length > 0 ? hubs : await adoptLocalHub();
-    useMesh.setState({ hubs: adopted });
-    if (adopted[0]) await connectHub(adopted[0].hubId);
-  } finally {
-    useMesh.setState({ localHubBusy: false });
-  }
-}
-
-/** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起并重连。 */
-export async function restartLocalHub() {
-  const b = requireBridge();
-  useMesh.setState({ localHubBusy: true });
-  try {
-    await invoke({ type: "stop_hub" });
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
-      const status = await b.localHubStatus();
-      if (!status.running) break;
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 100));
-    }
-    await b.startLocalHub();
-    await refreshLocalHub();
-    const hubId = useMesh.getState().hubId;
-    if (hubId) await connectHub(hubId);
-  } finally {
-    useMesh.setState({ localHubBusy: false });
-  }
-}
+export { restartLocalHub, startLocalHub } from "./localHub";
 
 /** 用配对码添加或重新配对 Hub：无当前 Hub 或重配当前 Hub（如被踢后重连）时立即用新凭证连接。 */
 export async function pairHub(code: string): Promise<HubEntry> {
@@ -391,12 +354,6 @@ export async function removeHub(hubId: string) {
   if (wasCurrent && isHubEpoch(epoch) && hubs[0]) {
     await connectHub(hubs[0].hubId);
   }
-}
-
-/** 重新查询同机 Hub 是否在运行（Hub 可能被某个 Link 停止或自行退出）。 */
-async function refreshLocalHub() {
-  const b = bridge;
-  if (b?.capabilities.canStartLocalHub) useMesh.setState({ localHub: await b.localHubStatus() });
 }
 
 function onConnection(next: HubConnectionState) {
