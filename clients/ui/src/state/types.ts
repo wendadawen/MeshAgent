@@ -118,6 +118,30 @@ export interface StreamSample {
   tokens: number;
 }
 
+export type FirstOutputKind = "think" | "text";
+
+/** 单个回合折叠事件流时记录的原始时间锚点与流式统计（支持跨页无损缝合）。 */
+export interface TurnTimingData {
+  /** 首个有效流式输出（思考或可见正文）的事件时间戳。 */
+  firstOutputAt: number | null;
+  /** 首个有效流式输出类型（区分首思考与首正文）。 */
+  firstOutputKind: FirstOutputKind | null;
+  /** 首个有效正文输出（text_delta）的事件时间戳。 */
+  firstTextAt: number | null;
+  /** 最近一次有效流式输出的事件时间戳。 */
+  lastOutputAt: number | null;
+  /** 首个有效流式输出块的估算 token 数（用于跨页接缝合并）。 */
+  firstOutputEstTokens: number;
+  /** 首个有效流式输出前是否已出现工具、审批、提问或插话。 */
+  interruptedBeforeFirstOutput: boolean;
+  /** 最近一次有效流式输出后是否出现工具、审批、提问或插话。 */
+  interruptedAfterLastOutput: boolean;
+  /** 有效流式输出块计数（忽略空白与控制前缀）。 */
+  streamChunks: number;
+  /** 全部有效流式输出块的估算 token 总和（含首块）。 */
+  totalEstTokens: number;
+}
+
 /** 会话上下文用量变化采样点（直接复用协议定义，前后端零重复）。 */
 export type ContextPoint = ContextSample;
 
@@ -161,6 +185,8 @@ export interface TurnEntry {
   lastStreamAt: number | null;
   /** 最近 2.5 秒的滑动窗口吐字样本（用于实时 `~tok/s` 速度显示）。 */
   streamSamples: StreamSample[];
+  /** 回合性能观测锚点（可选，兼容历史构造的测试对象）。 */
+  timing?: TurnTimingData;
   /** 跨页切分在请求与裁决之间时暂存的孤立审批/提问终态，等待向上翻页缝合。 */
   orphanDecisions?: Record<string, OrphanDecision>;
 }
