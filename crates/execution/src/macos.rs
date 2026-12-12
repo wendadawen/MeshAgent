@@ -21,22 +21,34 @@ struct Policy {
 impl Policy {
     fn parameter(&mut self, path: &Path) -> String {
         self.paths.push(path.to_owned());
-        format!("(subpath (param \"PATH{}\"))", self.paths.len())
+        format!("(param \"PATH{}\")", self.paths.len())
     }
 
     fn protect(&mut self, root: &Path, exceptions: &[&Path]) {
-        let tree = self.parameter(root);
+        let tree = format!("(subpath {})", self.parameter(root));
         let filter = if exceptions.is_empty() {
             tree
         } else {
             let mut filter = format!("(require-all {tree}");
             for allowed in exceptions {
-                filter.push_str(&format!(" (require-not {})", self.parameter(allowed)));
+                filter.push_str(&format!(
+                    " (require-not (subpath {}))",
+                    self.parameter(allowed)
+                ));
             }
             format!("{filter})")
         };
         self.rules
             .push_str(&format!("(deny file-read* file-write* {filter})\n"));
+        // Node 的 realpath 和 SQLite 会逐级 lstat；禁止祖先元数据会让 Cursor 静默降级为内存库。
+        // 仅允许精确路径的元数据，不允许枚举目录，也不放开同级会话或文件的访问。
+        for path in exceptions {
+            for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+                let literal = self.parameter(parent);
+                self.rules
+                    .push_str(&format!("(allow file-read-metadata (literal {literal}))\n"));
+            }
+        }
     }
 
     fn command(self, bin: &Path) -> Command {

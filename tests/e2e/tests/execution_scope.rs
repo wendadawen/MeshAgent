@@ -1,4 +1,4 @@
-//! macOS 真实子进程边界。仅在临时 HOME 构造标记，既不读也不改用户的会话和登录配置。
+//! macOS 真实子进程边界。只在临时 Hub 目录构造标记。真机登录态须手动启用。
 #![cfg(target_os = "macos")]
 mod common;
 
@@ -76,12 +76,56 @@ async fn native_and_managed_commands_cannot_follow_a_link_to_peer_data() -> Resu
     Ok(())
 }
 
+/// SQLite 会逐层检查父目录。只试写普通文件不能发现原生线程已经退化为仅内存存储。
+#[tokio::test]
+async fn session_sqlite_reopens_without_listing_peers() -> Result {
+    let data = TempDir::create()?;
+    let scope = SessionScope::new(data.path(), "owner")?;
+    let cwd = scope.session_dir().join("workspace");
+    let peer = data.path().join("sessions/peer");
+    fs::create_dir_all(&peer)?;
+    fs::create_dir_all(&cwd)?;
+    let db = scope.session_dir().join("store.db");
+    let script = r#"
+        const fs = require('node:fs');
+        const {DatabaseSync} = require('node:sqlite');
+        const db = new DatabaseSync(process.argv[1]);
+        if (process.argv[2] === 'new') db.exec('CREATE TABLE test(n); INSERT INTO test VALUES(42)');
+        if (db.prepare('SELECT n FROM test').get().n !== 42) process.exit(1);
+        db.close();
+        fs.realpathSync(process.argv[1]);
+        for (const check of [() => fs.readdirSync('../..'), () => fs.statSync('../../peer')]) {
+            try { check(); process.exit(2); } catch (e) { if (!['EPERM', 'EACCES'].includes(e.code)) throw e; }
+        }
+    "#;
+    for mode in ["new", "resume"] {
+        let out = timeout(
+            Duration::from_secs(5),
+            scope
+                .background(Path::new("/usr/bin/env"), &cwd)?
+                .args(["node", "-e", script])
+                .arg(&db)
+                .arg(mode)
+                .output(),
+        )
+        .await??;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
 /// 仅测试本机安装的 Cursor 原生协议，不发 prompt。用户账号、网络推理和真机续聊另行验收。
 #[tokio::test]
-#[ignore = "需 MESH_REAL_CURSOR_BIN 和专用测试账号的 MESH_CURSOR_SMOKE_HOME，不使用日常账号"]
+#[ignore = "需 MESH_REAL_CURSOR_BIN；指定专用测试 HOME 或显式允许复用登录态"]
 async fn native_cursor_profile() -> Result {
     let bin = std::env::var_os("MESH_REAL_CURSOR_BIN").ok_or("缺少真实 CLI 路径")?;
-    if std::env::var_os("MESH_SCOPE_WORKER").is_none() {
+    if std::env::var_os("MESH_SCOPE_WORKER").is_none()
+        && std::env::var("MESH_CURSOR_LIVE").as_deref() != Ok("1")
+    {
         let home = std::env::var_os("MESH_CURSOR_SMOKE_HOME").ok_or("未提供隔离的测试账号目录")?;
         let home = Path::new(&home).canonicalize()?;
         if home == Path::new(&std::env::var_os("HOME").ok_or("HOME 未设置")?).canonicalize()? {
@@ -118,8 +162,10 @@ async fn native_cursor_profile() -> Result {
     let mut ids = Vec::new();
     for owner in ["a", "b"] {
         let scope = SessionScope::new(data.path(), owner)?;
+        let cwd = scope.session_dir().join("workspace");
+        fs::create_dir_all(&cwd)?;
         let mut child = scope
-            .agent(Path::new(&bin), data.path(), ProviderKind::Cursor, None)?
+            .agent(Path::new(&bin), &cwd, ProviderKind::Cursor, None)?
             .arg("acp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -133,7 +179,7 @@ async fn native_cursor_profile() -> Result {
                 "initialize",
                 json!({"protocolVersion":1,"clientCapabilities":{}}),
             ),
-            (2, "session/new", json!({"cwd":data.path(),"mcpServers":[]})),
+            (2, "session/new", json!({"cwd":cwd,"mcpServers":[]})),
         ] {
             let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
             input.write_all(format!("{request}\n").as_bytes()).await?;
@@ -165,13 +211,13 @@ async fn native_cursor_profile() -> Result {
             }
         }
         mesh_execution::terminate(&mut child).await;
-        assert!(
-            scope
-                .session_dir()
-                .join("cursor/acp-sessions")
-                .join(&ids[ids.len() - 1])
-                .is_dir()
-        );
+        // 空线程没有对话，不会触发 SQLite 写入。实际落盘与恢复由 cursor_live 校验。
+        let id = ids.last().ok_or("没有原生会话")?;
+        uuid::Uuid::parse_str(id)?;
+        let dir = scope.session_dir().join("cursor/acp-sessions").join(id);
+        assert!(dir.is_dir());
+        let meta: Value = serde_json::from_slice(&fs::read(dir.join("meta.json"))?)?;
+        assert_eq!(meta["cwd"], json!(cwd));
     }
     assert_ne!(ids[0], ids[1]);
     Ok(())

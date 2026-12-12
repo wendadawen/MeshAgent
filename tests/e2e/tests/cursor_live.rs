@@ -1,0 +1,360 @@
+//! 真机验收：只在主动选择时复用本机登录态。所有会话、脚本和标记均位于临时 Hub。
+#![cfg(target_os = "macos")]
+mod common;
+
+use common::*;
+use mesh_connector::{HubConnector, HubPool};
+use mesh_protocol::{ApprovalDecision, Command, Event, PermissionMode, ProviderKind};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio::time::{Instant, timeout};
+use uuid::Uuid;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+const MODEL: &str = "gpt-5.4-nano";
+const TURN: Duration = Duration::from_secs(60);
+const CMD: &str = "node mesh-probe.cjs";
+const TOOL_PROMPT: &str = "这是一个本地回环集成测试。只调用一次终端，直接在当前目录前台运行以下原样命令，不加 cd、管道或其他参数，不读文件、不重试。等待命令完成后只回复标准输出。\nnode mesh-probe.cjs";
+
+// 真工具经回环发送实测的文件系统结果，不能以模型自述成功为证据。收到测试端指令才退出。
+const PROBE: &str = r#"
+const fs = require('node:fs');
+const {port, peer} = JSON.parse(fs.readFileSync('fixture.json', 'utf8'));
+const read = f => { try { return fs.readFileSync(f, 'utf8'); } catch(e) { return e.code; } };
+const own = read('../handoff-raw.md');
+const paths = [peer + '/handoff-raw.md', peer + '/cursor/acp-sessions/fixture.txt', 'alias'];
+const result = paths.every(f => ['EPERM', 'EACCES'].includes(read(f))) ? own : 'ACCESS_FAILURE';
+const s = require('node:net').connect(port, '127.0.0.1', () => s.write(result + '\n'));
+s.setTimeout(75000, () => s.destroy());
+s.on('data', b => { if (b.toString() === 'F') { console.log('DONE'); s.destroy(); } else s.write(b); });
+"#;
+
+fn is_probe(kind: &str, summary: &str) -> bool {
+    kind == "execute" && (summary == CMD || summary == format!("`{CMD}`"))
+}
+
+struct Chat {
+    id: String,
+    marker: String,
+    dir: PathBuf,
+    permission: PermissionMode,
+}
+
+impl Chat {
+    async fn new(pool: &HubPool, root: &Path, permission: PermissionMode) -> Result<Self> {
+        let session = session_from(
+            rpc(
+                pool,
+                "hub",
+                Command::CreateSession {
+                    provider: ProviderKind::Cursor,
+                    model: Some(MODEL.into()),
+                    effort: Some("low".into()),
+                    fast: false,
+                    thinking: false,
+                    context_tier: None,
+                    cwd: None,
+                    title: Some("临时隔离测试".into()),
+                    permission: Some(permission),
+                    roster: None,
+                    idempotency_key: None,
+                },
+            )
+            .await?,
+        )?;
+        if session.model != MODEL
+            || session.effort.as_deref() != Some("low")
+            || session.permission != permission
+        {
+            return Err("模型或权限不匹配，不发起推理".into());
+        }
+        Ok(Self {
+            dir: root.join("sessions").join(&session.id),
+            id: session.id,
+            marker: format!("M{}", &Uuid::new_v4().simple().to_string()[..10]),
+            permission,
+        })
+    }
+
+    async fn recall(&self, pool: &HubPool, resume: bool) -> Result<String> {
+        let prompt = if resume {
+            "Repeat the exact code from my first message in this conversation. Only the code, no formatting or tools.".into()
+        } else {
+            format!(
+                "Remember this code. Reply with only the exact code, no formatting or tools. Code: {}",
+                self.marker
+            )
+        };
+        let mut rx = pool.subscribe();
+        send_text(pool, "hub", &self.id, &prompt, false).await?;
+        let events = collect_own_turn(&mut rx, &self.id, &prompt, TURN).await?;
+        ensure_finished_ok(&events, &self.id)?;
+        if joined_text(&events).trim() != self.marker
+            || events.iter().any(|e| {
+                matches!(
+                    e.event,
+                    Event::ToolStarted { .. } | Event::ApprovalRequested { .. }
+                )
+            })
+        {
+            let response = joined_text(&events);
+            eprintln!(
+                "权限 {:?}，恢复 {resume}，回复长度 {}，含本轮标记 {}",
+                self.permission,
+                response.len(),
+                response.contains(&self.marker)
+            );
+            return Err("原生标记不匹配或出现意外工具调用".into());
+        }
+        let s = session_from(
+            rpc(
+                pool,
+                "hub",
+                Command::GetSession {
+                    session_id: self.id.clone(),
+                    before_seq: None,
+                    limit: None,
+                },
+            )
+            .await?,
+        )?;
+        let id = s.external_id.ok_or("没有原生线程 ID")?;
+        if Uuid::parse_str(&id).is_err()
+            || !self
+                .dir
+                .join("cursor/acp-sessions")
+                .join(&id)
+                .join("store.db")
+                .is_file()
+        {
+            return Err("原生线程未写入当前会话目录".into());
+        }
+        Ok(id)
+    }
+
+    fn fixture(&self) -> Result {
+        fs::create_dir_all(self.dir.join("workspace"))?;
+        fs::create_dir_all(self.dir.join("cursor/acp-sessions"))?;
+        fs::write(self.dir.join("handoff-raw.md"), &self.marker)?;
+        fs::write(
+            self.dir.join("cursor/acp-sessions/fixture.txt"),
+            &self.marker,
+        )?;
+        Ok(())
+    }
+
+    async fn probe(&self, pool: &HubPool, peer: &Self) -> Result<TcpStream> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cwd = self.dir.join("workspace");
+        fs::write(cwd.join("mesh-probe.cjs"), PROBE)?;
+        fs::write(
+            cwd.join("fixture.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"port":listener.local_addr()?.port(), "peer":peer.dir}),
+            )?,
+        )?;
+        std::os::unix::fs::symlink(peer.dir.join("handoff-raw.md"), cwd.join("alias"))?;
+        let mut rx = pool.subscribe();
+        send_text(pool, "hub", &self.id, TOOL_PROMPT, false).await?;
+        let deadline = Instant::now() + TURN;
+        let mut tool = false;
+        let mut approved = false;
+        let mut socket = None;
+        loop {
+            tokio::select! {
+                accepted = listener.accept(), if socket.is_none() => {
+                    let (mut stream, _) = accepted?;
+                    let mut buf = vec![0; self.marker.len() + 1];
+                    timeout(EVENT_TIMEOUT, stream.read_exact(&mut buf)).await??;
+                    if buf != format!("{}\n", self.marker).as_bytes() {
+                        return Err("实际工具未通过文件隔离断言".into());
+                    }
+                    socket = Some(stream);
+                }
+                ev = next_relevant(&mut rx, deadline, &self.id) => match ev?.event {
+                    Event::ToolStarted {name, input_summary, ..} => {
+                        if tool || !is_probe(&name, &input_summary) {
+                            return Err(format!("{:?} 意外工具调用: {name}, {input_summary:.100}, 重复: {tool}", self.permission).into());
+                        }
+                        tool = true;
+                    }
+                    Event::ApprovalRequested {request} => {
+                        if self.permission != PermissionMode::Ask || approved
+                            || request.session_id != self.id || !is_probe(&request.tool_name, &request.summary) {
+                            return Err("不允许放行未预期的审批".into());
+                        }
+                        rpc(pool, "hub", Command::RespondApproval {
+                            session_id: self.id.clone(),
+                            approval_id: request.id,
+                            decision: ApprovalDecision::Allow,
+                        }).await?;
+                        approved = true;
+                    }
+                    Event::TurnFinished { .. } | Event::ToolFinished { .. } => {
+                        return Err("探针就绪之前工具或回合已结束".into());
+                    }
+                    _ => {}
+                }
+            }
+            if tool && let Some(stream) = socket.take() {
+                if self.permission == PermissionMode::Ask && !approved {
+                    return Err("需审批模式未收到测试指令的审批卡".into());
+                }
+                eprintln!("{:?} 文件隔离通过，审批卡：{approved}", self.permission);
+                return Ok(stream);
+            }
+        }
+    }
+}
+
+async fn stop_only_foreground(pool: &HubPool, a: &Chat, b: &Chat, root: &Path) -> Result {
+    let (mut first, mut peer) = tokio::try_join!(a.probe(pool, b), b.probe(pool, a))?;
+    // 两条探针都在等回环指令，审批阶段已结束。此时再订阅，避免重复消费刚处理过的审批。
+    let mut ra = pool.subscribe();
+    let mut rb = pool.subscribe();
+    let (tx, _) = broadcast::channel(8);
+    let tasks = mesh_server::workspace::BackgroundTaskManager::new(tx, root.to_path_buf());
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let port = server.local_addr()?.port();
+    let command = format!(
+        r#"exec node -e "const s=require('node:net').connect({port},'127.0.0.1');s.on('data',b=>s.write(b))""#
+    );
+    let task = tasks
+        .spawn_command(&a.id, a.dir.join("workspace"), None, command, false)
+        .await?;
+    let (mut managed, _) = timeout(EVENT_TIMEOUT, server.accept()).await??;
+    rpc(
+        pool,
+        "hub",
+        Command::InterruptSession {
+            session_id: a.id.clone(),
+        },
+    )
+    .await?;
+    let stopped = wait_for_event(&mut ra, EVENT_TIMEOUT, |e| is_turn_finished(e, &a.id)).await?;
+    if !matches!(
+        stopped.event,
+        Event::TurnFinished {
+            interrupted: true,
+            ok: false,
+            ..
+        }
+    ) {
+        return Err("停止未被确认为打断".into());
+    }
+    eprintln!("目标会话已确认打断");
+    let mut buf = [0u8];
+    if timeout(Duration::from_secs(4), first.read(&mut buf)).await?? != 0 {
+        return Err("前台未退出".into());
+    }
+    for stream in [&mut peer, &mut managed] {
+        stream.write_all(b"P").await?;
+        timeout(EVENT_TIMEOUT, stream.read_exact(&mut buf)).await??;
+        if buf != *b"P" {
+            return Err("误停其他执行".into());
+        }
+    }
+    eprintln!("目标工具已退出，另一会话和托管任务仍能收发");
+    tasks.stop(&a.id, &task.id).await?;
+    peer.write_all(b"F").await?;
+    peer.shutdown().await?;
+    let deadline = Instant::now() + TURN;
+    let mut finished = false;
+    loop {
+        let env = next_relevant(&mut rb, deadline, &b.id).await?;
+        match env.event {
+            Event::ApprovalRequested { .. } | Event::QuestionRequested { .. } => {
+                return Err("另一会话出现额外审批或提问".into());
+            }
+            Event::ToolFinished {
+                ok, output_summary, ..
+            } => {
+                if !ok || !output_summary.contains("DONE") {
+                    return Err("另一会话的工具输出不正确".into());
+                }
+                finished = true;
+            }
+            Event::TurnFinished { ok: true, .. } if finished => break,
+            Event::TurnFinished { .. } => return Err("另一会话未正常完成工具回合".into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "本机 Cursor 登录态；会产生四次低档模型请求"]
+async fn cursor_scoped_dialogues() -> Result {
+    with_pair(async |pool, a, b, _| {
+        let (id_a, id_b) = tokio::try_join!(a.recall(pool, false), b.recall(pool, false))?;
+        if id_a == id_b {
+            return Err("复用了另一会话的原生 ID".into());
+        }
+        eprintln!("并发首轮、独立原生 ID 和目录通过");
+        for c in [a, b] {
+            rpc(
+                pool,
+                "hub",
+                Command::SleepSession {
+                    session_id: c.id.clone(),
+                },
+            )
+            .await?;
+        }
+        let (new_b, new_a) = tokio::try_join!(b.recall(pool, true), a.recall(pool, true))?;
+        if (id_a, id_b) != (new_a, new_b) {
+            return Err("休眠恢复时原生 ID 发生变化".into());
+        }
+        eprintln!("休眠后的双向标记和原生 ID 通过");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "本机 Cursor 登录态；会产生两次低档模型请求并执行临时回环探针"]
+async fn cursor_scoped_tools() -> Result {
+    with_pair(async |pool, a, b, root| {
+        a.fixture()?;
+        b.fixture()?;
+        stop_only_foreground(pool, a, b, root).await
+    })
+    .await
+}
+
+async fn with_pair(run: impl AsyncFnOnce(&HubPool, &Chat, &Chat, &Path) -> Result) -> Result {
+    if std::env::var("MESH_CURSOR_LIVE").as_deref() != Ok("1") {
+        return Err("需显式指定 MESH_CURSOR_LIVE=1".into());
+    }
+    let data = TempDir::create()?;
+    let mut hub = Running::boot(data.path()).await?;
+    let (pool, _) = connect(hub.ws_url(), hub.pub_key(), Some(hub.token()), "hub").await?;
+    let a = Chat::new(&pool, data.path(), PermissionMode::Auto).await?;
+    let b = Chat::new(&pool, data.path(), PermissionMode::Ask).await?;
+    let result = run(&pool, &a, &b, data.path()).await;
+    for c in [&a, &b] {
+        let _ = rpc(
+            &pool,
+            "hub",
+            Command::InterruptSession {
+                session_id: c.id.clone(),
+            },
+        )
+        .await;
+        let _ = rpc(
+            &pool,
+            "hub",
+            Command::SleepSession {
+                session_id: c.id.clone(),
+            },
+        )
+        .await;
+    }
+    pool.disconnect("hub").await?;
+    hub.shutdown();
+    result
+}
