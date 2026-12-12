@@ -510,12 +510,34 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
         assert!(live.inner.lock().await.system_queue.is_empty());
     }
 
-    // 新到 1 轮未处理终态：送交驱动的续跑输入严格有界，且不产生 UserMessage。
-    let t9 = Uuid::new_v4();
-    h.manager
-        .dispatch_collab_turn(&parent_id, &c1, t9, "same-payload")
-        .await?;
-    wait_turn_finished(&mut rx, &c1, Some(&t9.to_string())).await?;
+    // 新到 2 轮未处理终态：撤权期间不唤醒不消费；截断时仅确认可见轮次、零可见轮次绝不空唤醒。
+    let (t9, t10) = (Uuid::new_v4(), Uuid::new_v4());
+    for tid in [t9, t10] {
+        h.manager
+            .dispatch_collab_turn(&parent_id, &c1, tid, "same-payload")
+            .await?;
+        wait_turn_finished(&mut rx, &c1, Some(&tid.to_string())).await?;
+    }
+    set_delegated(&h.store, BTreeMap::new()).await?;
+    assert!(
+        h.manager
+            .try_collab_continue(&parent_id, |_| format!("revoked:{t9}"))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        h.manager
+            .list_collab_turns(&parent_id, None, true)
+            .await?
+            .len(),
+        2
+    );
+    set_delegated(
+        &h.store,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
+    )
+    .await?;
+
     let user_before = h
         .manager
         .get_session_detail(&parent_id, None, Some(200))
@@ -524,13 +546,33 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
         .iter()
         .filter(|e| matches!(e.event, Event::UserMessage { .. }))
         .count();
+    assert!(
+        h.manager
+            .try_collab_continue(&parent_id, |_| "甲".repeat(20_000))
+            .await?
+            .is_empty(),
+        "超长截断后无任何可见 turn_id 时不得空唤醒或消费轮次"
+    );
+    assert_eq!(
+        h.manager
+            .list_collab_turns(&parent_id, None, true)
+            .await?
+            .len(),
+        2
+    );
+
     let consumed = h
         .manager
-        .try_collab_continue(&parent_id, |_| "甲".repeat(20_000))
+        .try_collab_continue(&parent_id, |_| {
+            format!("t9={t9} {} t10={t10}", "甲".repeat(16_500))
+        })
         .await?;
     assert_eq!(consumed.len(), 1);
     assert_eq!(consumed[0].turn_id, t9.to_string());
     wait_turn_finished(&mut rx, &parent_id, None).await?;
+    let rem = h.manager.list_collab_turns(&parent_id, None, true).await?;
+    assert_eq!(rem.len(), 1);
+    assert_eq!(rem[0].turn_id, t10.to_string());
 
     let delivered = h
         .sent

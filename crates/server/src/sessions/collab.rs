@@ -2,13 +2,13 @@
 
 mod live;
 mod read;
+mod wake;
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
+use std::collections::BTreeMap;
 
 use mesh_protocol::{
     CollabTurn, CollabTurnStatus, ErrorPayload, Event, EventEnvelope, ModelInfo, PermissionMode,
-    ProviderKind, Session, SessionStatus, TurnKind, TurnUsage,
+    ProviderKind, Session, TurnKind, TurnUsage,
 };
 use uuid::Uuid;
 
@@ -16,7 +16,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{FinishedTurn, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{begin_collab_continue_turn, begin_collab_turn};
+use crate::sessions::turn::begin_collab_turn;
 use crate::storage::StoreError;
 
 pub(in crate::sessions) use live::publish_collab_turn_locked;
@@ -24,7 +24,6 @@ pub use read::CollabTurnOutput;
 
 const DELEGATED_MODELS_KEY: &str = "delegated_models";
 pub(super) const MAX_COLLAB_ERROR_CHARS: usize = 512;
-const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
 
 /// 待合并续跑的有效未处理终态协作轮次（供调用方生成单次系统续跑提示词）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,65 +439,6 @@ impl SessionManager {
         Ok(updated)
     }
 
-    /// 按父会话串行校验并合并当前全部有效未处理终态协作轮次，仅在空闲、未暂停、无真人排队且无待审批/提问时起单次系统续跑。
-    /// 不写入 `system_queue`；仅在驱动确认启动本轮后，按本次合并的具体 `turn_id` 批置 `handled_at` 并返回已消费轮次。
-    pub async fn try_collab_continue<F>(
-        &self,
-        parent_id: &str,
-        format_prompt: F,
-    ) -> Result<Vec<CollabTurn>, SessionError>
-    where
-        F: FnOnce(&[PendingCollabTurn]) -> String,
-    {
-        if self.engine.shutting_down.load(Ordering::SeqCst) {
-            return Ok(Vec::new());
-        }
-        let live = self.live_for(parent_id).await?;
-        let _action = live.action.lock().await;
-        {
-            let state = live.inner.lock().await;
-            if state.session.parent_id.is_some() {
-                return Err(SessionError::InvalidInput(
-                    "仅顶层主会话支持协作自动继续".into(),
-                ));
-            }
-            if state.session.archived
-                || state.session.status != SessionStatus::Idle
-                || !state.queue.is_empty()
-                || !state.pending.is_empty()
-                || !state.pending_questions.is_empty()
-            {
-                return Ok(Vec::new());
-            }
-        }
-        if self
-            .engine
-            .store
-            .is_auto_continue_paused(parent_id)
-            .await
-            .map_err(engine::map_store)?
-        {
-            return Ok(Vec::new());
-        }
-        let pending = self.collect_valid_unhandled_turns(parent_id).await?;
-        if pending.is_empty() {
-            return Ok(Vec::new());
-        }
-        let prompt = format_prompt(&pending);
-        let bounded_prompt = truncate_chars(&prompt, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
-        if bounded_prompt.is_empty() {
-            return Ok(Vec::new());
-        }
-        live.touch().await;
-        live.ensure_driver(&self.engine).await?;
-        begin_collab_continue_turn(&self.engine, &live, &bounded_prompt).await?;
-        let now = now_ms();
-        let turn_ids: Vec<String> = pending.iter().map(|p| p.turn.turn_id.clone()).collect();
-        let (_, consumed) =
-            live::mark_and_publish_handled(&self.engine, parent_id, &turn_ids, now).await?;
-        Ok(consumed)
-    }
-
     pub(super) async fn ensure_top_level_parent(
         &self,
         parent_id: &str,
@@ -508,54 +448,6 @@ impl SessionManager {
             return Err(SessionError::InvalidInput("目标会话不是顶层主会话".into()));
         }
         Ok(parent)
-    }
-
-    async fn collect_valid_unhandled_turns(
-        &self,
-        parent_id: &str,
-    ) -> Result<Vec<PendingCollabTurn>, SessionError> {
-        let unhandled = self
-            .engine
-            .store
-            .list_collab_turns(parent_id, None, true)
-            .await
-            .map_err(engine::map_store)?;
-        if unhandled.is_empty() {
-            return Ok(Vec::new());
-        }
-        let attached = self
-            .engine
-            .store
-            .list_child_sessions(parent_id, false)
-            .await
-            .map_err(engine::map_store)?;
-        let mut valid_children: HashMap<String, String> = HashMap::with_capacity(attached.len());
-        for mut child in attached {
-            if let Some(live) = self.lives.lock().await.get(&child.id).cloned() {
-                child = live.inner.lock().await.session.clone();
-            }
-            if !child.archived && child.parent_id.as_deref() == Some(parent_id) {
-                valid_children.insert(child.id, child.title);
-            }
-        }
-        let mut pending = Vec::new();
-        for turn in unhandled {
-            if turn.handled_at.is_some()
-                || !matches!(
-                    turn.status,
-                    CollabTurnStatus::Done | CollabTurnStatus::Error
-                )
-            {
-                continue;
-            }
-            if let Some(title) = valid_children.get(&turn.child_id) {
-                pending.push(PendingCollabTurn {
-                    child_title: title.clone(),
-                    turn,
-                });
-            }
-        }
-        Ok(pending)
     }
 }
 

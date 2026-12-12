@@ -15,7 +15,7 @@ use super::{
 use crate::sessions::{PendingCollabTurn, SessionManager};
 use crate::storage::Store;
 use crate::team::TeamCoordinator;
-use crate::team::events::format_collab_continue_prompt;
+use crate::team::events::format_collab_continue_batch;
 
 async fn run_four_children_eight_rounds(
     coord: &Arc<TeamCoordinator>,
@@ -483,7 +483,8 @@ fn continue_prompt_scales_without_truncation_dropping_tasks() {
             });
         }
     }
-    let prompt = format_collab_continue_prompt(&pending);
+    let (prompt, delivered) = format_collab_continue_batch(&pending);
+    assert_eq!(delivered.len(), 200);
     assert!(
         prompt.chars().count() <= 16_000,
         "合并续跑提示词超长将被会话层截断: {}",
