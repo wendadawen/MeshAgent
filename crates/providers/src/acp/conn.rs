@@ -357,7 +357,8 @@ async fn pump_inbound<A: AcpAdapter>(
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } if method == "session/update" => {
-                if let Some(prompt) = state.active_prompt.lock().await.as_mut()
+                if !state.cancelled.load(Ordering::SeqCst)
+                    && let Some(prompt) = state.active_prompt.lock().await.as_mut()
                     && prompt.owns(&rpc, &params)
                 {
                     prompt.update(state.adapter.as_ref(), &params).await;
@@ -366,13 +367,21 @@ async fn pump_inbound<A: AcpAdapter>(
             RpcInbound::Request { id, method, params }
                 if method == "session/request_permission" =>
             {
-                let owned = state
-                    .active_prompt
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|p| p.owns(&rpc, &params));
-                if owned && !state.cancelled.load(Ordering::SeqCst) {
+                let cancelled = state.cancelled.load(Ordering::SeqCst);
+                let owned = {
+                    let mut guard = state.active_prompt.lock().await;
+                    match guard.as_mut() {
+                        Some(p) if p.owns(&rpc, &params) => {
+                            if !cancelled {
+                                // 本会话继续发起工具权限审批，说明此前暂存的候选错误文本并非断流尾帧。
+                                p.flush_error_frame();
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if owned && !cancelled {
                     handle_permission(&state, &rpc, id, &params).await;
                 } else {
                     let _ = rpc.reply_ok(id, cancelled_outcome()).await;
@@ -423,8 +432,16 @@ async fn handle_permission<A: AcpAdapter>(
     rpc_id: Value,
     params: &Value,
 ) {
+    if state.cancelled.load(Ordering::SeqCst) {
+        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
+        return;
+    }
     let parsed = parse_permission_request(params);
     if *state.permission.lock().await == PermissionMode::Auto && parsed.allow_option_id.is_some() {
+        if state.cancelled.load(Ordering::SeqCst) {
+            let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
+            return;
+        }
         if parsed.allow_is_always {
             state.used_allow_always.store(true, Ordering::SeqCst);
         }
@@ -437,15 +454,23 @@ async fn handle_permission<A: AcpAdapter>(
         return;
     }
     let approval_id = Uuid::new_v4().to_string();
-    state.approvals.lock().await.insert(
-        approval_id.clone(),
-        PendingApproval {
-            rpc: Arc::clone(rpc),
-            rpc_id,
-            allow_option_id: parsed.allow_option_id,
-            deny_option_id: parsed.deny_option_id,
-        },
-    );
+    {
+        let mut approvals = state.approvals.lock().await;
+        if state.cancelled.load(Ordering::SeqCst) {
+            drop(approvals);
+            let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
+            return;
+        }
+        approvals.insert(
+            approval_id.clone(),
+            PendingApproval {
+                rpc: Arc::clone(rpc),
+                rpc_id,
+                allow_option_id: parsed.allow_option_id,
+                deny_option_id: parsed.deny_option_id,
+            },
+        );
+    }
     let _ = state.events.send(DriverEvent::ApprovalRequested {
         approval_id,
         tool_name: parsed.tool_name,

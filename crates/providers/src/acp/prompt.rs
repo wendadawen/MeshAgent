@@ -111,6 +111,22 @@ impl ActivePrompt {
         }
     }
 
+    pub(super) fn flush_error_frame(&mut self) {
+        if let Some(frame) = self.error_frame.take() {
+            let _ = self
+                .events
+                .send(DriverEvent::TextDelta { text: frame.detail });
+        }
+    }
+
+    pub(super) fn discard_error_frame(&mut self) {
+        self.error_frame = None;
+    }
+
+    pub(super) fn take_error_frame(self) -> Option<ErrorPayload> {
+        self.error_frame
+    }
+
     fn forward(&mut self, adapter: &dyn AcpAdapter, event: DriverEvent) {
         // 只暂存厂商异常格式的候选尾帧。后续仍有正文或工具活动时，按原顺序还原。
         if matches!(
@@ -119,11 +135,8 @@ impl ActivePrompt {
                 | DriverEvent::ThinkingDelta { .. }
                 | DriverEvent::ToolStarted { .. }
                 | DriverEvent::ToolFinished { .. }
-        ) && let Some(frame) = self.error_frame.take()
-        {
-            let _ = self
-                .events
-                .send(DriverEvent::TextDelta { text: frame.detail });
+        ) {
+            self.flush_error_frame();
         }
         if let DriverEvent::TextDelta { ref text } = event {
             for ask in self.pending_asks.values_mut() {

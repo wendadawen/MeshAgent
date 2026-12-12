@@ -13,19 +13,25 @@ use tokio::sync::broadcast;
 const STUB: &str = r#"#!/usr/bin/env node
 if (process.argv.at(-1) !== 'acp') process.exit(0);
 if (process.argv.includes('disabled')) process.exit(1);
-let permission, pending;
+let permission, pending, cancelLate, latePermOutcome = '';
+const fs = require('node:fs');
 const send = value => console.log(JSON.stringify({jsonrpc:'2.0', ...value}));
-const update = (sessionId, text) => send({method:'session/update', params:{sessionId,
-  update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text}}}});
+const upd = (sessionId, u) => send({method:'session/update', params:{sessionId, update:u}});
+const update = (sessionId, text) => upd(sessionId, {sessionUpdate:'agent_message_chunk', content:{type:'text', text}});
+const perm = (reqId, sessionId) => send({method:'session/request_permission', id:reqId, params:{
+  sessionId, toolCall:{toolCallId:'t',title:'审批'}, options:[{optionId:'allow',kind:'allow_once',name:'同意'}]}});
+if (fs.existsSync('fail-once')) { fs.unlinkSync('fail-once'); process.exit(1); }
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const frame = JSON.parse(line);
   const {id,method,params:p} = frame;
+  if (id === 'late-perm' && !method) { latePermOutcome = frame.result.outcome.outcome; return; }
+  if (id === 'permission-quote' && !method) return send({id:permission.id,result:{stopReason:'end_turn'}});
   if (id === 'permission' && !method) {
     update(permission.sessionId, frame.result.outcome.outcome);
-    send({id:permission.id,result:{stopReason:'end_turn'}});
-    return;
+    return send({id:permission.id,result:{stopReason:'end_turn'}});
   }
   if (method === 'session/cancel' && pending !== undefined) {
+    if (cancelLate) { update(cancelLate, '打断后迟到正文'); perm('late-perm', cancelLate); cancelLate = null; }
     send({id:pending,result:{stopReason:'cancelled'}});
     pending = undefined;
     return;
@@ -35,6 +41,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (method === 'session/new') result = {sessionId:'mock-' + process.pid};
   if (method === 'session/load') {
     update(p.sessionId, '加载时回放的历史');
+    update(p.sessionId, '\n\nError: RetriableError: Connection stalled');
     if (require('node:fs').existsSync('mismatched-id')) result={sessionId:'not-the-resumed-thread'};
   }
   if (method === 'session/prompt') {
@@ -100,15 +107,40 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       update(p.sessionId, failure);
     } else if (text === '其他会话申请' || text === '本会话申请') {
       permission = {id,sessionId:p.sessionId};
-      send({method:'session/request_permission',id:'permission',params:{
-        sessionId:text === '本会话申请' ? p.sessionId : 'another-session',
-        toolCall:{toolCallId:'test',title:'验证权限归属'},
-        options:[{optionId:'allow',kind:'allow_once',name:'同意'}]
-      }});
-      return;
+      return perm('permission', text === '本会话申请' ? p.sessionId : 'another-session');
     } else if (text === '解释这个错误') {
       update(p.sessionId, failure);
       update(p.sessionId, ' 是一个错误示例');
+    } else if (text === '部分正文后断流') {
+      update(p.sessionId, '已输出前半段');
+      update(p.sessionId, failure);
+      upd(p.sessionId, {sessionUpdate:'usage_update',used:128,size:1024});
+    } else if (text === '多形态引用错误') {
+      upd(p.sessionId, {sessionUpdate:'agent_thought_chunk',content:{type:'text',text:failure}});
+      upd(p.sessionId, {sessionUpdate:'tool_call_update',toolCallId:'q',kind:'execute',status:'completed',rawOutput:failure});
+      update(p.sessionId, '说明：' + failure);
+      update(p.sessionId, failure);
+      permission = {id,sessionId:p.sessionId};
+      return perm('permission-quote', p.sessionId);
+    } else if (text === '断流后异会话审批') {
+      update(p.sessionId, failure);
+      permission = {id,sessionId:p.sessionId};
+      return perm('permission-quote', 'another-session');
+    } else if (text === '断流后RPC错误') {
+      update(p.sessionId, failure);
+      return send({id,error:{code:-32000,message:'internal'}});
+    } else if (text === '断流后立即退出') {
+      update(p.sessionId, failure);
+      send({id,result:{stopReason:'end_turn'}});
+      process.exit(0);
+    } else if (text === '错误帧后打断') {
+      update(p.sessionId, failure);
+      upd(p.sessionId, {sessionUpdate:'usage_update',used:77,size:1024});
+      pending = id;
+      cancelLate = p.sessionId;
+      return;
+    } else if (text === '确认迟到审批已取消') {
+      update(p.sessionId, latePermOutcome);
     } else {
       update('another-session', '不属于当前会话的消息');
       update(p.sessionId, text);
@@ -134,6 +166,17 @@ async fn create_cursor(pool: &HubPool) -> Result<String, String> {
         idempotency_key: None,
     };
     Ok(session_from(rpc(pool, "hub", cmd).await?)?.id)
+}
+
+fn has_conn_err(evs: &[EventEnvelope], detail: Option<&str>) -> bool {
+    evs.iter().any(|e| {
+        matches!(
+            &e.event,
+            Event::TurnFinished { ok: false, interrupted: false, error: Some(err), .. }
+                if err.code == ErrorCode::AgentConnection
+                    && detail.is_none_or(|d| err.detail.contains(d))
+        )
+    })
 }
 
 async fn turn(
@@ -173,14 +216,7 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
     let b = create_cursor(&pool).await?;
     let original = "仅此会话的未完成请求";
     let failed = turn(&pool, &mut events, &a, original).await?;
-    assert!(
-        failed.iter().any(|e| matches!(
-            &e.event,
-            Event::TurnFinished { ok: false, interrupted: false, error: Some(err), .. }
-                if err.code == ErrorCode::AgentConnection
-        )),
-        "连接失败不能被 end_turn 掩盖"
-    );
+    assert!(has_conn_err(&failed, None), "连接失败不能被 end_turn 掩盖");
     assert!(joined_text(&failed).is_empty(), "故障帧不能当作模型答复");
     let other = turn(&pool, &mut events, &b, "来自另一个任务").await?;
     assert_eq!(joined_text(&other), "来自另一个任务");
@@ -220,15 +256,94 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
         joined_text(&turn(&pool, &mut events, &a, "下一轮").await?),
         "下一轮"
     );
-    let quoted = turn(&pool, &mut events, &a, "解释这个错误").await?;
-    assert!(joined_text(&quoted).contains("Connection stalled 是一个错误示例"));
+    for (prompt, expected) in [
+        ("解释这个错误", "Connection stalled 是一个错误示例"),
+        (
+            "多形态引用错误",
+            "说明：\n\nError: RetriableError: Connection stalled",
+        ),
+    ] {
+        let quoted = turn(&pool, &mut events, &a, prompt).await?;
+        assert!(joined_text(&quoted).contains(expected), "{prompt}");
+        assert!(
+            quoted.iter().any(|e| matches!(
+                e.event,
+                Event::TurnFinished {
+                    ok: true,
+                    error: None,
+                    ..
+                }
+            )),
+            "{prompt}"
+        );
+    }
+    let a_ws = data.path().join("sessions").join(&a).join("workspace");
+    for (prompt, partial_text, follow_up) in [
+        ("部分正文后断流", "已输出前半段", "接续部分正文"),
+        ("断流后异会话审批", "", "接续异会话审批"),
+        ("断流后RPC错误", "", "接续RPC错误"),
+        ("断流后立即退出", "", "退出后重连继续"),
+    ] {
+        let evs = turn(&pool, &mut events, &a, prompt).await?;
+        assert_eq!(joined_text(&evs), partial_text, "{prompt}");
+        assert!(has_conn_err(&evs, Some("Connection stalled")), "{prompt}");
+        if prompt == "断流后立即退出" {
+            std::fs::write(a_ws.join("fail-once"), "1")?;
+            assert!(has_conn_err(
+                &turn(&pool, &mut events, &a, "建连失败保留输入").await?,
+                None
+            ));
+        }
+        let rec = joined_text(&turn(&pool, &mut events, &a, follow_up).await?);
+        assert!(
+            rec.contains(prompt) && rec.contains(partial_text),
+            "{prompt}"
+        );
+        assert!(prompt != "断流后立即退出" || rec.contains("建连失败保留输入"));
+    }
+    send_text(&pool, "hub", &a, "错误帧后打断", false).await?;
+    wait_for_event(&mut events, EVENT_TIMEOUT, |e| {
+        e.session_id.as_deref() == Some(&a)
+            && matches!(e.event, Event::ContextUpdated { used: 77, .. })
+    })
+    .await?;
+    rpc(
+        &pool,
+        "hub",
+        Command::InterruptSession {
+            session_id: a.clone(),
+        },
+    )
+    .await?;
+    let mut cancelled = Vec::new();
+    while !cancelled.last().is_some_and(|e| is_turn_finished(e, &a)) {
+        cancelled.push(
+            wait_for_event(&mut events, EVENT_TIMEOUT, |e| {
+                e.session_id.as_deref() == Some(&a)
+            })
+            .await?,
+        );
+    }
+    assert!(joined_text(&cancelled).is_empty());
     assert!(
-        quoted
+        !cancelled
             .iter()
-            .any(|e| matches!(e.event, Event::TurnFinished { ok: true, .. }))
+            .any(|e| matches!(e.event, Event::ApprovalRequested { .. }))
     );
-    for (message, expected) in [("其他会话申请", "cancelled"), ("本会话申请", "selected")]
-    {
+    assert!(cancelled.iter().any(|e| matches!(
+        e.event,
+        Event::TurnFinished {
+            ok: false,
+            interrupted: true,
+            error: None,
+            ..
+        }
+    )));
+    for (message, expected) in [
+        ("确认迟到审批已取消", "cancelled"),
+        ("其他会话申请", "cancelled"),
+        ("本会话申请", "selected"),
+    ] {
         assert_eq!(
             joined_text(&turn(&pool, &mut events, &a, message).await?),
             expected
@@ -279,13 +394,7 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .await?;
-    std::fs::write(
-        data.path()
-            .join("sessions")
-            .join(&a)
-            .join("workspace/mismatched-id"),
-        "test",
-    )?;
+    std::fs::write(a_ws.join("mismatched-id"), "test")?;
     let failed_wake = rpc(
         &pool,
         "hub",
