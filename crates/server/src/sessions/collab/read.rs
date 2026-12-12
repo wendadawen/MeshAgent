@@ -48,11 +48,6 @@ impl TailTextBuf {
         }
     }
 
-    fn clear(&mut self) {
-        self.chars.clear();
-        self.truncated = false;
-    }
-
     fn push_str(&mut self, text: &str) {
         for ch in text.chars() {
             if self.chars.len() == self.limit {
@@ -171,7 +166,8 @@ impl SessionManager {
         Ok(result)
     }
 
-    /// 只读获取某轮（或该子会话最新协作轮）的有界正文快照；严格限定 `[start_seq, end_seq]`，不读直聊与脱离后新内容，绝不消费 `handled_at`。
+    /// 只读获取某轮（或该子会话最新协作轮）的有界正文快照；严格限定 `[start_seq, end_seq]`，
+    /// 拒绝无真实派工起点的旧历史快照，不读直聊与脱离后新内容，绝不消费 `handled_at`。
     pub async fn read_collab_turn(
         &self,
         parent_id: &str,
@@ -182,6 +178,20 @@ impl SessionManager {
         let (turn, detached) = self
             .resolve_owned_turn(parent_id, child_id, turn_id)
             .await?;
+        if turn.start_seq.is_none_or(|seq| seq == 0) {
+            if is_unstarted_running_turn(&turn, detached) {
+                return Ok(CollabTurnOutput {
+                    turn: strip_collab_turn_payload(turn),
+                    text: String::new(),
+                    truncated: false,
+                    error: None,
+                    detached,
+                });
+            }
+            return Err(SessionError::InvalidInput(
+                "旧协作历史快照缺少派工起点，仅供用户查看，不可由 Agent 读取".into(),
+            ));
+        }
         let char_limit = max_chars
             .unwrap_or(DEFAULT_COLLAB_READ_MAX_CHARS)
             .clamp(1, MAX_COLLAB_READ_CHARS);
@@ -202,7 +212,8 @@ impl SessionManager {
         })
     }
 
-    /// 只读分页读取某协作轮次的原始事件区间（供展开查看过程；严格截断至 `[start_seq, end_seq]`，绝不消费 `handled_at`）。
+    /// 只读分页读取某协作轮次的原始事件区间（供真人 Link 展开查看过程与旧历史截止前回看；
+    /// 严格截断至 `[start_seq, end_seq]`，绝不消费 `handled_at`）。
     pub async fn list_collab_turn_events(
         &self,
         parent_id: &str,
@@ -235,7 +246,7 @@ impl SessionManager {
             .list_session_events_range(child_id, effective_start, turn.end_seq, page_limit)
             .await
             .map_err(engine::map_store)?;
-        if turn.end_seq.is_some() || turn.start_seq.is_none() {
+        if turn.end_seq.is_some() {
             return Ok(raw);
         }
         let mut bounded = Vec::with_capacity(raw.len());
@@ -286,11 +297,13 @@ impl SessionManager {
         detached: bool,
         char_limit: usize,
     ) -> Result<(String, bool, Option<String>), SessionError> {
+        let Some(start_seq) = turn.start_seq.filter(|&seq| seq > 0) else {
+            return Ok((String::new(), false, None));
+        };
         if !can_read_turn_events(turn, detached) {
             return Ok((String::new(), false, None));
         }
-        let legacy_snapshot = turn.start_seq.is_none();
-        let mut cursor = turn.start_seq;
+        let mut cursor = Some(start_seq);
         let mut buf = TailTextBuf::new(char_limit);
         let mut stream_error: Option<String> = None;
         let mut hit_page_cap = false;
@@ -316,31 +329,24 @@ impl SessionManager {
             let last_seq = page.last().map(|e| e.seq);
             for env in page {
                 match env.event {
-                    Event::TurnStarted { turn_id: tid, .. } => {
-                        if legacy_snapshot {
-                            buf.clear();
-                            stream_error = None;
-                        } else if tid != turn.turn_id {
-                            finished = true;
-                            break;
-                        }
+                    Event::TurnStarted { turn_id: tid, .. } if tid != turn.turn_id => {
+                        finished = true;
+                        break;
                     }
                     Event::TextDelta { text } => buf.push_str(&text),
                     Event::TurnFinished {
                         turn_id: tid,
                         error,
                         ..
-                    } => {
+                    } if tid == turn.turn_id => {
                         if let Some(err) = error {
                             let detail = truncate_chars(&err.detail, MAX_COLLAB_ERROR_CHARS);
                             if !detail.is_empty() {
                                 stream_error = Some(detail);
                             }
                         }
-                        if !legacy_snapshot && tid == turn.turn_id {
-                            finished = true;
-                            break;
-                        }
+                        finished = true;
+                        break;
                     }
                     _ => {}
                 }
@@ -448,6 +454,13 @@ impl SessionManager {
     }
 }
 
+fn is_unstarted_running_turn(turn: &CollabTurn, detached: bool) -> bool {
+    !detached
+        && turn.status == CollabTurnStatus::Running
+        && turn.start_seq.is_none()
+        && turn.end_seq.is_none()
+}
+
 fn can_read_turn_events(turn: &CollabTurn, detached: bool) -> bool {
     if turn.end_seq == Some(0) {
         return false;
@@ -456,7 +469,7 @@ fn can_read_turn_events(turn: &CollabTurn, detached: bool) -> bool {
         return turn.end_seq.is_some();
     }
     if turn.status == CollabTurnStatus::Running {
-        turn.start_seq.is_some()
+        turn.start_seq.is_some_and(|seq| seq > 0)
     } else {
         turn.end_seq.is_some()
     }
