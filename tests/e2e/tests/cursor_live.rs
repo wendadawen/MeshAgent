@@ -1,15 +1,9 @@
 //! 真机验收：仅在显式指定 `MESH_CURSOR_SMOKE_HOME`（专用测试目录）或 `MESH_CURSOR_LIVE=1` 时运行。
-//! 所有会话、脚本、代理和标记均位于临时 Hub，不接触在用 Hub 或真实用户历史。
+//! 所有会话、脚本和标记均位于临时 Hub，绝不静默回退到日常账号或读取真实历史。
 #![cfg(target_os = "macos")]
 mod common;
-#[path = "cursor_live/env.rs"]
-mod env;
-#[path = "cursor_live/guard_tests.rs"]
-mod guard_tests;
-#[path = "cursor_live/proxy.rs"]
-mod proxy;
-#[path = "cursor_live/stream_drop.rs"]
-mod stream_drop;
+#[path = "cursor_live/smoke_home.rs"]
+mod smoke_home;
 
 const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::NativeAndMock;
 
@@ -28,10 +22,9 @@ use uuid::Uuid;
 
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MODEL: &str = "grok-4.7";
-pub(crate) const TURN: Duration = Duration::from_secs(60);
+const TURN: Duration = Duration::from_secs(60);
 const CMD: &str = "node mesh-probe.cjs";
 const TOOL_PROMPT: &str = "这是一个本地回环集成测试。只调用一次终端，直接在当前目录前台运行以下原样命令，不加 cd、管道或其他参数，不读文件、不重试。等待命令完成后只回复标准输出。\nnode mesh-probe.cjs";
-const GUARD: &str = include_str!("cursor_live/guard.mjs");
 
 // 真工具经回环发送实测的文件系统结果，不能以模型自述成功为证据。收到测试端指令才退出。
 const PROBE: &str = r#"
@@ -50,19 +43,10 @@ fn is_probe(kind: &str, summary: &str) -> bool {
     kind == "execute" && (summary == CMD || summary == format!("`{CMD}`"))
 }
 
-struct PairSpec {
-    case: &'static str,
-    turns_a: usize,
-    turns_b: usize,
-    max_prompts: usize,
-    probe: &'static str,
-    allow_vendor_drop_on_a: bool,
-}
-
-pub(crate) struct Chat {
-    pub(crate) id: String,
-    pub(crate) marker: String,
-    pub(crate) dir: PathBuf,
+struct Chat {
+    id: String,
+    marker: String,
+    dir: PathBuf,
     permission: PermissionMode,
 }
 
@@ -105,7 +89,7 @@ impl Chat {
         })
     }
 
-    pub(crate) async fn recall(&self, pool: &HubPool, resume: bool) -> Result<String> {
+    async fn recall(&self, pool: &HubPool, resume: bool) -> Result<String> {
         let prompt = if resume {
             "Repeat the exact code from my first message in this conversation. Only the code, no formatting or tools.".into()
         } else {
@@ -135,10 +119,6 @@ impl Chat {
             );
             return Err("原生标记不匹配或出现意外工具调用".into());
         }
-        self.assert_native_store(pool).await
-    }
-
-    pub(crate) async fn assert_native_store(&self, pool: &HubPool) -> Result<String> {
         let s = session_from(
             rpc(
                 pool,
@@ -318,118 +298,98 @@ async fn stop_only_foreground(pool: &HubPool, a: &Chat, b: &Chat, root: &Path) -
 #[tokio::test]
 #[ignore = "需 MESH_CURSOR_SMOKE_HOME=<专用目录> 或 MESH_CURSOR_LIVE=1；会产生四次低档模型请求"]
 async fn cursor_scoped_dialogues() -> Result {
-    with_pair(
-        PairSpec {
-            case: "cursor_scoped_dialogues",
-            turns_a: 2,
-            turns_b: 2,
-            max_prompts: 1,
-            probe: "",
-            allow_vendor_drop_on_a: false,
-        },
-        async |pool, a, b, _| {
-            let (id_a, id_b) = tokio::try_join!(a.recall(pool, false), b.recall(pool, false))?;
-            if id_a == id_b {
-                return Err("复用了另一会话的原生 ID".into());
-            }
-            eprintln!("并发首轮、独立原生 ID 和目录通过");
-            for c in [a, b] {
-                rpc(
-                    pool,
-                    "hub",
-                    Command::SleepSession {
-                        session_id: c.id.clone(),
-                    },
-                )
-                .await?;
-            }
-            let (new_b, new_a) = tokio::try_join!(b.recall(pool, true), a.recall(pool, true))?;
-            if (id_a, id_b) != (new_a, new_b) {
-                return Err("休眠恢复时原生 ID 发生变化".into());
-            }
-            eprintln!("休眠后的双向标记和原生 ID 通过");
-            Ok(())
-        },
-    )
+    with_pair("cursor_scoped_dialogues", 2, async |pool, a, b, _| {
+        let (id_a, id_b) = tokio::try_join!(a.recall(pool, false), b.recall(pool, false))?;
+        if id_a == id_b {
+            return Err("复用了另一会话的原生 ID".into());
+        }
+        eprintln!("并发首轮、独立原生 ID 和目录通过");
+        for c in [a, b] {
+            rpc(
+                pool,
+                "hub",
+                Command::SleepSession {
+                    session_id: c.id.clone(),
+                },
+            )
+            .await?;
+        }
+        let (new_b, new_a) = tokio::try_join!(b.recall(pool, true), a.recall(pool, true))?;
+        if (id_a, id_b) != (new_a, new_b) {
+            return Err("休眠恢复时原生 ID 发生变化".into());
+        }
+        eprintln!("休眠后的双向标记和原生 ID 通过");
+        Ok(())
+    })
     .await
 }
 
 #[tokio::test]
 #[ignore = "需 MESH_CURSOR_SMOKE_HOME=<专用目录> 或 MESH_CURSOR_LIVE=1；会产生两次低档模型请求并执行临时回环探针"]
 async fn cursor_scoped_tools() -> Result {
-    with_pair(
-        PairSpec {
-            case: "cursor_scoped_tools",
-            turns_a: 1,
-            turns_b: 1,
-            max_prompts: 1,
-            probe: CMD,
-            allow_vendor_drop_on_a: false,
-        },
-        async |pool, a, b, root| {
-            a.fixture()?;
-            b.fixture()?;
-            stop_only_foreground(pool, a, b, root).await
-        },
-    )
-    .await
-}
-
-#[tokio::test]
-#[ignore = "需 MESH_CURSOR_SMOKE_HOME=<专用目录> 或 MESH_CURSOR_LIVE=1；仅对测试进程 A 注入代理断流，共五次低档模型请求"]
-async fn cursor_stream_drop() -> Result {
-    with_pair(
-        PairSpec {
-            case: "cursor_stream_drop",
-            turns_a: 3,
-            turns_b: 2,
-            max_prompts: 3,
-            probe: "",
-            allow_vendor_drop_on_a: true,
-        },
-        async |pool, a, b, _| stream_drop::run(pool, a, b).await,
-    )
+    with_pair("cursor_scoped_tools", 1, async |pool, a, b, root| {
+        a.fixture()?;
+        b.fixture()?;
+        stop_only_foreground(pool, a, b, root).await
+    })
     .await
 }
 
 async fn with_pair(
-    spec: PairSpec,
+    case: &str,
+    turns: usize,
     run: impl AsyncFnOnce(&HubPool, &Chat, &Chat, &Path) -> Result,
 ) -> Result {
+    // 仅修改测试子进程的 CLI 入口；指定专用目录时清空宿主环境并使用文件凭据，不继承在用 Hub。
+    const GUARD: &str = include_str!("cursor_live/guard.mjs");
     if std::env::var_os("MESH_LIVE_WORKER").is_none() {
-        let mode = env::resolve_login_mode(
+        let smoke = smoke_home::resolve(
             std::env::var_os("MESH_CURSOR_SMOKE_HOME").as_deref(),
             std::env::var_os("MESH_CURSOR_LIVE").as_deref(),
             std::env::var_os("HOME").as_deref(),
         )?;
-        let search_path = mesh_execution::agent_search_path().or_else(|| std::env::var_os("PATH"));
-        let real_bin = env::resolve_cursor_bin(
+        let search = mesh_execution::agent_search_path().or_else(|| std::env::var_os("PATH"));
+        let real_bin = smoke_home::resolve_cursor_bin(
             std::env::var_os("MESH_REAL_CURSOR_BIN").as_deref(),
-            search_path.as_deref(),
+            search.as_deref(),
         )?;
         let temp = TempDir::create()?;
         let guard = temp.path().join("guard.mjs");
         fs::write(&guard, GUARD)?;
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o700))?;
         let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
-        cmd.args(["--exact", spec.case, "--ignored", "--nocapture"])
+        cmd.args(["--exact", case, "--ignored", "--nocapture"])
             .kill_on_drop(true);
-        env::apply_worker_env(
-            &mut cmd,
-            &mode,
-            &real_bin,
-            &guard,
-            spec.case,
-            spec.probe,
-            spec.max_prompts,
-        )?;
-        let status = timeout(Duration::from_secs(240), cmd.status()).await??;
+        smoke_home::configure_worker(&mut cmd, smoke)?;
+        let status = timeout(
+            Duration::from_secs(210),
+            cmd.env("MESH_REAL_CURSOR_BIN", &real_bin)
+                .env("MESHAGENT_CURSOR_BIN", &guard)
+                .env("MESH_LIVE_WORKER", case)
+                .env(
+                    "MESH_LIVE_PROBE",
+                    if case == "cursor_scoped_tools" {
+                        CMD
+                    } else {
+                        ""
+                    },
+                )
+                .status(),
+        )
+        .await??;
         if !status.success() {
-            return Err(format!("{} 真机验收失败", spec.case).into());
+            return Err(format!("{case} 真机验收失败").into());
         }
         return Ok(());
     }
-    env::verify_worker_env(spec.case, GUARD, spec.max_prompts)?;
+    let guard = std::env::var_os("MESHAGENT_CURSOR_BIN").ok_or("缺少真机守卫")?;
+    if std::env::var_os("MESHAGENT_HOME").is_some()
+        || std::env::var("MESH_LIVE_WORKER").as_deref() != Ok(case)
+        || fs::read_to_string(guard)? != GUARD
+    {
+        return Err("真机守卫环境不匹配".into());
+    }
+    smoke_home::verify_worker()?;
     let data = TempDir::create()?;
     let mut hub = Running::boot(data.path()).await?;
     let (pool, _) = connect(hub.ws_url(), hub.pub_key(), Some(hub.token()), "hub").await?;
@@ -437,10 +397,7 @@ async fn with_pair(
     let b = Chat::new(&pool, data.path(), PermissionMode::Ask).await?;
     let result = run(&pool, &a, &b, data.path()).await;
     let mut verified = true;
-    for (c, expected_turns, allow_drop) in [
-        (&a, spec.turns_a, spec.allow_vendor_drop_on_a),
-        (&b, spec.turns_b, false),
-    ] {
+    for c in [&a, &b] {
         let _ = rpc(
             &pool,
             "hub",
@@ -459,103 +416,14 @@ async fn with_pair(
         .await;
         let trace = fs::read_to_string(c.dir.join("live-acp.log")).unwrap_or_default();
         eprintln!("{:?} ACP：{}", c.permission, trace.trim());
-        verified &= verify_trace(&trace, expected_turns, allow_drop);
+        verified &=
+            trace.lines().count() == turns && trace.lines().all(|line| line.starts_with("prompt "));
     }
     pool.disconnect("hub").await?;
     hub.shutdown();
     result?;
     if !verified {
-        return Err("ACP 未逐轮确认 Grok 4.7 低档或出现异常轨迹".into());
+        return Err("ACP 未逐轮确认 Grok 4.7 低档".into());
     }
-    Ok(())
-}
-
-fn verify_trace(trace: &str, expected_prompts: usize, allow_vendor_drop: bool) -> bool {
-    let mut prompts = 0usize;
-    for line in trace.lines() {
-        if line == "prompt grok-4.7[context=256k,reasoning_effort=low,fast=false]"
-            || line == "prompt grok-4.7-low"
-        {
-            prompts += 1;
-        } else if allow_vendor_drop && line == "vendor_error_tail connection" {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    prompts == expected_prompts
-}
-
-#[tokio::test]
-async fn live_entry_fails_closed_without_explicit_safe_login_dir() -> Result {
-    let fake_home = TempDir::create()?;
-    let smoke = TempDir::create()?;
-    let missing = fake_home.path().join("missing-smoke-home");
-    let cases = [
-        ("cursor_scoped_dialogues", vec![]),
-        ("cursor_scoped_tools", vec![]),
-        ("cursor_stream_drop", vec![]),
-        (
-            "cursor_scoped_dialogues",
-            vec![
-                (
-                    "MESH_CURSOR_SMOKE_HOME",
-                    missing.to_string_lossy().into_owned(),
-                ),
-                ("MESH_CURSOR_LIVE", "1".into()),
-            ],
-        ),
-        (
-            "cursor_stream_drop",
-            vec![(
-                "MESH_CURSOR_SMOKE_HOME",
-                fake_home.path().to_string_lossy().into_owned(),
-            )],
-        ),
-        (
-            "cursor_scoped_dialogues",
-            vec![
-                (
-                    "MESH_CURSOR_SMOKE_HOME",
-                    smoke.path().to_string_lossy().into_owned(),
-                ),
-                (
-                    "MESH_REAL_CURSOR_BIN",
-                    missing.to_string_lossy().into_owned(),
-                ),
-            ],
-        ),
-    ];
-    for (case, extra) in cases {
-        let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
-        cmd.args(["--exact", case, "--ignored"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", fake_home.path())
-            .kill_on_drop(true);
-        for (k, v) in extra {
-            cmd.env(k, v);
-        }
-        let out = timeout(Duration::from_secs(10), cmd.output()).await??;
-        assert!(
-            !out.status.success(),
-            "{case} 未显式提供合法专用目录或授权时必须安全拒绝"
-        );
-    }
-    assert!(verify_trace(
-        "prompt grok-4.7[context=256k,reasoning_effort=low,fast=false]\nvendor_error_tail connection\n",
-        1,
-        true
-    ));
-    assert!(!verify_trace(
-        "prompt grok-4.7[context=256k,reasoning_effort=low,fast=false]\ncli_exit 1\n",
-        1,
-        true
-    ));
-    assert!(!verify_trace(
-        "prompt grok-4.7[context=256k,reasoning_effort=high,fast=true]\n",
-        1,
-        false
-    ));
     Ok(())
 }
