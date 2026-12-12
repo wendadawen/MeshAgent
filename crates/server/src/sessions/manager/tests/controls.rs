@@ -1,5 +1,7 @@
 //! 会话控制行为验证：普通停止与暂停、停止全部并发暂停边界、子会话脱离独立继续、归档/恢复级联与脱离竞态。
 
+mod boundary;
+
 use std::path::PathBuf;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, DecisionActor, TurnKind};
@@ -510,20 +512,15 @@ async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child = spawn_child(
-        m,
-        &parent.id,
-        "直属子",
-        Some(child_dir.to_string_lossy().into_owned()),
-    )
-    .await?;
+    let child_cwd = Some(child_dir.to_string_lossy().into_owned());
+    let child = spawn_child(m, &parent.id, "直属子", child_cwd).await?;
     let detached = spawn_child(m, &parent.id, "独立子", cwd).await?;
-    let stale_child_snap = m.get_session(&detached).await?;
+    let stale_id = m.get_session(&detached).await?.id;
     start_blocked(m, &mut rx, &detached).await?;
     m.detach_session(&detached).await?;
 
     // 模拟旧归档快照追上正在运行的已脱离会话：锁内按归属核对跳过，不中断不归档不报失败。
-    m.archive_managed_child(&stale_child_snap, &git).await?;
+    m.archive_attached_child(&stale_id, &parent.id).await?;
     let detached_still_live = m.get_session(&detached).await?;
     assert!(
         !detached_still_live.archived

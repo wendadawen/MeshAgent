@@ -14,7 +14,7 @@ use crate::sessions::engine::{self, ExtraMcpProvider, ToolAutoApproveChecker, no
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::records::resolve_provider_model;
-use crate::sessions::turn::begin_system_turn;
+use crate::sessions::turn::{begin_system_turn, begin_turn};
 
 const MIN_ROW_COUNT: u8 = 1;
 const MAX_ROW_COUNT: u8 = 8;
@@ -365,15 +365,67 @@ impl SessionManager {
         answer: &str,
         actor: DecisionActor,
     ) -> Result<(), SessionError> {
+        self.respond_question_inner(session_id, question_id, answer, actor, None)
+            .await
+    }
+
+    /// 受限入口：在子会话 `action` 锁内复核 `parent_id` 归属后代答子会话提问（不持双锁）。
+    pub async fn respond_owned_child_question(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        question_id: &str,
+        answer: &str,
+    ) -> Result<(), SessionError> {
+        self.respond_question_inner(
+            child_id,
+            question_id,
+            answer,
+            DecisionActor::ParentSession,
+            Some(parent_id),
+        )
+        .await
+    }
+
+    async fn respond_question_inner(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        answer: &str,
+        actor: DecisionActor,
+        expected_parent: Option<&str>,
+    ) -> Result<(), SessionError> {
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(SessionError::InvalidInput("回答不能为空".into()));
         }
-        let live = self.live_for(session_id).await?;
+        let live = if let Some(parent_id) = expected_parent {
+            let Some(live) = self
+                .existing_owned_child_live(parent_id, session_id)
+                .await?
+            else {
+                return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
+            };
+            live
+        } else {
+            self.live_for(session_id).await?
+        };
         live.touch().await;
         let _action = live.action.lock().await;
         let (driver, is_deferred) = {
             let state = live.inner.lock().await;
+            if let Some(parent_id) = expected_parent {
+                Self::check_owned_child(&state.session, parent_id)?;
+            } else {
+                if actor == DecisionActor::ParentSession && state.session.parent_id.is_none() {
+                    return Err(SessionError::InvalidInput(
+                        "该会话不是附属子会话，父会话无权代答".into(),
+                    ));
+                }
+                if state.session.archived {
+                    return Err(SessionError::Archived);
+                }
+            }
             let Some(item) = state
                 .pending_questions
                 .iter()
@@ -386,50 +438,36 @@ impl SessionManager {
                     "该提问已升级给人处理，父会话无权再裁决".into(),
                 ));
             }
+            if item.deferred
+                && (expected_parent.is_some() || actor == DecisionActor::ParentSession)
+                && is_busy(state.session.status)
+            {
+                return Err(SessionError::Busy);
+            }
             (state.driver.clone(), item.deferred)
         };
-        if is_deferred {
-            let session = {
-                let mut state = live.inner.lock().await;
-                state
-                    .pending_questions
-                    .retain(|item| item.id != question_id);
-                state.session.updated_at = now_ms();
-                state.session.clone()
-            };
-            engine::persist(&self.engine, &session).await?;
-            let sid = session.id.clone();
-            engine::publish(
-                &self.engine,
-                Some(&sid),
-                Event::QuestionResolved {
-                    question_id: question_id.to_owned(),
-                    answer: answer.to_owned(),
-                    resolved_by: actor,
-                },
-            )
-            .await?;
-            engine::publish_session(&self.engine, &session).await?;
-            drop(_action);
-            self.send_message(session_id, answer, Vec::new(), false)
-                .await?;
-            return Ok(());
+        if let Some(parent_id) = expected_parent {
+            self.ensure_active_top_parent(parent_id).await?;
         }
-        let Some(driver) = driver else {
-            return Err(SessionError::Provider("会话驱动未就绪".into()));
-        };
-        driver
-            .respond_question(question_id, answer)
-            .await
-            .map_err(provider_err)?;
+        if !is_deferred {
+            let Some(driver) = driver else {
+                return Err(SessionError::Provider("会话驱动未就绪".into()));
+            };
+            driver
+                .respond_question(question_id, answer)
+                .await
+                .map_err(provider_err)?;
+        }
         let session = {
             let mut state = live.inner.lock().await;
             state
                 .pending_questions
                 .retain(|item| item.id != question_id);
-            state.flush_wait_if_clear();
-            if state.pending.is_empty() && state.pending_questions.is_empty() {
-                state.session.status = SessionStatus::Running;
+            if !is_deferred {
+                state.flush_wait_if_clear();
+                if state.pending.is_empty() && state.pending_questions.is_empty() {
+                    state.session.status = SessionStatus::Running;
+                }
             }
             state.session.updated_at = now_ms();
             state.session.clone()
@@ -446,7 +484,18 @@ impl SessionManager {
             },
         )
         .await?;
-        engine::publish_session(&self.engine, &session).await
+        engine::publish_session(&self.engine, &session).await?;
+        if is_deferred {
+            if expected_parent.is_some() || actor == DecisionActor::ParentSession {
+                live.ensure_driver(&self.engine).await?;
+                begin_turn(&self.engine, &live, answer, Vec::new()).await?;
+            } else {
+                drop(_action);
+                self.send_message(session_id, answer, Vec::new(), false)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// 将子会话待父会话裁决的审批或提问升级上报给人（幂等：已处理或已上报返回 `Ok(false)`）。
@@ -455,8 +504,43 @@ impl SessionManager {
         session_id: &str,
         request_id: &str,
     ) -> Result<bool, SessionError> {
-        let live = self.live_for(session_id).await?;
+        self.escalate_request_inner(session_id, request_id, None)
+            .await
+    }
+
+    /// 受限入口：在子会话 `action` 锁内复核 `parent_id` 归属后再上报待父裁决请求（不持双锁）。
+    pub async fn escalate_owned_child_request(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        request_id: &str,
+    ) -> Result<bool, SessionError> {
+        self.escalate_request_inner(child_id, request_id, Some(parent_id))
+            .await
+    }
+
+    async fn escalate_request_inner(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        expected_parent: Option<&str>,
+    ) -> Result<bool, SessionError> {
+        let live = if let Some(parent_id) = expected_parent {
+            let Some(live) = self
+                .existing_owned_child_live(parent_id, session_id)
+                .await?
+            else {
+                return Ok(false);
+            };
+            live
+        } else {
+            self.live_for(session_id).await?
+        };
         let _action = live.action.lock().await;
+        if let Some(parent_id) = expected_parent {
+            Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
+            self.ensure_active_top_parent(parent_id).await?;
+        }
         let (changed, is_question) = {
             let mut state = live.inner.lock().await;
             let mut hit = false;

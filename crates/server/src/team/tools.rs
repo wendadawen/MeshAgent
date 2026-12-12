@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use mesh_protocol::{CollabTurnStatus, DecisionActor, ModelInfo, ProviderKind, Session};
+use mesh_protocol::{CollabTurnStatus, ModelInfo, ProviderKind, Session};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -339,18 +339,15 @@ async fn handle_stop_child(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let child = load_owned_child(coord, parent, required_str(args, "child_id")?).await?;
-    if child.archived {
-        return Err("子会话已归档，无法停止".into());
-    }
+    let child_id = required_str(args, "child_id")?;
     coord
         .sessions
-        .interrupt_session(&child.id)
+        .interrupt_owned_child(&parent.id, child_id)
         .await
         .map_err(|err| err.to_string())?;
     Ok(json!({
         "status": "interrupt_requested",
-        "child_id": child.id,
+        "child_id": child_id,
     }))
 }
 
@@ -359,19 +356,16 @@ async fn handle_decide_request(
     parent: &Session,
     args: &Value,
 ) -> Result<Value, String> {
-    let child = load_owned_child(coord, parent, required_str(args, "child_id")?).await?;
-    if child.archived {
-        return Err("子会话已归档，无法处理提问".into());
-    }
+    let child_id = required_str(args, "child_id")?;
     let request_id = required_str(args, "request_id")?.to_owned();
     let action = required_str(args, "action")?;
-    // 严格在校验与执行成功后再移除超时升级记录，避免错误调用提前撤销自动上报定时器。
+    // 严格在控制层子锁内复核归属并执行成功后再清理超时升级记录，避免越权操作或误删他人的上报定时器。
     let reply = match action {
         "answer" => {
             let answer = required_str(args, "answer")?;
             coord
                 .sessions
-                .respond_question_as(&child.id, &request_id, answer, DecisionActor::ParentSession)
+                .respond_owned_child_question(&parent.id, child_id, &request_id, answer)
                 .await
                 .map_err(|err| err.to_string())?;
             json!({ "status": "answered", "request_id": request_id })
@@ -379,7 +373,7 @@ async fn handle_decide_request(
         "escalate" => {
             let escalated = coord
                 .sessions
-                .escalate_request(&child.id, &request_id)
+                .escalate_owned_child_request(&parent.id, child_id, &request_id)
                 .await
                 .map_err(|err| err.to_string())?;
             json!({ "status": "escalated", "request_id": request_id, "changed": escalated })
@@ -396,24 +390,14 @@ async fn handle_decide_request(
             ));
         }
     };
-    coord.pending_questions.lock().await.remove(&request_id);
-    Ok(reply)
-}
-
-async fn load_owned_child(
-    coord: &Arc<TeamCoordinator>,
-    parent: &Session,
-    child_id: &str,
-) -> Result<Session, String> {
-    let child = coord
-        .sessions
-        .get_session(child_id)
-        .await
-        .map_err(|err| format!("子会话不存在: {err}"))?;
-    if child.parent_id.as_deref() != Some(parent.id.as_str()) {
-        return Err(format!("子会话 {child_id} 不属于当前父会话，无权操作"));
+    let mut pending = coord.pending_questions.lock().await;
+    if pending
+        .get(&request_id)
+        .is_some_and(|item| item.parent_id == parent.id && item.child_id == child_id)
+    {
+        pending.remove(&request_id);
     }
-    Ok(child)
+    Ok(reply)
 }
 
 fn map_dispatch_error(err: SessionError) -> String {

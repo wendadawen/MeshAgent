@@ -7,6 +7,7 @@ use mesh_protocol::{ApprovalDecision, DecisionActor, Event, PermissionMode, Prov
 use serde_json::json;
 
 use super::{create_parent, make_harness, set_delegated_models, spawn_mock_child, wait_session_ev};
+use crate::storage::Store;
 
 #[tokio::test]
 async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() -> Result<(), String>
@@ -251,6 +252,175 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
         &mut rx,
         &to_child,
         |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &to_turn),
+    )
+    .await?;
+
+    coord.shutdown();
+    let _ = std::fs::remove_dir_all(base);
+    Ok(())
+}
+
+#[tokio::test]
+async fn detached_and_foreign_children_reject_mcp_stop_answer_and_escalate() -> Result<(), String> {
+    let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
+    set_delegated_models(
+        &store,
+        &sessions,
+        &coord,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
+    )
+    .await?;
+    let mut rx = sessions.subscribe();
+    let parent_a = create_parent(&sessions, &work_dir, "父A", PermissionMode::Auto, None).await?;
+    let parent_b = create_parent(&sessions, &work_dir, "父B", PermissionMode::Auto, None).await?;
+
+    // 1. 跨父隔离：父 B 不能停止、代答或上报父 A 的子会话，也不能误删父 A 的待提问记录。
+    let (child_a, turn_a) = spawn_mock_child(&coord, &parent_a.id, "A子", "[ask_question]").await?;
+    let q_a_ev = wait_session_ev(
+        &mut rx,
+        &child_a,
+        |ev| matches!(ev, Event::QuestionRequested { request } if request.awaiting_parent),
+    )
+    .await?;
+    let q_a_id = match q_a_ev.event {
+        Event::QuestionRequested { request } => request.id,
+        _ => return Err("预期 QuestionRequested".into()),
+    };
+    assert!(
+        coord
+            .call_tool(
+                &parent_b.id,
+                "mesh_team_stop_child",
+                &json!({ "child_id": child_a }),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        coord
+            .call_tool(
+                &parent_b.id,
+                "mesh_team_decide_request",
+                &json!({
+                    "child_id": child_a,
+                    "request_id": q_a_id,
+                    "action": "answer",
+                    "answer": "跨父抢答"
+                }),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        coord
+            .call_tool(
+                &parent_b.id,
+                "mesh_team_decide_request",
+                &json!({
+                    "child_id": child_a,
+                    "request_id": q_a_id,
+                    "action": "escalate"
+                }),
+            )
+            .await
+            .is_err()
+    );
+    // 父 A 自己的代答仍正常生效。
+    coord
+        .call_tool(
+            &parent_a.id,
+            "mesh_team_decide_request",
+            &json!({
+                "child_id": child_a,
+                "request_id": q_a_id,
+                "action": "answer",
+                "answer": "父A正常代答"
+            }),
+        )
+        .await?;
+    wait_session_ev(
+        &mut rx,
+        &child_a,
+        |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &turn_a),
+    )
+    .await?;
+
+    // 2. 单独继续后：旧父 A 不能通过 MCP 停止、代答、上报或续派，独立会话保持运行等待人工回答。
+    let (detached_child, detached_turn) =
+        spawn_mock_child(&coord, &parent_a.id, "独立子", "[ask_question]").await?;
+    let q_det_ev = wait_session_ev(
+        &mut rx,
+        &detached_child,
+        |ev| matches!(ev, Event::QuestionRequested { request } if request.awaiting_parent),
+    )
+    .await?;
+    let q_det_id = match q_det_ev.event {
+        Event::QuestionRequested { request } => request.id,
+        _ => return Err("预期 QuestionRequested".into()),
+    };
+    sessions
+        .detach_session(&detached_child)
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_session_ev(&mut rx, &detached_child, |ev| {
+        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &q_det_id)
+    })
+    .await?;
+
+    for (tool, args) in [
+        (
+            "mesh_team_stop_child",
+            json!({ "child_id": detached_child }),
+        ),
+        (
+            "mesh_team_decide_request",
+            json!({
+                "child_id": detached_child,
+                "request_id": q_det_id,
+                "action": "answer",
+                "answer": "旧父越权代答"
+            }),
+        ),
+        (
+            "mesh_team_decide_request",
+            json!({
+                "child_id": detached_child,
+                "request_id": q_det_id,
+                "action": "escalate"
+            }),
+        ),
+        (
+            "mesh_team_send_to_child",
+            json!({ "child_id": detached_child, "message": "旧父越权续派" }),
+        ),
+    ] {
+        assert!(
+            coord.call_tool(&parent_a.id, tool, &args).await.is_err(),
+            "脱离后旧父调用 {tool} 必须被拒"
+        );
+    }
+    let after_attempts = sessions
+        .get_session(&detached_child)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        after_attempts.status,
+        mesh_protocol::SessionStatus::WaitingApproval
+    );
+    assert!(
+        !store
+            .is_auto_continue_paused(&detached_child)
+            .await
+            .map_err(|e| e.to_string())?
+    );
+    sessions
+        .respond_question(&detached_child, &q_det_id, "人工接手回答")
+        .await
+        .map_err(|e| e.to_string())?;
+    wait_session_ev(
+        &mut rx,
+        &detached_child,
+        |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &detached_turn),
     )
     .await?;
 
