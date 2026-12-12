@@ -1,6 +1,9 @@
-//! 真机验收：只在主动选择时复用本机登录态。所有会话、脚本和标记均位于临时 Hub。
+//! 真机验收：仅在显式指定 `MESH_CURSOR_SMOKE_HOME`（专用测试目录）或 `MESH_CURSOR_LIVE=1` 时运行。
+//! 所有会话、脚本和标记均位于临时 Hub，绝不静默回退到日常账号或读取真实历史。
 #![cfg(target_os = "macos")]
 mod common;
+#[path = "cursor_live/smoke_home.rs"]
+mod smoke_home;
 
 const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::NativeAndMock;
 
@@ -17,7 +20,7 @@ use tokio::sync::broadcast;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
-type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MODEL: &str = "grok-4.7";
 const TURN: Duration = Duration::from_secs(60);
 const CMD: &str = "node mesh-probe.cjs";
@@ -293,7 +296,7 @@ async fn stop_only_foreground(pool: &HubPool, a: &Chat, b: &Chat, root: &Path) -
 }
 
 #[tokio::test]
-#[ignore = "本机 Cursor 登录态；会产生四次低档模型请求"]
+#[ignore = "需 MESH_CURSOR_SMOKE_HOME=<专用目录> 或 MESH_CURSOR_LIVE=1；会产生四次低档模型请求"]
 async fn cursor_scoped_dialogues() -> Result {
     with_pair("cursor_scoped_dialogues", 2, async |pool, a, b, _| {
         let (id_a, id_b) = tokio::try_join!(a.recall(pool, false), b.recall(pool, false))?;
@@ -322,7 +325,7 @@ async fn cursor_scoped_dialogues() -> Result {
 }
 
 #[tokio::test]
-#[ignore = "本机 Cursor 登录态；会产生两次低档模型请求并执行临时回环探针"]
+#[ignore = "需 MESH_CURSOR_SMOKE_HOME=<专用目录> 或 MESH_CURSOR_LIVE=1；会产生两次低档模型请求并执行临时回环探针"]
 async fn cursor_scoped_tools() -> Result {
     with_pair("cursor_scoped_tools", 1, async |pool, a, b, root| {
         a.fixture()?;
@@ -337,22 +340,31 @@ async fn with_pair(
     turns: usize,
     run: impl AsyncFnOnce(&HubPool, &Chat, &Chat, &Path) -> Result,
 ) -> Result {
-    if std::env::var("MESH_CURSOR_LIVE").as_deref() != Ok("1") {
-        return Err("需显式指定 MESH_CURSOR_LIVE=1".into());
-    }
-    // 仅修改测试子进程的 CLI 入口。保留 HOME 和登录态，不继承现有 Hub 目录。
+    // 仅修改测试子进程的 CLI 入口；指定专用目录时清空宿主环境并使用文件凭据，不继承在用 Hub。
     const GUARD: &str = include_str!("cursor_live/guard.mjs");
     if std::env::var_os("MESH_LIVE_WORKER").is_none() {
+        let smoke = smoke_home::resolve(
+            std::env::var_os("MESH_CURSOR_SMOKE_HOME").as_deref(),
+            std::env::var_os("MESH_CURSOR_LIVE").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )?;
+        let search = mesh_execution::agent_search_path().or_else(|| std::env::var_os("PATH"));
+        let real_bin = smoke_home::resolve_cursor_bin(
+            std::env::var_os("MESH_REAL_CURSOR_BIN").as_deref(),
+            search.as_deref(),
+        )?;
         let temp = TempDir::create()?;
         let guard = temp.path().join("guard.mjs");
         fs::write(&guard, GUARD)?;
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o700))?;
+        let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+        cmd.args(["--exact", case, "--ignored", "--nocapture"])
+            .kill_on_drop(true);
+        smoke_home::configure_worker(&mut cmd, smoke)?;
         let status = timeout(
             Duration::from_secs(210),
-            tokio::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", case, "--ignored", "--nocapture"])
-                .env_remove("MESHAGENT_HOME")
-                .env("MESHAGENT_CURSOR_BIN", guard)
+            cmd.env("MESH_REAL_CURSOR_BIN", &real_bin)
+                .env("MESHAGENT_CURSOR_BIN", &guard)
                 .env("MESH_LIVE_WORKER", case)
                 .env(
                     "MESH_LIVE_PROBE",
@@ -362,7 +374,6 @@ async fn with_pair(
                         ""
                     },
                 )
-                .kill_on_drop(true)
                 .status(),
         )
         .await??;
@@ -378,6 +389,7 @@ async fn with_pair(
     {
         return Err("真机守卫环境不匹配".into());
     }
+    smoke_home::verify_worker()?;
     let data = TempDir::create()?;
     let mut hub = Running::boot(data.path()).await?;
     let (pool, _) = connect(hub.ws_url(), hub.pub_key(), Some(hub.token()), "hub").await?;
