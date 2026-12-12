@@ -42,18 +42,16 @@ impl CodexSession {
                 external_id: id.clone(),
             });
         }
-        let auto_compact_tokens = spec
-            .auto_compact
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|policy| {
-                if policy.eq_ignore_ascii_case("off") {
-                    Some(0)
-                } else {
-                    policy.parse::<u64>().ok()
-                }
-            });
+        let auto_compact_tokens =
+            crate::auto_compact::parse_codex_launch_auto_compact(spec.auto_compact.as_deref());
+        if auto_compact_tokens.is_none()
+            && spec
+                .auto_compact
+                .as_deref()
+                .is_some_and(|s| s.trim().ends_with('%'))
+        {
+            debug!("Codex 上下文窗口未知，自动压缩百分比暂回退原生默认");
+        }
         let state = Arc::new(CodexState {
             bin,
             scope: spec.scope,

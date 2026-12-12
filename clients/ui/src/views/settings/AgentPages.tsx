@@ -248,7 +248,7 @@ function AutoCompactSection(props: {
     ...presets.map((value) => ({ label: presetLabel(value), value })),
   ];
   const placeholder = supports_percent
-    ? `如 ${supports_off ? "off / " : ""}85% / 800K`
+    ? `如 ${supports_off ? "off / " : ""}85% / ${props.kind === "codex" ? "900K" : "800K"}`
     : `如 ${supports_off ? "off / " : ""}900K / 900000`;
 
   const commit = async (value: string) => {
@@ -308,6 +308,13 @@ function AutoCompactSection(props: {
               保存
             </Button>
           </div>
+          {props.kind === "codex" && supports_percent ? (
+            <p className={styles.hintNote}>
+              {saved.endsWith("%")
+                ? `当前为 ${saved}：启动时按当前模型已确认的上下文窗口换算为 token 阈值；窗口未知时暂用原生默认，切模型后重新确认。`
+                : "按百分比配置时，启动会依当前模型已确认的上下文窗口换算为 token 阈值；窗口未知时暂用原生默认，切模型后重新确认。也支持 off 与绝对值（如 900K）。"}
+            </p>
+          ) : null}
         </div>
       </Card>
     </>

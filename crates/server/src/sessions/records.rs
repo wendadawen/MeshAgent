@@ -226,9 +226,13 @@ impl SessionManager {
         }
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
-        let (current, driver) = {
+        let (current, driver, applied_auto_compact) = {
             let state = live.inner.lock().await;
-            (state.session.clone(), state.driver.clone())
+            (
+                state.session.clone(),
+                state.driver.clone(),
+                state.applied_auto_compact.clone(),
+            )
         };
         let model_changed = current.model != model;
         let raw_fast = fast.unwrap_or(if model_changed { false } else { current.fast });
@@ -263,7 +267,28 @@ impl SessionManager {
                 None => (raw_effort, raw_fast, raw_thinking, raw_tier),
             };
         let tier_changed = current.context_tier != next_tier;
-        if let Some(driver) = driver {
+        let window_reset = model_changed || tier_changed;
+        let raw_auto_compact = self
+            .engine
+            .auto_compact
+            .read()
+            .await
+            .get(&current.provider)
+            .cloned();
+        let next_auto_compact = mesh_providers::auto_compact::resolve_launch_auto_compact(
+            current.provider,
+            raw_auto_compact.as_deref(),
+            if window_reset {
+                0
+            } else {
+                current.context_limit
+            },
+        );
+        let detach_for_auto_compact = window_reset
+            && !is_busy(current.status)
+            && driver.is_some()
+            && applied_auto_compact != next_auto_compact;
+        if !detach_for_auto_compact && let Some(driver) = driver {
             driver
                 .set_model(
                     model,
@@ -275,19 +300,25 @@ impl SessionManager {
                 .await
                 .map_err(|err| SessionError::Provider(err.to_string()))?;
         }
-        let updated = {
+        {
             let mut state = live.inner.lock().await;
             state.session.model = model.to_owned();
             state.session.effort = next_effort;
             state.session.fast = next_fast;
             state.session.thinking = next_thinking;
             state.session.context_tier = next_tier;
-            if model_changed || tier_changed {
+            if window_reset {
                 state.session.context_limit = 0;
+                if is_busy(state.session.status) {
+                    state.reset_context_on_finish = true;
+                }
             }
             state.session.updated_at = now_ms();
-            state.session.clone()
-        };
+        }
+        if detach_for_auto_compact {
+            live.detach_if_idle_locked(&self.engine, None).await;
+        }
+        let updated = live.inner.lock().await.session.clone();
         engine::persist(&self.engine, &updated).await?;
         engine::publish_session(&self.engine, &updated).await?;
         Ok(updated)
