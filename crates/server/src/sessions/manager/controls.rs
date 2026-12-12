@@ -1,5 +1,6 @@
 //! 会话控制原语：普通停止、停止全部、协作自动继续暂停/恢复与子会话脱离独立继续。
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mesh_protocol::{CollabTurnStatus, Event, Session};
@@ -30,6 +31,71 @@ impl SessionManager {
             self.invalidate_pause_claim(session_id).await;
         }
         interrupt_live_locked(&self.engine, &live, None, is_top_level).await
+    }
+
+    /// 受限入口：在子会话 `action` 锁内复核 `parent_id` 归属后打断其当前执行（不暂停任何顶层自动继续，不持双锁）。
+    pub async fn interrupt_owned_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<(), SessionError> {
+        let Some(live) = self.existing_owned_child_live(parent_id, child_id).await? else {
+            return Err(SessionError::Idle);
+        };
+        live.touch().await;
+        let _action = live.action.lock().await;
+        Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
+        self.ensure_active_top_parent(parent_id).await?;
+        interrupt_live_locked(&self.engine, &live, Some(parent_id), false).await
+    }
+
+    /// 核对子会话归属与归档状态（在子锁内或未驻留快照上复用）。
+    pub(in crate::sessions) fn check_owned_child(
+        session: &Session,
+        parent_id: &str,
+    ) -> Result<(), SessionError> {
+        if session.parent_id.as_deref() != Some(parent_id) {
+            return Err(SessionError::InvalidInput(format!(
+                "子会话 {} 不属于当前父会话，无权操作",
+                session.id
+            )));
+        }
+        if session.archived {
+            return Err(SessionError::Archived);
+        }
+        Ok(())
+    }
+
+    /// 仅读取已驻留内存的子会话；未驻留时按库内快照核对归属与父态，避免无效请求污染 `lives`。
+    pub(in crate::sessions) async fn existing_owned_child_live(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<Option<Arc<LiveSession>>, SessionError> {
+        if let Some(live) = self.lives.lock().await.get(child_id).cloned() {
+            return Ok(Some(live));
+        }
+        let stored = self.load_session(child_id).await?;
+        Self::check_owned_child(&stored, parent_id)?;
+        self.ensure_active_top_parent(parent_id).await?;
+        Ok(self.lives.lock().await.get(child_id).cloned())
+    }
+
+    /// 复核父会话未归档且为顶层会话（仅读快照，不持有父 `action` 锁）。
+    pub(in crate::sessions) async fn ensure_active_top_parent(
+        &self,
+        parent_id: &str,
+    ) -> Result<(), SessionError> {
+        let parent = self.get_session(parent_id).await?;
+        if parent.archived {
+            return Err(SessionError::Archived);
+        }
+        if parent.parent_id.is_some() {
+            return Err(SessionError::InvalidInput(
+                "仅顶层主会话允许操作下属子会话".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// 停止全部：先在父 `action` 锁内确立暂停再释放父锁，逐一打断仍直属且未归档的忙碌子会话，
@@ -114,7 +180,9 @@ impl SessionManager {
             let _child_action = child_live.action.lock().await;
             match interrupt_live_locked(&self.engine, &child_live, Some(session_id), false).await {
                 Ok(()) => interrupted_count += 1,
-                Err(SessionError::Idle | SessionError::Archived) => {}
+                Err(
+                    SessionError::Idle | SessionError::Archived | SessionError::InvalidInput(_),
+                ) => {}
                 Err(err) => {
                     if first_err.is_none() {
                         first_err = Some(err);
@@ -330,7 +398,10 @@ async fn interrupt_live_locked(
         if let Some(parent_id) = expected_parent
             && state.session.parent_id.as_deref() != Some(parent_id)
         {
-            return Err(SessionError::Idle);
+            return Err(SessionError::InvalidInput(format!(
+                "子会话 {} 不属于当前父会话，无权停止",
+                state.session.id
+            )));
         }
         if state.session.archived {
             return Err(SessionError::Archived);
