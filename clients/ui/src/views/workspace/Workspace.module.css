@@ -227,3 +227,35 @@
   color: var(--color-text-4);
   text-align: center;
 }
+
+.tabStrip > button {
+  align-self: center;
+}
+
+@media (max-width: 959px) {
+  .tabBar > button,
+  .tabStrip > button,
+  .fixedTabs > button {
+    min-inline-size: var(--touch-target);
+    min-block-size: var(--touch-target);
+    justify-content: center;
+  }
+
+  .tabClose {
+    margin-right: 0;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+
+  .dynTab {
+    min-inline-size: max-content;
+    padding-inline: 0;
+    gap: 0;
+  }
+
+  .tabBtn {
+    max-width: calc(3 * var(--touch-target));
+    min-width: var(--touch-target);
+    justify-content: center;
+  }
+}

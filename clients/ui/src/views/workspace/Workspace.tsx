@@ -200,14 +200,16 @@ function Panel(props: { session: Session; panel: PanelState; narrow: boolean }) 
                       <Icon name="globe" size={14} />
                       <span className={styles.tabLabel}>{t.title}</span>
                     </button>
-                    <button
-                      type="button"
-                      className={styles.tabClose}
-                      aria-label={`关闭 ${t.title}`}
-                      onClick={() => handleCloseTab(t)}
-                    >
-                      <Icon name="x" size={11} />
-                    </button>
+                    {t.cdpTarget ? (
+                      <button
+                        type="button"
+                        className={styles.tabClose}
+                        aria-label={`关闭 ${t.title}`}
+                        onClick={() => handleCloseTab(t)}
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
+                    ) : null}
                   </div>
                 );
               })}

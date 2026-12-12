@@ -256,3 +256,26 @@
   color: var(--color-text-2);
   font-size: var(--fs-ui);
 }
+
+@media (max-width: 959px) {
+  .header button,
+  .actions button,
+  .rowTop > button,
+  .logBar button {
+    min-inline-size: var(--touch-target);
+    min-block-size: var(--touch-target);
+    font-size: var(--fs-ui);
+  }
+
+  .sectionTitle,
+  .stat,
+  .pid,
+  .logPre,
+  .cmd {
+    font-size: var(--fs-sm);
+  }
+
+  .procName {
+    font-size: var(--fs-body);
+  }
+}

@@ -216,11 +216,20 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return { type: "workspace_git_commit", ...detail };
       }
       case "session_process_tree": {
+        const provider = deps.find(command.session_id)?.provider;
+        const cli =
+          provider === "cursor"
+            ? "agent acp"
+            : provider === "codex"
+              ? "codex app-server"
+              : provider === "agy"
+                ? "agy acp"
+                : (provider ?? "agent");
         const base: SessionProcessEntry[] = [
           {
             pid: 4100,
             ppid: 1,
-            command: "agy acp",
+            command: cli,
             cpu_percent_tenths: 12,
             memory_bytes: 98 * 1024 * 1024,
             elapsed: "12:04",

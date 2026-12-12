@@ -130,9 +130,15 @@ impl DriverSession for CodexSession {
         {
             return Err(ProviderError::Unsupported("当前轮次不接收插话".into()));
         }
-        let result=live.rpc.call("turn/steer",json!({
-            "threadId":live.thread_id,"expectedTurnId":turn_id,"input":build_turn_input(input),
-        }),Some(Duration::from_secs(5))).await?;
+        let params = json!({
+            "threadId": live.thread_id,
+            "expectedTurnId": turn_id,
+            "input": build_turn_input(input),
+        });
+        let result = live
+            .rpc
+            .call("turn/steer", params, Some(Duration::from_secs(5)))
+            .await?;
         if result.get("turnId").and_then(Value::as_str) != Some(turn_id.as_str()) {
             return Err(ProviderError::Process(
                 "插话回执与当前轮次不符，未自动重发".into(),

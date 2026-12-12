@@ -4,13 +4,16 @@
 
 - **Hub**：运行后台服务、托管常驻 Agent CLI 与项目工作区的电脑（目前提供 macOS 安装包，服务端支持源码编译运行于 macOS / Linux / Windows）。
 - **Link**：连接并控制 Hub 的客户端（macOS 桌面端、Android 手机 App，共享 100% React 界面，功能完全对等），所有 Link 通过一次性配对码平等接入。
-- **WSS 中继（`mesh-wss-relay`）**：可选自建单文件盲转中继，仅在外出 4G/5G 无法局域网直连时转发端到端加密帧，服务器不可见明文。
+- **WSS 中继（`mesh-wss-relay`）**：可选自建单文件盲转中继，在启用中继的路由下转发端到端加密帧，服务器不可见明文。
 
 ---
 
 ## 核心特性
 
+> 开发分支使用协议 v4。升级时需同时更新 Hub 与客户端。本分支的自动化测试不代表已通过发布真机验收。
+
 - **四家主力编程 CLI 统一常驻**：同时接入 Cursor（`agent acp`）、Antigravity（`agy acp`）、Codex（`codex app-server --stdio`）、Claude Code（双向 `stream-json` + SDK 控制协议），支持断线按序号 `since_seq` 无损补齐、原生打断与空闲自动休眠。
+- **手机操作**：直接从输入框开始新对话，首条消息发送时才创建会话。停止独立于发送，不丢草稿。支持原生插话的驱动默认插话，其余驱动排队，不用中断模拟。
 - **统一交互体验**：四家 CLI 均支持可点击结构化提问卡片（单选/多选/多题/自定义回答）与工具审批、交错式流式时间线、图片附件、会话中途无损切换 Agent、官方额度与会话费用排行。
 - **任意会话编组调度子会话**：无需切换模式，任意会话配置编组后即可拉起单层子会话并行协作，支持独立 Git worktree 隔离修改与通用外部 stdio MCP 透传。
 - **桌面与手机对等的右侧工作区**：
@@ -46,14 +49,14 @@ MeshAgent 直接复用本机已登录的官方 CLI（不接管你的账号与代
 
 ### 3. 外出 4G/5G 远程连接（自建 WSS 中继）
 
-同 Wi-Fi 下手机会自动走局域网加密直连；如需外出跨网连接，只需一台可公网访问的 Linux 云服务器与域名，一行命令即可完成部署：
+「设置 → 网络」默认自动选择，优先局域网直连，失败后使用已配置中继。选择「仅局域网」或「仅中继」时，只使用指定链路，离线也可切回自动。如需外出跨网连接，只需一台可公网访问的 Linux 云服务器与域名，一行命令即可完成部署：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wendadawen/MeshAgent/main/scripts/deploy-wss-relay.sh -o deploy-wss-relay.sh
 sudo DOMAIN=relay.example.com bash deploy-wss-relay.sh
 ```
 
-部署完成后将输出的 `wss://你的域名?token=...` 粘贴到桌面端「设置 → 网络 → 远程中继地址」并保存，已配对的手机客户端会自动同步脱敏中继地址并在离开局域网时自动切换。详细说明见 [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md)。
+部署完成后将输出的 `wss://你的域名?token=...` 粘贴到桌面端「设置 → 网络 → 远程中继地址」并保存，已配对的手机客户端会自动同步脱敏中继地址，自动模式下离开局域网时切换。详细说明见 [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md)。
 
 ---
 
@@ -73,7 +76,7 @@ make build     # 打包本地 macOS 应用（输出到 target/release/bundle/mac
 
 ## 目录与文档
 
-- [crates/](crates/)：协议契约（`protocol`）、加密与中继传输（`transport`）、四家 CLI 驱动（`providers`）、Hub 主服务（`server`）、客户端连接引擎（`connector`）、共享更新引擎（`updater`）
+- [crates/](crates/)：协议契约（`protocol`）、加密与中继传输（`transport`）、会话执行隔离（`execution`）、四家 CLI 驱动（`providers`）、Hub 主服务（`server`）、客户端连接引擎（`connector`）、共享更新引擎（`updater`）
 - [clients/](clients/)：全端共享界面（`ui`）、macOS 桌面端（`desktop`）、Android 移动端（`mobile`）
 - [scripts/deploy-wss-relay.sh](scripts/deploy-wss-relay.sh)：Linux 一键部署 WSS 中继（systemd + Caddy 自动 HTTPS）
 - [docs/DESIGN.md](docs/DESIGN.md)：架构设计、7 大抽象边界与分阶段路线
