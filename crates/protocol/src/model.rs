@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub use crate::model_prefs::{ModelPref, ModelPrefs};
+
 fn default_true() -> bool {
     true
 }
@@ -473,6 +475,10 @@ pub struct HubSettings {
     /// 各厂商自定义自动压缩策略（未包含或空串表示走 CLI 默认；支持 `"off"` / `"85%"` / `"900K"` / 精确 token 数，按厂商能力校验）。
     #[serde(default)]
     pub auto_compact: BTreeMap<ProviderKind, String>,
+    /// 按 Agent 记住的用户最近显式提交模型偏好（跨端同步，不含权限、目录、密钥或草稿）。
+    #[serde(default)]
+    #[ts(as = "Option<ModelPrefs>", optional)]
+    pub model_prefs: ModelPrefs,
 }
 
 /// 区分来源，避免把非官方数据当作厂商额度。Hub 只下发官方项。

@@ -1,5 +1,7 @@
 //! Hub 可调设置（名称、空闲休眠）：落盘到 meta 表，修改后即时生效。
 
+mod model_prefs;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -71,6 +73,8 @@ impl SettingsService {
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let model_prefs =
+            model_prefs::load_model_prefs(store.get_meta(model_prefs::MODEL_PREFS_KEY).await?);
         let (relay_tx, _) = watch::channel(relay_url.clone());
         Ok(Self {
             store,
@@ -81,6 +85,7 @@ impl SettingsService {
                 delegated_models,
                 relay_url,
                 auto_compact,
+                model_prefs,
             }),
             update_lock: Mutex::new(()),
             relay_tx,

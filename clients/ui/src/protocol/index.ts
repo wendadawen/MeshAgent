@@ -25,6 +25,8 @@ export type { EventEnvelope } from "./generated/EventEnvelope";
 export type { ExternalMcpServer } from "./generated/ExternalMcpServer";
 export type { ImageAttachment } from "./generated/ImageAttachment";
 export type { ModelInfo } from "./generated/ModelInfo";
+export type { ModelPref } from "./generated/ModelPref";
+export type { ModelPrefs } from "./generated/ModelPrefs";
 export type { PairingPayload } from "./generated/PairingPayload";
 export type { PermissionMode } from "./generated/PermissionMode";
 export type { ProviderInfo } from "./generated/ProviderInfo";
