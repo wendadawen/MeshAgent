@@ -29,6 +29,7 @@ import type {
   HubNetworkPatch,
   LocalHubStatus,
   NotifySyncPrefs,
+  NotifyTarget,
   SaveFileInput,
   SetUpdateConfigInput,
   UpdateConfig,
@@ -124,8 +125,11 @@ export function createTauriBridge(): ClientBridge {
     onHostResume: (handler) => registerHostResume(handler),
     localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => invoke("mesh_start_local_hub"),
-    notify: (title, body) =>
-      isMobile ? Promise.resolve() : invoke("mesh_notify", { title, body }),
+    notify: (title, body, target) =>
+      isMobile
+        ? Promise.resolve()
+        : invoke("mesh_notify", target ? { title, body, target } : { title, body }),
+    takePendingNotification: () => invoke<NotifyTarget | null>("mesh_take_pending_notification"),
     syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
       invoke("mesh_sync_notify_prefs", {
         done: prefs.done,

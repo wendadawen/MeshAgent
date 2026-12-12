@@ -36,7 +36,10 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       typeof document !== "undefined" &&
       (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()));
     if (native && (alert.away || unfocused)) {
-      void native.notify(alert.title, text).catch(reportError);
+      const sendNotify = alert.target
+        ? native.notify(alert.title, text, alert.target)
+        : native.notify(alert.title, text);
+      void sendNotify.catch(reportError);
     }
     if (prefs.sound && !chimed) {
       chimed = true;

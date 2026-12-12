@@ -98,7 +98,7 @@ export const TurnView = memo(function TurnView(props: {
       }))
     : groupParts(turn.parts);
   return (
-    <article className={styles.turn}>
+    <article className={styles.turn} data-turn-id={turn.turnId || undefined}>
       {turn.parts.length === 0 && live ? (
         <div className={styles.waiting}>
           <span className={styles.dots}>
@@ -149,7 +149,13 @@ export const TurnView = memo(function TurnView(props: {
           <div
             key={block.part.id}
             data-needs-input={pending(block.part) || undefined}
+            data-request-id={
+              block.part.kind === "approval" || block.part.kind === "question"
+                ? block.part.id
+                : undefined
+            }
             data-reply-start={(props.isLast && answered && block.isTail) || undefined}
+            data-turn-reply-start={(answered && block.isTail) || undefined}
           >
             <PartView
               sessionId={props.sessionId}

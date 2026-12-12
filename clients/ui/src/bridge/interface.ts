@@ -41,12 +41,25 @@ export type HubConnectionState =
     }
   | { state: "reconnecting"; attempt: number };
 
+/** 通知点击定位类型（覆盖已完成、出错、待审批与待回答）。 */
+export type NotifyKind = "done" | "failed" | "approval" | "question";
+
+/** 通知点击定位目标（仅含真实 ID，不含正文、路径或密钥）。 */
+export interface NotifyTarget {
+  hubId: string;
+  sessionId?: string;
+  kind: NotifyKind;
+  turnId?: string;
+  requestId?: string;
+}
+
 /** 桥接层推送给状态层的统一事件。 */
 export type BridgeEvent =
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
   | { kind: "envelope"; hubId: string; envelope: EventEnvelope }
   | { kind: "stream_lagged" }
-  | { kind: "update_changed"; update: UpdateState };
+  | { kind: "update_changed"; update: UpdateState }
+  | { kind: "notification_clicked"; target: NotifyTarget };
 
 /** 更新下载加速模式。 */
 export type UpdateMirrorMode = "auto" | "direct" | "custom";
@@ -154,8 +167,10 @@ export interface ClientBridge {
   startLocalHub(): Promise<void>;
   /** 显式开启或关闭同机 Hub 登录自启（仅桌面宿主提供，不自动启动服务）。 */
   setLocalHubAutoStart?(enabled: boolean): Promise<LocalHubStatus>;
-  /** 弹出系统通知（仅 canNativeNotify 为真且非宿主直发时使用）。 */
-  notify(title: string, body: string): Promise<void>;
+  /** 弹出系统通知（仅 canNativeNotify 为真且非宿主直发时使用；`target` 可选以兼容普通通知）。 */
+  notify(title: string, body: string, target?: NotifyTarget): Promise<void>;
+  /** 读取并消费宿主冷启动阶段暂存的单条通知点击定位目标（不支持或无暂存时返回 null）。 */
+  takePendingNotification?(): Promise<NotifyTarget | null>;
   /** 将用户通知开关同步到原生宿主（供后台直接发送系统通知时判定）。 */
   syncNotifyPrefs(prefs: NotifySyncPrefs): Promise<void>;
   /** 查询当前应用是否已豁免系统电池优化（不支持平台返回 true）。 */

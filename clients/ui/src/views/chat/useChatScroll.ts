@@ -7,6 +7,7 @@
 // 4. 仅当尾部 `lastSeq` 增长且用户不在底部时点亮「新消息」胶囊。
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { NotifyKind } from "../../bridge/interface";
 
 const NEAR_BOTTOM = 90;
 const BOTTOM_EPSILON = 2;
@@ -14,12 +15,21 @@ const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
 const SHOW_JUMP = 400;
 const TOP_LOAD_THRESHOLD = 180;
 
+export interface ScrollNotificationTarget {
+  id: number;
+  kind: NotifyKind;
+  turnId?: string;
+  requestId?: string;
+}
+
 export interface TopLoadOptions {
   loaded: boolean;
   hasMore: boolean;
   loadingMore: boolean;
   visible?: boolean;
   onLoadEarlier: () => void;
+  notificationTarget?: ScrollNotificationTarget | null;
+  onNotificationTargetApplied?: (id: number) => void;
 }
 
 interface PrependAnchor {
@@ -28,6 +38,44 @@ interface PrependAnchor {
   offsetBottom: number;
   singleEntry: boolean;
   scrollHeight: number;
+}
+
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function resolveNotificationAnchor(
+  area: HTMLDivElement,
+  target: ScrollNotificationTarget,
+): HTMLElement | null {
+  if (target.kind === "approval" || target.kind === "question") {
+    if (target.requestId) {
+      const exact = area.querySelector<HTMLElement>(
+        `[data-request-id="${escapeAttrValue(target.requestId)}"][data-needs-input]`,
+      );
+      if (exact) return exact;
+    }
+    return (
+      area.querySelector<HTMLElement>("[data-needs-input]") ??
+      area.querySelector<HTMLElement>("[data-reply-start]")
+    );
+  }
+  if (target.turnId) {
+    const turn = area.querySelector<HTMLElement>(
+      `[data-turn-id="${escapeAttrValue(target.turnId)}"]`,
+    );
+    if (turn) {
+      return (
+        turn.querySelector<HTMLElement>("[data-turn-reply-start]") ??
+        turn.querySelector<HTMLElement>("[data-reply-start]") ??
+        turn
+      );
+    }
+  }
+  return area.querySelector<HTMLElement>("[data-reply-start]");
 }
 
 function findAnchorNode(flowEl: HTMLDivElement, key: string): HTMLElement | null {
@@ -70,22 +118,9 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     lastScrollH.current = box.scrollHeight;
   };
 
-  // 初次进入可见会话并读到历史时只定位一次；窄屏退回列表后再次进入才重新定位，切去工作区或后续流式到达不抢位置。
-  const opened = useRef(false);
-  useLayoutEffect(() => {
-    if (!visible) {
-      opened.current = false;
-      return;
-    }
-    const box = scroll.current;
-    const area = flow.current;
-    if (opened.current || !topLoad?.loaded || !box || !area) return;
-    opened.current = true;
+  const alignToAnchor = (box: HTMLDivElement, target: HTMLElement | null) => {
     jumping.current = false;
     setFresh(false);
-    const target =
-      area.querySelector<HTMLElement>("[data-needs-input]") ??
-      area.querySelector<HTMLElement>("[data-reply-start]");
     if (!target) {
       pinBottom(box);
       stick.current = true;
@@ -108,7 +143,35 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
         suppressTopLoad.current = false;
       });
     }
-  }, [topLoad?.loaded, visible]);
+  };
+
+  // 初次进入可见会话并读到历史时只定位一次；通知定位目标消费一次后清空，避免后续流式或重连重放。
+  const opened = useRef(false);
+  const appliedTargetId = useRef<number | null>(null);
+  const notificationTarget = topLoad?.notificationTarget ?? null;
+  const onNotificationTargetApplied = topLoad?.onNotificationTargetApplied;
+  useLayoutEffect(() => {
+    if (!visible) {
+      opened.current = false;
+      return;
+    }
+    const box = scroll.current;
+    const area = flow.current;
+    if (!topLoad?.loaded || !box || !area) return;
+    if (notificationTarget && appliedTargetId.current !== notificationTarget.id) {
+      opened.current = true;
+      appliedTargetId.current = notificationTarget.id;
+      alignToAnchor(box, resolveNotificationAnchor(area, notificationTarget));
+      onNotificationTargetApplied?.(notificationTarget.id);
+      return;
+    }
+    if (opened.current) return;
+    opened.current = true;
+    const target =
+      area.querySelector<HTMLElement>("[data-needs-input]") ??
+      area.querySelector<HTMLElement>("[data-reply-start]");
+    alignToAnchor(box, target);
+  }, [topLoad?.loaded, visible, notificationTarget, onNotificationTargetApplied]);
 
   const captureAnchor = () => {
     const el = scroll.current;

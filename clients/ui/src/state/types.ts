@@ -1,5 +1,6 @@
 // 界面数据模型：由 Hub 事件折叠出的对话条目，以及只存在本 Link 的界面状态。
 
+import type { NotifyTarget } from "../bridge/interface";
 import type {
   ApprovalDecision,
   CdpTargetInfo,
@@ -240,6 +241,14 @@ export interface Alert {
   error: ErrorPayload | null;
   /** 用户此刻没在看这个会话。 */
   away: boolean;
+  /** 通知点击定位目标（可选，兼容普通通知）。 */
+  target?: NotifyTarget;
+}
+
+/** 供对话视图一次性消费的通知定位请求（定位完成或用户主动改选后即清空）。 */
+export interface ActiveNotificationTarget extends NotifyTarget {
+  id: number;
+  sessionId: string;
 }
 
 export interface Toast {
