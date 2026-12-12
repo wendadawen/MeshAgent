@@ -3,7 +3,7 @@
 use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session, SessionRoster};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sqlx::{Executor, FromRow, Sqlite};
+use sqlx::{Executor, FromRow, Sqlite, SqlitePool};
 
 use crate::storage::traits::{StoreError, StoredLink};
 
@@ -19,7 +19,19 @@ pub(super) const SCHEMA: &[&str] = &[
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
         context_tier TEXT, agent_profiles_json TEXT, handoff_after_seq INTEGER, \
-        worktree_branch TEXT, worktree_base_branch TEXT, roster_row_id TEXT, roster_json TEXT)",
+        worktree_branch TEXT, worktree_base_branch TEXT, roster_row_id TEXT, roster_json TEXT, \
+        auto_continue_paused INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent_id)",
+    "CREATE TABLE IF NOT EXISTS collab_turns (\
+        turn_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, \
+        round INTEGER NOT NULL, status TEXT NOT NULL, start_seq INTEGER, end_seq INTEGER, \
+        error TEXT, handled_at INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER)",
+    "CREATE INDEX IF NOT EXISTS idx_collab_turns_parent \
+        ON collab_turns(parent_id, created_at, round, turn_id)",
+    "CREATE INDEX IF NOT EXISTS idx_collab_turns_parent_child \
+        ON collab_turns(parent_id, child_id, created_at, round, turn_id)",
+    "CREATE INDEX IF NOT EXISTS idx_collab_turns_running \
+        ON collab_turns(status) WHERE status = 'running'",
     "CREATE TABLE IF NOT EXISTS events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
@@ -251,6 +263,61 @@ impl LinkRow {
             token_hash: self.token_hash,
         })
     }
+}
+
+pub(super) async fn migrate_legacy_sessions(pool: &SqlitePool) -> Result<(), StoreError> {
+    let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(sessions)")
+            .fetch_all(pool)
+            .await
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+    for (name, ddl) in [
+        ("roster_json", "TEXT"),
+        ("worktree_base_branch", "TEXT"),
+        ("pinned_at", "INTEGER"),
+        ("unread", "INTEGER NOT NULL DEFAULT 0"),
+        ("context_tier", "TEXT"),
+        ("agent_profiles_json", "TEXT"),
+        ("auto_continue_paused", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !cols.iter().any(|col| col.1 == name) {
+            sqlx::query(&format!("ALTER TABLE sessions ADD COLUMN {name} {ddl}"))
+                .execute(pool)
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+        }
+    }
+    if !cols.iter().any(|col| col.1 == "handoff_after_seq") {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        sqlx::query("ALTER TABLE sessions ADD COLUMN handoff_after_seq INTEGER")
+            .execute(&mut *tx)
+            .await
+            .map_err(query_err)?;
+        sqlx::query(
+            "UPDATE sessions AS s SET handoff_after_seq = 0 WHERE (
+                SELECT e.event_type FROM events e WHERE e.session_id = s.id
+                AND (e.event_type IN ('agent_switched', 'session_cleared')
+                    OR (e.event_type = 'turn_finished' AND json_extract(e.payload_json, '$.ok')))
+                ORDER BY e.seq DESC LIMIT 1
+             ) = 'agent_switched'",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(query_err)?;
+        tx.commit().await.map_err(query_err)?;
+    }
+    if cols.iter().any(|col| col.1 == "side_of") {
+        let _ = sqlx::query("DROP INDEX IF EXISTS idx_sessions_active_side_of")
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("UPDATE sessions SET archived = 1 WHERE side_of IS NOT NULL")
+            .execute(pool)
+            .await;
+    }
+    Ok(())
 }
 
 pub(super) async fn write_session<'a>(

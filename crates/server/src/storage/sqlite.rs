@@ -5,7 +5,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session};
+use mesh_protocol::{
+    CollabTurn, Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session,
+};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
@@ -13,6 +15,8 @@ use crate::storage::secrets::{ensure_private_dir, precreate_private_file, tighte
 use crate::storage::traits::{Store, StoreError, StoredLink};
 
 mod codec;
+mod collab;
+mod collab_lifecycle;
 mod links;
 mod telemetry_migration;
 
@@ -66,79 +70,10 @@ impl SqliteStore {
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
         }
-        // 幂等补齐第 4 期新增列，平滑兼容旧版 mesh.db。
-        let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
-            sqlx::query_as("PRAGMA table_info(sessions)")
-                .fetch_all(&pool)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
-        if !cols.iter().any(|c| c.1 == "roster_json") {
-            sqlx::query("ALTER TABLE sessions ADD COLUMN roster_json TEXT")
-                .execute(&pool)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
-        }
-        if !cols.iter().any(|c| c.1 == "worktree_base_branch") {
-            sqlx::query("ALTER TABLE sessions ADD COLUMN worktree_base_branch TEXT")
-                .execute(&pool)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
-        }
-        if !cols.iter().any(|c| c.1 == "pinned_at") {
-            sqlx::query("ALTER TABLE sessions ADD COLUMN pinned_at INTEGER")
-                .execute(&pool)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
-        }
-        if !cols.iter().any(|c| c.1 == "unread") {
-            sqlx::query("ALTER TABLE sessions ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")
-                .execute(&pool)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
-        }
-        if !cols.iter().any(|c| c.1 == "context_tier") {
-            sqlx::query("ALTER TABLE sessions ADD COLUMN context_tier TEXT")
-                .execute(&pool)
-                .await
-                .map_err(|err| StoreError::Init(err.to_string()))?;
-        }
-        if !cols.iter().any(|c| c.1 == "agent_profiles_json") {
-            sqlx::query("ALTER TABLE sessions ADD COLUMN agent_profiles_json TEXT")
-                .execute(&pool)
-                .await
-                .map_err(query_err)?;
-        }
-        if !cols.iter().any(|c| c.1 == "handoff_after_seq") {
-            let mut tx = pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(query_err)?;
-            sqlx::query("ALTER TABLE sessions ADD COLUMN handoff_after_seq INTEGER")
-                .execute(&mut *tx)
-                .await
-                .map_err(query_err)?;
-            sqlx::query(
-                "UPDATE sessions AS s SET handoff_after_seq = 0 WHERE (
-                    SELECT e.event_type FROM events e WHERE e.session_id = s.id
-                    AND (e.event_type IN ('agent_switched', 'session_cleared')
-                        OR (e.event_type = 'turn_finished' AND json_extract(e.payload_json, '$.ok')))
-                    ORDER BY e.seq DESC LIMIT 1
-                 ) = 'agent_switched'",
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-            tx.commit().await.map_err(query_err)?;
-        }
-        if cols.iter().any(|c| c.1 == "side_of") {
-            let _ = sqlx::query("DROP INDEX IF EXISTS idx_sessions_active_side_of")
-                .execute(&pool)
-                .await;
-            let _ = sqlx::query("UPDATE sessions SET archived = 1 WHERE side_of IS NOT NULL")
-                .execute(&pool)
-                .await;
-        }
+        // 幂等补齐新增列并迁移旧版已归档协作记录，平滑兼容旧版 mesh.db。
+        codec::migrate_legacy_sessions(&pool).await?;
         telemetry_migration::run(&pool).await?;
+        collab_lifecycle::migrate_legacy_archived(&pool).await?;
         Ok(Self { pool })
     }
 }
@@ -345,8 +280,61 @@ impl Store for SqliteStore {
             .await
             .map_err(query_err)?;
         }
+        collab_lifecycle::close_running_turns_on_restart(&mut tx, now).await?;
         tx.commit().await.map_err(query_err)?;
         Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    async fn list_child_sessions(
+        &self,
+        parent_id: &str,
+        include_archived: bool,
+    ) -> Result<Vec<Session>, StoreError> {
+        collab::list_child_sessions(&self.pool, parent_id, include_archived).await
+    }
+
+    async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
+        collab::is_auto_continue_paused(&self.pool, session_id).await
+    }
+
+    async fn set_auto_continue_paused(
+        &self,
+        session_id: &str,
+        paused: bool,
+    ) -> Result<bool, StoreError> {
+        collab::set_auto_continue_paused(&self.pool, session_id, paused).await
+    }
+
+    async fn upsert_collab_turn(&self, turn: &CollabTurn) -> Result<CollabTurn, StoreError> {
+        collab::upsert_turn(&self.pool, turn).await
+    }
+
+    async fn list_collab_turns(
+        &self,
+        parent_id: &str,
+        child_id: Option<&str>,
+        unhandled_only: bool,
+    ) -> Result<Vec<CollabTurn>, StoreError> {
+        collab::list_turns(&self.pool, parent_id, child_id, unhandled_only).await
+    }
+
+    async fn mark_collab_turns_handled(
+        &self,
+        parent_id: &str,
+        turn_ids: &[String],
+        now: i64,
+    ) -> Result<u64, StoreError> {
+        collab::mark_turns_handled(&self.pool, parent_id, turn_ids, now).await
+    }
+
+    async fn detach_collab_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        cutoff_seq: u64,
+        now: i64,
+    ) -> Result<Session, StoreError> {
+        collab_lifecycle::detach_child(&self.pool, parent_id, child_id, cutoff_seq, now).await
     }
 
     async fn append_event(
@@ -407,6 +395,16 @@ impl Store for SqliteStore {
             .map_err(query_err)?,
         };
         rows.into_iter().map(EventRow::into_envelope).collect()
+    }
+
+    async fn list_session_events_range(
+        &self,
+        session_id: &str,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        collab::list_events_range(&self.pool, session_id, start_seq, end_seq, limit).await
     }
 
     async fn history_receipt(
@@ -578,5 +576,7 @@ impl Store for SqliteStore {
     }
 }
 
+#[cfg(test)]
+mod collab_tests;
 #[cfg(test)]
 mod tests;
