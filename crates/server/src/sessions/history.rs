@@ -22,6 +22,7 @@ const PAGE_EVENTS: u32 = 128;
 /// 一个会话一次只能有一张查阅卡；回合结束时丢弃发送端，不能跨轮找回未完成的请求。
 pub(super) struct PendingHistory {
     id: String,
+    turn_id: String,
     deadline: Instant,
     reply: oneshot::Sender<Option<u64>>,
 }
@@ -234,8 +235,14 @@ impl SessionManager {
             if !active(&state) || state.turn_id.as_deref() != turn {
                 return Err(SessionError::Idle);
             }
+            let Some(turn_id) = state.turn_id.clone() else {
+                return Err(SessionError::Idle);
+            };
             if let Some(existing) = state.history.as_ref() {
-                if existing.reply.is_closed() || Instant::now() >= existing.deadline {
+                if existing.turn_id != turn_id
+                    || existing.reply.is_closed()
+                    || Instant::now() >= existing.deadline
+                {
                     let stale_id = existing.id.clone();
                     finish_pending_locked(&self.engine, &mut state, &stale_id, None, false).await?;
                 } else {
@@ -268,6 +275,7 @@ impl SessionManager {
             state.mark_wait_start();
             state.history = Some(PendingHistory {
                 id: id.clone(),
+                turn_id,
                 deadline,
                 reply,
             });
@@ -381,13 +389,38 @@ pub(super) async fn resolve_locked(
     let Some(pending) = state.history.as_ref().filter(|p| p.id == id) else {
         return Err(invalid("查阅请求已失效"));
     };
-    let stale = !active(&state) || pending.reply.is_closed() || Instant::now() >= pending.deadline;
+    let stale = !active(&state)
+        || state.turn_id.as_deref() != Some(pending.turn_id.as_str())
+        || pending.reply.is_closed()
+        || Instant::now() >= pending.deadline;
     if source.is_some() && stale {
         // 已打断、超时或调用方已断开时，顺带收尾过期卡片并唤醒可能仍在等待的请求，绝不放行授权。
         let _ = finish_pending_locked(engine, &mut state, id, None, false).await;
         return Err(invalid("查阅请求已失效"));
     }
     finish_pending_locked(engine, &mut state, id, source, true).await?;
+    Ok(())
+}
+
+/// 调用方已持有 `live.action` 且未持 `live.inner`，撤销指定轮次仍在等待的历史查阅卡。
+pub(super) async fn cancel_for_turn_locked(
+    engine: &Engine,
+    live: &LiveSession,
+    turn_id: &str,
+) -> Result<(), SessionError> {
+    let id = {
+        let state = live.inner.lock().await;
+        state
+            .history
+            .as_ref()
+            .filter(|pending| {
+                state.turn_id.as_deref() == Some(turn_id) && pending.turn_id == turn_id
+            })
+            .map(|pending| pending.id.clone())
+    };
+    if let Some(id) = id {
+        resolve_locked(engine, live, &id, None).await?;
+    }
     Ok(())
 }
 

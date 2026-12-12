@@ -423,21 +423,32 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let driver = {
+        let (driver, turn_id) = {
             let mut state = live.inner.lock().await;
             if !is_busy(state.session.status) {
                 return Err(SessionError::Idle);
             }
+            let Some(driver) = state.driver.clone() else {
+                return Err(SessionError::Provider("没有活跃的驱动会话".into()));
+            };
             state.hold_queue = true;
-            state.driver.clone()
+            (driver, state.turn_id.clone())
         };
-        let Some(driver) = driver else {
+        if let Some(turn_id) = turn_id.as_deref()
+            && let Err(err) =
+                crate::sessions::history::cancel_for_turn_locked(&self.engine, &live, turn_id).await
+        {
             let mut state = live.inner.lock().await;
-            state.hold_queue = false;
-            return Err(SessionError::Provider("没有活跃的驱动会话".into()));
-        };
+            if state.turn_id.as_deref() == Some(turn_id) {
+                state.hold_queue = false;
+            }
+            return Err(err);
+        }
         if let Err(err) = driver.interrupt().await {
-            live.inner.lock().await.hold_queue = false;
+            let mut state = live.inner.lock().await;
+            if state.turn_id == turn_id {
+                state.hold_queue = false;
+            }
             return Err(provider_err(err));
         }
         Ok(())

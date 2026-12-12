@@ -254,6 +254,7 @@ async fn interrupt_or_refusal_cannot_turn_into_a_late_grant() -> Result {
     );
     assert!(m.grant_history(&me, &id, &source).await.is_err());
     let (id, reply) = request(&m, &me).await?;
+    let mut rx = m.subscribe();
     m.interrupt_session(&me).await?;
     assert!(m.grant_history(&me, &id, &source).await.is_err());
     assert!(
@@ -261,6 +262,16 @@ async fn interrupt_or_refusal_cannot_turn_into_a_late_grant() -> Result {
             .await??
             .is_err()
     );
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::TurnFinished {
+                interrupted: true,
+                ..
+            }
+        )
+    })
+    .await?;
     assert!(
         m.get_session_detail(&me, None, None)
             .await?
@@ -346,93 +357,9 @@ async fn wait_reply(
     Ok(tokio::time::timeout(Duration::from_secs(3), h).await??)
 }
 
-/// 保持轮次运行且不立即因 interrupt 结束的测试驱动，用于精确复现竞态与状态流转。
-struct HoldDriver;
-struct HoldSession(mpsc::UnboundedSender<DriverEvent>);
-type DriverRes<T = ()> = std::result::Result<T, ProviderError>;
-
-#[async_trait]
-impl DriverSession for HoldSession {
-    async fn send_turn(&self, input: TurnInput) -> DriverRes {
-        if input.text == "deferred" {
-            let _ = self.0.send(DriverEvent::QuestionRequested {
-                question_id: "q-def".into(),
-                prompt: "延后问题".into(),
-                options: vec![],
-                items: vec![],
-                deferred: true,
-            });
-        }
-        Ok(())
-    }
-    async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> DriverRes {
-        Ok(())
-    }
-    async fn interrupt(&self) -> DriverRes {
-        Ok(())
-    }
-    async fn set_model(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: bool,
-        _: bool,
-        _: Option<&str>,
-    ) -> DriverRes {
-        Ok(())
-    }
-    async fn set_permission(&self, _: PermissionMode) -> DriverRes {
-        Ok(())
-    }
-    async fn compact(&self) -> DriverRes {
-        Ok(())
-    }
-    async fn stop(&self) -> DriverRes {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl SessionDriver for HoldDriver {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Mock
-    }
-    async fn probe(&self) -> ProviderInfo {
-        FakeDriver {
-            kind: ProviderKind::Mock,
-            opens: Arc::default(),
-            log: Arc::default(),
-            interrupts: Arc::default(),
-            approvals: Arc::default(),
-        }
-        .probe()
-        .await
-    }
-    async fn open(
-        &self,
-        _: SessionLaunchSpec,
-    ) -> DriverRes<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>)> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        Ok((Box::new(HoldSession(tx)), rx))
-    }
-}
-
-async fn hold_pair() -> Result<(Arc<SessionManager>, String, String)> {
-    let dir = std::env::temp_dir().join(format!("mesh-hist-{}", uuid::Uuid::new_v4()));
-    tokio::fs::create_dir_all(&dir).await?;
-    let store = Arc::new(SqliteStore::open_in_memory().await?);
-    let mut reg = ProviderRegistry::new();
-    reg.register(Arc::new(HoldDriver));
-    let m = Arc::new(SessionManager::new(store.clone(), Arc::new(reg), dir));
-    let me = create(&m, PermissionMode::Auto).await?;
-    let source = create(&m, PermissionMode::Auto).await?;
-    append_text(&store, &source, "来源正文").await?;
-    Ok((m, me, source))
-}
-
 #[tokio::test]
 async fn cancelled_request_deferred_question_and_expiry_race_stay_consistent() -> Result {
-    let (m, me, source) = hold_pair().await?;
+    let (m, me, source) = interrupt::hold_pair().await?;
     let mut rx = m.subscribe();
     m.send_message(&me, "deferred", vec![], false).await?;
     wait_event(&mut rx, |e| matches!(e, Event::QuestionRequested { .. })).await?;
@@ -476,13 +403,13 @@ async fn cancelled_request_deferred_question_and_expiry_race_stay_consistent() -
     assert!(m.grant_history(&me, &id3, &source).await.is_err());
     let detail = m.get_session_detail(&me, None, None).await?;
     assert!(detail.pending_approvals.is_empty());
-    // 4. 打断后驱动尚未回 TurnFinished 时，迟到的 grant_history 必须拒绝并立刻清理卡片与唤醒等待方。
+    // 4. 打断后驱动尚未回 TurnFinished 时，立即撤销查阅卡并唤醒等待方，迟到授权仍拒绝。
     let (id4, reply4) = request(&m, &me).await?;
     m.interrupt_session(&me).await?;
-    assert!(m.grant_history(&me, &id4, &source).await.is_err());
     assert!(wait_reply(reply4).await?.is_err());
     let detail = m.get_session_detail(&me, None, None).await?;
-    assert!(detail.pending_approvals.is_empty());
+    assert!(detail.pending_approvals.is_empty() && detail.session.status == SessionStatus::Running);
+    assert!(m.grant_history(&me, &id4, &source).await.is_err());
     Ok(())
 }
 
@@ -589,3 +516,5 @@ async fn switch_archived_source_turns_and_event_paging_hold_boundaries() -> Resu
     assert!(read(&m, &sys, json!({"reason": "系统轮次"})).await.is_err());
     Ok(())
 }
+
+mod interrupt;
