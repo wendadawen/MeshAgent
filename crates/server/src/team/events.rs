@@ -60,8 +60,6 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet, env:
             c.sessions.mark_all_mcp_dirty().await;
             if !enabled {
                 escalate_matching_questions(&c, &n, |_| true).await;
-            } else {
-                try_continue_idle_parents(&c).await;
             }
         });
         return;
@@ -167,20 +165,6 @@ async fn try_continue_parent(coord: &Arc<TeamCoordinator>, parent_id: &str) {
         .await
     {
         debug!(parent_id, "协作自动继续跳过或失败: {err}");
-    }
-}
-
-async fn try_continue_idle_parents(coord: &Arc<TeamCoordinator>) {
-    if !coord.delegation_enabled.load(Ordering::SeqCst) {
-        return;
-    }
-    let Ok(active) = coord.sessions.list_sessions(false, None).await else {
-        return;
-    };
-    for s in active {
-        if s.parent_id.is_none() && s.status == SessionStatus::Idle {
-            try_continue_parent(coord, &s.id).await;
-        }
     }
 }
 

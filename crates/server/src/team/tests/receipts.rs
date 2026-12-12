@@ -17,6 +17,18 @@ use crate::sessions::{CreateChildParams, PendingCollabTurn};
 use crate::storage::Store;
 use crate::team::events::format_collab_continue_batch;
 
+async fn unhandled_len(
+    sessions: &crate::sessions::SessionManager,
+    parent_id: &str,
+    child_id: Option<&str>,
+) -> Result<usize, String> {
+    Ok(sessions
+        .list_collab_turns(parent_id, child_id, true)
+        .await
+        .map_err(|e| e.to_string())?
+        .len())
+}
+
 async fn count_user_messages(
     sessions: &crate::sessions::SessionManager,
     session_id: &str,
@@ -107,7 +119,7 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
     );
     assert_eq!(unhandled[0].turn_id, turn_id);
 
-    // 恢复授权后，保留的未处理成果自动交付一次并标记已处理，且不产生伪 UserMessage。
+    // 恢复授权本身不得盲唤醒全局空闲会话，保留成果仅由本会话新指令/完成事件推进。
     let user_before = count_user_messages(&sessions, &parent.id).await?;
     set_delegated_models(
         &store,
@@ -115,6 +127,20 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
         &coord,
         BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".into()])]),
     )
+    .await?;
+    assert_eq!(
+        unhandled_len(&sessions, &parent.id, Some(&child_id)).await?,
+        1
+    );
+
+    let (queued, _) = sessions
+        .send_message(&parent.id, "resume-after-regrant", Vec::new(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(!queued, "仅修改全局设置不得后台盲唤醒占住空闲父会话");
+    wait_session_ev(&mut rx, &parent.id, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
+    })
     .await?;
     wait_session_ev(&mut rx, &parent.id, |ev| {
         matches!(
@@ -130,16 +156,13 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
         matches!(ev, Event::TurnFinished { ok: true, .. })
     })
     .await?;
-    assert!(
-        sessions
-            .list_collab_turns(&parent.id, Some(&child_id), true)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_empty()
+    assert_eq!(
+        unhandled_len(&sessions, &parent.id, Some(&child_id)).await?,
+        0
     );
     assert_eq!(
         count_user_messages(&sessions, &parent.id).await?,
-        user_before
+        user_before + 1
     );
 
     coord.shutdown();
@@ -542,14 +565,7 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
         }
         child_ids.push(cid);
     }
-    assert_eq!(
-        sessions
-            .list_collab_turns(&parent.id, None, true)
-            .await
-            .map_err(|e| e.to_string())?
-            .len(),
-        450
-    );
+    assert_eq!(unhandled_len(&sessions, &parent.id, None).await?, 450);
 
     // 触发首批：仅消费首批可见轮次，未呈现轮次保持未处理；父完成后事件循环自动续投剩余批次直至归零。
     let first_batch = sessions
@@ -557,11 +573,10 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
         .await
         .map_err(|e| e.to_string())?;
     assert!(!first_batch.is_empty() && first_batch.len() < 450);
-    let left_after_first = sessions
-        .list_collab_turns(&parent.id, None, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    assert_eq!(left_after_first.len(), 450 - first_batch.len());
+    assert_eq!(
+        unhandled_len(&sessions, &parent.id, None).await?,
+        450 - first_batch.len()
+    );
 
     // 等待全部批次自动收尾（严格有限步）。
     for _ in 0..4 {
@@ -569,23 +584,11 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
             matches!(ev, Event::TurnFinished { ok: true, .. })
         })
         .await?;
-        if sessions
-            .list_collab_turns(&parent.id, None, true)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_empty()
-        {
+        if unhandled_len(&sessions, &parent.id, None).await? == 0 {
             break;
         }
     }
-    assert!(
-        sessions
-            .list_collab_turns(&parent.id, None, true)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_empty(),
-        "全部 450 轮应分批投递完毕且无遗漏"
-    );
+    assert_eq!(unhandled_len(&sessions, &parent.id, None).await?, 0);
     assert_eq!(count_user_messages(&sessions, &parent.id).await?, 0);
 
     coord.shutdown();
