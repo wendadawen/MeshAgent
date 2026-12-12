@@ -177,4 +177,105 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn collab_commands_and_replies_roundtrip_with_optional_compat() -> Result<(), serde_json::Error>
+    {
+        use crate::{Event, EventEnvelope, Reply};
+
+        let stop_all: Command =
+            serde_json::from_str(r#"{"type":"interrupt_session_all","session_id":"p1"}"#)?;
+        assert_eq!(
+            stop_all,
+            Command::InterruptSessionAll {
+                session_id: "p1".into()
+            }
+        );
+
+        let detach: Command =
+            serde_json::from_str(r#"{"type":"detach_session","session_id":"c1"}"#)?;
+        assert_eq!(
+            detach,
+            Command::DetachSession {
+                session_id: "c1".into()
+            }
+        );
+
+        let minimal_read: Command = serde_json::from_str(
+            r#"{"type":"get_collab_turn_events","parent_id":"p1","child_id":"c1","turn_id":"t1"}"#,
+        )?;
+        assert_eq!(
+            minimal_read,
+            Command::GetCollabTurnEvents {
+                parent_id: "p1".into(),
+                child_id: "c1".into(),
+                turn_id: "t1".into(),
+                after_seq: None,
+                limit: None,
+            }
+        );
+
+        let paged_read: Command = serde_json::from_str(
+            r#"{"type":"get_collab_turn_events","parent_id":"p1","child_id":"c1","turn_id":"t1","after_seq":12,"limit":50}"#,
+        )?;
+        assert_eq!(
+            paged_read,
+            Command::GetCollabTurnEvents {
+                parent_id: "p1".into(),
+                child_id: "c1".into(),
+                turn_id: "t1".into(),
+                after_seq: Some(12),
+                limit: Some(50),
+            }
+        );
+
+        let events_reply = Reply::CollabTurnEvents {
+            events: vec![EventEnvelope {
+                seq: 13,
+                ts: 1_700_000_000,
+                session_id: Some("c1".into()),
+                event: Event::TextDelta {
+                    text: "片段".into(),
+                },
+            }],
+            has_more: true,
+        };
+        let raw_events = serde_json::to_string(&events_reply)?;
+        assert_eq!(serde_json::from_str::<Reply>(&raw_events)?, events_reply);
+
+        let minimal_events_reply: Reply =
+            serde_json::from_str(r#"{"type":"collab_turn_events","events":[]}"#)?;
+        assert_eq!(
+            minimal_events_reply,
+            Reply::CollabTurnEvents {
+                events: Vec::new(),
+                has_more: false,
+            }
+        );
+
+        let legacy_detail_json = r#"{
+            "type": "session_detail",
+            "session": {
+                "id": "p1",
+                "title": "主会话",
+                "provider": "mock",
+                "model": "mock-a",
+                "cwd": null,
+                "permission": "ask",
+                "status": "idle",
+                "external_id": null,
+                "archived": false,
+                "created_at": 1,
+                "updated_at": 2
+            },
+            "events": [],
+            "queue": [],
+            "pending_approvals": []
+        }"#;
+        let detail: Reply = serde_json::from_str(legacy_detail_json)?;
+        assert!(matches!(detail, Reply::SessionDetail { ref collab, .. } if collab.is_empty()));
+        let serialized_empty = serde_json::to_value(&detail)?;
+        assert!(serialized_empty.get("collab").is_none());
+        Ok(())
+    }
 }

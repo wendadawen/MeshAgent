@@ -2,6 +2,7 @@
 import type { ApprovalRequest } from "./ApprovalRequest";
 import type { BgTaskInfo } from "./BgTaskInfo";
 import type { CdpTargetInfo } from "./CdpTargetInfo";
+import type { CollabChild } from "./CollabChild";
 import type { DirEntryInfo } from "./DirEntryInfo";
 import type { EventEnvelope } from "./EventEnvelope";
 import type { ExternalMcpServer } from "./ExternalMcpServer";
@@ -42,4 +43,8 @@ has_more: boolean, queue: Array<QueuedMessage>, pending_approvals: Array<Approva
 /**
  * 会话权威全量统计与上下文变化曲线（仅首次加载最新页时下发，向前翻页为空）。
  */
-stats?: SessionStats, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, } | { "type": "workspace_files", entries: Array<FileEntry>, } | { "type": "workspace_file" } & FileContent | { "type": "file_chunk" } & FileChunk | { "type": "web_downloads", downloads: Array<WebDownloadInfo>, } | { "type": "workspace_search", matches: Array<FileSearchMatch>, } | { "type": "workspace_git_graph", current_branch: string | null, dirty_count: number, dirty_files: Array<GitStatusFile>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, };
+stats?: SessionStats, 
+/**
+ * 顶层会话的协作子会话及轮次状态快照（仅顶层最新页下发，向前翻页或子会话省略/为空）。
+ */
+collab?: Array<CollabChild>, } | { "type": "collab_turn_events", events: Array<EventEnvelope>, has_more: boolean, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, } | { "type": "workspace_files", entries: Array<FileEntry>, } | { "type": "workspace_file" } & FileContent | { "type": "file_chunk" } & FileChunk | { "type": "web_downloads", downloads: Array<WebDownloadInfo>, } | { "type": "workspace_search", matches: Array<FileSearchMatch>, } | { "type": "workspace_git_graph", current_branch: string | null, dirty_count: number, dirty_files: Array<GitStatusFile>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, };

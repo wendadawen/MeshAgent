@@ -254,3 +254,33 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
         assert!(authorize(&admin, &cmd).is_ok(), "admin link 应允许");
     }
 }
+
+#[test]
+fn collab_commands_level_allows_write_and_admin_before_target_guard() {
+    let writer = Principal {
+        link_id: "w1".into(),
+        level: LinkLevel::Write,
+    };
+    let admin = Principal {
+        link_id: "a1".into(),
+        level: LinkLevel::Admin,
+    };
+    for cmd in [
+        Command::InterruptSessionAll {
+            session_id: "p1".into(),
+        },
+        Command::DetachSession {
+            session_id: "c1".into(),
+        },
+        Command::GetCollabTurnEvents {
+            parent_id: "p1".into(),
+            child_id: "c1".into(),
+            turn_id: "t1".into(),
+            after_seq: None,
+            limit: Some(50),
+        },
+    ] {
+        assert!(authorize(&writer, &cmd).is_ok(), "write link 静态级应放行");
+        assert!(authorize(&admin, &cmd).is_ok(), "admin link 应放行");
+    }
+}
