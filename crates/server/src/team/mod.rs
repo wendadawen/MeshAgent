@@ -12,7 +12,7 @@ mod tools;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -50,12 +50,6 @@ pub(super) struct PendingQuestion {
     pub prompt: String,
 }
 
-/// 全局派工授权串行刷新状态：按单调票据合并并发刷新，仅记录已同步到会话 MCP 的模式。
-struct DelegationSyncState {
-    completed_epoch: u64,
-    mcp_enabled: bool,
-}
-
 /// 对话内协作总控协调器。
 pub struct TeamCoordinator {
     sessions: Arc<SessionManager>,
@@ -63,9 +57,8 @@ pub struct TeamCoordinator {
     rpc_addr: SocketAddr,
     tokens: StdMutex<SessionTokenBook>,
     delegation_enabled: Arc<AtomicBool>,
-    delegation_epoch: AtomicU64,
-    mcp_reload_needed: AtomicBool,
-    delegation_sync: Mutex<DelegationSyncState>,
+    /// 串行化全局派工授权刷新，并记录会话侧最近已同步的 MCP 入口模式（`true` = `mesh_team`）。
+    delegation_refresh: Mutex<bool>,
     escalation_timeout: Duration,
     pending_questions: Arc<Mutex<HashMap<String, PendingQuestion>>>,
     shutdown: Arc<Notify>,
@@ -110,12 +103,7 @@ impl TeamCoordinator {
             rpc_addr,
             tokens: StdMutex::new(SessionTokenBook::default()),
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
-            delegation_epoch: AtomicU64::new(0),
-            mcp_reload_needed: AtomicBool::new(false),
-            delegation_sync: Mutex::new(DelegationSyncState {
-                completed_epoch: 0,
-                mcp_enabled: initial_enabled,
-            }),
+            delegation_refresh: Mutex::new(initial_enabled),
             escalation_timeout,
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             shutdown: Arc::new(Notify::new()),
@@ -150,78 +138,57 @@ impl TeamCoordinator {
         })
     }
 
-    /// 领取一次全局派工授权刷新票据，用于将事件接收与异步刷新串行收敛到最新配置。
-    pub(super) fn claim_delegation_refresh_ticket(&self) -> u64 {
-        self.delegation_epoch.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    /// 刷新全局派工授权缓存并按需触发 MCP 重载（仅 `mesh_team` ↔ `mesh_history` 真实切换时重载）。
+    /// 串行刷新全局派工授权并在锁内读取最新配置；
+    /// 仅在内置 MCP 入口模式（`mesh_team` ↔ `mesh_history`）真实变化时触发会话重载。
     pub async fn refresh_delegation(&self) -> bool {
-        let ticket = self.claim_delegation_refresh_ticket();
-        self.refresh_delegation_at(ticket).await
+        let mut mounted_enabled = self.delegation_refresh.lock().await;
+        let enabled = self
+            .sessions
+            .delegated_models()
+            .await
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+        self.apply_delegation_flag(enabled);
+        if *mounted_enabled != enabled {
+            self.sessions.mark_all_mcp_dirty().await;
+            *mounted_enabled = enabled;
+        }
+        enabled
     }
 
-    /// 串行执行指定票据对应的派工授权刷新：若探测期间出现更新票据则丢弃旧结果重读，
-    /// 杜绝并发乱序让旧结果反向覆盖最新授权，且仅在 MCP 能力入口真实变化时标记重载。
-    pub(super) async fn refresh_delegation_at(&self, target: u64) -> bool {
-        let mut state = self.delegation_sync.lock().await;
-        if state.completed_epoch >= target && !self.mcp_reload_needed.load(Ordering::SeqCst) {
-            return self.delegation_enabled.load(Ordering::SeqCst);
-        }
-        loop {
-            let observed = self.delegation_epoch.load(Ordering::SeqCst);
-            let enabled = self
-                .sessions
-                .delegated_models()
-                .await
-                .map(|m| !m.is_empty())
-                .unwrap_or(false);
-            if self.delegation_epoch.load(Ordering::SeqCst) != observed {
-                continue;
-            }
-            let forced_reload = self.mcp_reload_needed.swap(false, Ordering::SeqCst);
-            let token_changed = self.apply_delegation_flag(enabled);
-            if state.mcp_enabled != enabled || forced_reload || token_changed {
-                self.sessions.mark_all_mcp_dirty().await;
-                state.mcp_enabled = enabled;
-            }
-            state.completed_epoch = observed;
-            return enabled;
-        }
-    }
-
-    /// 工具调用实时查库发现已撤权时立即降级收口并吊销旧令牌；
-    /// 绝不凭未串行化的旧查库结果把已撤权状态反向写回 `true`。
-    pub(super) fn sync_delegation_flag(&self, enabled: bool) {
-        if enabled {
+    /// 工具异步查库发现结果与当前缓存不一致时，仅调度串行重刷收敛，
+    /// 绝不直接拿未加锁的过期查询结果反向覆盖最新授权状态。
+    pub(super) fn sync_delegation_flag(self: &Arc<Self>, enabled: bool) {
+        if self.delegation_enabled.load(Ordering::SeqCst) == enabled {
             return;
         }
-        if self.apply_delegation_flag(false) {
-            self.mcp_reload_needed.store(true, Ordering::SeqCst);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let coord = Arc::clone(self);
+            handle.spawn(async move {
+                let _ = coord.refresh_delegation().await;
+            });
         }
     }
 
     /// 在持有令牌簿锁期间原子更新授权标志并吊销模式不匹配的旧令牌，避免与签发竞态。
-    fn apply_delegation_flag(&self, enabled: bool) -> bool {
+    fn apply_delegation_flag(&self, enabled: bool) {
         let history_only = !enabled;
         let Ok(mut book) = self.tokens.lock() else {
-            let prev = self.delegation_enabled.swap(enabled, Ordering::SeqCst);
-            return prev != enabled;
+            self.delegation_enabled.store(enabled, Ordering::SeqCst);
+            return;
         };
-        let prev = self.delegation_enabled.swap(enabled, Ordering::SeqCst);
+        self.delegation_enabled.store(enabled, Ordering::SeqCst);
         let stale_ids: Vec<String> = book
             .by_parent
             .iter()
             .filter(|(_, token)| token.history_only != history_only)
             .map(|(id, _)| id.clone())
             .collect();
-        let revoked = !stale_ids.is_empty();
         for id in stale_ids {
             if let Some(token) = book.by_parent.remove(&id) {
                 let _ = std::fs::remove_file(token.file);
             }
         }
-        prev != enabled || revoked
     }
 
     /// 仅对顶层未归档会话挂载内置桥接：有全局派工授权时挂 `mesh_team`，否则降级 `mesh_history`。
