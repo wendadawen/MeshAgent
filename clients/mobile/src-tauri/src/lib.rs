@@ -8,23 +8,24 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool,
+    ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool, HubStore,
     sync_hub_name,
 };
 use mesh_protocol::EventEnvelope;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::{HubConnectionStateDto, MobileState};
-use crate::notify::MobileNotifier;
+use crate::notify::{MobileNotifier, NotifyTarget};
 use crate::updater::{UpdaterState, spawn_startup_cleanup};
 
 pub(crate) const BRIDGE_EVENT_NAME: &str = "mesh://bridge-event";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum BridgeEventDto {
+pub(crate) enum BridgeEventDto {
     #[serde(rename_all = "camelCase")]
     StateChanged {
         hub_id: String,
@@ -36,6 +37,10 @@ enum BridgeEventDto {
         envelope: EventEnvelope,
     },
     StreamLagged,
+    #[serde(rename_all = "camelCase")]
+    NotificationClicked {
+        target: NotifyTarget,
+    },
 }
 
 fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubStore>) {
@@ -124,6 +129,32 @@ fn spawn_notifier_listener(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<Mob
     });
 }
 
+/// 注册原生通知点击监听：仅转发真实定位目标，绝不在点击时自动批准或执行命令。
+fn register_notification_action_listener(
+    app: AppHandle,
+    hubs: Arc<FileHubStore>,
+    notifier: Arc<MobileNotifier>,
+) {
+    let emit_app = app.clone();
+    if let Err(err) = app.notification().on_action(move |performed| {
+        if let Some(target) = notifier.handle_action_performed(performed, |hub_id| {
+            hubs.list()
+                .map(|list| list.iter().any(|entry| entry.hub_id == hub_id))
+                .unwrap_or(false)
+        }) && let Err(emit_err) = emit_app.emit(
+            BRIDGE_EVENT_NAME,
+            BridgeEventDto::NotificationClicked {
+                target: target.clone(),
+            },
+        ) {
+            tracing::warn!("转发移动端通知点击事件失败，已回存待认领槽: {emit_err}");
+            notifier.stash_failed_emit(target);
+        }
+    }) {
+        tracing::warn!("注册移动端通知点击监听失败: {err}");
+    }
+}
+
 /// 启动 MeshAgent 移动端应用（Android / iOS 统一入口）。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -147,10 +178,22 @@ pub fn run() {
                 notifier: Arc::clone(&notifier),
             });
             app.manage(UpdaterState::default());
+            register_notification_action_listener(
+                app.handle().clone(),
+                Arc::clone(&hubs),
+                Arc::clone(&notifier),
+            );
             spawn_startup_cleanup(app.handle().clone());
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs);
             spawn_notifier_listener(app.handle().clone(), Arc::clone(&pool), notifier);
             Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started
+                && let Some(state) = webview.try_state::<MobileState>()
+            {
+                state.notifier.mark_frontend_loading();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::mesh_list_hubs,
@@ -164,6 +207,7 @@ pub fn run() {
             commands::mesh_local_hub_status,
             commands::mesh_start_local_hub,
             commands::mesh_sync_notify_prefs,
+            commands::mesh_take_pending_notification,
             commands::mesh_open_external,
             updater::mesh_update_state,
             updater::mesh_update_check,

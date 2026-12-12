@@ -10,7 +10,7 @@ use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::Serialize;
 use tauri::State;
 
-use crate::notify::{MobileNotifier, NotifyPrefs};
+use crate::notify::{MobileNotifier, NotifyPrefs, NotifyTarget};
 
 pub struct MobileState {
     pub pool: Arc<HubPool>,
@@ -182,6 +182,12 @@ pub async fn mesh_start_local_hub() -> CommandResult<()> {
         ErrorCode::Unsupported,
         "移动端不支持启动本机 Hub",
     ))
+}
+
+/// 认领移动端冷启动期间暂存的通知点击定位目标，同时标记前端已就绪。
+#[tauri::command]
+pub fn mesh_take_pending_notification(state: State<'_, MobileState>) -> Option<NotifyTarget> {
+    state.notifier.take_pending_target()
 }
 
 /// 同步前端通知开关到移动端原生通知器。

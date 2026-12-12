@@ -35,19 +35,62 @@ const FILE_PROVIDER_XML = `        <provider
         </provider>`;
 
 const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
+    companion object {
+        private const val NOTIF_ID_EXTRA = "NotificationId"
+        private const val NOTIF_OBJ_EXTRA = "LocalNotficationObject"
+        private const val NOTIF_ACTION_EXTRA = "NotificationUserAction"
+    }
+
     private var meshUpdater: ApkUpdater? = null
     private var meshHost: AndroidHostBridge? = null
     private var meshWebView: WebView? = null
+    private var meshWebViewCreated = false
+    private var meshPluginsReady = false
+    private var meshPendingNotifyIntent: Intent? = null
+
+    override fun onNewIntent(intent: Intent) {
+        val isTap = captureNotificationIntent(intent)
+        setIntent(intent)
+        if (!meshPluginsReady) {
+            // 插件尚未完成 load()：onWebViewCreate 前由 load() 直接读 activity.intent；之后到达的点击暂存单槽补派。
+            if (isTap && meshWebViewCreated) {
+                meshPendingNotifyIntent = intent
+            }
+            return
+        }
+        super.onNewIntent(intent)
+        if (isTap) {
+            clearNotificationExtras(intent)
+        }
+    }
 
     override fun onWebViewCreate(webView: WebView) {
         meshWebView = webView
+        meshWebViewCreated = true
         val updater = ApkUpdater(this)
         val host = AndroidHostBridge(this, webView)
         meshUpdater = updater
         meshHost = host
         webView.addJavascriptInterface(updater, "MeshAndroidUpdater")
         webView.addJavascriptInterface(host, "MeshAndroidHost")
+        val launchIntent = intent
+        val hasLaunchTap = captureNotificationIntent(launchIntent)
         super.onWebViewCreate(webView)
+        // Wry 在 setWebView 返回后同步执行 NotificationPlugin.load(webView)；下一帧仅清理旧启动 Intent 并补派期间新点击。
+        webView.post {
+            if (isFinishing || isDestroyed) return@post
+            meshPluginsReady = true
+            val deferred = meshPendingNotifyIntent
+            meshPendingNotifyIntent = null
+            if (hasLaunchTap && launchIntent !== deferred) {
+                clearNotificationExtras(launchIntent)
+            }
+            if (deferred != null && captureNotificationIntent(deferred)) {
+                setIntent(deferred)
+                super.onNewIntent(deferred)
+                clearNotificationExtras(deferred)
+            }
+        }
         fitPageToVisibleArea()
         host.ensureNotificationPermission()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -61,6 +104,23 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
                 }
             }
         })
+    }
+
+    // 强制覆写 LocalNotficationObject 仅留通知整数 ID，防止导出 Activity 的任意 Intent 注入伪造 extra 或敏感内容。
+    private fun captureNotificationIntent(candidate: Intent?): Boolean {
+        if (candidate == null || Intent.ACTION_MAIN != candidate.action) return false
+        val notifId = candidate.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE)
+        if (notifId == Int.MIN_VALUE) return false
+        val action = candidate.getStringExtra(NOTIF_ACTION_EXTRA)
+        if (action != null && action != "tap") return false
+        candidate.putExtra(NOTIF_OBJ_EXTRA, "{\\"id\\":$notifId}")
+        return true
+    }
+
+    private fun clearNotificationExtras(candidate: Intent?) {
+        candidate?.removeExtra(NOTIF_ID_EXTRA)
+        candidate?.removeExtra(NOTIF_OBJ_EXTRA)
+        candidate?.removeExtra(NOTIF_ACTION_EXTRA)
     }
 
     // 统一在原生内容容器扣掉状态栏、挖孔区、底部导航栏与软键盘高度，避免顶部重叠及 Android 15 软键盘顶飞标题栏。
@@ -100,9 +160,21 @@ const MAIN_ACTIVITY_BRIDGES = `    ${BRIDGE_START}
         meshUpdater = null
         meshHost = null
         meshWebView = null
+        meshWebViewCreated = false
+        meshPluginsReady = false
+        meshPendingNotifyIntent = null
         super.onDestroy()
     }
     ${BRIDGE_END}`;
+
+function upsertActivityAttr(tag, attr, value) {
+  const escaped = attr.replace(":", "\\:");
+  const pattern = new RegExp(`${escaped}="[^"]*"`);
+  if (pattern.test(tag)) {
+    return tag.replace(pattern, `${attr}="${value}"`);
+  }
+  return tag.replace("<activity", `<activity\n            ${attr}="${value}"`);
+}
 
 export function patchManifestXml(rawXml) {
   let xml = rawXml;
@@ -114,14 +186,11 @@ export function patchManifestXml(rawXml) {
     const inserted = additions.map((line) => `    ${line}`).join("\n");
     xml = xml.replace("<application", `${inserted}\n    <application`);
   }
-  xml = xml.replace(/<activity\b[^>]*android:name="\.MainActivity"[^>]*>/s, (tag) =>
-    /android:windowSoftInputMode="[^"]*"/.test(tag)
-      ? tag.replace(
-          /android:windowSoftInputMode="[^"]*"/,
-          'android:windowSoftInputMode="adjustResize"',
-        )
-      : tag.replace("<activity", '<activity\n            android:windowSoftInputMode="adjustResize"'),
-  );
+  xml = xml.replace(/<activity\b[^>]*android:name="\.MainActivity"[^>]*>/s, (tag) => {
+    let next = upsertActivityAttr(tag, "android:windowSoftInputMode", "adjustResize");
+    next = upsertActivityAttr(next, "android:launchMode", "singleTop");
+    return next;
+  });
   const appComponents = [];
   if (!xml.includes('android:name=".ApkUpdateFileProvider"')) {
     appComponents.push(FILE_PROVIDER_XML);
@@ -149,6 +218,7 @@ export function patchMainActivityKt(rawSource) {
     return source;
   }
   for (const importLine of [
+    "import android.content.Intent",
     "import android.view.ViewGroup",
     "import android.webkit.WebView",
     "import androidx.activity.OnBackPressedCallback",
