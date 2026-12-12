@@ -8,7 +8,8 @@ use mesh_protocol::{
 };
 use mesh_transport::{Channel, Endpoint, Transport, TransportError};
 
-use crate::conn::session::{LAN_FALLBACK_PROBE, build_endpoints};
+use crate::conn::routes::build_endpoints;
+use crate::conn::session::LAN_FALLBACK_PROBE;
 use crate::traits::{ConnectionVia, ConnectorError, HubConfig};
 
 /// 单次配对兑换总超时（覆盖 LAN 快速探测 + WSS 中继握手 + 兑换往返）。

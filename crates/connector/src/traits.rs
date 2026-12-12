@@ -1,4 +1,4 @@
-//! 原生连接引擎抽象接口（7 大交接点之一）。
+//! 原生连接引擎抽象接口。
 //!
 //! 将“连接与续传逻辑”和各操作系统的“Hub 列表与凭证保存”彻底解耦。
 
@@ -47,8 +47,14 @@ impl From<ConnectorError> for ErrorPayload {
     }
 }
 
-fn default_true() -> bool {
-    true
+/// 用户指定的连接策略。与实际建立的 ConnectionVia 区分，手动模式禁止跨链路回退。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    #[default]
+    Auto,
+    LanOnly,
+    RelayOnly,
 }
 
 /// 当前生效的网络链路类型。
@@ -76,12 +82,8 @@ pub struct HubConfig {
     pub hub_pub_key: Option<String>,
     /// 配对换来的 Link 凭证。
     pub token: Option<String>,
-    /// 同网络时优先尝试局域网直连（默认开启）。
-    #[serde(default = "default_true")]
-    pub lan_first: bool,
-    /// 局域网不可达时允许回退到 WSS 中继（默认开启）。
-    #[serde(default = "default_true")]
-    pub use_relay: bool,
+    #[serde(default)]
+    pub network_mode: NetworkMode,
 }
 
 impl fmt::Debug for HubConfig {
@@ -93,8 +95,7 @@ impl fmt::Debug for HubConfig {
             .field("relay_url", &self.relay_url)
             .field("hub_pub_key", &self.hub_pub_key)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
-            .field("lan_first", &self.lan_first)
-            .field("use_relay", &self.use_relay)
+            .field("network_mode", &self.network_mode)
             .finish()
     }
 }
@@ -107,8 +108,7 @@ pub struct HubEntry {
     pub name: String,
     pub lan_urls: Vec<String>,
     pub relay_url: Option<String>,
-    pub lan_first: bool,
-    pub use_relay: bool,
+    pub network_mode: NetworkMode,
 }
 
 impl From<&HubConfig> for HubEntry {
@@ -118,8 +118,7 @@ impl From<&HubConfig> for HubEntry {
             name: hub.name.clone(),
             lan_urls: hub.lan_urls.clone(),
             relay_url: hub.relay_url.clone(),
-            lan_first: hub.lan_first,
-            use_relay: hub.use_relay,
+            network_mode: hub.network_mode,
         }
     }
 }
@@ -128,8 +127,7 @@ impl From<&HubConfig> for HubEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubNetworkPatch {
-    pub lan_first: Option<bool>,
-    pub use_relay: Option<bool>,
+    pub network_mode: Option<NetworkMode>,
     pub relay_url: Option<String>,
 }
 

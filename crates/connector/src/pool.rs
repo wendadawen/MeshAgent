@@ -107,8 +107,7 @@ impl HubPool {
             relay_url: sanitized_relay,
             hub_pub_key: Some(pub_key),
             token: None,
-            lan_first: true,
-            use_relay: true,
+            network_mode: Default::default(),
         };
         let token = redeem_pairing_once(
             Arc::clone(&self.transport),

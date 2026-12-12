@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionState, ConnectionVia, FileHubStore, HubConfig, HubConnector, HubEntry,
-    HubNetworkPatch, HubPool, HubStore, sync_hub_name,
+    ConnectionState, ConnectionVia, FileHubStore, HubConnector, HubEntry, HubNetworkPatch, HubPool,
+    HubStore, sync_hub_name,
 };
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
 use serde::Serialize;
@@ -95,45 +95,14 @@ pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> 
     Ok(state.hubs.remove(&hub_id)?)
 }
 
-/// 更新本机保存的单个 Hub 的局域网优先 / 中继回退与中继地址配置。
+/// 更新本机保存的单个 Hub 的连接方式与中继地址配置。
 #[tauri::command]
 pub async fn mesh_update_hub_network(
     state: State<'_, DesktopState>,
     hub_id: String,
     patch: HubNetworkPatch,
 ) -> CommandResult<HubEntry> {
-    let next_relay = match patch.relay_url.as_deref() {
-        Some(raw) => {
-            let clean = mesh_connector::sanitize_relay_url_for_pairing(raw);
-            if clean.is_empty() {
-                Some(None)
-            } else {
-                let valid = mesh_connector::validate_relay_url(&clean)
-                    .map_err(|err| ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()))?;
-                Some(Some(valid))
-            }
-        }
-        None => None,
-    };
-    let hub = state
-        .hubs
-        .mutate_hub(
-            &hub_id,
-            Box::new(move |hub: &mut HubConfig| {
-                if let Some(lan_first) = patch.lan_first {
-                    hub.lan_first = lan_first;
-                }
-                if let Some(use_relay) = patch.use_relay {
-                    hub.use_relay = use_relay;
-                }
-                if let Some(relay_url) = next_relay {
-                    hub.relay_url = relay_url;
-                }
-                true
-            }),
-        )?
-        .ok_or(ErrorCode::HubNotFound)?;
-    Ok(HubEntry::from(&hub))
+    state.hubs.update_network(&hub_id, patch)
 }
 
 #[tauri::command]

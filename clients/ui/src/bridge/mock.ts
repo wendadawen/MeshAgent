@@ -1,4 +1,4 @@
-// 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、清空、自动标题）模拟四家 Agent。
+// 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、自动标题）模拟四家 Agent。
 
 import type {
   Command,
@@ -53,7 +53,19 @@ export function createMockBridge(): ClientBridge {
   const state = (): HubConnectionState => {
     if (!connected) return { state: "disconnected", reason: null };
     if (!hub.running()) return { state: "reconnecting", attempt: 1 };
-    return { state: "connected", server: hub.server(), latestSeq: seq, latencyMs: 6, via: "lan" };
+    const current = hub.listHubs().find((h) => h.hubId === HUB);
+    if (current?.networkMode === "relay_only" && !current.relayUrl)
+      return {
+        state: "disconnected",
+        reason: mockError("invalid_input", "仅中继模式未配置中继地址"),
+      };
+    return {
+      state: "connected",
+      server: hub.server(),
+      latestSeq: seq,
+      latencyMs: 6,
+      via: current?.networkMode === "relay_only" ? "relay" : "lan",
+    };
   };
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

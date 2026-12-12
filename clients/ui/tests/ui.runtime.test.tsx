@@ -30,8 +30,7 @@ const SAMPLE_HUB: HubEntry = {
   name: "主力 Mac",
   lanUrls: ["ws://192.168.1.2:4132/ws"],
   relayUrl: null,
-  lanFirst: true,
-  useRelay: true,
+  networkMode: "auto",
 };
 
 const SAMPLE_PROVIDERS: ProviderInfo[] = [

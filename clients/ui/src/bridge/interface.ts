@@ -1,4 +1,4 @@
-// 前端通信抽象接口（7 大交接点之一）。
+// 前端通信抽象接口。
 //
 // `state/` 与 `views/` 只允许依赖本接口，严禁直接导入 Tauri API 或原生 WebSocket；
 // 桌面端、移动端与未来网页端通过替换本接口的实现做到 100% 界面代码共用。
@@ -10,6 +10,7 @@ export type WorkspaceEditor = "vscode" | "cursor";
 
 /** 当前生效的网络链路类型。 */
 export type ConnectionVia = "lan" | "relay";
+export type NetworkMode = "auto" | "lan_only" | "relay_only";
 
 /** 本 Link 保存的 Hub（凭证只留在原生层，界面拿不到）。 */
 export interface HubEntry {
@@ -17,14 +18,12 @@ export interface HubEntry {
   name: string;
   lanUrls: string[];
   relayUrl: string | null;
-  lanFirst: boolean;
-  useRelay: boolean;
+  networkMode: NetworkMode;
 }
 
 /** 修改单个 Hub 本机网络偏好的入参（未传字段保持不变）。 */
 export interface HubNetworkPatch {
-  lanFirst?: boolean;
-  useRelay?: boolean;
+  networkMode?: NetworkMode;
   /** 空字符串表示清空本地保存的中继地址。 */
   relayUrl?: string;
 }

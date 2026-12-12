@@ -79,7 +79,7 @@ export async function switchHub(hubId: string) {
   }
 }
 
-/** 更新当前 Hub 在本 Link 保存的网络偏好（局域网优先 / 移动网络走中继）并立即按新策略重连。 */
+/** 更新当前 Hub 在本 Link 保存的网络偏好并立即按新策略重连。 */
 export async function setHubNetwork(patch: HubNetworkPatch) {
   const epoch = currentHubEpoch();
   const hubId = useMesh.getState().hubId;
@@ -87,7 +87,7 @@ export async function setHubNetwork(patch: HubNetworkPatch) {
   try {
     await updateHubNetwork(hubId, patch);
     if (!isHubEpoch(epoch)) return;
-    if (patch.lanFirst !== undefined || patch.useRelay !== undefined) {
+    if (patch.networkMode !== undefined) {
       await connectHub(hubId);
     }
   } catch (err) {

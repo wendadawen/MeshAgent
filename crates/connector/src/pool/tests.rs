@@ -271,8 +271,7 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
         relay_url: None,
         hub_pub_key: None,
         token: Some("tok".into()),
-        lan_first: true,
-        use_relay: true,
+        network_mode: Default::default(),
     })
     .await
     .expect("启动连接");
@@ -426,8 +425,7 @@ async fn auth_error_does_not_reconnect() {
         relay_url: None,
         hub_pub_key: None,
         token: Some("nope".into()),
-        lan_first: true,
-        use_relay: true,
+        network_mode: Default::default(),
     })
     .await
     .expect("启动连接");
@@ -522,8 +520,7 @@ async fn lan_failure_falls_back_to_relay_and_reports_via() {
         relay_url: Some("wss://relay.example.com".into()),
         hub_pub_key: None,
         token: Some("tok".into()),
-        lan_first: true,
-        use_relay: true,
+        network_mode: Default::default(),
     })
     .await
     .expect("连接");

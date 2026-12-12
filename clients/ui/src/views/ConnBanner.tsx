@@ -3,7 +3,7 @@
 import { Icon } from "../components/Icon";
 import { Button } from "../components/controls";
 import { errorText } from "../state/errors";
-import { startHub } from "../state/hubActions";
+import { startHub, setHubNetwork } from "../state/hubActions";
 import { useHubStatus } from "../state/selectors";
 import { useMesh } from "../state/store";
 import styles from "./ConnBanner.module.css";
@@ -12,7 +12,7 @@ export function ConnBanner() {
   const connection = useMesh((s) => s.connection);
   const hubName = useMesh((s) => s.hubName);
   const busy = useMesh((s) => s.localHubBusy);
-  const { localStopped } = useHubStatus();
+  const { localStopped, current } = useHubStatus();
   if (busy || connection.state === "connected" || connection.state === "connecting") return null;
   if (localStopped) {
     return (
@@ -25,11 +25,18 @@ export function ConnBanner() {
       </div>
     );
   }
+  const reset =
+    current && current.networkMode !== "auto" ? (
+      <Button size="xs" onClick={() => void setHubNetwork({ networkMode: "auto" })}>
+        切回自动
+      </Button>
+    ) : null;
   if (connection.state === "disconnected" && connection.reason) {
     return (
       <div className={styles.conn}>
         <Icon name="alert" size={13} />
         无法连接 {hubName}：{errorText(connection.reason)}
+        {reset}
       </div>
     );
   }
@@ -38,6 +45,7 @@ export function ConnBanner() {
     <div className={styles.conn}>
       <Icon name="spin" size={13} spin />与 {hubName} 的连接已断开，正在重连（第{" "}
       {connection.attempt} 次）
+      {reset}
     </div>
   );
 }

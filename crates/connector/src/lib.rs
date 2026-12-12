@@ -13,5 +13,5 @@ pub use pool::HubPool;
 pub use store::FileHubStore;
 pub use traits::{
     ConnectionState, ConnectionVia, ConnectorError, HubConfig, HubConnector, HubEntry, HubEvent,
-    HubNetworkPatch, HubStore, MemoryHubStore, sync_hub_name, upsert_hub,
+    HubNetworkPatch, HubStore, MemoryHubStore, NetworkMode, sync_hub_name, upsert_hub,
 };

@@ -12,8 +12,9 @@ use mesh_transport::{Channel, Endpoint, TransportError};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, HubConfig};
+use crate::traits::{ConnectionState, ConnectionVia, ConnectorError};
 
+use super::routes::build_endpoints;
 use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
 
 /// 存在中继回退时单条局域网地址的快速探测上限，避免离开局域网后被 TCP SYN 超时拖慢。
@@ -124,7 +125,15 @@ impl ConnMachine {
     async fn open_channel(&self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
         let candidates = build_endpoints(&self.args.config);
         if candidates.is_empty() {
-            return Err(SessionEnd::Lost("没有可用的局域网或中继地址".into()));
+            let reason = match self.args.config.network_mode {
+                crate::NetworkMode::RelayOnly => "仅中继模式未配置中继地址，请切回自动或配置中继",
+                crate::NetworkMode::LanOnly => "仅局域网模式没有可用地址，请切回自动或重新配对",
+                crate::NetworkMode::Auto => "没有可用的局域网或中继地址",
+            };
+            return Err(SessionEnd::Rejected(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                reason,
+            )));
         }
         let mut last_error = String::from("连接失败");
         let mut relay_key_rejected: Option<String> = None;
@@ -548,44 +557,6 @@ fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<(), Se
         mpsc::error::TrySendError::Full(_) => SessionEnd::Lost("发送队列已满，链路疑似失活".into()),
         mpsc::error::TrySendError::Closed(_) => SessionEnd::Lost("发送通道已关闭".into()),
     })
-}
-
-pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Endpoint)> {
-    let pub_key = cfg.hub_pub_key.clone();
-    let lan: Vec<_> = cfg
-        .lan_urls
-        .iter()
-        .map(|url| {
-            let ep = Endpoint::LanWs {
-                url: url.clone(),
-                expected_pub_key: pub_key.clone(),
-            };
-            (ConnectionVia::Lan, ep)
-        })
-        .collect();
-    let relay = cfg
-        .use_relay
-        .then_some(cfg.relay_url.as_deref())
-        .flatten()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .map(|relay_url| {
-            let ep = Endpoint::WssRelay {
-                relay_url: relay_url.to_string(),
-                node_id: cfg.hub_id.clone(),
-                expected_pub_key: pub_key,
-            };
-            (ConnectionVia::Relay, ep)
-        });
-    let mut list = Vec::with_capacity(lan.len() + usize::from(relay.is_some()));
-    if cfg.lan_first {
-        list.extend(lan);
-        list.extend(relay);
-    } else {
-        list.extend(relay);
-        list.extend(lan);
-    }
-    list
 }
 
 enum RaceError {

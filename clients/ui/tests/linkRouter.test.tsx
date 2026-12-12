@@ -54,7 +54,7 @@ describe("linkRouter", () => {
 
   it("远端 Hub 回环下载保留宿主机语义，同机 Mac 可交给系统浏览器", () => {
     const local = "http://127.0.0.1:8080/report.zip";
-    const hub = { hubId:"hub",name:"Hub",lanUrls:["ws://192.168.1.5:39771/ws"],relayUrl:null,lanFirst:true,useRelay:false };
+    const hub = { hubId:"hub",name:"Hub",lanUrls:["ws://192.168.1.5:39771/ws"],relayUrl:null,networkMode:"lan_only" as const };
     useMesh.setState({ hubId:"hub",hubs:[hub] });
     expect(directDownloadUrl(local)).toBeNull();
     expect(directDownloadUrl("http://192.168.0.8/report.zip")).toBeNull();

@@ -187,8 +187,7 @@ pub async fn connect(
         relay_url: None,
         hub_pub_key: Some(pub_key.to_owned()),
         token: token.map(ToOwned::to_owned),
-        lan_first: true,
-        use_relay: true,
+        network_mode: Default::default(),
     })
     .await
     .map_err(|err| format!("连接 {hub_id} 失败: {err}"))?;

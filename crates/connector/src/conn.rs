@@ -1,6 +1,7 @@
 //! 单条 Hub 长连接：局域网优先、强心跳、退避重连与 `since_seq` 续传。
 
 pub(crate) mod pair;
+mod routes;
 mod session;
 
 use std::collections::HashMap;

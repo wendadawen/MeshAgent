@@ -6,7 +6,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::traits::{ConnectorError, HubConfig, HubStore, upsert_hub};
+use crate::traits::{ConnectorError, HubConfig, HubEntry, HubNetworkPatch, HubStore, upsert_hub};
+use mesh_protocol::{ErrorCode, ErrorPayload};
 
 /// 基于本地私有文件的 `HubStore` 实现。
 pub struct FileHubStore {
@@ -28,24 +29,108 @@ impl FileHubStore {
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        let mut hubs = self.list()?;
+        let mut hubs = self.read_locked()?;
         change(&mut hubs);
         write_private(&self.path, &hubs)
     }
-}
 
-impl HubStore for FileHubStore {
-    fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
+    /// 两端共用一个更新入口，避免校验、口令脱敏和本机偏好写入出现差异。
+    pub fn update_network(
+        &self,
+        hub_id: &str,
+        patch: HubNetworkPatch,
+    ) -> Result<HubEntry, ErrorPayload> {
+        let relay =
+            match patch.relay_url.as_deref() {
+                Some(raw) => {
+                    let clean = mesh_transport::sanitize_relay_url_for_pairing(raw);
+                    Some(if clean.is_empty() {
+                        None
+                    } else {
+                        Some(mesh_transport::validate_relay_url(&clean).map_err(|e| {
+                            ErrorPayload::new(ErrorCode::InvalidInput, e.to_string())
+                        })?)
+                    })
+                }
+                None => None,
+            };
+        let hub = self
+            .mutate_hub(
+                hub_id,
+                Box::new(move |hub| {
+                    if let Some(mode) = patch.network_mode {
+                        hub.network_mode = mode;
+                    }
+                    if let Some(url) = relay {
+                        hub.relay_url = url;
+                    }
+                    true
+                }),
+            )?
+            .ok_or(ErrorCode::HubNotFound)?;
+        Ok(HubEntry::from(&hub))
+    }
+
+    fn read_locked(&self) -> Result<Vec<HubConfig>, ConnectorError> {
         #[cfg(unix)]
         if self.path.exists() {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
         }
         match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(store_err),
+            Ok(bytes) => {
+                // 首次读取旧偏好时一次转换并原子换文件，之后不再保留两套状态。
+                let mut records: Vec<serde_json::Value> =
+                    serde_json::from_slice(&bytes).map_err(store_err)?;
+                let mut changed = false;
+                for record in &mut records {
+                    let Some(fields) = record.as_object_mut() else {
+                        return Err(store_err("Hub 记录格式无效"));
+                    };
+                    let direct = fields.remove("lan_first");
+                    let relay = fields.remove("use_relay");
+                    if direct.is_none() && relay.is_none() {
+                        continue;
+                    }
+                    changed = true;
+                    // 旧版明确禁用中继时绝不自动启用。只在中继已配置时迁移中继优先。
+                    let mode = if relay == Some(false.into()) {
+                        "lan_only"
+                    } else if direct == Some(false.into())
+                        && fields
+                            .get("relay_url")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        "relay_only"
+                    } else {
+                        "auto"
+                    };
+                    fields.entry("network_mode").or_insert_with(|| mode.into());
+                }
+                let hubs: Vec<HubConfig> = records
+                    .into_iter()
+                    .map(serde_json::from_value)
+                    .collect::<Result<_, _>>()
+                    .map_err(store_err)?;
+                if changed {
+                    write_private(&self.path, &hubs)?;
+                }
+                Ok(hubs)
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(err) => Err(store_err(err)),
         }
+    }
+}
+
+impl HubStore for FileHubStore {
+    fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
+        self.read_locked()
     }
 
     fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
@@ -65,7 +150,7 @@ impl HubStore for FileHubStore {
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        let mut hubs = self.list()?;
+        let mut hubs = self.read_locked()?;
         let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
             return Ok(None);
         };
@@ -142,8 +227,7 @@ mod tests {
             relay_url: None,
             hub_pub_key: None,
             token: Some(token.into()),
-            lan_first: true,
-            use_relay: true,
+            network_mode: Default::default(),
         }
     }
 
@@ -173,6 +257,31 @@ mod tests {
         assert!(!crate::sync_hub_name(&store, "b", "客厅主机")?);
         assert_eq!(store.list()?[0].name, "客厅主机");
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    #[test]
+    fn migrates_old_network_modes_once_without_losing_link_credentials()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("mesh-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("hubs.json");
+        let rows = serde_json::json!([
+            {"hub_id":"a","name":"A","lan_urls":[],"relay_url":null,"token":"only-local","lan_first":true,"use_relay":false},
+            {"hub_id":"b","name":"B","lan_urls":[],"relay_url":"wss://relay.example.org","token":"remote","lan_first":false,"use_relay":true},
+            {"hub_id":"c","name":"C","lan_urls":[],"relay_url":null,"token":null,"lan_first":false,"use_relay":true}
+        ]);
+        std::fs::write(&path, serde_json::to_vec(&rows)?)?;
+        let store = FileHubStore::new(path.clone());
+        let saved = store.list()?;
+        assert_eq!(saved[0].network_mode, crate::NetworkMode::LanOnly);
+        assert_eq!(saved[0].token.as_deref(), Some("only-local"));
+        assert_eq!(saved[1].network_mode, crate::NetworkMode::RelayOnly);
+        assert_eq!(saved[2].network_mode, crate::NetworkMode::Auto);
+        let bytes = std::fs::read_to_string(&path)?;
+        assert!(!bytes.contains("use_relay") && !bytes.contains("lan_first"));
+        assert_eq!(store.list()?, saved);
+        assert_eq!(std::fs::read_to_string(&path)?, bytes);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

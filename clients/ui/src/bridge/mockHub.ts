@@ -53,8 +53,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     name: settings.name,
     lanUrls: ["ws://127.0.0.1:39771/ws"],
     relayUrl: settings.relay_url,
-    lanFirst: true,
-    useRelay: true,
+    networkMode: "auto",
   });
   const self = () => links.find((link) => link.id === selfId) ?? null;
   const setRunning = (next: boolean) => {
@@ -199,8 +198,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
       if (!target) throw mockError("hub_not_found");
       const next: HubEntry = {
         ...target,
-        lanFirst: patch.lanFirst ?? target.lanFirst,
-        useRelay: patch.useRelay ?? target.useRelay,
+        networkMode: patch.networkMode ?? target.networkMode,
         relayUrl: patch.relayUrl !== undefined ? patch.relayUrl.trim() || null : target.relayUrl,
       };
       saved = saved.map((hub) => (hub.hubId === hubId ? next : hub));

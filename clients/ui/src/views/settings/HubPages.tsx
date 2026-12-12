@@ -10,7 +10,6 @@ import {
   Segmented,
   Select,
   StatusDot,
-  Switch,
   Tag,
   TextInput,
 } from "../../components/controls";
@@ -106,6 +105,9 @@ export function HubServicePage() {
                 ? `${meta} · ${connection.server.platform} · v${connection.server.version}`
                 : meta}
             </small>
+            {stopConfirm.armed === "stop_hub" && !canOpenLocal ? (
+              <small role="alert">停止后将断开所有设备，只能在 Hub 所在电脑重新启动。</small>
+            ) : null}
           </div>
           {localOutdated ? (
             <Button
@@ -445,7 +447,7 @@ export function LinksPage() {
 }
 
 export function NetworkPage() {
-  const { current, online } = useHubStatus();
+  const { current, online, meta } = useHubStatus();
   const relayUrl = useMesh((s) => s.relayUrl);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const [draftRelay, setDraftRelay] = useState(relayUrl ?? "");
@@ -462,24 +464,31 @@ export function NetworkPage() {
       <Group title="连接" />
       <Card>
         <Row
-          label="局域网优先"
-          hint="同一 Wi-Fi 下优先直连 Hub，延迟最低；关闭后将优先走远程中继。"
+          label="连接方式"
+          sub={meta}
+          hint="自动优先直连，无法直连时使用中继。手动指定后，断线也只重试该方式。"
         >
-          <Switch
-            on={current?.lanFirst ?? true}
-            label="局域网优先"
-            disabled={!current}
-            onChange={(lanFirst) => void setHubNetwork({ lanFirst })}
-          />
+          {current ? (
+            <Segmented
+              value={current.networkMode}
+              options={
+                [
+                  ["auto", "自动"],
+                  ["lan_only", "仅局域网"],
+                  ["relay_only", "仅中继"],
+                ] as const
+              }
+              onChange={(networkMode) => {
+                if (networkMode !== current.networkMode) void setHubNetwork({ networkMode });
+              }}
+            />
+          ) : (
+            <Value>未添加 Hub</Value>
+          )}
         </Row>
-        <Row label="移动网络走中继" hint="离开局域网后自动通过 WSS 中继连通 Hub，全程端到端加密。">
-          <Switch
-            on={current?.useRelay ?? true}
-            label="移动网络走中继"
-            disabled={!current}
-            onChange={(useRelay) => void setHubNetwork({ useRelay })}
-          />
-        </Row>
+        {current?.networkMode === "relay_only" && !current.relayUrl ? (
+          <Row label="未配置中继地址" sub="请切回自动，连上 Hub 后再配置中继。" />
+        ) : null}
         {canEdit ? (
           <>
             <Row
