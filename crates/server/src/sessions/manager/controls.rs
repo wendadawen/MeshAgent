@@ -1,5 +1,7 @@
 //! 会话控制原语：普通停止、停止全部、协作自动继续暂停/恢复与子会话脱离独立继续。
 
+use std::sync::atomic::Ordering;
+
 use mesh_protocol::{CollabTurnStatus, Event, Session};
 
 use crate::sessions::SessionError;
@@ -9,6 +11,14 @@ use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::storage::StoreError;
 
+/// `interrupt_session_all` 在父锁内预先确立暂停时的回滚凭据，防止无可停任务回滚时覆盖并发新写入。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PauseClaim {
+    token: u64,
+    chain: u64,
+    prior_paused: bool,
+}
+
 impl SessionManager {
     /// 仅打断当前会话的当前执行；顶层会话同步持久化暂停协作自动继续，直到用户主动继续。
     pub async fn interrupt_session(&self, session_id: &str) -> Result<(), SessionError> {
@@ -16,16 +26,19 @@ impl SessionManager {
         live.touch().await;
         let _action = live.action.lock().await;
         let is_top_level = live.inner.lock().await.session.parent_id.is_none();
+        if is_top_level {
+            self.invalidate_pause_claim(session_id).await;
+        }
         interrupt_live_locked(&self.engine, &live, None, is_top_level).await
     }
 
-    /// 停止全部：顶层会话同步持久化暂停协作自动继续，并打断自身及全部仍直属且未归档的忙碌子会话。
-    /// 父会话空闲而至少一个直属子会话忙碌时同样成功；不影响已脱离会话、独立会话、后台命令与定时器。
+    /// 停止全部：先在父 `action` 锁内确立暂停再释放父锁，逐一打断仍直属且未归档的忙碌子会话，
+    /// 避免跨会话持双锁，也避免父空闲到首子之间子完成触发自动继续；无工作时按凭据安全回滚。
     pub async fn interrupt_session_all(&self, session_id: &str) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
         live.touch().await;
 
-        let (parent_result, was_paused) = {
+        let (parent_result, claim_token, claim_chain) = {
             let _action = live.action.lock().await;
             let (archived, is_top_level, busy) = {
                 let state = live.inner.lock().await;
@@ -48,36 +61,49 @@ impl SessionManager {
                 .is_auto_continue_paused(session_id)
                 .await
                 .map_err(engine::map_store)?;
+            if !was_paused {
+                self.engine
+                    .store
+                    .set_auto_continue_paused(session_id, true)
+                    .await
+                    .map_err(engine::map_store)?;
+            }
+            let (token, chain) = self.claim_pause_all(session_id, was_paused).await;
             let parent_result = if busy {
-                // 在自身 action 锁内暂停并打断后立即释放父锁，再逐一打断子会话，避免跨会话锁重入。
-                Some(interrupt_live_locked(&self.engine, &live, None, true).await)
+                // 暂停已由上方在父锁内确立；此处仅打断父执行，随后释放父锁再处理子会话。
+                Some(interrupt_live_locked(&self.engine, &live, None, false).await)
             } else {
                 None
             };
-            (parent_result, was_paused)
+            (parent_result, token, chain)
         };
 
         let mut interrupted_count = 0usize;
-        let mut paused_set = was_paused;
         let mut first_err: Option<SessionError> = None;
 
         match parent_result {
-            Some(Ok(())) => {
-                interrupted_count += 1;
-                paused_set = true;
-            }
+            Some(Ok(())) => interrupted_count += 1,
             Some(Err(SessionError::Idle)) | None => {}
-            Some(Err(err)) => {
-                first_err = Some(err);
-            }
+            Some(Err(err)) => first_err = Some(err),
         }
 
-        let children = self
+        let children = match self
             .engine
             .store
             .list_child_sessions(session_id, false)
             .await
-            .map_err(engine::map_store)?;
+        {
+            Ok(list) => list,
+            Err(err) => {
+                if interrupted_count == 0 {
+                    self.rollback_pause_claim(&live, session_id, claim_token)
+                        .await;
+                } else {
+                    self.commit_pause_claim(session_id, claim_chain).await;
+                }
+                return Err(engine::map_store(err));
+            }
+        };
 
         for child in children {
             let child_live = self.lives.lock().await.get(&child.id).cloned();
@@ -86,23 +112,6 @@ impl SessionManager {
             };
             child_live.touch().await;
             let _child_action = child_live.action.lock().await;
-            let child_busy = {
-                let state = child_live.inner.lock().await;
-                state.session.parent_id.as_deref() == Some(session_id)
-                    && !state.session.archived
-                    && is_busy(state.session.status)
-            };
-            if !child_busy {
-                continue;
-            }
-            if !paused_set {
-                self.engine
-                    .store
-                    .set_auto_continue_paused(session_id, true)
-                    .await
-                    .map_err(engine::map_store)?;
-                paused_set = true;
-            }
             match interrupt_live_locked(&self.engine, &child_live, Some(session_id), false).await {
                 Ok(()) => interrupted_count += 1,
                 Err(SessionError::Idle | SessionError::Archived) => {}
@@ -115,19 +124,15 @@ impl SessionManager {
         }
 
         if interrupted_count == 0 {
-            if paused_set && !was_paused {
-                let _ = self
-                    .engine
-                    .store
-                    .set_auto_continue_paused(session_id, false)
-                    .await;
-            }
+            self.rollback_pause_claim(&live, session_id, claim_token)
+                .await;
             return match first_err {
                 Some(err) => Err(err),
                 None => Err(SessionError::Idle),
             };
         }
 
+        self.commit_pause_claim(session_id, claim_chain).await;
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -215,7 +220,7 @@ impl SessionManager {
         Ok(updated)
     }
 
-    /// 用户主动发消息或提升排队消息后，解除顶层会话的协作自动继续暂停标记。
+    /// 用户主动发消息或提升排队消息后，解除顶层会话的协作自动继续暂停标记（调用方持有 `live.action`）。
     pub(super) async fn clear_auto_continue_paused(
         &self,
         session_id: &str,
@@ -224,12 +229,65 @@ impl SessionManager {
         if !is_top_level {
             return Ok(());
         }
+        self.invalidate_pause_claim(session_id).await;
         self.engine
             .store
             .set_auto_continue_paused(session_id, false)
             .await
             .map_err(engine::map_store)?;
         Ok(())
+    }
+
+    async fn invalidate_pause_claim(&self, session_id: &str) {
+        self.pause_claims.lock().await.remove(session_id);
+    }
+
+    async fn claim_pause_all(&self, session_id: &str, was_paused_in_db: bool) -> (u64, u64) {
+        let token = self.pause_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut claims = self.pause_claims.lock().await;
+        let (chain, prior_paused) = claims
+            .get(session_id)
+            .map_or((token, was_paused_in_db), |existing| {
+                (existing.chain, existing.prior_paused)
+            });
+        claims.insert(
+            session_id.to_owned(),
+            PauseClaim {
+                token,
+                chain,
+                prior_paused,
+            },
+        );
+        (token, chain)
+    }
+
+    async fn commit_pause_claim(&self, session_id: &str, chain: u64) {
+        let mut claims = self.pause_claims.lock().await;
+        if claims.get(session_id).is_some_and(|c| c.chain == chain) {
+            claims.remove(session_id);
+        }
+    }
+
+    async fn rollback_pause_claim(&self, live: &LiveSession, session_id: &str, token: u64) {
+        let _action = live.action.lock().await;
+        let prior_paused = {
+            let mut claims = self.pause_claims.lock().await;
+            match claims.get(session_id) {
+                Some(claim) if claim.token == token => {
+                    let prior = claim.prior_paused;
+                    claims.remove(session_id);
+                    Some(prior)
+                }
+                _ => None,
+            }
+        };
+        if let Some(false) = prior_paused {
+            let _ = self
+                .engine
+                .store
+                .set_auto_continue_paused(session_id, false)
+                .await;
+        }
     }
 
     async fn detach_cutoff_seq(

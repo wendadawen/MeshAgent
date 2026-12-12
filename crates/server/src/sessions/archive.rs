@@ -1,10 +1,12 @@
 //! 归档时串行处理会话停机、隔离目录收尾和归档状态发布。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mesh_protocol::{CollabTurnStatus, Event, Session, SessionStatus};
 
 use super::engine::{self, now_ms};
+use super::live::is_busy;
 use super::{SessionError, SessionManager};
 use crate::storage::StoreError;
 use crate::workspace::GitOps;
@@ -24,14 +26,8 @@ impl SessionManager {
         archived: bool,
         git: &dyn GitOps,
     ) -> Result<Session, SessionError> {
-        let current = self.load_session(session_id).await?;
         if !archived {
-            if current.parent_id.is_some() {
-                return Err(SessionError::InvalidInput(
-                    "子会话随主会话一起恢复，不能单独恢复".into(),
-                ));
-            }
-            let parent = self.set_archived(session_id, false).await?;
+            let parent = self.set_archived(session_id, false, None).await?;
             let children = self
                 .engine
                 .store
@@ -39,21 +35,22 @@ impl SessionManager {
                 .await
                 .map_err(engine::map_store)?;
             for child in children.into_iter().filter(|c| c.archived) {
-                if let Err(err) = self.set_archived(&child.id, false).await {
+                if let Err(err) = self.set_archived(&child.id, false, Some(session_id)).await {
                     tracing::warn!(child_id = %child.id, "级联恢复子会话失败: {err}");
                 }
             }
             return Ok(parent);
         }
+        let current = self.load_session(session_id).await?;
         if current.archived {
             return Ok(current);
         }
         if current.parent_id.is_some() {
-            return self.archive_child(session_id, git).await;
+            return self.archive_child(session_id, None, git).await;
         }
 
         // 只由归档指令触发级联。停主并归档直属未归档子会话，再闭合/标记全部协作轮次已处理。
-        let parent = self.set_archived(session_id, true).await?;
+        let parent = self.set_archived(session_id, true, None).await?;
         let children = self
             .engine
             .store
@@ -61,7 +58,7 @@ impl SessionManager {
             .await
             .map_err(engine::map_store)?;
         for child in &children {
-            // 每个失败单独通知，其他子会话仍要收尾。
+            // 每个失败单独通知，其他子会话仍要收尾；子会话若已脱离则在锁内跳过。
             let _ = self.archive_managed_child(child, git).await;
         }
         self.mark_parent_collab_turns_handled(session_id).await?;
@@ -74,7 +71,10 @@ impl SessionManager {
         child: &Session,
         git: &dyn GitOps,
     ) -> Result<(), String> {
-        if let Err(err) = self.archive_child(&child.id, git).await {
+        if let Err(err) = self
+            .archive_child(&child.id, child.parent_id.as_deref(), git)
+            .await
+        {
             let detail = err.to_string();
             tracing::warn!(child_id = %child.id, "子会话归档失败: {detail}");
             if let Err(err) = self
@@ -96,43 +96,58 @@ impl SessionManager {
         &self,
         session_id: &str,
         archived: bool,
+        expected_parent: Option<&str>,
     ) -> Result<Session, SessionError> {
-        let live = self.lives.lock().await.get(session_id).cloned();
-        let Some(live) = live else {
-            return self
-                .mutate(session_id, move |session| {
-                    session.archived = archived;
-                    session.status = SessionStatus::Idle;
-                    session.unread = false;
-                    if archived {
-                        session.pinned_at = None;
-                    }
-                })
-                .await;
-        };
+        let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
         if !archived {
-            let session = {
+            let (changed, session) = {
                 let mut state = live.inner.lock().await;
-                state.session.archived = false;
-                state.session.status = SessionStatus::Idle;
-                state.session.unread = false;
-                state.session.updated_at = now_ms();
-                state.session.clone()
+                if let Some(parent_id) = expected_parent {
+                    if state.session.parent_id.as_deref() != Some(parent_id)
+                        || !state.session.archived
+                    {
+                        (false, state.session.clone())
+                    } else {
+                        state.session.archived = false;
+                        state.session.status = SessionStatus::Idle;
+                        state.session.unread = false;
+                        state.session.updated_at = now_ms();
+                        (true, state.session.clone())
+                    }
+                } else if state.session.parent_id.is_some() {
+                    return Err(SessionError::InvalidInput(
+                        "子会话随主会话一起恢复，不能单独恢复".into(),
+                    ));
+                } else {
+                    state.session.archived = false;
+                    state.session.status = SessionStatus::Idle;
+                    state.session.unread = false;
+                    state.session.updated_at = now_ms();
+                    (true, state.session.clone())
+                }
             };
-            engine::persist(&self.engine, &session).await?;
-            engine::publish_session(&self.engine, &session).await?;
+            if changed {
+                engine::persist(&self.engine, &session).await?;
+                engine::publish_session(&self.engine, &session).await?;
+            }
+            self.evict_idle_live_if_unshared(session_id, &live).await;
             return Ok(session);
         }
 
-        let request = live
-            .inner
-            .lock()
-            .await
-            .pending
-            .iter()
-            .find(|r| r.history == Some(true))
-            .map(|r| r.id.clone());
+        let (already_archived, current, request) = {
+            let state = live.inner.lock().await;
+            let request = state
+                .pending
+                .iter()
+                .find(|r| r.history == Some(true))
+                .map(|r| r.id.clone());
+            (state.session.archived, state.session.clone(), request)
+        };
+        if already_archived {
+            self.evict_idle_live_if_unshared(session_id, &live).await;
+            return Ok(current);
+        }
         if let Some(request) = request {
             super::history::resolve_locked(&self.engine, &live, &request, None).await?;
         }
@@ -188,8 +203,46 @@ impl SessionManager {
             )
             .await?;
         }
-        self.lives.lock().await.remove(session_id);
+        self.remove_live_if_same(session_id, &live).await;
         Ok(session)
+    }
+
+    async fn remove_live_if_same(&self, session_id: &str, live: &Arc<super::live::LiveSession>) {
+        let mut lives = self.lives.lock().await;
+        if lives
+            .get(session_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, live))
+        {
+            lives.remove(session_id);
+        }
+    }
+
+    async fn evict_idle_live_if_unshared(
+        &self,
+        session_id: &str,
+        live: &Arc<super::live::LiveSession>,
+    ) {
+        let can_evict = {
+            let st = live.inner.lock().await;
+            st.driver.is_none()
+                && !is_busy(st.session.status)
+                && st.queue.is_empty()
+                && st.system_queue.is_empty()
+                && st.pending.is_empty()
+                && st.pending_questions.is_empty()
+                && st.pending_handoff.is_none()
+        };
+        if !can_evict {
+            return;
+        }
+        let mut lives = self.lives.lock().await;
+        if Arc::strong_count(live) == 2
+            && lives
+                .get(session_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, live))
+        {
+            lives.remove(session_id);
+        }
     }
 
     /// 顶层会话归档时闭合遗留运行中协作轮次并全部标记已处理，防止恢复后重新唤醒主对话。
@@ -241,19 +294,25 @@ impl SessionManager {
         Ok(())
     }
 
-    /// 手动、级联和工具归档共用同一个入口。停机后先保存改动，再宣布归档成功。
+    /// 手动、级联和工具归档共用同一个入口。持子锁核对归属，停机后先保存改动，再宣布归档成功。
     async fn archive_child(
         &self,
         session_id: &str,
+        expected_parent: Option<&str>,
         git: &dyn GitOps,
     ) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
         let child = live.inner.lock().await.session.clone();
         if child.archived {
+            self.evict_idle_live_if_unshared(session_id, &live).await;
             return Ok(child);
         }
-        if child.parent_id.is_none() {
+        if let Some(parent_id) = expected_parent {
+            if child.parent_id.as_deref() != Some(parent_id) {
+                return Ok(child);
+            }
+        } else if child.parent_id.is_none() {
             return Err(SessionError::InvalidInput(
                 "只能对下属子会话执行此操作".into(),
             ));
@@ -314,7 +373,7 @@ impl SessionManager {
             .await?;
         }
         saved?;
-        self.lives.lock().await.remove(session_id);
+        self.remove_live_if_same(session_id, &live).await;
         Ok(updated)
     }
 

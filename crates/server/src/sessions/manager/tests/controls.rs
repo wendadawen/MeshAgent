@@ -1,9 +1,9 @@
-//! 会话控制行为验证：普通停止与暂停、停止全部、子会话脱离独立继续、归档/恢复级联边界。
+//! 会话控制行为验证：普通停止与暂停、停止全部并发暂停边界、子会话脱离独立继续、归档/恢复级联与脱离竞态。
 
 use std::path::PathBuf;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, DecisionActor, TurnKind};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
 use super::extra::mock_params;
@@ -13,6 +13,7 @@ use crate::storage::Store;
 use crate::workspace::LocalGitOps;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type InterruptGate = (Arc<Notify>, Arc<Notify>);
 
 async fn wait_ev(
     rx: &mut broadcast::Receiver<EventEnvelope>,
@@ -34,28 +35,20 @@ async fn wait_ev(
     .map_err(|_| format!("等待会话 {sid} 事件超时"))?
 }
 
-async fn wait_interrupted(
+async fn wait_done(
     rx: &mut broadcast::Receiver<EventEnvelope>,
     sid: &str,
+    interrupted: bool,
 ) -> Result<EventEnvelope, String> {
     wait_ev(rx, sid, |e| {
         matches!(
             e,
             Event::TurnFinished {
-                interrupted: true,
+                ok,
+                interrupted: got,
                 ..
-            }
+            } if *got == interrupted && (interrupted || *ok)
         )
-    })
-    .await
-}
-
-async fn wait_turn_ok(
-    rx: &mut broadcast::Receiver<EventEnvelope>,
-    sid: &str,
-) -> Result<EventEnvelope, String> {
-    wait_ev(rx, sid, |e| {
-        matches!(e, Event::TurnFinished { ok: true, .. })
     })
     .await
 }
@@ -96,7 +89,6 @@ async fn start_blocked(
     Ok(())
 }
 
-/// 派发一轮并写入对应 `collab_turns` 记录；`wait_finish=true` 时等待完成并写 `Done`，否则写 `Running`。
 async fn dispatch_collab_round(
     m: &SessionManager,
     store: &SqliteStore,
@@ -119,7 +111,7 @@ async fn dispatch_collab_round(
     let (status, end_seq) = if wait_finish {
         (
             CollabTurnStatus::Done,
-            Some(wait_turn_ok(rx, child_id).await?.seq),
+            Some(wait_done(rx, child_id, false).await?.seq),
         )
     } else {
         (CollabTurnStatus::Running, None)
@@ -143,37 +135,45 @@ async fn dispatch_collab_round(
     Ok(())
 }
 
-/// 最小提问驱动：收到 `"ask"` 时发出阻塞式提问，用于验证脱离时 `awaiting_parent` 提问升级。
-struct QuestionDriver;
-struct QuestionSession(mpsc::UnboundedSender<DriverEvent>);
+/// 最小可门控提问驱动：`"ask"` 触发阻塞提问；可选打断门控用于确定性验证并发暂停/恢复顺序。
+struct QuestionDriver(Option<InterruptGate>);
+struct QuestionSession {
+    tx: mpsc::UnboundedSender<DriverEvent>,
+    gate: Option<InterruptGate>,
+}
+
+impl QuestionSession {
+    fn finish_text(&self, text: String, ok: bool, interrupted: bool) -> Result<(), ProviderError> {
+        if !text.is_empty() {
+            let _ = self.tx.send(DriverEvent::TextDelta { text });
+        }
+        let _ = self.tx.send(DriverEvent::TurnFinished {
+            ok,
+            interrupted,
+            error: None,
+            usage: None,
+        });
+        Ok(())
+    }
+}
 
 #[async_trait]
 impl DriverSession for QuestionSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        let _ = self.0.send(DriverEvent::ExternalId {
+        let _ = self.tx.send(DriverEvent::ExternalId {
             external_id: "ext-q".into(),
         });
-        let ev = if input.text == "ask" {
-            DriverEvent::QuestionRequested {
+        if input.text == "ask" {
+            let _ = self.tx.send(DriverEvent::QuestionRequested {
                 question_id: "q-1".into(),
                 prompt: "请确认方案".into(),
-                options: Vec::new(),
-                items: Vec::new(),
+                options: vec![],
+                items: vec![],
                 deferred: false,
-            }
-        } else {
-            let _ = self.0.send(DriverEvent::TextDelta {
-                text: format!("q-echo:{}", input.text),
             });
-            DriverEvent::TurnFinished {
-                ok: true,
-                interrupted: false,
-                error: None,
-                usage: None,
-            }
-        };
-        let _ = self.0.send(ev);
-        Ok(())
+            return Ok(());
+        }
+        self.finish_text(format!("q-echo:{}", input.text), true, false)
     }
 
     async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<(), ProviderError> {
@@ -181,26 +181,15 @@ impl DriverSession for QuestionSession {
     }
 
     async fn respond_question(&self, _: &str, answer: &str) -> Result<(), ProviderError> {
-        let _ = self.0.send(DriverEvent::TextDelta {
-            text: format!("answered:{answer}"),
-        });
-        let _ = self.0.send(DriverEvent::TurnFinished {
-            ok: true,
-            interrupted: false,
-            error: None,
-            usage: None,
-        });
-        Ok(())
+        self.finish_text(format!("answered:{answer}"), true, false)
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
-        let _ = self.0.send(DriverEvent::TurnFinished {
-            ok: false,
-            interrupted: true,
-            error: None,
-            usage: None,
-        });
-        Ok(())
+        if let Some((entered, release)) = &self.gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        self.finish_text(String::new(), false, true)
     }
 
     async fn set_model(
@@ -213,15 +202,12 @@ impl DriverSession for QuestionSession {
     ) -> Result<(), ProviderError> {
         Ok(())
     }
-
     async fn set_permission(&self, _: PermissionMode) -> Result<(), ProviderError> {
         Ok(())
     }
-
     async fn compact(&self) -> Result<(), ProviderError> {
         Ok(())
     }
-
     async fn stop(&self) -> Result<(), ProviderError> {
         Ok(())
     }
@@ -250,19 +236,27 @@ impl SessionDriver for QuestionDriver {
         _: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let (tx, rx) = mpsc::unbounded_channel();
-        Ok((Box::new(QuestionSession(tx)), rx))
+        Ok((
+            Box::new(QuestionSession {
+                tx,
+                gate: self.0.clone(),
+            }),
+            rx,
+        ))
     }
 }
 
-async fn question_manager() -> TestResult<(SessionManager, Arc<SqliteStore>, PathBuf, PathBuf)> {
+async fn question_manager(
+    gate: Option<InterruptGate>,
+) -> TestResult<(Arc<SessionManager>, Arc<SqliteStore>, PathBuf, PathBuf)> {
     let root = std::env::temp_dir().join(format!("mesh-ctrl-{}", Uuid::new_v4()));
     let (data_dir, work_dir) = (root.join("data"), root.join("work"));
     tokio::fs::create_dir_all(&data_dir).await?;
     tokio::fs::create_dir_all(&work_dir).await?;
     let store = Arc::new(SqliteStore::open_in_memory().await?);
     let mut reg = ProviderRegistry::new();
-    reg.register(Arc::new(QuestionDriver));
-    let m = SessionManager::new(store.clone(), Arc::new(reg), data_dir);
+    reg.register(Arc::new(QuestionDriver(gate)));
+    let m = Arc::new(SessionManager::new(store.clone(), Arc::new(reg), data_dir));
     m.set_extra_mcp_provider(Arc::new(|_| Vec::new())).await;
     Ok((m, store, root, work_dir))
 }
@@ -294,9 +288,8 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
             .await?
     );
 
-    // 普通停止：仅停主会话并置位暂停，子/独立/系统提醒均不被误停。
     m.interrupt_session(&parent.id).await?;
-    wait_interrupted(&mut rx, &parent.id).await?;
+    wait_done(&mut rx, &parent.id, true).await?;
     wait_ev(&mut rx, &parent.id, |e| {
         matches!(
             e,
@@ -307,7 +300,7 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
         )
     })
     .await?;
-    wait_turn_ok(&mut rx, &parent.id).await?;
+    wait_done(&mut rx, &parent.id, false).await?;
 
     assert!(h.store.is_auto_continue_paused(&parent.id).await?);
     for sid in [&child, &detached, &other.id] {
@@ -317,23 +310,22 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
         );
     }
 
-    // 提升排队消息解除暂停；再次停止后用户主动发消息也解除暂停；停子会话不改父暂停态。
     m.promote_queued_message(&parent.id, &held_id).await?;
-    wait_turn_ok(&mut rx, &parent.id).await?;
+    wait_done(&mut rx, &parent.id, false).await?;
     assert!(!h.store.is_auto_continue_paused(&parent.id).await?);
 
     start_blocked(m, &mut rx, &parent.id).await?;
     m.interrupt_session(&parent.id).await?;
-    wait_interrupted(&mut rx, &parent.id).await?;
+    wait_done(&mut rx, &parent.id, true).await?;
     assert!(h.store.is_auto_continue_paused(&parent.id).await?);
 
     m.send_message(&parent.id, "user-continue", Vec::new(), false)
         .await?;
-    wait_turn_ok(&mut rx, &parent.id).await?;
+    wait_done(&mut rx, &parent.id, false).await?;
     assert!(!h.store.is_auto_continue_paused(&parent.id).await?);
 
     m.interrupt_session(&child).await?;
-    wait_interrupted(&mut rx, &child).await?;
+    wait_done(&mut rx, &child, true).await?;
     assert!(!h.store.is_auto_continue_paused(&parent.id).await?);
     assert!(!h.store.is_auto_continue_paused(&child).await?);
 
@@ -343,63 +335,76 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
 }
 
 #[tokio::test]
-async fn interrupt_session_all_stops_attached_children_even_when_parent_idle() -> TestResult {
-    let h = harness().await?;
-    let (m, mut rx) = (&h.manager, h.manager.subscribe());
-    let cwd = Some(h.dir.to_string_lossy().into_owned());
+async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_resume() -> TestResult
+{
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (m, store, root, work_dir) =
+        question_manager(Some((Arc::clone(&entered), Arc::clone(&release)))).await?;
+    let mut rx = m.subscribe();
+    let cwd = Some(work_dir.to_string_lossy().into_owned());
 
     let parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child1 = spawn_child(m, &parent.id, "子1", cwd.clone()).await?;
-    let child2 = spawn_child(m, &parent.id, "子2", cwd.clone()).await?;
-    let detached = spawn_child(m, &parent.id, "脱离", cwd.clone()).await?;
+    let child = spawn_child(&m, &parent.id, "子1", cwd.clone()).await?;
+    let detached = spawn_child(&m, &parent.id, "脱离", cwd.clone()).await?;
     m.detach_session(&detached).await?;
     let independent = m.create_session(mock_params(cwd, None, None)).await?;
 
-    // 父空闲但直属子1/子2忙：停止全部成功并置位父暂停，不影响脱离会话和独立会话。
-    for sid in [&child1, &child2, &detached, &independent.id] {
-        start_blocked(m, &mut rx, sid).await?;
-    }
-    m.interrupt_session_all(&parent.id).await?;
-    wait_interrupted(&mut rx, &child1).await?;
-    wait_interrupted(&mut rx, &child2).await?;
-
-    assert!(h.store.is_auto_continue_paused(&parent.id).await?);
-    assert_eq!(m.get_session(&child1).await?.status, SessionStatus::Idle);
-    assert_eq!(m.get_session(&child2).await?.status, SessionStatus::Idle);
-    assert_eq!(
-        m.get_session(&detached).await?.status,
-        SessionStatus::WaitingApproval
-    );
-    assert_eq!(
-        m.get_session(&independent.id).await?.status,
-        SessionStatus::WaitingApproval
-    );
-
-    // 父与全部直属子均空闲时返回 Idle；父与直属子同时忙时一并打断。
+    // 无忙任务时返回 Idle 且正确回滚暂停；原已暂停时保持暂停不回滚。
     assert!(matches!(
         m.interrupt_session_all(&parent.id).await,
         Err(SessionError::Idle)
     ));
-    start_blocked(m, &mut rx, &parent.id).await?;
-    start_blocked(m, &mut rx, &child1).await?;
-    m.interrupt_session_all(&parent.id).await?;
-    wait_interrupted(&mut rx, &parent.id).await?;
-    wait_interrupted(&mut rx, &child1).await?;
-    assert_eq!(
-        m.get_session(&independent.id).await?.status,
-        SessionStatus::WaitingApproval
-    );
+    assert!(!store.is_auto_continue_paused(&parent.id).await?);
+    store.set_auto_continue_paused(&parent.id, true).await?;
+    assert!(matches!(
+        m.interrupt_session_all(&parent.id).await,
+        Err(SessionError::Idle)
+    ));
+    assert!(store.is_auto_continue_paused(&parent.id).await?);
+    store.set_auto_continue_paused(&parent.id, false).await?;
+
+    // 父空闲但子忙：父锁内即确立暂停，且并发用户恢复不会被收尾覆盖；脱离与独立会话不受影响。
+    for sid in [&child, &detached, &independent.id] {
+        m.send_message(sid, "ask", Vec::new(), false).await?;
+        wait_ev(&mut rx, sid, |e| {
+            matches!(e, Event::QuestionRequested { .. })
+        })
+        .await?;
+    }
+    let m_bg = Arc::clone(&m);
+    let pid = parent.id.clone();
+    let stop_task = tokio::spawn(async move { m_bg.interrupt_session_all(&pid).await });
+
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+    assert!(store.is_auto_continue_paused(&parent.id).await?);
+
+    m.send_message(&parent.id, "user-resume", Vec::new(), false)
+        .await?;
+    wait_done(&mut rx, &parent.id, false).await?;
+    assert!(!store.is_auto_continue_paused(&parent.id).await?);
+
+    release.notify_one();
+    stop_task.await??;
+    wait_done(&mut rx, &child, true).await?;
+    assert!(!store.is_auto_continue_paused(&parent.id).await?);
+    assert_eq!(m.get_session(&child).await?.status, SessionStatus::Idle);
+    for sid in [&detached, &independent.id] {
+        assert_eq!(
+            m.get_session(sid).await?.status,
+            SessionStatus::WaitingApproval
+        );
+    }
 
     m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn detach_session_preserves_history_truncates_parent_scope_and_escalates() -> TestResult {
-    let (m, store, root, work_dir) = question_manager().await?;
+    let (m, store, root, work_dir) = question_manager(None).await?;
     let mut rx = m.subscribe();
     let cwd = Some(work_dir.to_string_lossy().into_owned());
 
@@ -459,7 +464,7 @@ async fn detach_session_preserves_history_truncates_parent_scope_and_escalates()
 
     m.respond_question_as(&child, "q-1", "按方案A", DecisionActor::Human)
         .await?;
-    let after_end = wait_turn_ok(&mut rx, &child).await?;
+    let after_end = wait_done(&mut rx, &child, false).await?;
     let turns = store
         .list_collab_turns(&parent.id, Some(&child), false)
         .await?;
@@ -493,8 +498,7 @@ async fn detach_session_preserves_history_truncates_parent_scope_and_escalates()
 }
 
 #[tokio::test]
-async fn archive_and_restore_cascade_attached_children_without_touching_detached_or_files()
--> TestResult {
+async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -> TestResult {
     let h = harness().await?;
     let (m, git, mut rx) = (&h.manager, LocalGitOps::new(), h.manager.subscribe());
     let child_dir = h.dir.join("child-work");
@@ -514,7 +518,17 @@ async fn archive_and_restore_cascade_attached_children_without_touching_detached
     )
     .await?;
     let detached = spawn_child(m, &parent.id, "独立子", cwd).await?;
+    let stale_child_snap = m.get_session(&detached).await?;
+    start_blocked(m, &mut rx, &detached).await?;
     m.detach_session(&detached).await?;
+
+    // 模拟旧归档快照追上正在运行的已脱离会话：锁内按归属核对跳过，不中断不归档不报失败。
+    m.archive_managed_child(&stale_child_snap, &git).await?;
+    let detached_still_live = m.get_session(&detached).await?;
+    assert!(
+        !detached_still_live.archived
+            && detached_still_live.status == SessionStatus::WaitingApproval
+    );
 
     start_blocked(m, &mut rx, &parent.id).await?;
     dispatch_collab_round(
@@ -537,9 +551,7 @@ async fn archive_and_restore_cascade_attached_children_without_touching_detached
         false,
     )
     .await?;
-    start_blocked(m, &mut rx, &detached).await?;
 
-    // 归档父会话：停主与直属子、闭合/标记协作已处理、保留工作目录与成果、不影响脱离会话。
     let archived = m.archive_session(&parent.id, true, &git).await?;
     assert!(archived.archived && archived.status == SessionStatus::Idle);
     assert!(m.driver_of(&parent.id).await.is_none());
@@ -565,7 +577,6 @@ async fn archive_and_restore_cascade_attached_children_without_touching_detached
         Err(SessionError::Archived)
     ));
 
-    // 恢复父会话：级联恢复直属子为 Idle，不重跑且保持已处理，目录与文件完好。
     let log_before = h.log.lock().await.len();
     let restored = m.archive_session(&parent.id, false, &git).await?;
     assert!(!restored.archived && restored.status == SessionStatus::Idle);
