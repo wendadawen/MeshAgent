@@ -179,7 +179,6 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
                 cwd: Some(work_dir.path().display().to_string()),
                 title: Some("relay-large-frame".into()),
                 permission: None,
-                roster: None,
                 idempotency_key: None,
             },
         )

@@ -517,14 +517,10 @@ mod tests {
             unread: false,
             pinned_at: None,
             parent_id: None,
-            worktree_base_branch: None,
-            roster_row_id: None,
-            roster: mesh_protocol::SessionRoster::default(),
             external_id: None,
             context_used: None,
             context_limit: 0,
             process_alive: true,
-            worktree_branch: None,
         }
     }
 

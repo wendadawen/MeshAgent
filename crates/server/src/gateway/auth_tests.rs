@@ -214,10 +214,8 @@ async fn equal_pairing_legacy_write_upgrade_and_last_admin_protection() -> Resul
 }
 
 #[test]
-fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
-    use mesh_protocol::{
-        Command, ExternalMcpServer, PermissionMode, ProviderKind, RosterRow, SessionRoster,
-    };
+fn write_link_cannot_manage_external_mcps_or_grant_auto() {
+    use mesh_protocol::{Command, ExternalMcpServer, PermissionMode, ProviderKind};
 
     let writer = Principal {
         link_id: "w1".into(),
@@ -233,20 +231,6 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
         args: vec![],
         env: vec![],
     };
-    let auto_roster = SessionRoster {
-        rows: vec![RosterRow {
-            id: "r1".into(),
-            provider: ProviderKind::Mock,
-            model: "mock-fast".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            permission: Some(PermissionMode::Auto),
-            count: 1,
-        }],
-        silent_wake_minutes: 5,
-    };
 
     for cmd in [
         Command::GrantHistory {
@@ -261,9 +245,9 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
         Command::DeleteExternalMcp {
             name: "playwright".into(),
         },
-        Command::SetSessionRoster {
+        Command::SetSessionPermission {
             session_id: "s1".into(),
-            roster: auto_roster.clone(),
+            permission: PermissionMode::Auto,
         },
         Command::CreateSession {
             provider: ProviderKind::Mock,
@@ -274,8 +258,7 @@ fn write_link_cannot_manage_external_mcps_or_configure_auto_roster() {
             context_tier: None,
             cwd: None,
             title: None,
-            permission: Some(PermissionMode::Ask),
-            roster: Some(auto_roster),
+            permission: Some(PermissionMode::Auto),
             idempotency_key: None,
         },
         Command::KillSessionProcess {

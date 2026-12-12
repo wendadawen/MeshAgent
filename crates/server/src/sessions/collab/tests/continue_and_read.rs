@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use mesh_protocol::{
-    Event, PermissionMode, ProviderKind, RosterRow, SessionRoster, SessionStatus, TurnKind,
-};
+use mesh_protocol::{Event, PermissionMode, ProviderKind, SessionStatus, TurnKind};
 use uuid::Uuid;
 
 use super::{
@@ -20,29 +18,22 @@ async fn delegation_defaults_deny_ignores_legacy_roster_and_enabled_models() -> 
     let h = setup().await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "子任务").await?;
 
-    // 默认全拒绝；即使配置 enabled_models 与旧版 roster 也绝不授予派工权限。
+    // 默认全拒绝；协议不再暴露旧版 roster/worktree 字段，且配置 enabled_models 绝不授予派工权限。
     h.store
         .set_meta("enabled_models", r#"{"mock":["mock-a","mock-b"]}"#)
         .await?;
-    h.manager
-        .set_session_roster(
-            &parent_id,
-            SessionRoster {
-                rows: vec![RosterRow {
-                    id: "r1".into(),
-                    provider: ProviderKind::Mock,
-                    model: "mock-a".into(),
-                    effort: None,
-                    fast: false,
-                    thinking: false,
-                    context_tier: None,
-                    permission: None,
-                    count: 2,
-                }],
-                silent_wake_minutes: 0,
-            },
-        )
-        .await?;
+    let parent_json = serde_json::to_value(h.manager.get_session(&parent_id).await?)?;
+    for removed in [
+        "roster",
+        "roster_row_id",
+        "worktree_branch",
+        "worktree_base_branch",
+    ] {
+        assert!(
+            parent_json.get(removed).is_none(),
+            "不应再存在字段 {removed}"
+        );
+    }
     assert!(h.manager.delegated_models().await?.is_empty());
     assert!(
         !h.manager

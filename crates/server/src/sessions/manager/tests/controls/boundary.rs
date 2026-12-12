@@ -250,8 +250,7 @@ async fn archive_forbids_direct_child_and_preserves_legacy_workspace() -> TestRe
         .create_child_session(CreateChildParams {
             id: legacy_child_id.clone(),
             parent_id: parent.id.clone(),
-            roster_row_id: "legacy".into(),
-            title: "旧版带分支子会话".into(),
+            title: "旧版带目录子会话".into(),
             provider: ProviderKind::Mock,
             model: "fake-model".into(),
             effort: None,
@@ -259,8 +258,6 @@ async fn archive_forbids_direct_child_and_preserves_legacy_workspace() -> TestRe
             thinking: false,
             context_tier: None,
             cwd: Some(legacy_cwd.to_string_lossy().into_owned()),
-            worktree_branch: Some("mesh/legacy-feature".into()),
-            worktree_base_branch: Some("main".into()),
             permission: PermissionMode::Ask,
         })
         .await?;
@@ -276,7 +273,7 @@ async fn archive_forbids_direct_child_and_preserves_legacy_workspace() -> TestRe
     let still_active = m.get_session(&legacy_child.id).await?;
     assert!(!still_active.archived && still_active.status == SessionStatus::WaitingApproval);
 
-    // 归档主会话级联停机并归档附属子会话，旧目录、分支字段与文件完好保留。
+    // 归档主会话级联停机并归档附属子会话，旧目录与文件完好保留，且会话结构不再带已删分支字段。
     let archived_parent = m.archive_session(&parent.id, true).await?;
     assert!(archived_parent.archived);
     let archived_child = m.get_session(&legacy_child.id).await?;
@@ -285,10 +282,15 @@ async fn archive_forbids_direct_child_and_preserves_legacy_workspace() -> TestRe
         archived_child.cwd.as_deref(),
         Some(legacy_cwd.to_string_lossy().as_ref())
     );
-    assert_eq!(
-        archived_child.worktree_branch.as_deref(),
-        Some("mesh/legacy-feature")
-    );
+    let child_json = serde_json::to_value(&archived_child)?;
+    for removed in [
+        "worktree_branch",
+        "worktree_base_branch",
+        "roster_row_id",
+        "roster",
+    ] {
+        assert!(child_json.get(removed).is_none());
+    }
     assert_eq!(
         tokio::fs::read_to_string(&cwd_file).await?,
         "保留旧用户目录改动"

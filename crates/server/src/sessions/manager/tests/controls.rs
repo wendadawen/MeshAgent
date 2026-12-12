@@ -65,7 +65,6 @@ async fn spawn_child(
     Ok(m.create_child_session(CreateChildParams {
         id: Uuid::new_v4().to_string(),
         parent_id: parent_id.to_owned(),
-        roster_row_id: "worker".into(),
         title: title.into(),
         provider: ProviderKind::Mock,
         model: "fake-model".into(),
@@ -74,8 +73,6 @@ async fn spawn_child(
         thinking: false,
         context_tier: None,
         cwd,
-        worktree_branch: None,
-        worktree_base_branch: None,
         permission: PermissionMode::Ask,
     })
     .await?

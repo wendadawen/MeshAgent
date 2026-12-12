@@ -22,11 +22,11 @@ pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, TurnKind};
 pub use model::{
     ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
-    DEFAULT_SILENT_WAKE_MINUTES, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings,
-    ImageAttachment, LinkInfo, LinkLevel, MAX_TURN_INFERENCES, ModelInfo, ModelPref, ModelPrefs,
-    PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
-    QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, RosterRow, ServerInfo, Session,
-    SessionProcessInfo, SessionRoster, SessionStats, SessionStatus, TurnInference, TurnUsage,
+    DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo,
+    LinkLevel, MAX_TURN_INFERENCES, ModelInfo, ModelPref, ModelPrefs, PermissionMode, ProviderInfo,
+    ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
+    QuotaBucket, QuotaSource, ServerInfo, Session, SessionProcessInfo, SessionStats, SessionStatus,
+    TurnInference, TurnUsage,
 };
 pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
@@ -50,10 +50,10 @@ mod ts_export {
         GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile, HubScope,
         HubSettings, ImageAttachment, LinkInfo, LinkLevel, ModelInfo, ModelPref, ModelPrefs,
         PairingPayload, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem,
-        QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RosterRow,
-        RpcResult, ServerFrame, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
-        SessionRoster, SessionStats, SessionStatus, TurnInference, TurnKind, TurnUsage,
-        WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+        QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RpcResult,
+        ServerFrame, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionStats,
+        SessionStatus, TurnInference, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent,
+        WebCdpNavAction,
     };
 
     #[test]
@@ -72,8 +72,6 @@ mod ts_export {
             AutoCompactSpec::export_all_to(&out_dir),
             ProviderInfo::export_all_to(&out_dir),
             Session::export_all_to(&out_dir),
-            RosterRow::export_all_to(&out_dir),
-            SessionRoster::export_all_to(&out_dir),
             SessionProcessInfo::export_all_to(&out_dir),
             ContextResetKind::export_all_to(&out_dir),
             ContextSample::export_all_to(&out_dir),

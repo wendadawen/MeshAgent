@@ -53,7 +53,6 @@ pub(crate) async fn authorize_write_target(
         | Command::ArchiveSession { session_id, .. }
         | Command::SwitchSessionAgent { session_id, .. }
         | Command::SetSessionModel { session_id, .. }
-        | Command::SetSessionRoster { session_id, .. }
         | Command::WakeSession { session_id, .. }
         | Command::SleepSession { session_id, .. }
         | Command::InterruptSession { session_id, .. }
@@ -73,29 +72,18 @@ pub(crate) async fn authorize_write_target(
     Ok(())
 }
 
-/// 检查目标会话及其整棵父子家族树是否包含任意 `Auto` 权限会话或 `Auto` 编组行，
+/// 检查目标会话及其整棵父子家族树是否包含任意 `Auto` 权限会话，
 /// 彻底封死低权限 `Write` Link 借 `Ask` 子会话唤醒 `Auto` 父会话或借 `Ask` 父会话驱使 `Auto` 子会话。
 async fn session_family_has_auto(state: &AppState, session_id: &str) -> bool {
     let Ok(session) = state.sessions.get_session(session_id).await else {
         return false;
     };
-    if session.permission == PermissionMode::Auto
-        || session
-            .roster
-            .rows
-            .iter()
-            .any(|row| row.permission == Some(PermissionMode::Auto))
-    {
+    if session.permission == PermissionMode::Auto {
         return true;
     }
     if let Some(ref pid) = session.parent_id {
         if let Ok(parent) = state.sessions.get_session(pid).await
-            && (parent.permission == PermissionMode::Auto
-                || parent
-                    .roster
-                    .rows
-                    .iter()
-                    .any(|row| row.permission == Some(PermissionMode::Auto)))
+            && parent.permission == PermissionMode::Auto
         {
             return true;
         }
@@ -132,30 +120,6 @@ pub fn authorize(principal: &Principal, command: &Command) -> Result<(), ErrorPa
                 return Err(ErrorPayload::new(
                     ErrorCode::Forbidden,
                     "读写权限 Link 不能创建自动放行（Auto）会话，请使用需审批（Ask）模式",
-                ));
-            }
-            Command::CreateSession {
-                roster: Some(roster),
-                ..
-            } if roster
-                .rows
-                .iter()
-                .any(|row| row.permission == Some(PermissionMode::Auto)) =>
-            {
-                return Err(ErrorPayload::new(
-                    ErrorCode::Forbidden,
-                    "读写权限 Link 不能在子会话编组中配置自动放行（Auto）模式",
-                ));
-            }
-            Command::SetSessionRoster { roster, .. }
-                if roster
-                    .rows
-                    .iter()
-                    .any(|row| row.permission == Some(PermissionMode::Auto)) =>
-            {
-                return Err(ErrorPayload::new(
-                    ErrorCode::Forbidden,
-                    "读写权限 Link 不能在子会话编组中配置自动放行（Auto）模式",
                 ));
             }
             Command::SetSessionPermission {
@@ -214,7 +178,6 @@ fn min_level(command: &Command) -> LinkLevel {
         | Command::RespondQuestion { .. }
         | Command::SetSessionModel { .. }
         | Command::SetSessionPermission { .. }
-        | Command::SetSessionRoster { .. }
         | Command::RenameSession { .. }
         | Command::ArchiveSession { .. }
         | Command::PinSession { .. }

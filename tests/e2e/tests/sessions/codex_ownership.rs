@@ -92,7 +92,6 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
                 cwd: None,
                 title: None,
                 permission: Some(PermissionMode::Auto),
-                roster: None,
                 idempotency_key: None,
             },
         )

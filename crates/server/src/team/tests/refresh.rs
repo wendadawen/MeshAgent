@@ -192,14 +192,8 @@ fn read_token(coord: &TeamCoordinator, session: &Session) -> Result<String, Stri
 async fn settings_sync_partial_model_change_and_external_mcp_reload() -> Result<(), String> {
     let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "普通设置主会话",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let parent =
+        create_parent(&sessions, &work_dir, "普通设置主会话", PermissionMode::Auto).await?;
 
     // 1. 普通设置/模型偏好/厂商同步不卸载热进程也不盲唤醒。
     assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
@@ -323,14 +317,7 @@ async fn real_delegation_toggle_reloads_mcp_revokes_token_and_escalates_question
 -> Result<(), String> {
     let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "撤权主会话",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let parent = create_parent(&sessions, &work_dir, "撤权主会话", PermissionMode::Auto).await?;
     let checker = coord.auto_approve_tool_checker();
 
     assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
@@ -399,14 +386,8 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
         .await;
 
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "受控驱动主会话",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let parent =
+        create_parent(&sessions, &work_dir, "受控驱动主会话", PermissionMode::Auto).await?;
     let checker = coord.auto_approve_tool_checker();
 
     // 1. 繁忙会话期间收到普通 Settings/Providers 事件不标脏，打断后下一轮复用原驱动（opens 仍为 1）。

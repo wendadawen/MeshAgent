@@ -23,8 +23,7 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
     let mut rx = sessions.subscribe();
 
     // 1. Ask 模式父会话：子会话工具审批直达人工（awaiting_parent == false），父会话无权 allow/deny。
-    let ask_parent =
-        create_parent(&sessions, &work_dir, "Ask父会话", PermissionMode::Ask, None).await?;
+    let ask_parent = create_parent(&sessions, &work_dir, "Ask父会话", PermissionMode::Ask).await?;
     let (ap_child, ap_turn) =
         spawn_mock_child(&coord, &ask_parent.id, "审批子", "[need_approval] deploy").await?;
     let ap_ev = wait_session_ev(&mut rx, &ap_child, |ev| {
@@ -120,14 +119,8 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
     .await?;
 
     // 3. Auto 模式父会话：子会话普通提问同样路由父会话，支持主动 escalate 与超时自动上报。
-    let auto_parent = create_parent(
-        &sessions,
-        &work_dir,
-        "Auto父会话",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let auto_parent =
+        create_parent(&sessions, &work_dir, "Auto父会话", PermissionMode::Auto).await?;
     let (esc_child, esc_turn) =
         spawn_mock_child(&coord, &auto_parent.id, "主动升级子", "[ask_question]").await?;
     let esc_q_ev = wait_session_ev(
@@ -271,8 +264,8 @@ async fn detached_and_foreign_children_reject_mcp_stop_answer_and_escalate() -> 
     )
     .await?;
     let mut rx = sessions.subscribe();
-    let parent_a = create_parent(&sessions, &work_dir, "父A", PermissionMode::Auto, None).await?;
-    let parent_b = create_parent(&sessions, &work_dir, "父B", PermissionMode::Auto, None).await?;
+    let parent_a = create_parent(&sessions, &work_dir, "父A", PermissionMode::Auto).await?;
+    let parent_b = create_parent(&sessions, &work_dir, "父B", PermissionMode::Auto).await?;
 
     // 1. 跨父隔离：父 B 不能停止、代答或上报父 A 的子会话，也不能误删父 A 的待提问记录。
     let (child_a, turn_a) = spawn_mock_child(&coord, &parent_a.id, "A子", "[ask_question]").await?;

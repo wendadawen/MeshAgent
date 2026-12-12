@@ -96,7 +96,6 @@ async fn create_codex_receiver(
                 cwd: Some(cwd.display().to_string()),
                 title: None,
                 permission: Some(PermissionMode::Auto),
-                roster: None,
                 idempotency_key: None,
             },
         )

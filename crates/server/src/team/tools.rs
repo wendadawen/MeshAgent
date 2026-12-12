@@ -221,7 +221,6 @@ async fn handle_spawn_child(
         .create_child_session(CreateChildParams {
             id: child_id,
             parent_id: parent.id.clone(),
-            roster_row_id: String::new(),
             title,
             provider,
             model: model_info.id,
@@ -230,8 +229,6 @@ async fn handle_spawn_child(
             thinking,
             context_tier,
             cwd,
-            worktree_branch: None,
-            worktree_base_branch: None,
             permission: parent.permission,
         })
         .await

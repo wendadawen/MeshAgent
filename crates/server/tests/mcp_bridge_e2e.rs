@@ -79,7 +79,6 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
             cwd: None,
             title: Some("父会话A".into()),
             permission: Some(PermissionMode::Auto),
-            roster: None,
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -94,7 +93,6 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
             cwd: None,
             title: Some("父会话B".into()),
             permission: Some(PermissionMode::Auto),
-            roster: None,
         })
         .await
         .map_err(|e| e.to_string())?;

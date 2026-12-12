@@ -306,7 +306,6 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
                 cwd: Some("/missing".into()),
                 title: None,
                 permission: None,
-                roster: None,
             })
             .await
             .is_err()
@@ -323,7 +322,6 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
                 cwd: Some(dir.to_string_lossy().into()),
                 title: None,
                 permission: None,
-                roster: None,
             })
             .await
             .is_err()
@@ -341,7 +339,6 @@ async fn creates_session_and_runs_turn() -> Result<(), String> {
             cwd: None,
             title: Some("无项目".into()),
             permission: None,
-            roster: None,
         })
         .await
         .map_err(|err| err.to_string())?;
@@ -391,7 +388,6 @@ async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
             cwd: cwd.clone(),
             title: None,
             permission: None,
-            roster: None,
         })
         .await
         .map_err(|err| err.to_string())?;
@@ -423,7 +419,6 @@ async fn untitled_session_takes_first_message_as_title() -> Result<(), String> {
             cwd,
             title: Some("自定义".into()),
             permission: None,
-            roster: None,
         })
         .await
         .map_err(|err| err.to_string())?;
@@ -462,7 +457,6 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
             cwd: Some(dir.to_string_lossy().into_owned()),
             title: None,
             permission: Some(PermissionMode::Ask),
-            roster: None,
         })
         .await
         .map_err(|err| err.to_string())?;

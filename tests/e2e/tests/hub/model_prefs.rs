@@ -91,7 +91,6 @@ fn create_cmd(
         cwd,
         title: None,
         permission,
-        roster: None,
         idempotency_key: idem.map(str::to_owned),
     }
 }

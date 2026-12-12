@@ -10,8 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    Event, EventEnvelope, HubScope, PermissionMode, ProviderKind, RosterRow, Session,
-    SessionRoster, TurnKind,
+    Event, EventEnvelope, HubScope, PermissionMode, ProviderKind, Session, TurnKind,
 };
 use mesh_providers::{MockDriver, ProviderRegistry};
 use serde_json::{Value, json};
@@ -95,7 +94,6 @@ pub(super) async fn create_parent(
     work_dir: &Path,
     title: &str,
     permission: PermissionMode,
-    roster: Option<SessionRoster>,
 ) -> Result<Session, String> {
     sessions
         .create_session(CreateSessionParams {
@@ -108,7 +106,6 @@ pub(super) async fn create_parent(
             cwd: Some(work_dir.to_string_lossy().into_owned()),
             title: Some(title.into()),
             permission: Some(permission),
-            roster,
         })
         .await
         .map_err(|e| e.to_string())
@@ -221,33 +218,24 @@ async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Resul
     let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
     let mut rx = sessions.subscribe();
 
-    // 即使写入旧版 enabled_models 与会话 roster，缺省未授权时仍必须全拒绝。
+    // 即使写入旧版 enabled_models，缺省未授权时仍必须全拒绝，且会话不再带旧编组/worktree 字段。
     store
         .set_meta("enabled_models", r#"{"mock":["mock-fast","mock-pro"]}"#)
         .await
         .map_err(|e| e.to_string())?;
-    let legacy_roster = SessionRoster {
-        rows: vec![RosterRow {
-            id: "legacy".into(),
-            provider: ProviderKind::Mock,
-            model: "mock-fast".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            permission: Some(PermissionMode::Auto),
-            count: 2,
-        }],
-        silent_wake_minutes: 5,
-    };
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "无授权主会话",
-        PermissionMode::Auto,
-        Some(legacy_roster),
-    )
-    .await?;
+    let parent = create_parent(&sessions, &work_dir, "无授权主会话", PermissionMode::Auto).await?;
+    let parent_json = serde_json::to_value(&parent).map_err(|e| e.to_string())?;
+    for removed in [
+        "roster",
+        "roster_row_id",
+        "worktree_branch",
+        "worktree_base_branch",
+    ] {
+        assert!(
+            parent_json.get(removed).is_none(),
+            "不应再存在字段 {removed}"
+        );
+    }
 
     let checker = coord.auto_approve_tool_checker();
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
@@ -423,14 +411,8 @@ async fn spawn_cwd_single_layer_busy_reject_and_stop_without_archive() -> Result
     )
     .await?;
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "边界验证父会话",
-        PermissionMode::Auto,
-        None,
-    )
-    .await?;
+    let parent =
+        create_parent(&sessions, &work_dir, "边界验证父会话", PermissionMode::Auto).await?;
     let custom_dir = base.join("custom-child-dir");
     tokio::fs::create_dir_all(&custom_dir)
         .await

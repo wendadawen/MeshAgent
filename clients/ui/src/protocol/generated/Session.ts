@@ -2,7 +2,6 @@
 import type { AgentProfile } from "./AgentProfile";
 import type { PermissionMode } from "./PermissionMode";
 import type { ProviderKind } from "./ProviderKind";
-import type { SessionRoster } from "./SessionRoster";
 import type { SessionStatus } from "./SessionStatus";
 
 /**
@@ -36,23 +35,7 @@ external_id: string | null,
 /**
  * 若为子会话，指向父会话 ID；顶层会话为空。
  */
-parent_id: string | null, 
-/**
- * 子会话对应的隔离 Git worktree 分支名（如有）。
- */
-worktree_branch: string | null, 
-/**
- * 创建 worktree 时主仓库所处的基准分支名（合并时核对防合错分支）。
- */
-worktree_base_branch: string | null, 
-/**
- * 子会话来自父会话编组中的哪一行。
- */
-roster_row_id: string | null, 
-/**
- * 本会话的子会话编组配置（子会话始终为空）。
- */
-roster: SessionRoster, archived: boolean, 
+parent_id: string | null, archived: boolean, 
 /**
  * 会话最新完成回复是否尚未被任意已连接端阅读（在 Hub 持久化并实时同步）。
  */

@@ -162,7 +162,6 @@ async fn create_cursor(pool: &HubPool) -> Result<String, String> {
         cwd: None,
         title: None,
         permission: Some(PermissionMode::Auto),
-        roster: None,
         idempotency_key: None,
     };
     Ok(session_from(rpc(pool, "hub", cmd).await?)?.id)
