@@ -332,7 +332,16 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
         .await?;
     wait_turn_finished(&mut rx, &parent_id, None).await?;
 
-    // 5. 4 路并发触发：按父串行后仅起 1 轮 System 合并剩余 6 条终态（不含 Running），零重复唤醒、不进 system_queue。
+    // 5. 4 路并发触发：按父串行后仅起 1 轮 System 合并剩余 6 条终态（不含 Running），
+    //    绝不发布 Event::UserMessage，保留主 Agent 实际回复，不进 system_queue。
+    let user_msgs_before = h
+        .manager
+        .get_session_detail(&parent_id, None, Some(200))
+        .await?
+        .events
+        .iter()
+        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
+        .count();
     let (r1, r2, r3, r4) = tokio::join!(
         h.manager
             .try_collab_continue(&parent_id, |items| format!("merged-{}", items.len())),
@@ -367,7 +376,36 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     .await?;
     wait_turn_finished(&mut rx, &parent_id, None).await?;
 
-    // 全部已处理后绝不再唤醒；运行中轮次仍保持未处理。
+    let detail_after = h
+        .manager
+        .get_session_detail(&parent_id, None, Some(200))
+        .await?;
+    let user_msgs_after: Vec<&str> = detail_after
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::UserMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_msgs_after.len(),
+        user_msgs_before,
+        "协作自动继续不得将内部提示写进 UserMessage"
+    );
+    assert!(
+        !user_msgs_after.iter().any(|t| t.contains("merged-6")),
+        "内部续跑提示不得出现在用户聊天正文中"
+    );
+    assert!(
+        detail_after
+            .events
+            .iter()
+            .any(|e| matches!(&e.event, Event::TextDelta { text } if text == "out:merged-6")),
+        "主 Agent 对协作继续的实际答复必须保留"
+    );
+
+    // 6. 全部已处理后绝不再唤醒；正常手动消息与独立系统提醒（定时器/后台任务）行为保持不变。
     assert!(
         h.manager
             .try_collab_continue(&parent_id, |_| "never-again".into())
@@ -386,5 +424,131 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     if let Some(live) = h.manager.lives.lock().await.get(&parent_id).cloned() {
         assert!(live.inner.lock().await.system_queue.is_empty());
     }
+
+    h.manager
+        .send_message(&parent_id, "manual-after-collab", Vec::new(), false)
+        .await?;
+    wait_turn_finished(&mut rx, &parent_id, None).await?;
+    assert!(
+        !h.manager
+            .send_system_message(&parent_id, "timer-reminder".into())
+            .await?
+    );
+    wait_turn_finished(&mut rx, &parent_id, None).await?;
+    let final_user_msgs: Vec<String> = h
+        .manager
+        .get_session_detail(&parent_id, None, Some(200))
+        .await?
+        .events
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::UserMessage { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(final_user_msgs.iter().any(|t| t == "manual-after-collab"));
+    assert!(final_user_msgs.iter().any(|t| t == "timer-reminder"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt() -> TestResult {
+    let h = setup().await?;
+    set_delegated(
+        &h.store,
+        BTreeMap::from([(ProviderKind::Mock, vec!["mock-a".into()])]),
+    )
+    .await?;
+    let (parent_id, c1) = create_parent_and_child(&h, "子1").await?;
+    let c2 = create_child(&h, &parent_id, "子2", "mock-a", PermissionMode::Auto).await?;
+    let c3 = create_child(&h, &parent_id, "子3", "mock-a", PermissionMode::Auto).await?;
+    let c4 = create_child(&h, &parent_id, "子4", "mock-a", PermissionMode::Auto).await?;
+    let mut rx = h.manager.subscribe();
+
+    // 主会话忙时 4 项各完成 2 轮（共 8 轮，刻意使用相同正文验证去重按 turn_id 而非字符串）。
+    h.manager
+        .send_message(&parent_id, "[BLOCK]", Vec::new(), false)
+        .await?;
+    wait_event(&mut rx, |e| {
+        e.session_id.as_deref() == Some(parent_id.as_str())
+            && matches!(e.event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+    let mut turn_ids = Vec::new();
+    for cid in [&c1, &c2, &c3, &c4] {
+        for _ in 0..2 {
+            let tid = Uuid::new_v4();
+            h.manager
+                .dispatch_collab_turn(&parent_id, cid, tid, "same-payload")
+                .await?;
+            wait_turn_finished(&mut rx, cid, Some(&tid.to_string())).await?;
+            turn_ids.push(tid.to_string());
+        }
+    }
+    assert_eq!(turn_ids.len(), 8);
+    assert_eq!(
+        h.manager
+            .mark_collab_turns_handled(&parent_id, &turn_ids)
+            .await?,
+        8
+    );
+
+    // 主会话恢复空闲：4 项 8 轮已全部处理，额外唤醒必须为 0 且不进 system_queue。
+    h.manager
+        .respond_approval(&parent_id, "ap-1", mesh_protocol::ApprovalDecision::Allow)
+        .await?;
+    wait_turn_finished(&mut rx, &parent_id, None).await?;
+    let sent_before = h.sent.lock().await.len();
+    assert!(
+        h.manager
+            .try_collab_continue(&parent_id, |_| "must-not-wake".into())
+            .await?
+            .is_empty()
+    );
+    assert_eq!(h.sent.lock().await.len(), sent_before);
+    if let Some(live) = h.manager.lives.lock().await.get(&parent_id).cloned() {
+        assert!(live.inner.lock().await.system_queue.is_empty());
+    }
+
+    // 新到 1 轮未处理终态：送交驱动的续跑输入严格有界，且不产生 UserMessage。
+    let t9 = Uuid::new_v4();
+    h.manager
+        .dispatch_collab_turn(&parent_id, &c1, t9, "same-payload")
+        .await?;
+    wait_turn_finished(&mut rx, &c1, Some(&t9.to_string())).await?;
+    let user_before = h
+        .manager
+        .get_session_detail(&parent_id, None, Some(200))
+        .await?
+        .events
+        .iter()
+        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
+        .count();
+    let consumed = h
+        .manager
+        .try_collab_continue(&parent_id, |_| "甲".repeat(20_000))
+        .await?;
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0].turn_id, t9.to_string());
+    wait_turn_finished(&mut rx, &parent_id, None).await?;
+
+    let delivered = h
+        .sent
+        .lock()
+        .await
+        .last()
+        .cloned()
+        .ok_or("缺少送交驱动的续跑文本")?;
+    assert!(delivered.chars().count() <= 16_001);
+    assert!(delivered.ends_with('…'));
+    let user_after = h
+        .manager
+        .get_session_detail(&parent_id, None, Some(200))
+        .await?
+        .events
+        .iter()
+        .filter(|e| matches!(e.event, Event::UserMessage { .. }))
+        .count();
+    assert_eq!(user_after, user_before);
     Ok(())
 }

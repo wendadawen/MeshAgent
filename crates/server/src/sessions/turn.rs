@@ -37,17 +37,36 @@ pub(super) async fn begin_turn(
     text: &str,
     images: Vec<ImageAttachment>,
 ) -> Result<(), SessionError> {
-    begin_turn_with_kind(engine, live, TurnKind::Chat, text, images, None).await?;
+    begin_turn_with_kind(engine, live, TurnKind::Chat, text, images, None, true).await?;
     Ok(())
 }
 
-/// 启动一轮 Hub 系统唤醒回合（不覆盖未命名会话标题）。
+/// 启动一轮 Hub 系统唤醒回合（独立定时器/后台任务完工沿用原行为，不覆盖未命名会话标题）。
 pub(super) async fn begin_system_turn(
     engine: &Engine,
     live: &LiveSession,
     text: &str,
 ) -> Result<(), SessionError> {
-    begin_turn_with_kind(engine, live, TurnKind::System, text, Vec::new(), None).await?;
+    begin_turn_with_kind(engine, live, TurnKind::System, text, Vec::new(), None, true).await?;
+    Ok(())
+}
+
+/// 启动一轮协作自动继续回合：仅将有界内部提示送交驱动，绝不落盘或广播 `Event::UserMessage`，保留主 Agent 实际回复。
+pub(super) async fn begin_collab_continue_turn(
+    engine: &Engine,
+    live: &LiveSession,
+    text: &str,
+) -> Result<(), SessionError> {
+    begin_turn_with_kind(
+        engine,
+        live,
+        TurnKind::System,
+        text,
+        Vec::new(),
+        None,
+        false,
+    )
+    .await?;
     Ok(())
 }
 
@@ -59,7 +78,7 @@ pub(super) async fn begin_collab_turn(
     text: &str,
     dispatch: CollabDispatch,
 ) -> Result<CollabTurn, SessionError> {
-    begin_turn_with_kind(engine, live, kind, text, Vec::new(), Some(dispatch))
+    begin_turn_with_kind(engine, live, kind, text, Vec::new(), Some(dispatch), true)
         .await?
         .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
 }
@@ -71,6 +90,7 @@ pub(super) async fn begin_turn_with_kind(
     text: &str,
     images: Vec<ImageAttachment>,
     collab: Option<CollabDispatch>,
+    record_user_message: bool,
 ) -> Result<Option<CollabTurn>, SessionError> {
     let (pending, session) = {
         let mut state = live.inner.lock().await;
@@ -98,16 +118,17 @@ pub(super) async fn begin_turn_with_kind(
         text: driver_text,
         images: images.clone(),
     };
-    let (driver, saved_collab) =
-        match reserve_turn(engine, live, kind, Some((text, images)), collab).await {
-            Ok(reserved) => reserved,
-            Err(err) => {
-                if let Some(ctx) = handoff {
-                    live.inner.lock().await.pending_handoff = Some(ctx);
-                }
-                return Err(err);
+    let user_payload = record_user_message.then_some((text, images));
+    let (driver, saved_collab) = match reserve_turn(engine, live, kind, user_payload, collab).await
+    {
+        Ok(reserved) => reserved,
+        Err(err) => {
+            if let Some(ctx) = handoff {
+                live.inner.lock().await.pending_handoff = Some(ctx);
             }
-        };
+            return Err(err);
+        }
+    };
     // 交接文本挂入 in_flight_handoff，仅在本轮 TurnFinished(ok=true) 时结清；失败或打断时自动回滚。
     if let Some(ctx) = handoff {
         live.inner.lock().await.in_flight_handoff = Some(ctx);

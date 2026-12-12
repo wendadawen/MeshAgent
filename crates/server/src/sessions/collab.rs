@@ -15,13 +15,14 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{FinishedTurn, is_busy};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{begin_collab_turn, begin_system_turn};
+use crate::sessions::turn::{begin_collab_continue_turn, begin_collab_turn};
 use crate::storage::StoreError;
 
 pub use read::CollabTurnOutput;
 
 const DELEGATED_MODELS_KEY: &str = "delegated_models";
 pub(super) const MAX_COLLAB_ERROR_CHARS: usize = 512;
+const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
 
 /// 待合并续跑的有效未处理终态协作轮次（供调用方生成单次系统续跑提示词）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,13 +454,13 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         let prompt = format_prompt(&pending);
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
+        let bounded_prompt = truncate_chars(&prompt, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
+        if bounded_prompt.is_empty() {
             return Ok(Vec::new());
         }
         live.touch().await;
         live.ensure_driver(&self.engine).await?;
-        begin_system_turn(&self.engine, &live, trimmed).await?;
+        begin_collab_continue_turn(&self.engine, &live, &bounded_prompt).await?;
         let now = now_ms();
         let turn_ids: Vec<String> = pending.iter().map(|p| p.turn.turn_id.clone()).collect();
         self.engine
