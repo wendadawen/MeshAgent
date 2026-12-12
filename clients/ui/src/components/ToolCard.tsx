@@ -127,15 +127,8 @@ export interface ToolGroupItem {
   duration: string | null;
 }
 
-/** 连续多条工具调用自动聚合卡片：已完成时一律默认折叠为一行摘要（含失败项不做自动展开），运行中仅显露最近两条。 */
-export function ToolGroup(props: {
-  items: ToolGroupItem[];
-  totalDuration: string | null;
-  live: boolean;
-}) {
-  const { items, live } = props;
-  const [expanded, setExpanded] = useState(false);
-
+/** 同一套计数用于进行中的工具组与完成后的整轮摘要。 */
+export function toolSummary(items: readonly { name: string; ok: boolean | null }[]) {
   const runningCount = items.filter((item) => item.ok === null).length;
   const failedCount = items.filter((item) => item.ok === false).length;
   const doneCount = items.length - runningCount;
@@ -147,6 +140,26 @@ export function ToolGroup(props: {
   }
   const breakdown = [...counts.entries()].map(([label, n]) => `${label} ×${n}`).join(" · ");
 
+  const title =
+    runningCount > 0
+      ? `执行中 · 已完成 ${doneCount}/${items.length} 项`
+      : failedCount > 0
+        ? `已执行 ${items.length} 项（${failedCount} 项失败）`
+        : `已执行 ${items.length} 项操作`;
+
+  return { runningCount, failedCount, title, breakdown };
+}
+
+/** 连续多条工具调用自动聚合卡片：已完成时一律默认折叠为一行摘要（含失败项不做自动展开），运行中仅显露最近两条。 */
+export function ToolGroup(props: {
+  items: ToolGroupItem[];
+  totalDuration: string | null;
+  live: boolean;
+}) {
+  const { items, live } = props;
+  const [expanded, setExpanded] = useState(false);
+
+  const { runningCount, failedCount, title, breakdown } = toolSummary(items);
   const preview = !expanded && (runningCount > 0 || live) ? items.slice(-2) : [];
   const visible = expanded ? items : preview;
 
@@ -158,13 +171,6 @@ export function ToolGroup(props: {
     ) : (
       <Icon name="check" size={14} className={styles.ok} />
     );
-
-  const title =
-    runningCount > 0
-      ? `执行中 · 已完成 ${doneCount}/${items.length} 项`
-      : failedCount > 0
-        ? `已执行 ${items.length} 项（${failedCount} 项失败）`
-        : `已执行 ${items.length} 项操作`;
 
   return (
     <div className={expanded ? `${styles.group} ${styles.open}` : styles.group}>

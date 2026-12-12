@@ -4,7 +4,6 @@ import { useEffect } from "react";
 import { registerBackHandler } from "../../state/back";
 import { useMesh } from "../../state/store";
 import { closeDialog } from "../../state/ui";
-import { NewSessionDialog } from "./NewSessionDialog";
 import { AddHubDialog, RosterDialog } from "./RosterDialogs";
 
 export function Dialogs() {
@@ -20,14 +19,6 @@ export function Dialogs() {
 
   if (!dialog) return null;
   switch (dialog.kind) {
-    case "new":
-      return (
-        <NewSessionDialog
-          dir={dialog.dir}
-          noDir={dialog.noDir}
-          initialDraft={dialog.initialDraft}
-        />
-      );
     case "roster":
       return <RosterDialog sessionId={dialog.sessionId} />;
     case "addHub":

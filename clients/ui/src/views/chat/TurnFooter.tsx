@@ -114,7 +114,9 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
           <Button
             size="xs"
             onClick={() =>
-              void (continueTurn ? send(resumeText, []) : send(retry.text, retry.images))
+              void (continueTurn
+                ? send(props.sessionId, resumeText, [])
+                : send(props.sessionId, retry.text, retry.images))
             }
           >
             <Icon name="refresh" size={12} />

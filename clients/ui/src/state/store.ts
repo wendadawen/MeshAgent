@@ -54,6 +54,7 @@ export interface MeshState {
   processes: SessionProcessInfo[];
   sessions: Session[];
   activeId: string | null;
+  newChat: { key: string; dir: string | null; noDir: boolean } | null;
   mode: "chat" | "settings";
   settingsPage: string | null;
   narrowView: NarrowView;
@@ -85,10 +86,7 @@ export interface MeshState {
   lastSeq: number;
 }
 
-export type Dialog =
-  | { kind: "new"; dir: string | null; noDir: boolean; initialDraft?: string }
-  | { kind: "roster"; sessionId: string }
-  | { kind: "addHub"; scan?: boolean };
+export type Dialog = { kind: "roster"; sessionId: string } | { kind: "addHub"; scan?: boolean };
 
 export const useMesh = create<MeshState>()(() => ({
   hubs: [],
@@ -109,6 +107,7 @@ export const useMesh = create<MeshState>()(() => ({
   processes: [],
   sessions: [],
   activeId: null,
+  newChat: null,
   mode: "chat",
   settingsPage: null,
   narrowView: "list",
@@ -162,6 +161,16 @@ export function dismissToast(id: number) {
 
 export function sortSessions(list: Session[]): Session[] {
   return [...list].sort((a, b) => b.updated_at - a.updated_at);
+}
+
+/** 断线补拉列表时，不能用最近会话覆盖用户正在编辑的首条消息。 */
+export function restoreSessionList(list: Session[]) {
+  const sessions = sortSessions(list);
+  useMesh.setState((s) => {
+    const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
+    if (keepActive || s.newChat) return { sessions };
+    return { sessions, activeId: sessions.find((x) => !x.archived)?.id ?? null };
+  });
 }
 
 function upsert(list: Session[], session: Session): Session[] {

@@ -14,6 +14,7 @@ const SHOW_JUMP = 400;
 const TOP_LOAD_THRESHOLD = 180;
 
 export interface TopLoadOptions {
+  loaded: boolean;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadEarlier: () => void;
@@ -55,6 +56,25 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   topLoadRef.current = topLoad;
   const [away, setAway] = useState(false);
   const [fresh, setFresh] = useState(false);
+
+  // 初次读到历史时只定位一次。后面的流、图片加载、回前台都不重新抢走阅读位置。
+  const opened = useRef(false);
+  useLayoutEffect(() => {
+    const box = scroll.current;
+    const area = flow.current;
+    if (opened.current || !topLoad?.loaded || !box || !area) return;
+    opened.current = true;
+    const target =
+      area.querySelector<HTMLElement>("[data-needs-input]") ??
+      area.querySelector<HTMLElement>("[data-reply-start]");
+    if (!target) return;
+    const offset = target.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    box.scrollTop = Math.max(0, box.scrollTop + offset);
+    const distance = box.scrollHeight - box.clientHeight - box.scrollTop;
+    stick.current = distance < NEAR_BOTTOM;
+    lastScrollTop.current = box.scrollTop;
+    setAway(distance > SHOW_JUMP);
+  }, [topLoad?.loaded]);
 
   const captureAnchor = () => {
     const el = scroll.current;

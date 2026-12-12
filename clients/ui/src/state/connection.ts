@@ -14,7 +14,7 @@ import { dispatchBack } from "./back";
 import { fail, reportError } from "./errors";
 import { announceAlerts } from "./notify";
 import { usePrefs } from "./prefs";
-import { ingest, loadingBuffers, sortSessions, toast, useMesh } from "./store";
+import { ingest, loadingBuffers, restoreSessionList, toast, useMesh } from "./store";
 import { initUpdater, onUpdateEvent } from "./updater";
 
 const BATCH_MS = 16;
@@ -248,6 +248,7 @@ function clearHubState() {
     processes: [],
     sessions: [],
     activeId: null,
+    newChat: null,
     queues: {},
     runStartedAt: {},
     timelines: {},
@@ -505,14 +506,7 @@ async function refreshHub() {
   const results = await Promise.allSettled([
     invoke({ type: "list_sessions", include_archived: true, query: null }).then((reply) => {
       if (!isHubEpoch(epoch) || reply.type !== "sessions") return;
-      const sessions = sortSessions(reply.sessions);
-      useMesh.setState((s) => {
-        const keepActive = s.activeId && sessions.some((x) => x.id === s.activeId);
-        return {
-          sessions,
-          activeId: keepActive ? s.activeId : (sessions.find((x) => !x.archived)?.id ?? null),
-        };
-      });
+      restoreSessionList(reply.sessions);
     }),
     invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
       if (isHubEpoch(epoch) && reply.type === "providers") {

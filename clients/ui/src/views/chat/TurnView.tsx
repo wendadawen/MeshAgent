@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
-import { ToolCard, ToolGroup } from "../../components/ToolCard";
+import { ToolCard, ToolGroup, toolSummary } from "../../components/ToolCard";
 import { answer, decide } from "../../state/actions";
 import { toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
@@ -52,17 +52,43 @@ function groupParts(parts: Part[]): RenderBlock[] {
   return blocks;
 }
 
+function pending(part: Part) {
+  return (
+    (part.kind === "question" && !part.cancelled && part.answer === null) ||
+    (part.kind === "approval" && !part.cancelled && part.decision === null)
+  );
+}
+
 export const TurnView = memo(function TurnView(props: {
   sessionId: string;
   turn: TurnEntry;
   isLast: boolean;
+  searching?: boolean;
 }) {
   const { turn } = props;
   const isChild = useMesh((s) =>
     Boolean(s.sessions.find((x) => x.id === props.sessionId)?.parent_id),
   );
   const live = turn.state === "live";
-  const blocks = groupParts(turn.parts);
+  const [expanded, setExpanded] = useState(false);
+  // 只折叠已有正式答复的成功轮次，保留失败现场，不能把待处理卡片藏进过程里。
+  const tail = turn.parts.at(-1);
+  const answered =
+    turn.state === "done" &&
+    tail?.kind === "text" &&
+    Boolean(assistantReplyText(tail.text, false).trim());
+  const foldable = answered && turn.parts.length > 1 && !turn.parts.some(pending);
+  const showSteps = !foldable || expanded || props.searching;
+  const tools = foldable ? turn.parts.filter((p) => p.kind === "tool") : [];
+  const summary = tools.length ? toolSummary(tools) : null;
+  // 已按整轮展开时直接还原每个工具，不再要求用户点第二层分组。
+  const blocks: RenderBlock[] = foldable
+    ? (showSteps ? turn.parts : turn.parts.slice(-1)).map((part) => ({
+        kind: "part",
+        part,
+        isTail: part === tail,
+      }))
+    : groupParts(turn.parts);
   return (
     <article className={styles.turn}>
       {turn.parts.length === 0 && live ? (
@@ -74,6 +100,23 @@ export const TurnView = memo(function TurnView(props: {
           </span>
           等待回复…
         </div>
+      ) : null}
+      {foldable && !props.searching ? (
+        <button
+          type="button"
+          className={styles.steps}
+          aria-expanded={expanded}
+          aria-label={[expanded ? "收起执行过程" : "查看执行过程", summary?.title]
+            .filter(Boolean)
+            .join(" · ")}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <Icon name={expanded ? "chevD" : "chevR"} size={14} />
+          <span>{expanded ? "收起执行过程" : (summary?.title ?? "查看执行过程")}</span>
+          {summary && !expanded ? (
+            <span className={styles.stepsMeta}>{summary.breakdown}</span>
+          ) : null}
+        </button>
       ) : null}
       {blocks.map((block) =>
         block.kind === "tool_group" ? (
@@ -95,13 +138,18 @@ export const TurnView = memo(function TurnView(props: {
             }))}
           />
         ) : (
-          <PartView
+          <div
             key={block.part.id}
-            sessionId={props.sessionId}
-            isChild={isChild}
-            part={block.part}
-            live={live && block.isTail}
-          />
+            data-needs-input={pending(block.part) || undefined}
+            data-reply-start={(props.isLast && answered && block.isTail) || undefined}
+          >
+            <PartView
+              sessionId={props.sessionId}
+              isChild={isChild}
+              part={block.part}
+              live={live && block.isTail}
+            />
+          </div>
         ),
       )}
       <TurnFooter sessionId={props.sessionId} turn={turn} isLast={props.isLast} />

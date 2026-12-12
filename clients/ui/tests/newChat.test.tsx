@@ -1,0 +1,109 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { makeSession, PROVIDERS } from "../src/bridge/mockData";
+import * as connection from "../src/state/connection";
+import { openNewChat, startChat } from "../src/state/actions";
+import { restoreSessionList, useMesh } from "../src/state/store";
+import { ChatView } from "../src/views/chat/ChatView";
+import { EMPTY_TIMELINE } from "../src/state/timeline";
+import type { Reply } from "../src/protocol";
+
+const previous = makeSession({
+  id: "old",
+  title: "另一个任务",
+  provider: "cursor",
+  model: "grok-4.7",
+});
+const created = { ...previous, id: "new", title: "" };
+const input = {
+  provider: previous.provider,
+  model: previous.model,
+  effort: null,
+  fast: false,
+  thinking: false,
+  permission: previous.permission,
+  dir: null,
+};
+const draft = { text: "这是第一条消息", images: [] };
+beforeEach(() => {
+  useMesh.setState({
+    hubId: "hub",
+    sessions: [previous],
+    providers: PROVIDERS,
+    activeId: previous.id,
+    newChat: null,
+    mode: "chat",
+    drafts: {},
+    timelines: { new: { ...EMPTY_TIMELINE, loaded: true } },
+    connection: {
+      state: "connected",
+      server: {
+        node_id: "hub",
+        name: "test",
+        version: "1",
+        platform: "macos",
+        data_dir: "/tmp",
+        log_path: "",
+      },
+      latestSeq: 0,
+      latencyMs: 0,
+      via: "lan",
+    },
+  });
+  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+it("空白聊天只在首次发送时创建；双击不会重复创建，重连列表不抢草稿", async () => {
+  openNewChat({ noDir: true });
+  const start = useMesh.getState().newChat!;
+  restoreSessionList([previous]);
+  expect(useMesh.getState().activeId).toBeNull();
+  render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: draft.text } });
+  expect(connection.invoke).not.toHaveBeenCalled();
+  vi.mocked(connection.invoke).mockResolvedValueOnce({ type: "session", ...created });
+  const send = screen.getByTitle("发送");
+  fireEvent.click(send);
+  fireEvent.click(send);
+  await waitFor(() => expect(connection.invoke).toHaveBeenCalledTimes(2));
+  expect(connection.invoke).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({ type: "create_session", cwd: null, idempotency_key: start.key }),
+  );
+  expect(connection.invoke).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({ type: "send_message", session_id: created.id, text: draft.text }),
+  );
+  expect(useMesh.getState().drafts[start.key]).toBeUndefined();
+  expect(useMesh.getState().activeId).toBe(created.id);
+});
+
+it("首发等待期间切换会话不串台；发送失败把原文留在新会话", async () => {
+  openNewChat({ noDir: true });
+  const key = useMesh.getState().newChat!.key;
+  let resolve: (value: Reply) => void = () => undefined;
+  vi.mocked(connection.invoke)
+    .mockImplementationOnce(
+      () =>
+        new Promise<Reply>((r) => {
+          resolve = r;
+        }),
+    )
+    .mockRejectedValueOnce(new Error("离线"));
+  const pending = startChat(key, input, draft);
+  useMesh.setState({ activeId: previous.id, newChat: null });
+  resolve({ type: "session", ...created });
+  expect(await pending).toBe(false);
+  expect(connection.invoke).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({ session_id: created.id, text: draft.text }),
+  );
+  expect(useMesh.getState().activeId).toBe(previous.id);
+  expect(useMesh.getState().drafts[previous.id]).toBeUndefined();
+  expect(useMesh.getState().drafts[created.id]).toEqual(draft);
+});

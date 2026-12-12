@@ -83,3 +83,32 @@ it("从会话信息手动压缩上下文，运行中或归档后禁用", async (
   view.rerender(<SessionInfo session={{ ...session, archived: true }} />);
   expect(button.hasAttribute("disabled")).toBe(true);
 });
+
+it("忙时输入不挤掉停止按钮；停止针对原会话，保留文字，不夹带发送或打断下一条", async () => {
+  const running = { ...session, status: "running" as const };
+  useMesh.setState({ sessions: [running], activeId: running.id });
+  render(<Composer session={running} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "还在写，先别发" } });
+  const stop = screen.getByRole("button", { name: "停止当前执行" });
+  expect(screen.getByRole("button", { name: "加入排队" })).toBeTruthy();
+  useMesh.setState({ activeId: "s2" });
+  fireEvent.click(stop);
+  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith({
+    type: "interrupt_session",
+    session_id: session.id,
+  });
+  expect(useMesh.getState().drafts[session.id]?.text).toBe("还在写，先别发");
+});
+
+it("忙时空白回车不会提升队列里的消息或中断执行", () => {
+  const running = { ...session, status: "running" as const };
+  useMesh.setState({
+    sessions: [running],
+    queues: { s1: [{ id: "q", text: "稍后执行", images: [], queued_at: 0 }] },
+  });
+  render(<Composer session={running} />);
+  fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+  expect(connection.invoke).not.toHaveBeenCalled();
+  expect(screen.queryByTitle("立即发送")).toBeNull();
+});

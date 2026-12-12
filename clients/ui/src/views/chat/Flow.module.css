@@ -179,6 +179,7 @@
   }
 }
 
+.steps,
 .thinkHead {
   display: inline-flex;
   align-items: center;
@@ -398,4 +399,23 @@
   border-radius: var(--radius-lg);
   background: var(--color-accent-soft);
   box-shadow: 0 0 0 1.5px var(--color-accent-ring);
+}
+
+.steps {
+  max-width: 100%;
+  white-space: nowrap;
+  min-height: var(--touch-target);
+  color: var(--color-text-2);
+}
+@media (hover: hover) and (pointer: fine) {
+  .steps:hover {
+    color: var(--color-accent);
+  }
+}
+
+.stepsMeta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }

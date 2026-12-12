@@ -146,19 +146,15 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
 /** 流式回复时按帧平滑追赶目标文本；非实时文本直接完整显示。 */
 export function useSmoothText(target: string, live: boolean): string {
   const [shown, setShown] = useState(() => (live ? 0 : target.length));
-  const tracked = useRef(live);
   useEffect(() => {
-    if (live) tracked.current = true;
-  }, [live]);
-  useEffect(() => {
-    if (!tracked.current || shown >= target.length) return;
+    if (!live || shown >= target.length) return;
     const id = window.requestAnimationFrame(() => {
       const backlog = target.length - shown;
-      setShown(Math.min(target.length, shown + Math.max(2, Math.ceil(backlog / (live ? 10 : 4)))));
+      setShown(Math.min(target.length, shown + Math.max(2, Math.ceil(backlog / 10))));
     });
     return () => window.cancelAnimationFrame(id);
   }, [target, shown, live]);
-  return tracked.current && shown < target.length ? target.slice(0, shown) : target;
+  return live && shown < target.length ? target.slice(0, shown) : target;
 }
 
 /** 按下拖动条后跟随指针计算新尺寸（兼容鼠标与触控，卸载或窗口失焦时自动清理监听）。 */

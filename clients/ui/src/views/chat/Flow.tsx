@@ -65,7 +65,12 @@ export function Flow(props: {
             className={isActiveMatch ? styles.searchActive : isMatch ? styles.searchHit : undefined}
           >
             {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
-            <EntryView sessionId={session.id} entry={entry} isLast={i === last} />
+            <EntryView
+              sessionId={session.id}
+              entry={entry}
+              isLast={i === last}
+              searching={isMatch}
+            />
           </div>
         );
       })}
@@ -77,6 +82,7 @@ const EntryView = memo(function EntryView(props: {
   sessionId: string;
   entry: Entry;
   isLast: boolean;
+  searching: boolean;
 }) {
   const { entry } = props;
   switch (entry.kind) {
@@ -114,7 +120,14 @@ const EntryView = memo(function EntryView(props: {
         </div>
       );
     case "turn":
-      return <TurnView sessionId={props.sessionId} turn={entry} isLast={props.isLast} />;
+      return (
+        <TurnView
+          sessionId={props.sessionId}
+          turn={entry}
+          isLast={props.isLast}
+          searching={props.searching}
+        />
+      );
     case "note":
       return <NoteRow sessionId={props.sessionId} text={entry.text} switched={entry.switched} />;
     case "error":

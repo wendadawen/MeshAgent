@@ -33,6 +33,7 @@
   --panel-w: 420px;
   --input-min: 0px;
   --top-h: 48px;
+  --touch-target: 44px;
   --read-w: 780px;
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);

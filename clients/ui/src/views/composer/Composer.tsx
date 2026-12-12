@@ -18,18 +18,34 @@ import { modelLabel, VENDOR_NAME } from "../../state/format";
 import { usePrefs } from "../../state/prefs";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
-import type { ImageAttachment, QueuedMessage, Session } from "../../state/types";
+import type {
+  Draft,
+  ImageAttachment,
+  PermissionMode,
+  QueuedMessage,
+  Session,
+} from "../../state/types";
 import { clearComposerInsert, draftOf, setDraft } from "../../state/ui";
 import { clamp, useDismiss, useDragSize } from "../hooks";
 import { Attachments, QueueBar, readImage, resolveImageMime } from "./ComposerParts";
-import { ModelMenu } from "./ModelMenu";
+import { type AgentSelection, ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
 
 const MAX_IMAGES = 6;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
-export function Composer(props: { session: Session }) {
-  const { session } = props;
+type FirstMessage = {
+  choice: AgentSelection & { id: string; permission: PermissionMode };
+  ready: boolean;
+  onChoose: (choice: AgentSelection) => void;
+  onPermission: (permission: PermissionMode) => void;
+  onSend: (draft: Draft) => Promise<boolean>;
+};
+
+export function Composer(
+  props: { session: Session; start?: never } | { start: FirstMessage; session?: never },
+) {
+  const session = props.session ?? props.start.choice;
   const sid = session.id;
   const draft = useMesh((s) => s.drafts[sid]) ?? draftOf(sid);
   const focusTick = useMesh((s) => s.focusTick);
@@ -41,7 +57,8 @@ export function Composer(props: { session: Session }) {
   const sendKey = usePrefs((s) => s.sendKey);
   const setPrefs = usePrefs((s) => s.set);
   const hasKeyboard = capabilities().hasHardwareKeyboard;
-  const archived = session.archived;
+  const archived = props.session?.archived ?? false;
+  const ready = props.start?.ready ?? true;
   const [focused, setFocused] = useState(false);
   const [dropping, setDropping] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -53,7 +70,7 @@ export function Composer(props: { session: Session }) {
   const closeModel = useCallback(() => setModelOpen(false), []);
   useDismiss(modelRef, modelOpen, closeModel);
 
-  const busy = isBusy(session);
+  const busy = isBusy(props.session);
   const model = models.find((m) => m.id === session.model);
   const imagesOk = model?.supports_image ?? true;
   const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
@@ -73,17 +90,17 @@ export function Composer(props: { session: Session }) {
 
   const submit = async () => {
     if (archived || sendingRef.current) return;
-    if (busy && !hasInput) {
-      void interrupt();
-      return;
-    }
-    if (!hasInput || !connected) return;
+    if (!hasInput || !connected || !ready || (!imagesOk && draft.images.length)) return;
     const rawText = draft.text;
     const images = draft.images;
     sendingRef.current = true;
     setSending(true);
     try {
-      const ok = await send(rawText, images);
+      if (props.start) {
+        await props.start.onSend(draft);
+        return;
+      }
+      const ok = await send(sid, rawText, images);
       if (ok) {
         const latest = draftOf(sid);
         if (latest.text === rawText && latest.images === images) {
@@ -102,9 +119,7 @@ export function Composer(props: { session: Session }) {
     const mod = e.metaKey || e.ctrlKey;
     if (!(sendKey === "mod" ? mod : !e.shiftKey && !mod)) return;
     e.preventDefault();
-    const head = queue[0];
     if (hasInput) void submit();
-    else if (head) void sendQueuedNow(head);
   };
 
   const addImages = async (files: File[]) => {
@@ -162,7 +177,7 @@ export function Composer(props: { session: Session }) {
   });
 
   const recallQueued = async (item: QueuedMessage) => {
-    const ok = await cancelQueued(item.id);
+    const ok = await cancelQueued(sid, item.id);
     if (!ok) return;
     const latest = draftOf(sid);
     const mergedText =
@@ -174,7 +189,6 @@ export function Composer(props: { session: Session }) {
     input.current?.focus({ preventScroll: true });
   };
 
-  const stopMode = busy && !hasInput;
   const boxClass = [styles.box, focused ? styles.focus : "", dropping ? styles.drop : ""]
     .filter(Boolean)
     .join(" ");
@@ -182,7 +196,7 @@ export function Composer(props: { session: Session }) {
     <>
       <QueueBar
         queue={queue}
-        onSendNow={(q) => void sendQueuedNow(q)}
+        onSendNow={busy || !connected ? undefined : (q) => void sendQueuedNow(sid, q)}
         onRemove={(item) => void recallQueued(item)}
       />
       <div
@@ -271,7 +285,14 @@ export function Composer(props: { session: Session }) {
               </span>
               <Icon name="chevD" size={12} />
             </button>
-            {modelOpen && !archived ? <ModelMenu session={session} busy={busy} /> : null}
+            {modelOpen && !archived ? (
+              <ModelMenu
+                session={session}
+                busy={busy}
+                onChoose={props.start?.onChoose}
+                onClose={closeModel}
+              />
+            ) : null}
           </div>
           <button
             type="button"
@@ -293,7 +314,11 @@ export function Composer(props: { session: Session }) {
                   : "需审批（仅管理员可切换全自动）"
                 : "全自动"
             }
-            onClick={() => void setPermission(session.permission === "ask" ? "auto" : "ask")}
+            onClick={() => {
+              const next = session.permission === "ask" ? "auto" : "ask";
+              if (props.start) props.start.onPermission(next);
+              else void setPermission(sid, next);
+            }}
           >
             <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />
             <span className={styles.permLabel}>
@@ -301,17 +326,37 @@ export function Composer(props: { session: Session }) {
             </span>
           </button>
           <span className={styles.spacer} />
+          {busy && !archived ? (
+            <button
+              type="button"
+              className={`${styles.send} ${styles.stop}`}
+              disabled={!connected}
+              aria-label="停止当前执行"
+              title="停止当前执行"
+              onClick={() => void interrupt(sid)}
+            >
+              <Icon name="stop" size={14} />
+            </button>
+          ) : null}
           <button
             type="button"
-            className={stopMode ? `${styles.send} ${styles.stop}` : styles.send}
-            disabled={archived || !connected || sending || (!stopMode && !hasInput)}
-            title={stopMode ? "打断" : busy ? "加入排队" : "发送"}
+            className={styles.send}
+            disabled={
+              archived ||
+              !connected ||
+              sending ||
+              !hasInput ||
+              !ready ||
+              (!imagesOk && draft.images.length > 0)
+            }
+            title={busy ? "加入排队" : "发送"}
+            aria-label={busy ? "加入排队" : "发送"}
             onClick={() => {
               void submit();
               if (hasKeyboard) input.current?.focus({ preventScroll: true });
             }}
           >
-            <Icon name={stopMode ? "stop" : "up"} size={stopMode ? 14 : 16} />
+            <Icon name={busy ? "queue" : "up"} size={16} />
           </button>
         </div>
       </div>

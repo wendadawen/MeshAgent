@@ -3,11 +3,10 @@
 import { useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
-import { archive, pin, selectSession } from "../../state/actions";
+import { archive, openNewChat, pin, selectSession } from "../../state/actions";
 import { baseName, titleOf, VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { openDialog } from "../../state/ui";
 import { useConfirmAction } from "../hooks";
 import { SessionRow } from "./SessionRow";
 import styles from "./Sidebar.module.css";
@@ -199,7 +198,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
                   size="row"
                   className={styles.groupAct}
                   title="新建会话"
-                  onClick={() => openDialog({ kind: "new", dir: g.dir, noDir: g.dir === null })}
+                  onClick={() => openNewChat({ dir: g.dir, noDir: g.dir === null })}
                 >
                   <Icon name="plus" size={15} />
                 </IconButton>

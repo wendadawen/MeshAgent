@@ -50,8 +50,7 @@ afterEach(() => {
 describe("Agent 切换和断流续接", () => {
   it("先编辑目标模型配置，确认时才发出一次切换", async () => {
     render(<ModelMenu session={session} busy={false} />);
-    fireEvent.click(screen.getByRole("button", { name: "切换 Agent" }));
-    fireEvent.click(screen.getByRole("button", { name: "Claude Code" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
     expect(actions.switchSessionAgent).not.toHaveBeenCalled();
     expect(screen.getByRole("radio", { name: "1M" }).getAttribute("aria-checked")).toBe("true");
     fireEvent.click(screen.getByRole("radio", { name: "200K" }));
@@ -99,7 +98,12 @@ describe("Agent 切换和断流续接", () => {
     expect(screen.getByText("Agent 的 API 连接中断")).toBeTruthy();
     expect(screen.getByText("连接详情").closest("details")?.open).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "继续上轮" }));
-    expect(actions.send).toHaveBeenCalledWith(expect.stringContaining("先核对已经执行的操作"), []);
-    expect(actions.send).not.toHaveBeenCalledWith("发版原始命令", []);
+    expect(actions.send).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining("先核对已经执行的操作"),
+      [],
+    );
+    expect(actions.send).toHaveBeenCalledTimes(1);
+    expect(actions.send).not.toHaveBeenCalledWith(session.id, "发版原始命令", []);
   });
 });

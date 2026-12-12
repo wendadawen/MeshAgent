@@ -30,8 +30,8 @@ export function contextText(session: Session): string {
 }
 
 export function contextPercent(session: Session): number | null {
-  return session.context_limit > 0
-    ? ((session.context_used ?? 0) / session.context_limit) * 100
+  return session.context_limit > 0 && session.context_used !== null
+    ? (session.context_used / session.context_limit) * 100
     : null;
 }
 
@@ -157,6 +157,7 @@ export function TopBar(props: {
           type="button"
           className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
           title="会话信息"
+          aria-label={`会话信息，上下文 ${contextText(session)}`}
           onClick={() => {
             setQuotaOpen(false);
             setInfoOpen((v) => !v);
@@ -167,7 +168,7 @@ export function TopBar(props: {
               <ProgressBar percent={pct} variant="thin" warnAt={70} />
             </span>
           )}
-          {contextText(session)}
+          {props.narrow && pct !== null ? `${Math.round(pct)}%` : contextText(session)}
         </button>
         {infoOpen ? (
           <Popover placement="below-end" className={styles.info}>

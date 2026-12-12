@@ -1,9 +1,8 @@
 // Canvas SDK 的宿主动作统一沿既有工作区链接与会话操作走。
-import { selectSession } from "./actions";
+import { openNewChat, selectSession } from "./actions";
 import { errorLine, toError } from "./errors";
 import { handleMarkdownLink } from "./linkRouter";
 import { toast, useMesh } from "./store";
-import { openDialog } from "./ui";
 import { readWorkspaceFile } from "./workspace";
 
 export async function loadCanvasData(sessionId: string, path: string): Promise<string> {
@@ -55,8 +54,7 @@ export function handleCanvasAction(
   }
   if (action.type === "newComposerChat") {
     const session = useMesh.getState().sessions.find((item) => item.id === sessionId);
-    openDialog({
-      kind: "new",
+    openNewChat({
       dir: session?.cwd || null,
       noDir: !session?.cwd,
       initialDraft: [

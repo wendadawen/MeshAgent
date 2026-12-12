@@ -17,7 +17,7 @@ import { pairHub, startConnection } from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
-import { NewSessionDialog } from "../src/views/dialogs/NewSessionDialog";
+import { NewChat } from "../src/views/chat/NewChat";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
@@ -230,7 +230,7 @@ afterEach(() => {
 });
 
 describe("核心页面与状态机运行时防回归", () => {
-  it("点进 Agent 详情页和新建会话弹窗不触发 Zustand 无限重渲染白屏", () => {
+  it("点进 Agent 详情页和新建空白对话不触发 Zustand 无限重渲染白屏", () => {
     const { bridge } = makeFakeBridge();
     const stop = startConnection(bridge);
     try {
@@ -239,7 +239,7 @@ describe("核心页面与状态机运行时防回归", () => {
       expect(screen.getByText("Claude 4")).toBeTruthy();
       unmount();
 
-      render(<NewSessionDialog dir={null} noDir={false} />);
+      render(<NewChat draftKey="local" narrow collapsed={false} onExpand={()=>{}} dir={null} noDir />);
       expect(screen.getByText("新建会话")).toBeTruthy();
       expect(screen.getByText("Claude 4")).toBeTruthy();
     } finally {

@@ -534,7 +534,7 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(recallBtn).not.toBeNull();
     if (recallBtn) fireEvent.click(recallBtn);
     await waitFor(() => {
-      expect(cancelSpy).toHaveBeenCalledWith("q1");
+      expect(cancelSpy).toHaveBeenCalledWith(idleAlive.id, "q1");
       expect(useMesh.getState().drafts[idleAlive.id]?.text).toBe("待修改的排队消息\n原有草稿");
       expect(useMesh.getState().drafts[idleAlive.id]?.images).toHaveLength(1);
     });

@@ -7,7 +7,7 @@ import styles from "./Composer.module.css";
 
 export function QueueBar(props: {
   queue: QueuedMessage[];
-  onSendNow: (item: QueuedMessage) => void;
+  onSendNow?: (item: QueuedMessage) => void;
   onRemove: (item: QueuedMessage) => void;
 }) {
   if (props.queue.length === 0) return null;
@@ -19,9 +19,11 @@ export function QueueBar(props: {
           <span className={styles.qText} title={item.text}>
             {item.text || item.images[0]?.name}
           </span>
-          <IconButton size="row" title="立即发送" onClick={() => props.onSendNow(item)}>
-            <Icon name="inter" size={14} />
-          </IconButton>
+          {props.onSendNow ? (
+            <IconButton size="row" title="立即发送" onClick={() => props.onSendNow?.(item)}>
+              <Icon name="inter" size={14} />
+            </IconButton>
+          ) : null}
           <IconButton size="row" title="撤回并编辑" onClick={() => props.onRemove(item)}>
             <Icon name="x" size={13} />
           </IconButton>

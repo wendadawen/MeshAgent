@@ -236,6 +236,24 @@
 }
 
 @media (max-width: 959px) {
+  .top {
+    padding-inline: var(--radius-sm);
+    gap: 0;
+  }
+  .top > button,
+  .ctx {
+    min-inline-size: var(--touch-target);
+    min-block-size: var(--touch-target);
+    justify-content: center;
+  }
+  .ctx {
+    background: transparent;
+    padding-inline: var(--radius-sm);
+    font-size: var(--fs-sm);
+  }
+  .title {
+    font-size: var(--fs-lg);
+  }
   .path,
   .ctxBar,
   .quotaLabel {

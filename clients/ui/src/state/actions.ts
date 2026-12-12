@@ -20,7 +20,7 @@ import {
   reconcilePending,
   seedSessionStats,
 } from "./timeline";
-import type { QueuedMessage } from "./types";
+import type { Draft, QueuedMessage } from "./types";
 
 const MAX_CACHED_TIMELINES = 24;
 
@@ -63,12 +63,6 @@ async function mutate(command: Command) {
   }
 }
 
-function requireActive(): string {
-  const id = useMesh.getState().activeId;
-  if (!id) throw fail("not_found", "未选择会话");
-  return id;
-}
-
 function isBusy(sessionId: string): boolean {
   return isStatusBusy(useMesh.getState().sessions.find((s) => s.id === sessionId)?.status);
 }
@@ -79,16 +73,16 @@ const markingRead = new Set<string>();
 export async function markSessionRead(sessionId: string) {
   const s = useMesh.getState();
   const target = s.sessions.find((x) => x.id === sessionId);
-  if (!target?.unread || markingRead.has(sessionId)) return;
-  markingRead.add(sessionId);
+  if (!target?.unread || s.connection.state !== "connected" || document.hidden) return;
   const epoch = currentHubEpoch();
+  const key = `${epoch}:${sessionId}`;
+  if (markingRead.has(key)) return;
+  markingRead.add(key);
   useMesh.setState((cur) => ({
     sessions: cur.sessions.map((x) => (x.id === sessionId ? { ...x, unread: false } : x)),
   }));
   try {
-    if (useMesh.getState().connection.state === "connected") {
-      await invoke({ type: "mark_session_read", session_id: sessionId });
-    }
+    await invoke({ type: "mark_session_read", session_id: sessionId });
   } catch {
     // 断线或只读端静默忽略，重连后会以 Hub 最新状态为准
     if (isHubEpoch(epoch)) {
@@ -97,12 +91,12 @@ export async function markSessionRead(sessionId: string) {
       }));
     }
   } finally {
-    markingRead.delete(sessionId);
+    markingRead.delete(key);
   }
 }
 
 export function selectSession(sessionId: string) {
-  useMesh.setState({ activeId: sessionId, mode: "chat", narrowView: "chat" });
+  useMesh.setState({ activeId: sessionId, newChat: null, mode: "chat", narrowView: "chat" });
   void markSessionRead(sessionId);
   void ensureLoaded(sessionId);
 }
@@ -219,10 +213,60 @@ export interface NewSession {
   contextTier?: string | null;
   dir: string | null;
   permission: PermissionMode;
-  roster?: SessionRoster;
 }
 
-export async function createSession(input: NewSession): Promise<boolean> {
+/** 尚未发送的对话只是一份本地草稿，不占用 Hub 会话、进程或历史记录。 */
+export function openNewChat(
+  options: { dir?: string | null; noDir?: boolean; initialDraft?: string } = {},
+) {
+  const state = useMesh.getState();
+  const active = state.sessions.find((s) => s.id === state.activeId);
+  const parent = active?.parent_id ? state.sessions.find((s) => s.id === active.parent_id) : active;
+  const prefs = usePrefs.getState();
+  const last = resolveLastChoice(
+    state.hubId ? prefs.lastByHub[state.hubId] : undefined,
+    prefs.last,
+  );
+  const candidate =
+    options.dir ??
+    last.dir ??
+    parent?.cwd ??
+    state.sessions.find((s) => !s.archived && !s.parent_id && s.cwd)?.cwd ??
+    null;
+  const noDir = options.noDir ?? !candidate;
+  const dir = noDir ? null : candidate;
+  // 同一入口返回列表再进入，继续编辑这份本地草稿。
+  if (
+    state.newChat &&
+    options.dir === undefined &&
+    options.noDir === undefined &&
+    !options.initialDraft
+  ) {
+    useMesh.setState({ mode: "chat", narrowView: "chat", activeId: null });
+    return;
+  }
+  const key = makeIdempotencyKey();
+  useMesh.setState({
+    activeId: null,
+    newChat: { key, dir, noDir },
+    mode: "chat",
+    narrowView: "chat",
+    dialog: null,
+    ...(options.initialDraft
+      ? { drafts: { ...state.drafts, [key]: { text: options.initialDraft, images: [] } } }
+      : {}),
+  });
+}
+
+/** 先固定新会话归属，再发送首条消息，等待期间切换会话不会改变投递目标。 */
+export async function startChat(key: string, input: NewSession, draft: Draft): Promise<boolean> {
+  const state = useMesh.getState();
+  if (
+    state.newChat?.key !== key ||
+    state.connection.state !== "connected" ||
+    (!draft.text.trim() && !draft.images.length)
+  )
+    return false;
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   try {
@@ -237,25 +281,49 @@ export async function createSession(input: NewSession): Promise<boolean> {
       cwd: input.dir,
       title: null,
       permission: input.permission,
-      ...(input.roster && input.roster.rows.length > 0 ? { roster: input.roster } : {}),
-      idempotency_key: makeIdempotencyKey(),
+      idempotency_key: key,
     });
     if (reply.type !== "session") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return false;
     const { type: _t, ...session } = reply;
-    useMesh.setState((s) => ({
-      sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
-    }));
+    useMesh.setState((s) => {
+      const drafts = { ...s.drafts };
+      const latest = drafts[key];
+      if (latest && latest !== draft) drafts[session.id] = latest;
+      delete drafts[key];
+      return {
+        sessions: sortSessions([session, ...s.sessions.filter((x) => x.id !== session.id)]),
+        drafts,
+        ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
+      };
+    });
     const prefs = usePrefs.getState();
     const prev = resolveLastChoice(
       targetHubId ? prefs.lastByHub[targetHubId] : undefined,
       prefs.last,
     );
     prefs.setLastForHub(targetHubId, { ...input, dir: input.dir ?? prev.dir });
-    selectSession(session.id);
-    return true;
+    const ok = await send(session.id, draft.text, draft.images);
+    if (!ok && isHubEpoch(epoch)) {
+      // 创建成功后发送失败时，在真实会话里恢复草稿，重试不再创建空会话。
+      useMesh.setState((s) => {
+        const next = s.drafts[session.id];
+        return {
+          drafts: {
+            ...s.drafts,
+            [session.id]: next
+              ? {
+                  text: [draft.text, next.text].filter(Boolean).join("\n"),
+                  images: [...draft.images, ...next.images],
+                }
+              : draft,
+          },
+        };
+      });
+    }
+    return ok;
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
     return false;
   }
 }
@@ -316,6 +384,7 @@ export async function switchSessionAgent(input: SwitchAgentInput): Promise<boole
 }
 
 export async function send(
+  sessionId: string,
   text: string,
   images: ImageAttachment[],
   steer = false,
@@ -323,7 +392,6 @@ export async function send(
   const body = text.trim();
   if (!body && images.length === 0) return false;
   try {
-    const sessionId = requireActive();
     await mutate({
       type: "send_message",
       session_id: sessionId,
@@ -340,16 +408,15 @@ export async function send(
 }
 
 /** 立即发送一条排队消息：原子从队列移除并作为插话/立即发送，避免双 RPC 断线丢消息。 */
-export function sendQueuedNow(item: QueuedMessage) {
+export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
   return run(async () => {
-    const sessionId = requireActive();
     await mutate({ type: "promote_queued_message", session_id: sessionId, queue_id: item.id });
   });
 }
 
-export async function cancelQueued(queueId: string): Promise<boolean> {
+export async function cancelQueued(sessionId: string, queueId: string): Promise<boolean> {
   try {
-    await mutate({ type: "cancel_queued_message", session_id: requireActive(), queue_id: queueId });
+    await mutate({ type: "cancel_queued_message", session_id: sessionId, queue_id: queueId });
     return true;
   } catch (err) {
     reportError(err);
@@ -357,8 +424,8 @@ export async function cancelQueued(queueId: string): Promise<boolean> {
   }
 }
 
-export function interrupt() {
-  return run(() => mutate({ type: "interrupt_session", session_id: requireActive() }));
+export function interrupt(sessionId: string) {
+  return run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
 }
 
 export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
@@ -379,6 +446,7 @@ export function answer(sessionId: string, questionId: string, text: string) {
 }
 
 export function setModel(
+  sessionId: string,
   model: string,
   effort: string | null,
   fast: boolean,
@@ -387,7 +455,6 @@ export function setModel(
 ) {
   return run(async () => {
     const epoch = currentHubEpoch();
-    const sessionId = requireActive();
     const provider = useMesh.getState().sessions.find((x) => x.id === sessionId)?.provider;
     await mutate({
       type: "set_session_model",
@@ -418,10 +485,8 @@ export function setModel(
   });
 }
 
-export function setPermission(permission: PermissionMode) {
-  return run(() =>
-    mutate({ type: "set_session_permission", session_id: requireActive(), permission }),
-  );
+export function setPermission(sessionId: string, permission: PermissionMode) {
+  return run(() => mutate({ type: "set_session_permission", session_id: sessionId, permission }));
 }
 
 export function rename(sessionId: string, title: string) {

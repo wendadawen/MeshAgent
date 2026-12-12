@@ -3,21 +3,23 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { ensureLoaded, loadEarlier } from "../../state/actions";
+import { ensureLoaded, loadEarlier, markSessionRead, openNewChat } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { openDialog, setNarrowView } from "../../state/ui";
+import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { ChatSearchBar, findMatchingEntryKeys } from "./ChatSearchBar";
 import { Flow } from "./Flow";
+import { NewChat } from "./NewChat";
 import { TopBar } from "./TopBar";
 import { useChatScroll } from "./useChatScroll";
 import styles from "./ChatView.module.css";
 
 export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const session = useActiveSession();
+  const start = useMesh((s) => s.newChat);
   const connected = useMesh((s) => s.connection.state === "connected");
   const sessionId = session?.id ?? null;
   const loaded = useMesh((s) => (sessionId ? Boolean(s.timelines[sessionId]?.loaded) : false));
@@ -27,6 +29,16 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     if (sessionId && connected && !loaded) void ensureLoaded(sessionId);
   }, [sessionId, connected, loaded]);
 
+  if (start)
+    return (
+      <NewChat
+        key={start.key}
+        draftKey={start.key}
+        dir={start.dir}
+        noDir={start.noDir}
+        {...props}
+      />
+    );
   if (!session) {
     return (
       <section className={styles.chat}>
@@ -49,10 +61,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
               ? "返回列表选择会话，或新建一个会话开始"
               : "选择左侧的会话，或新建一个会话开始"}
           </p>
-          <Button
-            variant="primary"
-            onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}
-          >
+          <Button variant="primary" onClick={() => openNewChat()}>
             <Icon name="compose" size={15} />
             新建会话
           </Button>
@@ -163,6 +172,13 @@ function ChatScroll(props: {
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
 }) {
+  const loaded = useMesh((s) => s.timelines[props.session.id]?.loaded === true);
+  const read = () => {
+    const s = useMesh.getState();
+    if (s.mode === "chat" && s.activeId === props.session.id && !s.dialog && !s.lightbox) {
+      void markSessionRead(props.session.id);
+    }
+  };
   const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
   const lastSeq = useMesh((s) => s.timelines[props.session.id]?.lastSeq ?? 0);
   const hasMore = useMesh((s) => s.timelines[props.session.id]?.hasMore ?? false);
@@ -171,6 +187,7 @@ function ChatScroll(props: {
     void loadEarlier(props.session.id);
   }, [props.session.id]);
   const { scroll, flow, dock, away, fresh, onScroll, jump } = useChatScroll(firstSeq, lastSeq, {
+    loaded,
     hasMore,
     loadingMore,
     onLoadEarlier,
@@ -185,7 +202,15 @@ function ChatScroll(props: {
   }, [props.activeMatchKey, flow]);
 
   return (
-    <div className={styles.scroll} ref={scroll} onScroll={onScroll}>
+    <div
+      className={styles.scroll}
+      ref={scroll}
+      onScroll={onScroll}
+      onPointerDownCapture={read}
+      onWheelCapture={read}
+      onKeyDownCapture={read}
+      onInputCapture={read}
+    >
       <div className={styles.column}>
         <div className={styles.flow} ref={flow}>
           <Flow

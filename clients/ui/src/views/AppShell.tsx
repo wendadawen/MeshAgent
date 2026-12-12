@@ -3,13 +3,13 @@
 import { useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Lightbox, Toasts } from "../components/overlays";
-import { markSessionRead } from "../state/actions";
+import { openNewChat } from "../state/actions";
 import { registerBackHandler } from "../state/back";
 import { capabilities } from "../state/connection";
 import { downloadFile } from "../state/downloads";
 import { SIZE, usePrefs } from "../state/prefs";
 import { dismissToast, useMesh } from "../state/store";
-import { closeDialog, openDialog, openLightbox, setNarrowView } from "../state/ui";
+import { closeDialog, openLightbox, setNarrowView } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
@@ -25,11 +25,6 @@ export function AppShell() {
   const [collapsed, setCollapsed] = useState(false);
   const panelRef = useRef<HTMLElement | null>(null);
   const hubId = useMesh((s) => s.hubId);
-  const activeId = useMesh((s) => s.activeId);
-  const activeUnread = useMesh((s) =>
-    s.activeId ? (s.sessions.find((x) => x.id === s.activeId)?.unread ?? false) : false,
-  );
-  const connected = useMesh((s) => s.connection.state === "connected");
   const mode = useMesh((s) => s.mode);
   const view = useMesh((s) => s.narrowView);
   const dialog = useMesh((s) => s.dialog);
@@ -38,18 +33,6 @@ export function AppShell() {
   const lightbox = useMesh((s) => s.lightbox);
   const setPrefs = usePrefs((s) => s.set);
   const sideCollapsed = !narrow && collapsed;
-
-  useEffect(() => {
-    const syncRead = () => {
-      if (!connected || !activeId || !activeUnread) return;
-      if (mode !== "chat" || (narrow && view !== "chat")) return;
-      if (typeof document !== "undefined" && document.hidden) return;
-      void markSessionRead(activeId);
-    };
-    syncRead();
-    document.addEventListener("visibilitychange", syncRead);
-    return () => document.removeEventListener("visibilitychange", syncRead);
-  }, [connected, activeId, activeUnread, mode, narrow, view]);
 
   useEffect(() => {
     return registerBackHandler(() => {
@@ -92,7 +75,7 @@ export function AppShell() {
         !document.querySelector("[data-fullscreen-overlay]")
       ) {
         e.preventDefault();
-        openDialog({ kind: "new", dir: null, noDir: false });
+        openNewChat();
       } else if (key === "b" && !narrow) {
         e.preventDefault();
         setCollapsed((v) => !v);

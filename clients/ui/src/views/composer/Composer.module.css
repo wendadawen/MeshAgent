@@ -258,6 +258,7 @@
 }
 
 .stop {
+  margin-inline-end: var(--radius-sm);
   background: var(--color-text);
   color: var(--color-bg);
 }
@@ -386,6 +387,20 @@
 }
 
 @media (max-width: 959px) {
+  .send,
+  .ctl > button {
+    min-inline-size: var(--touch-target);
+    min-block-size: var(--touch-target);
+  }
+  .modelAnchor {
+    flex: 1;
+  }
+  .chip {
+    min-block-size: var(--touch-target);
+  }
+  .spacer {
+    flex: none;
+  }
   .grip,
   .permLabel {
     display: none;
@@ -394,5 +409,32 @@
   .grow::after,
   .grow > textarea {
     min-height: calc(var(--lh-input) + 17px);
+    font-size: var(--fs-lg);
+  }
+}
+.agents {
+  display: flex;
+  overflow-x: auto;
+  padding-inline: var(--radius-sm);
+  gap: var(--radius-sm);
+  border-bottom: 1px solid var(--color-line);
+}
+.agents button {
+  flex: none;
+  min-height: var(--touch-target);
+  font-weight: 500;
+  padding-inline: var(--radius-sm);
+  color: var(--color-text-2);
+  font-size: var(--fs-ui);
+  white-space: nowrap;
+}
+.agents [aria-selected="true"] {
+  color: var(--color-accent);
+  box-shadow: inset 0 -2px var(--color-accent);
+}
+@media (max-width: 959px) {
+  .mrow,
+  .mopt {
+    min-height: var(--touch-target);
   }
 }

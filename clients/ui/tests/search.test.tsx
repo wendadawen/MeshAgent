@@ -15,7 +15,8 @@ import { findMatchingEntryKeys } from "../src/views/chat/ChatSearchBar";
 import { QuotaPopover } from "../src/views/chat/QuotaPopover";
 import { resolveImageMime } from "../src/views/composer/ComposerParts";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
-import { NewSessionDialog } from "../src/views/dialogs/NewSessionDialog";
+import { openNewChat } from "../src/state/actions";
+import { NewChat } from "../src/views/chat/NewChat";
 import * as hub from "../src/state/hubActions";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { HubServicePage } from "../src/views/settings/HubPages";
@@ -138,8 +139,9 @@ describe("搜索与筛选能力", () => {
 
   it("历史目录失效只退回浏览；不能选中受保护目录，也不能在跳转时沿用旧选择", async () => {
     const listing = vi.spyOn(hub, "listDirs").mockRejectedValueOnce(new Error("目录已删除"));
-    const view = render(<NewSessionDialog dir="/gone" noDir={false} />);
-    const create = view.getByRole("button", { name: "创建" }) as HTMLButtonElement;
+    const view = render(<NewChat draftKey="local" narrow collapsed={false} onExpand={()=>{}} dir="/gone" noDir={false} />);
+    fireEvent.change(view.getByPlaceholderText(/发消息给/), {target:{value:"检查目录"}});
+    const create = view.getByRole("button", { name: "发送" }) as HTMLButtonElement;
     await view.findByText("Documents");
     expect(listing).toHaveBeenCalledWith(null);
     expect(create.disabled).toBe(true);
@@ -149,7 +151,7 @@ describe("搜索与筛选能力", () => {
     expect(create.disabled).toBe(true);
     await view.findByText("此目录只能浏览，请选择其他目录");
     expect(create.disabled).toBe(true);
-    fireEvent.click(view.getByRole("radio", { name: "不选" }));
+    fireEvent.click(view.getByRole("button", { name: "无项目" }));
     expect(create.disabled).toBe(false);
   });
 
@@ -159,10 +161,13 @@ describe("搜索与筛选能力", () => {
     const parent = { ...current, parent_id: null, archived: false, cwd: "/Users/me/Documents" };
     useMesh.setState({ sessions: [child, parent], activeId: child.id });
     const listing = vi.spyOn(hub, "listDirs");
-    const view = render(<NewSessionDialog dir={null} noDir={false} />);
+    openNewChat();
+    const start = useMesh.getState().newChat!;
+    const view=render(<NewChat draftKey={start.key} dir={start.dir} noDir={start.noDir} narrow collapsed={false} onExpand={()=>{}}/>);
+    fireEvent.change(view.getByPlaceholderText(/发消息给/), {target:{value:"检查目录"}});
     await waitFor(() => expect(listing).toHaveBeenCalledWith(parent.cwd));
     expect(listing).not.toHaveBeenCalledWith(child.cwd);
-    await waitFor(() => expect((view.getByText("创建") as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((view.getByRole("button", {name:"发送"}) as HTMLButtonElement).disabled).toBe(false));
   });
 
   it("ChatSearchBar 的匹配函数支持消息、回复与工具内容多关键词匹配", () => {

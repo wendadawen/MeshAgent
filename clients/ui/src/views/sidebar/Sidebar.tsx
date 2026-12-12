@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
-import { archive, pin, selectSession } from "../../state/actions";
+import { archive, openNewChat, pin, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
@@ -55,7 +55,7 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
           type="button"
           className={styles.newBtn}
           disabled={!online}
-          onClick={() => openDialog({ kind: "new", dir: null, noDir: false })}
+          onClick={() => openNewChat()}
         >
           <Icon name="compose" size={15} />
           新建会话

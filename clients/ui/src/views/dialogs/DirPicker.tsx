@@ -218,7 +218,7 @@ export function DirPicker(props: {
               {listing?.selection_error
                 ? "此目录只能浏览，请选择其他目录"
                 : listing || error
-                  ? "请选择项目目录，或切换为「不选」"
+                  ? "请选择项目目录，或选择「无项目」"
                   : "读取中…"}
             </span>
           )}
