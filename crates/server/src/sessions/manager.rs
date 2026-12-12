@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -16,8 +16,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::handoff::{self, SwitchAgentParams};
-use crate::sessions::history;
-use crate::sessions::live::{self, LiveSession, is_busy, provider_err};
+use crate::sessions::live::{self, LiveSession, is_busy};
 use crate::sessions::records::CreateParams;
 use crate::sessions::telemetry;
 use crate::sessions::turn::{begin_turn, enqueue};
@@ -47,6 +46,8 @@ pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
     idle_minutes: Arc<AtomicU32>,
+    pause_claims: Mutex<HashMap<String, controls::PauseClaim>>,
+    pause_seq: AtomicU64,
 }
 
 impl SessionManager {
@@ -74,6 +75,8 @@ impl SessionManager {
             engine,
             lives,
             idle_minutes,
+            pause_claims: Mutex::new(HashMap::new()),
+            pause_seq: AtomicU64::new(0),
         }
     }
 
@@ -292,7 +295,7 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let (busy, deferred_resolved) = {
+        let (busy, is_top_level, deferred_resolved) = {
             let mut state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
@@ -305,6 +308,7 @@ impl SessionManager {
                 ));
             }
             let busy = is_busy(state.session.status);
+            let is_top_level = state.session.parent_id.is_none();
             let mut resolved_ids = Vec::new();
             if !busy && has_deferred {
                 state.pending_questions.retain(|q| {
@@ -316,7 +320,7 @@ impl SessionManager {
                     }
                 });
             }
-            (busy, resolved_ids)
+            (busy, is_top_level, resolved_ids)
         };
         if !deferred_resolved.is_empty() {
             for qid in deferred_resolved {
@@ -335,12 +339,18 @@ impl SessionManager {
         if busy {
             if steer && crate::sessions::turn::try_steer(&self.engine, &live, text, &images).await?
             {
+                self.clear_auto_continue_paused(session_id, is_top_level)
+                    .await?;
                 return Ok((false, None));
             }
             let queue_id = enqueue(&self.engine, &live, text.to_owned(), images).await?;
+            self.clear_auto_continue_paused(session_id, is_top_level)
+                .await?;
             return Ok((true, Some(queue_id)));
         }
         live.ensure_driver(&self.engine).await?;
+        self.clear_auto_continue_paused(session_id, is_top_level)
+            .await?;
         begin_turn(&self.engine, &live, text, images).await?;
         Ok((false, None))
     }
@@ -354,7 +364,7 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        {
+        let is_top_level = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
@@ -365,9 +375,12 @@ impl SessionManager {
             if is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
-        }
+            state.session.parent_id.is_none()
+        };
         // 空闲态先拉起驱动，成功后再出队发送，确保拉起失败时不丢排队消息。
         live.ensure_driver(&self.engine).await?;
+        self.clear_auto_continue_paused(session_id, is_top_level)
+            .await?;
         let (removed, sid, queue) = {
             let mut state = live.inner.lock().await;
             let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
@@ -417,32 +430,6 @@ impl SessionManager {
             Event::QueueUpdated { queue },
         )
         .await?;
-        Ok(())
-    }
-
-    pub async fn interrupt_session(&self, session_id: &str) -> Result<(), SessionError> {
-        let live = self.live_for(session_id).await?;
-        live.touch().await;
-        let _action = live.action.lock().await;
-        let (driver, turn_id) = {
-            let mut state = live.inner.lock().await;
-            if !is_busy(state.session.status) {
-                return Err(SessionError::Idle);
-            }
-            let Some(driver) = state.driver.clone() else {
-                return Err(SessionError::Provider("没有活跃的驱动会话".into()));
-            };
-            state.hold_queue = true;
-            (driver, state.turn_id.clone())
-        };
-        history::cancel_for_turn_locked(&self.engine, &live, turn_id.as_deref()).await;
-        if let Err(err) = driver.interrupt().await {
-            let mut state = live.inner.lock().await;
-            if state.turn_id == turn_id {
-                state.hold_queue = false;
-            }
-            return Err(provider_err(err));
-        }
         Ok(())
     }
 
@@ -570,6 +557,8 @@ fn is_page_boundary(event: &Event) -> bool {
         Event::UserMessage { .. } | Event::SessionCleared | Event::AgentSwitched { .. }
     )
 }
+
+mod controls;
 
 #[cfg(test)]
 mod tests;
