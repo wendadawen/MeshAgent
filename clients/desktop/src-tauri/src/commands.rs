@@ -15,11 +15,13 @@ use tauri_plugin_notification::NotificationExt;
 use url::Url;
 
 use crate::local_hub::{LocalHub, LocalHubStatus};
+use crate::notify::{EXTRA_TARGET_KEY, NotificationRelay, NotifyTarget};
 
 pub struct DesktopState {
     pub pool: Arc<HubPool>,
     pub hubs: Arc<FileHubStore>,
     pub local_hub: LocalHub,
+    pub notify: Arc<NotificationRelay>,
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
@@ -154,12 +156,22 @@ pub async fn mesh_local_hub_status(
     Ok(state.local_hub.status().await)
 }
 
-/// 以 MeshAgent 自己的身份弹系统通知（文字由界面编写）。失败只记日志，不打扰用户。
+/// 以 MeshAgent 自己的身份弹系统通知（文字由界面编写；可选携带纯定位 ID 目标，无目标或非法时降级为普通通知）。
 #[tauri::command]
-pub fn mesh_notify(app: AppHandle, title: String, body: String) {
-    if let Err(err) = app.notification().builder().title(title).body(body).show() {
+pub fn mesh_notify(app: AppHandle, title: String, body: String, target: Option<NotifyTarget>) {
+    let mut builder = app.notification().builder().title(title).body(body);
+    if let Some(value) = target.and_then(NotifyTarget::into_extra_value) {
+        builder = builder.extra(EXTRA_TARGET_KEY, value);
+    }
+    if let Err(err) = builder.show() {
         tracing::warn!("系统通知发送失败: {err}");
     }
+}
+
+/// 显式取走启动或主窗口重建期间暂存的单条通知点击定位目标，并标记前端就绪。
+#[tauri::command]
+pub fn mesh_take_pending_notification(state: State<'_, DesktopState>) -> Option<NotifyTarget> {
+    state.notify.take_pending()
 }
 
 /// 桌面端 WebView 常驻不冻结，由界面层按本地偏好直接调用 `mesh_notify`，此处保持统一契约为空操作。
