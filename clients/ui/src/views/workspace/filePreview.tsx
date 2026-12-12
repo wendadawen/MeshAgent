@@ -56,7 +56,6 @@ export function FilePreviewPane(props: {
   canStepBack?: boolean;
   onBack: () => void;
   onRefresh: () => void;
-  onQuote: (ref: string) => void;
 }) {
   const { file, sessionId, highlightLine: targetLine, highlightEndLine } = props;
   const ext = fileExt(file.path);
@@ -87,10 +86,30 @@ export function FilePreviewPane(props: {
   const hitLineRef = useRef<HTMLDivElement | null>(null);
   const searchHitRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
   const prevPathRef = useRef(file.path);
+  const scopeRef = useRef({ hubId, sessionId, path: file.path });
+  if (
+    scopeRef.current.hubId !== hubId ||
+    scopeRef.current.sessionId !== sessionId ||
+    scopeRef.current.path !== file.path
+  ) {
+    scopeRef.current = { hubId, sessionId, path: file.path };
+  }
   const imageCacheRef = useRef<Map<string, string | null>>(new Map());
   const closeMore = useCallback(() => setMoreOpen(false), []);
   useDismiss(moreRef, moreOpen, closeMore);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    imageCacheRef.current.clear();
+  }, [hubId, sessionId]);
 
   const onBackRef = useRef(props.onBack);
   onBackRef.current = props.onBack;
@@ -223,22 +242,31 @@ export function FilePreviewPane(props: {
         ? stripped
         : resolveRelativeWorkspacePath(src, file.path);
       if (!targetPath) return null;
+      const cacheKey = `${hubId ?? ""}\0${sessionId}\0${targetPath}`;
       const cache = imageCacheRef.current;
-      if (cache.has(targetPath)) return cache.get(targetPath) ?? null;
+      if (cache.has(cacheKey)) return cache.get(cacheKey) ?? null;
+      const epoch = currentHubEpoch();
+      const scope = scopeRef.current;
+      const alive = () =>
+        mountedRef.current &&
+        isHubEpoch(epoch) &&
+        scopeRef.current === scope &&
+        useMesh.getState().hubId === scope.hubId;
       try {
         const res = await readWorkspaceFile(sessionId, targetPath);
+        if (!alive()) return null;
         const url =
           res.mime_type && res.data_base64 && res.mime_type.startsWith("image/")
             ? `data:${res.mime_type};base64,${res.data_base64}`
             : null;
-        cache.set(targetPath, url);
+        cache.set(cacheKey, url);
         return url;
       } catch {
-        cache.set(targetPath, null);
+        if (alive()) cache.set(cacheKey, null);
         return null;
       }
     },
-    [sessionId, file.path],
+    [hubId, sessionId, file.path],
   );
 
   const handleDownload = () => {
@@ -246,11 +274,19 @@ export function FilePreviewPane(props: {
   };
   const updateSharing = () => {
     const epoch = currentHubEpoch();
+    const scope = scopeRef.current;
+    const alive = () =>
+      mountedRef.current &&
+      isHubEpoch(epoch) &&
+      scopeRef.current === scope &&
+      useMesh.getState().hubId === scope.hubId;
     void setWorkspaceFileShared(sessionId, file.path, !file.shared_with_write)
       .then(() => {
-        if (isHubEpoch(epoch) && prevPathRef.current === file.path) props.onRefresh();
+        if (alive()) props.onRefresh();
       })
-      .catch(reportError);
+      .catch((err) => {
+        if (alive()) reportError(err);
+      });
   };
 
   const endLine = targetLine ? Math.max(targetLine, highlightEndLine ?? targetLine) : 0;
@@ -326,9 +362,6 @@ export function FilePreviewPane(props: {
             <Icon name="maximize" size={13} />
           </IconButton>
         )}
-        <Button size="xs" onClick={() => props.onQuote(file.path)}>
-          引用
-        </Button>
         <EditorOpenMenu sessionId={sessionId} path={file.path} />
         <div className={styles.moreAnchor} ref={moreRef}>
           <IconButton title="更多操作" active={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
@@ -499,14 +532,7 @@ export function FilePreviewPane(props: {
                 }}
                 className={lineCls}
               >
-                <button
-                  type="button"
-                  className={styles.lineNo}
-                  title={`${file.path}:L${no}`}
-                  onClick={() => props.onQuote(`${file.path}:L${no}`)}
-                >
-                  {no}
-                </button>
+                <span className={styles.lineNo}>{no}</span>
                 <span className={styles.lineText}>{rendered}</span>
               </div>
             );

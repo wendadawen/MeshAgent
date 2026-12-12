@@ -399,9 +399,4 @@
   .matchRow:hover {
     background: var(--color-hover);
   }
-
-  .lineNo:hover {
-    color: var(--color-accent);
-    background: var(--color-accent-soft);
-  }
 }

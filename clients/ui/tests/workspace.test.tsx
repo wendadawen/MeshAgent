@@ -38,23 +38,31 @@ describe("工作区套件、提问卡片与服务日志", () => {
     bridge = null;
   });
 
-  it("FilesTab 默认渲染 Markdown 预览，切源码后点击行号可插入引用", async () => {
+  it("FilesTab 默认渲染 Markdown 预览，切源码后仅展示只读行号且不插入引用", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText, getByTitle } = render(<FilesTab session={session} />);
+    const { container, findByText, getByTitle, queryByRole, queryByText, queryByTitle } = render(
+      <FilesTab session={session} />,
+    );
     fireEvent.click(await findByText("README.md"));
     await findByText("多端同步的 AI Agent 协作桌面与移动工作台。");
-    // 顶部工具栏保持精简：全屏后仅保留唯一退出按钮，刷新/下载/复制归入「更多操作」
+    // 顶部工具栏保持精简：无引用入口，全屏后仅保留唯一退出按钮，刷新/下载/复制归入「更多操作」
+    expect(queryByRole("button", { name: "引用" })).toBeNull();
+    expect(queryByText("引用")).toBeNull();
     fireEvent.click(getByTitle("全屏阅读"));
     expect(getByTitle("退出全屏")).toBeTruthy();
     fireEvent.click(getByTitle("退出全屏"));
     fireEvent.click(getByTitle("更多操作"));
+    await findByText("下载原文件");
     await findByText("复制全文");
     fireEvent.click(await findByText("源码"));
-    const line1 = await waitFor(() => getByTitle("README.md:L1"));
-    fireEvent.click(line1);
-    const ins = useMesh.getState().composerInsert;
-    expect(ins?.sessionId).toBe(session.id);
-    expect(ins?.text).toContain("README.md:L1");
+    await findByText("# MeshAgent");
+    expect(queryByTitle("README.md:L1")).toBeNull();
+    expect(queryByRole("button", { name: "1" })).toBeNull();
+    const line1 = container.querySelector('[class*="lineNo"]');
+    expect(line1?.tagName).toBe("SPAN");
+    expect(line1?.textContent).toBe("1");
+    fireEvent.click(line1!);
+    expect(useMesh.getState().composerInsert).toBeNull();
   });
 
   it("GitTab 支持查看未提交改动 Diff 以及单次提交详情", async () => {

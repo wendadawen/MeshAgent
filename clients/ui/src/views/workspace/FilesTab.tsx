@@ -1,16 +1,18 @@
-// 工作区「文件」标签页：Symbols 文件类型图标目录树、搜索、多格式渲染预览与点击行号引用。
+// 工作区「文件」标签页：Symbols 文件类型图标目录树、搜索与多格式只读预览，按 Hub 与会话隔离。
 
 import { DefaultFolderOpenedIcon, FileIcon, FolderIcon } from "@react-symbols/icons/utils";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
+import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { toast, useMesh } from "../../state/store";
+import { useMesh } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
-import { clearFileOpenRequest, insertToComposer } from "../../state/ui";
+import { clearFileOpenRequest } from "../../state/ui";
 import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../../state/workspace";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FilePreviewPane } from "./filePreview";
+import { formatBytes } from "./filePreviewHelpers";
 import styles from "./FilesTab.module.css";
 
 interface PreviewEntry {
@@ -19,14 +21,16 @@ interface PreviewEntry {
   endLine?: number;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+/** 外壳按 Hub 与会话设 key，切换时由 React 卸载重挂，天然丢弃跨作用域预览与在途请求。 */
+export function FilesTab(props: { session: Session }) {
+  const hubId = useMesh((s) => s.hubId);
+  return (
+    <FilesPane key={`${hubId ?? ""}\0${props.session.id}`} session={props.session} hubId={hubId} />
+  );
 }
 
-export function FilesTab(props: { session: Session }) {
-  const { session } = props;
+function FilesPane(props: { session: Session; hubId: string | null }) {
+  const { session, hubId } = props;
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
@@ -38,40 +42,49 @@ export function FilesTab(props: { session: Session }) {
   const [history, setHistory] = useState<PreviewEntry[]>([]);
   const [loadingFile, setLoadingFile] = useState(false);
   const mountedRef = useRef(true);
+  const dirReqRef = useRef<Map<string, number>>(new Map());
   const fileReqRef = useRef(0);
   const searchReqRef = useRef(0);
   const fileOpenRequest = useMesh((s) => s.fileOpenRequest);
+
+  const isAlive = useCallback(
+    (epoch: number) =>
+      mountedRef.current && isHubEpoch(epoch) && useMesh.getState().hubId === hubId,
+    [hubId],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      dirReqRef.current.clear();
+      fileReqRef.current += 1;
+      searchReqRef.current += 1;
     };
   }, []);
 
   const loadDir = useCallback(
     async (rel: string) => {
+      const epoch = currentHubEpoch();
+      const seq = (dirReqRef.current.get(rel) ?? 0) + 1;
+      dirReqRef.current.set(rel, seq);
       setLoadingDir((prev) => ({ ...prev, [rel]: true }));
       try {
         const res = await listWorkspaceFiles(session.id, rel || null);
-        if (!mountedRef.current) return;
+        if (!isAlive(epoch) || dirReqRef.current.get(rel) !== seq) return;
         setTree((prev) => ({ ...prev, [rel]: res.entries }));
       } catch (err) {
-        if (mountedRef.current) reportError(err);
+        if (isAlive(epoch) && dirReqRef.current.get(rel) === seq) reportError(err);
       } finally {
-        if (mountedRef.current) setLoadingDir((prev) => ({ ...prev, [rel]: false }));
+        if (isAlive(epoch) && dirReqRef.current.get(rel) === seq) {
+          setLoadingDir((prev) => ({ ...prev, [rel]: false }));
+        }
       }
     },
-    [session.id],
+    [session.id, isAlive],
   );
 
   useEffect(() => {
-    setTree({});
-    setExpanded({});
-    setPreview(null);
-    setHistory([]);
-    setMatches(null);
-    setQuery("");
     void loadDir("");
   }, [loadDir]);
 
@@ -83,22 +96,27 @@ export function FilesTab(props: { session: Session }) {
       setSearching(false);
       return;
     }
+    const epoch = currentHubEpoch();
     const seq = (searchReqRef.current += 1);
     const timer = window.setTimeout(() => {
+      if (!isAlive(epoch) || searchReqRef.current !== seq) return;
       setSearching(true);
       void searchWorkspaceFiles(session.id, q, contentMode)
         .then((res) => {
-          if (mountedRef.current && searchReqRef.current === seq) setMatches(res);
+          if (isAlive(epoch) && searchReqRef.current === seq) setMatches(res);
         })
         .catch((err) => {
-          if (mountedRef.current && searchReqRef.current === seq) reportError(err);
+          if (isAlive(epoch) && searchReqRef.current === seq) reportError(err);
         })
         .finally(() => {
-          if (mountedRef.current && searchReqRef.current === seq) setSearching(false);
+          if (isAlive(epoch) && searchReqRef.current === seq) setSearching(false);
         });
     }, 220);
-    return () => window.clearTimeout(timer);
-  }, [query, contentMode, session.id]);
+    return () => {
+      window.clearTimeout(timer);
+      searchReqRef.current += 1;
+    };
+  }, [query, contentMode, session.id, isAlive]);
 
   const toggleDir = (entry: FileEntry) => {
     const next = !expanded[entry.path];
@@ -116,11 +134,12 @@ export function FilesTab(props: { session: Session }) {
       rel: string,
       opts?: { line?: number; endLine?: number; pushHistory?: boolean; keepHistory?: boolean },
     ) => {
+      const epoch = currentHubEpoch();
       const seq = (fileReqRef.current += 1);
       setLoadingFile(true);
       try {
         const file = await readWorkspaceFile(session.id, rel);
-        if (mountedRef.current && fileReqRef.current === seq) {
+        if (isAlive(epoch) && fileReqRef.current === seq) {
           const prev = previewRef.current;
           if (opts?.pushHistory && prev && prev.file.path !== file.path) {
             setHistory((stack) => [...stack.slice(-19), prev]);
@@ -130,12 +149,12 @@ export function FilesTab(props: { session: Session }) {
           setPreview({ file, line: opts?.line, endLine: opts?.endLine });
         }
       } catch (err) {
-        if (mountedRef.current && fileReqRef.current === seq) reportError(err);
+        if (isAlive(epoch) && fileReqRef.current === seq) reportError(err);
       } finally {
-        if (mountedRef.current && fileReqRef.current === seq) setLoadingFile(false);
+        if (isAlive(epoch) && fileReqRef.current === seq) setLoadingFile(false);
       }
     },
-    [session.id],
+    [session.id, isAlive],
   );
 
   useEffect(() => {
@@ -149,6 +168,8 @@ export function FilesTab(props: { session: Session }) {
   }, [fileOpenRequest, session.id, openFile]);
 
   const handlePreviewBack = () => {
+    fileReqRef.current += 1;
+    setLoadingFile(false);
     const stack = historyRef.current;
     if (stack.length === 0) {
       setPreview(null);
@@ -157,11 +178,6 @@ export function FilesTab(props: { session: Session }) {
     const prev = stack[stack.length - 1] ?? null;
     setHistory(stack.slice(0, -1));
     setPreview(prev);
-  };
-
-  const quotePath = (ref: string) => {
-    insertToComposer(session.id, ref);
-    toast(`已插入引用 ${ref}`);
   };
 
   const renderNodes = (rel: string, depth: number) => {
@@ -229,7 +245,6 @@ export function FilesTab(props: { session: Session }) {
             keepHistory: true,
           })
         }
-        onQuote={quotePath}
       />
     );
   }

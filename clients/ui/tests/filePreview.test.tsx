@@ -1,0 +1,325 @@
+// 文件预览只读行为与跨 Hub、跨会话切换隔离回归测试。
+
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMockBridge } from "../src/bridge/mock";
+import { startConnection } from "../src/state/connection";
+import * as downloads from "../src/state/downloads";
+import { useMesh } from "../src/state/store";
+import type { FileContent, FileEntry, FileSearchMatch, Session } from "../src/state/types";
+import * as workspace from "../src/state/workspace";
+import { FilesTab } from "../src/views/workspace/FilesTab";
+import { FilePreviewPane } from "../src/views/workspace/filePreview";
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeFile(path: string, content: string, extra?: Partial<FileContent>): FileContent {
+  return {
+    path,
+    content,
+    size: content.length,
+    total_lines: content.split("\n").length,
+    truncated: false,
+    binary: false,
+    mime_type: null,
+    data_base64: null,
+    ...extra,
+  };
+}
+
+function makeEntry(path: string, isDir = false, size = 42): FileEntry {
+  return {
+    name: path.split("/").pop() ?? path,
+    path,
+    is_dir: isDir,
+    size: isDir ? 0 : size,
+  };
+}
+
+function makeSession(base: Session, id: string, title: string): Session {
+  return { ...base, id, title, parent_id: null, archived: false };
+}
+
+describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () => {
+  let stopBoot: (() => void) | null = null;
+  let baseSession: Session;
+
+  beforeEach(async () => {
+    useMesh.setState({ panels: {}, mode: "chat", toasts: [], composerInsert: null });
+    stopBoot = startConnection(createMockBridge());
+    await waitFor(() => {
+      expect(useMesh.getState().connection.state).toBe("connected");
+      expect(useMesh.getState().sessions.length).toBeGreaterThan(0);
+    });
+    baseSession = useMesh.getState().sessions[0]!;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+    stopBoot?.();
+    stopBoot = null;
+  });
+
+  it("保留内容搜索定位、行号高亮、下载与敏感文件拒绝提示，且不提供插入引用", async () => {
+    const dlSpy = vi.spyOn(downloads, "downloadWorkspaceFile").mockResolvedValue(undefined);
+    const searchSpy = vi
+      .spyOn(workspace, "searchWorkspaceFiles")
+      .mockResolvedValue([{ path: "crates/server/src/lib.rs", line: 4, preview: "MeshAgent Hub ready" }]);
+    const view = render(<FilesTab session={baseSession} />);
+    await view.findByText("README.md");
+
+    fireEvent.click(view.getByText("文件名"));
+    fireEvent.change(view.getByPlaceholderText("搜索文件内容…"), {
+      target: { value: "MeshAgent Hub ready" },
+    });
+    await waitFor(() =>
+      expect(searchSpy).toHaveBeenCalledWith(baseSession.id, "MeshAgent Hub ready", true),
+    );
+    fireEvent.click(await view.findByText("crates/server/src/lib.rs:L4"));
+    await view.findByText(/MeshAgent Hub ready/);
+
+    const hitRow = view.container.querySelector('[class*="codeLineHit"]');
+    expect(hitRow?.textContent).toContain("4");
+    expect(hitRow?.textContent).toContain("MeshAgent Hub ready");
+    expect(view.queryByRole("button", { name: "引用" })).toBeNull();
+    expect(view.queryByRole("button", { name: "4" })).toBeNull();
+
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(await view.findByText("下载原文件"));
+    expect(dlSpy).toHaveBeenCalledWith(baseSession.id, "crates/server/src/lib.rs", "lib.rs");
+
+    // 敏感文件保护由服务端拒绝时，界面仅提示错误且停留在文件树不泄露内容
+    fireEvent.click(view.getByTitle("返回文件树"));
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+      path: "",
+      entries: [makeEntry(".env")],
+    });
+    vi.spyOn(workspace, "readWorkspaceFile").mockRejectedValue({
+      code: "file_access_denied",
+      detail: "受保护的敏感凭据路径",
+    });
+    fireEvent.change(view.getByPlaceholderText("搜索文件内容…"), { target: { value: "" } });
+    fireEvent.click(view.getByTitle("刷新目录"));
+    fireEvent.click(await view.findByText(".env"));
+    await waitFor(() =>
+      expect(
+        useMesh
+          .getState()
+          .toasts.some((t) => t.text === "文件预览受限" && t.detail === "受保护的敏感凭据路径"),
+      ).toBe(true),
+    );
+    expect(view.queryByTitle("返回文件树")).toBeNull();
+    expect(useMesh.getState().composerInsert).toBeNull();
+  });
+
+  it("换会话时清空旧预览，延迟返回的旧目录、搜索与文件内容不得串入新会话", async () => {
+    const sessA = makeSession(baseSession, "sess-a", "会话 A");
+    const sessB = makeSession(baseSession, "sess-b", "会话 B");
+    useMesh.setState({ sessions: [sessA, sessB] });
+
+    const dirASub = deferred<{ path: string; entries: FileEntry[] }>();
+    const fileA = deferred<FileContent>();
+    const searchA = deferred<FileSearchMatch[]>();
+
+    vi.spyOn(workspace, "listWorkspaceFiles").mockImplementation((sid, rel) => {
+      if (sid === sessA.id && !rel) {
+        return Promise.resolve({
+          path: "",
+          entries: [makeEntry("secret-a.md"), makeEntry("sub-a", true)],
+        });
+      }
+      if (sid === sessA.id && rel === "sub-a") return dirASub.promise;
+      return Promise.resolve({ path: "", entries: [makeEntry("only-b.md")] });
+    });
+    vi.spyOn(workspace, "readWorkspaceFile").mockImplementation((sid) => {
+      if (sid === sessA.id) return fileA.promise;
+      return Promise.resolve(makeFile("only-b.md", "B 的正文"));
+    });
+    vi.spyOn(workspace, "searchWorkspaceFiles").mockImplementation((sid) => {
+      if (sid === sessA.id) return searchA.promise;
+      return Promise.resolve([]);
+    });
+
+    const view = render(<FilesTab session={sessA} />);
+    await view.findByText("secret-a.md");
+    fireEvent.click(view.getByText("sub-a"));
+    fireEvent.click(view.getByText("secret-a.md"));
+    fireEvent.change(view.getByPlaceholderText("搜索文件名…"), { target: { value: "secret" } });
+    await waitFor(() => expect(workspace.searchWorkspaceFiles).toHaveBeenCalledWith(sessA.id, "secret", false));
+
+    // 切到会话 B：立即可见 B 的目录，不会继承 A 的搜索词或加载态
+    view.rerender(<FilesTab session={sessB} />);
+    await view.findByText("only-b.md");
+    expect(view.queryByText("secret-a.md")).toBeNull();
+
+    // 延迟到达 A 的文件、子目录与搜索结果，均不得覆盖 B
+    await act(async () => {
+      fileA.resolve(makeFile("secret-a.md", "A 的机密正文"));
+      dirASub.resolve({ path: "sub-a", entries: [makeEntry("sub-a/leaked.ts")] });
+      searchA.reject(new Error("会话 A 搜索失败"));
+    });
+
+    expect(view.getByText("only-b.md")).toBeTruthy();
+    expect(view.queryByText("A 的机密正文")).toBeNull();
+    expect(view.queryByText("leaked.ts")).toBeNull();
+    expect(useMesh.getState().toasts).toHaveLength(0);
+  });
+
+  it("换 Hub 后即使会话 ID 相同也清空预览，旧 Hub 延迟响应不得串台", async () => {
+    const sharedSession = makeSession(baseSession, "same-session-id", "同名会话");
+    const hubA = useMesh.getState().hubId ?? "hub-a";
+    const fileHubA = deferred<FileContent>();
+    const dirHubAFail = deferred<{ path: string; entries: FileEntry[] }>();
+
+    vi.spyOn(workspace, "listWorkspaceFiles").mockImplementation((_sid, rel) => {
+      const currentHub = useMesh.getState().hubId;
+      if (currentHub === hubA && !rel) {
+        return Promise.resolve({
+          path: "",
+          entries: [makeEntry("hub-a.txt"), makeEntry("dir-a", true)],
+        });
+      }
+      if (currentHub === hubA && rel === "dir-a") return dirHubAFail.promise;
+      return Promise.resolve({ path: "", entries: [makeEntry("hub-b.txt")] });
+    });
+    vi.spyOn(workspace, "readWorkspaceFile").mockImplementation(() => {
+      if (useMesh.getState().hubId === hubA) return fileHubA.promise;
+      return Promise.resolve(makeFile("hub-b.txt", "Hub B 正文"));
+    });
+
+    const view = render(<FilesTab session={sharedSession} />);
+    await view.findByText("hub-a.txt");
+    fireEvent.click(view.getByText("dir-a"));
+    fireEvent.click(view.getByText("hub-a.txt"));
+
+    // 切换到另一台 Hub（保持相同 session.id）
+    act(() => {
+      useMesh.setState({ hubId: "hub-b" });
+    });
+    await view.findByText("hub-b.txt");
+    expect(view.queryByText("hub-a.txt")).toBeNull();
+
+    await act(async () => {
+      fileHubA.resolve(makeFile("hub-a.txt", "Hub A 旧正文"));
+      dirHubAFail.reject(new Error("Hub A 已断开"));
+    });
+
+    expect(view.getByText("hub-b.txt")).toBeTruthy();
+    expect(view.queryByText("Hub A 旧正文")).toBeNull();
+    expect(useMesh.getState().toasts).toHaveLength(0);
+  });
+
+  it("同会话先后点开两文件与返回文件树时，慢响应不得回盖当前视图", async () => {
+    const slowFirst = deferred<FileContent>();
+    const slowRefresh = deferred<FileContent>();
+    let fastCalls = 0;
+
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+      path: "",
+      entries: [makeEntry("slow.txt"), makeEntry("fast.txt")],
+    });
+    vi.spyOn(workspace, "readWorkspaceFile").mockImplementation((_sid, path) => {
+      if (path === "slow.txt") return slowFirst.promise;
+      fastCalls += 1;
+      return fastCalls === 1 ? Promise.resolve(makeFile("fast.txt", "第二份正文")) : slowRefresh.promise;
+    });
+
+    const view = render(<FilesTab session={baseSession} />);
+    await view.findByText("slow.txt");
+    fireEvent.click(view.getByText("slow.txt"));
+    fireEvent.click(view.getByText("fast.txt"));
+    await view.findByText("第二份正文");
+
+    await act(async () => {
+      slowFirst.resolve(makeFile("slow.txt", "第一份慢正文"));
+    });
+    expect(view.getByText("第二份正文")).toBeTruthy();
+    expect(view.queryByText("第一份慢正文")).toBeNull();
+
+    // 触发刷新后立即返回文件树，慢刷新返回不得把界面重新拉回预览
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(await view.findByText("刷新"));
+    fireEvent.click(view.getByTitle("返回文件树"));
+    await view.findByText("slow.txt");
+
+    await act(async () => {
+      slowRefresh.resolve(makeFile("fast.txt", "已过期刷新"));
+    });
+    expect(view.queryByText("已过期刷新")).toBeNull();
+    expect(view.getByText("slow.txt")).toBeTruthy();
+  });
+
+  it("FilePreviewPane 卸载或切换后，延迟返回的逐文件授权结果不触发旧刷新或报错", async () => {
+    const pendingShare = deferred<void>();
+    const shareSpy = vi.spyOn(workspace, "setWorkspaceFileShared").mockReturnValue(pendingShare.promise);
+    const onRefresh = vi.fn();
+    const view = render(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile("/tmp/report.txt", "外部报告", { shared_with_write: false })}
+        onBack={() => {}}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    fireEvent.click(view.getByTitle("更多操作"));
+    fireEvent.click(await view.findByText("允许读写 Link 查看此文件"));
+    expect(shareSpy).toHaveBeenCalledWith(baseSession.id, "/tmp/report.txt", true);
+
+    view.unmount();
+    await act(async () => {
+      pendingShare.resolve(undefined);
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(useMesh.getState().toasts).toHaveLength(0);
+  });
+
+  it("Markdown 本地插图按 Hub 与会话隔离，切会话后延迟图片响应不串入缓存", async () => {
+    const sessA = makeSession(baseSession, "md-a", "MD A");
+    const sessB = makeSession(baseSession, "md-b", "MD B");
+    const imgA = deferred<FileContent>();
+    const readSpy = vi.spyOn(workspace, "readWorkspaceFile").mockImplementation((sid) => {
+      if (sid === sessA.id) return imgA.promise;
+      return Promise.resolve(
+        makeFile("shot.png", "", { binary: true, mime_type: "image/png", data_base64: "QkI=" }),
+      );
+    });
+
+    const mdFile = makeFile("doc.md", "![图](./shot.png)");
+    const view = render(
+      <FilePreviewPane sessionId={sessA.id} file={mdFile} onBack={() => {}} onRefresh={() => {}} />,
+    );
+    await waitFor(() => expect(readSpy).toHaveBeenCalledWith(sessA.id, "shot.png"));
+
+    view.rerender(
+      <FilePreviewPane sessionId={sessB.id} file={mdFile} onBack={() => {}} onRefresh={() => {}} />,
+    );
+    await waitFor(() => expect(readSpy).toHaveBeenCalledWith(sessB.id, "shot.png"));
+    await waitFor(() => {
+      const img = view.container.querySelector("img");
+      expect(img?.getAttribute("src")).toBe("data:image/png;base64,QkI=");
+    });
+
+    await act(async () => {
+      imgA.resolve(
+        makeFile("shot.png", "", { binary: true, mime_type: "image/png", data_base64: "QUE=" }),
+      );
+    });
+    expect(view.container.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,QkI=");
+  });
+});
