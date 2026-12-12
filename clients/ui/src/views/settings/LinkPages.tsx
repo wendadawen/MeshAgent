@@ -58,6 +58,22 @@ export function GeneralPage() {
             <Value tone="off">未连接 Hub</Value>
           )}
         </Row>
+        {currentLink?.level === "write" ? (
+          <Row
+            label={
+              <>
+                权限状态
+                <span className={styles.warnTag}>待升级</span>
+              </>
+            }
+            sub={
+              <span className={styles.warnText}>
+                当前为旧版读写 Link，不会自动提权。请在已授权的平等设备上打开「设置 → Hub →
+                Link」批准升级，或移除后用新配对码重新配对。
+              </span>
+            }
+          />
+        ) : null}
       </Card>
       <Group title="外观" />
       <Card>
