@@ -120,11 +120,14 @@
 
 .source {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75em;
 }
 
 .source select {
+  min-width: 12em;
+  max-width: 100%;
   min-height: 2.5em;
   font-size: var(--fs-ui);
 }

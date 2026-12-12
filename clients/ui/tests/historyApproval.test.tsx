@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import { makeSession } from "../src/bridge/mockData";
+import { HistoryApprovalCard } from "../src/components/DecisionCards";
 import type { ApprovalRequest, EventEnvelope, Reply } from "../src/protocol";
 import { decide, decideHistory, ensureLoaded } from "../src/state/actions";
 import * as connection from "../src/state/connection";
@@ -368,5 +369,182 @@ describe("单次查阅授权", () => {
     } finally {
       stop();
     }
+  });
+
+  it("同位置切换会话、Hub 节点或更新审批理由时，不带入旧选择", () => {
+    const invoke = vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+    const other = { ...receiver, id: "other-self", title: "另一会话" };
+    const otherReq: ApprovalRequest = { ...request, session_id: other.id, detail: "另一会话理由" };
+    useMesh.setState({
+      sessions: [receiver, other, a, b],
+      timelines: {
+        [receiver.id]: { ...EMPTY_TIMELINE, loaded: true },
+        [other.id]: { ...EMPTY_TIMELINE, loaded: true },
+      },
+    });
+    const view = render(<Flow session={receiver} />);
+    push(requested());
+    choose(a.id);
+    expect(select().value).toBe(a.id);
+
+    // 同位置更新同 ID 审批卡理由，不能沿用旧理由下选中的来源。
+    push(requested({ ...request, detail: "新的敏感查阅理由" }, 2));
+    expect(select().value).toBe("");
+    expect(grant().disabled).toBe(true);
+
+    // 同 Hub ID 下底层服务端节点变化，也必须清空旧选择。
+    choose(a.id);
+    act(() => {
+      const cur = useMesh.getState().connection;
+      if (cur.state === "connected") {
+        useMesh.setState({
+          connection: { ...cur, server: { ...cur.server, node_id: "hub-node-2" } },
+        });
+      }
+    });
+    expect(select().value).toBe("");
+    expect(grant().disabled).toBe(true);
+
+    // 同位置切换会话，即便新会话在相同位置有相同审批 ID 与相同候选来源，也不能带入旧选择。
+    choose(a.id);
+    act(() => {
+      useMesh.setState({ activeId: other.id });
+    });
+    push({
+      seq: 3,
+      ts: 120,
+      session_id: other.id,
+      event: { type: "approval_requested", request: otherReq },
+    });
+    view.rerender(<Flow session={other} />);
+    expect(select().value).toBe("");
+    expect(grant().disabled).toBe(true);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("展示卡同位置复用防错批：空来源不默认放行，切换/失活清选择，连点与异常不穿透不锁死", async () => {
+    const sources = [
+      { value: "", label: "异常空项", description: "空" },
+      { value: a.id, label: "a · 会话 A", description: "会话 A · /p1 · a" },
+      { value: b.id, label: "b · 会话 B", description: "会话 B · /p2 · b" },
+    ];
+    let resolveFirst!: (ok: boolean) => void;
+    const onRespond = vi
+      .fn<(id: string | null) => Promise<boolean>>()
+      .mockImplementationOnce(() => new Promise<boolean>((r) => (resolveFirst = r)))
+      .mockRejectedValueOnce(new Error("网络中断"))
+      .mockResolvedValueOnce(true);
+
+    const view = render(
+      <HistoryApprovalCard
+        scopeKey="hub1:s1:a1"
+        reason="理由一"
+        decision={null}
+        cancelled={false}
+        blocked={null}
+        sources={sources}
+        onRespond={onRespond}
+      />,
+    );
+    // 空值来源被过滤，无默认选中且不能直接授权。
+    expect(Array.from(select().options, (o) => o.value)).toEqual(["", a.id, b.id]);
+    expect(select().value).toBe("");
+    expect(grant().disabled).toBe(true);
+    expect(screen.queryByText("允许执行")).toBeNull();
+
+    // 同位置切换 scopeKey / 理由 / 来源描述变化 / 失活再恢复，均清掉旧选择。
+    choose(a.id);
+    view.rerender(
+      <HistoryApprovalCard
+        scopeKey="hub2:s1:a1"
+        reason="理由一"
+        decision={null}
+        cancelled={false}
+        blocked={null}
+        sources={sources}
+        onRespond={onRespond}
+      />,
+    );
+    expect(select().value).toBe("");
+    expect(grant().disabled).toBe(true);
+
+    choose(a.id);
+    view.rerender(
+      <HistoryApprovalCard
+        scopeKey="hub2:s1:a1"
+        reason="理由一"
+        decision={null}
+        cancelled={false}
+        blocked={null}
+        sources={[sources[2]!]}
+        onRespond={onRespond}
+      />,
+    );
+    expect(select().value).toBe("");
+    view.rerender(
+      <HistoryApprovalCard
+        scopeKey="hub2:s1:a1"
+        reason="理由一"
+        decision={null}
+        cancelled={false}
+        blocked={null}
+        sources={sources}
+        onRespond={onRespond}
+      />,
+    );
+    expect(select().value).toBe("");
+    expect(grant().disabled).toBe(true);
+
+    choose(a.id);
+    view.rerender(
+      <HistoryApprovalCard
+        scopeKey="hub2:s1:a1"
+        reason="理由一"
+        decision={null}
+        cancelled={false}
+        blocked={null}
+        sources={[
+          { value: a.id, label: "a · 已被替身替换", description: "新标题 · /p9 · a" },
+          { value: b.id, label: "b · 会话 B", description: "会话 B · /p2 · b" },
+        ]}
+        onRespond={onRespond}
+      />,
+    );
+    expect(select().value).toBe("");
+
+    // 同一渲染帧内同步连点授权与拒绝，只发送一次；在途切卡后旧回包不污染新卡。
+    choose(b.id);
+    act(() => {
+      fireEvent.click(grant());
+      fireEvent.click(deny());
+    });
+    expect(onRespond).toHaveBeenCalledTimes(1);
+    expect(onRespond).toHaveBeenLastCalledWith(b.id);
+
+    view.rerender(
+      <HistoryApprovalCard
+        scopeKey="hub2:s1:a2"
+        reason="理由二"
+        decision={null}
+        cancelled={false}
+        blocked={null}
+        sources={sources}
+        onRespond={onRespond}
+      />,
+    );
+    choose(a.id);
+    await act(async () => {
+      resolveFirst(false);
+    });
+    expect(select().value).toBe(a.id);
+    expect(grant().disabled).toBe(false);
+
+    // onRespond 抛出异常后清空选择并恢复可拒绝，绝不永久锁死。
+    fireEvent.click(grant());
+    await waitFor(() => expect(deny().disabled).toBe(false));
+    expect(select().value).toBe("");
+    expect(grant().disabled).toBe(true);
+    fireEvent.click(deny());
+    expect(onRespond).toHaveBeenLastCalledWith(null);
   });
 });

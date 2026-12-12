@@ -1,6 +1,6 @@
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色）。
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
 import { Button, Select } from "./controls";
 import { Icon } from "./Icon";
@@ -61,6 +61,7 @@ export function ApprovalCard(props: {
 }
 
 export function HistoryApprovalCard(props: {
+  scopeKey?: string;
   reason: string;
   decision: ApprovalDecision | null;
   cancelled: boolean;
@@ -69,23 +70,74 @@ export function HistoryApprovalCard(props: {
   grantedSource?: string;
   onRespond: (sourceId: string | null) => Promise<boolean>;
 }) {
-  const [sourceId, setSourceId] = useState("");
-  const [sending, setSending] = useState(false);
   const pending = props.decision === null && !props.cancelled;
-  const selected = props.sources.find((s) => s.value === sourceId);
-  const disabled = sending || Boolean(props.blocked);
-  const placeholder = props.blocked ?? (props.sources.length ? "请选择来源会话" : "暂无可选会话");
-  // 来源移除或归档后，即使恢复也必须重新选择。
+  // 过滤空值并去重，避免初始空占位被误判为有效来源从而默认放行。
+  const seen = new Set<string>();
+  const sources = props.sources.filter((s) => {
+    if (!s.value || seen.has(s.value)) return false;
+    seen.add(s.value);
+    return true;
+  });
+  const resetKey = JSON.stringify([props.scopeKey ?? null, props.blocked, props.reason, pending]);
+
+  const [prevResetKey, setPrevResetKey] = useState(resetKey);
+  const [picked, setPicked] = useState<{ value: string; description: string } | null>(null);
+  const [sending, setSending] = useState(false);
+  const lockRef = useRef<{ resetKey: string; token: number } | null>(null);
+  const tokenRef = useRef(0);
+
+  // 同位置切换 Hub、会话、审批卡、理由或禁用态时同步清空，不留异步窗口。
+  if (prevResetKey !== resetKey) {
+    setPrevResetKey(resetKey);
+    if (picked !== null) setPicked(null);
+    if (sending) setSending(false);
+  }
+
+  const selected = picked
+    ? sources.find((s) => s.value === picked.value && s.description === picked.description)
+    : undefined;
+  // 来源移除、归档或描述变化后立即清选，即使恢复也必须重新人工确认。
+  if (picked !== null && !selected) {
+    setPicked(null);
+  }
+
   useEffect(() => {
-    if (!selected) setSourceId("");
-  }, [selected]);
+    tokenRef.current += 1;
+    lockRef.current = null;
+    return () => {
+      tokenRef.current += 1;
+      lockRef.current = null;
+    };
+  }, [resetKey]);
+
+  const disabled = !pending || sending || Boolean(props.blocked);
+  const placeholder = props.blocked ?? (sources.length ? "请选择来源会话" : "暂无可选会话");
+
+  function onSelectSource(value: string) {
+    if (disabled || !value) {
+      setPicked(null);
+      return;
+    }
+    const match = sources.find((s) => s.value === value);
+    setPicked(match ? { value: match.value, description: match.description } : null);
+  }
 
   async function respond(id: string | null) {
-    if (disabled) return;
+    if (disabled || lockRef.current?.resetKey === resetKey) return;
+    if (id !== null && (!id || !sources.some((s) => s.value === id))) return;
+    const token = (tokenRef.current += 1);
+    lockRef.current = { resetKey, token };
     setSending(true);
-    // 成功后等待 Hub 的审批结果，不用本地选择冒充已授权来源。
-    if (!(await props.onRespond(id))) {
-      setSourceId("");
+    let ok = false;
+    try {
+      // 成功后等待 Hub 的审批结果，不用本地选择冒充已授权来源。
+      ok = await props.onRespond(id);
+    } catch {
+      ok = false;
+    }
+    if (!ok && tokenRef.current === token) {
+      lockRef.current = null;
+      setPicked(null);
       setSending(false);
     }
   }
@@ -121,9 +173,9 @@ export function HistoryApprovalCard(props: {
             <Select
               wide
               value={selected?.value ?? ""}
-              disabled={disabled || !props.sources.length}
-              onChange={setSourceId}
-              groups={[{ options: [{ value: "", label: placeholder }, ...props.sources] }]}
+              disabled={disabled || !sources.length}
+              onChange={onSelectSource}
+              groups={[{ options: [{ value: "", label: placeholder }, ...sources] }]}
             />
           </label>
           {selected ? <div className={styles.reason}>{selected.description}</div> : null}

@@ -237,12 +237,15 @@ function LiveMarkdown(props: { sessionId: string; text: string; live: boolean })
 
 function HistoryApproval({ sessionId, part }: { sessionId: string; part: ApprovalPart }) {
   const hubId = useMesh((s) => s.hubId);
+  const serverNodeId = useMesh((s) =>
+    s.connection.state === "connected" ? s.connection.server.node_id : null,
+  );
   const linkId = useMesh((s) => s.currentLink?.id);
   const blocked = useMesh((s) => historyBlockReason(s, sessionId));
   const sessions = useMesh((s) => s.sessions);
   const candidates =
     part.decision === null && !part.cancelled && !blocked
-      ? sessions.filter((s) => s.id !== sessionId && !s.archived)
+      ? sessions.filter((s) => Boolean(s.id) && s.id !== sessionId && !s.archived)
       : [];
   // 窄屏原生选择器会截掉长标题的尾部，区分信息放在前面；短 ID 碰撞时展示完整 ID。
   const compact = new Set(candidates.map((s) => s.id.slice(-8))).size === candidates.length;
@@ -251,11 +254,25 @@ function HistoryApproval({ sessionId, part }: { sessionId: string; part: Approva
     label: `${compact ? s.id.slice(-8) : s.id} · ${titleOf(s)}`,
     description: `${titleOf(s)} · ${s.cwd || "无项目"} · ${s.id}`,
   }));
-  const source = sessions.find((s) => s.id === part.historySourceId);
+  const source = part.historySourceId
+    ? sessions.find((s) => s.id === part.historySourceId)
+    : undefined;
+  const reason = part.reason || part.command;
+  const scopeKey = JSON.stringify([
+    hubId,
+    serverNodeId,
+    linkId,
+    sessionId,
+    part.id,
+    part.ts,
+    reason,
+    blocked,
+  ]);
   return (
     <HistoryApprovalCard
-      key={JSON.stringify([hubId, linkId, sessionId, part.id, blocked])}
-      reason={part.reason || part.command}
+      key={scopeKey}
+      scopeKey={scopeKey}
+      reason={reason}
       decision={part.decision}
       cancelled={part.cancelled}
       blocked={blocked}
