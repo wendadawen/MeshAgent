@@ -18,7 +18,6 @@ import type {
 } from "../src/protocol";
 import { createAlertBatcher } from "../src/state/alertBatch";
 import { connectHub, startConnection } from "../src/state/connection";
-import { announceAlerts } from "../src/state/notify";
 import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Alert } from "../src/state/types";
@@ -358,15 +357,49 @@ describe("alertBatch 纯状态机收敛与隔离", () => {
     ).toEqual([{ hubId: "hub-a", sessionId: "s1", kind: "approval", requestId: "ap-lag" }]);
   });
 
-  it("announceAlerts 直接收到重复目标时同次调用仅发一次通知", () => {
-    const notify = vi.fn().mockResolvedValue(undefined);
-    const bridge = {
-      capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
-      notify,
-    } as unknown as ClientBridge;
-    const dup = mkAlert("hub-a", "s1", "approval", "ap-dup");
-    announceAlerts(bridge, [dup, dup]);
-    expect(notify).toHaveBeenCalledTimes(1);
+  it("按真实 ID 索引对应不卡后续无关审批，且补齐队列有界、结算后不重复发送", () => {
+    // 前项无匹配或跨主机 alert 不得阻塞后续无关审批
+    const batcher = createAlertBatcher();
+    const matched = batcher.processBatch(
+      "hub-a",
+      [env(1, "s2", approvalReq("ap-real", "s2"))],
+      [
+        mkAlert("hub-a", "s-ghost", "approval", "ap-ghost"),
+        mkAlert("hub-b", "s2", "approval", "ap-other"),
+        mkAlert("hub-a", "s2", "approval", "ap-real"),
+      ],
+    );
+    expect(matched.map((a) => a.target)).toEqual([
+      { hubId: "hub-a", sessionId: "s2", kind: "approval", requestId: "ap-real" },
+    ]);
+
+    // 补齐队列受上限约束（淘汰最旧），且多次结算或重复到达均不重复发送
+    const bounded = createAlertBatcher(2);
+    bounded.onConnected("hub-a", 10, true);
+    expect(
+      bounded.processBatch(
+        "hub-a",
+        [
+          env(1, "s1", approvalReq("ap-1", "s1")),
+          env(2, "s1", approvalReq("ap-2", "s1")),
+          env(3, "s1", approvalReq("ap-3", "s1")),
+        ],
+        [
+          mkAlert("hub-a", "s1", "approval", "ap-1"),
+          mkAlert("hub-a", "s1", "approval", "ap-2"),
+          mkAlert("hub-a", "s1", "approval", "ap-3"),
+        ],
+      ),
+    ).toEqual([]);
+    expect(bounded.flushCatchup("hub-a").map((a) => a.target?.requestId)).toEqual(["ap-2", "ap-3"]);
+    expect(bounded.flushCatchup("hub-a")).toEqual([]);
+    expect(
+      bounded.processBatch(
+        "hub-a",
+        [env(11, "s1", { type: "request_escalated", request_id: "ap-3", is_question: false })],
+        [mkAlert("hub-a", "s1", "approval", "ap-3")],
+      ),
+    ).toEqual([]);
   });
 });
 

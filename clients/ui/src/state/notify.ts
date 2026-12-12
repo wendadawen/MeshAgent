@@ -1,21 +1,9 @@
-// 前端系统通知与提示音分发：仅负责把状态层产出的 Alert 按偏好投递（不再叠加重复的应用内 Toast）。
+// 前端系统通知与提示音分发：仅负责把状态层产出的 Alert 按偏好投递与同步通知开关。
 
 import type { ClientBridge } from "../bridge/interface";
-import type { EventEnvelope } from "../protocol";
-import { createAlertBatcher } from "./alertBatch";
 import { errorText, fail, reportError } from "./errors";
 import { usePrefs } from "./prefs";
 import type { Alert } from "./types";
-
-const alertBatcher = createAlertBatcher();
-
-function alertDedupKey(alert: Alert): string | null {
-  const target = alert.target;
-  if (!target) return null;
-  const id = target.requestId ?? target.turnId;
-  if (!id) return null;
-  return `${target.hubId}\0${target.sessionId ?? ""}\0${target.kind}\0${id}`;
-}
 
 const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
   done: "已完成",
@@ -26,22 +14,29 @@ const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
 /** 复用单个 AudioContext 实例，避免自动播放受限时反复创建泄露原生音频线程。 */
 let sharedAudioCtx: AudioContext | null = null;
 
+/** 同步本 Link 通知开关到原生宿主并监听后续变更，返回取消订阅函数。 */
+export function bindNotifyPrefs(bridge: ClientBridge): () => void {
+  const push = () => {
+    const { done, failed, approval } = usePrefs.getState().notify;
+    void bridge.syncNotifyPrefs({ done, failed, approval }).catch(() => undefined);
+  };
+  push();
+  return usePrefs.subscribe((state, prev) => {
+    if (state.notify !== prev.notify) push();
+  });
+}
+
 /** 按本 Link 的通知开关决定是否弹系统原生通知与提示音（单通道提醒，避免与应用内 Toast 重复打扰）。 */
 export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
+  if (alerts.length === 0) return;
   // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留提示音避免重复弹出。
   const native =
     bridge?.capabilities.canNativeNotify && !bridge.capabilities.nativeBackgroundNotify
       ? bridge
       : null;
   const prefs = usePrefs.getState().notify;
-  const seen = new Set<string>();
   let chimed = false;
   for (const alert of alerts) {
-    const key = alertDedupKey(alert);
-    if (key) {
-      if (seen.has(key)) continue;
-      seen.add(key);
-    }
     const enabled =
       alert.kind === "done" ? prefs.done : alert.kind === "failed" ? prefs.failed : prefs.approval;
     if (!enabled) continue;
@@ -64,37 +59,6 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       playChime();
     }
   }
-}
-
-export function onHubConnected(hubId: string, latestSeq: number, enteredConnected: boolean) {
-  alertBatcher.onConnected(hubId, latestSeq, enteredConnected);
-}
-
-export function announceBatch(
-  bridge: ClientBridge | null,
-  hubId: string | null,
-  batch: EventEnvelope[],
-  rawAlerts: Alert[],
-) {
-  const filtered = alertBatcher.processBatch(hubId, batch, rawAlerts);
-  if (filtered.length > 0) announceAlerts(bridge, filtered);
-}
-
-export function flushCatchupAlerts(bridge: ClientBridge | null, hubId: string | null) {
-  const pending = alertBatcher.flushCatchup(hubId);
-  if (pending.length > 0) announceAlerts(bridge, pending);
-}
-
-export function leaveHubAlerts(hubId: string | null) {
-  alertBatcher.leaveHub(hubId);
-}
-
-export function clearHubAlerts(hubId: string | null) {
-  alertBatcher.clearHub(hubId);
-}
-
-export function resetAlertState() {
-  alertBatcher.reset();
 }
 
 /** 用浏览器内置 Web Audio 播放轻柔提示音，复用单实例避免自动播放受限时泄漏音频线程。 */
