@@ -15,6 +15,7 @@ import {
   type CollabTurnEventsState,
 } from "./collaboration";
 import { titleOf } from "./format";
+import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { applyEvent } from "./timeline";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 import type {
@@ -22,6 +23,7 @@ import type {
   Alert,
   ExternalMcpServer,
   LinkInfo,
+  ModelPrefs,
   Draft,
   NarrowView,
   PanelState,
@@ -53,6 +55,8 @@ export interface MeshState {
   delegatedModels: Partial<Record<ProviderKind, string[]>>;
   /** Hub 上各厂商自定义的自动压缩策略（未包含某厂商键表示沿用 CLI 默认值）。 */
   autoCompact: Partial<Record<ProviderKind, string>>;
+  /** 当前 Hub 按 Agent 隔离的跨端模型偏好（随 Hub 切换清空，由 Hub 设置同步）。 */
+  modelPrefs: ModelPrefs;
   /** Hub 配置的远程 WSS 中继地址（未配置为 null）。 */
   relayUrl: string | null;
   /** 各厂商本机登录态、官方剩余额度与本地统计。 */
@@ -117,6 +121,7 @@ export const useMesh = create<MeshState>()(() => ({
   enabledModels: {},
   delegatedModels: {},
   autoCompact: {},
+  modelPrefs: EMPTY_MODEL_PREFS,
   relayUrl: null,
   quotas: [],
   localHub: { supported: false, running: false, pairingCode: null },

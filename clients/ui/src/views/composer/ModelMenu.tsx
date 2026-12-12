@@ -7,28 +7,24 @@ import { isComposing } from "../../components/keys";
 import { MenuSep, Popover } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
 import { formatContextTier, modelParams, VENDOR_NAME } from "../../state/format";
-import { filterVisibleModels, useVisibleModels } from "../../state/selectors";
+import {
+  type AgentModelSelection,
+  type ModelSelection,
+  filterVisibleModels,
+  prefToSelection,
+  resolveProviderModel,
+  selectModel,
+} from "../../state/modelPrefs";
+import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { ModelInfo, ProviderKind, Session } from "../../state/types";
+import type { ProviderKind, Session } from "../../state/types";
 import styles from "./Composer.module.css";
 
 const MODEL_SEARCH_THRESHOLD = 8;
 
-type Selection = Pick<Session, "model" | "effort" | "fast" | "thinking" | "context_tier">;
-export type AgentSelection = Selection & { provider: ProviderKind };
-
-export function selectModel(model: ModelInfo, prior?: Selection): Selection {
-  const tier = prior?.context_tier;
-  return {
-    model: model.id,
-    effort:
-      prior?.effort && model.efforts.includes(prior.effort) ? prior.effort : model.default_effort,
-    fast: model.supports_fast && (prior?.fast ?? false),
-    thinking: model.supports_thinking && (prior?.thinking ?? model.default_thinking),
-    context_tier:
-      tier && model.context_tiers?.includes(tier) ? tier : (model.default_context_tier ?? null),
-  };
-}
+type Selection = ModelSelection;
+export type AgentSelection = AgentModelSelection;
+export { selectModel };
 
 export function ModelMenu({
   session,
@@ -43,6 +39,7 @@ export function ModelMenu({
 }) {
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
+  const modelPrefs = useMesh((s) => s.modelPrefs);
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [query, setQuery] = useState("");
@@ -50,11 +47,12 @@ export function ModelMenu({
   const models = useVisibleModels(choice.provider, choice.model);
   const current = models.find((model) => model.id === choice.model);
   const tiers = current?.context_tiers ?? [];
+  const resetProvider = onChoose ? null : session.provider;
 
   useEffect(() => {
     setDraft(null);
     setQuery("");
-  }, [session.id, session.provider]);
+  }, [session.id, resetProvider]);
 
   const showSearch = models.length >= MODEL_SEARCH_THRESHOLD;
   const filteredModels = useMemo(() => {
@@ -95,22 +93,10 @@ export function ModelMenu({
     const info = providers.find((entry) => entry.kind === provider);
     const available = filterVisibleModels(info?.models ?? [], enabledModels[provider]);
     const saved = session.agent_profiles?.find((profile) => profile.provider === provider);
-    const model =
-      available.find((entry) => entry.id === saved?.model) ??
-      available.find((entry) => entry.id === info?.default_model) ??
-      available[0];
-    setDraft({
-      provider,
-      ...(model
-        ? selectModel(model, model.id === saved?.model ? saved : undefined)
-        : {
-            model: info?.default_model ?? "default",
-            effort: null,
-            fast: false,
-            thinking: false,
-            context_tier: null,
-          }),
-    });
+    const pref = saved ? undefined : modelPrefs.by_provider[provider];
+    const prior = saved ?? (pref ? prefToSelection(pref) : undefined);
+    const { selection } = resolveProviderModel(info, available, prior);
+    setDraft({ provider, ...selection });
   };
 
   const confirm = async () => {

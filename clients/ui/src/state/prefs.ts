@@ -1,9 +1,9 @@
-// 只存在本 Link 的偏好（持久化到本地）：主题、字号、发送键、可拖动尺寸与上次新建会话的选择。
+// 只存在本 Link 的偏好（持久化到本地）：主题、字号、发送键、可拖动尺寸与按 Hub 隔离的本机目录/权限记忆。
 
 import { useEffect } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { PermissionMode, ProviderKind } from "./types";
+import type { PermissionMode } from "./types";
 
 export type ThemePref = "system" | "light" | "dark";
 export type SendKey = "enter" | "mod";
@@ -15,13 +15,8 @@ export interface NotifyPrefs {
   sound: boolean;
 }
 
+/** 仅留本 Link 的新建会话默认项（模型偏好归 Hub 跨端共享，不存本地）。 */
 export interface LastChoice {
-  provider: ProviderKind;
-  model: string | null;
-  effort: string | null;
-  fast: boolean;
-  thinking: boolean;
-  contextTier?: string | null;
   permission: PermissionMode;
   dir: string | null;
 }
@@ -57,12 +52,6 @@ const DEFAULT_NOTIFY: NotifyPrefs = {
 };
 
 const DEFAULT_LAST: LastChoice = {
-  provider: "cursor",
-  model: null,
-  effort: null,
-  fast: false,
-  thinking: false,
-  contextTier: null,
   permission: "auto",
   dir: null,
 };
@@ -70,13 +59,9 @@ const DEFAULT_LAST: LastChoice = {
 function mergeChoice(raw: Partial<LastChoice> | undefined, base: LastChoice): LastChoice {
   if (!raw || typeof raw !== "object") return { ...base };
   return {
-    provider: raw.provider ?? base.provider,
-    model: raw.model ?? null,
-    effort: raw.effort ?? null,
-    fast: Boolean(raw.fast),
-    thinking: Boolean(raw.thinking),
-    permission: raw.permission ?? base.permission,
-    dir: raw.dir ?? null,
+    permission:
+      raw.permission === "ask" || raw.permission === "auto" ? raw.permission : base.permission,
+    dir: typeof raw.dir === "string" && raw.dir ? raw.dir : null,
   };
 }
 
