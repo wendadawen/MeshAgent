@@ -1,0 +1,238 @@
+// 对话性能 TTFT / TPOT 核心口径与 TurnFooter 折叠交互测试。
+
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Event, EventEnvelope, TurnUsage } from "../src/protocol";
+import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
+import { calcTurnTiming, formatTpot, formatTtft } from "../src/state/timing";
+import type { TurnEntry } from "../src/state/types";
+import { TurnFooter } from "../src/views/chat/TurnFooter";
+
+const env = (seq: number, ts: number, event: Event): EventEnvelope => ({
+  seq,
+  ts,
+  session_id: "s1",
+  event,
+});
+
+const finish = (
+  over: Partial<Extract<Event, { type: "turn_finished" }>> = {},
+): Extract<Event, { type: "turn_finished" }> => ({
+  type: "turn_finished",
+  turn_id: "t1",
+  ok: true,
+  interrupted: false,
+  error: null,
+  duration_ms: 2000,
+  wait_ms: 0,
+  model: "claude-4",
+  provider: "claude",
+  usage: null,
+  ...over,
+});
+
+const usage = (input: number, output: number, extra: Partial<TurnUsage> = {}): TurnUsage => ({
+  input_tokens: input,
+  output_tokens: output,
+  total_tokens: input + output,
+  cache_read_tokens: 0,
+  cache_creation_tokens: 0,
+  ...extra,
+});
+
+function foldTurn(events: EventEnvelope[]): TurnEntry {
+  const turn = foldEvents(events, EMPTY_TIMELINE).entries.find((e) => e.kind === "turn");
+  if (!turn || turn.kind !== "turn") throw new Error("缺少回合");
+  return turn;
+}
+
+afterEach(cleanup);
+
+describe("turn timing", () => {
+  it("区分首正文/首思考观测、上报推算 TPOT、既有 TPS 与折叠口径展示", () => {
+    const chunk = "abcdefghij".repeat(4);
+    const turn = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1600, { type: "text_delta", text: chunk }),
+      env(3, 2100, { type: "text_delta", text: chunk }),
+      env(4, 2600, { type: "text_delta", text: chunk }),
+      env(5, 3100, { type: "text_delta", text: chunk }),
+      env(
+        6,
+        3200,
+        finish({ duration_ms: 2200, usage: usage(12_000, 40, { cost_usd_micros: 99 }) }),
+      ),
+    ]);
+
+    const s = calcTurnTiming(turn);
+    expect(s.ttft).toEqual({ value: 600, estimated: false, kind: "text", note: "首正文观测" });
+    expect(s.tpot.estimated).toBe(false);
+    expect(s.tpot.value).toBeCloseTo(50, 1);
+
+    const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
+    const btn = screen.getByRole("button", { name: /性能明细/ });
+    expect(btn.textContent).toContain("TTFT 600ms · TPOT 50ms/tok");
+    expect(container.textContent).toContain("18 tok/s");
+    expect(screen.queryByRole("region", { name: "本轮性能详情" })).toBeNull();
+
+    fireEvent.click(btn);
+    const region = screen.getByRole("region", { name: "本轮性能详情" });
+    expect(region.textContent).toContain("首正文观测");
+    expect(region.textContent).toContain("流式区间与上报输出推算");
+    expect(region.textContent).toContain("非服务端实测");
+    expect(region.textContent).not.toContain("$");
+
+    // 思考切换正文不拆分独立请求，TTFT 明确标首思考观测
+    const thinkTurn = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
+      env(2, 1350, { type: "thinking_delta", text: "先分析问题并规划步骤" }),
+      env(3, 1850, { type: "text_delta", text: "再输出最终正文结论说明" }),
+      env(4, 1900, finish({ duration_ms: 900, usage: usage(500, 20) })),
+    ]);
+    expect(calcTurnTiming(thinkTurn).ttft).toMatchObject({
+      value: 350,
+      estimated: false,
+      kind: "think",
+      note: "首思考观测",
+    });
+  });
+
+  it("处理前置工具与重叠人工审批、未闭合工具，且 TPOT 不被工具参数污染", () => {
+    const turn = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1500, { type: "tool_started", call_id: "c1", name: "bash", input_summary: "test" }),
+      env(3, 1600, {
+        type: "approval_requested",
+        request: {
+          id: "ap1",
+          session_id: "s1",
+          tool_name: "bash",
+          summary: "test",
+          detail: null,
+          created_at: 1600,
+        },
+      }),
+      env(4, 31_600, {
+        type: "approval_resolved",
+        approval_id: "ap1",
+        decision: "allow_once",
+        resolved_by: "human",
+      }),
+      env(5, 32_600, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" }),
+      env(6, 33_100, { type: "text_delta", text: "第一段简短输出内容" }),
+      env(7, 33_600, { type: "text_delta", text: "第二段简短输出内容用于估算" }),
+      env(8, 33_700, finish({ duration_ms: 2700, wait_ms: 30_000, usage: usage(20_000, 7000) })),
+    ]);
+    const s = calcTurnTiming(turn);
+    expect(s.ttft).toMatchObject({ value: 1000, estimated: true });
+    expect(formatTtft(s.ttft)).toBe("~1.0s");
+    expect(s.tpot.estimated).toBe(true);
+    expect(s.tpot.value).toBeGreaterThan(20);
+    expect(formatTpot(s.tpot)).toMatch(/^~\d+ms\/tok$/);
+
+    const unclosed = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
+      env(2, 1300, { type: "tool_started", call_id: "c2", name: "bash", input_summary: "ls" }),
+      env(3, 2500, { type: "text_delta", text: "中途输出" }),
+      env(4, 2600, finish({ duration_ms: 1600 })),
+    ]);
+    expect(calcTurnTiming(unclosed).ttft.value).toBeNull();
+  });
+
+  it("处理空输出、控制前缀、单块缓冲与隐藏推理 token 偏差", () => {
+    const empty = calcTurnTiming(
+      foldTurn([
+        env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+        env(2, 1400, { type: "text_delta", text: " \n" }),
+        env(3, 1800, finish({ duration_ms: 800 })),
+      ]),
+    );
+    expect(empty.ttft.value).toBeNull();
+    expect(empty.tpot.value).toBeNull();
+
+    const ctrl = calcTurnTiming(
+      foldTurn([
+        env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
+        env(2, 1200, { type: "text_delta", text: '::browser-complete{title="doc' }),
+        env(3, 1400, { type: "text_delta", text: '"}\n' }),
+        env(4, 1750, { type: "text_delta", text: "真正可见正文" }),
+        env(5, 2250, { type: "text_delta", text: "继续流式输出" }),
+        env(6, 2300, finish({ duration_ms: 1300 })),
+      ]),
+    );
+    expect(ctrl.ttft).toMatchObject({ value: 750, estimated: false });
+
+    const single = calcTurnTiming(
+      foldTurn([
+        env(1, 1000, { type: "turn_started", turn_id: "t3", kind: "chat" }),
+        env(2, 2980, { type: "text_delta", text: "一次性返回正文" }),
+        env(3, 3000, finish({ duration_ms: 2000, usage: usage(100, 30) })),
+      ]),
+    );
+    expect(single.ttft.estimated).toBe(true);
+    expect(single.tpot.value).toBeNull();
+
+    const hidden = calcTurnTiming(
+      foldTurn([
+        env(1, 1000, { type: "turn_started", turn_id: "t4", kind: "chat" }),
+        env(2, 6000, { type: "text_delta", text: "ok" }),
+        env(3, 6400, { type: "text_delta", text: "!" }),
+        env(4, 6500, finish({ duration_ms: 5500, usage: usage(100, 1500) })),
+      ]),
+    );
+    expect(hidden.tpot.value).toBeNull();
+  });
+
+  it("处理缺起点断线补回、重复回放、任意切页缝合与进行中/已打断展示", () => {
+    const partial = calcTurnTiming(
+      foldTurn([
+        env(10, 5000, { type: "text_delta", text: "补回前半段内容" }),
+        env(11, 5500, { type: "text_delta", text: "补回后半段足够长的流式文本" }),
+        env(12, 5600, finish({ duration_ms: 2000, usage: usage(1000, 200) })),
+      ]),
+    );
+    expect(partial.ttft.value).toBeNull();
+    expect(partial.tpot.estimated).toBe(true);
+
+    const events: EventEnvelope[] = [
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1400, { type: "thinking_delta", text: "思考第一步" }),
+      env(3, 1800, { type: "text_delta", text: "第一段正文内容" }),
+      env(4, 2100, { type: "tool_started", call_id: "c1", name: "read", input_summary: "a.ts" }),
+      env(5, 3600, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" }),
+      env(6, 4000, { type: "text_delta", text: "工具后第一段正文" }),
+      env(7, 4500, { type: "text_delta", text: "工具后第二段正文用于验证接缝" }),
+      env(8, 4600, finish({ duration_ms: 3600, usage: usage(300, 80) })),
+    ];
+    const base = foldEvents(events, EMPTY_TIMELINE);
+    const expected = calcTurnTiming(base.entries[0] as TurnEntry);
+    expect(calcTurnTiming(foldEvents(events.slice(0, 5), base).entries[0] as TurnEntry)).toEqual(
+      expected,
+    );
+
+    for (let split = 1; split < events.length; split += 1) {
+      const stitched = prependOlderEvents(
+        events.slice(0, split),
+        false,
+        foldEvents(events.slice(split), EMPTY_TIMELINE),
+      );
+      expect(calcTurnTiming(stitched.entries[0] as TurnEntry)).toEqual(expected);
+    }
+
+    const waiting = foldTurn([env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" })]);
+    const { rerender, container } = render(<TurnFooter sessionId="s1" turn={waiting} isLast />);
+    expect(container.textContent).not.toContain("TTFT");
+
+    rerender(
+      <TurnFooter
+        sessionId="s1"
+        turn={foldTurn([
+          env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+          env(2, 1450, { type: "text_delta", text: "生成中" }),
+        ])}
+        isLast
+      />,
+    );
+    expect(container.textContent).toContain("TTFT 450ms");
+  });
+});

@@ -1,6 +1,13 @@
 // 时间线纯算法辅助：token 累加、上下文采样与跨页回合缝合。
 
 import type { ApprovalRequest, QuestionRequest, TurnUsage } from "../protocol";
+import {
+  EMPTY_TIMING,
+  markPreBlocked,
+  mergeRanges,
+  mergeTurnTiming,
+  type TimeRange,
+} from "./timing";
 import type { ApprovalPart, ContextPoint, Part, Timeline, TurnEntry } from "./types";
 
 /** 单会话内存中保留的最大上下文采样点数，避免极长会话无限增长。 */
@@ -18,6 +25,25 @@ export function assistantReplyText(text: string, streaming: boolean): string {
     visible = tail.slice(end[0].length);
   }
   return streaming && BROWSER_COMPLETE_PREFIX.startsWith(visible) ? "" : visible;
+}
+
+/** 提取本次流式增量的新增可见文本，过滤未闭合或已剥离的界面控制前缀。 */
+export function extractStreamDelta(
+  parts: Part[],
+  kind: "think" | "text",
+  text: string,
+): { visibleDelta: string; hasNonWhitespace: boolean } {
+  if (kind !== "text") {
+    return { visibleDelta: text, hasNonWhitespace: text.trim().length > 0 };
+  }
+  const last = parts[parts.length - 1];
+  const prevRaw = last?.kind === "text" ? last.text : "";
+  const prevVisible = assistantReplyText(prevRaw, true);
+  const nextVisible = assistantReplyText(prevRaw + text, true);
+  const visibleDelta = nextVisible.startsWith(prevVisible)
+    ? nextVisible.slice(prevVisible.length)
+    : nextVisible;
+  return { visibleDelta, hasNonWhitespace: nextVisible.trim().length > 0 };
 }
 
 export const EMPTY_USAGE: TurnUsage = {
@@ -168,6 +194,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
       merged.push(part);
     }
   }
+  const mergedTiming = mergeTurnTiming(older, newer);
   return {
     ...newer,
     ts: older.ts,
@@ -175,8 +202,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
     hasStart: older.hasStart,
     nativeAgents: newer.nativeAgents ?? older.nativeAgents,
     parts: merged,
-    genMs: older.genMs + newer.genMs,
-    genEstTokens: older.genEstTokens + newer.genEstTokens,
+    ...mergedTiming,
     orphanDecisions: Object.keys(remainingOrphans).length > 0 ? remainingOrphans : undefined,
   };
 }
@@ -270,24 +296,9 @@ export function reconcilePending(
     genEstTokens: 0,
     lastStreamAt: null,
     streamSamples: [],
+    timing: markPreBlocked(EMPTY_TIMING),
   };
   return { ...base, entries: [...base.entries, synthetic], open: base.entries.length };
-}
-
-type TimeRange = [number, number];
-
-function mergeRanges(ranges: TimeRange[]): TimeRange[] {
-  const valid = ranges.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
-  const out: TimeRange[] = [];
-  for (const [start, end] of valid) {
-    const prev = out[out.length - 1];
-    if (prev && start <= prev[1]) {
-      prev[1] = Math.max(prev[1], end);
-    } else {
-      out.push([start, end]);
-    }
-  }
-  return out;
 }
 
 function overlapMs(a: TimeRange[], b: TimeRange[]): number {

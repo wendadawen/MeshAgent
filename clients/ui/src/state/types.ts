@@ -118,6 +118,16 @@ export interface StreamSample {
   tokens: number;
 }
 
+/** 回合首输出锚点与流式块计数（支持跨页合并，缺数据时留空）。 */
+export interface TurnTimingData {
+  firstOutputAt: number | null;
+  firstOutputKind: "think" | "text" | null;
+  firstEstTokens: number;
+  preBlocked: boolean;
+  streamChunks: number;
+  totalEstTokens: number;
+}
+
 /** 会话上下文用量变化采样点（直接复用协议定义，前后端零重复）。 */
 export type ContextPoint = ContextSample;
 
@@ -161,6 +171,8 @@ export interface TurnEntry {
   lastStreamAt: number | null;
   /** 最近 2.5 秒的滑动窗口吐字样本（用于实时 `~tok/s` 速度显示）。 */
   streamSamples: StreamSample[];
+  /** 回合性能观测锚点（可选，兼容历史构造的测试对象）。 */
+  timing?: TurnTimingData;
   /** 跨页切分在请求与裁决之间时暂存的孤立审批/提问终态，等待向上翻页缝合。 */
   orphanDecisions?: Record<string, OrphanDecision>;
 }

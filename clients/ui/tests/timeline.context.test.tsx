@@ -12,6 +12,7 @@ import {
   seedSessionStats,
 } from "../src/state/timeline";
 import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/state/timelineHelpers";
+import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 
 function env(seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000): EventEnvelope {
@@ -372,5 +373,48 @@ describe("timeline contextHistory & cross-page stitching", () => {
 
     rerender(<ToolCard name="search" input="" output={null} ok={null} duration={null} />);
     expect(screen.getByText("执行中…")).toBeTruthy();
+  });
+
+  it("跨页缝合连续流式输出时补齐接缝耗时并恢复 TTFT 与 TPOT", () => {
+    const olderPage: EventEnvelope[] = [
+      env(1, { type: "turn_started", turn_id: "t9", kind: "chat" }, 10_000),
+      env(2, { type: "text_delta", text: "前半页第一段流式输出内容" }, 10_600),
+    ];
+    const newerPage: EventEnvelope[] = [
+      env(3, { type: "text_delta", text: "后半页第二段流式输出内容" }, 11_100),
+      env(
+        4,
+        {
+          type: "turn_finished",
+          turn_id: "t9",
+          ok: true,
+          interrupted: false,
+          error: null,
+          duration_ms: 1200,
+          wait_ms: 0,
+          model: "claude-4",
+          provider: "claude",
+          usage: null,
+        },
+        11_200,
+      ),
+    ];
+    const current = foldEvents(newerPage, EMPTY_TIMELINE);
+    const partialTurn = current.entries[0];
+    expect(partialTurn?.kind).toBe("turn");
+    if (partialTurn?.kind === "turn") {
+      expect(calcTurnTiming(partialTurn).ttft.value).toBeNull();
+      expect(calcTurnTiming(partialTurn).tpot.value).toBeNull();
+    }
+
+    const stitched = prependOlderEvents(olderPage, false, current);
+    const mergedTurn = stitched.entries[0];
+    expect(mergedTurn?.kind).toBe("turn");
+    if (mergedTurn?.kind === "turn") {
+      const timing = calcTurnTiming(mergedTurn);
+      expect(mergedTurn.genMs).toBe(500);
+      expect(timing.ttft).toMatchObject({ value: 600, estimated: false });
+      expect(timing.tpot.estimated).toBe(true);
+    }
   });
 });

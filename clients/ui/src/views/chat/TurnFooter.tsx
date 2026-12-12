@@ -19,10 +19,12 @@ import {
   calcFinishedTokRate,
   calcLiveTokRate,
 } from "../../state/timelineHelpers";
+import { calcTurnTiming, formatTtft } from "../../state/timing";
 import type { TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import styles from "./Flow.module.css";
+import { TurnTiming } from "./TurnTiming";
 
 function liveTokRate(turn: TurnEntry, now: number): string | null {
   const rate = calcLiveTokRate(turn, now);
@@ -66,11 +68,14 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
       0,
     );
     const liveRate = liveTokRate(turn, now);
+    const liveTtft = calcTurnTiming(turn).ttft;
+    const liveTtftText = liveTtft.value !== null ? `TTFT ${formatTtft(liveTtft)}` : null;
     return (
       <div className={`${styles.foot} ${styles.footLive}`}>
         <span>
           <Icon name="spin" size={12} spin className={styles.run} />
           进行中 {tick(now - turn.ts - waited)}
+          {liveTtftText ? ` · ${liveTtftText}` : ""}
           {liveRate ? ` · ${liveRate}` : ""}
         </span>
       </div>
@@ -94,6 +99,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
       <div className={styles.foot}>
         <span title={fullTime(fin)}>已打断 · {relAgo(fin, now)}</span>
         <span>用时 {duration(turn.durationMs)}</span>
+        <TurnTiming turn={turn} />
         {copy}
       </div>
     );
@@ -103,6 +109,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
     const disconnected = turn.error?.code === "agent_connection";
     const continueTurn = disconnected && turn.parts.some((part) => part.kind !== "think");
     const resumeText = "继续处理上一个未完成的请求。请先核对已经执行的操作，再从中断处继续。";
+    const hasPartialTiming = turn.timing?.firstOutputAt != null || turn.usage !== null;
     return (
       <div className={styles.foot}>
         <span className={styles.err}>
@@ -110,6 +117,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
           {disconnected ? errorText(turn.error) : `出错 · ${errorLine(turn.error)}`}
         </span>
         <span title={fullTime(fin)}>{relAgo(fin, now)}</span>
+        {hasPartialTiming ? <TurnTiming turn={turn} /> : null}
         {props.isLast && retry ? (
           <Button
             size="xs"
@@ -138,6 +146,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
       <span title={fullTime(fin)}>完成于 {relAgo(fin, now)}</span>
       <span>用时 {duration(turn.durationMs)}</span>
       {finRate ? <span>{finRate}</span> : null}
+      <TurnTiming turn={turn} />
       {turn.waitMs > 1000 ? <span className={styles.x}>等待你 {duration(turn.waitMs)}</span> : null}
       {turn.usage ? (
         <span

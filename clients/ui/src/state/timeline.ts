@@ -1,10 +1,11 @@
 // 把 Hub 事件增量折叠为对话条目：每个事件只替换受影响的那一条，已完成的回合保持引用不变。
 
 import type { Event, EventEnvelope, SessionStats } from "../protocol";
-import { estimateTokens, tokens, VENDOR_NAME } from "./format";
+import { tokens, VENDOR_NAME } from "./format";
 import {
   EMPTY_USAGE,
   addUsage,
+  extractStreamDelta,
   mergeContextHistory,
   mergeSplitTurn,
   pushContextPoint,
@@ -13,12 +14,8 @@ import {
   upsertQuestionPart,
 } from "./timelineHelpers";
 export { reconcilePending };
+import { EMPTY_TIMING, markPreBlocked, recordStreamTiming } from "./timing";
 import type { Entry, Part, Timeline, TurnEntry } from "./types";
-
-/** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
-const STREAM_GAP_MAX_MS = 2000;
-/** 流式实时速度滑动窗口长度（毫秒）。 */
-const SPEED_WINDOW_MS = 2500;
 
 export const EMPTY_TIMELINE: Timeline = {
   entries: [],
@@ -82,7 +79,8 @@ export function prependOlderEvents(
     olderOpen &&
     foldedOlder.open !== null &&
     currentFirst?.kind === "turn" &&
-    !currentFirst.hasStart
+    !currentFirst.hasStart &&
+    (!olderOpen.turnId || !currentFirst.turnId || olderOpen.turnId === currentFirst.turnId)
   ) {
     // 较早页末尾未收口回合与当前页头部孤立回合属于同一回合的跨页切分，合并而非误判失败。
     const mergedTurn = mergeSplitTurn(olderOpen, currentFirst);
@@ -168,6 +166,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         ...turn,
         turnId: ev.turn_id,
         lastStreamAt: null,
+        timing: markPreBlocked(turn.timing),
         parts: [
           ...turn.parts,
           { kind: "steer", id: `steer:${env.seq}`, text: ev.text, images: ev.images, ts: env.ts },
@@ -196,6 +195,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
+        timing: markPreBlocked(turn.timing),
         parts: [
           ...turn.parts,
           {
@@ -211,9 +211,9 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         ],
       }));
     case "tool_finished":
-      return withOpen(t, env, (parts) => {
+      return withOpenTurn(t, env, (turn) => {
         let matched = false;
-        const next = parts.map((p) => {
+        const next = turn.parts.map((p) => {
           if (p.kind !== "tool" || p.id !== ev.call_id) return p;
           matched = true;
           const nextInput = ev.input_summary?.trim() ? ev.input_summary : p.input;
@@ -225,26 +225,31 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
             durationMs: Math.max(0, env.ts - p.startedAt),
           };
         });
-        if (matched) return next;
+        if (matched) return { ...turn, parts: next };
         // 跨页切分在 tool_started 与 tool_finished 之间时暂存终态，等待向上翻页缝合。
-        return [
-          ...next,
-          {
-            kind: "tool",
-            id: ev.call_id,
-            name: "",
-            input: ev.input_summary ?? "",
-            output: ev.output_summary,
-            ok: ev.ok,
-            startedAt: env.ts,
-            durationMs: null,
-          },
-        ];
+        return {
+          ...turn,
+          timing: markPreBlocked(turn.timing),
+          parts: [
+            ...next,
+            {
+              kind: "tool",
+              id: ev.call_id,
+              name: "",
+              input: ev.input_summary ?? "",
+              output: ev.output_summary,
+              ok: ev.ok,
+              startedAt: env.ts,
+              durationMs: null,
+            },
+          ],
+        };
       });
     case "approval_requested":
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
+        timing: markPreBlocked(turn.timing),
         parts: upsertApprovalPart(turn.parts, ev.request, env.ts),
       }));
     case "approval_resolved":
@@ -275,6 +280,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return withOpenTurn(t, env, (turn) => ({
         ...turn,
         lastStreamAt: null,
+        timing: markPreBlocked(turn.timing),
         parts: upsertQuestionPart(turn.parts, ev.request, env.ts),
       }));
     case "question_resolved":
@@ -431,6 +437,7 @@ function newTurn(t: Timeline, env: EventEnvelope, isCompact: boolean): TurnEntry
     genEstTokens: 0,
     lastStreamAt: null,
     streamSamples: [],
+    timing: EMPTY_TIMING,
   };
 }
 
@@ -449,12 +456,7 @@ function withOpenTurn(
   return replaceAt(base, base.open ?? 0, update(turn));
 }
 
-/** 对当前回合的片段做修改。 */
-function withOpen(t: Timeline, env: EventEnvelope, update: (parts: Part[]) => Part[]): Timeline {
-  return withOpenTurn(t, env, (turn) => ({ ...turn, parts: update(turn.parts) }));
-}
-
-/** 追加思考或正文增量，并同步累计活跃吐字耗时与 2.5s 滑动窗口估算 token 样本。 */
+/** 追加思考或正文增量，并同步累计活跃吐字耗时、滑窗样本与首/末输出时间锚点。 */
 function withOpenStream(
   t: Timeline,
   env: EventEnvelope,
@@ -462,21 +464,9 @@ function withOpenStream(
   text: string,
 ): Timeline {
   return withOpenTurn(t, env, (turn) => {
-    const est = estimateTokens(text);
-    const deltaMs = turn.lastStreamAt !== null ? Math.max(0, env.ts - turn.lastStreamAt) : 0;
-    const addMs = deltaMs > 0 && deltaMs <= STREAM_GAP_MAX_MS ? deltaMs : 0;
-    const cutoff = env.ts - SPEED_WINDOW_MS;
-    const samples = turn.streamSamples.filter((s) => s.ts >= cutoff);
-    if (est > 0) samples.push({ ts: env.ts, tokens: est });
-    return {
-      ...turn,
-      parts: appendText(turn.parts, kind, text, env.seq),
-      genMs: turn.genMs + addMs,
-      // 仅累计与活跃时间间隔对应的估算 token，避免首块/长停顿后的整块突推导致 `genEstTokens / genMs` 虚高。
-      genEstTokens: turn.genEstTokens + (addMs > 0 ? est : 0),
-      lastStreamAt: env.ts,
-      streamSamples: samples,
-    };
+    const { visibleDelta, hasNonWhitespace } = extractStreamDelta(turn.parts, kind, text);
+    const stream = recordStreamTiming(turn, env.ts, kind, visibleDelta, hasNonWhitespace);
+    return { ...turn, parts: appendText(turn.parts, kind, text, env.seq), ...stream };
   });
 }
 
@@ -552,14 +542,29 @@ function finishTurn(
         hasUsage: t.hasUsage,
         statsSeq: t.statsSeq,
       };
+  const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   const turn = openTurn(t);
   if (!turn || t.open === null) {
     const base = { ...t, ...nextStats };
+    // 历史页恰好落在 turn_finished 边界时，保留无起点残片等待向上翻页缝合。
+    if (!t.loaded && !t.cleared && t.entries.length === 0 && t.turnCount === 0) {
+      return push(base, {
+        ...newTurn(t, env, false),
+        turnId: ev.turn_id,
+        state,
+        error: state === "error" ? (ev.error ?? { code: "turn_failed", detail: "" }) : null,
+        finishedAt: env.ts,
+        durationMs: ev.duration_ms ?? 0,
+        waitMs: ev.wait_ms ?? 0,
+        provider: ev.provider ?? null,
+        model: ev.model ?? null,
+        usage: ev.usage ?? null,
+      });
+    }
     return ev.error
       ? push(base, { kind: "error", key: `e${env.seq}`, ts: env.ts, error: ev.error })
       : base;
   }
-  const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   if (turn.compactFrom !== null && state === "done" && turn.parts.length === 0) {
     const text =
       t.context === null || turn.compactFrom === 0
