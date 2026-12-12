@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
+import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
@@ -9,12 +10,15 @@ import { Composer } from "../src/views/composer/Composer";
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 
 beforeEach(() => {
+  usePrefs.setState({ sendKey: "enter" });
   useMesh.setState({
     sessions: [session],
     providers: PROVIDERS,
     activeId: session.id,
     timelines: {},
     drafts: {},
+    dialog: null,
+    lightbox: null,
     connection: {
       state: "connected",
       server: {
@@ -140,4 +144,137 @@ it("没有原生插话或压缩能力的 Agent 只能排队，不能展示模拟
   expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
   expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
   expect(screen.getByRole("button", { name: "加入排队" })).toBeTruthy();
+});
+
+it("Mac 中文输入法组词与上屏补发 keyCode 229 不误发，随后真实回车立即发送", async () => {
+  render(<Composer session={session} />);
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+
+  fireEvent.compositionStart(input);
+  fireEvent.change(input, { target: { value: "nihao" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(connection.invoke).not.toHaveBeenCalled();
+
+  input.value = "你好";
+  fireEvent.compositionEnd(input);
+  expect(useMesh.getState().drafts[session.id]?.text).toBe("你好");
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+  expect(connection.invoke).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(useMesh.getState().drafts[session.id]?.text).toBe(""));
+  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ type: "send_message", text: "你好" }),
+  );
+});
+
+it("Mac 发送快捷键仅响应设定组合，忽略 Alt/多余修饰键", async () => {
+  render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "内容" } });
+
+  for (const init of [{ shiftKey: true }, { altKey: true }, { metaKey: true }]) {
+    fireEvent.keyDown(input, { key: "Enter", ...init });
+  }
+  expect(connection.invoke).not.toHaveBeenCalled();
+
+  act(() => usePrefs.setState({ sendKey: "mod" }));
+  for (const init of [
+    {},
+    { shiftKey: true },
+    { metaKey: true, shiftKey: true },
+    { metaKey: true, altKey: true },
+  ]) {
+    fireEvent.keyDown(input, { key: "Enter", ...init });
+  }
+  expect(connection.invoke).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+  await waitFor(() =>
+    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "send_message", text: "内容" }),
+    ),
+  );
+});
+
+it("手机无硬件键盘时回车换行不误发，组词提交后点击发送准确发出且停止不强弹键盘", async () => {
+  vi.spyOn(connection, "capabilities").mockReturnValue({
+    platform: "ios",
+    canStartLocalHub: false,
+    canNativeNotify: true,
+    nativeBackgroundNotify: true,
+    canManageBatteryOptimization: false,
+    canAutoUpdate: false,
+    canScanQr: true,
+    hasHardwareKeyboard: false,
+  });
+  const running = { ...session, status: "running" as const };
+  useMesh.setState({ sessions: [running], activeId: running.id });
+  render(<Composer session={running} />);
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+  expect(input.getAttribute("enterKeyHint")).toBe("enter");
+
+  fireEvent.compositionStart(input);
+  input.value = "手机中文";
+  fireEvent.compositionEnd(input);
+  expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
+  expect(connection.invoke).not.toHaveBeenCalled();
+
+  input.blur();
+  fireEvent.click(screen.getByRole("button", { name: "停止当前执行" }));
+  expect(connection.invoke).toHaveBeenCalledWith({
+    type: "interrupt_session",
+    session_id: running.id,
+  });
+  expect(document.activeElement).not.toBe(input);
+  expect(useMesh.getState().drafts[running.id]?.text).toBe("手机中文");
+
+  vi.mocked(connection.invoke).mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "插话" }));
+  await waitFor(() =>
+    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "send_message", text: "手机中文", steer: true }),
+    ),
+  );
+});
+
+it("Mac 停止保留草稿与输入框焦点，切换不串草稿，弹窗打开时不抢焦点", () => {
+  const running = { ...session, status: "running" as const };
+  const other = makeSession({ id: "s2", title: "会话二", provider: "codex", model: "mock" });
+  useMesh.setState({
+    sessions: [running, other],
+    activeId: running.id,
+    drafts: {
+      [running.id]: { text: "还在写", images: [] },
+      [other.id]: { text: "另一条", images: [] },
+    },
+  });
+
+  const view = render(<Composer session={running} />);
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+  expect(document.activeElement).toBe(input);
+  expect(input.selectionStart).toBe(3);
+
+  // 点击停止时 mousedown 不抢走光标，键盘触发点击也能把焦点交回输入框
+  const stop = screen.getByRole("button", { name: "停止当前执行" });
+  expect(fireEvent.mouseDown(stop)).toBe(false);
+  stop.focus();
+  fireEvent.click(stop);
+  expect(document.activeElement).toBe(input);
+  expect(useMesh.getState().drafts[running.id]?.text).toBe("还在写");
+
+  // 切会话草稿保持独立
+  view.rerender(<Composer session={other} />);
+  expect(input.value).toBe("另一条");
+  expect(useMesh.getState().drafts[running.id]?.text).toBe("还在写");
+
+  // 弹窗打开时不抢焦点
+  const outside = document.createElement("button");
+  document.body.appendChild(outside);
+  outside.focus();
+  act(() => {
+    useMesh.setState((s) => ({ dialog: { kind: "new_hub" }, focusTick: s.focusTick + 1 }));
+  });
+  expect(document.activeElement).toBe(outside);
+  outside.remove();
 });

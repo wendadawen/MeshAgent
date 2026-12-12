@@ -64,6 +64,7 @@ export function Composer(
   const [modelOpen, setModelOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  const composingRef = useRef(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const modelRef = useRef<HTMLDivElement>(null);
@@ -79,6 +80,20 @@ export function Composer(
   const model = models.find((m) => m.id === session.model);
   const imagesOk = model?.supports_image ?? true;
   const hasInput = draft.text.trim().length > 0 || draft.images.length > 0;
+
+  const focusInput = useCallback(() => {
+    const el = input.current;
+    if (!el || archived || document.activeElement === el) return;
+    el.focus({ preventScroll: true });
+    const end = el.value.length;
+    el.setSelectionRange(end, end);
+  }, [archived]);
+
+  useEffect(() => {
+    setModelOpen(false);
+    composingRef.current = false;
+  }, [sid]);
+
   useEffect(() => {
     if (!composerInsert || composerInsert.sessionId !== sid) return;
     const latest = draftOf(sid);
@@ -88,22 +103,29 @@ export function Composer(
   }, [composerInsert, sid]);
 
   useEffect(() => {
-    if (hasKeyboard && !archived) input.current?.focus({ preventScroll: true });
-  }, [sid, focusTick, hasKeyboard, archived]);
+    if (!hasKeyboard || archived) return;
+    const state = useMesh.getState();
+    if (state.dialog || state.lightbox) return;
+    focusInput();
+  }, [sid, focusTick, hasKeyboard, archived, focusInput]);
 
-  const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draft, ...patch });
+  const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draftOf(sid), ...patch });
 
   const canSend =
     !archived && connected && ready && hasInput && (imagesOk || draft.images.length === 0);
   const submit = async (inline = steer) => {
-    if (!canSend || sendingRef.current) return;
-    const rawText = draft.text;
-    const images = draft.images;
+    const current = draftOf(sid);
+    const liveInput = current.text.trim().length > 0 || current.images.length > 0;
+    const canSubmit =
+      !archived && connected && ready && liveInput && (imagesOk || current.images.length === 0);
+    if (!canSubmit || sendingRef.current) return;
+    const rawText = current.text;
+    const images = current.images;
     sendingRef.current = true;
     setSending(true);
     try {
       if (props.start) {
-        await props.start.onSend(draft);
+        await props.start.onSend(current);
         return;
       }
       const ok = await send(sid, rawText, images, inline);
@@ -120,12 +142,15 @@ export function Composer(
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (isComposing(e)) return;
-    if (e.key !== "Enter" || !hasKeyboard) return;
+    if (e.defaultPrevented || composingRef.current || isComposing(e)) return;
+    if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
-    if (!(sendKey === "mod" ? mod : !e.shiftKey && !mod)) return;
+    const wantsSend =
+      sendKey === "mod" ? mod && !e.shiftKey && !e.altKey : !mod && !e.shiftKey && !e.altKey;
+    if (!wantsSend) return;
     e.preventDefault();
-    if (hasInput) void submit();
+    const current = draftOf(sid);
+    if (current.text.trim().length > 0 || current.images.length > 0) void submit();
   };
 
   const addImages = async (files: File[]) => {
@@ -233,6 +258,7 @@ export function Composer(
             ref={input}
             rows={1}
             disabled={archived}
+            enterKeyHint={hasKeyboard && sendKey === "enter" ? "send" : "enter"}
             value={draft.text}
             placeholder={
               archived
@@ -240,139 +266,171 @@ export function Composer(
                 : `发消息给 ${VENDOR_NAME[session.provider]}`
             }
             onChange={(e) => update({ text: e.target.value })}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              if (e.currentTarget.value !== draftOf(sid).text) {
+                update({ text: e.currentTarget.value });
+              }
+            }}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
+            onBlur={(e) => {
+              setFocused(false);
+              if (composingRef.current) {
+                composingRef.current = false;
+                if (e.currentTarget.value !== draftOf(sid).text) {
+                  update({ text: e.currentTarget.value });
+                }
+              }
+            }}
           />
         </div>
         <div className={styles.ctl}>
-          <IconButton
-            disabled={archived || !imagesOk}
-            title={
-              archived
-                ? "已归档会话"
-                : imagesOk
-                  ? "添加图片"
-                  : `${model?.label ?? session.model} 不支持图片`
-            }
-            onClick={() => file.current?.click()}
-          >
-            <Icon name="image" size={16} />
-          </IconButton>
-          <input
-            ref={file}
-            type="file"
-            accept="image/*"
-            multiple
-            hidden
-            onChange={(e) => {
-              void addImages(Array.from(e.target.files ?? []));
-              e.target.value = "";
-            }}
-          />
-          <div className={styles.modelAnchor} ref={modelRef}>
+          <div className={styles.tools}>
+            <IconButton
+              disabled={archived || !imagesOk}
+              title={
+                archived
+                  ? "已归档会话"
+                  : imagesOk
+                    ? "添加图片"
+                    : `${model?.label ?? session.model} 不支持图片`
+              }
+              onClick={() => file.current?.click()}
+            >
+              <Icon name="image" size={16} />
+            </IconButton>
+            <input
+              ref={file}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                void addImages(Array.from(e.target.files ?? []));
+                e.target.value = "";
+              }}
+            />
+            <div className={styles.modelAnchor} ref={modelRef}>
+              <button
+                type="button"
+                disabled={archived}
+                className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
+                onClick={() => setModelOpen((v) => !v)}
+              >
+                <VendorMark kind={session.provider} size="mark" />
+                <span className={styles.chipLabel}>
+                  {modelLabel(
+                    models,
+                    session.model,
+                    session.effort,
+                    session.fast,
+                    session.thinking,
+                    session.context_tier,
+                  )}
+                </span>
+                <Icon name="chevD" size={12} />
+              </button>
+              {modelOpen && !archived ? (
+                <ModelMenu
+                  session={session}
+                  busy={busy}
+                  onChoose={props.start?.onChoose}
+                  onClose={closeModel}
+                />
+              ) : null}
+            </div>
             <button
               type="button"
-              disabled={archived}
-              className={modelOpen ? `${styles.chip} ${styles.chipOn}` : styles.chip}
-              onClick={() => setModelOpen((v) => !v)}
+              disabled={archived || (!isAdmin && session.permission === "ask")}
+              className={
+                session.permission === "ask"
+                  ? `${styles.chip} ${styles.perm} ${styles.chipAsk}`
+                  : `${styles.chip} ${styles.perm}`
+              }
+              aria-label={
+                session.permission === "ask"
+                  ? isAdmin
+                    ? "当前权限：需审批，点击切换全自动"
+                    : "当前权限：需审批（仅管理员可切换全自动）"
+                  : "当前权限：全自动，点击切换需审批"
+              }
+              title={
+                session.permission === "ask"
+                  ? isAdmin
+                    ? "需审批"
+                    : "需审批（仅管理员可切换全自动）"
+                  : "全自动"
+              }
+              onClick={() => {
+                const next = session.permission === "ask" ? "auto" : "ask";
+                if (props.start) props.start.onPermission(next);
+                else void setPermission(sid, next);
+              }}
             >
-              <VendorMark kind={session.provider} size="mark" />
-              <span className={styles.chipLabel}>
-                {modelLabel(
-                  models,
-                  session.model,
-                  session.effort,
-                  session.fast,
-                  session.thinking,
-                  session.context_tier,
-                )}
+              <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />
+              <span className={styles.permLabel}>
+                {session.permission === "ask" ? "需审批" : "全自动"}
               </span>
-              <Icon name="chevD" size={12} />
             </button>
-            {modelOpen && !archived ? (
-              <ModelMenu
-                session={session}
-                busy={busy}
-                onChoose={props.start?.onChoose}
-                onClose={closeModel}
-              />
-            ) : null}
           </div>
-          <button
-            type="button"
-            disabled={archived || (!isAdmin && session.permission === "ask")}
-            className={
-              session.permission === "ask" ? `${styles.chip} ${styles.chipAsk}` : styles.chip
-            }
-            aria-label={
-              session.permission === "ask"
-                ? isAdmin
-                  ? "当前权限：需审批，点击切换全自动"
-                  : "当前权限：需审批（仅管理员可切换全自动）"
-                : "当前权限：全自动，点击切换需审批"
-            }
-            title={
-              session.permission === "ask"
-                ? isAdmin
-                  ? "需审批"
-                  : "需审批（仅管理员可切换全自动）"
-                : "全自动"
-            }
-            onClick={() => {
-              const next = session.permission === "ask" ? "auto" : "ask";
-              if (props.start) props.start.onPermission(next);
-              else void setPermission(sid, next);
-            }}
-          >
-            <Icon name={session.permission === "ask" ? "shield" : "bolt"} size={14} />
-            <span className={styles.permLabel}>
-              {session.permission === "ask" ? "需审批" : "全自动"}
-            </span>
-          </button>
-          <span className={styles.spacer} />
-          {busy && !archived ? (
+          <div className={styles.actions}>
+            {busy && !archived ? (
+              <button
+                type="button"
+                className={styles.stop}
+                disabled={!connected}
+                aria-label="停止当前执行"
+                title="停止当前执行"
+                onMouseDown={(e) => {
+                  if (hasKeyboard) e.preventDefault();
+                }}
+                onClick={() => {
+                  void interrupt(sid);
+                  if (hasKeyboard) focusInput();
+                }}
+              >
+                <Icon name="stop" size={12} />
+                <span className={styles.actionName}>停止</span>
+              </button>
+            ) : null}
+            {steer ? (
+              <button
+                type="button"
+                title="加入排队"
+                aria-label="加入排队"
+                className={styles.queueSend}
+                disabled={!canSend || sending}
+                onClick={() => {
+                  void submit(false);
+                  if (hasKeyboard) focusInput();
+                }}
+              >
+                排队
+              </button>
+            ) : null}
             <button
               type="button"
-              className={`${styles.send} ${styles.stop}`}
-              disabled={!connected}
-              aria-label="停止当前执行"
-              title="停止当前执行"
-              onClick={() => void interrupt(sid)}
-            >
-              <Icon name="stop" size={14} />
-            </button>
-          ) : null}
-          {steer ? (
-            <button
-              type="button"
-              title="加入排队"
-              aria-label="加入排队"
-              className={styles.queueSend}
+              className={busy ? `${styles.send} ${styles.sendText}` : styles.send}
               disabled={!canSend || sending}
-              onClick={() => void submit(false)}
+              title={primary}
+              aria-label={primary}
+              onClick={() => {
+                void submit();
+                if (hasKeyboard) focusInput();
+              }}
             >
-              排队
+              {busy ? (
+                <span className={styles.actionName}>{steer ? "插话" : "排队"}</span>
+              ) : (
+                <Icon name="up" size={16} />
+              )}
             </button>
-          ) : null}
-          <button
-            type="button"
-            className={styles.send}
-            disabled={!canSend || sending}
-            title={primary}
-            aria-label={primary}
-            onClick={() => {
-              void submit();
-              if (hasKeyboard) input.current?.focus({ preventScroll: true });
-            }}
-          >
-            {busy ? (
-              <span className={styles.actionName}>{steer ? "插话" : "排队"}</span>
-            ) : (
-              <Icon name="up" size={16} />
-            )}
-          </button>
+          </div>
         </div>
       </div>
     </>
