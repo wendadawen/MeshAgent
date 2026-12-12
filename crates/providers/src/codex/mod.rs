@@ -3,6 +3,7 @@
 mod conn;
 mod map;
 mod quota;
+mod routing;
 mod session;
 mod tools;
 mod usage;
