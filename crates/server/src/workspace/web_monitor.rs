@@ -211,6 +211,7 @@ async fn cdp_command(
     id: u64,
     method: &str,
     params: Value,
+    mut buffered: Option<&mut Vec<Value>>,
 ) -> Result<(), WorkspaceError> {
     tokio::time::timeout(HTTP_TIMEOUT, async {
         ws.send(cdp_request(id, method, params))
@@ -218,14 +219,20 @@ async fn cdp_command(
             .map_err(|err| WorkspaceError::BrowserConnection(err.to_string()))?;
         while let Some(Ok(message)) = ws.next().await {
             if let Message::Text(text) = message
-                && let Ok(response) = serde_json::from_str::<Value>(&text)
-                && response.get("id").and_then(Value::as_u64) == Some(id)
+                && let Ok(payload) = serde_json::from_str::<Value>(&text)
             {
-                return if let Some(err) = response.get("error") {
-                    Err(WorkspaceError::BrowserConnection(err.to_string()))
-                } else {
-                    Ok(())
-                };
+                if payload.get("id").and_then(Value::as_u64) == Some(id) {
+                    return if let Some(err) = payload.get("error") {
+                        Err(WorkspaceError::BrowserConnection(err.to_string()))
+                    } else {
+                        Ok(())
+                    };
+                }
+                if let Some(events) = buffered.as_deref_mut()
+                    && payload.get("method").is_some()
+                {
+                    events.push(payload);
+                }
             }
         }
         Err(WorkspaceError::BrowserConnection("浏览器连接已关闭".into()))
@@ -266,30 +273,37 @@ impl MonitorEvents {
                         continue;
                     };
                     let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
-                    let Some(params) = event.get("params") else { continue };
-                    match event.get("method").and_then(Value::as_str) {
-                        Some("Target.targetCreated" | "Target.targetInfoChanged") => {
-                            self.target_info(params).await;
-                        }
-                        Some("Browser.downloadWillBegin") if self.dir.is_some() => {
-                            if let (Some(dir), Some(id)) = (&self.dir, valid_guid(params))
-                                && !self.download_begin(dir, id, params).await
-                            {
-                                let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.send(
-                                    cdp_request(next_id, "Browser.cancelDownload", json!({ "guid": id }))
-                                )).await;
-                                next_id += 1;
-                            }
-                        }
-                        Some("Browser.downloadProgress") if self.dir.is_some() => {
-                            self.downloads.progress(&self.endpoint, params).await;
-                        }
-                        _ => {}
+                    if let Some(cancel_guid) = self.handle_event(&event).await {
+                        let _ = tokio::time::timeout(HTTP_TIMEOUT, ws.send(
+                            cdp_request(next_id, "Browser.cancelDownload", json!({ "guid": cancel_guid }))
+                        )).await;
+                        next_id += 1;
                     }
                 }
             }
         }
         self.downloads.mark_interrupted(&self.endpoint).await;
+    }
+
+    async fn handle_event(&self, event: &Value) -> Option<String> {
+        let params = event.get("params")?;
+        match event.get("method").and_then(Value::as_str) {
+            Some("Target.targetCreated" | "Target.targetInfoChanged") => {
+                self.target_info(params).await;
+            }
+            Some("Browser.downloadWillBegin") if self.dir.is_some() => {
+                if let (Some(dir), Some(id)) = (&self.dir, valid_guid(params))
+                    && !self.download_begin(dir, id, params).await
+                {
+                    return Some(id.to_owned());
+                }
+            }
+            Some("Browser.downloadProgress") if self.dir.is_some() => {
+                self.downloads.progress(&self.endpoint, params).await;
+            }
+            _ => {}
+        }
+        None
     }
 
     async fn target_info(&self, params: &Value) {
@@ -302,22 +316,18 @@ impl MonitorEvents {
         let Some(id) = target.get("targetId").and_then(Value::as_str) else {
             return;
         };
-        let Some(url) = target.get("url").and_then(Value::as_str) else {
-            return;
-        };
+        let url = target.get("url").and_then(Value::as_str);
+        let opener_id = target.get("openerId").and_then(Value::as_str);
+        let opener_frame_id = target.get("openerFrameId").and_then(Value::as_str);
         let mut owners = self.owners.lock().await;
         if !owners.is_browser(&self.endpoint) {
             return;
         }
         if owners.owner_of(id).is_some() {
-            owners.update_url(id, url);
-        } else if let Some(owner) = target
-            .get("openerId")
-            .and_then(Value::as_str)
-            .and_then(|opener| owners.owner_of(opener))
-            .map(str::to_owned)
-        {
-            owners.register(id, &owner, Some(url));
+            if let Some(url) = url {
+                owners.update_url(id, url);
+            }
+        } else if let Some(owner) = owners.claim_from_opener(id, opener_id, opener_frame_id, url) {
             let _ = self.events.send(EventEnvelope {
                 seq: 0,
                 ts: Utc::now().timestamp_millis(),
@@ -333,11 +343,15 @@ impl MonitorEvents {
     async fn download_begin(&self, dir: &Path, id: &str, params: &Value) -> bool {
         let owner = {
             let owners = self.owners.lock().await;
-            params
-                .get("frameId")
-                .and_then(Value::as_str)
-                .and_then(|id| owners.owner_of(id))
-                .map(str::to_owned)
+            if !owners.is_browser(&self.endpoint) {
+                None
+            } else {
+                params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| owners.owner_of(id))
+                    .map(str::to_owned)
+            }
         };
         let name = suggested_name(params);
         let Some(new_owner) = self
@@ -378,15 +392,17 @@ impl WebPreviewManager {
             return Ok(());
         }
         let mut ws = connect_cdp_socket(endpoint).await?;
+        let mut initial_events = Vec::new();
         cdp_command(
             &mut ws,
             1,
             "Target.setDiscoverTargets",
             json!({ "discover": true }),
+            Some(&mut initial_events),
         )
         .await?;
         let download_dir = if managed {
-            match self.configure_downloads(&mut ws).await {
+            match self.configure_downloads(&mut ws, &mut initial_events).await {
                 Ok(dir) => Some(dir),
                 Err(err) => {
                     tracing::warn!("Chrome 下载暂存不可用: {err}");
@@ -403,6 +419,19 @@ impl WebPreviewManager {
             downloads: Arc::clone(&self.downloads),
             events: self.ephemeral_tx.clone(),
         };
+        for event in initial_events {
+            if let Some(cancel_guid) = events.handle_event(&event).await {
+                let _ = tokio::time::timeout(
+                    HTTP_TIMEOUT,
+                    ws.send(cdp_request(
+                        0,
+                        "Browser.cancelDownload",
+                        json!({ "guid": cancel_guid }),
+                    )),
+                )
+                .await;
+            }
+        }
         let task = tokio::spawn(events.run(ws));
         *monitor = Some(BrowserMonitor {
             endpoint: endpoint.to_owned(),
@@ -412,7 +441,11 @@ impl WebPreviewManager {
         Ok(())
     }
 
-    async fn configure_downloads(&self, ws: &mut CdpSocket) -> Result<PathBuf, WorkspaceError> {
+    async fn configure_downloads(
+        &self,
+        ws: &mut CdpSocket,
+        buffered: &mut Vec<Value>,
+    ) -> Result<PathBuf, WorkspaceError> {
         tokio::fs::create_dir_all(&self.download_dir)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -428,6 +461,7 @@ impl WebPreviewManager {
                 "downloadPath": dir,
                 "eventsEnabled": true,
             }),
+            Some(buffered),
         )
         .await?;
         Ok(dir)
@@ -505,7 +539,14 @@ impl WebPreviewManager {
         if let Some(endpoint) = endpoint {
             let result = async {
                 let mut ws = connect_cdp_socket(&endpoint).await?;
-                cdp_command(&mut ws, 1, "Browser.cancelDownload", json!({ "guid": id })).await
+                cdp_command(
+                    &mut ws,
+                    1,
+                    "Browser.cancelDownload",
+                    json!({ "guid": id }),
+                    None,
+                )
+                .await
             }
             .await;
             let entries = self.downloads.entries.lock().await;

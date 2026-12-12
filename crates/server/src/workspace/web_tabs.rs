@@ -2,12 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use mesh_protocol::CdpTargetInfo;
 use serde::{Deserialize, Serialize};
-
-const POPUP_CLAIM_WINDOW: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct OwnedTab {
@@ -28,14 +25,14 @@ struct TabSnapshot {
 pub(super) struct TabOwnership {
     storage_path: Option<PathBuf>,
     snapshot: TabSnapshot,
-    known: HashSet<String>,
-    last_interaction: Option<(String, Instant)>,
+    /// 仅记录自有托管浏览器首次接入时唯一空白启动页，防止抢占外部或并发会话空白页。
+    initial_blank: Option<String>,
 }
 
 impl TabOwnership {
     pub(super) fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("runtime/web-tabs.json");
-        let snapshot = std::fs::read(&path)
+        let mut snapshot = std::fs::read(&path)
             .ok()
             .map(|bytes| {
                 if let Ok(snapshot) = serde_json::from_slice(&bytes) {
@@ -62,12 +59,21 @@ impl TabOwnership {
                 }
             })
             .unwrap_or_default();
-        let known = snapshot.tabs.keys().cloned().collect();
+        snapshot.tabs.retain(|id, tab| {
+            if id.is_empty() || tab.owner_id.trim().is_empty() {
+                return false;
+            }
+            tab.url = tab
+                .url
+                .as_deref()
+                .and_then(restorable_url)
+                .map(str::to_owned);
+            true
+        });
         Self {
             storage_path: Some(path),
             snapshot,
-            known,
-            last_interaction: None,
+            initial_blank: None,
         }
     }
 
@@ -91,12 +97,14 @@ impl TabOwnership {
 
     /// 只有调试实例标识变更才保留丢失标签待恢复；同一实例内正常关闭的页面由清单同步删除。
     pub(super) fn select_browser(&mut self, browser: &str, managed: bool, live: &[CdpTargetInfo]) {
+        let live_ids: HashSet<&str> = live.iter().map(|target| target.id.as_str()).collect();
         if self.snapshot.browser.as_deref() != Some(browser) {
             let old_managed = self.snapshot.managed;
-            self.known = live.iter().map(|target| target.id.clone()).collect();
-            self.last_interaction = None;
             self.snapshot.tabs.retain(|id, tab| {
-                if tab.restore_pending || self.known.contains(id) {
+                if live_ids.contains(id.as_str()) {
+                    tab.restore_pending = false;
+                    true
+                } else if tab.restore_pending {
                     true
                 } else if old_managed {
                     tab.restore_pending = true;
@@ -105,12 +113,32 @@ impl TabOwnership {
                     false
                 }
             });
+            self.initial_blank = (managed
+                && live.len() == 1
+                && is_blank_url(&live[0].url)
+                && !self.snapshot.tabs.contains_key(&live[0].id))
+            .then(|| live[0].id.clone());
             self.snapshot.browser = Some(browser.to_owned());
             self.snapshot.managed = managed;
             self.persist();
-        } else if self.snapshot.managed != managed {
-            self.snapshot.managed = managed;
-            self.persist();
+        } else {
+            let mut dirty = false;
+            if self.snapshot.managed != managed {
+                self.snapshot.managed = managed;
+                dirty = true;
+            }
+            if !managed {
+                self.initial_blank = None;
+            }
+            for (id, tab) in &mut self.snapshot.tabs {
+                if tab.restore_pending && live_ids.contains(id.as_str()) {
+                    tab.restore_pending = false;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.persist();
+            }
         }
     }
 
@@ -159,7 +187,12 @@ impl TabOwnership {
     }
 
     pub(super) fn register(&mut self, target_id: &str, owner_id: &str, url: Option<&str>) -> bool {
-        self.known.insert(target_id.to_owned());
+        if target_id.is_empty() || owner_id.trim().is_empty() {
+            return false;
+        }
+        if self.initial_blank.as_deref() == Some(target_id) {
+            self.initial_blank = None;
+        }
         if self.owner_of(target_id) == Some(owner_id) {
             self.update_url(target_id, url.unwrap_or_default());
             return false;
@@ -197,7 +230,9 @@ impl TabOwnership {
     }
 
     pub(super) fn remove(&mut self, target_id: &str) -> Option<String> {
-        self.known.remove(target_id);
+        if self.initial_blank.as_deref() == Some(target_id) {
+            self.initial_blank = None;
+        }
         let prev = self.snapshot.tabs.remove(target_id);
         if prev.is_some() {
             self.persist();
@@ -205,8 +240,26 @@ impl TabOwnership {
         prev.map(|tab| tab.owner_id)
     }
 
-    pub(super) fn note_interaction(&mut self, owner_id: &str) {
-        self.last_interaction = Some((owner_id.to_owned(), Instant::now()));
+    /// 交互时间不能证明不明标签来源，保留空实现以兼容现有调用方。
+    pub(super) fn note_interaction(&mut self, _owner_id: &str) {}
+
+    /// 仅在目标尚无归属且具备可信来源（openerId 或主框架 openerFrameId）时继承原会话归属。
+    pub(super) fn claim_from_opener(
+        &mut self,
+        target_id: &str,
+        opener_id: Option<&str>,
+        opener_frame_id: Option<&str>,
+        url: Option<&str>,
+    ) -> Option<String> {
+        if target_id.is_empty() || self.owner_of(target_id).is_some() {
+            return None;
+        }
+        let source = opener_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| opener_frame_id.filter(|id| !id.is_empty()))?;
+        let owner = self.owner_of(source)?.to_owned();
+        self.register(target_id, &owner, url);
+        Some(owner)
     }
 
     pub(super) fn claim_proxy_page(
@@ -224,8 +277,14 @@ impl TabOwnership {
             }
             return (owned, false);
         }
-        let opener_owned = opener_id.is_some_and(|op| self.owner_of(op) == Some(owner_id));
-        if creating || opener_owned {
+        if let Some(opener) = opener_id.filter(|id| !id.is_empty()) {
+            if self.owner_of(opener) == Some(owner_id) {
+                self.register(target_id, owner_id, url);
+                return (true, true);
+            }
+            return (false, false);
+        }
+        if creating {
             self.register(target_id, owner_id, url);
             return (true, true);
         }
@@ -242,31 +301,15 @@ impl TabOwnership {
         self.snapshot
             .tabs
             .retain(|id, tab| tab.restore_pending || live_ids.contains(id.as_str()));
-        self.known.retain(|id| live_ids.contains(id.as_str()));
-        let mut dirty = self.snapshot.tabs.len() != prev_len;
-        if let Some(owner) = owner_id
-            && self
-                .last_interaction
-                .as_ref()
-                .is_some_and(|(id, at)| id == owner && at.elapsed() <= POPUP_CLAIM_WINDOW)
+        if let Some(initial) = self.initial_blank.as_deref()
+            && !live.iter().any(|t| {
+                t.id == initial && is_blank_url(&t.url) && !self.snapshot.tabs.contains_key(&t.id)
+            })
         {
-            for target in live {
-                if !self.known.contains(&target.id) && !self.snapshot.tabs.contains_key(&target.id)
-                {
-                    self.snapshot.tabs.insert(
-                        target.id.clone(),
-                        OwnedTab {
-                            owner_id: owner.to_owned(),
-                            url: restorable_url(&target.url).map(str::to_owned),
-                            restore_pending: false,
-                        },
-                    );
-                    dirty = true;
-                }
-            }
+            self.initial_blank = None;
         }
+        let mut dirty = self.snapshot.tabs.len() != prev_len;
         for target in live {
-            self.known.insert(target.id.clone());
             dirty |= self.record_url(&target.id, &target.url);
         }
         if dirty {
@@ -283,9 +326,14 @@ impl TabOwnership {
         live: &[CdpTargetInfo],
         owner_id: &str,
     ) -> Option<CdpTargetInfo> {
-        let found = live
-            .iter()
-            .find(|t| !self.snapshot.tabs.contains_key(&t.id) && is_blank_url(&t.url))?;
+        if !self.snapshot.managed {
+            self.initial_blank = None;
+            return None;
+        }
+        let initial_id = self.initial_blank.take()?;
+        let found = live.iter().find(|t| {
+            t.id == initial_id && !self.snapshot.tabs.contains_key(&t.id) && is_blank_url(&t.url)
+        })?;
         self.register(&found.id, owner_id, None);
         Some(found.clone())
     }
@@ -303,9 +351,6 @@ impl TabOwnership {
             dirty = true;
             false
         });
-        for id in &ids {
-            self.known.remove(id);
-        }
         if dirty {
             self.persist();
         }
@@ -350,8 +395,14 @@ mod tests {
 
     #[test]
     fn isolates_tabs_by_root_owner_and_claims_initial_blank_once() {
+        let mut ext = TabOwnership::default();
+        let ext_live = vec![tab("ext-0", "chrome://newtab/")];
+        ext.select_browser("ws://127.0.0.1:9222/devtools/browser/ext", false, &ext_live);
+        assert!(ext.claim_unowned_blank(&ext_live, "root-a").is_none());
+
         let mut book = TabOwnership::default();
         let initial = vec![tab("t0", "about:blank")];
+        book.select_browser("ws://127.0.0.1:9222/devtools/browser/m0", true, &initial);
 
         assert!(book.sync_and_filter(&initial, Some("root-a")).is_empty());
         let claimed = book.claim_unowned_blank(&initial, "root-a");
@@ -360,38 +411,53 @@ mod tests {
         assert!(book.sync_and_filter(&initial, Some("root-b")).is_empty());
         assert!(book.claim_unowned_blank(&initial, "root-b").is_none());
 
+        let with_race = vec![tab("t0", "https://a.test"), tab("t-race", "about:blank")];
+        assert!(book.claim_unowned_blank(&with_race, "root-b").is_none());
+
         book.register("t1", "root-b", None);
         let both = vec![tab("t0", "https://a.test"), tab("t1", "https://b.test")];
-        let a_tabs = book.sync_and_filter(&both, Some("root-a"));
-        let b_tabs = book.sync_and_filter(&both, Some("root-b"));
-        assert_eq!(a_tabs.len(), 1);
-        assert_eq!(a_tabs[0].id, "t0");
-        assert_eq!(b_tabs.len(), 1);
-        assert_eq!(b_tabs[0].id, "t1");
+        assert_eq!(book.sync_and_filter(&both, Some("root-a"))[0].id, "t0");
+        assert_eq!(book.sync_and_filter(&both, Some("root-b"))[0].id, "t1");
     }
 
     #[test]
-    fn claims_popup_tab_for_interacting_owner_and_cleans_up_on_archive() {
+    fn claims_popup_tab_by_opener_and_cleans_up_on_archive() {
         let mut book = TabOwnership::default();
         book.register("t0", "root-a", None);
         book.register("t1", "root-b", None);
-        let before = vec![tab("t0", "https://a.test"), tab("t1", "https://b.test")];
-        assert_eq!(book.sync_and_filter(&before, Some("root-a")).len(), 1);
+        assert_eq!(
+            book.claim_from_opener("t_popup", Some("t0"), None, Some("https://docs.test"))
+                .as_deref(),
+            Some("root-a")
+        );
+        assert_eq!(
+            book.claim_from_opener("t_noopener", None, Some("t1"), Some("https://b.test/sub"))
+                .as_deref(),
+            Some("root-b")
+        );
+        assert_eq!(
+            book.claim_from_opener("t_orphan", Some("t_missing"), None, None),
+            None
+        );
 
+        book.note_interaction("root-b");
         book.note_interaction("root-a");
         let after = vec![
             tab("t0", "https://a.test"),
             tab("t1", "https://b.test"),
             tab("t_popup", "https://docs.test"),
+            tab("t_noopener", "https://b.test/sub"),
+            tab("t_orphan", "https://orphan.test"),
+            tab("t_unknown", "https://unknown.test"),
         ];
         let a_tabs = book.sync_and_filter(&after, Some("root-a"));
         assert_eq!(a_tabs.len(), 2);
         assert!(a_tabs.iter().any(|t| t.id == "t_popup"));
-        assert_eq!(book.sync_and_filter(&after, Some("root-b")).len(), 1);
+        assert_eq!(book.sync_and_filter(&after, Some("root-b")).len(), 2);
+        assert_eq!(book.owner_of("t_unknown"), None);
 
-        let closed = book.take_owner_tabs("root-a");
-        assert_eq!(closed.len(), 2);
-        assert_eq!(book.sync_and_filter(&after, Some("root-b")).len(), 1);
+        assert_eq!(book.take_owner_tabs("root-a").len(), 2);
+        assert_eq!(book.sync_and_filter(&after, Some("root-b")).len(), 2);
     }
 
     #[test]
@@ -417,12 +483,22 @@ mod tests {
             book.claim_proxy_page("t-pop", Some("t-a"), "root-a", false, None),
             (true, true)
         );
+        assert_eq!(
+            book.claim_proxy_page("t-pop-b", Some("t-b"), "root-a", true, None),
+            (false, false)
+        );
+        assert_eq!(
+            book.claim_proxy_page("t-pop-ext", Some("t-ext"), "root-a", true, None),
+            (false, false)
+        );
 
         let reloaded = TabOwnership::load(&dir);
         assert_eq!(reloaded.owner_of("t-a"), Some("root-a"));
         assert_eq!(reloaded.owner_of("t-b"), Some("root-b"));
         assert_eq!(reloaded.owner_of("t-new"), Some("root-a"));
         assert_eq!(reloaded.owner_of("t-pop"), Some("root-a"));
+        assert_eq!(reloaded.owner_of("t-pop-b"), None);
+        assert_eq!(reloaded.owner_of("t-pop-ext"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -447,6 +523,13 @@ mod tests {
         ];
         reopened.select_browser("old", true, &live);
         assert!(reopened.pending_restore().is_empty());
+        // 临时切走再回到原实例时，仍存活的旧页直接恢复归属、不进入待重建列表。
+        reopened.select_browser("ext", false, &[]);
+        assert_eq!(reopened.pending_restore().len(), 2);
+        reopened.select_browser("old", true, &live);
+        assert!(reopened.pending_restore().is_empty());
+        assert_eq!(reopened.owner_of("a"), Some("root-a"));
+
         reopened.select_browser("new", true, &[]);
         let mut pending = reopened.pending_restore();
         pending.sort_by(|a, b| a.0.cmp(&b.0));
@@ -462,6 +545,35 @@ mod tests {
         assert_eq!(reopened.take_owner_tabs("root-b"), Vec::<String>::new());
         assert!(reopened.pending_restore().is_empty());
         assert_eq!(TabOwnership::load(&dir).owner_of("new-a"), Some("root-a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_snapshot_preserves_live_owners_drops_dead_and_hides_unknown() {
+        let dir = std::env::temp_dir().join(format!("mesh-web-legacy-{}", uuid::Uuid::new_v4()));
+        let runtime = dir.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("web-tabs.json"),
+            r#"{"t-live":"root-a","t-dead":"root-b","t-empty":"  "}"#,
+        )
+        .unwrap();
+
+        let mut book = TabOwnership::load(&dir);
+        let live = vec![
+            tab("t-live", "https://a.test/child-work"),
+            tab("t-unknown", "https://ext.test/other"),
+        ];
+        book.select_browser("ws://127.0.0.1:9222/devtools/browser/b1", true, &live);
+        assert!(book.pending_restore().is_empty());
+        assert_eq!(book.owner_of("t-live"), Some("root-a"));
+        assert_eq!(book.owner_of("t-dead"), None);
+        assert_eq!(book.owner_of("t-unknown"), None);
+
+        let a_tabs = book.sync_and_filter(&live, Some("root-a"));
+        assert_eq!(a_tabs.len(), 1);
+        assert_eq!(a_tabs[0].id, "t-live");
+        assert!(book.sync_and_filter(&live, Some("root-b")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
