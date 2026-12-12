@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -46,8 +46,6 @@ pub struct SessionManager {
     pub(super) engine: Engine,
     pub(super) lives: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
     idle_minutes: Arc<AtomicU32>,
-    pause_claims: Mutex<HashMap<String, controls::PauseClaim>>,
-    pause_seq: AtomicU64,
 }
 
 impl SessionManager {
@@ -75,8 +73,6 @@ impl SessionManager {
             engine,
             lives,
             idle_minutes,
-            pause_claims: Mutex::new(HashMap::new()),
-            pause_seq: AtomicU64::new(0),
         }
     }
 

@@ -1,6 +1,7 @@
 //! 会话控制行为验证：普通停止与暂停、停止全部并发暂停边界、子会话脱离独立继续、归档/恢复级联与脱离竞态。
 
 mod boundary;
+mod stop_race;
 
 use std::path::PathBuf;
 
