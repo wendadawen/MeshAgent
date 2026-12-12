@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use mesh_connector::HubConnector;
-use mesh_protocol::{Command, Event, PermissionMode, ProviderKind};
+use mesh_protocol::{Command, Event, NativeAgentStatus, PermissionMode, ProviderKind};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -37,6 +37,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   finish('main','previous');
   ok({turn:{id:'current'}});
   delta('main','current','主任务进行中。');
+  const spawn={type:'collabAgentToolCall',id:'spawn-1',tool:'spawnAgent',status:'completed',senderThreadId:'main',
+    receiverThreadIds:['worker-1'],model:'worker-model',prompt:'核对测试\n不应显示的完整内部指令',
+    agentsStates:{'worker-1':{status:'running',message:'内部草稿'}}};
+  const report=item=>note('item/completed',{threadId:'main',turnId:'current',item});
+  report({...spawn,senderThreadId:'other',receiverThreadIds:['unrelated']});
+  report(spawn);
+  report(spawn);
+  note('turn/started',{threadId:'worker-1',turn:{id:'sub-1',status:'inProgress'}});
+  finish('worker-1','stale');
+  delta('worker-1','sub-1','子代理报告不得作为正文');
+  finish('worker-1','sub-1');
   note('item/completed',{threadId:'child',turnId:'worker',item:{type:'agentMessage',id:'other',text:'子代理内部报告'}});
   note('turn/completed',{threadId:'main',turn:{status:'completed'}});
   note('turn/completed',{turn:{id:'current',status:'completed'}});
@@ -108,6 +119,33 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
     let events = collect_own_turn(&mut rx, &sid, text, EVENT_TIMEOUT).await?;
     assert_eq!(joined_text(&events), "主任务进行中。主任务完成");
     ensure_finished_ok(&events, &sid)?;
+    let updates: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let Event::NativeAgentsUpdated { agents } = &e.event {
+                Some(agents)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(updates.len(), 2, "同一状态不得重复发布，其他线程不能注册");
+    for agents in &updates {
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].id, "worker-1");
+        assert_eq!(agents[0].model.as_deref(), Some("worker-model"));
+        assert_eq!(agents[0].task.as_deref(), Some("核对测试"));
+    }
+    assert_eq!(updates[0][0].status, NativeAgentStatus::Running);
+    assert_eq!(updates[1][0].status, NativeAgentStatus::Completed);
+    let raw = serde_json::to_string(&events)?;
+    for private in [
+        "内部草稿",
+        "不应显示的完整内部指令",
+        "子代理报告不得作为正文",
+    ] {
+        assert!(!raw.contains(private));
+    }
     assert!(
         !events
             .iter()

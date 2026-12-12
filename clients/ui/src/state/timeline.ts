@@ -25,6 +25,7 @@ export const EMPTY_TIMELINE: Timeline = {
   open: null,
   firstSeq: null,
   lastSeq: 0,
+  lastChatSeq: 0,
   loaded: false,
   cleared: false,
   hasMore: false,
@@ -77,7 +78,12 @@ export function prependOlderEvents(
   let currentEntries = current.entries;
   let openOffset: number;
 
-  if (olderOpen && foldedOlder.open !== null && currentFirst?.kind === "turn") {
+  if (
+    olderOpen &&
+    foldedOlder.open !== null &&
+    currentFirst?.kind === "turn" &&
+    !currentFirst.hasStart
+  ) {
     // 较早页末尾未收口回合与当前页头部孤立回合属于同一回合的跨页切分，合并而非误判失败。
     const mergedTurn = mergeSplitTurn(olderOpen, currentFirst);
     olderEntries = foldedOlder.entries.slice(0, foldedOlder.open);
@@ -133,8 +139,13 @@ export function prependOlderEvents(
 export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
   if (env.seq <= tl.lastSeq) return tl;
   const firstSeq = tl.firstSeq === null ? env.seq : Math.min(tl.firstSeq, env.seq);
-  const t: Timeline = { ...tl, firstSeq, lastSeq: env.seq };
   const ev = env.event;
+  const t: Timeline = {
+    ...tl,
+    firstSeq,
+    lastSeq: env.seq,
+    lastChatSeq: ev.type === "native_agents_updated" ? tl.lastChatSeq : env.seq,
+  };
   switch (ev.type) {
     case "user_message": {
       const images = ev.images ?? [];
@@ -170,6 +181,12 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         open: c.entries.length,
         userPending: false,
       };
+    }
+    case "native_agents_updated": {
+      // 历史页可能从快照开始，允许补建跨页片段；迟到的快照不能重启已结束的回合。
+      if (t.open === null && (t.loaded || t.cleared || t.entries.length || t.turnCount)) return t;
+      const nativeAgents = [...new Map(ev.agents.map((agent) => [agent.id, agent])).values()];
+      return withOpenTurn(t, env, (turn) => ({ ...turn, nativeAgents }));
     }
     case "thinking_delta":
       return withOpenStream(t, env, "think", ev.text);
@@ -321,6 +338,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         loaded: t.loaded,
         cleared: true,
         lastSeq: env.seq,
+        lastChatSeq: env.seq,
         statsSeq: env.seq,
         statsAuthoritative: t.statsAuthoritative,
         context: 0,
@@ -395,6 +413,7 @@ function newTurn(t: Timeline, env: EventEnvelope, isCompact: boolean): TurnEntry
     kind: "turn",
     key: `t${env.seq}`,
     turnId: env.event.type === "turn_started" ? env.event.turn_id : undefined,
+    hasStart: env.event.type === "turn_started",
     ts: env.ts,
     parts: [],
     state: "live",

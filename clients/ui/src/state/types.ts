@@ -7,6 +7,7 @@ import type {
   DecisionActor,
   ErrorPayload,
   ImageAttachment,
+  NativeAgentProgress,
   ProviderKind,
   QuestionItem,
   QuestionOption,
@@ -135,10 +136,14 @@ export type OrphanDecision =
 
 export interface TurnEntry {
   turnId?: string;
+  /** 只有收到 turn_started 才有明确起点，不能把前一页的快照并入新轮次。 */
+  hasStart?: boolean;
   kind: "turn";
   key: string;
   ts: number;
   parts: Part[];
+  /** 本轮最后一次完整快照，不作为正文或执行步骤。未上报和明确的空快照须区分。 */
+  nativeAgents?: NativeAgentProgress[];
   state: TurnState;
   error: ErrorPayload | null;
   finishedAt: number | null;
@@ -183,6 +188,8 @@ export interface Timeline {
   /** 当前时间线已加载的最早事件序号（作为向前翻页游标）。 */
   firstSeq: number | null;
   lastSeq: number;
+  /** 「新消息」提示游标，原生子代理快照只推进去重游标 lastSeq。 */
+  lastChatSeq: number;
   /** 是否已向 Hub 拉取过初始历史。 */
   loaded: boolean;
   /** 本时间线是否已触达清屏边界（触达后不再向前翻页）。 */

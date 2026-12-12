@@ -180,13 +180,13 @@ function ChatScroll(props: {
     }
   };
   const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
-  const lastSeq = useMesh((s) => s.timelines[props.session.id]?.lastSeq ?? 0);
+  const lastChatSeq = useMesh((s) => s.timelines[props.session.id]?.lastChatSeq ?? 0);
   const hasMore = useMesh((s) => s.timelines[props.session.id]?.hasMore ?? false);
   const loadingMore = useMesh((s) => s.timelines[props.session.id]?.loadingMore ?? false);
   const onLoadEarlier = useCallback(() => {
     void loadEarlier(props.session.id);
   }, [props.session.id]);
-  const { scroll, flow, dock, away, fresh, onScroll, jump } = useChatScroll(firstSeq, lastSeq, {
+  const { scroll, flow, dock, away, fresh, onScroll, jump } = useChatScroll(firstSeq, lastChatSeq, {
     loaded,
     hasMore,
     loadingMore,

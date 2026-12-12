@@ -10,7 +10,8 @@
     "test": "vitest run",
     "fmt": "prettier --write \"src/**/*.{ts,tsx,css}\"",
     "fmt:check": "prettier --check \"src/**/*.{ts,tsx,css}\"",
-    "build": "tsc --noEmit && vite build",
+    "build": "npm run check && npm run bundle",
+    "bundle": "vite build",
     "preview": "vite preview"
   },
   "dependencies": {

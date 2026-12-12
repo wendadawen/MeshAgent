@@ -171,6 +171,9 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
   return {
     ...newer,
     ts: older.ts,
+    turnId: newer.turnId ?? older.turnId,
+    hasStart: older.hasStart,
+    nativeAgents: newer.nativeAgents ?? older.nativeAgents,
     parts: merged,
     genMs: older.genMs + newer.genMs,
     genEstTokens: older.genEstTokens + newer.genEstTokens,

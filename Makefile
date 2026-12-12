@@ -31,7 +31,7 @@ UPDATER_ARCH = $(if $(filter aarch64-apple-darwin,$(HOST)),darwin-aarch64,$(if $
 RELEASE_BASE_URL ?= https://github.com/wendadawen/MeshAgent/releases/latest/download/
 
 # 声明以下名字都是命令目标，而不是磁盘上的同名文件
-.PHONY: help install dev build release fmt test clean
+.PHONY: help install dev build release fmt test test-ui test-sessions clean
 
 # 打印常用命令菜单
 help:
@@ -43,7 +43,9 @@ help:
 	@echo "  make build     本地打包桌面应用 MeshAgent.app（内嵌后台）"
 	@echo "  make release   正式发版打包（同时生成 .app 和 .dmg，内嵌后台）"
 	@echo "  make fmt       格式化全部后端与前端代码"
-	@echo "  make test      运行全部检查、测试与前端构建（提交前跑这个）"
+	@echo "  make test-ui        前端格式、类型与行为测试（开发自检）"
+	@echo "  make test-sessions  会话归属、隔离、授权和插话回归（不请求模型）"
+	@echo "  make test           完整验收（提交前与 CI 必跑）"
 	@echo "  make clean     清理全部编译缓存"
 	@echo ""
 
@@ -100,6 +102,19 @@ fmt:
 # 用 Prettier 格式化前端代码
 	npm --prefix clients/ui run fmt
 
+# 日常改动快速验证，不替代提交前的完整验收。
+test-ui:
+	npm --prefix clients/ui run fmt:check
+	npm --prefix clients/ui run check
+	npm --prefix clients/ui test
+
+test-sessions:
+	node tests/arch/check.mjs
+	cargo test -p mesh-execution -p mesh-providers --lib
+	cargo test -p mesh-server --lib history
+	cargo test -p mesh-e2e --test codex_ownership --test cursor_continuity --test native_steer \
+		--test history_access --test native_profiles --test execution_scope
+
 # 运行全部检查、测试与前端构建（本机提交前与云端 CI 都跑这一条）
 test:
 # 1. 用 node 运行架构边界检查脚本（核对目录依赖、单文件行数等）
@@ -115,10 +130,9 @@ test:
 # 5. 运行工作区全部单元测试与端到端测试
 	cargo test --workspace
 # 6. 检查前端格式、TypeScript 类型、运行时渲染测试，并执行生产构建（桌面端打包检查依赖此构建产物）
-	npm --prefix clients/ui run fmt:check
-	npm --prefix clients/ui run check
-	npm --prefix clients/ui test
-	npm --prefix clients/ui run build
+	$(MAKE) test-ui
+# test-ui 已完成与 build 相同的 tsc --noEmit，不重复执行；独立 npm run build 仍含类型检查。
+	npm --prefix clients/ui run bundle
 # 7. 编译后台开发版，供桌面端集成测试拉起真实进程
 	cargo build -p mesh-server
 # 8. 检查桌面端与移动端代码格式与代码质量，并运行桌面端单元测试与真实后台联动测试

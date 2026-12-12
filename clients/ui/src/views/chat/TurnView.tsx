@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { ApprovalCard, HistoryApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
+import { NativeAgents } from "../../components/NativeAgents";
 import { ToolCard, ToolGroup, toolSummary } from "../../components/ToolCard";
 import { answer, decide, decideHistory } from "../../state/actions";
 import { titleOf, toolDuration } from "../../state/format";
@@ -159,6 +160,7 @@ export const TurnView = memo(function TurnView(props: {
           </div>
         ),
       )}
+      {turn.nativeAgents?.length ? <NativeAgents agents={turn.nativeAgents} live={live} /> : null}
       <TurnFooter sessionId={props.sessionId} turn={turn} isLast={props.isLast} />
     </article>
   );
