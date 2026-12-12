@@ -1,5 +1,6 @@
 //! 对话内协作会话层接口：独立派工授权、按轮次持久化启动与终态、显式确认与合并自动继续。
 
+mod live;
 mod read;
 
 use std::collections::{BTreeMap, HashMap};
@@ -18,6 +19,7 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{begin_collab_continue_turn, begin_collab_turn};
 use crate::storage::StoreError;
 
+pub(in crate::sessions) use live::publish_collab_turn_locked;
 pub use read::CollabTurnOutput;
 
 const DELEGATED_MODELS_KEY: &str = "delegated_models";
@@ -134,19 +136,20 @@ pub(super) async fn publish_turn_finished(
         CollabTurnStatus::Error
     };
     let session_id = finished.session.id.as_str();
-    let _guard = engine.publish_lock.lock().await;
+    let guard = engine.publish_lock.lock().await;
     let appended = engine
         .store
         .append_event(Some(session_id), event)
         .await
         .map_err(engine::map_store);
+    let mut finalized_turn = None;
     if let Some(meta) = collab {
         let end_seq = appended
             .as_ref()
             .ok()
             .map(|env| env.seq)
             .or(meta.fallback_end_seq);
-        if let Err(err) = finalize_collab_turn(
+        match finalize_collab_turn(
             engine,
             meta.parent_id,
             session_id,
@@ -159,16 +162,28 @@ pub(super) async fn publish_turn_finished(
         )
         .await
         {
-            tracing::warn!(
-                parent_id = meta.parent_id,
-                child_id = session_id,
-                turn_id = %finished.turn_id,
-                "回写协作轮次终态失败: {err}"
-            );
+            Ok(saved) => finalized_turn = saved,
+            Err(err) => {
+                tracing::warn!(
+                    parent_id = meta.parent_id,
+                    child_id = session_id,
+                    turn_id = %finished.turn_id,
+                    "回写协作轮次终态失败: {err}"
+                );
+            }
         }
     }
     let envelope = appended?;
     let _ = engine.events.send(envelope.clone());
+    if let Some(turn) = finalized_turn
+        && let Err(err) = publish_collab_turn_locked(engine, &guard, turn).await
+    {
+        tracing::warn!(
+            child_id = session_id,
+            turn_id = %finished.turn_id,
+            "广播协作终态事件失败: {err}"
+        );
+    }
     Ok(envelope)
 }
 
@@ -184,9 +199,9 @@ async fn finalize_collab_turn(
     err_detail: Option<&str>,
     child_archived: bool,
     force_handled: bool,
-) -> Result<(), SessionError> {
+) -> Result<Option<CollabTurn>, SessionError> {
     if status == CollabTurnStatus::Running {
-        return Ok(());
+        return Ok(None);
     }
     let turns = engine
         .store
@@ -194,10 +209,19 @@ async fn finalize_collab_turn(
         .await
         .map_err(engine::map_store)?;
     let Some(existing) = turns.into_iter().find(|t| t.turn_id == turn_id) else {
-        return Ok(());
+        return Ok(None);
     };
     if existing.status != CollabTurnStatus::Running {
-        return Ok(());
+        return Ok(None);
+    }
+    let child_attached = engine
+        .store
+        .get_session(child_id)
+        .await
+        .map_err(engine::map_store)?
+        .is_some_and(|c| c.parent_id.as_deref() == Some(parent_id));
+    if !child_attached {
+        return Ok(None);
     }
     let parent_archived = engine
         .store
@@ -236,10 +260,18 @@ async fn finalize_collab_turn(
         ..existing
     };
     match engine.store.upsert_collab_turn(&updated).await {
-        Ok(_) => Ok(()),
+        Ok(saved)
+            if saved.status == updated.status
+                && saved.end_seq == updated.end_seq
+                && saved.finished_at == updated.finished_at
+                && saved.handled_at == updated.handled_at =>
+        {
+            Ok(Some(saved))
+        }
+        Ok(_) => Ok(None),
         Err(StoreError::Conflict(reason)) => {
             tracing::debug!(parent_id, child_id, turn_id, %reason, "协作轮次已被并发闭合，跳过覆盖");
-            Ok(())
+            Ok(None)
         }
         Err(err) => Err(engine::map_store(err)),
     }
@@ -395,18 +427,26 @@ impl SessionManager {
         begin_collab_turn(&self.engine, &live, TurnKind::Chat, text, dispatch).await
     }
 
-    /// 按父会话与明确终态 `turn_id` 列表幂等标记已处理（`Running` 轮次与其他父会话轮次绝不被消费）。
+    /// 落盘并广播一条归属父会话的协作轮次增量通知（自动脱敏，不含正文、工具或敏感信息）。
+    pub async fn publish_collab_turn(
+        &self,
+        turn: CollabTurn,
+    ) -> Result<EventEnvelope, SessionError> {
+        self.ensure_top_level_parent(&turn.parent_id).await?;
+        live::publish_collab_turn(&self.engine, turn).await
+    }
+
+    /// 按父会话与明确终态 `turn_id` 列表幂等标记已处理（`Running` 轮次与其他父会话轮次绝不被消费），
+    /// 并仅为本次真实更新的轮次发布父归属增量通知。
     pub async fn mark_collab_turns_handled(
         &self,
         parent_id: &str,
         turn_ids: &[String],
     ) -> Result<u64, SessionError> {
         self.ensure_top_level_parent(parent_id).await?;
-        self.engine
-            .store
-            .mark_collab_turns_handled(parent_id, turn_ids, now_ms())
-            .await
-            .map_err(engine::map_store)
+        let (updated, _) =
+            live::mark_and_publish_handled(&self.engine, parent_id, turn_ids, now_ms()).await?;
+        Ok(updated)
     }
 
     /// 按父会话串行校验并合并当前全部有效未处理终态协作轮次，仅在空闲、未暂停、无真人排队且无待审批/提问时起单次系统续跑。
@@ -463,18 +503,8 @@ impl SessionManager {
         begin_collab_continue_turn(&self.engine, &live, &bounded_prompt).await?;
         let now = now_ms();
         let turn_ids: Vec<String> = pending.iter().map(|p| p.turn.turn_id.clone()).collect();
-        self.engine
-            .store
-            .mark_collab_turns_handled(parent_id, &turn_ids, now)
-            .await
-            .map_err(engine::map_store)?;
-        let consumed = pending
-            .into_iter()
-            .map(|mut item| {
-                item.turn.handled_at = Some(now);
-                item.turn
-            })
-            .collect();
+        let (_, consumed) =
+            live::mark_and_publish_handled(&self.engine, parent_id, &turn_ids, now).await?;
         Ok(consumed)
     }
 

@@ -1,6 +1,7 @@
 //! 协作会话层测试夹具与授权/派工生命周期回归。
 
 mod continue_and_read;
+mod live;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::collab::CollabTurn;
 use crate::error::ErrorPayload;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ImageAttachment, ProviderKind,
@@ -58,6 +59,8 @@ pub enum Event {
     HubInvalidated { scope: HubScope },
     /// 会话元数据或状态发生变化。
     SessionUpdated { session: Box<Session> },
+    /// 协作轮次状态增量通知（归属父会话落盘以支持断线补齐，不含正文、工具或敏感信息，不进入聊天、交接或历史查阅）。
+    CollabTurnUpdated { turn: CollabTurn },
     /// 父会话或总控工具发起的子会话归档失败，没有对应的客户端请求可回传错误。
     ChildArchiveFailed {
         child_id: String,
@@ -218,4 +221,38 @@ pub enum Event {
         #[serde(default)]
         images: Vec<ImageAttachment>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CollabTurnStatus;
+
+    #[test]
+    fn collab_turn_updated_roundtrips_with_snake_case_tag() -> Result<(), serde_json::Error> {
+        let turn = CollabTurn {
+            turn_id: "turn-42".into(),
+            parent_id: "parent-1".into(),
+            child_id: "child-1".into(),
+            round: 3,
+            status: CollabTurnStatus::Done,
+            start_seq: Some(11),
+            end_seq: Some(29),
+            summary: None,
+            error: None,
+            handled_at: Some(1_700_000_500),
+            created_at: 1_700_000_100,
+            finished_at: Some(1_700_000_200),
+        };
+        let event = Event::CollabTurnUpdated { turn: turn.clone() };
+        let value = serde_json::to_value(&event)?;
+        assert_eq!(value["type"], "collab_turn_updated");
+        assert_eq!(value["turn"]["turn_id"], "turn-42");
+        assert_eq!(value["turn"]["parent_id"], "parent-1");
+        assert!(value["turn"]["summary"].is_null());
+
+        let decoded: Event = serde_json::from_value(value)?;
+        assert_eq!(decoded, Event::CollabTurnUpdated { turn });
+        Ok(())
+    }
 }
