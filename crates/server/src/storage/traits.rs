@@ -89,6 +89,14 @@ pub trait Store: Send + Sync {
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 仅读取授权时点之前、当时最后一次清屏之后的对话正文。倒序翻页，不加载原始附件和工具数据。
+    async fn snapshot_dialogue(
+        &self,
+        session_id: &str,
+        cutoff: u64,
+        before: u64,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
     /// 获取当前最新事件序号（空库返回 0）。
     async fn latest_seq(&self) -> Result<u64, StoreError>;
     /// 查询单个会话用于全局统计与上下文曲线聚合的轻量事件（仅回合结束、上下文更新、清屏与切换事件）。

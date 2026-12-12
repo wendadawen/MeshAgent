@@ -409,6 +409,39 @@ impl Store for SqliteStore {
         rows.into_iter().map(EventRow::into_envelope).collect()
     }
 
+    async fn snapshot_dialogue(
+        &self,
+        session_id: &str,
+        cutoff: u64,
+        before: u64,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        // UserMessage 也用于后台唤醒。其紧随的 TurnStarted 必须已在授权前落盘并且是聊天轮次。
+        // 用固定的 cutoff 计算清屏下界，不能用客户端传来的翻页游标绕过它。
+        let rows: Vec<EventRow> = sqlx::query_as(
+            r#"SELECT e.seq, e.ts, e.session_id, json_remove(e.payload_json, '$.images') AS payload_json
+            FROM events e WHERE e.session_id = ?1 AND e.seq < MIN(?2, ?3)
+            AND e.seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id = ?1
+                AND event_type = 'session_cleared' AND seq < ?2), 0)
+            AND (e.event_type IN ('text_delta', 'user_steered')
+              OR (e.event_type = 'question_resolved' AND json_extract(e.payload_json, '$.resolved_by') = 'human')
+              OR (e.event_type = 'user_message' AND (
+                SELECT CASE WHEN t.event_type='turn_started' THEN COALESCE(json_extract(t.payload_json, '$.kind'), 'chat') END FROM events t
+                WHERE t.session_id = ?1 AND t.seq > e.seq AND t.seq < ?2
+                AND t.event_type IN ('turn_started', 'user_message') ORDER BY t.seq LIMIT 1
+              ) = 'chat'))
+            ORDER BY e.seq DESC LIMIT ?4"#,
+        )
+        .bind(session_id)
+        .bind(as_i64(cutoff, "cutoff")?)
+        .bind(as_i64(before, "before")?)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_err)?;
+        rows.into_iter().map(EventRow::into_envelope).collect()
+    }
+
     async fn latest_seq(&self) -> Result<u64, StoreError> {
         let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
             .fetch_one(&self.pool)
