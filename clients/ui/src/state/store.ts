@@ -276,6 +276,21 @@ function buildAlertTarget(
   };
 }
 
+/** 主会话仍有未发出队列项，或有未归档、未独立的直属协作仍在执行或等人处理。 */
+function hasPendingParentWork(
+  sessions: readonly Session[],
+  queues: Record<string, QueuedMessage[]>,
+  sessionId: string,
+): boolean {
+  if ((queues[sessionId]?.length ?? 0) > 0) return true;
+  return sessions.some(
+    (x) =>
+      x.parent_id === sessionId &&
+      !x.archived &&
+      (x.status === "running" || x.status === "waiting_approval"),
+  );
+}
+
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
   const alerts: Alert[] = [];
@@ -339,7 +354,11 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         const { [sid]: _done, ...rest } = runStartedAt;
         runStartedAt = rest;
         pendingVersion += 1;
-        if (!ev.interrupted && !isAttachedCollabChild(sessions, collabs, sid)) {
+        if (
+          !ev.interrupted &&
+          !isAttachedCollabChild(sessions, collabs, sid) &&
+          (!ev.ok || !hasPendingParentWork(sessions, queues, sid))
+        ) {
           const kind = ev.ok ? "done" : "failed";
           alerts.push({
             title,

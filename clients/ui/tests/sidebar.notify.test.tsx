@@ -9,7 +9,8 @@ import { alertError, fail } from "../src/state/errors";
 import { announceAlerts } from "../src/state/notify";
 import { ingest, useMesh } from "../src/state/store";
 import * as connection from "../src/state/connection";
-import type { Session } from "../src/state/types";
+import type { EventEnvelope } from "../src/protocol";
+import type { QueuedMessage, Session } from "../src/state/types";
 import { TopBar } from "../src/views/chat/TopBar";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { SessionList } from "../src/views/sidebar/SessionList";
@@ -44,6 +45,8 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       sessions: [],
       activeId: null,
       mode: "chat",
+      queues: {},
+      collabs: {},
       runStartedAt: {},
       quotas: [],
       toasts: [],
@@ -406,5 +409,165 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(parentMore).not.toBeNull();
     if (parentMore) fireEvent.click(parentMore);
     expect(document.body.textContent).not.toContain("清理已完成子会话");
+  });
+
+  it("父会话仍有直属协作或用户排队时不早报完成，但保留失败、审批、提问与最终完成提醒", () => {
+    const fin = (
+      seq: number,
+      session_id: string,
+      turn_id: string,
+      ok = true,
+      interrupted = false,
+    ): EventEnvelope => ({
+      seq,
+      ts: 2_000 + seq,
+      session_id,
+      event: {
+        type: "turn_finished",
+        turn_id,
+        ok,
+        interrupted,
+        error: ok ? null : { code: "turn_failed", detail: "执行失败" },
+        duration_ms: 80,
+        wait_ms: 0,
+        model: null,
+        provider: "codex",
+        usage: null,
+      },
+    });
+    const q1: QueuedMessage = { id: "q1", text: "补充一步", images: [], queued_at: 2_000 };
+    const parent = makeSession({ id: "p-main", title: "主任务", unread: true });
+    const child = makeSession({ id: "c-1", parent_id: "p-main", title: "子任务", status: "idle" });
+    useMesh.setState({
+      hubId: "hub-1",
+      sessions: [parent, child],
+      activeId: "other",
+      runStartedAt: { "p-main": 1_500 },
+    });
+
+    // 1. 同批直属协作进入 running / waiting_approval 或父会话有排队时，抑制父成功且不改未读、不漏清运行态。
+    expect(
+      ingest([
+        {
+          seq: 1,
+          ts: 2_001,
+          session_id: "c-1",
+          event: { type: "session_updated", session: { ...child, status: "running" } },
+        },
+        fin(2, "p-main", "t-run"),
+      ]),
+    ).toEqual([]);
+    expect(useMesh.getState().runStartedAt["p-main"]).toBeUndefined();
+    expect(useMesh.getState().sessions.find((s) => s.id === "p-main")?.unread).toBe(true);
+
+    expect(
+      ingest([
+        {
+          seq: 3,
+          ts: 2_003,
+          session_id: "c-1",
+          event: { type: "session_updated", session: { ...child, status: "waiting_approval" } },
+        },
+        fin(4, "p-main", "t-wait"),
+        fin(5, "p-main", "t-fail-busy", false),
+      ]).map((a) => [a.kind, a.target?.turnId]),
+    ).toEqual([["failed", "t-fail-busy"]]);
+
+    // 2. 协作已空闲但父有用户排队时同样抑制（即使同批随后出队开始下一轮），失败/审批/提问/停止语义均不变。
+    const mixed = ingest([
+      {
+        seq: 6,
+        ts: 2_006,
+        session_id: "c-1",
+        event: { type: "session_updated", session: { ...child, status: "idle" } },
+      },
+      { seq: 7, ts: 2_007, session_id: "p-main", event: { type: "queue_updated", queue: [q1] } },
+      fin(8, "p-main", "t-queued"),
+      fin(9, "p-main", "t-stop", true, true),
+      fin(10, "p-main", "t-fail", false),
+      {
+        seq: 11,
+        ts: 2_011,
+        session_id: "c-1",
+        event: {
+          type: "approval_requested",
+          request: {
+            id: "ap-1",
+            session_id: "c-1",
+            tool_name: "shell",
+            summary: "run",
+            detail: "",
+            created_at: 2_011,
+          },
+        },
+      },
+      {
+        seq: 12,
+        ts: 2_012,
+        session_id: "p-main",
+        event: {
+          type: "question_requested",
+          request: {
+            id: "qs-1",
+            session_id: "p-main",
+            prompt: "确认？",
+            options: [],
+            items: [],
+            deferred: false,
+            awaiting_parent: false,
+            created_at: 2_012,
+          },
+        },
+      },
+      { seq: 13, ts: 2_013, session_id: "p-main", event: { type: "queue_updated", queue: [] } },
+    ]);
+    expect(mixed.map((a) => [a.kind, a.target?.turnId ?? a.target?.requestId])).toEqual([
+      ["failed", "t-fail"],
+      ["approval", "ap-1"],
+      ["question", "qs-1"],
+    ]);
+
+    // 3. 排队清空且直属协作已空闲后，后续最终成功正常发出 done。
+    expect(ingest([fin(14, "p-main", "t-final")])).toMatchObject([
+      { kind: "done", title: "主任务", target: { sessionId: "p-main", turnId: "t-final" } },
+    ]);
+
+    // 4. 无关会话繁忙/排队、子会话已独立或已归档均不抑制父完成，已独立子会话自身完成也正常提醒。
+    const otherParent = makeSession({ id: "p-other", title: "别的主会话", status: "running" });
+    const otherChild = makeSession({
+      id: "c-other",
+      parent_id: "p-other",
+      title: "别的子会话",
+      status: "running",
+    });
+    const archivedChild = makeSession({
+      id: "c-arch",
+      parent_id: "p-main",
+      title: "已归档子会话",
+      status: "running",
+      archived: true,
+    });
+    useMesh.setState({
+      sessions: [parent, child, otherParent, otherChild, archivedChild],
+      queues: { "p-other": [q1] },
+    });
+
+    const afterDetach = ingest([
+      {
+        seq: 15,
+        ts: 2_015,
+        session_id: "c-1",
+        event: {
+          type: "session_updated",
+          session: { ...child, parent_id: null, status: "running" },
+        },
+      },
+      fin(16, "p-main", "t-after-detach"),
+      fin(17, "c-1", "t-child-detached"),
+    ]);
+    expect(afterDetach.map((a) => [a.kind, a.target?.sessionId, a.target?.turnId])).toEqual([
+      ["done", "p-main", "t-after-detach"],
+      ["done", "c-1", "t-child-detached"],
+    ]);
   });
 });
