@@ -103,11 +103,26 @@ export async function renameCurrentLink(name: string) {
   }
 }
 
-/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、自动压缩策略或 WSS 中继地址（只传要改的字段）。 */
+/** 规范化全局派工授权表：去首尾空白、去重并移除空数组键（空对象表示全部拒绝）。 */
+function normalizeDelegatedModels(
+  raw: Partial<Record<ProviderKind, string[]>>,
+): Partial<Record<ProviderKind, string[]>> {
+  const out: Partial<Record<ProviderKind, string[]>> = {};
+  for (const key of Object.keys(raw) as ProviderKind[]) {
+    const ids = raw[key];
+    if (!Array.isArray(ids)) continue;
+    const deduped = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+    if (deduped.length > 0) out[key] = deduped;
+  }
+  return out;
+}
+
+/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、全局派工授权、自动压缩策略或 WSS 中继地址（只传要改的字段）。 */
 export async function updateHubSettings(patch: {
   name?: string;
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
+  delegatedModels?: Partial<Record<ProviderKind, string[]>>;
   autoCompact?: Partial<Record<ProviderKind, string>>;
   relayUrl?: string;
 }): Promise<boolean> {
@@ -119,8 +134,11 @@ export async function updateHubSettings(patch: {
       name: patch.name ?? null,
       idle_minutes: patch.idleMinutes ?? null,
       enabled_models: patch.enabledModels ?? null,
+      ...(patch.delegatedModels !== undefined
+        ? { delegated_models: normalizeDelegatedModels(patch.delegatedModels) }
+        : {}),
       relay_url: patch.relayUrl ?? null,
-      auto_compact: patch.autoCompact,
+      ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
     });
     if (reply.type === "hub_settings") {
       if (patch.relayUrl !== undefined && targetHubId) {
@@ -128,15 +146,37 @@ export async function updateHubSettings(patch: {
         const clean = (reply.relay_url ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
         await updateHubNetwork(targetHubId, { relayUrl: clean });
       }
-      if (!isHubEpoch(epoch)) return true;
+      if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return true;
       applyHubSettingsReply(targetHubId, reply, false);
       return true;
     }
     return false;
   } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
+    if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) reportError(err);
     return false;
   }
+}
+
+/** 切换单个模型的全局派工授权（保留其余厂商及失效/未探测项；设置未拉取前禁止盲写）。 */
+export async function toggleDelegatedModel(
+  provider: ProviderKind,
+  modelId: string,
+): Promise<boolean> {
+  const id = modelId.trim();
+  const { idleMinutes, delegatedModels } = useMesh.getState();
+  if (!id || idleMinutes === null) return false;
+  const next = normalizeDelegatedModels(delegatedModels);
+  const list = next[provider] ?? [];
+  const rest = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
+  if (rest.length > 0) next[provider] = rest;
+  else delete next[provider];
+  return updateHubSettings({ delegatedModels: next });
+}
+
+/** 清空当前 Hub 的全部派工授权（显式提交 {}，绝不扩大权限）。 */
+export async function clearDelegatedModels(): Promise<boolean> {
+  if (useMesh.getState().idleMinutes === null) return false;
+  return updateHubSettings({ delegatedModels: {} });
 }
 
 export async function refreshQuotas(provider?: ProviderKind, silent = false) {

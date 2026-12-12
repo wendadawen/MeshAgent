@@ -19,18 +19,22 @@ import { registerBackHandler } from "../../state/back";
 import {
   canOpenLocalPath,
   capabilities,
+  currentHubEpoch,
+  isHubEpoch,
   isOnThisMachine,
   openLocalPath,
 } from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { homePath, relAgo } from "../../state/format";
+import { homePath, relAgo, VENDOR_NAME } from "../../state/format";
 import { readServerLog } from "../../state/workspace";
 import {
+  clearDelegatedModels,
   createPairingCode,
   revokeLink,
   setHubNetwork,
   startHub,
   stopHub,
+  toggleDelegatedModel,
   updateHubSettings,
   updateLinkLevel,
   upgradeLocalHub,
@@ -40,6 +44,7 @@ import { useMesh } from "../../state/store";
 import type { LinkLevel } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useNow } from "../hooks";
+import { Delegation } from "./Delegation";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
@@ -62,10 +67,13 @@ function idleOptions(current: number | null) {
 }
 
 export function HubServicePage() {
+  const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
   const busy = useMesh((s) => s.localHubBusy);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
+  const providers = useMesh((s) => s.providers);
+  const delegatedModels = useMesh((s) => s.delegatedModels);
   const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
   const stopConfirm = useConfirmAction();
@@ -75,6 +83,22 @@ export function HubServicePage() {
   const logPathText = server?.log_path ? homePath(server.log_path) : "—";
   const canOpenLocal = Boolean(server && isOnThisMachine(current) && canOpenLocalPath());
   const [logOpen, setLogOpen] = useState(false);
+  const [delegationBusy, setDelegationBusy] = useState(false);
+
+  useEffect(() => {
+    setDelegationBusy(false);
+  }, [hubId]);
+
+  const runDelegation = async (task: () => Promise<boolean>) => {
+    if (delegationBusy) return;
+    const epoch = currentHubEpoch();
+    setDelegationBusy(true);
+    try {
+      await task();
+    } finally {
+      if (isHubEpoch(epoch)) setDelegationBusy(false);
+    }
+  };
   return (
     <>
       <Card>
@@ -186,6 +210,18 @@ export function HubServicePage() {
           )}
         </Row>
       </Card>
+      <Delegation
+        providers={providers}
+        vendorNames={VENDOR_NAME}
+        delegatedModels={delegatedModels}
+        ready={idleMinutes !== null}
+        canEdit={canEdit}
+        busy={delegationBusy}
+        onToggle={(provider, modelId) =>
+          void runDelegation(() => toggleDelegatedModel(provider, modelId))
+        }
+        onClear={() => void runDelegation(() => clearDelegatedModels())}
+      />
       <ProcessCard online={online} />
       {logOpen ? (
         <ServerLogModal
