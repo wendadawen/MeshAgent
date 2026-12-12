@@ -5,11 +5,10 @@ export type CanvasInput =
 
 export type CanvasRequest =
   | { type: "load"; source: string; data: string; localState: string; theme: "light" | "dark" }
-  | { type: "event"; id: string; value: CanvasInput; userAction: boolean }
+  | { type: "event"; id: string; value: CanvasInput }
   | { type: "theme"; theme: "light" | "dark" };
 
-export type CanvasReply =
-  { type: "render"; payload: string; interaction: boolean } | { type: "error"; message: string };
+export type CanvasReply = { type: "render"; payload: string } | { type: "error"; message: string };
 
 export interface CanvasNode {
   marker: "mesh-canvas-node";
@@ -52,7 +51,6 @@ export function parseCanvasReply(raw: string) {
   inspect(data, 0);
   return {
     tree: data.tree,
-    action: recordOf(data.action),
     view: Array.isArray(data.view) ? data.view.map(recordOf) : [],
     state: typeof data.state === "string" ? data.state : "",
   };

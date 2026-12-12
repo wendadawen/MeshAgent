@@ -8,7 +8,7 @@ import { eventId, isCanvasNode, recordOf, type CanvasInput, type CanvasNode } fr
 import styles from "./CanvasPreview.module.css";
 
 export interface CanvasRenderer {
-  onEvent: (id: string, value: CanvasInput, userAction: boolean) => void;
+  onEvent: (id: string, value: CanvasInput) => void;
   onOpenLink: (href: string) => void;
 }
 
@@ -178,9 +178,9 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
   const p = node.props;
   const content = (value: unknown) => <CanvasContent value={value} renderer={renderer} />;
   const children = content(p.children);
-  const send = (key: string, value: CanvasInput = null, userAction = false) => {
+  const send = (key: string, value: CanvasInput = null) => {
     const id = eventId(p[key]);
-    if (id) renderer.onEvent(id, value, userAction);
+    if (id) renderer.onEvent(id, value);
   };
   const apply = (el: HTMLElement | SVGElement | null) => applyCanvasStyle(el, p);
   const viewId = /^\d{1,12}$/.test(text(p.viewId)) ? text(p.viewId) : undefined;
@@ -194,7 +194,7 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
       {value}
     </div>
   );
-  const click = () => send("onClick", { eventType: "mouse" }, true);
+  const click = () => send("onClick", { eventType: "mouse" });
   const rawEvents = {
     onClick: eventId(p.onClick)
       ? (e: React.MouseEvent) => {
@@ -207,7 +207,7 @@ function CanvasElement({ node, renderer }: { node: CanvasNode; renderer: CanvasR
           if ((e.key === "Enter" || e.key === " ") && !e.repeat) {
             e.preventDefault();
             e.stopPropagation();
-            send("onKeyDown", { eventType: "keyboard", key: e.key }, true);
+            send("onKeyDown", { eventType: "keyboard", key: e.key });
           }
         }
       : undefined,

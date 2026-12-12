@@ -16,7 +16,7 @@ import { Button, IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
 import { MenuItem, Popover } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
-import { handleCanvasAction, loadCanvasData } from "../../state/canvas";
+import { loadCanvasData } from "../../state/canvas";
 import { useMesh } from "../../state/store";
 import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
@@ -279,10 +279,6 @@ export function FilePreviewPane(props: {
   );
 
   const readCanvasData = useCallback(() => loadCanvasData(sessionId, file.path), [sessionId, file]);
-  const onCanvasAction = useCallback(
-    (action: Record<string, unknown>) => handleCanvasAction(sessionId, file.path, action),
-    [sessionId, file.path],
-  );
 
   return (
     <div
@@ -432,7 +428,6 @@ export function FilePreviewPane(props: {
               identity={JSON.stringify([hubId, sessionId, file.path])}
               loadData={readCanvasData}
               onOpenLink={openMdLink}
-              onAction={onCanvasAction}
               onSource={() => setViewMode("source")}
             />
           </Suspense>

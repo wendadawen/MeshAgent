@@ -76,4 +76,72 @@ describe("画布虚拟机", () => {
       context.dispose();
     }
   });
+
+  it("载入含 useCanvasAction 的既有画布不崩溃，且不向外输出宿主动作", async () => {
+    const module = await newQuickJSWASMModuleFromVariant(releaseVariant);
+    const context = module.newContext();
+    try {
+      const evaluate = (source: string) => {
+        const value = context.unwrapResult(context.evalCode(source));
+        try {
+          return context.dump(value) as unknown;
+        } finally {
+          value.dispose();
+        }
+      };
+      evaluate(runtimeSource);
+      const code = transform(
+        `import { BarChart, Button, Link, Stack, Text, useCanvasAction, useEffect, useState } from "cursor/canvas";
+         export default function LegacyCanvas() {
+           const sendAction = useCanvasAction();
+           const [count, setCount] = useState(0);
+           useEffect(() => {
+             sendAction({ type: "openAgent", agentId: "other-session" });
+           }, [sendAction]);
+           return (
+             <Stack>
+               <Button
+                 onClick={() => {
+                   sendAction({ type: "newComposerChat", userPrompt: "注入草稿" });
+                   sendAction({ type: "openFile", path: "README.md" });
+                   setCount((n) => n + 1);
+                 }}
+               >
+                 本地统计
+               </Button>
+               <BarChart categories={["一月"]} series={[{ name: "指标", data: [10] }]} />
+               <Link href="https://example.com/report">查看报告</Link>
+               <Text>{"本地点击:" + count}</Text>
+             </Stack>
+           );
+         }`,
+        {
+          filePath: "legacy.canvas.tsx",
+          transforms: ["typescript", "jsx", "imports"],
+          jsxRuntime: "classic",
+        },
+      ).code;
+      evaluate(code);
+
+      const initialRaw = String(evaluate('meshCanvasStart("light", "{}", "{}")'));
+      expect("action" in recordOf(JSON.parse(initialRaw))).toBe(false);
+      const initial = parseCanvasReply(initialRaw);
+      expect("action" in initial).toBe(false);
+      expect(findNode(initial.tree, "Text").children).toBe("本地点击:0");
+      expect(findNode(initial.tree, "Link").href).toBe("https://example.com/report");
+      expect(findNode(initial.tree, "BarChart").categories).toEqual(["一月"]);
+
+      const clickId = eventId(findNode(initial.tree, "Button").onClick);
+      expect(clickId).toBeTruthy();
+      const clickedRaw = String(
+        evaluate(`meshCanvasEvent(${JSON.stringify(clickId)}, {"eventType":"mouse"})`),
+      );
+      expect("action" in recordOf(JSON.parse(clickedRaw))).toBe(false);
+      const clicked = parseCanvasReply(clickedRaw);
+      expect("action" in clicked).toBe(false);
+      expect(findNode(clicked.tree, "Text").children).toBe("本地点击:1");
+    } finally {
+      context.dispose();
+    }
+  });
 });
