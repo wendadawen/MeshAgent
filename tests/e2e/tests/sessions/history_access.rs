@@ -3,7 +3,8 @@
 use crate::common::*;
 use mesh_connector::HubConnector;
 use mesh_protocol::{
-    ApprovalDecision, Command, Event, PermissionMode, ProviderKind, Reply, RosterRow, SessionRoster,
+    ApprovalDecision, Command, DecisionActor, Event, PermissionMode, ProviderKind, Reply,
+    SessionStatus,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -23,21 +24,27 @@ line.createInterface({input:process.stdin}).on('line',s=>{
   if(method!=='turn/start') return ok({});
   const threadId='test-thread', turnId='turn-'+ ++count;
   ok({turn:{id:turnId}});
-  const cfg=process.argv.find(a=>a.startsWith('mcp_servers.mesh_team.args='));
+  const cfg=process.argv.find(a=>a.startsWith('mcp_servers.mesh_history.args='));
+  if(!cfg || process.argv.some(a=>a.startsWith('mcp_servers.mesh_team.args='))) process.exit(43);
   const args=JSON.parse(cfg.slice(cfg.indexOf('=')+1));
+  if(!args.includes('--history-only')) process.exit(44);
   const [host,port]=args[args.indexOf('--addr')+1].split(':');
   if(host!=='127.0.0.1') process.exit(42);
   const token=require('node:fs').readFileSync(args[args.indexOf('--token-file')+1],'utf8').trim();
-  const call=arg=>new Promise(resolve=>{
-    const sock=require('node:net').connect(Number(port),host,()=>sock.write(JSON.stringify({token,tool:'mesh_history_read',arguments:arg})+'\n'));
+  const callTool=(tool,arg)=>new Promise(resolve=>{
+    const sock=require('node:net').connect(Number(port),host,()=>sock.write(JSON.stringify({token,tool,arguments:arg})+'\n'));
     line.createInterface({input:sock}).once('line',s=>{ sock.destroy(); resolve(JSON.parse(s)); });
   });
+  const call=arg=>callTool('mesh_history_read',arg);
   const text=params.input[0].text;
   (async()=>{
     let delta='拒绝';
     if(text.startsWith('{')){
       const cmd=JSON.parse(text);
-      if(cmd.call){
+      if(cmd.teamTool){
+        const r=await callTool(cmd.teamTool,cmd.args||{});
+        delta=r.ok?'OK':'拒绝';
+      } else if(cmd.call){
         const r=await call(cmd.call);
         delta=r.ok?'OK':'拒绝';
       } else if(cmd.firstPage){
@@ -89,20 +96,7 @@ async fn create_codex_receiver(
                 cwd: Some(cwd.display().to_string()),
                 title: None,
                 permission: Some(PermissionMode::Auto),
-                roster: Some(SessionRoster {
-                    rows: vec![RosterRow {
-                        id: "worker".into(),
-                        provider: ProviderKind::Mock,
-                        model: "mock-fast".into(),
-                        effort: None,
-                        fast: false,
-                        thinking: false,
-                        context_tier: None,
-                        permission: None,
-                        count: 1,
-                    }],
-                    silent_wake_minutes: 0,
-                }),
+                roster: None,
                 idempotency_key: None,
             },
         )
@@ -196,6 +190,12 @@ async fn link_selects_one_read_only_source_even_in_auto_mode()
             .iter()
             .any(|e| matches!(e.event, Event::ApprovalRequested { .. }))
     );
+    // 未开全局派工授权时，同一主会话令牌绝不能越权调用协作派工工具。
+    let escalate_prompt = r#"{"teamTool":"mesh_team_spawn_child","args":{"provider":"mock","model":"mock-fast","task":"illegal"}}"#;
+    send_text(&pool, "hub", &receiver, escalate_prompt, false).await?;
+    let esc_events = collect_own_turn(&mut rx, &receiver, escalate_prompt, EVENT_TIMEOUT).await?;
+    ensure_finished_ok(&esc_events, &receiver)?;
+    assert_eq!(joined_text(&esc_events), "拒绝");
     pool.disconnect("hub").await?;
     Ok(())
 }
@@ -335,8 +335,7 @@ async fn history_paging_peer_isolation_and_archive_race_over_bridge()
     )
     .await?;
     let ev_done = collect_own_turn(&mut rx, &receiver, "归档取消", EVENT_TIMEOUT).await?;
-    ensure_finished_ok(&ev_done, &receiver)?;
-    assert_eq!(joined_text(&ev_done), "拒绝");
+    assert_archive_cancel_events(&ev_done, &receiver, &req2.id)?;
     rpc(
         &pool,
         "hub",
@@ -351,14 +350,126 @@ async fn history_paging_peer_isolation_and_archive_race_over_bridge()
             &pool,
             "hub",
             Command::GrantHistory {
-                session_id: receiver,
-                approval_id: req2.id,
+                session_id: receiver.clone(),
+                approval_id: req2.id.clone(),
                 source_session_id: source,
             },
         )
         .await
-        .is_err()
+        .is_err(),
+        "归档恢复后旧审批卡绝不可补批"
+    );
+    let Reply::SessionDetail {
+        session: restored,
+        events: persisted,
+        pending_approvals,
+        ..
+    } = rpc(
+        &pool,
+        "hub",
+        Command::GetSession {
+            session_id: receiver.clone(),
+            before_seq: None,
+            limit: Some(200),
+        },
+    )
+    .await?
+    else {
+        return Err("GetSession 未返回 SessionDetail".into());
+    };
+    assert!(!restored.archived);
+    assert_eq!(restored.status, SessionStatus::Idle);
+    assert!(pending_approvals.is_empty(), "恢复归档后不得残留待审批卡片");
+    let cancel_pos = persisted
+        .iter()
+        .position(|e| matches!(&e.event, Event::UserMessage { text, .. } if text == "归档取消"))
+        .ok_or("持久化历史缺少归档取消输入")?;
+    let tail = &persisted[cancel_pos..];
+    assert_archive_cancel_events(tail, &receiver, &req2.id)?;
+    let started_ids: Vec<&str> = tail
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::TurnStarted { turn_id, .. } if e.session_id.as_deref() == Some(&receiver) => {
+                Some(turn_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let finished_ids: Vec<&str> = tail
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::TurnFinished { turn_id, .. } if e.session_id.as_deref() == Some(&receiver) => {
+                Some(turn_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_ids.len(), 1, "归档取消及恢复后不得重跑新轮次");
+    assert_eq!(
+        started_ids, finished_ids,
+        "归档取消轮必须有且仅有一个匹配的终态"
     );
     pool.disconnect("hub").await?;
+    Ok(())
+}
+
+/// 严格校验审批挂起期间归档的真实终态（同时兼容原语义与“归档即停止”语义）：
+/// 必须落盘真人拒绝回执（无来源）、无内容泄露、且仅有一个合法终态。
+fn assert_archive_cancel_events(
+    events: &[mesh_protocol::EventEnvelope],
+    session_id: &str,
+    approval_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ApprovalResolved {
+                approval_id: id,
+                history_source_id,
+                decision,
+                resolved_by,
+            } if e.session_id.as_deref() == Some(session_id) && id == approval_id => {
+                Some((history_source_id.as_deref(), *decision, *resolved_by))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resolved,
+        vec![(None, ApprovalDecision::Deny, DecisionActor::Human)],
+        "归档取消必须产生唯一一条真人拒绝且无来源的历史查阅回执"
+    );
+    let finished: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::TurnFinished {
+                ok,
+                interrupted,
+                error,
+                ..
+            } if e.session_id.as_deref() == Some(session_id) => Some((*ok, *interrupted, error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        finished.len(),
+        1,
+        "归档取消轮必须有且仅有一个终态 TurnFinished"
+    );
+    let (ok, interrupted, error) = finished[0];
+    assert!(error.is_none(), "归档取消不得以异常错误收尾: {error:?}");
+    let text = joined_text(events);
+    assert!(
+        !text.contains("前界📁") && !text.contains("翻页期间新增后文"),
+        "归档取消绝不得泄露来源历史内容: {text}"
+    );
+    match (ok, interrupted) {
+        (true, false) => assert_eq!(text, "拒绝", "正常收尾时只能返回拒绝"),
+        (false, true) => assert!(
+            text.is_empty() || text == "拒绝",
+            "归档即停止中断时只能无输出或拒绝，实际: {text}"
+        ),
+        other => return Err(format!("归档取消出现非法终态 (ok, interrupted)={other:?}").into()),
+    }
     Ok(())
 }

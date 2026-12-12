@@ -1,14 +1,16 @@
-//! 第 4 阶段端到端测试：编组配置与权限隔离、外部 MCP 校验与控制面广播、热进程编组切换及重启恢复。
+//! 第 4 阶段端到端测试：全局独立派工授权（delegated_models）、外部 MCP 权限与广播、热进程切换及重启持久化。
+
+use std::collections::BTreeMap;
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, wait_for_event};
 use mesh_connector::{ConnectorError, HubConnector};
 use mesh_protocol::{
     Command, ErrorCode, Event, ExternalMcpServer, HubScope, LinkLevel, PermissionMode,
-    ProviderKind, Reply, RosterRow, SessionRoster,
+    ProviderKind, Reply,
 };
 
 #[tokio::test]
-async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
+async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     let data = TempDir::create()?;
     let running = Running::boot(data.path()).await?;
 
@@ -69,78 +71,45 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
     })
     .await?;
 
-    // 2. 创建带编组的顶层会话，并通过 SetSessionRoster 动态修改。
-    let initial_roster = SessionRoster {
-        rows: vec![RosterRow {
-            id: "r1".into(),
-            provider: ProviderKind::Mock,
-            model: "mock-fast".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            permission: Some(PermissionMode::Ask),
-            count: 2,
-        }],
-        silent_wake_minutes: 6,
+    // 2. 全局独立派工授权默认空，与 enabled_models 完全隔离。
+    let Reply::HubSettings(initial_settings) = admin_pool
+        .send_command("e2e-p4-admin", Command::GetHubSettings)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("GetHubSettings 未返回 HubSettings".into());
     };
-    let Reply::Session(session) = admin_pool
+    assert!(
+        initial_settings.delegated_models.is_empty(),
+        "全局派工授权默认必须为空"
+    );
+
+    let Reply::HubSettings(after_enabled) = admin_pool
         .send_command(
             "e2e-p4-admin",
-            Command::CreateSession {
-                provider: ProviderKind::Mock,
-                model: None,
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
-                cwd: None,
-                title: Some("编组主会话".into()),
-                permission: Some(PermissionMode::Auto),
-                roster: Some(initial_roster),
-                idempotency_key: None,
+            Command::UpdateHubSettings {
+                name: None,
+                relay_url: None,
+                idle_minutes: None,
+                enabled_models: Some(BTreeMap::from([(
+                    ProviderKind::Mock,
+                    vec!["mock-fast".into(), "mock-pro".into()],
+                )])),
+                delegated_models: None,
+                auto_compact: None,
             },
         )
         .await
         .map_err(|e| e.to_string())?
     else {
-        return Err("创建编组会话失败".into());
+        return Err("UpdateHubSettings 未返回 HubSettings".into());
     };
-    assert_eq!(session.roster.rows.len(), 1);
-    assert_eq!(session.roster.rows[0].count, 2);
-    assert_eq!(session.roster.silent_wake_minutes, 6);
+    assert!(
+        after_enabled.delegated_models.is_empty(),
+        "修改 enabled_models 不得隐式开启 delegated_models"
+    );
 
-    let Reply::Session(updated) = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::SetSessionRoster {
-                session_id: session.id.clone(),
-                roster: SessionRoster {
-                    rows: vec![RosterRow {
-                        id: "r1".into(),
-                        provider: ProviderKind::Mock,
-                        model: "mock-pro".into(),
-                        effort: None,
-                        fast: false,
-                        thinking: false,
-                        context_tier: None,
-                        permission: None,
-                        count: 4,
-                    }],
-                    silent_wake_minutes: 10,
-                },
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("SetSessionRoster 失败".into());
-    };
-    assert_eq!(updated.roster.rows[0].model, "mock-pro");
-    assert_eq!(updated.roster.rows[0].count, 4);
-    assert_eq!(updated.roster.silent_wake_minutes, 10);
-
-    // 3. 配对一个普通读写 Link：禁止增删外部 MCP，也禁止在编组里配置 Auto 提权。
+    // 3. 普通读写 Link 禁止修改外部 MCP 或全局派工授权。
     let Reply::PairingCode { code, .. } = admin_pool
         .send_command(
             "e2e-p4-admin",
@@ -181,80 +150,28 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
         .send_command("e2e-p4-write-2", Command::ListExternalMcps)
         .await;
     assert!(
-        matches!(mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden),
-        "读写 Link 应被禁止访问外部 MCP: {mcp_denied:?}"
+        matches!(mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden)
     );
 
-    let auto_roster_denied = write_authed
+    let delegate_denied = write_authed
         .send_command(
             "e2e-p4-write-2",
-            Command::SetSessionRoster {
-                session_id: session.id.clone(),
-                roster: SessionRoster {
-                    rows: vec![RosterRow {
-                        id: "r-auto".into(),
-                        provider: ProviderKind::Mock,
-                        model: "mock-fast".into(),
-                        effort: None,
-                        fast: false,
-                        thinking: false,
-                        context_tier: None,
-                        permission: Some(PermissionMode::Auto),
-                        count: 1,
-                    }],
-                    silent_wake_minutes: 5,
-                },
+            Command::UpdateHubSettings {
+                name: None,
+                relay_url: None,
+                idle_minutes: None,
+                enabled_models: None,
+                delegated_models: Some(BTreeMap::from([(
+                    ProviderKind::Mock,
+                    vec!["mock-fast".into()],
+                )])),
+                auto_compact: None,
             },
         )
         .await;
     assert!(
-        matches!(auto_roster_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden),
-        "读写 Link 应被禁止在编组中配置 Auto 权限: {auto_roster_denied:?}"
-    );
-
-    // 读写 Link 同样不得通过 `permission: None` 继承全自动父会话权限来绕过红线。
-    let inherit_auto_denied = write_authed
-        .send_command(
-            "e2e-p4-write-2",
-            Command::SetSessionRoster {
-                session_id: session.id.clone(),
-                roster: SessionRoster {
-                    rows: vec![RosterRow {
-                        id: "r-inherit".into(),
-                        provider: ProviderKind::Mock,
-                        model: "mock-fast".into(),
-                        effort: None,
-                        fast: false,
-                        thinking: false,
-                        context_tier: None,
-                        permission: None,
-                        count: 1,
-                    }],
-                    silent_wake_minutes: 5,
-                },
-            },
-        )
-        .await;
-    assert!(
-        matches!(inherit_auto_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden),
-        "读写 Link 应被禁止继承 Auto 父会话权限: {inherit_auto_denied:?}"
-    );
-
-    let save_mcp_denied = write_authed
-        .send_command(
-            "e2e-p4-write-2",
-            Command::SaveExternalMcp {
-                server: ExternalMcpServer {
-                    name: "other".into(),
-                    command: "echo".into(),
-                    args: vec![],
-                    env: vec![],
-                },
-            },
-        )
-        .await;
-    assert!(
-        matches!(save_mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden)
+        matches!(delegate_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden),
+        "读写 Link 应被禁止修改全局派工授权: {delegate_denied:?}"
     );
 
     let del_mcp_denied = write_authed
@@ -269,7 +186,7 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
         matches!(del_mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden)
     );
 
-    // 4. 管理员删除不存在的外部 MCP 应返回 NotFound；删除已有项后列表清空。
+    // 4. 管理员删除不存在外部 MCP 返回 NotFound，删除已有项后清空。
     let missing_del = admin_pool
         .send_command(
             "e2e-p4-admin",
@@ -296,13 +213,36 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
     };
     assert!(after_del.is_empty());
 
-    // 5. 热进程空闲态通过真实 RPC 切换编组（空 ↔ 非空）不得死锁。
+    // 5. 热进程空闲态动态开启与撤销全局派工授权（空 ↔ 非空）不得死锁，且持久化。
+    let Reply::Session(session) = admin_pool
+        .send_command(
+            "e2e-p4-admin",
+            Command::CreateSession {
+                provider: ProviderKind::Mock,
+                model: None,
+                effort: None,
+                fast: false,
+                thinking: false,
+                context_tier: None,
+                cwd: None,
+                title: Some("全局授权热切会话".into()),
+                permission: Some(PermissionMode::Auto),
+                roster: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("创建主会话失败".into());
+    };
+
     let _ = admin_pool
         .send_command(
             "e2e-p4-admin",
             Command::SendMessage {
                 session_id: session.id.clone(),
-                text: "warm up".into(),
+                text: "[mcps]".into(),
                 images: vec![],
                 steer: false,
                 idempotency_key: None,
@@ -310,83 +250,118 @@ async fn roster_and_external_mcp_end_to_end() -> Result<(), String> {
         )
         .await
         .map_err(|e| e.to_string())?;
+    let before_mcps = wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(session.id.as_str())
+            && matches!(&env.event, Event::TextDelta { text } if text.contains("mcps="))
+    })
+    .await?;
+    assert!(
+        matches!(&before_mcps.event, Event::TextDelta { text } if text.contains("mcps=mesh_history")),
+        "未授权时主会话应挂载 mesh_history，实际: {:?}",
+        before_mcps.event
+    );
     wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
         env.session_id.as_deref() == Some(session.id.as_str())
             && matches!(env.event, Event::TurnFinished { ok: true, .. })
     })
     .await?;
-    let Reply::Session(cleared_roster) = admin_pool
+
+    let Reply::HubSettings(granted) = admin_pool
         .send_command(
             "e2e-p4-admin",
-            Command::SetSessionRoster {
-                session_id: session.id.clone(),
-                roster: SessionRoster::default(),
+            Command::UpdateHubSettings {
+                name: None,
+                relay_url: None,
+                idle_minutes: None,
+                enabled_models: None,
+                delegated_models: Some(BTreeMap::from([(
+                    ProviderKind::Mock,
+                    vec!["mock-fast".into()],
+                )])),
+                auto_compact: None,
             },
         )
         .await
         .map_err(|e| e.to_string())?
     else {
-        return Err("热进程清空编组失败".into());
+        return Err("开启 delegated_models 失败".into());
     };
-    assert!(cleared_roster.roster.is_empty());
+    assert_eq!(
+        granted.delegated_models.get(&ProviderKind::Mock),
+        Some(&vec!["mock-fast".to_owned()])
+    );
+    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
+        matches!(
+            env.event,
+            Event::HubInvalidated {
+                scope: HubScope::Settings
+            }
+        )
+    })
+    .await?;
+    // 等待空闲热进程因 mark_all_mcp_dirty 卸载，确保下一轮按新授权重建。
+    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(session.id.as_str())
+            && matches!(&env.event, Event::SessionUpdated { session: s } if !s.process_alive)
+    })
+    .await?;
+
+    let _ = admin_pool
+        .send_command(
+            "e2e-p4-admin",
+            Command::SendMessage {
+                session_id: session.id.clone(),
+                text: "[mcps]".into(),
+                images: vec![],
+                steer: false,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let after_mcps = wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(session.id.as_str())
+            && matches!(&env.event, Event::TextDelta { text } if text.contains("mcps="))
+    })
+    .await?;
+    assert!(
+        matches!(&after_mcps.event, Event::TextDelta { text } if text.contains("mcps=mesh_team")),
+        "授权后主会话应热切换到 mesh_team，实际: {:?}",
+        after_mcps.event
+    );
+    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(session.id.as_str())
+            && matches!(env.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+
+    // 撤销授权后热进程同样无死锁回退到 mesh_history。
+    let Reply::HubSettings(revoked) = admin_pool
+        .send_command(
+            "e2e-p4-admin",
+            Command::UpdateHubSettings {
+                name: None,
+                relay_url: None,
+                idle_minutes: None,
+                enabled_models: None,
+                delegated_models: Some(BTreeMap::new()),
+                auto_compact: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("清空 delegated_models 失败".into());
+    };
+    assert!(revoked.delegated_models.is_empty());
+    wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(session.id.as_str())
+            && matches!(&env.event, Event::SessionUpdated { session: s } if !s.process_alive)
+    })
+    .await?;
 
     let _ = write_authed.disconnect("e2e-p4-write-2").await;
     let _ = admin_pool.disconnect("e2e-p4-admin").await;
     drop(running);
-    Ok(())
-}
-
-/// Git 拒绝删除被锁定的隔离目录时，归档必须报错，不得绕过 Git 强删文件。
-#[tokio::test]
-async fn archive_preserves_locked_worktree_and_retries_after_unlock()
--> Result<(), Box<dyn std::error::Error>> {
-    use mesh_server::workspace::{GitOps, LocalGitOps};
-    use std::process::Command as Git;
-
-    let repo = TempDir::create()?;
-    let temp = TempDir::create()?;
-    let work = temp.path().join("work");
-    let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
-        let output = Git::new("git")
-            .current_dir(repo.path())
-            .args(args)
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    };
-    git(&["init"])?;
-    git(&[
-        "-c",
-        "user.name=MeshTest",
-        "-c",
-        "user.email=mesh@test.local",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "init",
-    ])?;
-    let ops = LocalGitOps::new();
-    let branch = "mesh/archive-test";
-    ops.create_worktree(repo.path(), &work, branch).await?;
-    let path = work.to_str().ok_or("工作目录路径无效")?;
-    std::fs::write(work.join("progress.txt"), "未提交的工作")?;
-    git(&["worktree", "lock", path])?;
-    let failed = ops.remove_worktree(repo.path(), &work, branch, false).await;
-    assert!(failed.is_err());
-    assert_eq!(
-        std::fs::read_to_string(work.join("progress.txt"))?,
-        "未提交的工作"
-    );
-    git(&["worktree", "unlock", path])?;
-    ops.remove_worktree(repo.path(), &work, branch, false)
-        .await?;
-    assert!(!work.exists());
-    git(&["cat-file", "-e", "mesh/archive-test:progress.txt"])?;
     Ok(())
 }

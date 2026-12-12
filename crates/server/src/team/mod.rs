@@ -1,18 +1,18 @@
-//! 子会话编组调度、审批与提问路由、无输出看门狗及内置总控 MCP 服务。
+//! 对话内协作总控与历史查阅内置 MCP 服务。
 //!
-//! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions`、`storage` 与 `workspace::GitOps`。
+//! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions` 抽象接口。
+//! 协作派工仅认 Hub 全局独立授权（`delegated_models`），不再维护会话编组、并发槽、排队、看门狗或自动 Git 管理。
 
 mod events;
 pub(crate) mod mcp_bridge;
 mod rpc;
-mod scheduler;
 mod schema;
-mod state;
 mod tools;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -22,18 +22,15 @@ use uuid::Uuid;
 
 use crate::ServerError;
 use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
-use crate::team::state::TeamState;
-use crate::workspace::GitOps;
 
 /// 内置总控 MCP 保留名称（禁止外部 MCP 冲突）。
 pub const TEAM_MCP_NAME: &str = "mesh_team";
 pub(super) const HISTORY_MCP_NAME: &str = "mesh_history";
 pub(super) const HISTORY_TOOL: &str = "mesh_history_read";
-/// 子会话待父会话裁决的默认超时时长（90 秒无响应自动升级上报给人）。
+/// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
-const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 
-/// 每个顶层父会话独立绑定的环回鉴权令牌簿（彻底杜绝跨父会话越权与子会话冒充）。
+/// 每个顶层父会话独立绑定的环回鉴权令牌簿（杜绝跨父会话越权与子会话冒充）。
 #[derive(Default)]
 struct SessionTokenBook {
     by_parent: HashMap<String, SessionToken>,
@@ -45,48 +42,45 @@ struct SessionToken {
     history_only: bool,
 }
 
-/// 子会话编组总控协调器。
+/// 运行中等待父会话回答或升级的子会话普通提问条目。
+#[derive(Debug, Clone)]
+pub(super) struct PendingQuestion {
+    pub child_id: String,
+    pub parent_id: String,
+    pub prompt: String,
+}
+
+/// 对话内协作总控协调器。
 pub struct TeamCoordinator {
     sessions: Arc<SessionManager>,
-    git: Arc<dyn GitOps>,
     data_dir: PathBuf,
     rpc_addr: SocketAddr,
     tokens: StdMutex<SessionTokenBook>,
+    delegation_enabled: Arc<AtomicBool>,
     escalation_timeout: Duration,
-    state: Arc<Mutex<TeamState>>,
+    pending_questions: Arc<Mutex<HashMap<String, PendingQuestion>>>,
     shutdown: Arc<Notify>,
 }
 
 impl TeamCoordinator {
-    /// 启动总控协调器（本机环回 RPC 监听、事件监听与无输出看门狗）。
+    /// 启动总控协调器（本机环回 RPC 监听与事件循环）。
     pub async fn start(
         sessions: Arc<SessionManager>,
-        git: Arc<dyn GitOps>,
         data_dir: PathBuf,
     ) -> Result<Arc<Self>, ServerError> {
-        let escalation_secs = std::env::var("MESHAGENT_TEAM_ESCALATION_SECS")
+        let escalation_timeout = std::env::var("MESHAGENT_TEAM_ESCALATION_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0);
-        let escalation_timeout = escalation_secs
+            .filter(|&v| v > 0)
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_ESCALATION_TIMEOUT);
-        Self::start_with_timing(
-            sessions,
-            git,
-            data_dir,
-            escalation_timeout,
-            DEFAULT_WATCHDOG_INTERVAL,
-        )
-        .await
+        Self::start_with_escalation_timeout(sessions, data_dir, escalation_timeout).await
     }
 
-    pub(crate) async fn start_with_timing(
+    pub(crate) async fn start_with_escalation_timeout(
         sessions: Arc<SessionManager>,
-        git: Arc<dyn GitOps>,
         data_dir: PathBuf,
         escalation_timeout: Duration,
-        watchdog_interval: Duration,
     ) -> Result<Arc<Self>, ServerError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -94,14 +88,21 @@ impl TeamCoordinator {
         let rpc_addr = listener
             .local_addr()
             .map_err(|err| ServerError::Runtime(format!("读取总控环回端口失败: {err}")))?;
+        // 先订阅再读取初始授权，避免启动窗口内漏掉设置变更广播。
+        let event_rx = sessions.subscribe();
+        let initial_enabled = sessions
+            .delegated_models()
+            .await
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
         let coord = Arc::new(Self {
             sessions,
-            git,
             data_dir,
             rpc_addr,
             tokens: StdMutex::new(SessionTokenBook::default()),
+            delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
             escalation_timeout,
-            state: Arc::new(Mutex::new(TeamState::default())),
+            pending_questions: Arc::new(Mutex::new(HashMap::new())),
             shutdown: Arc::new(Notify::new()),
         });
 
@@ -114,19 +115,13 @@ impl TeamCoordinator {
         let ev_coord = Arc::clone(&coord);
         let ev_stop = Arc::clone(&coord.shutdown);
         tokio::spawn(async move {
-            events::run_event_loop(ev_coord, ev_stop).await;
-        });
-
-        let wd_coord = Arc::clone(&coord);
-        let wd_stop = Arc::clone(&coord.shutdown);
-        tokio::spawn(async move {
-            events::run_watchdog_loop(wd_coord, watchdog_interval, wd_stop).await;
+            events::run_event_loop(ev_coord, event_rx, ev_stop).await;
         });
 
         Ok(coord)
     }
 
-    /// 返回给 `SessionManager` 注入的会话级总控 MCP 提供器。
+    /// 返回给 `SessionManager` 注入的会话级内置 MCP 提供器。
     pub fn extra_mcp_provider(self: &Arc<Self>) -> ExtraMcpProvider {
         let coord = Arc::clone(self);
         Arc::new(move |session: &Session| coord.mcp_for_session(session))
@@ -134,25 +129,49 @@ impl TeamCoordinator {
 
     /// 返回给 `SessionManager` 注入的内置总控工具免审校验器（精确白名单，零跨层硬编码）。
     pub fn auto_approve_tool_checker(self: &Arc<Self>) -> ToolAutoApproveChecker {
-        Arc::new(schema::is_builtin_team_tool)
+        let enabled = Arc::clone(&self.delegation_enabled);
+        Arc::new(move |session: &Session, name: &str| {
+            schema::is_builtin_team_tool(session, name, enabled.load(Ordering::SeqCst))
+        })
     }
 
-    /// 仅对配置了非空编组的顶层会话挂载内置总控 MCP；子会话绝不挂载，从能力边界封死嵌套孙会话。
-    ///
-    /// 每个父会话使用独立高熵令牌并写入 `0o600` 私有文件，避免令牌进入 CLI `argv` 或进程 `env`。
-    pub fn mcp_for_session(&self, session: &Session) -> Vec<ExternalMcpServer> {
-        if session.roster.is_empty() {
-            return Vec::new();
+    /// 刷新全局派工授权缓存并吊销模式不匹配的旧令牌（`mesh_team` ↔ `mesh_history`）。
+    pub async fn refresh_delegation(&self) -> bool {
+        let enabled = self
+            .sessions
+            .delegated_models()
+            .await
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+        self.sync_delegation_flag(enabled);
+        enabled
+    }
+
+    pub(super) fn sync_delegation_flag(&self, enabled: bool) {
+        self.delegation_enabled.store(enabled, Ordering::SeqCst);
+        let history_only = !enabled;
+        if let Ok(mut book) = self.tokens.lock() {
+            let stale_ids: Vec<String> = book
+                .by_parent
+                .iter()
+                .filter(|(_, token)| token.history_only != history_only)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale_ids {
+                if let Some(token) = book.by_parent.remove(&id) {
+                    let _ = std::fs::remove_file(token.file);
+                }
+            }
         }
-        self.session_bridge(session)
     }
 
-    /// 未编组的顶层会话只获得查阅工具，不获得子任务调度能力。子会话不继承任何令牌。
-    pub(crate) fn session_bridge(&self, session: &Session) -> Vec<ExternalMcpServer> {
+    /// 仅对顶层未归档会话挂载内置桥接：有全局派工授权时挂 `mesh_team`，否则降级 `mesh_history`。
+    /// 子会话绝不挂载，从能力边界封死嵌套孙会话。
+    pub fn mcp_for_session(&self, session: &Session) -> Vec<ExternalMcpServer> {
         if session.archived || session.parent_id.is_some() {
             return Vec::new();
         }
-        let history_only = session.roster.is_empty();
+        let history_only = !self.delegation_enabled.load(Ordering::SeqCst);
         let Ok(exe) = std::env::current_exe() else {
             return Vec::new();
         };
@@ -207,7 +226,7 @@ impl TeamCoordinator {
         Some(path)
     }
 
-    /// 按恒定时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id`。
+    /// 按恒定时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id` 或越权调用。
     pub(super) fn resolve_parent_by_token(&self, candidate: &str, tool: &str) -> Option<String> {
         if candidate.is_empty() {
             return None;
@@ -224,26 +243,13 @@ impl TeamCoordinator {
         matched
     }
 
-    /// 父会话归档或清空编组时立即吊销其独立总控令牌并删除磁盘凭据文件。
-    pub(super) fn revoke_stale_token(&self, session: &Session) {
+    /// 父会话归档时立即吊销其独立令牌并删除磁盘凭据文件。
+    pub(super) fn revoke_session_token(&self, parent_id: &str) {
         if let Ok(mut book) = self.tokens.lock()
-            && book
-                .by_parent
-                .get(&session.id)
-                .is_some_and(|t| session.archived || t.history_only != session.roster.is_empty())
-            && let Some(token) = book.by_parent.remove(&session.id)
+            && let Some(token) = book.by_parent.remove(parent_id)
         {
             let _ = std::fs::remove_file(token.file);
         }
-    }
-
-    /// 为测试签发指定父会话的独立总控令牌。
-    pub fn issue_session_token(&self, parent_id: &str) -> Option<String> {
-        let _ = self.ensure_session_token_file(parent_id, false)?;
-        let book = self.tokens.lock().ok()?;
-        book.by_parent
-            .get(parent_id)
-            .map(|token| token.value.clone())
     }
 
     /// 供内部测试或总控桥接直接调用工具入口。
@@ -266,7 +272,7 @@ impl TeamCoordinator {
         Arc::clone(&self.shutdown)
     }
 
-    /// 停止总控后台监听与看门狗任务并清理运行时令牌文件。
+    /// 停止总控后台监听并清理运行时令牌文件。
     pub fn shutdown(&self) {
         self.shutdown.notify_waiters();
         if let Ok(mut book) = self.tokens.lock() {
