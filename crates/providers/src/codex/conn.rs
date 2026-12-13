@@ -365,7 +365,6 @@ async fn pump_inbound(
     rpc: Arc<JsonRpcClient>,
     mut rx: mpsc::Receiver<RpcInbound>,
 ) {
-    let mut workers = super::agents::Workers::default();
     let mut streamed_item_ids = std::collections::HashSet::<String>::new();
     let mut streamed_any_delta = false;
     let mut saw_item_id = false;
@@ -373,7 +372,7 @@ async fn pump_inbound(
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
-                if !workers.route(&state, &rpc, &method, &params).await {
+                if !super::routing::accept_parent_event(&state, &rpc, &method, &params).await {
                     continue;
                 }
                 if !state.turn_active.load(Ordering::SeqCst) {

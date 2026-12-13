@@ -19,12 +19,12 @@ use crate::workspace::web_cdp::{
 
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// 交互或页面变动静止后补发一帧无损高分屏 PNG 的防抖窗口（消除 Chromium screencast 1x 降采样发糊）。
-const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(90);
-/// 持续动画/闪烁页面上两次高分 PNG 补帧的最小间隔，防止每 90ms 连拍打爆带宽与广播通道。
-const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(400);
-/// 用户交互后的高速运动窗口：窗口内直接推 screencast 保证跟手，静止后锁定高分屏无损帧防光标闪烁回糊。
-const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(450);
+/// 交互或页面变动静止后补发一帧无损高分屏 PNG 的防抖窗口（消除滚动后瞬时压缩软化）。
+const HI_RES_REFINE_DELAY: Duration = Duration::from_millis(60);
+/// 持续动画/闪烁页面上两次高分 PNG 补帧的最小间隔，防止连拍打爆带宽与广播通道。
+const MIN_ANIM_REFINE_INTERVAL: Duration = Duration::from_millis(350);
+/// 用户交互后的高速运动窗口：窗口内直接推高分 screencast 保证跟手，高清 PNG 落地后即锁定防迟到帧回糊。
+const ACTIVE_MOTION_WINDOW: Duration = Duration::from_millis(220);
 
 /// 首帧截屏无任何响应时的合成器卡死判定超时（超过即触发无界面 Chrome 自愈重启）。
 const FIRST_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,10 +83,13 @@ where
     let mut pending_shot_id: Option<u64> = Some(next_id + 4);
     let mut pending_shot_sent_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     let mut pending_shot_is_png = true;
+    let mut pending_shot_motion_seq: u64 = 0;
     let mut pending_refine_after_shot = false;
     let mut pending_evals: HashMap<u64, oneshot::Sender<Result<String, WorkspaceError>>> =
         HashMap::new();
     let mut has_hi_res = false;
+    let mut motion_seq: u64 = 0;
+    let mut hi_res_motion_seq: u64 = 0;
     let mut ever_emitted_frame = false;
     let mut consecutive_shot_errors: u8 = 0;
     let mut last_frame_at: Option<tokio::time::Instant> = None;
@@ -156,6 +159,7 @@ where
                 pending_shot_id = Some(shot_id);
                 pending_shot_sent_at = Some(now);
                 pending_shot_is_png = true;
+                pending_shot_motion_seq = motion_seq;
                 last_refine_sent_at = Some(now);
                 if !send_ws_timed(
                     &mut sink,
@@ -177,12 +181,14 @@ where
                         }
                         vp = next_vp;
                         has_hi_res = false;
+                        motion_seq = motion_seq.saturating_add(1);
                         refine_deadline = None;
                         last_front_at = Some(tokio::time::Instant::now());
                         let shot_id = next_id + 3;
                         pending_shot_id = Some(shot_id);
                         pending_shot_sent_at = Some(tokio::time::Instant::now());
                         pending_shot_is_png = true;
+                        pending_shot_motion_seq = motion_seq;
                         let resize_msgs = [
                             send_cmd(next_id, "Page.bringToFront", json!({})),
                             send_cmd(next_id + 1, "Emulation.setDeviceMetricsOverride", device_metrics_params(vp)),
@@ -203,6 +209,7 @@ where
                             matches!(ev, WebCdpInputEvent::Wheel { .. } | WebCdpInputEvent::MouseMove { .. });
                         if !is_hover {
                             // 普通悬停不能延长低分辨率推流窗口；实际画面变动由 screencast 触发高清补帧。
+                            motion_seq = motion_seq.saturating_add(1);
                             last_motion_at = Some(now);
                             refine_deadline = Some(now + HI_RES_REFINE_DELAY);
                         }
@@ -253,6 +260,7 @@ where
                             first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
                         }
                         has_hi_res = false;
+                        motion_seq = motion_seq.saturating_add(1);
                         last_motion_at = Some(now);
                         last_front_at = Some(now);
                         pending_shot_id = None;
@@ -355,6 +363,7 @@ where
                         }
                         if data.len() <= MAX_CDP_FRAME_BYTES {
                             has_hi_res = true;
+                            hi_res_motion_seq = hi_res_motion_seq.max(pending_shot_motion_seq);
                             ever_emitted_frame = true;
                             last_frame_at = Some(tokio::time::Instant::now());
                             let _ = ephemeral_tx.send(EventEnvelope {
@@ -422,9 +431,10 @@ where
                         refine_deadline = Some((now + HI_RES_REFINE_DELAY).max(earliest));
                     }
                     let in_motion = last_motion_at
-                        .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW);
+                        .is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_MOTION_WINDOW)
+                        && motion_seq > hi_res_motion_seq;
                     if has_hi_res && !in_motion {
-                        // 静止态（如输入框光标闪烁）不拿 1x screencast 覆盖已锁定的高清无损帧，交由 refine 刷新。
+                        // 当前交互后已锁定无损高清帧，不再拿迟到的 screencast 帧覆盖回糊，交由 refine 刷新。
                         continue;
                     }
                     if let Some(data) = params.get("data").and_then(Value::as_str)

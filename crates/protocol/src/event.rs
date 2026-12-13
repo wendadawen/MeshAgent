@@ -75,10 +75,6 @@ pub enum Event {
         #[serde(default)]
         kind: TurnKind,
     },
-    /// 主轮次内的原生子代理进度快照。不能结束主轮次，也不进入历史查阅或交接正文。
-    NativeAgentsUpdated {
-        agents: Vec<crate::NativeAgentProgress>,
-    },
     /// 助手正文流式增量。
     TextDelta { text: String },
     /// 模型思考过程流式增量。

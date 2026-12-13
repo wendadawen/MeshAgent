@@ -203,12 +203,29 @@ impl SessionManager {
         let page_limit = limit
             .unwrap_or(DEFAULT_HISTORY_PAGE_LIMIT)
             .clamp(1, MAX_HISTORY_PAGE_LIMIT);
-        let mut raw = self
-            .engine
-            .store
-            .list_session_events_before(&session.id, before_seq, page_limit.saturating_add(1))
-            .await
-            .map_err(engine::map_store)?;
+        let (mut raw, telemetry_events) = if before_seq.is_none() {
+            // 首次打开或切会话时并发读取最新一页事件与统计遥测，消除串行等待。
+            let (raw_res, tel_res) = tokio::join!(
+                self.engine.store.list_session_events_before(
+                    &session.id,
+                    None,
+                    page_limit.saturating_add(1),
+                ),
+                self.engine.store.list_session_telemetry_events(&session.id),
+            );
+            (
+                raw_res.map_err(engine::map_store)?,
+                Some(tel_res.map_err(engine::map_store)?),
+            )
+        } else {
+            let raw = self
+                .engine
+                .store
+                .list_session_events_before(&session.id, before_seq, page_limit.saturating_add(1))
+                .await
+                .map_err(engine::map_store)?;
+            (raw, None)
+        };
         let mut has_more = raw.len() > page_limit as usize;
         if has_more {
             raw.remove(0);
@@ -253,21 +270,10 @@ impl SessionManager {
         {
             has_more = false;
         }
-        let stats = if before_seq.is_none() {
+        let stats = telemetry_events.map(|events| {
             let page_last_seq = raw.last().map_or(0, |e| e.seq);
-            let telemetry_events = self
-                .engine
-                .store
-                .list_session_telemetry_events(&session.id)
-                .await
-                .map_err(engine::map_store)?;
-            Some(telemetry::build_session_stats(
-                &telemetry_events,
-                page_last_seq,
-            ))
-        } else {
-            None
-        };
+            telemetry::build_session_stats(&events, page_last_seq)
+        });
         Ok(SessionDetail {
             session,
             events: raw,
@@ -362,15 +368,46 @@ impl SessionManager {
             );
             return Ok((queue_id.is_some(), queue_id));
         }
-        let ensure_started = Instant::now();
-        live.ensure_driver(&self.engine).await?;
-        let driver_ensure_ms = ensure_started.elapsed().as_millis() as u64;
+        if live.prepare_cold_launch(&self.engine).await? {
+            let (turn_id, user_input_seq, db_ms) = crate::sessions::turn::reserve_cold_chat_turn(
+                &self.engine,
+                &live,
+                text,
+                images.clone(),
+                is_top_level,
+            )
+            .await?;
+            let engine = self.engine.clone();
+            let live_bg = Arc::clone(&live);
+            let owned_text = text.to_owned();
+            tokio::spawn(async move {
+                crate::sessions::handoff::complete_cold_chat_turn(
+                    engine,
+                    live_bg,
+                    turn_id,
+                    user_input_seq,
+                    owned_text,
+                    images,
+                )
+                .await;
+            });
+            tracing::debug!(
+                session_id,
+                cold = true,
+                lock_wait_ms,
+                db_ms,
+                total_ms = started_at.elapsed().as_millis() as u64,
+                images_count,
+                images_bytes,
+                "send_message 冷启动秒回并转入后台预热"
+            );
+            return Ok((false, None));
+        }
         let timing = begin_chat_turn(&self.engine, &live, text, images, is_top_level).await?;
         let total_ms = started_at.elapsed().as_millis() as u64;
         tracing::debug!(
             session_id,
             lock_wait_ms,
-            driver_ensure_ms,
             handoff_ms = timing.handoff_ms,
             db_ms = timing.db_ms,
             send_turn_ms = timing.send_turn_ms,

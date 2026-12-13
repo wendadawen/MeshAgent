@@ -88,6 +88,9 @@ impl SessionManager {
             .list_child_sessions(parent_id, true)
             .await
             .map_err(engine::map_store)?;
+        if attached.is_empty() {
+            return Ok(Vec::new());
+        }
         let turns = self
             .engine
             .store
@@ -95,10 +98,17 @@ impl SessionManager {
             .await
             .map_err(engine::map_store)?;
         let mut by_child: HashMap<String, Vec<CollabTurn>> = HashMap::new();
-        let mut order = Vec::new();
-        let mut attached_map: HashMap<String, Session> = HashMap::new();
-        for mut child in attached {
-            if let Some(live) = self.lives.lock().await.get(&child.id).cloned() {
+        let mut order = Vec::with_capacity(attached.len());
+        let mut attached_map: HashMap<String, Session> = HashMap::with_capacity(attached.len());
+        let live_refs: Vec<(String, Option<_>)> = {
+            let lives = self.lives.lock().await;
+            attached
+                .iter()
+                .map(|c| (c.id.clone(), lives.get(&c.id).cloned()))
+                .collect()
+        };
+        for (mut child, (_, live)) in attached.into_iter().zip(live_refs) {
+            if let Some(live) = live {
                 child = live.inner.lock().await.session.clone();
             }
             order.push(child.id.clone());

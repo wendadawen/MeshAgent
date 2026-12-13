@@ -22,6 +22,8 @@ pub(super) struct LiveSession {
     pub inner: Mutex<LiveState>,
     /// 串行化发消息、打断、参数变更与轮次收尾，避免队列和状态交错。
     pub action: Mutex<()>,
+    /// 串行化底层 CLI 驱动拉起与预热，不占 `action` 锁，确保冷启动期间打断与排队立即响应。
+    pub driver_init: Mutex<()>,
 }
 
 pub(super) struct LiveState {
@@ -60,6 +62,8 @@ pub(super) struct LiveState {
     pub in_flight_handoff: Option<PendingHandoff>,
     /// 本轮是否已在原生线程产生实际输出或工具进展（用于区分已接收交接后的手动打断与未起步失败）。
     pub turn_progressed: bool,
+    /// 本轮是否正处于冷启动后台预热阶段（尚未发往底层驱动），用于区分正常冷启动打断与驱动异常丢失。
+    pub cold_launching: bool,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
     pub mcp_dirty: bool,
     /// 当前存活驱动启动时实际传入的自动压缩参数，用于窗口确认或切模型后重建驱动。
@@ -156,13 +160,14 @@ impl LiveState {
             }
         }
         self.dispatched = false;
+        self.cold_launching = false;
         if std::mem::take(&mut self.reset_context_on_finish) {
             self.session.context_limit = 0;
         }
         let model_label = self
             .turn_model_label
             .take()
-            .unwrap_or_else(|| crate::sessions::turn::format_model_label(&self.session));
+            .unwrap_or_else(|| engine::format_model_label(&self.session));
         let provider = self.turn_provider.take().unwrap_or(self.session.provider);
         let (duration_ms, wait_ms) = self.take_turn_timing();
         let hold_queue = self.hold_queue;
@@ -249,56 +254,96 @@ impl LiveSession {
                 pending_handoff: None,
                 in_flight_handoff: None,
                 turn_progressed: false,
+                cold_launching: false,
                 mcp_dirty: false,
                 applied_auto_compact: None,
                 reset_context_on_finish: false,
             }),
             action: Mutex::new(()),
+            driver_init: Mutex::new(()),
         }
     }
 
-    /// 懒加载或按 `external_id` 恢复底层驱动，并只启动一路事件泵（调用方必须已持有 `self.action`）。
+    /// 预检本次发消息是否需要冷启动或重建驱动（调用方已持有 `self.action`）：
+    /// - 驱动已热常驻且配置未脏 -> 返回 `Ok(false)` 走同步快路径；
+    /// - 需要拉起/重建 -> 同步校验厂商与目录合法性、异步回收旧脏驱动，返回 `Ok(true)` 走秒回异步冷启动。
+    pub(super) async fn prepare_cold_launch(&self, engine: &Engine) -> Result<bool, SessionError> {
+        if is_shutting_down(engine) {
+            return Err(SessionError::Provider(
+                "Hub 正在停机，已拒绝启动新进程".into(),
+            ));
+        }
+        let session = self.inner.lock().await.session.clone();
+        let auto_compact = resolved_auto_compact(engine, &session).await;
+        {
+            let state = self.inner.lock().await;
+            if state.driver.is_some()
+                && !state.mcp_dirty
+                && state.applied_auto_compact == auto_compact
+            {
+                return Ok(false);
+            }
+        }
+        if engine.providers.get(session.provider).is_none() {
+            return Err(SessionError::Provider(format!(
+                "未注册厂商: {}",
+                session.provider.as_str()
+            )));
+        }
+        let _ = engine.resolve_working_dir(&session).await?;
+        let stale = {
+            let mut state = self.inner.lock().await;
+            state.mcp_dirty = false;
+            state
+                .driver
+                .is_some()
+                .then(|| state.take_driver().0)
+                .flatten()
+        };
+        if let Some(old_driver) = stale {
+            tokio::spawn(stop_driver(old_driver));
+        }
+        Ok(true)
+    }
+
+    /// 懒加载或按 `external_id` 恢复底层驱动，并只启动一路事件泵（由 `driver_init` 互斥，不要求持有 `self.action`）。
     pub(super) fn ensure_driver<'a>(
         self: &'a Arc<Self>,
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
+            let _init = self.driver_init.lock().await;
             if is_shutting_down(engine) {
                 return Err(SessionError::Provider(
                     "Hub 正在停机，已拒绝启动新进程".into(),
                 ));
             }
             let session = self.inner.lock().await.session.clone();
-            let raw_auto_compact = engine
-                .auto_compact
-                .read()
-                .await
-                .get(&session.provider)
-                .cloned();
-            let auto_compact = mesh_providers::auto_compact::resolve_launch_auto_compact(
-                session.provider,
-                raw_auto_compact.as_deref(),
-                session.context_limit,
-            );
-            let stale_driver = {
+            let auto_compact = resolved_auto_compact(engine, &session).await;
+            let (stale_driver, start_gen) = {
                 let mut state = self.inner.lock().await;
-                let auto_compact_dirty = state.applied_auto_compact != auto_compact;
+                if state.session.archived {
+                    return Err(SessionError::Archived);
+                }
                 let in_use = is_busy(state.session.status)
                     || !state.pending.is_empty()
                     || !state.pending_questions.is_empty();
-                if state.driver.is_some() && (in_use || (!state.mcp_dirty && !auto_compact_dirty)) {
+                if state.driver.is_some()
+                    && (in_use || (!state.mcp_dirty && state.applied_auto_compact == auto_compact))
+                {
                     return Ok(());
                 }
                 state.mcp_dirty = false;
-                if state.driver.is_some() {
-                    state.take_driver().0
-                } else {
-                    None
-                }
+                let stale = state
+                    .driver
+                    .is_some()
+                    .then(|| state.take_driver().0)
+                    .flatten();
+                (stale, state.driver_gen)
             };
             let had_stale = stale_driver.is_some();
             if let Some(old_driver) = stale_driver {
-                stop_driver(old_driver).await;
+                tokio::spawn(stop_driver(old_driver));
             }
             let provider = engine.providers.get(session.provider).ok_or_else(|| {
                 SessionError::Provider(format!("未注册厂商: {}", session.provider.as_str()))
@@ -351,6 +396,12 @@ impl LiveSession {
                     stop_driver(driver).await;
                     return Err(provider_err(err));
                 }
+                if launch_obsolete(&*self.inner.lock().await, &session, start_gen) {
+                    stop_driver(driver).await;
+                    return Err(SessionError::Provider(
+                        "会话状态已变更，已取消旧驱动启动".into(),
+                    ));
+                }
                 if let Err(err) = pump::apply_startup_events(engine, self, &mut rx).await {
                     stop_driver(driver).await;
                     return Err(err);
@@ -360,11 +411,11 @@ impl LiveSession {
             let now = now_ms();
             let (generation, session_to_emit) = {
                 let mut state = self.inner.lock().await;
-                if is_shutting_down(engine) {
+                if is_shutting_down(engine) || launch_obsolete(&state, &session, start_gen) {
                     drop(state);
                     stop_driver(driver).await;
                     return Err(SessionError::Provider(
-                        "Hub 正在停机，已取消启动新进程".into(),
+                        "会话状态已变更，已取消启动新进程".into(),
                     ));
                 }
                 if state.driver.is_some() {
@@ -477,6 +528,33 @@ impl LiveSession {
             let _ = engine::publish_session(engine, &session).await;
         }
     }
+}
+
+async fn resolved_auto_compact(engine: &Engine, session: &Session) -> Option<String> {
+    let raw = engine
+        .auto_compact
+        .read()
+        .await
+        .get(&session.provider)
+        .cloned();
+    mesh_providers::auto_compact::resolve_launch_auto_compact(
+        session.provider,
+        raw.as_deref(),
+        session.context_limit,
+    )
+}
+
+fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> bool {
+    let s = &state.session;
+    state.driver_gen != start_gen
+        || s.archived
+        || s.provider != expected.provider
+        || s.model != expected.model
+        || s.effort != expected.effort
+        || s.fast != expected.fast
+        || s.thinking != expected.thinking
+        || s.context_tier != expected.context_tier
+        || s.permission != expected.permission
 }
 
 fn is_shutting_down(engine: &Engine) -> bool {

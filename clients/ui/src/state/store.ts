@@ -308,6 +308,28 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       lastSeq,
       pendingVersion,
     } = s;
+    let timelinesCloned = false;
+    const ensureTimelines = () => {
+      if (!timelinesCloned) {
+        timelines = { ...timelines };
+        timelinesCloned = true;
+      }
+      return timelines;
+    };
+    const pushAlert = (
+      sid: string,
+      kind: Alert["kind"],
+      error: Alert["error"],
+      ids: { turnId?: string; requestId?: string },
+    ) => {
+      alerts.push({
+        title: titleOf(sessions.find((x) => x.id === sid)),
+        kind,
+        error,
+        away: !isViewingSession(s, sid),
+        target: buildAlertTarget(s.hubId, sid, kind, ids),
+      });
+    };
     for (const env of regular) {
       if (env.seq > 0) lastSeq = Math.max(lastSeq, env.seq);
       const ev = env.event;
@@ -335,9 +357,10 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (!sid) continue;
       loadingBuffers.get(sid)?.push(env);
       const tl = timelines[sid];
-      if (tl) timelines = { ...timelines, [sid]: applyEvent(tl, env) };
-      const away = !isViewingSession(s, sid);
-      const title = titleOf(sessions.find((x) => x.id === sid));
+      if (tl) {
+        const nextTl = applyEvent(tl, env);
+        if (nextTl !== tl) ensureTimelines()[sid] = nextTl;
+      }
       if (ev.type === "queue_updated") {
         queues = { ...queues, [sid]: ev.queue };
       } else if (ev.type === "context_updated") {
@@ -355,46 +378,22 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
           !isAttachedCollabChild(sessions, collabs, sid) &&
           (!ev.ok || !hasPendingParentWork(sessions, queues, sid))
         ) {
-          const kind = ev.ok ? "done" : "failed";
-          alerts.push({
-            title,
-            kind,
-            error: ev.error,
-            away,
-            target: buildAlertTarget(s.hubId, sid, kind, { turnId: ev.turn_id }),
-          });
+          pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });
         }
       } else if (ev.type === "approval_requested") {
         pendingVersion += 1;
-        alerts.push({
-          title,
-          kind: "approval",
-          error: null,
-          away,
-          target: buildAlertTarget(s.hubId, sid, "approval", { requestId: ev.request.id }),
-        });
+        pushAlert(sid, "approval", null, { requestId: ev.request.id });
       } else if (ev.type === "question_requested") {
         pendingVersion += 1;
         if (!ev.request.awaiting_parent) {
-          alerts.push({
-            title,
-            kind: "question",
-            error: null,
-            away,
-            target: buildAlertTarget(s.hubId, sid, "question", { requestId: ev.request.id }),
-          });
+          pushAlert(sid, "question", null, { requestId: ev.request.id });
         }
       } else if (ev.type === "approval_resolved" || ev.type === "question_resolved") {
         pendingVersion += 1;
       } else if (ev.type === "request_escalated") {
         pendingVersion += 1;
-        const kind = ev.is_question ? "question" : "approval";
-        alerts.push({
-          title,
-          kind,
-          error: null,
-          away,
-          target: buildAlertTarget(s.hubId, sid, kind, { requestId: ev.request_id }),
+        pushAlert(sid, ev.is_question ? "question" : "approval", null, {
+          requestId: ev.request_id,
         });
       }
     }

@@ -28,23 +28,62 @@ export function assistantReplyText(text: string, streaming: boolean): string {
   return streaming && BROWSER_COMPLETE_PREFIX.startsWith(visible) ? "" : visible;
 }
 
-/** 提取本次流式增量的新增可见文本，过滤未闭合或已剥离的界面控制前缀。 */
+function browserCompletePrefixLen(text: string): number {
+  let pos = 0;
+  while (text.startsWith(BROWSER_COMPLETE_PREFIX, pos)) {
+    const tailStart = pos + BROWSER_COMPLETE_PREFIX.length;
+    const nl = text.indexOf("\n", tailStart);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const close = text.indexOf('"}', tailStart);
+    if (close === -1 || close > lineEnd) return -1;
+    pos = close + 2;
+    if (text[pos] === "\r" && text[pos + 1] === "\n") pos += 2;
+    else if (text[pos] === "\n") pos += 1;
+  }
+  return pos;
+}
+
+function hasNonWhitespaceFrom(text: string, start: number): boolean {
+  for (let i = start; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13 && !/\s/.test(text[i] ?? "")) return true;
+  }
+  return false;
+}
+
+/** 提取本次流式增量的新增可见文本，过滤未闭合或已剥离的界面控制前缀（已越过前缀后走 O(delta) 快路径，避免 O(K²) 扫描）。 */
 export function extractStreamDelta(
   parts: Part[],
   kind: "think" | "text",
   text: string,
 ): { visibleDelta: string; hasNonWhitespace: boolean } {
   if (kind !== "text") {
-    return { visibleDelta: text, hasNonWhitespace: text.trim().length > 0 };
+    return { visibleDelta: text, hasNonWhitespace: /\S/.test(text) };
   }
   const last = parts[parts.length - 1];
   const prevRaw = last?.kind === "text" ? last.text : "";
+  if (prevRaw.length > 0) {
+    const prefixEnd = browserCompletePrefixLen(prevRaw);
+    if (prefixEnd >= 0) {
+      const tailLen = prevRaw.length - prefixEnd;
+      const mayBePartialPrefix =
+        tailLen === 0 ||
+        (tailLen < BROWSER_COMPLETE_PREFIX.length &&
+          BROWSER_COMPLETE_PREFIX.startsWith(prevRaw.slice(prefixEnd)));
+      if (!mayBePartialPrefix) {
+        return {
+          visibleDelta: text,
+          hasNonWhitespace: /\S/.test(text) || hasNonWhitespaceFrom(prevRaw, prefixEnd),
+        };
+      }
+    }
+  }
   const prevVisible = assistantReplyText(prevRaw, true);
   const nextVisible = assistantReplyText(prevRaw + text, true);
   const visibleDelta = nextVisible.startsWith(prevVisible)
     ? nextVisible.slice(prevVisible.length)
     : nextVisible;
-  return { visibleDelta, hasNonWhitespace: nextVisible.trim().length > 0 };
+  return { visibleDelta, hasNonWhitespace: /\S/.test(nextVisible) };
 }
 
 export const EMPTY_USAGE: TurnUsage = {
@@ -192,7 +231,6 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
     ts: older.ts,
     turnId: newer.turnId ?? older.turnId,
     hasStart: older.hasStart,
-    nativeAgents: newer.nativeAgents ?? older.nativeAgents,
     parts: merged,
     ...mergedTiming,
     orphanDecisions: Object.keys(remainingOrphans).length > 0 ? remainingOrphans : undefined,

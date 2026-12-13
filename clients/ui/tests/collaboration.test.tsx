@@ -111,24 +111,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
         const rawInvoke = bridge.invoke.bind(bridge);
         vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, cmd) => {
           calls.push(cmd);
-          if (cmd.type === "get_session" && cmd.session_id === COLLAB_PARENT_ID) {
-            const reply = await rawInvoke(hubId, cmd);
-            if (reply.type === "session_detail") {
-              // 在主回合结束前插入原生子代理快照，验证主对话内与协作面板严格分离。
-              return {
-                ...reply,
-                events: [
-                  ...reply.events.slice(0, -1),
-                  env(999, COLLAB_PARENT_ID, {
-                    type: "native_agents_updated",
-                    agents: [{ id: "na-1", status: "completed", model: "内置", task: "原生任务" }],
-                  }),
-                  ...reply.events.slice(-1),
-                ],
-              };
-            }
-            return reply;
-          }
           if (cmd.type === "get_collab_turn_events") {
             return cmd.after_seq
               ? {
@@ -168,7 +150,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       const { container } = render(
         <ChatView narrow={narrow} collapsed={false} onExpand={() => {}} />,
       );
-      expect(screen.getByRole("button", { name: /原生子代理 1/ })).toBeTruthy();
       const collab = screen.getByRole("region", { name: "协作会话" });
       expect(within(collab).getByText("2/4")).toBeTruthy();
       expect(within(collab).getByText(/进行中 1/)).toBeTruthy();

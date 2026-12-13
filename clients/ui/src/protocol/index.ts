@@ -1,6 +1,4 @@
 // 协议类型统一导出入口（仅重新导出 crates/protocol 自动生成文件，禁止在此手写协议结构）。
-export type { NativeAgentProgress } from "./generated/NativeAgentProgress";
-export type { NativeAgentStatus } from "./generated/NativeAgentStatus";
 export type { ApprovalDecision } from "./generated/ApprovalDecision";
 export type { ApprovalRequest } from "./generated/ApprovalRequest";
 export type { AutoCompactSpec } from "./generated/AutoCompactSpec";

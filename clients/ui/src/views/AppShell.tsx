@@ -79,7 +79,11 @@ export function AppShell() {
     axis: "x",
     sign: 1,
     get: () => usePrefs.getState().sideWidth,
-    apply: (w) => setPrefs({ sideWidth: clamp(w, SIZE.side.min, SIZE.side.max) }),
+    apply: (w) => {
+      const next = clamp(Math.round(w), SIZE.side.min, SIZE.side.max);
+      document.documentElement.style.setProperty("--side-w", `${next}px`);
+    },
+    commit: (w) => setPrefs({ sideWidth: clamp(Math.round(w), SIZE.side.min, SIZE.side.max) }),
   });
   const dragPanel = useDragSize({
     axis: "x",
@@ -91,7 +95,13 @@ export function AppShell() {
     apply: (w) => {
       const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
       const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 300);
-      setPrefs({ panelWidth: clamp(w, SIZE.panel.min, max) });
+      const next = clamp(Math.round(w), SIZE.panel.min, max);
+      document.documentElement.style.setProperty("--panel-w", `${next}px`);
+    },
+    commit: (w) => {
+      const sideW = sideCollapsed ? 0 : usePrefs.getState().sideWidth;
+      const max = Math.max(SIZE.panel.min, window.innerWidth - sideW - 300);
+      setPrefs({ panelWidth: clamp(Math.round(w), SIZE.panel.min, max) });
     },
   });
 

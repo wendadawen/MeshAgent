@@ -61,13 +61,15 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
 
   const lang = langOf(props.node);
-  const raw = textOf(props.node).replace(/\n$/, "");
 
   if (lang.toLowerCase() === "mermaid") {
+    const raw = textOf(props.node).replace(/\n$/, "");
     return <MermaidBlock code={raw} streaming={streaming} onCopy={onCopy} />;
   }
 
   const copy = () => {
+    // 仅在点击复制时遍历 AST 提取代码原文，避免每次渲染重复遍历高亮节点。
+    const raw = textOf(props.node).replace(/\n$/, "");
     const task = onCopy
       ? onCopy(raw)
       : navigator.clipboard?.writeText(raw).then(
@@ -240,6 +242,73 @@ const REHYPE: Options["rehypePlugins"] = [
   [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit" }],
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
+// 流式末尾活跃块跳过整段语法高亮，待该块闭合或回复完成瞬间自动切入完整高亮，大幅降低流式 CPU 占用。
+const REHYPE_STREAMING_TAIL: Options["rehypePlugins"] = [
+  rehypeRaw,
+  rehypeProtectLocalLinks,
+  [rehypeSanitize, SANITIZE_SCHEMA],
+  [rehypeKatex, { throwOnError: false, strict: false, errorColor: "inherit" }],
+];
+
+/** 流式分块器：按顶层空行切分独立块（严格保护围栏代码块、`$$` 公式块与 `<details>` 折叠块），使已定稿块零重解析。 */
+function splitStreamingBlocks(source: string): string[] {
+  const lines = source.split("\n");
+  const blocks: string[] = [];
+  let buf: string[] = [];
+  let fenceCloseRe: RegExp | null = null;
+  let inMathBlock = false;
+  let detailsDepth = 0;
+
+  for (const line of lines) {
+    if (fenceCloseRe) {
+      buf.push(line);
+      if (fenceCloseRe.test(line)) fenceCloseRe = null;
+      continue;
+    }
+    const fenceOpen = line.match(/^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})/);
+    if (fenceOpen && fenceOpen[1]) {
+      const marker = fenceOpen[1];
+      const rest = line.slice(fenceOpen[0].length);
+      if (marker[0] === "~" || !rest.includes("`")) {
+        const ch = marker[0] ?? "`";
+        fenceCloseRe = new RegExp(`^[ \\t]*(?:>[ \\t]?)*[ \\t]*${ch}{${marker.length},}[ \\t]*$`);
+        buf.push(line);
+        continue;
+      }
+    }
+    if (/^[ \t]*\$\$[ \t]*$/.test(line)) {
+      inMathBlock = !inMathBlock;
+      buf.push(line);
+      continue;
+    }
+    if (/<details[\s>]/i.test(line)) detailsDepth += 1;
+    if (/<\/details>/i.test(line)) detailsDepth = Math.max(0, detailsDepth - 1);
+
+    if (!inMathBlock && detailsDepth === 0 && line.trim() === "") {
+      if (buf.length > 0) {
+        blocks.push(buf.join("\n"));
+        buf = [];
+      }
+      continue;
+    }
+    buf.push(line);
+  }
+  if (buf.length > 0) blocks.push(buf.join("\n"));
+  return blocks.length > 0 ? blocks : [source];
+}
+
+const MarkdownBlock = memo(function MarkdownBlock(props: { source: string; light?: boolean }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK}
+      rehypePlugins={props.light ? REHYPE_STREAMING_TAIL : REHYPE}
+      urlTransform={safeUrlTransform}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {props.source}
+    </ReactMarkdown>
+  );
+});
 
 export const Markdown = memo(function Markdown(props: {
   text: string;
@@ -250,6 +319,10 @@ export const Markdown = memo(function Markdown(props: {
 }) {
   const { onOpenLink, onResolveImage, onCopy, streaming = false } = props;
   const source = useMemo(() => normalizeMathDelimiters(props.text), [props.text]);
+  const blocks = useMemo(
+    () => (streaming && source.length > 320 ? splitStreamingBlocks(source) : null),
+    [streaming, source],
+  );
   const runtime = useMemo<MarkdownRuntime>(
     () => ({ streaming, onOpenLink, onResolveImage, onCopy }),
     [streaming, onOpenLink, onResolveImage, onCopy],
@@ -258,14 +331,13 @@ export const Markdown = memo(function Markdown(props: {
   return (
     <MarkdownCtx.Provider value={runtime}>
       <div className={streaming ? `${styles.md} ${styles.streaming}` : styles.md}>
-        <ReactMarkdown
-          remarkPlugins={REMARK}
-          rehypePlugins={REHYPE}
-          urlTransform={safeUrlTransform}
-          components={MARKDOWN_COMPONENTS}
-        >
-          {source}
-        </ReactMarkdown>
+        {blocks && blocks.length > 1 ? (
+          blocks.map((block, idx) => (
+            <MarkdownBlock key={idx} source={block} light={idx === blocks.length - 1} />
+          ))
+        ) : (
+          <MarkdownBlock source={source} light={streaming} />
+        )}
       </div>
     </MarkdownCtx.Provider>
   );

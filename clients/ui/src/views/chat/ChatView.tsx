@@ -12,7 +12,7 @@ import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded, loadEarlier, markSessionRead, openNewChat } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
-import { useActiveSession, useTimeline } from "../../state/selectors";
+import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
@@ -76,6 +76,8 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
   );
 }
 
+const EMPTY_MATCHED_SET: ReadonlySet<string> = new Set();
+
 function ActiveChatView(props: {
   session: Session;
   narrow: boolean;
@@ -83,16 +85,20 @@ function ActiveChatView(props: {
   onExpand: () => void;
 }) {
   const { session } = props;
-  const timeline = useTimeline(session.id);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
+  // 仅在搜索栏展开时订阅时间线条目，避免流式输出期间每帧触发整个对话外壳（TopBar/Composer/Collaboration）重渲染。
+  const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
 
   const matchedKeys = useMemo(
-    () => (searchOpen ? findMatchingEntryKeys(timeline.entries, searchQuery) : []),
-    [searchOpen, timeline.entries, searchQuery],
+    () => (searchOpen && searchEntries ? findMatchingEntryKeys(searchEntries, searchQuery) : []),
+    [searchOpen, searchEntries, searchQuery],
   );
-  const matchedSet = useMemo(() => new Set(matchedKeys), [matchedKeys]);
+  const matchedSet = useMemo<ReadonlySet<string>>(
+    () => (matchedKeys.length > 0 ? new Set(matchedKeys) : EMPTY_MATCHED_SET),
+    [matchedKeys],
+  );
   const safeIdx = matchedKeys.length > 0 ? Math.min(activeIdx, matchedKeys.length - 1) : 0;
   const activeMatchKey = matchedKeys[safeIdx] ?? null;
 
@@ -132,6 +138,17 @@ function ActiveChatView(props: {
     });
   }, [searchOpen, closeSearch]);
 
+  const toggleSearch = useCallback(() => {
+    setSearchOpen((open) => {
+      if (open) {
+        setSearchQuery("");
+        setActiveIdx(0);
+        return false;
+      }
+      return true;
+    });
+  }, []);
+
   return (
     <section className={styles.chat}>
       <TopBar
@@ -140,7 +157,7 @@ function ActiveChatView(props: {
         collapsed={props.collapsed}
         onExpand={props.onExpand}
         searchOpen={searchOpen}
-        onToggleSearch={() => (searchOpen ? closeSearch() : setSearchOpen(true))}
+        onToggleSearch={toggleSearch}
       />
       {searchOpen ? (
         <ChatSearchBar
@@ -179,10 +196,15 @@ function ChatScroll(props: {
   const loaded = useMesh((s) => s.timelines[props.session.id]?.loaded === true);
   const narrowView = useMesh((s) => s.narrowView);
   const visible = !props.narrow || narrowView !== "list";
-  const read = () => {
-    clearNotificationTarget();
+  const read = useCallback(() => {
     const s = useMesh.getState();
+    const hasTarget = s.notificationTarget !== null;
+    const isUnread =
+      props.session.unread || s.sessions.some((x) => x.id === props.session.id && x.unread);
+    if (!hasTarget && !isUnread) return;
+    if (hasTarget) clearNotificationTarget();
     if (
+      isUnread &&
       s.mode === "chat" &&
       s.activeId === props.session.id &&
       (!props.narrow || s.narrowView === "chat") &&
@@ -191,12 +213,15 @@ function ChatScroll(props: {
     ) {
       void markSessionRead(props.session.id);
     }
-  };
-  const onReadKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    // 忽略纯修饰键与系统/窗口级组合键（如 Cmd+Tab），避免切窗时替用户自动标记已读。
-    if (MODIFIER_KEYS.has(e.key) || e.metaKey || e.ctrlKey || e.altKey) return;
-    read();
-  };
+  }, [props.session.id, props.session.unread, props.narrow]);
+  const onReadKey = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      // 忽略纯修饰键与系统/窗口级组合键（如 Cmd+Tab），避免切窗时替用户自动标记已读。
+      if (MODIFIER_KEYS.has(e.key) || e.metaKey || e.ctrlKey || e.altKey) return;
+      read();
+    },
+    [read],
+  );
   const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
   const lastChatSeq = useMesh((s) => s.timelines[props.session.id]?.lastChatSeq ?? 0);
   const hasMore = useMesh((s) => s.timelines[props.session.id]?.hasMore ?? false);
@@ -232,14 +257,24 @@ function ChatScroll(props: {
     target.scrollIntoView?.({ block: "center", behavior: "smooth" });
   }, [props.activeMatchKey, flow, unstick]);
 
+  // 滚轮与触控开始必须挂 passive 监听，避免 React 非 passive Capture 阻塞浏览器合成器滚动。
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el) return;
+    el.addEventListener("wheel", read, { passive: true, capture: true });
+    el.addEventListener("touchstart", read, { passive: true, capture: true });
+    return () => {
+      el.removeEventListener("wheel", read, true);
+      el.removeEventListener("touchstart", read, true);
+    };
+  }, [scroll, read]);
+
   return (
     <div
       className={styles.scroll}
       ref={scroll}
       onScroll={onScroll}
       onPointerDownCapture={read}
-      onTouchStartCapture={read}
-      onWheelCapture={read}
       onKeyDownCapture={onReadKey}
       onInputCapture={read}
     >

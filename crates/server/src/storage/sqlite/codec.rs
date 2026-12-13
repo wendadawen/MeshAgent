@@ -131,7 +131,6 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::HubInvalidated { .. } => "hub_invalidated",
         Event::SessionUpdated { .. } => "session_updated",
         Event::CollabTurnUpdated { .. } => "collab_turn_updated",
-        Event::NativeAgentsUpdated { .. } => "native_agents_updated",
         Event::UserMessage { .. } => "user_message",
         Event::UserSteered { .. } => "user_steered",
         Event::QueueUpdated { .. } => "queue_updated",

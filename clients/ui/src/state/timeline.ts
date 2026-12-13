@@ -142,7 +142,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     ...tl,
     firstSeq,
     lastSeq: env.seq,
-    lastChatSeq: ev.type === "native_agents_updated" ? tl.lastChatSeq : env.seq,
+    lastChatSeq: env.seq,
   };
   switch (ev.type) {
     case "user_message": {
@@ -181,12 +181,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         userPending: false,
       };
     }
-    case "native_agents_updated": {
-      // 历史页可能从快照开始，允许补建跨页片段；迟到的快照不能重启已结束的回合。
-      if (t.open === null && (t.loaded || t.cleared || t.entries.length || t.turnCount)) return t;
-      const nativeAgents = [...new Map(ev.agents.map((agent) => [agent.id, agent])).values()];
-      return withOpenTurn(t, env, (turn) => ({ ...turn, nativeAgents }));
-    }
     case "thinking_delta":
       return withOpenStream(t, env, "think", ev.text);
     case "text_delta":
@@ -212,26 +206,27 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       }));
     case "tool_finished":
       return withOpenTurn(t, env, (turn) => {
-        let matched = false;
-        const next = turn.parts.map((p) => {
-          if (p.kind !== "tool" || p.id !== ev.call_id) return p;
-          matched = true;
-          const nextInput = ev.input_summary?.trim() ? ev.input_summary : p.input;
-          return {
-            ...p,
-            input: nextInput,
-            ok: ev.ok,
-            output: ev.output_summary,
-            durationMs: Math.max(0, env.ts - p.startedAt),
-          };
-        });
-        if (matched) return { ...turn, parts: next };
+        for (let i = turn.parts.length - 1; i >= 0; i -= 1) {
+          const p = turn.parts[i];
+          if (p && p.kind === "tool" && p.id === ev.call_id) {
+            const next = turn.parts.slice();
+            const nextInput = ev.input_summary?.trim() ? ev.input_summary : p.input;
+            next[i] = {
+              ...p,
+              input: nextInput,
+              ok: ev.ok,
+              output: ev.output_summary,
+              durationMs: Math.max(0, env.ts - p.startedAt),
+            };
+            return { ...turn, parts: next };
+          }
+        }
         // 跨页切分在 tool_started 与 tool_finished 之间时暂存终态，等待向上翻页缝合。
         return {
           ...turn,
           timing: markPreBlocked(turn.timing),
           parts: [
-            ...next,
+            ...turn.parts,
             {
               kind: "tool",
               id: ev.call_id,

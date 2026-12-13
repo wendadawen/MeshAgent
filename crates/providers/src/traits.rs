@@ -84,10 +84,6 @@ pub enum DriverEvent {
     ExternalId { external_id: String },
     /// 底层续聊（如 `session/load` / `thread/resume`）失败并已回退新建空白会话，需会话层重建交接上下文。
     SessionReset { reason: String },
-    /// 仅转发当前原生主线程确认过的子代理状态，绝不转发其正文和审批。
-    NativeAgentsUpdated {
-        agents: Vec<mesh_protocol::NativeAgentProgress>,
-    },
     /// 助手正文增量。
     TextDelta { text: String },
     /// 思考过程增量。

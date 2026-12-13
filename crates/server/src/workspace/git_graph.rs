@@ -150,20 +150,46 @@ pub(super) async fn load_git_graph(
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
     };
 
-    let status_out = run_git(&repo_root, &["status", "--porcelain", "-z", "-uall"]).await?;
+    let clean_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(validate_ref_name(b)?),
+        None => None,
+    };
+    let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut args: Vec<String> = vec!["log".into()];
+    if let Some(b) = clean_branch {
+        args.push(b.to_owned());
+    } else {
+        args.push("--all".into());
+    }
+    args.push("--topo-order".into());
+    args.push("-n".into());
+    args.push(max_n);
+    if let Some(q) = clean_search {
+        args.push("--regexp-ignore-case".into());
+        args.push("--fixed-strings".into());
+        args.push(format!("--grep={q}"));
+    }
+    args.push("--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e".into());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    // 并发执行 status / branch / log，降低大仓库打开与刷新延迟。
+    let (status_res, branch_res, log_res) = tokio::join!(
+        run_git(&repo_root, &["status", "--porcelain", "-z", "-uall"]),
+        run_git(
+            &repo_root,
+            &[
+                "branch",
+                "-a",
+                "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)\t%(refname)\t%(upstream:track)",
+            ],
+        ),
+        run_git(&repo_root, &arg_refs),
+    );
+    let status_out = status_res?;
     let dirty_files = parse_status_files_z(&status_out, &repo_root, data_dir);
     let dirty_count = dirty_files.len() as u32;
-
-    let branch_out = run_git(
-        &repo_root,
-        &[
-            "branch",
-            "-a",
-            "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)\t%(refname)\t%(upstream:track)",
-        ],
-    )
-    .await
-    .unwrap_or_default();
+    let branch_out = branch_res.unwrap_or_default();
 
     let mut current_branch = None;
     let mut branches = Vec::new();
@@ -196,30 +222,7 @@ pub(super) async fn load_git_graph(
         });
     }
 
-    let clean_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(b) => Some(validate_ref_name(b)?),
-        None => None,
-    };
-    let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
-
-    let mut args: Vec<String> = vec!["log".into()];
-    if let Some(b) = clean_branch {
-        args.push(b.to_owned());
-    } else {
-        args.push("--all".into());
-    }
-    args.push("--topo-order".into());
-    args.push("-n".into());
-    args.push(max_n);
-    if let Some(q) = clean_search {
-        args.push("--regexp-ignore-case".into());
-        args.push("--fixed-strings".into());
-        args.push(format!("--grep={q}"));
-    }
-    args.push("--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e".into());
-
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let log_out = match run_git(&repo_root, &arg_refs).await {
+    let log_out = match log_res {
         Ok(out) => out,
         Err(WorkspaceError::Git(msg))
             if msg.contains("does not have any commits yet")

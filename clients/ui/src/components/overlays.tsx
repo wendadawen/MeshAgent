@@ -56,12 +56,24 @@ export function Popover(props: {
     const pop = popRef.current;
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
     if (pop && ro) ro.observe(pop);
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
+    let rafId = 0;
+    const schedulePlace = (ev?: Event) => {
+      if (ev && popRef.current && ev.target instanceof Node && popRef.current.contains(ev.target)) {
+        return;
+      }
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        place();
+      });
+    };
+    window.addEventListener("resize", schedulePlace);
+    window.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       ro?.disconnect();
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("resize", schedulePlace);
+      window.removeEventListener("scroll", schedulePlace, true);
     };
   }, [placement, props.children]);
 

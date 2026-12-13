@@ -114,8 +114,11 @@ async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
             Vec::new(),
         );
     };
-    let version = probe_cli_version(&bin, PROBE_CMD_TIMEOUT).await;
-    let (models, raw_models) = match run_short(&bin, &["models"], None, PROBE_CMD_TIMEOUT).await {
+    let (version, models_res) = tokio::join!(
+        probe_cli_version(&bin, PROBE_CMD_TIMEOUT),
+        run_short(&bin, &["models"], None, PROBE_CMD_TIMEOUT),
+    );
+    let (models, raw_models) = match models_res {
         Ok(out) if out.success => (
             parse_agy_models(&out.stdout),
             parse_raw_agy_models(&out.stdout),

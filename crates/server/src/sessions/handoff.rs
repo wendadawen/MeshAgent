@@ -86,9 +86,10 @@ async fn load_events_since_clear(
     engine: &Engine,
     session_id: &str,
     after_seq: u64,
+    before_seq_exclusive: Option<u64>,
 ) -> Result<LoadedHandoffEvents, SessionError> {
     let mut batches: Vec<Vec<EventEnvelope>> = Vec::new();
-    let mut before_seq: Option<u64> = None;
+    let mut before_seq: Option<u64> = before_seq_exclusive;
     let mut total = 0usize;
     let mut scanned = 0usize;
     let mut collected_bytes = 0usize;
@@ -168,8 +169,10 @@ pub(super) async fn build_handoff_context(
     engine: &Engine,
     session_id: &str,
     after_seq: u64,
+    before_seq_exclusive: Option<u64>,
 ) -> Result<Option<PendingHandoff>, SessionError> {
-    let loaded = load_events_since_clear(engine, session_id, after_seq).await?;
+    let loaded =
+        load_events_since_clear(engine, session_id, after_seq, before_seq_exclusive).await?;
     let rendered = render_budgeted_transcript(&loaded.events);
     if rendered.inline.trim().is_empty() {
         return Ok(None);
@@ -426,7 +429,7 @@ async fn save_archive(
     if after_seq == 0 {
         return write_raw_archive(engine, session_id, raw).await;
     }
-    let loaded = load_events_since_clear(engine, session_id, 0).await?;
+    let loaded = load_events_since_clear(engine, session_id, 0, None).await?;
     let full = render_full_transcript(&loaded.events);
     write_raw_archive(engine, session_id, &full).await
 }
@@ -450,7 +453,6 @@ async fn write_raw_archive(
         options.mode(0o600);
         let mut file = options.open(&tmp).await?;
         file.write_all(raw_transcript.as_bytes()).await?;
-        file.sync_all().await?;
         drop(file);
         tokio::fs::rename(&tmp, &path).await
     }
@@ -460,4 +462,103 @@ async fn write_raw_archive(
         return Err(SessionError::Storage(format!("保存交接归档失败: {err}")));
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// 异步完成冷启动对话轮次：不占 `live.action` 执行驱动拉起与预热，随后在锁内核对 `turn_id`、补交接并投递驱动。
+pub(super) async fn complete_cold_chat_turn(
+    engine: Engine,
+    live: std::sync::Arc<LiveSession>,
+    turn_id: String,
+    user_input_seq: Option<u64>,
+    text: String,
+    images: Vec<mesh_protocol::ImageAttachment>,
+) {
+    let ensure_res = live.ensure_driver(&engine).await;
+    let _action = live.action.lock().await;
+    {
+        let mut state = live.inner.lock().await;
+        if state.turn_id.as_deref() != Some(turn_id.as_str()) {
+            return;
+        }
+        state.cold_launching = false;
+    }
+    if let Err(err) = ensure_res {
+        let _ = crate::sessions::turn::finish_launch(
+            &engine,
+            &live,
+            None,
+            Err(mesh_providers::ProviderError::Process(err.to_string())),
+        )
+        .await;
+        return;
+    }
+    let (driver, pending, session) = {
+        let mut state = live.inner.lock().await;
+        (
+            state.driver.clone(),
+            state.pending_handoff.take(),
+            state.session.clone(),
+        )
+    };
+    let Some(driver) = driver else {
+        let _ = crate::sessions::turn::finish_launch(
+            &engine,
+            &live,
+            None,
+            Err(mesh_providers::ProviderError::Process(
+                "会话驱动未就绪".into(),
+            )),
+        )
+        .await;
+        return;
+    };
+    let handoff = match (pending, session.handoff_after_seq) {
+        (None, Some(seq)) => {
+            match build_handoff_context(&engine, &session.id, seq, user_input_seq).await {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    let _ = crate::sessions::turn::finish_launch(
+                        &engine,
+                        &live,
+                        None,
+                        Err(mesh_providers::ProviderError::Process(err.to_string())),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        (pending, _) => pending,
+    };
+    let driver_text = if let Some(ctx) = handoff.as_ref() {
+        match wrap_with_handoff(&engine, &session, ctx, &text).await {
+            Ok(payload) => payload,
+            Err(err) => {
+                live.inner.lock().await.pending_handoff = handoff;
+                let _ = crate::sessions::turn::finish_launch(
+                    &engine,
+                    &live,
+                    None,
+                    Err(mesh_providers::ProviderError::Process(err.to_string())),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        if session.handoff_after_seq.is_some() {
+            live.inner.lock().await.session.handoff_after_seq = None;
+        }
+        text
+    };
+    if let Some(ctx) = handoff {
+        live.inner.lock().await.in_flight_handoff = Some(ctx);
+    }
+    let outcome = driver
+        .send_turn(mesh_providers::TurnInput {
+            text: driver_text,
+            images,
+        })
+        .await;
+    let _ = crate::sessions::turn::finish_launch(&engine, &live, None, outcome).await;
 }

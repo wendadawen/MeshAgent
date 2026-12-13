@@ -209,6 +209,9 @@ impl SessionManager {
             return Err(SessionError::InvalidInput("模型不能为空".into()));
         }
         let live = self.live_for(session_id).await?;
+        let provider_kind = live.inner.lock().await.session.provider;
+        // 厂商模型探测可能启动外部 CLI，必须在获取 `live.action` 锁前执行，避免阻塞会话流式刷盘与交互。
+        let probed = self.engine.providers.probe_one(provider_kind).await;
         let _action = live.action.lock().await;
         let (current, driver, applied_auto_compact) = {
             let state = live.inner.lock().await;
@@ -217,6 +220,11 @@ impl SessionManager {
                 state.driver.clone(),
                 state.applied_auto_compact.clone(),
             )
+        };
+        let probed = if current.provider == provider_kind {
+            probed
+        } else {
+            self.engine.providers.probe_one(current.provider).await
         };
         let model_changed = current.model != model;
         let raw_fast = fast.unwrap_or(if model_changed { false } else { current.fast });
@@ -237,19 +245,18 @@ impl SessionManager {
             None if !model_changed => current.context_tier.clone(),
             None => None,
         };
-        let (next_effort, next_fast, next_thinking, next_tier) =
-            match self.engine.providers.probe_one(current.provider).await {
-                Some(probe) => normalize_model_params(
-                    &probe,
-                    model,
-                    raw_effort,
-                    raw_fast,
-                    raw_thinking,
-                    raw_tier,
-                    true,
-                ),
-                None => (raw_effort, raw_fast, raw_thinking, raw_tier),
-            };
+        let (next_effort, next_fast, next_thinking, next_tier) = match probed {
+            Some(probe) => normalize_model_params(
+                &probe,
+                model,
+                raw_effort,
+                raw_fast,
+                raw_thinking,
+                raw_tier,
+                true,
+            ),
+            None => (raw_effort, raw_fast, raw_thinking, raw_tier),
+        };
         let tier_changed = current.context_tier != next_tier;
         let window_reset = model_changed || tier_changed;
         let raw_auto_compact = self
@@ -384,18 +391,14 @@ impl SessionManager {
         Ok(session)
     }
 
-    /// 将会话标记为已读（幂等，且不改 `updated_at`），跨端同步消除未读状态。
+    /// 将会话标记为已读（幂等，且不改 `updated_at`），跨端同步消除未读状态；无需占 `live.action` 避免与流式/启动争锁。
     pub async fn mark_session_read(&self, session_id: &str) -> Result<Session, SessionError> {
         let live = self.lives.lock().await.get(session_id).cloned();
         let (session, changed) = if let Some(live) = live {
-            let _action = live.action.lock().await;
-            let (session, changed) = {
-                let mut state = live.inner.lock().await;
-                let changed = state.session.unread;
-                state.session.unread = false;
-                (state.session.clone(), changed)
-            };
-            (session, changed)
+            let mut state = live.inner.lock().await;
+            let changed = state.session.unread;
+            state.session.unread = false;
+            (state.session.clone(), changed)
         } else {
             let mut session = self.stored_session(session_id).await?;
             let changed = session.unread;

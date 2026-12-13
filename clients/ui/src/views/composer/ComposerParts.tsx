@@ -1,11 +1,12 @@
 // 输入舱的附属部分：排队胶囊、待发图片。
 
+import { memo } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import type { ImageAttachment, QueuedMessage } from "../../state/types";
 import styles from "./Composer.module.css";
 
-export function QueueBar(props: {
+export const QueueBar = memo(function QueueBar(props: {
   queue: QueuedMessage[];
   onSendNow?: (item: QueuedMessage) => void;
   onRemove: (item: QueuedMessage) => void;
@@ -31,9 +32,9 @@ export function QueueBar(props: {
       ))}
     </div>
   );
-}
+});
 
-export function Attachments(props: {
+export const Attachments = memo(function Attachments(props: {
   images: ImageAttachment[];
   onRemove: (index: number) => void;
 }) {
@@ -45,6 +46,8 @@ export function Attachments(props: {
           <img
             className={styles.attThumb}
             src={`data:${img.mime_type};base64,${img.data_base64}`}
+            loading="lazy"
+            decoding="async"
             alt=""
           />
           <span className={styles.attName}>{img.name}</span>
@@ -60,7 +63,7 @@ export function Attachments(props: {
       ))}
     </div>
   );
-}
+});
 
 const EXT_IMAGE_MIME: Record<string, string> = {
   png: "image/png",

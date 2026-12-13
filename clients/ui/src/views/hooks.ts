@@ -166,25 +166,31 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
   }, [ref, open, onClose]);
 }
 
-/** 流式回复时按帧平滑追赶目标文本；非实时文本直接完整显示。 */
+/** 流式回复时按帧平滑追赶新增文本；挂载时直接展示已有内容，避免切入活跃会话从 0 重播卡顿。 */
 export function useSmoothText(target: string, live: boolean): string {
-  const [shown, setShown] = useState(() => (live ? 0 : target.length));
+  const [shown, setShown] = useState(() => target.length);
   useEffect(() => {
-    if (!live || shown >= target.length) return;
+    if (!live || shown === target.length) return;
+    if (shown > target.length) {
+      setShown(target.length);
+      return;
+    }
     const id = window.requestAnimationFrame(() => {
       const backlog = target.length - shown;
-      setShown(Math.min(target.length, shown + Math.max(2, Math.ceil(backlog / 10))));
+      setShown(Math.min(target.length, shown + Math.max(4, Math.ceil(backlog / 6))));
     });
     return () => window.cancelAnimationFrame(id);
   }, [target, shown, live]);
   return live && shown < target.length ? target.slice(0, shown) : target;
 }
 
-/** 按下拖动条后跟随指针计算新尺寸（兼容鼠标与触控，卸载或窗口失焦时自动清理监听）。 */
+/** 按下拖动条后跟随指针计算新尺寸（拖动期间直改 CSS 变量避免高频写 localStorage 与整树重绘，松手一次落盘）。 */
 export function useDragSize(opts: {
   axis: "x" | "y";
   get: () => number;
   apply: (value: number) => void;
+  /** 可选：松手时以最终值落盘持久化。 */
+  commit?: (value: number) => void;
   /** 指针位移转换为尺寸增量的方向：1 同向，-1 反向。 */
   sign: 1 | -1;
 }) {
@@ -204,9 +210,13 @@ export function useDragSize(opts: {
     }
     const start = opts.axis === "x" ? event.clientX : event.clientY;
     const base = opts.get();
+    let latest = base;
+    let moved = false;
     const onMove = (e: PointerEvent) => {
       const pos = opts.axis === "x" ? e.clientX : e.clientY;
-      opts.apply(base + opts.sign * (pos - start));
+      latest = base + opts.sign * (pos - start);
+      moved = true;
+      opts.apply(latest);
     };
     const finish = () => {
       document.removeEventListener("pointermove", onMove);
@@ -220,6 +230,7 @@ export function useDragSize(opts: {
       }
       delete document.body.dataset.dragging;
       stopRef.current = null;
+      if (moved) opts.commit?.(latest);
     };
     stopRef.current = finish;
     document.body.dataset.dragging = opts.axis;

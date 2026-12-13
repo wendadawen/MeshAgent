@@ -314,10 +314,14 @@ async fn interrupt_live_locked(
         if !is_busy(state.session.status) {
             return Err(SessionError::Idle);
         }
-        let Some(driver) = state.driver.clone() else {
+        if state.driver.is_none() && !state.cold_launching {
             return Err(SessionError::Provider("没有活跃的驱动会话".into()));
-        };
-        (state.session.id.clone(), driver, state.turn_id.clone())
+        }
+        (
+            state.session.id.clone(),
+            state.driver.clone(),
+            state.turn_id.clone(),
+        )
     };
 
     let was_paused = if pause_auto_continue {
@@ -351,6 +355,18 @@ async fn interrupt_live_locked(
     if let Some(queue) = restored_queue {
         let _ = engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await;
     }
+    let Some(driver) = driver else {
+        // 处于冷启动预热阶段尚未发往驱动：直接本地收口为已打断，后台预热完成后核对 turn_id 自动放弃。
+        if let Some(finished) = live.inner.lock().await.finish_turn_state(false, true) {
+            let _ = engine::persist(engine, &finished.session).await;
+            let _ = engine::publish_session(engine, &finished.session).await;
+            let _ = crate::sessions::collab::publish_turn_finished(
+                engine, &finished, false, true, None, None, None, None,
+            )
+            .await;
+        }
+        return Ok(());
+    };
     if let Err(err) = driver.interrupt().await {
         let mut state = live.inner.lock().await;
         if state.turn_id == turn_id {
@@ -372,38 +388,84 @@ async fn interrupt_live_locked(
 /// 待 `on_turn_finished` 收尾后立即以普通对话轮次启动，期间绝不丢失消息。
 async fn promote_busy_locked(
     engine: &Engine,
-    live: &LiveSession,
+    live: &Arc<LiveSession>,
     queue_id: &str,
 ) -> Result<(), SessionError> {
     let (driver, turn_id, prev_hold_queue) = {
         let mut state = live.inner.lock().await;
-        let Some(driver) = state.driver.clone() else {
+        if state.driver.is_none() && !state.cold_launching {
             return Err(SessionError::Provider("没有活跃的驱动会话".into()));
-        };
+        }
         let prev_hold_queue = state.hold_queue;
         state.hold_queue = true;
-        (driver, state.turn_id.clone(), prev_hold_queue)
+        (state.driver.clone(), state.turn_id.clone(), prev_hold_queue)
     };
-    if let Err(err) = driver.interrupt().await {
-        let mut state = live.inner.lock().await;
-        if state.turn_id == turn_id {
-            state.hold_queue = prev_hold_queue;
+    if let Some(driver) = driver {
+        if let Err(err) = driver.interrupt().await {
+            let mut state = live.inner.lock().await;
+            if state.turn_id == turn_id {
+                state.hold_queue = prev_hold_queue;
+            }
+            return Err(provider_err(err));
         }
-        return Err(provider_err(err));
+        let (sid, queue) = {
+            let mut state = live.inner.lock().await;
+            let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            };
+            let Some(item) = state.queue.remove(pos) else {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            };
+            if let Some(prev) = state.promoted_next.replace(item) {
+                state.queue.push_front(prev);
+            }
+            (state.session.id.clone(), queue_snapshot(&state.queue))
+        };
+        engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
+        return Ok(());
     }
-    let (sid, queue) = {
+    // 驱动仍在冷启动中：先取走目标队列项、打断当前冷启动轮次并直接用新轮次接续预热。
+    let (sid, queue, item) = {
         let mut state = live.inner.lock().await;
         let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
+            state.hold_queue = prev_hold_queue;
             return Err(SessionError::NotFound(queue_id.to_owned()));
         };
         let Some(item) = state.queue.remove(pos) else {
+            state.hold_queue = prev_hold_queue;
             return Err(SessionError::NotFound(queue_id.to_owned()));
         };
-        if let Some(prev) = state.promoted_next.replace(item) {
-            state.queue.push_front(prev);
-        }
-        (state.session.id.clone(), queue_snapshot(&state.queue))
+        (state.session.id.clone(), queue_snapshot(&state.queue), item)
     };
     engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
+    if let Some(finished) = live.inner.lock().await.finish_turn_state(false, true) {
+        let _ = engine::persist(engine, &finished.session).await;
+        let _ = engine::publish_session(engine, &finished.session).await;
+        let _ = crate::sessions::collab::publish_turn_finished(
+            engine, &finished, false, true, None, None, None, None,
+        )
+        .await;
+    }
+    let (next_turn_id, user_input_seq, _) = crate::sessions::turn::reserve_cold_chat_turn(
+        engine,
+        live,
+        &item.text,
+        item.images.clone(),
+        false,
+    )
+    .await?;
+    let engine_bg = engine.clone();
+    let live_bg = Arc::clone(live);
+    tokio::spawn(async move {
+        crate::sessions::handoff::complete_cold_chat_turn(
+            engine_bg,
+            live_bg,
+            next_turn_id,
+            user_input_seq,
+            item.text,
+            item.images,
+        )
+        .await;
+    });
     Ok(())
 }

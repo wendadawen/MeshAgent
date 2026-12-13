@@ -76,6 +76,8 @@ pub struct AuthService {
     pending: Mutex<VecDeque<PendingCode>>,
     auth_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
     valid_token_hashes: RwLock<HashSet<String>>,
+    /// 已配对 Link 内存缓存，避免每条 RPC 都回表查 SQLite（配对、改名、撤销时同步维护）。
+    links_cache: RwLock<HashMap<String, LinkInfo>>,
     write_lock: Mutex<()>,
     revoked_tx: broadcast::Sender<String>,
 }
@@ -103,6 +105,7 @@ impl AuthService {
             pending: Mutex::new(VecDeque::new()),
             auth_failures: Mutex::new(HashMap::new()),
             valid_token_hashes: RwLock::new(HashSet::new()),
+            links_cache: RwLock::new(HashMap::new()),
             write_lock: Mutex::new(()),
             revoked_tx,
         })
@@ -265,6 +268,10 @@ impl AuthService {
             return Err(err.into());
         }
         self.valid_token_hashes.write().await.insert(hash);
+        self.links_cache
+            .write()
+            .await
+            .insert(info.id.clone(), info.clone());
         remove_quietly(&self.first_code_path);
         Ok((info, token))
     }
@@ -348,15 +355,25 @@ impl AuthService {
     }
 
     pub async fn link(&self, link_id: &str) -> Result<LinkInfo, AuthError> {
-        self.store
+        if let Some(cached) = self.links_cache.read().await.get(link_id).cloned() {
+            return Ok(cached);
+        }
+        let info = self
+            .store
             .get_link(link_id)
             .await?
-            .ok_or(AuthError::Unauthorized)
+            .ok_or(AuthError::Unauthorized)?;
+        self.links_cache
+            .write()
+            .await
+            .insert(link_id.to_owned(), info.clone());
+        Ok(info)
     }
 
     pub async fn rename_link(&self, link_id: &str, name: &str) -> Result<LinkInfo, AuthError> {
         let name = valid_name(name)?;
         self.store.rename_link(link_id, &name).await?;
+        self.links_cache.write().await.remove(link_id);
         self.link(link_id).await
     }
 
@@ -374,6 +391,7 @@ impl AuthService {
         let removed = self.store.delete_link(link_id).await?;
         if removed {
             self.valid_token_hashes.write().await.clear();
+            self.links_cache.write().await.remove(link_id);
             let _ = self.revoked_tx.send(link_id.to_owned());
         }
         Ok(removed)

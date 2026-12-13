@@ -2,7 +2,7 @@
 #![cfg(unix)]
 use crate::common::*;
 use mesh_connector::HubConnector;
-use mesh_protocol::{Command, Event, NativeAgentStatus, PermissionMode, ProviderKind};
+use mesh_protocol::{Command, Event, PermissionMode, ProviderKind};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -121,25 +121,6 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
     let events = collect_own_turn(&mut rx, &sid, text, EVENT_TIMEOUT).await?;
     assert_eq!(joined_text(&events), "主任务进行中。主任务完成");
     ensure_finished_ok(&events, &sid)?;
-    let updates: Vec<_> = events
-        .iter()
-        .filter_map(|e| {
-            if let Event::NativeAgentsUpdated { agents } = &e.event {
-                Some(agents)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(updates.len(), 2, "同一状态不得重复发布，其他线程不能注册");
-    for agents in &updates {
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].id, "worker-1");
-        assert_eq!(agents[0].model.as_deref(), Some("worker-model"));
-        assert_eq!(agents[0].task.as_deref(), Some("核对测试"));
-    }
-    assert_eq!(updates[0][0].status, NativeAgentStatus::Running);
-    assert_eq!(updates[1][0].status, NativeAgentStatus::Completed);
     let raw = serde_json::to_string(&events)?;
     for private in [
         "内部草稿",

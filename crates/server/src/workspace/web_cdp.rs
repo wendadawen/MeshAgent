@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use crate::workspace::web_http::normalize_loopback_ws_url;
 
 /// CDP 高清截图 JPEG 质量（实时滚动流与超大图降级用）。
-pub(super) const CDP_JPEG_QUALITY: u8 = 92;
-/// 无损 Retina PNG 单帧 Base64 上限（约 1.35 MB 原始图；超限自动切 JPEG 92 防大相册卡顿）。
+pub(super) const CDP_JPEG_QUALITY: u8 = 95;
+/// 无损 Retina PNG 单帧 Base64 上限（约 1.35 MB 原始图；超限自动切 JPEG 95 防大相册卡顿）。
 pub(super) const MAX_HI_RES_PNG_B64_BYTES: usize = 1_800_000;
 
 /// 客户端请求的浏览器逻辑视口（CSS 尺寸、设备像素比与移动端布局开关）。
@@ -39,11 +39,11 @@ impl CdpViewport {
         }
     }
 
-    /// 推流物理像素上限（按高分屏 DPR 放大并设合理护栏）。
+    /// 推流物理像素上限（覆盖 1920x1600@2x 全视网膜宽屏，避免桌面宽面板滚动时被 1920 截断降采样发糊）。
     pub fn screencast_pixels(self) -> (u32, u32) {
         let scale = u32::from(self.dpr);
-        let pw = self.width.saturating_mul(scale).clamp(320, 1920);
-        let ph = self.height.saturating_mul(scale).clamp(320, 2600);
+        let pw = self.width.saturating_mul(scale).clamp(320, 3840);
+        let ph = self.height.saturating_mul(scale).clamp(320, 3200);
         (pw, ph)
     }
 }
@@ -374,16 +374,18 @@ mod tests {
         assert!(vp.mobile);
         assert_eq!(vp.screencast_pixels(), (1170, 2280));
         let sc = screencast_params(vp);
-        assert_eq!(sc["quality"], 92);
+        assert_eq!(sc["quality"], CDP_JPEG_QUALITY);
         assert_eq!(sc["maxWidth"], 1170);
         assert_eq!(sc["maxHeight"], 2280);
     }
 
     #[test]
-    fn desktop_viewport_disables_mobile_and_clamps_pixels() {
+    fn desktop_viewport_disables_mobile_and_preserves_full_retina_pixels() {
         let vp = CdpViewport::from_request(1280, 900, Some(2), Some(false));
         assert!(!vp.mobile);
-        assert_eq!(vp.screencast_pixels(), (1920, 1800));
+        assert_eq!(vp.screencast_pixels(), (2560, 1800));
+        let wide = CdpViewport::from_request(1920, 1600, Some(2), Some(false));
+        assert_eq!(wide.screencast_pixels(), (3840, 3200));
     }
 
     #[test]

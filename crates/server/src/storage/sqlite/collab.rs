@@ -126,7 +126,19 @@ pub(super) async fn set_auto_continue_paused(
     session_id: &str,
     paused: bool,
 ) -> Result<bool, StoreError> {
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT auto_continue_paused FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(query_err)?;
+    let Some(flag) = current else {
+        return Ok(false);
+    };
     let value: i64 = if paused { 1 } else { 0 };
+    if flag == value {
+        return Ok(true);
+    }
     let res = sqlx::query("UPDATE sessions SET auto_continue_paused = ? WHERE id = ?")
         .bind(value)
         .bind(session_id)

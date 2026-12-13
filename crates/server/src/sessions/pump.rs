@@ -16,8 +16,8 @@ use crate::sessions::pump_decisions::{on_approval, on_question};
 use crate::sessions::telemetry::{context_boundary, on_context};
 use crate::sessions::turn::{begin_system_turn, begin_turn, launch_promoted_message};
 
-/// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
-const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(20);
+/// 流式文字/思考增量合并窗口（~22 Hz），在丝滑流式感与低 SQLite 写放大之间取得平衡。
+const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(45);
 /// 单批增量达到上限立即落盘，避免大块输出积压。
 const DELTA_FLUSH_BYTES: usize = 2048;
 
@@ -177,12 +177,6 @@ async fn handle_event(
             apply_external_id(engine, live, external_id).await
         }
         DriverEvent::SessionReset { reason } => on_session_reset(engine, live, reason).await,
-        DriverEvent::NativeAgentsUpdated { agents } => {
-            if live.inner.lock().await.turn_id.is_some() {
-                relay(engine, live, Event::NativeAgentsUpdated { agents }).await?;
-            }
-            Ok(())
-        }
         DriverEvent::TextDelta { text } => relay(engine, live, Event::TextDelta { text }).await,
         DriverEvent::ThinkingDelta { text } => {
             relay(engine, live, Event::ThinkingDelta { text }).await
@@ -426,7 +420,8 @@ async fn on_turn_finished(
         live.force_stop_and_emit(engine).await;
         if connection_interrupted {
             // 原生线程已丢弃，续接时带上断流前收到的正文和工具结果。
-            match crate::sessions::handoff::build_handoff_context(engine, session_id, 0).await {
+            match crate::sessions::handoff::build_handoff_context(engine, session_id, 0, None).await
+            {
                 Ok(Some(handoff)) => live.inner.lock().await.pending_handoff = Some(handoff),
                 Ok(None) => {}
                 Err(err) => tracing::warn!(%err, "更新失败轮的交接记录失败"),

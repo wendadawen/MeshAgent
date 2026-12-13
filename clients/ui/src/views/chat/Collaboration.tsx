@@ -1,6 +1,6 @@
 // 主对话协作区：紧凑极简卡片，单行汇总状态、展开平铺各项与各轮只读过程，支持明确停止全部。
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard } from "../../components/ToolCard";
@@ -317,7 +317,14 @@ function ReadOnlyEntry({ parentId, entry }: { parentId: string; entry: Entry }) 
   );
 }
 
-function ReadOnlyPart({ parentId, part }: { parentId: string; part: Part }) {
+const ReadOnlyPart = memo(function ReadOnlyPart({
+  parentId,
+  part,
+}: {
+  parentId: string;
+  part: Part;
+}) {
+  const openLink = useCallback((url: string) => handleMarkdownLink(parentId, url), [parentId]);
   if (part.kind === "steer") return <div className={styles.prompt}>补充：{part.text}</div>;
   if (part.kind === "think") {
     return (
@@ -329,13 +336,7 @@ function ReadOnlyPart({ parentId, part }: { parentId: string; part: Part }) {
   }
   if (part.kind === "text") {
     const text = assistantReplyText(part.text, false);
-    return text ? (
-      <Markdown
-        text={text}
-        onOpenLink={(url) => handleMarkdownLink(parentId, url)}
-        onCopy={writeClipboard}
-      />
-    ) : null;
+    return text ? <Markdown text={text} onOpenLink={openLink} onCopy={writeClipboard} /> : null;
   }
   if (part.kind === "tool") {
     return (
@@ -372,4 +373,4 @@ function ReadOnlyPart({ parentId, part }: { parentId: string; part: Part }) {
       提问 · {part.prompt} · {label}
     </div>
   );
-}
+});

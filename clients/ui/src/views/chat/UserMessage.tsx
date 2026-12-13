@@ -1,4 +1,5 @@
 // 正式输入和轮内插话使用同一个消息气泡，保留原始图片和复制操作。
+import { memo } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { clock, fullTime } from "../../state/format";
@@ -6,7 +7,13 @@ import type { Draft } from "../../state/types";
 import { copyText, openLightbox } from "../../state/ui";
 import styles from "./Flow.module.css";
 
-export function UserMessage({ entry, steer }: { entry: Draft & { ts: number }; steer?: boolean }) {
+export const UserMessage = memo(function UserMessage({
+  entry,
+  steer,
+}: {
+  entry: Draft & { ts: number };
+  steer?: boolean;
+}) {
   return (
     <div className={styles.user}>
       {steer ? <span className={styles.steer}>插话</span> : null}
@@ -22,7 +29,7 @@ export function UserMessage({ entry, steer }: { entry: Draft & { ts: number }; s
                 title={img.name}
                 onClick={() => openLightbox(src)}
               >
-                <img className={styles.attThumb} src={src} alt="" />
+                <img className={styles.attThumb} src={src} loading="lazy" decoding="async" alt="" />
                 <span className={styles.attName}>{img.name}</span>
               </button>
             );
@@ -40,4 +47,4 @@ export function UserMessage({ entry, steer }: { entry: Draft & { ts: number }; s
       </div>
     </div>
   );
-}
+});

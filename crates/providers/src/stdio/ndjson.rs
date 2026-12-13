@@ -29,7 +29,7 @@ const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct TurnProcesses {
-    before: mesh_execution::Children,
+    before: Arc<mesh_execution::Children>,
     samples: ToolSamples,
 }
 
@@ -261,17 +261,25 @@ impl NdjsonChannel {
         self.turn.lock().await.take();
         let before = mesh_execution::Children::capture(self.pid()).await;
         *self.turn.lock().await = before.map(|before| TurnProcesses {
-            before,
+            before: Arc::new(before),
             samples: ToolSamples::default(),
         });
     }
 
-    /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID。
+    /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID；异步后台采样绝不阻塞流式读循环与锁。
     pub(crate) async fn observe_tool_start(&self) {
-        if let Some(turn) = self.turn.lock().await.as_mut()
-            && turn.samples.take(Instant::now())
-        {
-            let _ = turn.before.since().await;
+        let target = {
+            let mut guard = self.turn.lock().await;
+            guard.as_mut().and_then(|turn| {
+                turn.samples
+                    .take(Instant::now())
+                    .then(|| Arc::clone(&turn.before))
+            })
+        };
+        if let Some(before) = target {
+            tokio::spawn(async move {
+                let _ = before.since().await;
+            });
         }
     }
 

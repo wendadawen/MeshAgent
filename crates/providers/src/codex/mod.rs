@@ -1,6 +1,5 @@
 //! OpenAI Codex CLI 驱动适配：基于常驻 `codex app-server --stdio` 双向 JSON-RPC。
 
-mod agents;
 mod conn;
 mod map;
 mod quota;
@@ -82,8 +81,10 @@ async fn probe_codex_cli() -> ProviderInfo {
             auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
         };
     };
-    let version = probe_cli_version(&bin, PROBE_TIMEOUT).await;
-    let models = probe_codex_models(&bin).await;
+    let (version, models) = tokio::join!(
+        probe_cli_version(&bin, PROBE_TIMEOUT),
+        probe_codex_models(&bin),
+    );
     let default_model = models.first().map(|m| m.id.clone());
     ProviderInfo {
         kind: ProviderKind::Codex,

@@ -152,8 +152,7 @@ export function normalizeMathDelimiters(markdown: string): string {
   const lines = markdown.split("\n");
   const out: string[] = [];
   let plainBuf: string[] = [];
-  let fenceChar = "";
-  let fenceLen = 0;
+  let fenceCloseRe: RegExp | null = null;
 
   const flushPlain = () => {
     if (plainBuf.length === 0) return;
@@ -165,7 +164,7 @@ export function normalizeMathDelimiters(markdown: string): string {
   };
 
   for (const line of lines) {
-    if (!fenceChar) {
+    if (!fenceCloseRe) {
       const open = line.match(/^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})/);
       if (open && open[1]) {
         const marker = open[1];
@@ -173,8 +172,8 @@ export function normalizeMathDelimiters(markdown: string): string {
         // Backtick 围栏 info string 不能包含反引号（避免把行首 ```` ```code``` ```` 误判为围栏）。
         if (marker[0] === "~" || !rest.includes("`")) {
           flushPlain();
-          fenceChar = marker[0] ?? "`";
-          fenceLen = marker.length;
+          const ch = marker[0] ?? "`";
+          fenceCloseRe = new RegExp(`^[ \\t]*(?:>[ \\t]?)*[ \\t]*${ch}{${marker.length},}[ \\t]*$`);
           out.push(line);
           continue;
         }
@@ -182,10 +181,8 @@ export function normalizeMathDelimiters(markdown: string): string {
       plainBuf.push(line);
     } else {
       out.push(line);
-      const closeRe = new RegExp(`^[ \\t]*(?:>[ \\t]?)*[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
-      if (closeRe.test(line)) {
-        fenceChar = "";
-        fenceLen = 0;
+      if (fenceCloseRe.test(line)) {
+        fenceCloseRe = null;
       }
     }
   }
@@ -210,17 +207,29 @@ function isLikelyProseOrCode(expr: string, explicit: boolean): boolean {
   return false;
 }
 
+const LATEX_VALID_CACHE = new Map<string, boolean>();
+const LATEX_CACHE_LIMIT = 512;
+
 function isValidInlineLatex(expr: string): boolean {
+  const cached = LATEX_VALID_CACHE.get(expr);
+  if (cached !== undefined) return cached;
+  let valid = false;
   try {
     katex.renderToString(expr, {
       displayMode: false,
       throwOnError: true,
       strict: false,
     });
-    return true;
+    valid = true;
   } catch {
-    return false;
+    valid = false;
   }
+  if (LATEX_VALID_CACHE.size >= LATEX_CACHE_LIMIT) {
+    const oldest = LATEX_VALID_CACHE.keys().next().value;
+    if (oldest !== undefined) LATEX_VALID_CACHE.delete(oldest);
+  }
+  LATEX_VALID_CACHE.set(expr, valid);
+  return valid;
 }
 
 function visit(node: MdastNode) {

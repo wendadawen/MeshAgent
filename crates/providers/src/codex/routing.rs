@@ -64,3 +64,18 @@ pub(super) async fn owns(
     }
     current.as_deref() == Some(id)
 }
+
+/// 仅放行属于主线程且非原生子代理协作项的通知，确保子线程不会污染主会话流。
+pub(super) async fn accept_parent_event(
+    state: &CodexState,
+    rpc: &Arc<JsonRpcClient>,
+    method: &str,
+    params: &Value,
+) -> bool {
+    if !owns(state, rpc, method, params).await {
+        return false;
+    }
+    let is_collab = matches!(method, "item/started" | "item/completed")
+        && params.pointer("/item/type").and_then(Value::as_str) == Some("collabAgentToolCall");
+    !is_collab
+}

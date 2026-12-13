@@ -40,7 +40,10 @@ impl SqliteStore {
             .filename(&db_path)
             .create_if_missing(false)
             .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(Duration::from_millis(5000));
+            .busy_timeout(Duration::from_millis(5000))
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-32000")
+            .pragma("mmap_size", "268435456");
         let store = Self::connect(options, false).await?;
         ensure_private_dir(data_dir)?;
         tighten_private_file(&db_path)?;
@@ -452,11 +455,13 @@ impl Store for SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
+        // 用最近一次清屏序号收敛区间并用 `ORDER BY +seq` 引导 SQLite 走 `idx_events_session_type_seq`，避免切会话时扫整条会话所有事件。
         let rows: Vec<EventRow> = sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE session_id = ? \
+             WHERE session_id = ?1 \
                AND event_type IN ('turn_finished', 'context_updated', 'session_cleared', 'agent_switched') \
-             ORDER BY seq ASC",
+               AND seq >= COALESCE((SELECT MAX(seq) FROM events WHERE session_id = ?1 AND event_type = 'session_cleared'), 0) \
+             ORDER BY +seq ASC",
         )
         .bind(session_id)
         .fetch_all(&self.pool)

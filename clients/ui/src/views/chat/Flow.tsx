@@ -7,7 +7,7 @@ import { errorLine } from "../../state/errors";
 import { dayLabel, modelLabel, sessionDir, tailPath, VENDOR_NAME } from "../../state/format";
 import { useModels, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { Entry, ModelInfo, Session, SwitchNoteMeta } from "../../state/types";
+import type { Entry, ModelInfo, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
 import { fillComposer, openWorkspaceFile } from "../../state/ui";
 import { useNow } from "../hooks";
 import { UserMessage } from "./UserMessage";
@@ -22,7 +22,7 @@ const SUGGESTIONS = [
   "为核心模块补充单元测试",
 ];
 
-export function Flow(props: {
+export const Flow = memo(function Flow(props: {
   session: Session;
   matchedKeys?: ReadonlySet<string>;
   activeMatchKey?: string | null;
@@ -32,6 +32,7 @@ export function Flow(props: {
   const models = useModels(session.provider);
   const now = useNow(60_000);
   const entries = timeline.entries;
+  const isChild = Boolean(session.parent_id);
   if (entries.length === 0) {
     return timeline.loaded ? <EmptyChat session={session} models={models} /> : null;
   }
@@ -60,6 +61,8 @@ export function Flow(props: {
             {divider ? <div className={styles.divider}>{dayLabel(entry.ts, now)}</div> : null}
             <EntryView
               sessionId={session.id}
+              sessionProvider={session.provider}
+              isChild={isChild}
               entry={entry}
               isLast={i === last}
               searching={isMatch}
@@ -69,10 +72,12 @@ export function Flow(props: {
       })}
     </>
   );
-}
+});
 
 const EntryView = memo(function EntryView(props: {
   sessionId: string;
+  sessionProvider: ProviderKind;
+  isChild: boolean;
   entry: Entry;
   isLast: boolean;
   searching: boolean;
@@ -85,6 +90,8 @@ const EntryView = memo(function EntryView(props: {
       return (
         <TurnView
           sessionId={props.sessionId}
+          sessionProvider={props.sessionProvider}
+          isChild={props.isChild}
           turn={entry}
           isLast={props.isLast}
           searching={props.searching}

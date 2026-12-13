@@ -74,14 +74,20 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubSt
                         && synced_names.get(&hub_id).map(String::as_str)
                             != Some(server.name.as_str())
                     {
-                        match sync_hub_name(hubs.as_ref(), &hub_id, &server.name) {
-                            Ok(_) => {
-                                synced_names.insert(hub_id.clone(), server.name.clone());
+                        let store = Arc::clone(&hubs);
+                        let id = hub_id.clone();
+                        let name = server.name.clone();
+                        synced_names.insert(hub_id.clone(), server.name.clone());
+                        // 落盘含原子重命名与 fsync，交由后台阻塞线程池执行，绝不卡住事件转发任务。
+                        tauri::async_runtime::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                sync_hub_name(store.as_ref(), &id, &name)
+                            })
+                            .await;
+                            if let Ok(Err(err)) = res {
+                                tracing::warn!("同步桌面端 Hub 名称失败: {err}");
                             }
-                            Err(err) => {
-                                tracing::warn!(hub = %hub_id, "同步桌面端 Hub 名称失败: {err}");
-                            }
-                        }
+                        });
                     }
                     BridgeEventDto::StateChanged {
                         hub_id,

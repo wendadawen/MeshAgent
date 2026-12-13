@@ -18,7 +18,7 @@ mod usage;
 pub mod wire;
 pub mod workspace;
 
-pub use agent::{AgentProfile, NativeAgentProgress, NativeAgentStatus};
+pub use agent::AgentProfile;
 pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};

@@ -85,6 +85,13 @@ impl ClaudeSession {
             cancelled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         });
+        // 与 ACP / Codex 对齐：后台静默预热常驻进程，降低首条消息等待耗时。
+        let warm = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(err) = warm.ensure_channel().await {
+                tracing::debug!("Claude 后台预热未就绪，将在首轮发送时重试: {err}");
+            }
+        });
         Ok((Self { state }, rx))
     }
 }

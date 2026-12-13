@@ -135,6 +135,27 @@ pub(super) async fn begin_collab_turn(
     saved.ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
 }
 
+/// 冷启动异步发消息：先原子落盘并广播 `Running` + `UserMessage` + `TurnStarted`，不阻塞等待驱动预热。
+pub(super) async fn reserve_cold_chat_turn(
+    engine: &Engine,
+    live: &LiveSession,
+    text: &str,
+    images: Vec<ImageAttachment>,
+    clear_auto_continue_paused: bool,
+) -> Result<(String, Option<u64>, u64), SessionError> {
+    let (_, turn_id, user_input_seq, _, db_ms) = reserve_turn(
+        engine,
+        live,
+        TurnKind::Chat,
+        Some((text, images)),
+        None,
+        clear_auto_continue_paused,
+        false,
+    )
+    .await?;
+    Ok((turn_id, user_input_seq, db_ms))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn begin_turn_with_kind(
     engine: &Engine,
@@ -155,7 +176,7 @@ pub(super) async fn begin_turn_with_kind(
     };
     let handoff_started = Instant::now();
     let handoff = match (pending, session.handoff_after_seq) {
-        (None, Some(seq)) => build_handoff_context(engine, &session.id, seq).await?,
+        (None, Some(seq)) => build_handoff_context(engine, &session.id, seq, None).await?,
         (pending, _) => pending,
     };
     let driver_text = if let Some(ctx) = handoff.as_ref() {
@@ -178,13 +199,14 @@ pub(super) async fn begin_turn_with_kind(
         images: images.clone(),
     };
     let user_payload = record_user_message.then_some((text, images));
-    let (driver, saved_collab, db_ms) = match reserve_turn(
+    let (driver, turn_id, user_input_seq, saved_collab, db_ms) = match reserve_turn(
         engine,
         live,
         kind,
         user_payload,
         collab,
         clear_auto_continue_paused,
+        true,
     )
     .await
     {
@@ -196,6 +218,8 @@ pub(super) async fn begin_turn_with_kind(
             return Err(err);
         }
     };
+    let driver = driver.ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
+    let _ = (turn_id, user_input_seq);
     // 交接文本挂入 in_flight_handoff，仅在本轮 TurnFinished(ok=true) 时结清；失败或打断时自动回滚。
     if let Some(ctx) = handoff {
         live.inner.lock().await.in_flight_handoff = Some(ctx);
@@ -228,7 +252,9 @@ pub(super) async fn begin_turn_with_kind(
 
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(engine: &Engine, live: &LiveSession) -> Result<(), SessionError> {
-    let (driver, _, _) = reserve_turn(engine, live, TurnKind::Compact, None, None, false).await?;
+    let (driver, _, _, _, _) =
+        reserve_turn(engine, live, TurnKind::Compact, None, None, false, true).await?;
+    let driver = driver.ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
     let outcome = driver.compact().await;
     finish_launch(engine, live, None, outcome).await
 }
@@ -237,6 +263,7 @@ async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev
     let mut state = live.inner.lock().await;
     state.session = prev_session.clone();
     state.dispatched = false;
+    state.cold_launching = false;
     state.turn_id = None;
     state.turn_input_seq = None;
     state.turn_model_label = None;
@@ -247,6 +274,15 @@ async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev
     state.hold_queue = prev_hold_queue;
 }
 
+type ReservedTurn = (
+    Option<Arc<dyn DriverSession>>,
+    String,
+    Option<u64>,
+    Option<CollabTurn>,
+    u64,
+);
+
+#[allow(clippy::too_many_arguments)]
 async fn reserve_turn(
     engine: &Engine,
     live: &LiveSession,
@@ -254,7 +290,8 @@ async fn reserve_turn(
     user_payload: Option<(&str, Vec<ImageAttachment>)>,
     collab: Option<CollabDispatch>,
     clear_auto_continue_paused: bool,
-) -> Result<(Arc<dyn DriverSession>, Option<CollabTurn>, u64), SessionError> {
+    require_driver: bool,
+) -> Result<ReservedTurn, SessionError> {
     let (driver, turn_id, session, prev_session, prev_hold_queue) = {
         let mut state = live.inner.lock().await;
         if state.session.archived {
@@ -263,10 +300,10 @@ async fn reserve_turn(
         if is_busy(state.session.status) {
             return Err(SessionError::Busy);
         }
-        let driver = state
-            .driver
-            .clone()
-            .ok_or_else(|| SessionError::Provider("会话驱动未就绪".into()))?;
+        let driver = state.driver.clone();
+        if require_driver && driver.is_none() {
+            return Err(SessionError::Provider("会话驱动未就绪".into()));
+        }
         let prev_session = state.session.clone();
         let prev_hold_queue = state.hold_queue;
         if kind == TurnKind::Chat
@@ -282,9 +319,10 @@ async fn reserve_turn(
             .unwrap_or_else(Uuid::new_v4)
             .to_string();
         state.dispatched = collab.is_some();
+        state.cold_launching = !require_driver;
         state.turn_id = Some(turn_id.clone());
         state.turn_progressed = false;
-        state.turn_model_label = Some(format_model_label(&state.session));
+        state.turn_model_label = Some(engine::format_model_label(&state.session));
         state.turn_provider = Some(state.session.provider);
         state.turn_started_at = Some(Instant::now());
         state.wait_started_at = None;
@@ -420,10 +458,10 @@ async fn reserve_turn(
     if let Some(seq) = user_input_seq {
         live.inner.lock().await.turn_input_seq = Some(seq);
     }
-    Ok((driver, saved_collab, db_ms))
+    Ok((driver, turn_id, user_input_seq, saved_collab, db_ms))
 }
 
-async fn finish_launch(
+pub(super) async fn finish_launch(
     engine: &Engine,
     live: &LiveSession,
     collab: Option<&CollabTurn>,
@@ -557,24 +595,4 @@ async fn restore_promoted_front(engine: &Engine, live: &LiveSession, msg: Queued
         (state.session.id.clone(), queue_snapshot(&state.queue))
     };
     let _ = engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await;
-}
-
-/// 拼装可读的模型参数标签（如 `grok-4.7 · 256k · medium · fast`），记录于回合页脚。
-pub(super) fn format_model_label(session: &Session) -> String {
-    let mut label = session.model.clone();
-    if let Some(tier) = session.context_tier.as_deref().filter(|s| !s.is_empty()) {
-        label.push_str(" · ");
-        label.push_str(tier);
-    }
-    if let Some(eff) = session.effort.as_deref().filter(|s| !s.is_empty()) {
-        label.push_str(" · ");
-        label.push_str(eff);
-    }
-    if session.thinking {
-        label.push_str(" · thinking");
-    }
-    if session.fast {
-        label.push_str(" · fast");
-    }
-    label
 }

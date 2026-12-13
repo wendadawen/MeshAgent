@@ -114,10 +114,13 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
 
   const pinBottom = (box: HTMLDivElement) => {
     jumping.current = false;
-    box.scrollTop = Math.max(0, box.scrollHeight - box.clientHeight);
-    lastClientH.current = box.clientHeight;
-    lastScrollTop.current = box.scrollTop;
-    lastScrollH.current = box.scrollHeight;
+    const ch = box.clientHeight;
+    const sh = box.scrollHeight;
+    const next = Math.max(0, sh - ch);
+    box.scrollTop = next;
+    lastClientH.current = ch;
+    lastScrollTop.current = next;
+    lastScrollH.current = sh;
   };
 
   const alignToAnchor = (box: HTMLDivElement, target: HTMLElement | null) => {

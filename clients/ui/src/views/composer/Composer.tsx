@@ -292,8 +292,20 @@ export function Composer(
     axis: "y",
     sign: -1,
     get: () => input.current?.offsetHeight ?? 0,
-    apply: (h) => setPrefs({ inputMin: clamp(h, 0, Math.round(window.innerHeight * 0.6)) }),
+    apply: (h) => {
+      const next = clamp(Math.round(h), 0, Math.round(window.innerHeight * 0.6));
+      document.documentElement.style.setProperty("--input-min", `${next}px`);
+    },
+    commit: (h) =>
+      setPrefs({ inputMin: clamp(Math.round(h), 0, Math.round(window.innerHeight * 0.6)) }),
   });
+  const removeImage = useCallback(
+    (index: number) => {
+      const cur = draftOf(sid);
+      setDraft(sid, { ...cur, images: cur.images.filter((_, j) => j !== index) });
+    },
+    [sid],
+  );
 
   const recallQueued = async (item: QueuedMessage) => {
     const epoch = currentHubEpoch();
@@ -334,10 +346,7 @@ export function Composer(
           onPointerDown={dragHeight}
           onDoubleClick={() => setPrefs({ inputMin: 0 })}
         />
-        <Attachments
-          images={draft.images}
-          onRemove={(i) => update({ images: draft.images.filter((_, j) => j !== i) })}
-        />
+        <Attachments images={draft.images} onRemove={removeImage} />
         <div className={styles.grow} data-value={draft.text}>
           <textarea
             ref={input}

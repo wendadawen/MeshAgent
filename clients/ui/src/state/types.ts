@@ -8,7 +8,6 @@ import type {
   DecisionActor,
   ErrorPayload,
   ImageAttachment,
-  NativeAgentProgress,
   ProviderKind,
   QuestionItem,
   QuestionOption,
@@ -145,8 +144,6 @@ export interface TurnEntry {
   key: string;
   ts: number;
   parts: Part[];
-  /** 本轮最后一次完整快照，不作为正文或执行步骤。未上报和明确的空快照须区分。 */
-  nativeAgents?: NativeAgentProgress[];
   state: TurnState;
   error: ErrorPayload | null;
   finishedAt: number | null;

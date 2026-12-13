@@ -1,6 +1,6 @@
 // 回合页脚：Mac 与手机端严格单行极简呈现耗时、速率与复制，点击展开清爽性能详情。
 
-import { useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
@@ -13,14 +13,15 @@ import {
   relAgo,
   tick,
 } from "../../state/format";
-import { useModels, useSession } from "../../state/selectors";
+import { useModels } from "../../state/selectors";
+import { useMesh } from "../../state/store";
 import {
   assistantReplyText,
   calcFinishedTokRate,
   calcLiveTokRate,
 } from "../../state/timelineHelpers";
 import { calcTurnTiming, formatTtft } from "../../state/timing";
-import type { TurnEntry } from "../../state/types";
+import type { ProviderKind, TurnEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import styles from "./Flow.module.css";
@@ -36,13 +37,46 @@ function finishedTokRate(turn: TurnEntry): string | null {
   return result ? formatTokRate(result.rate, result.estimated) : null;
 }
 
-export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: boolean }) {
+export const TurnFooter = memo(function TurnFooter(props: {
+  sessionId: string;
+  sessionProvider?: ProviderKind;
+  turn: TurnEntry;
+  isLast: boolean;
+}) {
   const { turn } = props;
   const live = turn.state === "live";
-  const now = useNow(live ? 1000 : 20_000);
+  // 完成超 1 小时的历史回合无需每 20s 轮询刷新；进行中每秒刷新，近 1 小时内每 20s 刷新相对时间。
+  const tickMs = live
+    ? 1000
+    : turn.finishedAt !== null && Date.now() - turn.finishedAt < 3_600_000
+      ? 20_000
+      : null;
+  const now = useNow(tickMs);
   const [detailOpen, setDetailOpen] = useState(false);
-  const sessionProvider = useSession(props.sessionId)?.provider;
-  const models = useModels(turn.provider ?? sessionProvider);
+  const storeProvider = useMesh((s) =>
+    props.sessionProvider === undefined && !turn.provider
+      ? s.sessions.find((x) => x.id === props.sessionId)?.provider
+      : undefined,
+  );
+  const models = useModels(turn.provider ?? props.sessionProvider ?? storeProvider);
+  const modelText = useMemo(
+    () => (turn.model ? describeModel(models, turn.model) : null),
+    [models, turn.model],
+  );
+  const hasCopyText = useMemo(
+    () =>
+      !live &&
+      turn.parts.some((p) => p.kind === "text" && Boolean(assistantReplyText(p.text, false))),
+    [live, turn.parts],
+  );
+  const onCopyReply = useCallback(() => {
+    const text = turn.parts
+      .map((p) => (p.kind === "text" ? assistantReplyText(p.text, false) : ""))
+      .filter(Boolean)
+      .join("\n\n");
+    if (text) copyText(text);
+  }, [turn.parts]);
+  const finRate = useMemo(() => (live ? null : finishedTokRate(turn)), [live, turn]);
 
   if (live) {
     const waiting = turn.parts.find(
@@ -90,17 +124,12 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
   const fin = turn.finishedAt;
   const ago = relAgo(fin, now);
   const dur = compactDuration(turn.durationMs);
-  const modelText = turn.model ? describeModel(models, turn.model) : null;
-  const text = turn.parts
-    .map((p) => (p.kind === "text" ? assistantReplyText(p.text, false) : ""))
-    .filter(Boolean)
-    .join("\n\n");
-  const copy = text ? (
+  const copy = hasCopyText ? (
     <IconButton
       size="sm"
       className={`${styles.footCopy} ${styles.x}`}
       title="复制回答"
-      onClick={() => copyText(text)}
+      onClick={onCopyReply}
     >
       <Icon name="copy" size={13} />
     </IconButton>
@@ -185,7 +214,6 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
     );
   }
 
-  const finRate = finishedTokRate(turn);
   const summaryText = finRate ? `${ago} · ${dur} · ${finRate}` : `${ago} · ${dur}`;
   return (
     <div className={styles.footWrap}>
@@ -206,4 +234,4 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
       {detailOpen ? <TurnTiming turn={turn} modelLabel={modelText} /> : null}
     </div>
   );
-}
+});

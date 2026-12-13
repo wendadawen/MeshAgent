@@ -1,6 +1,6 @@
 // 工作区「Git」标签页（只读增强）：本地/远程分支筛选、未提交改动直看 Diff、提交搜索、拓扑提交图与按文件查看单次提交 Diff。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
@@ -23,7 +23,7 @@ import styles from "./GitTab.module.css";
 // 连线用行高归一化坐标，节点用外层画布的实际半径。触屏行增高时圆点不会变成椭圆。
 const laneX = (lane: number) => 6 + lane * 12;
 
-function CommitRail({ row }: { row: GraphRow }) {
+const CommitRail = memo(function CommitRail({ row }: { row: GraphRow }) {
   const width = row.columns * 12;
   const x = laneX(row.lane);
   const merge = row.commit.parents.length > 1;
@@ -55,7 +55,20 @@ function CommitRail({ row }: { row: GraphRow }) {
       </g>
     </svg>
   );
-}
+});
+
+const DiffLines = memo(function DiffLines({ diff }: { diff: string }) {
+  const lines = useMemo(() => diff.split("\n"), [diff]);
+  return (
+    <pre className={styles.diff}>
+      {lines.map((line, i) => (
+        <div key={i} className={diffLineClass(line)}>
+          {line || " "}
+        </div>
+      ))}
+    </pre>
+  );
+});
 
 function diffLineClass(line: string): string | undefined {
   if (line.startsWith("+") && !line.startsWith("+++")) return styles.diffAdd;
@@ -274,13 +287,7 @@ export function GitTab(props: { session: Session }) {
         <div className={styles.detailBody}>
           {dirtyDiff.truncated ? <div className={styles.sectionLabel}>前 128 KB</div> : null}
           {dirtyDiff.diff ? (
-            <pre className={styles.diff}>
-              {dirtyDiff.diff.split("\n").map((line, i) => (
-                <div key={i} className={diffLineClass(line)}>
-                  {line || " "}
-                </div>
-              ))}
-            </pre>
+            <DiffLines diff={dirtyDiff.diff} />
           ) : (
             <div className={styles.empty}>无文本差异</div>
           )}
@@ -377,13 +384,7 @@ export function GitTab(props: { session: Session }) {
             ))}
           </div>
           <div className={styles.sectionLabel}>Diff{detail.truncated ? "（前 128 KB）" : ""}</div>
-          <pre className={styles.diff}>
-            {shownDiff.split("\n").map((line, i) => (
-              <div key={i} className={diffLineClass(line)}>
-                {line || " "}
-              </div>
-            ))}
-          </pre>
+          <DiffLines diff={shownDiff} />
         </div>
       </div>
     );

@@ -1,6 +1,6 @@
 // 工具调用卡：折叠时一行（状态、类别、命令、耗时），展开为终端风格的命令与输出。
 
-import { useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import styles from "./ToolCard.module.css";
 
@@ -46,7 +46,20 @@ function commandOf(input: string): string {
   return rest || unwrapped;
 }
 
-export function ToolCard(props: {
+function firstNonEmptyLine(text: string): string {
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf("\n", start);
+    const end = nl === -1 ? text.length : nl;
+    const trimmed = text.slice(start, end).trim();
+    if (trimmed.length > 0) return trimmed;
+    if (nl === -1) break;
+    start = nl + 1;
+  }
+  return "";
+}
+
+export const ToolCard = memo(function ToolCard(props: {
   name: string;
   input: string;
   output: string | null;
@@ -56,23 +69,23 @@ export function ToolCard(props: {
   const [open, setOpen] = useState(false);
   const [full, setFull] = useState(false);
   const [fullCmd, setFullCmd] = useState(false);
-  const kind = kindOf(props.name);
-  const command = commandOf(props.input);
+  const kind = useMemo(() => kindOf(props.name), [props.name]);
+  const command = useMemo(() => commandOf(props.input), [props.input]);
   const output = props.output ?? "";
-  const commandFirst = command.split("\n", 1)[0] ?? "";
-  const rawHeadSummary =
-    commandFirst ||
-    (props.ok === null
-      ? "执行中…"
-      : (output
-          .split("\n")
-          .map((line) => line.trim())
-          .find((line) => line.length > 0) ?? ""));
-  const headSummary = clipHeadSummary(rawHeadSummary);
+  const headSummary = useMemo(() => {
+    const nl = command.indexOf("\n");
+    const commandFirst = nl === -1 ? command : command.slice(0, nl);
+    const raw = commandFirst || (props.ok === null ? "执行中…" : firstNonEmptyLine(output));
+    return clipHeadSummary(raw);
+  }, [command, output, props.ok]);
   const longCmd = command.length > PREVIEW_CMD_CHARS;
   const shownCmd = longCmd && !fullCmd ? `${command.slice(0, PREVIEW_CMD_CHARS)}…` : command;
   const long = output.length > PREVIEW_CHARS;
   const shown = long && !full ? `${output.slice(0, PREVIEW_CHARS)}…` : output;
+  const coloredOut = useMemo(
+    () => (open && props.ok !== null ? colorize(shown || "(无输出)") : null),
+    [open, props.ok, shown],
+  );
   const status =
     props.ok === null ? (
       <Icon name="spin" size={14} spin className={styles.run} />
@@ -104,9 +117,7 @@ export function ToolCard(props: {
               {fullCmd ? "收起命令" : `展开完整命令（共 ${command.length} 字）`}
             </button>
           ) : null}
-          <pre className={styles.out}>
-            {props.ok === null ? "执行中…" : colorize(shown || "(无输出)")}
-          </pre>
+          <pre className={styles.out}>{props.ok === null ? "执行中…" : coloredOut}</pre>
           {long ? (
             <button type="button" className={styles.more} onClick={() => setFull((v) => !v)}>
               {full ? "收起" : `展开全部（共 ${output.length} 字）`}
@@ -116,7 +127,7 @@ export function ToolCard(props: {
       ) : null}
     </div>
   );
-}
+});
 
 export interface ToolGroupItem {
   id: string;
@@ -151,7 +162,7 @@ export function toolSummary(items: readonly { name: string; ok: boolean | null }
 }
 
 /** 连续多条工具调用自动聚合卡片：已完成时一律默认折叠为一行摘要（含失败项不做自动展开），运行中仅显露最近两条。 */
-export function ToolGroup(props: {
+export const ToolGroup = memo(function ToolGroup(props: {
   items: ToolGroupItem[];
   totalDuration: string | null;
   live: boolean;
@@ -207,7 +218,7 @@ export function ToolGroup(props: {
       ) : null}
     </div>
   );
-}
+});
 
 /** diff 增删行与 ok / passed / FAILED / error 关键词着色。 */
 function colorize(text: string): ReactNode[] {

@@ -1,17 +1,16 @@
 // 助手回答：按发生顺序渲染思考、正文、工具、审批与提问，末尾是回合页脚。
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
-import { NativeAgents } from "../../components/NativeAgents";
 import { ToolCard, ToolGroup, toolSummary } from "../../components/ToolCard";
 import { answer, decide } from "../../state/actions";
 import { toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { useMesh } from "../../state/store";
-import type { Part, ToolPart, TurnEntry } from "../../state/types";
+import type { Part, ProviderKind, ToolPart, TurnEntry } from "../../state/types";
 import { writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
@@ -66,11 +65,17 @@ export const TurnView = memo(function TurnView(props: {
   turn: TurnEntry;
   isLast: boolean;
   searching?: boolean;
+  isChild?: boolean;
+  sessionProvider?: ProviderKind;
 }) {
   const { turn } = props;
-  const isChild = useMesh((s) =>
-    Boolean(s.sessions.find((x) => x.id === props.sessionId)?.parent_id),
+  // 列表场景由 Flow 统一传入 isChild，避免 200+ 历史回合在每次按键/状态更新时各自扫描 sessions。
+  const storeIsChild = useMesh((s) =>
+    props.isChild === undefined
+      ? Boolean(s.sessions.find((x) => x.id === props.sessionId)?.parent_id)
+      : false,
   );
+  const isChild = props.isChild ?? storeIsChild;
   const live = turn.state === "live";
   const [expanded, setExpanded] = useState(false);
   // 只折叠已有正式答复的成功轮次，保留失败现场，不能把待处理卡片藏进过程里。
@@ -84,19 +89,26 @@ export const TurnView = memo(function TurnView(props: {
     turn.parts.some((part) => part !== tail && part.kind !== "steer") &&
     !turn.parts.some(pending);
   const showSteps = !foldable || expanded || props.searching;
-  const tools = foldable ? turn.parts.filter((p) => p.kind === "tool") : [];
-  const summary = tools.length ? toolSummary(tools) : null;
+  const tools = useMemo(
+    () => (foldable ? turn.parts.filter((p): p is ToolPart => p.kind === "tool") : []),
+    [foldable, turn.parts],
+  );
+  const summary = useMemo(() => (tools.length ? toolSummary(tools) : null), [tools]);
   // 已按整轮展开时直接还原每个工具，不再要求用户点第二层分组。
-  const blocks: RenderBlock[] = foldable
-    ? (showSteps
-        ? turn.parts
-        : turn.parts.filter((part) => part === tail || part.kind === "steer")
-      ).map((part) => ({
-        kind: "part",
-        part,
-        isTail: part === tail,
-      }))
-    : groupParts(turn.parts);
+  const blocks = useMemo<RenderBlock[]>(
+    () =>
+      foldable
+        ? (showSteps
+            ? turn.parts
+            : turn.parts.filter((part) => part === tail || part.kind === "steer")
+          ).map((part) => ({
+            kind: "part",
+            part,
+            isTail: part === tail,
+          }))
+        : groupParts(turn.parts),
+    [foldable, showSteps, turn.parts, tail],
+  );
   return (
     <article className={styles.turn} data-turn-id={turn.turnId || undefined}>
       {turn.parts.length === 0 && live ? (
@@ -166,13 +178,22 @@ export const TurnView = memo(function TurnView(props: {
           </div>
         ),
       )}
-      {turn.nativeAgents?.length ? <NativeAgents agents={turn.nativeAgents} live={live} /> : null}
-      <TurnFooter sessionId={props.sessionId} turn={turn} isLast={props.isLast} />
+      <TurnFooter
+        sessionId={props.sessionId}
+        sessionProvider={props.sessionProvider}
+        turn={turn}
+        isLast={props.isLast}
+      />
     </article>
   );
 });
 
-function PartView(props: { sessionId: string; isChild: boolean; part: Part; live: boolean }) {
+const PartView = memo(function PartView(props: {
+  sessionId: string;
+  isChild: boolean;
+  part: Part;
+  live: boolean;
+}) {
   const { part, sessionId, isChild } = props;
   switch (part.kind) {
     case "steer":
@@ -221,27 +242,34 @@ function PartView(props: { sessionId: string; isChild: boolean; part: Part; live
         />
       );
   }
-}
+});
 
-function LiveMarkdown(props: { sessionId: string; text: string; live: boolean }) {
-  const shown = useSmoothText(props.text, props.live);
+const LiveMarkdown = memo(function LiveMarkdown(props: {
+  sessionId: string;
+  text: string;
+  live: boolean;
+}) {
   const openLink = useCallback(
     (url: string) => handleMarkdownLink(props.sessionId, url),
     [props.sessionId],
   );
   return (
     <Markdown
-      text={shown}
-      streaming={props.live || shown !== props.text}
+      text={props.text}
+      streaming={props.live}
       onOpenLink={openLink}
       onCopy={writeClipboard}
     />
   );
-}
+});
 
-function Thinking(props: { text: string; live: boolean }) {
+const Thinking = memo(function Thinking(props: { text: string; live: boolean }) {
   const [open, setOpen] = useState(false);
   const shown = useSmoothText(props.text, props.live);
+  const charCount = useMemo(
+    () => (props.live ? 0 : props.text.replace(/\s/g, "").length),
+    [props.live, props.text],
+  );
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (props.live && box.current) box.current.scrollTop = box.current.scrollHeight;
@@ -264,9 +292,9 @@ function Thinking(props: { text: string; live: boolean }) {
     <div className={open ? styles.thinkOpen : undefined}>
       <button type="button" className={styles.thinkHead} onClick={() => setOpen((v) => !v)}>
         <Icon name="chevR" size={12} className={styles.chev} />
-        思考过程 · 约 {props.text.replace(/\s/g, "").length} 字
+        思考过程 · 约 {charCount} 字
       </button>
       {open ? <div className={styles.thinkBody}>{props.text}</div> : null}
     </div>
   );
-}
+});

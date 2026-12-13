@@ -10,8 +10,12 @@ import { AppShell } from "./views/AppShell";
 
 const bridge = createBridge();
 
-export function App() {
+function PrefsSync() {
   useApplyPrefs();
+  return null;
+}
+
+export function App() {
   useEffect(() => startConnection(bridge), []);
   return (
     <ErrorBoundary
@@ -25,6 +29,7 @@ export function App() {
         })
       }
     >
+      <PrefsSync />
       <AppShell />
     </ErrorBoundary>
   );

@@ -180,3 +180,62 @@ async fn transient_first_screenshot_failure_recovers_without_closing_stream() {
         assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
     }).await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn trailing_screencast_never_overwrites_hi_res_png_after_scroll_settles() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (hub, browser) = duplex(16 * 1024);
+        let ws = WebSocketStream::from_raw_socket(hub, Role::Client, None).await;
+        let mut browser = WebSocketStream::from_raw_socket(browser, Role::Server, None).await;
+        let (ctrl, ctrl_rx) = mpsc::channel(8);
+        let (tx, mut rx) = broadcast::channel(16);
+        let task = tokio::spawn(run_cdp_loop(
+            ws,
+            ctrl_rx,
+            tx,
+            "session".into(),
+            "tab".into(),
+            CdpViewport::from_request(1280, 800, Some(2), Some(false)),
+        ));
+        let init_shot = next_command(&mut browser, "Page.captureScreenshot").await;
+        send_json(
+            &mut browser,
+            json!({"id": init_shot["id"], "result": {"data": "init-png"}}),
+        )
+        .await;
+        assert_eq!(next_image(&mut rx).await, "init-png");
+
+        // 触发滚轮滑动：运动中放行高分 screencast，静止 60ms 后补发高清 PNG。
+        ctrl.send(CdpControl::Input(WebCdpInputEvent::Wheel {
+            x: 200,
+            y: 200,
+            delta_x: 0,
+            delta_y: 120,
+        }))
+        .await
+        .unwrap();
+        next_command(&mut browser, "Input.dispatchMouseEvent").await;
+        screencast(&mut browser, 1, "scroll-live-jpeg").await;
+        assert_eq!(next_image(&mut rx).await, "scroll-live-jpeg");
+
+        let refine_shot = next_command(&mut browser, "Page.captureScreenshot").await;
+        send_json(
+            &mut browser,
+            json!({"id": refine_shot["id"], "result": {"data": "scroll-settled-png"}}),
+        )
+        .await;
+        assert_eq!(next_image(&mut rx).await, "scroll-settled-png");
+
+        // 仍在运动窗口内但无新滚轮输入时，迟到的 screencast 帧不得覆盖已落地的高清 PNG。
+        screencast(&mut browser, 2, "stale-trailing-jpeg").await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        ctrl.send(CdpControl::Detach).await.unwrap();
+        assert!(matches!(task.await.unwrap(), CdpLoopExit::Normal));
+    })
+    .await
+    .unwrap();
+}

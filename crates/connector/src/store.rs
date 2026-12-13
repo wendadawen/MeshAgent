@@ -5,14 +5,20 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use crate::traits::{ConnectorError, HubConfig, HubEntry, HubNetworkPatch, HubStore, upsert_hub};
 use mesh_protocol::{ErrorCode, ErrorPayload};
 
-/// 基于本地私有文件的 `HubStore` 实现。
+struct CachedHubs {
+    stamp: Option<(Option<SystemTime>, u64)>,
+    hubs: Vec<HubConfig>,
+}
+
+/// 基于本地私有文件的 `HubStore` 实现（按文件时间戳+长度做内存缓存，避免高频重复读盘与 chmod）。
 pub struct FileHubStore {
     path: PathBuf,
-    write_lock: Mutex<()>,
+    write_lock: Mutex<Option<CachedHubs>>,
 }
 
 impl FileHubStore {
@@ -20,19 +26,29 @@ impl FileHubStore {
     pub fn in_app_dir(dir: &Path) -> Self {
         Self {
             path: dir.join("hubs-v4.json"),
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(None),
         }
+    }
+
+    fn file_stamp(&self) -> Option<(Option<SystemTime>, u64)> {
+        let meta = std::fs::metadata(&self.path).ok()?;
+        Some((meta.modified().ok(), meta.len()))
     }
 
     /// 读改写整份列表，同一时刻只允许一个写入者。
     fn update(&self, change: impl FnOnce(&mut Vec<HubConfig>)) -> Result<(), ConnectorError> {
-        let _guard = self
+        let mut cache = self
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        let mut hubs = self.read_locked()?;
+        let mut hubs = self.read_locked(&mut cache)?;
         change(&mut hubs);
-        write_private(&self.path, &hubs)
+        write_private(&self.path, &hubs)?;
+        *cache = Some(CachedHubs {
+            stamp: self.file_stamp(),
+            hubs,
+        });
+        Ok(())
     }
 
     /// 两端共用一个更新入口，避免校验、口令脱敏和本机偏好写入出现差异。
@@ -72,27 +88,41 @@ impl FileHubStore {
         Ok(HubEntry::from(&hub))
     }
 
-    fn read_locked(&self) -> Result<Vec<HubConfig>, ConnectorError> {
+    fn read_locked(
+        &self,
+        cache: &mut Option<CachedHubs>,
+    ) -> Result<Vec<HubConfig>, ConnectorError> {
+        let stamp = self.file_stamp();
+        if let Some(hit) = cache.as_ref()
+            && hit.stamp == stamp
+        {
+            return Ok(hit.hubs.clone());
+        }
         #[cfg(unix)]
-        if self.path.exists() {
+        if stamp.is_some() {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
         }
-        match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(store_err),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(err) => Err(store_err(err)),
-        }
+        let hubs: Vec<HubConfig> = match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(store_err)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(store_err(err)),
+        };
+        *cache = Some(CachedHubs {
+            stamp: self.file_stamp(),
+            hubs: hubs.clone(),
+        });
+        Ok(hubs)
     }
 }
 
 impl HubStore for FileHubStore {
     fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
-        let _guard = self
+        let mut cache = self
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        self.read_locked()
+        self.read_locked(&mut cache)
     }
 
     fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
@@ -108,11 +138,11 @@ impl HubStore for FileHubStore {
         hub_id: &str,
         change: Box<dyn FnOnce(&mut HubConfig) -> bool + Send>,
     ) -> Result<Option<HubConfig>, ConnectorError> {
-        let _guard = self
+        let mut cache = self
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        let mut hubs = self.read_locked()?;
+        let mut hubs = self.read_locked(&mut cache)?;
         let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
             return Ok(None);
         };
@@ -120,6 +150,10 @@ impl HubStore for FileHubStore {
         let updated = target.clone();
         if dirty {
             write_private(&self.path, &hubs)?;
+            *cache = Some(CachedHubs {
+                stamp: self.file_stamp(),
+                hubs,
+            });
         }
         Ok(Some(updated))
     }

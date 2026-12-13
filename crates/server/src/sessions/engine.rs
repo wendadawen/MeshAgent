@@ -106,3 +106,23 @@ pub(super) async fn publish_session(
     .await?;
     Ok(())
 }
+
+/// 拼装可读的模型参数标签（如 `grok-4.7 · 256k · medium · fast`），记录于回合页脚。
+pub(super) fn format_model_label(session: &Session) -> String {
+    let mut label = session.model.clone();
+    if let Some(tier) = session.context_tier.as_deref().filter(|s| !s.is_empty()) {
+        label.push_str(" · ");
+        label.push_str(tier);
+    }
+    if let Some(eff) = session.effort.as_deref().filter(|s| !s.is_empty()) {
+        label.push_str(" · ");
+        label.push_str(eff);
+    }
+    if session.thinking {
+        label.push_str(" · thinking");
+    }
+    if session.fast {
+        label.push_str(" · fast");
+    }
+    label
+}

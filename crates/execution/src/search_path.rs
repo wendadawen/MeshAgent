@@ -1,6 +1,16 @@
 //! 仅为当前子进程补齐桌面 Hub 常缺少的工具目录。不读取登录脚本，不修改父进程的环境。
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const SEARCH_PATH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedPath {
+    key: (bool, Option<OsString>, Option<OsString>),
+    value: Option<OsString>,
+    at: Instant,
+}
 
 /// Agent 保持原来的查找顺序：本地 CLI 入口优先，再看已有 PATH。
 pub fn agent_search_path() -> Option<OsString> {
@@ -13,9 +23,32 @@ pub fn tool_search_path() -> Option<OsString> {
 }
 
 fn search_path(prefer_local: bool) -> Option<OsString> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    static CACHE: OnceLock<Mutex<Vec<CachedPath>>> = OnceLock::new();
+    let home = std::env::var_os("HOME");
     let base = std::env::var_os("PATH");
-    augment_path(base.as_deref(), home.as_deref(), prefer_local).or(base)
+    let key = (prefer_local, base.clone(), home.clone());
+    let now = Instant::now();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard
+            .iter()
+            .find(|e| e.key == key && now.saturating_duration_since(e.at) < SEARCH_PATH_CACHE_TTL)
+    {
+        return hit.value.clone();
+    }
+    let home_path = home.as_deref().map(PathBuf::from);
+    let value = augment_path(base.as_deref(), home_path.as_deref(), prefer_local).or(base);
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|e| {
+            e.key != key && now.saturating_duration_since(e.at) < SEARCH_PATH_CACHE_TTL
+        });
+        guard.push(CachedPath {
+            key,
+            value: value.clone(),
+            at: now,
+        });
+    }
+    value
 }
 
 fn augment_path(base: Option<&OsStr>, home: Option<&Path>, prefer_local: bool) -> Option<OsString> {
