@@ -170,7 +170,12 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
     }
 }
 
-async fn on_turn_finished(coord: &Arc<TeamCoordinator>, session_id: &str, turn_id: &str, ok: bool) {
+pub(super) async fn on_turn_finished(
+    coord: &Arc<TeamCoordinator>,
+    session_id: &str,
+    turn_id: &str,
+    ok: bool,
+) {
     let Ok(session) = coord.sessions.get_session(session_id).await else {
         return;
     };

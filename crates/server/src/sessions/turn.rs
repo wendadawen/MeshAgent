@@ -320,7 +320,10 @@ async fn reserve_turn(
                 Err(err) => {
                     let _ = engine.events.send(started_env);
                     drop(guard);
-                    let finished = live.inner.lock().await.finish_turn_state(false, false);
+                    let Some(finished) = live.inner.lock().await.finish_turn_state(false, false)
+                    else {
+                        return Err(err);
+                    };
                     let _ = engine::persist(engine, &finished.session).await;
                     let _ = engine::publish_session(engine, &finished.session).await;
                     let _ = publish_turn_finished(
@@ -355,7 +358,9 @@ async fn finish_launch(
         return Ok(());
     };
     let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
-    let finished = live.inner.lock().await.finish_turn_state(false, false);
+    let Some(finished) = live.inner.lock().await.finish_turn_state(false, false) else {
+        return Err(provider_err(err));
+    };
     let _ = engine::persist(engine, &finished.session).await;
     let _ = engine::publish_session(engine, &finished.session).await;
     let collab_meta = collab.map(|c| CollabFinish {

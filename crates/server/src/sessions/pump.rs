@@ -448,7 +448,9 @@ async fn on_turn_finished(
         if connection_interrupted {
             state.preserve_turn_input();
         }
-        let mut finished = state.finish_turn_state(ok, interrupted);
+        let Some(mut finished) = state.finish_turn_state(ok, interrupted) else {
+            return Ok(());
+        };
         if state.session.parent_id.is_some() {
             state.session.unread = false;
             finished.session.unread = false;
@@ -558,7 +560,10 @@ async fn on_driver_closed(
                 .flatten();
             state.preserve_turn_input();
             let finished = state.finish_turn_state(false, false);
-            (finished.session.clone(), Some((finished, collab_parent)))
+            (
+                state.session.clone(),
+                finished.map(|turn| (turn, collab_parent)),
+            )
         }
     };
     let (session, active_turn) = outcome;

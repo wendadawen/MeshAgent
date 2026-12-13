@@ -92,6 +92,8 @@ impl DriverSession for ScriptedSession {
             "[done_without_answer]",
             "[deferred_question]",
             "[fail_on_signal]",
+            "[double_finish]",
+            "[late_finish_after_stop]",
         ]
         .iter()
         .any(|k| text.contains(k));
@@ -111,6 +113,34 @@ impl DriverSession for ScriptedSession {
                 error: (!ok).then(|| ErrorCode::TurnFailed.into()),
                 usage: None,
             };
+            if text.contains("[double_finish]") {
+                emit(DriverEvent::TextDelta {
+                    text: "double-finish-body".into(),
+                })
+                .await;
+                emit(finish(true)).await;
+                emit(finish(true)).await;
+                // 同一管道里的后续事件作为屏障，不靠延时猜测结束帧是否已处理。
+                emit(DriverEvent::ContextUpdated {
+                    used: 123,
+                    limit: Some(1_000),
+                })
+                .await;
+                return;
+            }
+            if text.contains("[late_finish_after_stop]") {
+                let late_tx = tx_slot.lock().await.clone();
+                if let Some(sender) = late_tx.as_ref() {
+                    let _ = sender.send(DriverEvent::TextDelta {
+                        text: "before-archive-body".into(),
+                    });
+                }
+                release.notified().await;
+                if let Some(sender) = late_tx.as_ref() {
+                    let _ = sender.send(finish(true));
+                }
+                return;
+            }
             if text.contains("[fail_on_signal]") {
                 release.notified().await;
                 emit(finish(false)).await;

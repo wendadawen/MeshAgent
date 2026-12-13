@@ -121,7 +121,13 @@ impl LiveState {
     }
 
     /// 统一收尾本轮状态：清空审批/提问与回合记账字段，按结果结清或回滚交接，并切换会话状态。
-    pub(super) fn finish_turn_state(&mut self, ok: bool, interrupted: bool) -> FinishedTurn {
+    pub(super) fn finish_turn_state(
+        &mut self,
+        ok: bool,
+        interrupted: bool,
+    ) -> Option<FinishedTurn> {
+        // 只有取得当前轮次的结束信号才可改变状态、结算耗时和发布结果。
+        let turn_id = self.turn_id.take()?;
         self.turn_input_seq = None;
         self.pending.clear();
         self.history = None;
@@ -148,7 +154,6 @@ impl LiveState {
         if std::mem::take(&mut self.reset_context_on_finish) {
             self.session.context_limit = 0;
         }
-        let turn_id = self.turn_id.take().unwrap_or_else(|| "turn".to_owned());
         let model_label = self
             .turn_model_label
             .take()
@@ -170,7 +175,7 @@ impl LiveState {
         let now = now_ms();
         self.session.updated_at = now;
         self.mark_active(now);
-        FinishedTurn {
+        Some(FinishedTurn {
             session: self.session.clone(),
             turn_id,
             model_label,
@@ -179,7 +184,7 @@ impl LiveState {
             wait_ms,
             hold_queue,
             reset_failed_handoff_driver,
-        }
+        })
     }
 
     /// 统一刷新活跃时间戳：单调时钟与墙钟同步推进，杜绝两套时钟分叉。

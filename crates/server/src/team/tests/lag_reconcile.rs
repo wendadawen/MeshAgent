@@ -43,7 +43,7 @@ impl QuestionBook {
     }
 }
 
-async fn make_lag_harness(
+pub(super) async fn make_lag_harness(
     chan_cap: usize,
 ) -> Result<
     (

@@ -235,10 +235,7 @@ impl SessionManager {
         let _ = live.force_stop().await;
         let (next, had_queue, interrupted) = {
             let mut state = live.inner.lock().await;
-            let interrupted = state
-                .turn_id
-                .is_some()
-                .then(|| state.finish_turn_state(false, true));
+            let interrupted = state.finish_turn_state(false, true);
             let had_queue = !state.queue.is_empty();
             state.queue.clear();
             state.system_queue.clear();
