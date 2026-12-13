@@ -94,7 +94,7 @@ async fn handle_list_children(
     let items: Vec<Value> = children
         .into_iter()
         .map(|child| {
-            let pending_questions: Vec<Value> = if child.detached || child.archived {
+            let pending_questions: Vec<Value> = if child.archived {
                 Vec::new()
             } else {
                 question_book
@@ -137,7 +137,6 @@ async fn handle_list_children(
                 "provider": child.provider,
                 "model": child.model,
                 "status": child.status,
-                "detached": child.detached,
                 "archived": child.archived,
                 "unhandled_count": unhandled_count,
                 "turns": turns,
@@ -287,30 +286,25 @@ async fn handle_read_child(
         handled = true;
     }
 
-    let pending_questions: Vec<Value> = if output.detached {
-        Vec::new()
-    } else {
-        coord
-            .questions
-            .lock()
-            .await
-            .list_for_parent_child(&parent.id, child_id)
-            .into_iter()
-            .map(|(req_id, prompt)| {
-                json!({
-                    "request_id": req_id,
-                    "prompt": prompt,
-                })
+    let pending_questions: Vec<Value> = coord
+        .questions
+        .lock()
+        .await
+        .list_for_parent_child(&parent.id, child_id)
+        .into_iter()
+        .map(|(req_id, prompt)| {
+            json!({
+                "request_id": req_id,
+                "prompt": prompt,
             })
-            .collect()
-    };
+        })
+        .collect();
 
     Ok(json!({
         "child_id": output.turn.child_id,
         "turn_id": output.turn.turn_id,
         "round": output.turn.round,
         "status": output.turn.status,
-        "detached": output.detached,
         "handled": handled,
         "text": output.text,
         "truncated": output.truncated,

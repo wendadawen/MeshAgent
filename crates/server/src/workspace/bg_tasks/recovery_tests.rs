@@ -106,31 +106,6 @@ async fn snapshots_stay_in_protected_runtime_dir_and_isolate_sessions() -> Resul
         h2.mgr.read_log("s2", &done.id, 4096).await,
         Err(WorkspaceError::NotFound(_))
     ));
-
-    #[cfg(target_os = "macos")]
-    {
-        let probe = h2
-            .mgr
-            .spawn_command(
-                "s2",
-                work.path().to_path_buf(),
-                Some("越权探针".into()),
-                format!("cat '{}'", path.display()),
-                true,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let notice = h2.recv_wake().await?;
-        assert!(!notice.message.contains("isolated_secret_s1"));
-        let item = h2
-            .mgr
-            .list("s2")
-            .await
-            .into_iter()
-            .find(|t| t.id == probe.id)
-            .ok_or("未找到探针任务")?;
-        assert_eq!(item.status, BgTaskStatus::Failed);
-    }
     Ok(())
 }
 

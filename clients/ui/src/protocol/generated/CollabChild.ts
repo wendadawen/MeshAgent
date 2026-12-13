@@ -4,6 +4,6 @@ import type { ProviderKind } from "./ProviderKind";
 import type { SessionStatus } from "./SessionStatus";
 
 /**
- * 主会话协作视图中的单个协作子会话快照（含已脱离或已归档记录）。
+ * 主会话协作视图中的单个协作子会话快照。
  */
-export type CollabChild = { child_id: string, title: string, provider: ProviderKind, model: string, status: SessionStatus, detached: boolean, archived: boolean, turns: Array<CollabTurn>, };
+export type CollabChild = { child_id: string, title: string, provider: ProviderKind, model: string, status: SessionStatus, archived: boolean, turns: Array<CollabTurn>, };

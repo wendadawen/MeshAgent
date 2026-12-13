@@ -541,7 +541,6 @@ describe("client 状态与桥接终审回归", () => {
       provider: "claude",
       model: "sonnet",
       status: "running",
-      detached: false,
       archived: false,
       turns: [t1],
     };

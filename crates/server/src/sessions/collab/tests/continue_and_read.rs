@@ -1,9 +1,11 @@
-//! 有界只读、脱离后新内容隔离与 `try_collab_continue` 串行合并续跑回归。
+//! 有界只读与 `try_collab_continue` 串行合并续跑回归。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use mesh_protocol::{Event, PermissionMode, ProviderKind, SessionStatus, TurnKind};
+use mesh_protocol::{
+    CollabTurnStatus, Event, PermissionMode, ProviderKind, SessionStatus, TurnKind,
+};
 use uuid::Uuid;
 
 use super::{
@@ -97,7 +99,7 @@ async fn delegation_defaults_deny_ignores_legacy_roster_and_enabled_models() -> 
 }
 
 #[tokio::test]
-async fn read_is_bounded_readonly_and_forbids_post_detach_leak() -> TestResult {
+async fn read_is_bounded_readonly_and_running_turn_is_not_consumed() -> TestResult {
     let h = setup().await?;
     set_delegated(
         &h.store,
@@ -131,12 +133,12 @@ async fn read_is_bounded_readonly_and_forbids_post_detach_leak() -> TestResult {
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].turns[0].handled_at, None);
 
-    // 2. 运行中轮次不可被显式处理消费；脱离后旧父绝不能读脱离后的任何新内容。
+    // 2. 运行中轮次不可被显式处理消费；打断后轮次落终态并可只读回看。
     let t2 = Uuid::new_v4();
     h.manager
         .dispatch_collab_turn(&parent_id, &child_id, t2, "[HOLD]")
         .await?;
-    let before_ev = wait_event(&mut rx, |e| {
+    wait_event(&mut rx, |e| {
         e.session_id.as_deref() == Some(child_id.as_str())
             && matches!(&e.event, Event::TextDelta { text } if text.contains("before-detach"))
     })
@@ -147,49 +149,16 @@ async fn read_is_bounded_readonly_and_forbids_post_detach_leak() -> TestResult {
             .await?,
         0
     );
-    let cutoff = before_ev.seq;
-    let detached = h
-        .store
-        .detach_collab_child(&parent_id, &child_id, cutoff, 9_999)
-        .await?;
-    assert_eq!(detached.parent_id, None);
-    if let Some(live) = h.manager.lives.lock().await.get(&child_id).cloned() {
-        let mut st = live.inner.lock().await;
-        st.session.parent_id = None;
-        st.dispatched = false;
-    }
-    h.manager.interrupt_session(&child_id).await?;
-    wait_turn_finished(&mut rx, &child_id, Some(&t2.to_string())).await?;
     h.manager
-        .send_message(&child_id, "SECRET_AFTER_DETACH", Vec::new(), false)
+        .interrupt_owned_child(&parent_id, &child_id)
         .await?;
-    wait_turn_finished(&mut rx, &child_id, None).await?;
-
-    // 3. 旧父仅可只读脱离前定格区间，绝不看到脱离后新内容，也不能再派工。
+    wait_turn_finished(&mut rx, &child_id, Some(&t2.to_string())).await?;
     let snap = h
         .manager
         .read_collab_turn(&parent_id, &child_id, Some(&t2.to_string()), None)
         .await?;
-    assert!(snap.detached);
-    assert_eq!(snap.turn.end_seq, Some(cutoff));
+    assert_eq!(snap.turn.status, CollabTurnStatus::Interrupted);
     assert!(snap.text.contains("before-detach-output"));
-    assert!(!snap.text.contains("SECRET_AFTER_DETACH"));
-    let latest_snap = h
-        .manager
-        .read_collab_turn(&parent_id, &child_id, None, None)
-        .await?;
-    assert!(!latest_snap.text.contains("SECRET_AFTER_DETACH"));
-    let post_evs = h
-        .manager
-        .list_collab_turn_events(&parent_id, &child_id, &t2.to_string(), None, 200)
-        .await?;
-    assert!(post_evs.iter().all(|e| e.seq <= cutoff));
-    assert!(
-        h.manager
-            .dispatch_collab_turn(&parent_id, &child_id, Uuid::new_v4(), "no-longer-yours")
-            .await
-            .is_err()
-    );
     Ok(())
 }
 

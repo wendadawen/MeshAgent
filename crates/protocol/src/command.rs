@@ -165,10 +165,8 @@ pub enum Command {
     },
     /// 打断当前正在执行的轮次。
     InterruptSession { session_id: String },
-    /// 停止全部：打断顶层主会话及其全部仍直属且未归档子会话（不影响已脱离会话与后台任务）。
+    /// 停止全部：打断顶层主会话及其全部直属且未归档子会话（不影响后台任务）。
     InterruptSessionAll { session_id: String },
-    /// 将未归档子会话脱离原父会话成为独立普通会话（保留原历史、目录与原生线程）。
-    DetachSession { session_id: String },
     /// 只读分页读取某轮协作的受限事件快照（严格截断至 `[start_seq, end_seq]`，绝不消费 `handled_at`）。
     GetCollabTurnEvents {
         parent_id: String,
@@ -524,6 +522,7 @@ mod tests {
             "workspace_set_file_shared",
             "set_session_roster",
             "grant_history",
+            "detach_session",
             "web_download_list",
             "web_download_read",
             "web_download_remove",

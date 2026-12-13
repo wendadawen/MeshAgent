@@ -225,8 +225,9 @@ function checkFrontendRules() {
     ],
     [
       "clients/ui/src/protocol/generated/Command.ts",
-      /\b(SessionRoster|RosterRow|LinkLevel|update_link_level|set_session_roster|grant_history|web_download_list|web_download_read|web_download_remove|search_content)\b|"type":\s*"create_session"[^}]*\broster\b/,
+      /\b(SessionRoster|RosterRow|LinkLevel|update_link_level|set_session_roster|grant_history|detach_session|web_download_list|web_download_read|web_download_remove|search_content)\b|"type":\s*"create_session"[^}]*\broster\b/,
     ],
+    ["clients/ui/src/protocol/generated/CollabChild.ts", /\bdetached\s*\??:/],
     [
       "clients/ui/src/protocol/generated/Event.ts",
       /\b(history_source_id|web_download_requested)\b/,
@@ -242,7 +243,7 @@ function checkFrontendRules() {
   for (const file of walkFiles(path.join(ROOT, "crates/protocol/src"), (f) => f.endsWith(".rs"))) {
     const prod = fs.readFileSync(file, "utf8").split("#[cfg(test)]")[0] ?? "";
     if (
-      /\b(SessionRoster|RosterRow|LinkLevel|UpdateLinkLevel|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch|GrantHistory|history_source_id|WebDownloadInfo|WebDownloadStatus|WebDownloadList|WebDownloadRead|WebDownloadRemove|WebDownloadRequested|search_content)\b|\broster\s*:/.test(
+      /\b(SessionRoster|RosterRow|LinkLevel|UpdateLinkLevel|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch|GrantHistory|DetachSession|history_source_id|WebDownloadInfo|WebDownloadStatus|WebDownloadList|WebDownloadRead|WebDownloadRemove|WebDownloadRequested|search_content)\b|\b(?:roster|detached)\s*:/.test(
         prod,
       )
     ) {

@@ -48,12 +48,11 @@ const SEEDS = [
   ["协议核对", "claude", "sonnet", "idle", "done", true, "快照与分页边界已核对。"],
   ["手机视口", "cursor", "grok-4.7", "idle", "done", false, "窄屏展开与停止不遮挡输入区。"],
   ["桌面焦点", "agy", "gemini-4-neon", "error", "error", false, "切回主会话后焦点未恢复。"],
-  ["归档压测", "codex", "gpt-5.6-mini", "running", "running", false, "正在复核断连与独立继续..."],
+  ["归档压测", "codex", "gpt-5.6-mini", "running", "running", false, "正在复核断连与归档边界..."],
 ] as const;
 
 export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
   const turns: CollabTurn[] = [];
-  const snaps = new Map<string, Pick<Session, "title" | "provider" | "model" | "archived">>();
   const find = (id: string) => deps.sessions.find((s) => s.id === id);
   const need = (id: string) => {
     const s = find(id);
@@ -171,24 +170,16 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
     ]);
     return [...ids].flatMap((cid) => {
       const c = find(cid);
-      if (!c) return [];
+      if (!c || c.parent_id !== pid) return [];
       const list = turns.filter((t) => t.parent_id === pid && t.child_id === cid).map(strip);
-      const detached = c.parent_id !== pid;
-      const base = (detached && snaps.get(`${pid}:${cid}`)) || c;
-      const status = detached
-        ? list[list.length - 1]?.status === "error"
-          ? "error"
-          : "idle"
-        : c.status;
       return [
         {
           child_id: cid,
-          title: base.title,
-          provider: base.provider,
-          model: base.model,
-          archived: base.archived,
-          status,
-          detached,
+          title: c.title,
+          provider: c.provider,
+          model: c.model,
+          archived: c.archived,
+          status: c.status,
           turns: list,
         },
       ];
@@ -200,6 +191,8 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
       case "get_collab_turn_events": {
         if (need(cmd.parent_id).parent_id !== null)
           throw mockError("invalid_input", "目标会话不是顶层主会话");
+        const child = need(cmd.child_id);
+        if (child.parent_id !== cmd.parent_id) throw mockError("not_found");
         const turn = turns.find(
           (t) =>
             t.parent_id === cmd.parent_id &&
@@ -207,9 +200,8 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
             t.turn_id === cmd.turn_id,
         );
         if (!turn) throw mockError("not_found");
-        const detached = need(cmd.child_id).parent_id !== cmd.parent_id;
         const min = Math.max(turn.start_seq ?? 0, cmd.after_seq != null ? cmd.after_seq + 1 : 0);
-        if ((detached && turn.end_seq === null) || (turn.end_seq !== null && min > turn.end_seq)) {
+        if (turn.end_seq !== null && min > turn.end_seq) {
           return { type: "collab_turn_events", events: [], has_more: false };
         }
         const evs = deps.history.filter(
@@ -224,20 +216,6 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
           events: evs.slice(0, limit),
           has_more: evs.length > limit,
         };
-      }
-      case "detach_session": {
-        const s = need(cmd.session_id);
-        if (s.archived) throw mockError("session_archived");
-        if (!s.parent_id) throw mockError("invalid_input", "仅未归档子会话可单独继续");
-        snaps.set(`${s.parent_id}:${s.id}`, {
-          title: s.title,
-          provider: s.provider,
-          model: s.model,
-          archived: s.archived,
-        });
-        closeTurns(s.parent_id, s.id, lastSeq(s.id));
-        deps.patch(s.id, { parent_id: null });
-        return { type: "session", ...s };
       }
       case "interrupt_session":
       case "interrupt_session_all": {

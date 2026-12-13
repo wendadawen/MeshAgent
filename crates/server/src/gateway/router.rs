@@ -307,7 +307,6 @@ pub(crate) async fn dispatch(
         Command::InterruptSessionAll { session_id } => {
             collab::interrupt_session_all(state, &session_id).await
         }
-        Command::DetachSession { session_id } => collab::detach_session(state, &session_id).await,
         Command::GetCollabTurnEvents {
             parent_id,
             child_id,

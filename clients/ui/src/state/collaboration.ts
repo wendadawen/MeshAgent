@@ -4,7 +4,7 @@ import type { CollabChild, CollabTurn, EventEnvelope, Session } from "../protoco
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { isStatusBusy } from "./selectors";
-import { sortSessions, toast, useMesh } from "./store";
+import { useMesh } from "./store";
 
 export interface CollabTurnEventsState {
   events: EventEnvelope[];
@@ -34,27 +34,15 @@ function sortTurns(turns: readonly CollabTurn[]): CollabTurn[] {
 }
 
 export function childState(child: CollabChild): ChildState {
-  const attached = !child.detached && !child.archived;
-  if (attached && child.status === "waiting_approval") return "waiting";
-  if (attached && (child.status === "running" || child.turns.some((t) => t.status === "running"))) {
+  const active = !child.archived;
+  if (active && child.status === "waiting_approval") return "waiting";
+  if (active && (child.status === "running" || child.turns.some((t) => t.status === "running"))) {
     return "running";
   }
   const last = child.turns.at(-1);
   if (child.status === "error" || last?.status === "error") return "error";
   if (last?.status === "interrupted") return "interrupted";
   return "done";
-}
-
-function markDetached(child: CollabChild): CollabChild {
-  const turns = child.turns.map((t) =>
-    t.status === "running" ? { ...t, status: "interrupted" as const } : t,
-  );
-  return {
-    ...child,
-    detached: true,
-    status: turns.at(-1)?.status === "error" ? "error" : "idle",
-    turns,
-  };
 }
 
 /** 按 turn_id 单调合并轮次状态：不回退终态与已处理时间，实时事件剥离的 summary/error 保留已有快照。 */
@@ -102,9 +90,9 @@ export function mergeCollabSnapshot(
       ...child.turns.map((t) => mergeCollabTurn(prevTurns.get(t.turn_id), t)),
       ...(prev?.turns.filter((t) => !incomingIds.has(t.turn_id)) ?? []),
     ]);
-    const attached = !child.detached && !child.archived;
+    const active = !child.archived;
     const status =
-      attached && turns.some((t) => t.status === "running")
+      active && turns.some((t) => t.status === "running")
         ? child.status === "waiting_approval"
           ? "waiting_approval"
           : "running"
@@ -149,13 +137,11 @@ export function applyCollabTurnUpdated(
       provider: s.provider,
       model: s.model,
       status: s.status,
-      detached: false,
       archived: s.archived,
       turns: [],
     };
   }
   const tIdx = child.turns.findIndex((t) => t.turn_id === turnId);
-  if (child.detached && tIdx === -1) return state;
   const prevTurn = tIdx === -1 ? undefined : child.turns[tIdx];
   const merged = mergeCollabTurn(prevTurn, turn);
   if (idx !== -1 && prevTurn === merged) return state;
@@ -163,9 +149,9 @@ export function applyCollabTurnUpdated(
   const turns = sortTurns(
     tIdx === -1 ? [...child.turns, merged] : child.turns.map((t, i) => (i === tIdx ? merged : t)),
   );
-  const attached = !child.detached && !child.archived;
+  const active = !child.archived;
   const running = turns.some((t) => t.status === "running");
-  const status = !attached
+  const status = !active
     ? child.status
     : running
       ? child.status === "waiting_approval"
@@ -201,74 +187,60 @@ export function applyCollabTurnUpdated(
   };
 }
 
-/** 收到 `session_updated` 时增量同步子会话元数据或脱离快照，不发起额外拉取。 */
+/** 收到 `session_updated` 时增量同步子会话元数据，不发起额外拉取。 */
 export function patchCollabOnSessionUpdated(
   collabs: Record<string, CollabChild[]>,
   timelines: Record<string, { loaded: boolean }>,
   session: Session,
 ): Record<string, CollabChild[]> {
   const pid = session.parent_id;
-  if (pid) {
-    const list = collabs[pid];
-    if (!list && !timelines[pid]?.loaded) return collabs;
-    const base = list ?? [];
-    const idx = base.findIndex((c) => c.child_id === session.id);
-    if (idx === -1) {
-      return {
-        ...collabs,
-        [pid]: [
-          ...base,
-          {
-            child_id: session.id,
+  if (!pid) return collabs;
+  const list = collabs[pid];
+  if (!list && !timelines[pid]?.loaded) return collabs;
+  const base = list ?? [];
+  const idx = base.findIndex((c) => c.child_id === session.id);
+  if (idx === -1) {
+    return {
+      ...collabs,
+      [pid]: [
+        ...base,
+        {
+          child_id: session.id,
+          title: session.title,
+          provider: session.provider,
+          model: session.model,
+          status: session.status,
+          archived: session.archived,
+          turns: [],
+        },
+      ],
+    };
+  }
+  const cur = base[idx]!;
+  if (
+    cur.title === session.title &&
+    cur.provider === session.provider &&
+    cur.model === session.model &&
+    cur.status === session.status &&
+    cur.archived === session.archived
+  ) {
+    return collabs;
+  }
+  return {
+    ...collabs,
+    [pid]: base.map((c, i) =>
+      i === idx
+        ? {
+            ...cur,
             title: session.title,
             provider: session.provider,
             model: session.model,
             status: session.status,
-            detached: false,
             archived: session.archived,
-            turns: [],
-          },
-        ],
-      };
-    }
-    const cur = base[idx]!;
-    if (
-      cur.detached ||
-      (cur.title === session.title &&
-        cur.provider === session.provider &&
-        cur.model === session.model &&
-        cur.status === session.status &&
-        cur.archived === session.archived)
-    ) {
-      return collabs;
-    }
-    return {
-      ...collabs,
-      [pid]: base.map((c, i) =>
-        i === idx
-          ? {
-              ...cur,
-              title: session.title,
-              provider: session.provider,
-              model: session.model,
-              status: session.status,
-              archived: session.archived,
-            }
-          : c,
-      ),
-    };
-  }
-  let next: Record<string, CollabChild[]> | null = null;
-  for (const [parentId, list] of Object.entries(collabs)) {
-    const idx = list.findIndex((c) => c.child_id === session.id && !c.detached);
-    if (idx !== -1) {
-      next = {
-        ...(next ?? collabs),
-        [parentId]: list.map((c, i) => (i === idx ? markDetached(c) : c)),
-      };
-    }
-  }
-  return next ?? collabs;
+          }
+        : c,
+    ),
+  };
 }
 
 export function isAttachedCollabChild(
@@ -279,9 +251,7 @@ export function isAttachedCollabChild(
   const found = sessions.find((x) => x.id === sessionId);
   return found
     ? Boolean(found.parent_id)
-    : Object.values(collabs).some((list) =>
-        list.some((c) => c.child_id === sessionId && !c.detached),
-      );
+    : Object.values(collabs).some((list) => list.some((c) => c.child_id === sessionId));
 }
 
 export function summarizeCollab(children: readonly CollabChild[]) {
@@ -290,7 +260,7 @@ export function summarizeCollab(children: readonly CollabChild[]) {
   let hasAttached = false;
   for (const c of children) {
     totalRounds += c.turns.length;
-    if (!c.detached && !c.archived) hasAttached = true;
+    if (!c.archived) hasAttached = true;
     counts[childState(c)] += 1;
   }
   return {
@@ -460,41 +430,5 @@ export async function interruptAll(sessionId: string): Promise<boolean> {
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
     return false;
-  }
-}
-
-export async function detachChild(
-  parentId: string,
-  childId: string,
-  onSelect: (id: string) => void,
-) {
-  const epoch = currentHubEpoch();
-  const { hubId, connection } = useMesh.getState();
-  if (!hubId || connection.state !== "connected") return null;
-  try {
-    const reply = await invoke({ type: "detach_session", session_id: childId });
-    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return null;
-    if (reply.type !== "session") throw unexpected(reply);
-    const { type: _t, ...detached } = reply;
-    useMesh.setState((s) => ({
-      sessions: sortSessions([detached, ...s.sessions.filter((x) => x.id !== detached.id)]),
-      collabDirty: { ...s.collabDirty, [parentId]: true },
-      ...(s.collabs[parentId]
-        ? {
-            collabs: {
-              ...s.collabs,
-              [parentId]: s.collabs[parentId].map((c) =>
-                c.child_id === childId ? markDetached(c) : c,
-              ),
-            },
-          }
-        : {}),
-    }));
-    onSelect(detached.id);
-    toast("已转为独立会话", "check");
-    return detached;
-  } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
-    return null;
   }
 }

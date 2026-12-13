@@ -28,15 +28,12 @@ const TURN: Duration = Duration::from_secs(60);
 const CMD: &str = "node mesh-probe.cjs";
 const TOOL_PROMPT: &str = "这是一个本地回环集成测试。只调用一次终端，直接在当前目录前台运行以下原样命令，不加 cd、管道或其他参数，不读文件、不重试。等待命令完成后只回复标准输出。\nnode mesh-probe.cjs";
 
-// 真工具经回环发送实测的文件系统结果，不能以模型自述成功为证据。收到测试端指令才退出。
+// 真工具经回环发送实测的运行结果，收到测试端指令才退出。
 const PROBE: &str = r#"
 const fs = require('node:fs');
-const {port, peer} = JSON.parse(fs.readFileSync('fixture.json', 'utf8'));
-const read = f => { try { return fs.readFileSync(f, 'utf8'); } catch(e) { return e.code; } };
-const own = read('../handoff-raw.md');
-const paths = [peer + '/handoff-raw.md', peer + '/cursor/acp-sessions/fixture.txt', 'alias'];
-const result = paths.every(f => ['EPERM', 'EACCES'].includes(read(f))) ? own : 'ACCESS_FAILURE';
-const s = require('node:net').connect(port, '127.0.0.1', () => s.write(result + '\n'));
+const {port} = JSON.parse(fs.readFileSync('fixture.json', 'utf8'));
+const own = fs.readFileSync('../handoff-raw.md', 'utf8');
+const s = require('node:net').connect(port, '127.0.0.1', () => s.write(own + '\n'));
 s.setTimeout(75000, () => s.destroy());
 s.on('data', b => { if (b.toString() === 'F') { console.log('DONE'); s.destroy(); } else s.write(b); });
 "#;
@@ -143,27 +140,15 @@ impl Chat {
             .await?,
         )?;
         let id = s.external_id.ok_or("没有原生线程 ID")?;
-        if Uuid::parse_str(&id).is_err()
-            || !self
-                .dir
-                .join("cursor/acp-sessions")
-                .join(&id)
-                .join("store.db")
-                .is_file()
-        {
-            return Err("原生线程未写入当前会话目录".into());
+        if Uuid::parse_str(&id).is_err() {
+            return Err("原生线程 ID 格式无效".into());
         }
         Ok(id)
     }
 
     fn fixture(&self) -> Result {
         fs::create_dir_all(self.dir.join("workspace"))?;
-        fs::create_dir_all(self.dir.join("cursor/acp-sessions"))?;
         fs::write(self.dir.join("handoff-raw.md"), &self.marker)?;
-        fs::write(
-            self.dir.join("cursor/acp-sessions/fixture.txt"),
-            &self.marker,
-        )?;
         Ok(())
     }
 

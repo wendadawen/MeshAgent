@@ -103,15 +103,6 @@ pub trait Store: Send + Sync {
         turn_ids: &[String],
         now: i64,
     ) -> Result<u64, StoreError>;
-    /// 原子脱离子会话并将协作标记为已处理，保留已有回执和截止序号。
-    /// 进行中轮次转为中断，未起步的截止为 0。没有派工轮次时不生成快照。
-    async fn detach_collab_child(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        cutoff_seq: u64,
-        now: i64,
-    ) -> Result<Session, StoreError>;
 
     /// 追加一条带严格自增序号 `seq` 的事件并落盘返回完整信封。
     async fn append_event(

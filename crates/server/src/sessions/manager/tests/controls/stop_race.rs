@@ -209,27 +209,26 @@ async fn stop_all_idle_with_unhandled_result_and_parent_interrupt_failure() -> T
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
     let child = spawn_child(&m, &parent.id, "空闲子项", cwd.clone()).await?;
-    let detached = spawn_child(&m, &parent.id, "脱离忙碌子项", cwd).await?;
-    m.detach_session(&detached).await?;
+    let other = m.create_session(mock_params(cwd, None, None)).await?;
 
-    // 制造一条已完成未处理的协作结果，并让脱离会话保持忙碌。
+    // 制造一条已完成未处理的协作结果，并让无关独立会话保持忙碌。
     m.dispatch_collab_turn(&parent.id, &child, Uuid::new_v4(), "done-before-stop")
         .await?;
     wait_done(&mut rx, &child, false).await?;
-    m.send_message(&detached, "ask", Vec::new(), false).await?;
-    wait_ev(&mut rx, &detached, |e| {
+    m.send_message(&other.id, "ask", Vec::new(), false).await?;
+    wait_ev(&mut rx, &other.id, |e| {
         matches!(e, Event::QuestionRequested { .. })
     })
     .await?;
 
-    // 父与直属子均空闲时：返回 Idle、不触碰暂停标记、不误停脱离会话。
+    // 父与直属子均空闲时：返回 Idle、不触碰暂停标记、不误停独立会话。
     assert!(matches!(
         m.interrupt_session_all(&parent.id).await,
         Err(SessionError::Idle)
     ));
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
     assert_eq!(
-        m.get_session(&detached).await?.status,
+        m.get_session(&other.id).await?.status,
         SessionStatus::WaitingApproval
     );
 

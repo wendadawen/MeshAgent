@@ -1,14 +1,13 @@
-//! 会话控制原语：普通停止、停止全部、协作自动继续暂停/恢复与子会话脱离独立继续。
+//! 会话控制原语：普通停止、停止全部与协作自动继续暂停/恢复。
 
 use std::sync::Arc;
 
-use mesh_protocol::{CollabTurnStatus, Event, Session};
+use mesh_protocol::Session;
 
 use crate::sessions::SessionError;
-use crate::sessions::engine::{self, Engine, now_ms};
+use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
-use crate::storage::StoreError;
 
 /// `interrupt_session_all` 第一阶段（父锁内确认并确立暂停）的阶段结果。
 pub(super) struct PreparedInterruptAll {
@@ -206,81 +205,6 @@ impl SessionManager {
         }
     }
 
-    /// 将未归档子会话脱离原父会话成为独立普通会话：
-    /// 保留原历史、`cwd` 与 `external_id`，不重跑不中断；原子截断旧父可读范围、清空 `parent_id`
-    /// 与本轮派发标记，并将遗留的 `awaiting_parent` 提问直接升级给人处理。
-    pub async fn detach_session(&self, session_id: &str) -> Result<Session, SessionError> {
-        let existing = self.lives.lock().await.get(session_id).cloned();
-        let live = match existing {
-            Some(live) => live,
-            None => {
-                let stored = self.load_session(session_id).await?;
-                if stored.archived {
-                    return Err(SessionError::Archived);
-                }
-                if stored.parent_id.is_none() {
-                    return Err(SessionError::InvalidInput(
-                        "仅未归档子会话可单独继续".into(),
-                    ));
-                }
-                self.live_for(session_id).await?
-            }
-        };
-        live.touch().await;
-        let _action = live.action.lock().await;
-
-        let parent_id = {
-            let state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            state
-                .session
-                .parent_id
-                .clone()
-                .ok_or_else(|| SessionError::InvalidInput("仅未归档子会话可单独继续".into()))?
-        };
-
-        let cutoff_seq = self.detach_cutoff_seq(&parent_id, session_id).await?;
-        let now = now_ms();
-        let detached = self
-            .engine
-            .store
-            .detach_collab_child(&parent_id, session_id, cutoff_seq, now)
-            .await
-            .map_err(map_detach_store_err)?;
-
-        let (updated, escalated) = {
-            let mut state = live.inner.lock().await;
-            state.session.parent_id = None;
-            state.session.updated_at = detached.updated_at;
-            state.dispatched = false;
-            state.mcp_dirty = true;
-            let mut escalated = Vec::new();
-            for item in &mut state.pending_questions {
-                if item.awaiting_parent {
-                    item.awaiting_parent = false;
-                    escalated.push(item.id.clone());
-                }
-            }
-            (state.session.clone(), escalated)
-        };
-
-        engine::publish_session(&self.engine, &updated).await?;
-        for request_id in escalated {
-            engine::publish(
-                &self.engine,
-                Some(session_id),
-                Event::RequestEscalated {
-                    request_id,
-                    is_question: true,
-                },
-            )
-            .await?;
-        }
-        Ok(updated)
-    }
-
     /// 用户主动发消息或提升排队消息后，解除顶层会话的协作自动继续暂停标记（调用方持有 `live.action`）。
     pub(super) async fn clear_auto_continue_paused(
         &self,
@@ -312,33 +236,6 @@ impl SessionManager {
             }
         }
         busy_children
-    }
-
-    async fn detach_cutoff_seq(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-    ) -> Result<u64, SessionError> {
-        let last_child_seq = self
-            .engine
-            .store
-            .list_session_events_before(child_id, None, 1)
-            .await
-            .map_err(engine::map_store)?
-            .last()
-            .map_or(0, |env| env.seq);
-        let max_open_start = self
-            .engine
-            .store
-            .list_collab_turns(parent_id, Some(child_id), false)
-            .await
-            .map_err(engine::map_store)?
-            .into_iter()
-            .filter(|turn| turn.status == CollabTurnStatus::Running || turn.end_seq.is_none())
-            .filter_map(|turn| turn.start_seq)
-            .max()
-            .unwrap_or(0);
-        Ok(last_child_seq.max(max_open_start))
     }
 }
 
@@ -405,14 +302,4 @@ async fn interrupt_live_locked(
         return Err(provider_err(err));
     }
     Ok(())
-}
-
-fn map_detach_store_err(err: StoreError) -> SessionError {
-    match err {
-        StoreError::NotFound(message) => SessionError::NotFound(message),
-        StoreError::Conflict(message) | StoreError::Codec(message) => {
-            SessionError::InvalidInput(message)
-        }
-        other => SessionError::Storage(other.to_string()),
-    }
 }

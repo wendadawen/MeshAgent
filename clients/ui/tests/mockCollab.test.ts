@@ -121,51 +121,18 @@ describe("mockCollab 显式协作模拟场景", () => {
     for (const [cmd, code] of errs) await fail(cmd, code);
   });
 
-  it("单独继续冻结快照与截止点，停止全部与归档恢复遵守边界", async () => {
-    const { call, fail, detail, turnEvs, list, events } = await boot("collaboration");
-    const det = await call({ type: "detach_session", session_id: "s-collab-4" });
-    expect(det.type === "session" && !det.parent_id && det.status === "running").toBe(true);
-    const upd = events.find(
-      (e) =>
-        e.session_id === COLLAB_PARENT_ID &&
-        e.event.type === "collab_turn_updated" &&
-        e.event.turn.turn_id === "ct-4-2",
-    );
-    const cutoff = upd?.event.type === "collab_turn_updated" ? upd.event.turn.end_seq : null;
-    expect(cutoff).not.toBeNull();
-
-    await fail({ type: "detach_session", session_id: "s-collab-4" }, "invalid_input");
-    await fail({ type: "detach_session", session_id: COLLAB_PARENT_ID }, "invalid_input");
-    await fail({ type: "interrupt_session_all", session_id: COLLAB_PARENT_ID }, "session_idle");
-
-    await call({ type: "interrupt_session", session_id: "s-collab-4" });
-    await call({ type: "rename_session", session_id: "s-collab-4", title: "独立新标题" });
-    await call({
-      type: "send_message",
-      session_id: "s-collab-4",
-      text: "脱离后私密消息",
-      images: [],
-      steer: false,
-    });
-
-    const oldEvs = (await turnEvs("s-collab-4", "ct-4-2")).events;
-    expect(oldEvs.every((e) => e.seq <= (cutoff ?? 0))).toBe(true);
-    expect(JSON.stringify(oldEvs)).not.toContain("脱离后私密消息");
-    expect(
-      (await detail(COLLAB_PARENT_ID)).collab?.find((c) => c.child_id === "s-collab-4"),
-    ).toMatchObject({ detached: true, title: "归档压测", status: "idle" });
-
+  it("归档恢复遵守边界：禁止单独归档子项，主归档与恢复级联同步", async () => {
+    const { call, fail, list } = await boot("collaboration");
     await fail(
       { type: "archive_session", session_id: "s-collab-1", archived: true },
       "invalid_input",
     );
     await call({ type: "archive_session", session_id: COLLAB_PARENT_ID, archived: true });
-    await fail({ type: "detach_session", session_id: "s-collab-1" }, "session_archived");
     const s1 = await list();
     expect([
       s1.find((s) => s.id === "s-collab-1")?.archived,
       s1.find((s) => s.id === "s-collab-4")?.archived,
-    ]).toEqual([true, false]);
+    ]).toEqual([true, true]);
     await call({ type: "archive_session", session_id: COLLAB_PARENT_ID, archived: false });
     expect((await list()).find((s) => s.id === "s-collab-1")?.archived).toBe(false);
   });

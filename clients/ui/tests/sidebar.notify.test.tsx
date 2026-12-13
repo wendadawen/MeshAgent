@@ -353,19 +353,16 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       ],
     });
 
-    // 1. Gemini 模型会话必须展示 Gemini 池的 84%，不能被 Claude 池的 0% 拖成 0%
+    // 1. Gemini 模型会话通过顶栏单一上下文入口展示 Gemini 池 84%，不拿 Claude 池 0% 误报，点开可见全厂商官方额度
     const view = render(
       <TopBar session={geminiSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
-    const quotaBtn = Array.from(view.container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Gemini84%"),
-    );
-    expect(quotaBtn).toBeDefined();
-    // 进度条按「剩余电量」同向渲染：84% 对应 width=84
-    const barRects = quotaBtn?.querySelectorAll("rect");
-    expect(barRects?.[1]?.getAttribute("width")).toBe("84");
-    if (quotaBtn) fireEvent.click(quotaBtn);
-    expect(document.body.textContent).toContain("实时额度");
+    const ctxBtn = view.container.querySelector('button[aria-label^="会话与额度"]');
+    expect(ctxBtn).not.toBeNull();
+    expect(ctxBtn?.getAttribute("title")).toContain("Gemini 剩余 84%");
+    expect(view.container.textContent).not.toContain("Gemini84%");
+    if (ctxBtn) fireEvent.click(ctxBtn);
+    expect(document.body.textContent).toContain("官方额度");
     expect(document.body.textContent).toContain("剩余 36%");
 
     const fullBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
@@ -377,19 +374,16 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(useMesh.getState().settingsPage).toBe("usage");
     view.unmount();
 
-    // 2. Claude 模型会话池子归零但 Gemini/其他厂商有余量时，提示「当前 0%」而非裸 0%
+    // 2. Claude 模型会话池子归零但 Gemini/其他厂商有余量时，单一入口提示已用尽且其他可用
     const view2 = render(
       <TopBar session={claudeSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
-    const zeroBtn = Array.from(view2.container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("当前0%"),
-    );
-    expect(zeroBtn).toBeDefined();
-    expect(zeroBtn?.getAttribute("title")).toContain("其他模型或厂商仍有可用额度");
-    expect(zeroBtn?.querySelectorAll("rect")?.[1]?.getAttribute("width")).toBe("0");
+    const zeroBtn = view2.container.querySelector('button[aria-label^="会话与额度"]');
+    expect(zeroBtn).not.toBeNull();
+    expect(zeroBtn?.getAttribute("title")).toContain("已用尽 · 其他可用");
     view2.unmount();
 
-    // 3. Cursor 套餐归零但按量上限有 75% 时，展示按量 75%
+    // 3. Cursor 套餐归零但按量上限有 75% 时，匹配按量 75%
     const cursorSession = makeSession({
       id: "s-cur",
       title: "Cursor",
@@ -399,7 +393,8 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     const view3 = render(
       <TopBar session={cursorSession} narrow={false} collapsed={false} onExpand={() => {}} />,
     );
-    expect(view3.container.textContent).toContain("按量75%");
+    const curBtn = view3.container.querySelector('button[aria-label^="会话与额度"]');
+    expect(curBtn?.getAttribute("title")).toContain("按量 剩余 75%");
     view3.unmount();
   });
 

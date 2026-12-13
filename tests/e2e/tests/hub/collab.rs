@@ -1,5 +1,5 @@
 //! 对话内协作协议与网关端到端测试：顶层最新页协作状态、按轮只读受限事件快照、
-//! 单独继续防泄露、停止全部范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
+//! 停止全部范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, wait_for_event};
 use mesh_connector::{ConnectorError, HubConnector, HubEvent, HubPool};
@@ -71,21 +71,6 @@ fn turn_events_cmd(
         turn_id: t.into(),
         after_seq,
         limit,
-    }
-}
-
-async fn detach_ok(pool: &HubPool, hub: &str, sid: &str) -> Result<Session, String> {
-    match rpc(
-        pool,
-        hub,
-        Command::DetachSession {
-            session_id: sid.into(),
-        },
-    )
-    .await?
-    {
-        Reply::Session(s) => Ok(*s),
-        _ => Err("DetachSession 未返回 Session".into()),
     }
 }
 
@@ -224,7 +209,7 @@ fn find_collab<'a>(items: &'a [CollabChild], child_id: &str) -> Result<&'a Colla
 }
 
 #[tokio::test]
-async fn collab_detail_turn_events_detach_isolation_and_stop_all() -> Result<(), String> {
+async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String> {
     let data = TempDir::create()?;
     let (parent_id, other_parent, child_detach, child_stay, turn_detach_id, end_seq) = {
         let store = SqliteStore::open(data.path())
@@ -277,11 +262,7 @@ async fn collab_detail_turn_events_detach_isolation_and_stop_all() -> Result<(),
     let (_, parent_evs, collab) = get_detail(&pool, hub, &parent_id, None, Some(50)).await?;
     assert_eq!(collab.len(), 2);
     let c_det = find_collab(&collab, &child_detach)?;
-    assert!(
-        !c_det.detached
-            && c_det.turns[0].turn_id == turn_detach_id
-            && c_det.turns[0].handled_at.is_none()
-    );
+    assert!(c_det.turns[0].turn_id == turn_detach_id && c_det.turns[0].handled_at.is_none());
     assert_eq!(
         (c_det.title.as_str(), c_det.model.as_str()),
         ("原分析子", "mock-fast")
@@ -334,85 +315,8 @@ async fn collab_detail_turn_events_detach_isolation_and_stop_all() -> Result<(),
         None
     );
 
-    // 3. 单独继续后，原父不得泄露新标题、新模型、归档状态或私聊正文。
-    assert_eq!(detach_ok(&pool, hub, &child_detach).await?.parent_id, None);
-    expect_code(
-        &pool,
-        hub,
-        Command::DetachSession {
-            session_id: child_detach.clone(),
-        },
-        ErrorCode::InvalidInput,
-    )
-    .await;
-    let _ = rpc(
-        &pool,
-        hub,
-        Command::RenameSession {
-            session_id: child_detach.clone(),
-            title: "私密独立标题".into(),
-        },
-    )
-    .await?;
-    let _ = rpc(
-        &pool,
-        hub,
-        Command::SetSessionModel {
-            session_id: child_detach.clone(),
-            model: "mock-pro".into(),
-            effort: None,
-            fast: None,
-            thinking: None,
-            context_tier: None,
-        },
-    )
-    .await?;
-    send_msg(&pool, hub, &child_detach, "SECRET_PRIVATE_AFTER_DETACH").await?;
-    wait_finished(&mut events, &child_detach, None).await?;
-    let _ = rpc(
-        &pool,
-        hub,
-        Command::ArchiveSession {
-            session_id: child_detach.clone(),
-            archived: true,
-        },
-    )
-    .await?;
-
-    let (_, _, post_collab) = get_detail(&pool, hub, &parent_id, None, Some(10)).await?;
-    let snap = find_collab(&post_collab, &child_detach)?;
-    assert!(snap.detached && !snap.archived);
-    assert_eq!(
-        (snap.title.as_str(), snap.model.as_str()),
-        ("原分析子", "mock-fast")
-    );
-    let (post_evs, has_more) = read_events(
-        &pool,
-        hub,
-        &parent_id,
-        &child_detach,
-        &turn_detach_id,
-        None,
-        Some(200),
-    )
-    .await?;
-    assert!(!has_more && post_evs.iter().all(|e| e.seq <= end_seq));
-    assert!(!post_evs.iter().any(|e| matches!(
-        &e.event,
-        Event::UserMessage { text, .. } | Event::TextDelta { text } if text.contains("SECRET_PRIVATE_AFTER_DETACH")
-    )));
-
-    // 4. 停止全部：父空闲但直属子忙时可打断直属子，且不影响已脱离独立会话。
-    let _ = rpc(
-        &pool,
-        hub,
-        Command::ArchiveSession {
-            session_id: child_detach.clone(),
-            archived: false,
-        },
-    )
-    .await?;
-    for sid in [&child_detach, &child_stay] {
+    // 3. 停止全部：父空闲但直属子忙时可打断直属子，且不影响无关独立会话。
+    for sid in [&other_parent, &child_stay] {
         send_msg(&pool, hub, sid, "[slow] 持续任务").await?;
         wait_delta(&mut events, sid).await?;
     }
@@ -428,11 +332,11 @@ async fn collab_detail_turn_events_detach_isolation_and_stop_all() -> Result<(),
         Reply::Ok
     );
     wait_finished(&mut events, &child_stay, Some(true)).await?;
-    let (det_live, _, _) = get_detail(&pool, hub, &child_detach, None, Some(5)).await?;
+    let (other_live, _, _) = get_detail(&pool, hub, &other_parent, None, Some(5)).await?;
     assert_eq!(
-        det_live.status,
+        other_live.status,
         SessionStatus::Running,
-        "旧父停止全部不得误停已脱离会话"
+        "停止全部不得误停无关独立会话"
     );
     expect_code(
         &pool,
@@ -448,7 +352,7 @@ async fn collab_detail_turn_events_detach_isolation_and_stop_all() -> Result<(),
         &pool,
         hub,
         Command::InterruptSession {
-            session_id: child_detach,
+            session_id: other_parent,
         },
     )
     .await?;
@@ -487,15 +391,12 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     )
     .await?;
 
-    // 1. 未配对连接一律拒绝协作读取、脱离与停止全部指令。
+    // 1. 未配对连接一律拒绝协作读取与停止全部指令。
     pairing::assert_unpaired_unauthorized(
         running.ws_url(),
         running.pub_key(),
         [
             turn_events_cmd(&ask_p, &ask_of_ask, &turn_id, None, Some(50)),
-            Command::DetachSession {
-                session_id: ask_of_auto.clone(),
-            },
             Command::InterruptSessionAll {
                 session_id: auto_p.clone(),
             },
@@ -503,7 +404,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     )
     .await?;
 
-    // 2. 第二台真实配对端平等拥有协作读/脱离/停止全部能力，同时仍严格遵守父子会话归属。
+    // 2. 第二台真实配对端平等拥有协作读/停止全部能力，同时仍严格遵守父子会话归属。
     let (peer_info, peer_token, peer_pool, mut peer_events) = pairing::pair_link(
         &first_pool,
         first_hub,
@@ -531,21 +432,12 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         ErrorCode::NotFound,
     )
     .await;
-    for child in [&ask_of_auto, &auto_of_ask] {
-        assert_eq!(
-            detach_ok(&peer_pool, peer_hub, child).await?.parent_id,
-            None
-        );
-    }
-    assert_eq!(
-        detach_ok(&first_pool, first_hub, &ask_of_ask)
-            .await?
-            .parent_id,
-        None
-    );
 
+    send_msg(&peer_pool, peer_hub, &ask_of_auto, "[slow] 协作子运行中").await?;
+    wait_delta(&mut first_events, &ask_of_auto).await?;
     send_msg(&peer_pool, peer_hub, &auto_p, "[slow] 自动父运行中").await?;
     wait_delta(&mut first_events, &auto_p).await?;
+    let mut child_events = first_pool.subscribe();
     assert_eq!(
         rpc(
             &peer_pool,
@@ -558,6 +450,8 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         Reply::Ok
     );
     wait_finished(&mut first_events, &auto_p, Some(true)).await?;
+    wait_finished(&mut child_events, &ask_of_auto, Some(true)).await?;
+    let _ = auto_of_ask;
 
     // 3. 不能自撤；被另一端撤销后在线退出且旧凭证无法重连操作协作。
     pairing::revoke_and_verify_kicked(

@@ -365,22 +365,12 @@ async fn catchup_restores_snapshot_keeps_legacy_and_blocks_post_detach_leak() ->
         .collect();
     assert_eq!(folded, snapshot);
 
-    // 3. 脱离走现有 SessionUpdated，不重复推 CollabTurnUpdated，脱离后新内容零泄露。
-    let seq_before_detach = ctx.seq().await?;
-    assert_eq!(ctx.h.manager.detach_session(&c2).await?.parent_id, None);
-    ctx.h.manager.interrupt_session(&c2).await?;
+    // 3. 终止运行中的子会话并验证旧版已归档记录可从快照只读还原，读取不写新事件。
+    ctx.h
+        .manager
+        .interrupt_owned_child(&ctx.parent, &c2)
+        .await?;
     wait_turn_finished(&mut ctx.rx, &c2, Some(&t_hold.to_string())).await?;
-    ctx.send_direct(&c2, "POST_DETACH_SECRET").await?;
-
-    let post_detach = ctx.events_since(seq_before_detach).await?;
-    assert!(post_detach.iter().any(|e| {
-        matches!(&e.event, Event::SessionUpdated { session } if session.id == c2 && session.parent_id.is_none())
-    }));
-    assert!(ctx.collab_events(&post_detach).is_empty());
-    let snap_after = ctx.read_turn(&c2, None).await?;
-    assert!(snap_after.detached && !snap_after.text.contains("POST_DETACH_SECRET"));
-
-    // 4. 旧版已归档记录可从快照只读还原，读取不写新事件。
     let legacy_id = ctx.add_child("旧归档子").await?;
     let mut legacy = ctx.h.manager.get_session(&legacy_id).await?;
     legacy.archived = true;
@@ -390,7 +380,7 @@ async fn catchup_restores_snapshot_keeps_legacy_and_blocks_post_detach_leak() ->
         ctx.children()
             .await?
             .iter()
-            .any(|c| c.child_id == legacy_id && c.archived && !c.detached)
+            .any(|c| c.child_id == legacy_id && c.archived)
     );
     assert!(ctx.events_since(seq_before_read).await?.is_empty());
     Ok(())
@@ -493,30 +483,7 @@ async fn startless_turns_have_no_replay_and_detach_never_fabricates_history() ->
     )
     .await?;
 
-    // 3. 仅直聊过的子会话脱离时不生成协作轮次，直聊仍归该会话。
-    let c_det = ctx.add_child("仅直聊子").await?;
-    ctx.send_direct(&c_det, "BEFORE_DETACH").await?;
-    ctx.h.manager.detach_session(&c_det).await?;
-    ctx.send_direct(&c_det, "AFTER_DETACH").await?;
-    assert!(matches!(
-        ctx.read_turn(&c_det, None).await,
-        Err(SessionError::NotFound(_))
-    ));
-    assert!(
-        ctx.children()
-            .await?
-            .iter()
-            .all(|child| child.child_id != c_det)
-    );
-    let own = ctx
-        .h
-        .manager
-        .get_session_detail(&c_det, None, Some(100))
-        .await?;
-    let transcript = render_full_transcript(&own.events);
-    assert!(transcript.contains("BEFORE_DETACH") && transcript.contains("AFTER_DETACH"));
-
-    // 4. 空起点空终点与 0 截止轮次：Agent 拒读，真人回看为空，绝不泄漏后来追加内容。
+    // 3. 空起点空终点与 0 截止轮次：Agent 拒读，真人回看为空，绝不泄漏后来追加内容。
     let c_empty = ctx.add_child("空轮次子").await?;
     for (tid, round, end) in [
         ("legacy-empty-none", 1, None),
@@ -532,7 +499,7 @@ async fn startless_turns_have_no_replay_and_detach_never_fabricates_history() ->
         assert!(ctx.turn_events(&c_empty, tid, None).await?.is_empty());
     }
 
-    // 5. 未启动的真实派工状态（Running + start_seq=None + end_seq=None）：保留状态且不泄漏先前直聊。
+    // 4. 未启动的真实派工状态（Running + start_seq=None + end_seq=None）：保留状态且不泄漏先前直聊。
     let c_wait = ctx.add_child("未启动子").await?;
     ctx.send_direct(&c_wait, "PRE_DISPATCH_DIRECT").await?;
     ctx.seed_startless(&c_wait, "unstarted-real-turn", 1, Running, None, None)
@@ -540,7 +507,6 @@ async fn startless_turns_have_no_replay_and_detach_never_fabricates_history() ->
     let waiting = ctx.read_turn(&c_wait, Some("unstarted-real-turn")).await?;
     assert_eq!(waiting.turn.status, Running);
     assert!(waiting.text.is_empty() && !waiting.truncated && waiting.error.is_none());
-    assert!(!waiting.detached);
     assert!(
         ctx.turn_events(&c_wait, "unstarted-real-turn", None)
             .await?

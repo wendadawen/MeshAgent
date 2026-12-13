@@ -1,19 +1,17 @@
-//! 协作轮次核心行为回归：4 项 8 轮主动处理 0 次唤醒、未处理合并 1 次、用户直聊边界、脱离截点隔离与大批量提示词防截断。
+//! 协作轮次核心行为回归：4 项 8 轮主动处理 0 次唤醒、未处理合并 1 次、用户直聊边界与大批量提示词防截断。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, PermissionMode, ProviderKind, TurnKind};
-use mesh_providers::{MockDriver, ProviderRegistry};
 use serde_json::{Value, json};
 
 use super::{
     count_parent_system_turns, create_parent, make_harness, set_delegated_models, spawn_mock_child,
     wait_session_ev,
 };
-use crate::sessions::{PendingCollabTurn, SessionManager};
-use crate::storage::Store;
+use crate::sessions::PendingCollabTurn;
 use crate::team::TeamCoordinator;
 use crate::team::events::format_collab_continue_batch;
 
@@ -269,7 +267,7 @@ async fn four_children_eight_rounds_unhandled_merges_into_single_continue() -> R
 }
 
 #[tokio::test]
-async fn direct_user_chat_and_detach_cutoff_isolation() -> Result<(), String> {
+async fn direct_user_chat_isolation() -> Result<(), String> {
     let (store, sessions, coord, work_dir, base) = make_harness(Duration::from_secs(5)).await?;
     set_delegated_models(
         &store,
@@ -279,24 +277,18 @@ async fn direct_user_chat_and_detach_cutoff_isolation() -> Result<(), String> {
     )
     .await?;
     let mut rx = sessions.subscribe();
-    let parent = create_parent(
-        &sessions,
-        &work_dir,
-        "直聊与脱离隔离父会话",
-        PermissionMode::Auto,
-    )
-    .await?;
+    let parent =
+        create_parent(&sessions, &work_dir, "直聊隔离父会话", PermissionMode::Auto).await?;
 
     // 1. 派发第 1 轮并读取标记已处理。
     let (child_id, turn1) =
-        spawn_mock_child(&coord, &parent.id, "子隔离", "before-detach-r1").await?;
-    let r1_fin = wait_session_ev(
+        spawn_mock_child(&coord, &parent.id, "子隔离", "collab-round-1").await?;
+    wait_session_ev(
         &mut rx,
         &child_id,
         |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &turn1),
     )
     .await?;
-    let cutoff = r1_fin.seq;
     // 等自动续跑或主动读完，记录当前父系统续跑数。
     let _ = coord
         .call_tool(
@@ -373,79 +365,8 @@ async fn direct_user_chat_and_detach_cutoff_isolation() -> Result<(), String> {
     })
     .await?;
 
-    // 3. 脱离截点隔离：在截点脱离并模拟重载后，子会话继续产生新对话，旧父只读不得越界且不可派发/停止。
-    store
-        .detach_collab_child(&parent.id, &child_id, cutoff, 9_999)
-        .await
-        .map_err(|e| e.to_string())?;
     coord.shutdown();
     sessions.shutdown_all().await;
-
-    let mut providers2 = ProviderRegistry::new();
-    providers2.register(Arc::new(MockDriver::new()));
-    let sessions2 = Arc::new(SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
-        Arc::new(providers2),
-        base.join("data"),
-    ));
-    let coord2 = TeamCoordinator::start_with_escalation_timeout(
-        Arc::clone(&sessions2),
-        base.join("data"),
-        Duration::from_secs(5),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let mut rx2 = sessions2.subscribe();
-
-    sessions2
-        .send_message(&child_id, "SECRET_AFTER_DETACH", Vec::new(), false)
-        .await
-        .map_err(|e| e.to_string())?;
-    wait_session_ev(&mut rx2, &child_id, |ev| {
-        matches!(ev, Event::TurnFinished { ok: true, .. })
-    })
-    .await?;
-
-    let detached_read: Value = serde_json::from_str(
-        &coord2
-            .call_tool(
-                &parent.id,
-                "mesh_team_read_child",
-                &json!({ "child_id": child_id, "turn_id": turn1 }),
-            )
-            .await?,
-    )
-    .map_err(|e| e.to_string())?;
-    assert_eq!(detached_read["detached"], true);
-    let body = detached_read["text"].as_str().unwrap_or("");
-    assert!(body.contains("before-detach-r1"));
-    assert!(
-        !body.contains("SECRET_AFTER_DETACH"),
-        "旧父查看绝不得越过脱离截点读取新内容"
-    );
-    assert!(
-        coord2
-            .call_tool(
-                &parent.id,
-                "mesh_team_send_to_child",
-                &json!({ "child_id": child_id, "message": "after-detach-denied" }),
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        coord2
-            .call_tool(
-                &parent.id,
-                "mesh_team_stop_child",
-                &json!({ "child_id": child_id }),
-            )
-            .await
-            .is_err()
-    );
-
-    coord2.shutdown();
-    sessions2.shutdown_all().await;
     let _ = std::fs::remove_dir_all(base);
     Ok(())
 }

@@ -10,7 +10,7 @@ const command = process.env.MESH_LIVE_PROBE;
 const wanted = {model: 'grok-4.7', reasoning_effort: 'low', fast: 'false'};
 const seen = new Set();
 const record = (message) => appendFileSync("../live-acp.log", `${message}\n`);
-if (process.argv[2] !== "acp" || !process.env.CURSOR_CONFIG_DIR) process.exit(1);
+if (process.argv[2] !== "acp") process.exit(1);
 const cli = spawn(process.env.MESH_REAL_CURSOR_BIN || "agent", ["acp"], { stdio: ["pipe", "pipe", "ignore"] });
 cli.on("close", () => process.stdin.destroy());
 const hub = createInterface({ input: process.stdin });

@@ -1,4 +1,4 @@
-//! 会话控制行为验证：普通停止与暂停、停止全部并发暂停边界、子会话脱离独立继续、归档/恢复级联与脱离竞态。
+//! 会话控制行为验证：普通停止与暂停、停止全部并发暂停边界与归档/恢复级联。
 
 mod archive_order;
 mod boundary;
@@ -6,7 +6,7 @@ mod stop_race;
 
 use std::path::PathBuf;
 
-use mesh_protocol::{CollabTurn, CollabTurnStatus, DecisionActor, TurnKind};
+use mesh_protocol::{CollabTurn, CollabTurnStatus, TurnKind};
 use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
@@ -271,11 +271,9 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
     let child = spawn_child(m, &parent.id, "子1", cwd.clone()).await?;
-    let detached = spawn_child(m, &parent.id, "独立子", cwd.clone()).await?;
-    m.detach_session(&detached).await?;
     let other = m.create_session(mock_params(cwd, None, None)).await?;
 
-    for sid in [&parent.id, &child, &detached, &other.id] {
+    for sid in [&parent.id, &child, &other.id] {
         start_blocked(m, &mut rx, sid).await?;
     }
     let (queued, held_id) = m
@@ -303,7 +301,7 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
     wait_done(&mut rx, &parent.id, false).await?;
 
     assert!(h.store.is_auto_continue_paused(&parent.id).await?);
-    for sid in [&child, &detached, &other.id] {
+    for sid in [&child, &other.id] {
         assert_eq!(
             m.get_session(sid).await?.status,
             SessionStatus::WaitingApproval
@@ -347,8 +345,6 @@ async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_r
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
     let child = spawn_child(&m, &parent.id, "子1", cwd.clone()).await?;
-    let detached = spawn_child(&m, &parent.id, "脱离", cwd.clone()).await?;
-    m.detach_session(&detached).await?;
     let independent = m.create_session(mock_params(cwd, None, None)).await?;
 
     // 无忙任务时返回 Idle 且正确回滚暂停；原已暂停时保持暂停不回滚。
@@ -365,8 +361,8 @@ async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_r
     assert!(store.is_auto_continue_paused(&parent.id).await?);
     store.set_auto_continue_paused(&parent.id, false).await?;
 
-    // 父空闲但子忙：父锁内即确立暂停，且并发用户恢复不会被收尾覆盖；脱离与独立会话不受影响。
-    for sid in [&child, &detached, &independent.id] {
+    // 父空闲但子忙：父锁内即确立暂停，且并发用户恢复不会被收尾覆盖；独立会话不受影响。
+    for sid in [&child, &independent.id] {
         m.send_message(sid, "ask", Vec::new(), false).await?;
         wait_ev(&mut rx, sid, |e| {
             matches!(e, Event::QuestionRequested { .. })
@@ -390,107 +386,10 @@ async fn interrupt_session_all_pauses_before_children_and_preserves_concurrent_r
     wait_done(&mut rx, &child, true).await?;
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
     assert_eq!(m.get_session(&child).await?.status, SessionStatus::Idle);
-    for sid in [&detached, &independent.id] {
-        assert_eq!(
-            m.get_session(sid).await?.status,
-            SessionStatus::WaitingApproval
-        );
-    }
-
-    m.shutdown_all().await;
-    let _ = tokio::fs::remove_dir_all(&root).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn detach_session_preserves_history_truncates_parent_scope_and_escalates() -> TestResult {
-    let (m, store, root, work_dir) = question_manager(None).await?;
-    let mut rx = m.subscribe();
-    let cwd = Some(work_dir.to_string_lossy().into_owned());
-
-    let parent = m
-        .create_session(mock_params(cwd.clone(), None, None))
-        .await?;
-    let child = spawn_child(&m, &parent.id, "分析", cwd.clone()).await?;
-    dispatch_collab_round(
-        &m,
-        &store,
-        &mut rx,
-        (&parent.id, &child),
-        1,
-        "round-1",
-        true,
-    )
-    .await?;
-    dispatch_collab_round(&m, &store, &mut rx, (&parent.id, &child), 2, "ask", false).await?;
-    let q_env = wait_ev(
-        &mut rx,
-        &child,
-        |e| matches!(e, Event::QuestionRequested { request } if request.awaiting_parent),
-    )
-    .await?;
-
-    let detached = m.detach_session(&child).await?;
-    assert_eq!((detached.parent_id, detached.cwd), (None, cwd));
-    assert_eq!(detached.external_id.as_deref(), Some("ext-q"));
-    assert_eq!(detached.status, SessionStatus::WaitingApproval);
-    wait_ev(&mut rx, &child, |e| {
-        matches!(e, Event::RequestEscalated { request_id, is_question: true } if request_id == "q-1")
-    })
-    .await?;
-
     assert_eq!(
-        store.get_session(&child).await?.and_then(|s| s.parent_id),
-        None
+        m.get_session(&independent.id).await?.status,
+        SessionStatus::WaitingApproval
     );
-    assert!(
-        store
-            .list_child_sessions(&parent.id, false)
-            .await?
-            .is_empty()
-    );
-    for err in [
-        m.respond_question_as(&child, "q-1", "父代答", DecisionActor::ParentSession)
-            .await
-            .err(),
-        m.dispatch_child_turn(&parent.id, &child, Uuid::new_v4(), "越权")
-            .await
-            .err(),
-        m.detach_session(&child).await.err(),
-        m.detach_session(&parent.id).await.err(),
-    ] {
-        assert!(matches!(err, Some(SessionError::InvalidInput(_))));
-    }
-
-    m.respond_question_as(&child, "q-1", "按方案A", DecisionActor::Human)
-        .await?;
-    let after_end = wait_done(&mut rx, &child, false).await?;
-    let turns = store
-        .list_collab_turns(&parent.id, Some(&child), false)
-        .await?;
-    assert_eq!(turns.len(), 2);
-    assert!(turns.iter().all(|t| t.handled_at.is_some()));
-    assert_eq!(turns[1].status, CollabTurnStatus::Interrupted);
-    let cutoff = turns[1].end_seq.ok_or("缺少截断序号")?;
-    assert!(cutoff >= q_env.seq && cutoff < after_end.seq);
-
-    let parent_view = store
-        .list_session_events_range(&child, turns[1].start_seq, turns[1].end_seq, 50)
-        .await?;
-    assert!(
-        !parent_view.iter().any(|e| {
-            matches!(&e.event, Event::TextDelta { text } if text.contains("answered:"))
-        })
-    );
-    let full = m.get_session_detail(&child, None, None).await?;
-    assert!(
-        full.events
-            .iter()
-            .any(|e| { matches!(&e.event, Event::TextDelta { text } if text.contains("round-1")) })
-    );
-    assert!(full.events.iter().any(|e| {
-        matches!(&e.event, Event::TextDelta { text } if text.contains("answered:按方案A"))
-    }));
 
     m.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -498,7 +397,7 @@ async fn detach_session_preserves_history_truncates_parent_scope_and_escalates()
 }
 
 #[tokio::test]
-async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -> TestResult {
+async fn archive_and_restore_cascade_attached_children_and_guard_ownership() -> TestResult {
     let h = harness().await?;
     let (m, mut rx) = (&h.manager, h.manager.subscribe());
     let child_dir = h.dir.join("child-work");
@@ -512,17 +411,14 @@ async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -
         .await?;
     let child_cwd = Some(child_dir.to_string_lossy().into_owned());
     let child = spawn_child(m, &parent.id, "直属子", child_cwd).await?;
-    let detached = spawn_child(m, &parent.id, "独立子", cwd).await?;
-    let stale_id = m.get_session(&detached).await?.id;
-    start_blocked(m, &mut rx, &detached).await?;
-    m.detach_session(&detached).await?;
+    let other = m.create_session(mock_params(cwd, None, None)).await?;
+    start_blocked(m, &mut rx, &other.id).await?;
 
-    // 模拟旧归档快照追上正在运行的已脱离会话：锁内按归属核对跳过，不中断不归档不报失败。
-    m.archive_attached_child(&stale_id, &parent.id).await?;
-    let detached_still_live = m.get_session(&detached).await?;
+    // 模拟非直属会话进入级联归档入口：锁内按归属核对跳过，不中断不归档不报失败。
+    m.archive_attached_child(&other.id, &parent.id).await?;
+    let other_still_live = m.get_session(&other.id).await?;
     assert!(
-        !detached_still_live.archived
-            && detached_still_live.status == SessionStatus::WaitingApproval
+        !other_still_live.archived && other_still_live.status == SessionStatus::WaitingApproval
     );
 
     start_blocked(m, &mut rx, &parent.id).await?;
@@ -560,16 +456,12 @@ async fn archive_and_restore_cascade_attached_children_and_guard_detach_race() -
             .await?
             .is_empty()
     );
-    let detached_after = m.get_session(&detached).await?;
-    assert!(!detached_after.archived && detached_after.status == SessionStatus::WaitingApproval);
+    let other_after = m.get_session(&other.id).await?;
+    assert!(!other_after.archived && other_after.status == SessionStatus::WaitingApproval);
 
     assert!(matches!(
         m.archive_session(&child, false).await,
         Err(SessionError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        m.detach_session(&child).await,
-        Err(SessionError::Archived)
     ));
 
     let log_before = h.log.lock().await.len();

@@ -60,18 +60,9 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
     let other_parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    spawn_child(&m, &parent.id, "协作 A", cwd.clone()).await?;
-    spawn_child(&m, &parent.id, "协作 B", cwd).await?;
-    // 同毫秒创建时顺序由 ID 决定。锁住实际级联首项，才能保证第二项在脱离前尚未被处理。
-    let children = h.store.list_child_sessions(&parent.id, false).await?;
-    let [first, second] = children.as_slice() else {
-        return Err("应有两个直属协作会话".into());
-    };
-    let child_keep = first.id.clone();
-    let child_detach = second.id.clone();
+    let child_keep = spawn_child(&m, &parent.id, "协作 A", cwd).await?;
 
     start_blocked(&m, &mut rx, &parent.id).await?;
-    start_blocked(&m, &mut rx, &child_detach).await?;
     dispatch_collab_round(
         &m,
         &h.store,
@@ -85,7 +76,6 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
 
     // 1) 归档先启动、恢复随后到达：在级联停子前挂住 child_keep.action，验证：
     //    - 无全局串行：无关主会话 other_parent 可立即完成归档；
-    //    - 无跨主/子死锁：child_detach 可在中途独立且不被旧父触碰；
     //    - 双端顺序一致：并发恢复排队等待归档完整收尾后再恢复主和直属子，绝不交错。
     let keep_live = m.live_for(&child_keep).await?;
     let keep_gate = keep_live.action.lock().await;
@@ -97,7 +87,6 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
     wait_archived_state(&mut rx, &parent.id, true).await?;
 
     assert!(m.archive_session(&other_parent.id, true).await?.archived);
-    assert!(m.detach_session(&child_detach).await?.parent_id.is_none());
 
     let restore_task = tokio::spawn({
         let (m, pid) = (Arc::clone(&m), parent.id.clone());
@@ -123,12 +112,6 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
             .list_collab_turns(&parent.id, None, true)
             .await?
             .is_empty()
-    );
-    let detached_after = m.get_session(&child_detach).await?;
-    assert!(
-        detached_after.parent_id.is_none()
-            && !detached_after.archived
-            && detached_after.status == SessionStatus::WaitingApproval
     );
 
     // 2) 反向交错：已归档主会话先恢复、中途并发再次归档，最终主和直属子必须统一落回已归档。
@@ -187,9 +170,8 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
         .await?;
     let child_fail = spawn_child(m, &parent.id, "落盘失败子", cwd.clone()).await?;
     let child_ok = spawn_child(m, &parent.id, "其余正常子", cwd.clone()).await?;
-    let detached = spawn_child(m, &parent.id, "已独立子", cwd).await?;
-    start_blocked(m, &mut rx, &detached).await?;
-    m.detach_session(&detached).await?;
+    let other = m.create_session(mock_params(cwd, None, None)).await?;
+    start_blocked(m, &mut rx, &other.id).await?;
 
     start_blocked(m, &mut rx, &parent.id).await?;
     dispatch_collab_round(
@@ -235,8 +217,8 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
             .await?
             .is_some_and(|s| !s.archived)
     );
-    let detached_after = m.get_session(&detached).await?;
-    assert!(!detached_after.archived && detached_after.status == SessionStatus::WaitingApproval);
+    let other_after = m.get_session(&other.id).await?;
+    assert!(!other_after.archived && other_after.status == SessionStatus::WaitingApproval);
     assert!(matches!(
         m.archive_session(&parent.id, true).await,
         Err(SessionError::Storage(_))
@@ -291,8 +273,8 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     );
     assert!(m.driver_of(&child_fail).await.is_none());
     assert!(m.driver_of(&child_ok).await.is_none());
-    let detached_final = m.get_session(&detached).await?;
-    assert!(!detached_final.archived && detached_final.status == SessionStatus::WaitingApproval);
+    let other_final = m.get_session(&other.id).await?;
+    assert!(!other_final.archived && other_final.status == SessionStatus::WaitingApproval);
     assert!(
         h.store
             .list_collab_turns(&parent.id, None, true)

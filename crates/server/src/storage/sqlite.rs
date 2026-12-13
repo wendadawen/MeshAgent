@@ -316,16 +316,6 @@ impl Store for SqliteStore {
         collab::mark_turns_handled(&self.pool, parent_id, turn_ids, now).await
     }
 
-    async fn detach_collab_child(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        cutoff_seq: u64,
-        now: i64,
-    ) -> Result<Session, StoreError> {
-        collab_lifecycle::detach_child(&self.pool, parent_id, child_id, cutoff_seq, now).await
-    }
-
     async fn append_event(
         &self,
         session_id: Option<&str>,

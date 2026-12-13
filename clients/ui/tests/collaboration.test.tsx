@@ -1,4 +1,4 @@
-// 对话内协作行为测试：4项8轮只读回放、归档/脱离快照、单独继续、停止全部、跨Hub/会话隔离、collab_turn_updated单调去重与通知抑制。
+// 对话内协作行为测试：4项8轮只读回放、归档快照、停止全部、跨Hub/会话隔离、collab_turn_updated单调去重与通知抑制。
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -170,14 +170,18 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       );
       expect(screen.getByRole("button", { name: /原生子代理 1/ })).toBeTruthy();
       const collab = screen.getByRole("region", { name: "协作会话" });
-      expect(within(collab).getByText("已完成 2/4")).toBeTruthy();
-      expect(within(collab).getByText("共 8 轮")).toBeTruthy();
+      expect(within(collab).getByText("2/4")).toBeTruthy();
+      expect(within(collab).getByText(/进行中 1/)).toBeTruthy();
+      expect(within(collab).getByText(/出错 1/)).toBeTruthy();
+      expect(within(collab).queryByText(/已完成/)).toBeNull();
+      expect(within(collab).queryByText(/共 8 轮/)).toBeNull();
       expect(container.querySelectorAll("[data-entry-key]")).toHaveLength(2);
       // 折叠态不触发按轮读取
       expect(calls.some((c) => c.type === "get_collab_turn_events")).toBe(false);
 
-      fireEvent.click(within(collab).getByRole("button", { name: /协作会话/ }));
+      fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
       expect(collab.querySelectorAll("[data-collab-child]")).toHaveLength(4);
+      expect(within(collab).queryByRole("button", { name: "单独继续" })).toBeNull();
       fireEvent.click(within(collab).getByRole("button", { name: /手机视口/ }));
       fireEvent.click(within(collab).getByRole("button", { name: /第 2 轮/ }));
 
@@ -212,9 +216,8 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     },
   );
 
-  it("归档与脱离后保留只读快照，不能再单独继续或停止全部", async () => {
+  it("归档后保留只读快照，不提供停止全部与单独继续按钮", async () => {
     await bootCollab(async (bridge) => {
-      await bridge.invoke(MOCK_HUB_ID, { type: "detach_session", session_id: "s-collab-4" });
       await bridge.invoke(MOCK_HUB_ID, {
         type: "archive_session",
         session_id: COLLAB_PARENT_ID,
@@ -225,8 +228,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
     const collab = screen.getByRole("region", { name: "协作会话" });
     expect(within(collab).queryByRole("button", { name: "停止全部" })).toBeNull();
-    fireEvent.click(within(collab).getByRole("button", { name: /协作会话/ }));
-    expect(within(collab).getByText("已独立")).toBeTruthy();
+    fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
     expect(within(collab).getAllByText("已归档").length).toBeGreaterThan(0);
     expect(within(collab).queryByRole("button", { name: "单独继续" })).toBeNull();
 
@@ -234,11 +236,10 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     fireEvent.click(within(collab).getByRole("button", { name: /第 1 轮/ }));
     await waitFor(() => expect(within(collab).getByText("归档压测基线正常。")).toBeTruthy());
     expect(within(collab).getByText("只读快照")).toBeTruthy();
-    expect(collab.textContent).not.toContain("脱离后不再更新");
     expect(collab.textContent).not.toContain("历史协作记录（无分轮明细）");
   });
 
-  it("单独继续转为独立会话并选中，不重发命令；普通停止不连带，停止全部覆盖父空闲子仍忙", async () => {
+  it("普通停止不连带，停止全部覆盖父空闲子仍忙", async () => {
     const { bridge } = await bootCollab();
     const rawInvoke = bridge.invoke.bind(bridge);
     const invokeSpy = vi
@@ -272,19 +273,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
         session_id: COLLAB_PARENT_ID,
       }),
     );
-
-    // 单独继续转为独立会话并选中，不发 send_message
-    const collab = screen.getByRole("region", { name: "协作会话" });
-    fireEvent.click(within(collab).getByRole("button", { name: /协作会话/ }));
-    const child4Row = collab.querySelector('[data-collab-child="s-collab-4"]');
-    if (!(child4Row instanceof HTMLElement)) throw new Error("未找到协作项 s-collab-4");
-    fireEvent.click(within(child4Row).getByRole("button", { name: "单独继续" }));
-    await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-4"));
-    expect(useMesh.getState().sessions.find((s) => s.id === "s-collab-4")?.parent_id).toBeNull();
-    expect(
-      useMesh.getState().collabs[COLLAB_PARENT_ID]?.find((c) => c.child_id === "s-collab-4")
-        ?.detached,
-    ).toBe(true);
     expect(invokeSpy.mock.calls.map(([, c]) => c.type)).not.toContain("send_message");
   });
 
@@ -316,12 +304,12 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     });
 
     render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: /协作会话/ }));
+    fireEvent.click(screen.getByRole("button", { name: /协作/ }));
     fireEvent.click(screen.getByRole("button", { name: /协议核对/ }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
 
     act(() => useMesh.setState({ activeId: "s-cursor" }));
-    fireEvent.click(screen.getByRole("button", { name: /协作会话/ }));
+    fireEvent.click(screen.getByRole("button", { name: /协作/ }));
     fireEvent.click(screen.getByRole("button", { name: /B项/ }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
     await waitFor(() => expect(screen.getByText("会话B真实内容")).toBeTruthy());

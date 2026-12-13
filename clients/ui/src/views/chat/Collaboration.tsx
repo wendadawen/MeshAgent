@@ -1,4 +1,4 @@
-// 主对话协作区：一行折叠汇总完成数/总数，展开按轮只读查看过程，支持单独继续与明确停止全部。
+// 主对话协作区：紧凑极简卡片，单行汇总状态、展开平铺各项与各轮只读过程，支持明确停止全部。
 
 import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
@@ -6,7 +6,7 @@ import { Markdown } from "../../components/Markdown";
 import { ToolCard } from "../../components/ToolCard";
 import { Button, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
-import { detachCollabChild, interruptAll } from "../../state/actions";
+import { interruptAll } from "../../state/actions";
 import {
   canInterruptAll,
   childState,
@@ -19,7 +19,7 @@ import {
   type ChildState,
 } from "../../state/collaboration";
 import { errorLine } from "../../state/errors";
-import { modelLabel, toolDuration, VENDOR_NAME } from "../../state/format";
+import { modelLabel, toolDuration } from "../../state/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { useModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -49,7 +49,6 @@ export function Collaboration({ session }: { session: Session }) {
   const [openChild, setOpenChild] = useState<Record<string, boolean>>({});
   const [openTurn, setOpenTurn] = useState<Record<string, boolean>>({});
   const [busyStop, setBusyStop] = useState(false);
-  const [detaching, setDetaching] = useState<string | null>(null);
 
   useEffect(() => {
     if (connected && dirty && !session.parent_id) void refreshCollabIfDirty(session.id);
@@ -60,35 +59,38 @@ export function Collaboration({ session }: { session: Session }) {
 
   return (
     <section className={styles.panel} aria-label="协作会话">
-      <div className={styles.row}>
+      <div className={styles.head}>
         <button
           type="button"
           className={styles.summary}
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
         >
-          <span className={styles.title}>
-            <Icon name={open ? "chevD" : "chevR"} size={14} />
-            协作会话
+          <span className={styles.chev}>
+            <Icon name={open ? "chevD" : "chevR"} size={13} />
+          </span>
+          <span className={styles.title}>协作</span>
+          <span className={styles.ratio}>
+            {stats.done}/{stats.total}
           </span>
           <span className={styles.counts}>
-            <span>
-              已完成 {stats.done}/{stats.total}
-            </span>
             {stats.running > 0 ? (
-              <span className={styles.active}>进行中 {stats.running}</span>
+              <span className={styles.active}>· 进行中 {stats.running}</span>
             ) : null}
-            {stats.waiting > 0 ? <span className={styles.warn}>待处理 {stats.waiting}</span> : null}
-            {stats.error > 0 ? <span className={styles.error}>出错 {stats.error}</span> : null}
-            {stats.interrupted > 0 ? <span>已中断 {stats.interrupted}</span> : null}
-            {stats.totalRounds > 0 ? <span>共 {stats.totalRounds} 轮</span> : null}
+            {stats.waiting > 0 ? (
+              <span className={styles.warn}>· 待处理 {stats.waiting}</span>
+            ) : null}
+            {stats.error > 0 ? <span className={styles.error}>· 出错 {stats.error}</span> : null}
+            {stats.interrupted > 0 ? (
+              <span className={styles.muted}>· 已中断 {stats.interrupted}</span>
+            ) : null}
           </span>
         </button>
         {canInterruptAll(session, children) ? (
           <Button
             variant="danger"
             size="xs"
-            className={styles.btn}
+            className={styles.stopBtn}
             disabled={!connected || busyStop}
             title="停止全部协作"
             onClick={() => {
@@ -96,14 +98,14 @@ export function Collaboration({ session }: { session: Session }) {
               void interruptAll(session.id).finally(() => setBusyStop(false));
             }}
           >
-            <Icon name="stop" size={12} />
+            <Icon name="stop" size={11} />
             停止全部
           </Button>
         ) : null}
       </div>
 
       {open ? (
-        <ol className={styles.list} aria-label="协作项列表">
+        <ul className={styles.list} aria-label="协作项列表">
           {children.map((child) => (
             <ChildRow
               key={child.child_id}
@@ -113,18 +115,11 @@ export function Collaboration({ session }: { session: Session }) {
               open={Boolean(openChild[child.child_id])}
               openTurn={openTurn}
               connected={connected}
-              detaching={detaching === child.child_id}
               onToggle={() => setOpenChild((m) => ({ ...m, [child.child_id]: !m[child.child_id] }))}
               onToggleTurn={(k) => setOpenTurn((m) => ({ ...m, [k]: !m[k] }))}
-              onDetach={() => {
-                setDetaching(child.child_id);
-                void detachCollabChild(session.id, child.child_id).finally(() =>
-                  setDetaching((cur) => (cur === child.child_id ? null : cur)),
-                );
-              }}
             />
           ))}
-        </ol>
+        </ul>
       ) : null}
     </section>
   );
@@ -137,54 +132,44 @@ function ChildRow(props: {
   open: boolean;
   openTurn: Record<string, boolean>;
   connected: boolean;
-  detaching: boolean;
   onToggle: () => void;
   onToggleTurn: (turnKey: string) => void;
-  onDetach: () => void;
 }) {
   const { child, parent } = props;
   const models = useModels(child.provider);
   const [badgeText, badgeCls] = STATE_VIEW[childState(child)];
-  const canDetach = !parent.archived && !child.detached && !child.archived;
+  const modelText = modelLabel(models, child.model, null, false);
+
   return (
     <li className={styles.item} data-collab-child={child.child_id}>
-      <div className={styles.row}>
-        <button
-          type="button"
-          className={styles.toggle}
-          aria-expanded={props.open}
-          onClick={props.onToggle}
-        >
-          <Icon name={props.open ? "chevD" : "chevR"} size={14} />
+      <button
+        type="button"
+        className={styles.childBtn}
+        aria-expanded={props.open}
+        onClick={props.onToggle}
+      >
+        <span className={styles.childTop}>
+          <span className={styles.chev}>
+            <Icon name={props.open ? "chevD" : "chevR"} size={12} />
+          </span>
           <VendorMark kind={child.provider} size="mark" />
           <span className={styles.name}>{child.title || "未命名协作"}</span>
-          <span className={styles.meta}>
-            {VENDOR_NAME[child.provider]} · {modelLabel(models, child.model, null, false)}
-          </span>
-          <span className={styles[badgeCls]}>{badgeText}</span>
-          {child.detached ? <Tag>已独立</Tag> : null}
-          {child.archived ? <Tag>已归档</Tag> : null}
+          <span className={`${styles.badge} ${styles[badgeCls]}`}>{badgeText}</span>
+        </span>
+        <span className={styles.childSub}>
+          <span className={styles.model}>{modelText}</span>
           {child.turns.length > 0 ? (
-            <span className={styles.meta}>{child.turns.length} 轮</span>
+            <span className={styles.roundsCount}>· {child.turns.length} 轮</span>
           ) : null}
-        </button>
-        {canDetach ? (
-          <Button
-            size="xs"
-            className={styles.btn}
-            disabled={!props.connected || props.detaching}
-            onClick={props.onDetach}
-          >
-            单独继续
-          </Button>
-        ) : null}
-      </div>
+          {child.archived ? <Tag>已归档</Tag> : null}
+        </span>
+      </button>
 
       {props.open ? (
         child.turns.length === 0 ? (
-          <div className={styles.note}>暂无分轮记录</div>
+          <div className={styles.emptyNote}>暂无分轮记录</div>
         ) : (
-          <ol className={styles.rounds} aria-label={`${child.title || "协作"}轮次列表`}>
+          <ul className={styles.rounds} aria-label={`${child.title || "协作"}轮次列表`}>
             {child.turns.map((turn) => {
               const uiKey = `${child.child_id}:${turn.turn_id}`;
               return (
@@ -196,12 +181,12 @@ function ChildRow(props: {
                   turn={turn}
                   open={Boolean(props.openTurn[uiKey])}
                   connected={props.connected}
-                  snapshot={child.detached || child.archived || parent.archived}
+                  snapshot={child.archived || parent.archived}
                   onToggle={() => props.onToggleTurn(uiKey)}
                 />
               );
             })}
-          </ol>
+          </ul>
         )
       ) : null}
     </li>
@@ -258,9 +243,11 @@ function TurnRow(props: {
         aria-expanded={props.open}
         onClick={props.onToggle}
       >
-        <Icon name={props.open ? "chevD" : "chevR"} size={12} />
-        <span className={styles.name}>第 {turn.round} 轮</span>
-        <span className={styles[statusCls]}>{statusText}</span>
+        <span className={styles.chev}>
+          <Icon name={props.open ? "chevD" : "chevR"} size={11} />
+        </span>
+        <span className={styles.turnTitle}>第 {turn.round} 轮</span>
+        <span className={`${styles.badge} ${styles[statusCls]}`}>{statusText}</span>
         {preview ? <span className={styles.preview}>{preview}</span> : null}
       </button>
 
@@ -270,7 +257,7 @@ function TurnRow(props: {
           {state?.loading && events.length === 0 ? (
             <div className={styles.note}>加载中…</div>
           ) : state?.error ? (
-            <div className={styles.row}>
+            <div className={styles.errRow}>
               <span className={styles.error}>加载失败：{state.error}</span>
               <Button
                 size="xs"

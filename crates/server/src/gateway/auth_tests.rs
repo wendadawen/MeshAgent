@@ -233,9 +233,6 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
         Command::InterruptSessionAll {
             session_id: "p1".into(),
         },
-        Command::DetachSession {
-            session_id: "c1".into(),
-        },
         Command::GetCollabTurnEvents {
             parent_id: "p1".into(),
             child_id: "c1".into(),

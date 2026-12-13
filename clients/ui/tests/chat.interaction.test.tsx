@@ -177,7 +177,8 @@ describe("ChatView & Sidebar core interactions", () => {
 
     const claudeView = render(<AgentDetail kind="claude" onBack={() => {}} />);
     expect(claudeView.container.textContent).toContain("上下文自动压缩");
-    expect(claudeView.container.textContent).toContain("关闭（仅手动）");
+    expect(claudeView.container.textContent).toContain("关闭");
+    expect(claudeView.container.textContent).not.toContain("关闭（仅手动）");
     expect(claudeView.container.textContent).toContain("85%");
     claudeView.unmount();
 

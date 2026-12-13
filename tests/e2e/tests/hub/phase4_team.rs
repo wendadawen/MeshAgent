@@ -160,7 +160,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         peer_hub,
         Command::SaveExternalMcp {
             server: ExternalMcpServer {
-                name: "mesh_history".into(),
+                name: "mesh_team".into(),
                 command: "echo".into(),
                 args: Vec::new(),
                 env: Vec::new(),
@@ -248,8 +248,8 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     })
     .await?;
     assert!(
-        matches!(&before_mcps.event, Event::TextDelta { text } if text.contains("mcps=mesh_history")),
-        "未授权时主会话应挂载 mesh_history，实际: {:?}",
+        matches!(&before_mcps.event, Event::TextDelta { text } if text.contains("mcps=") && !text.contains("mesh_team") && !text.contains("mesh_history")),
+        "未授权时主会话不应挂载 mesh_team 或已删 mesh_history，实际: {:?}",
         before_mcps.event
     );
     wait_for_event(&mut admin_events, EVENT_TIMEOUT, |env| {
@@ -327,7 +327,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     })
     .await?;
 
-    // 撤销授权后热进程同样无死锁回退到 mesh_history。
+    // 撤销授权后热进程同样无死锁卸载 mesh_team。
     let Reply::HubSettings(revoked) = admin_pool
         .send_command(
             "e2e-p4-admin",

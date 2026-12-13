@@ -146,8 +146,14 @@ impl HubNotifyState {
         if parent_id.trim().is_empty() {
             return;
         }
-        let parent = (!c.detached).then_some(parent_id);
-        self.record_meta(&c.child_id, &c.title, parent, c.status, c.archived, None);
+        self.record_meta(
+            &c.child_id,
+            &c.title,
+            Some(parent_id),
+            c.status,
+            c.archived,
+            None,
+        );
     }
 
     fn record_meta(

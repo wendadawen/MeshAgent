@@ -517,67 +517,53 @@ describe("核心页面与状态机运行时防回归", () => {
           }}
         />,
       );
-      expect(container.textContent).toContain("16.2k 输入（含 12.8k 缓存）· 820 输出");
       expect(container.textContent).toContain("410 tok/s");
-      expect(container.querySelector('[title*="缓存写入 900"]')).toBeTruthy();
+      expect(container.textContent).not.toContain("输入（含");
+      const trigger = container.querySelector('button[aria-label^="性能详情"]');
+      expect(trigger).not.toBeNull();
+      if (trigger) fireEvent.click(trigger);
+      expect(container.textContent).toContain("16.2k");
+      expect(container.textContent).toContain("820");
+      expect(container.textContent).toContain("读 12.8k · 写 900");
     } finally {
       stop();
     }
   });
 
   it("连续工具调用自动聚合折叠，生成速率按扣除工具耗时后的真实模型耗时计算", () => {
+    const ev = (seq: number, ts: number, event: EventEnvelope["event"]): EventEnvelope => ({
+      seq,
+      ts,
+      session_id: "s1",
+      event,
+    });
     const tl = foldEvents([
-      { seq: 1, ts: 1000, session_id: "s1", event: { type: "turn_started", turn_id: "t1", kind: "chat" } },
-      { seq: 2, ts: 1200, session_id: "s1", event: { type: "thinking_delta", text: "分析代码" } },
-      {
-        seq: 3,
-        ts: 1500,
-        session_id: "s1",
-        event: { type: "tool_started", call_id: "c1", name: "read", input_summary: "a.ts" },
-      },
-      {
-        seq: 4,
-        ts: 6500,
-        session_id: "s1",
-        event: { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" },
-      },
-      {
-        seq: 5,
-        ts: 6600,
-        session_id: "s1",
-        event: { type: "tool_started", call_id: "c2", name: "bash", input_summary: "ls" },
-      },
-      {
-        seq: 6,
-        ts: 6800,
-        session_id: "s1",
-        event: { type: "tool_finished", call_id: "c2", ok: true, output_summary: "ok" },
-      },
-      { seq: 7, ts: 7000, session_id: "s1", event: { type: "text_delta", text: "第一段输出内容测试" } },
-      { seq: 8, ts: 8000, session_id: "s1", event: { type: "text_delta", text: "第二段输出内容测试" } },
-      {
-        seq: 9,
-        ts: 8100,
-        session_id: "s1",
-        event: {
-          type: "turn_finished",
-          turn_id: "t1",
-          ok: true,
-          interrupted: false,
-          error: null,
-          duration_ms: 7100,
-          wait_ms: 0,
-          model: "claude-4",
-          provider: "cursor",
-          usage: {
-            input_tokens: 100,
-            output_tokens: 50,
-            total_tokens: 150,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-          },
+      ev(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      ev(2, 1200, { type: "thinking_delta", text: "分析代码" }),
+      ev(3, 1500, { type: "tool_started", call_id: "c1", name: "read", input_summary: "a.ts" }),
+      ev(4, 6500, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" }),
+      ev(5, 6600, { type: "tool_started", call_id: "c2", name: "bash", input_summary: "ls" }),
+      ev(6, 6800, { type: "tool_finished", call_id: "c2", ok: true, output_summary: "ok" }),
+      ev(7, 7000, { type: "text_delta", text: "第一段输出内容测试" }),
+      ev(8, 8000, { type: "text_delta", text: "第二段输出内容测试" }),
+      ev(9, 8100, {
+        type: "turn_finished",
+        turn_id: "t1",
+        ok: true,
+        interrupted: false,
+        error: null,
+        duration_ms: 7100,
+        wait_ms: 0,
+        model: "claude-4",
+        provider: "cursor",
+        usage: {
+          input_tokens: 100,
+          output_tokens: 50,
+          total_tokens: 150,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
         },
-      },
+      }),
     ]);
     const turn = tl.entries[0];
     expect(turn?.kind).toBe("turn");

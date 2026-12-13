@@ -7,7 +7,7 @@ import type {
   PermissionMode,
   ProviderKind,
 } from "../protocol";
-import { detachChild, interruptAll, refreshCollabIfDirty } from "./collaboration";
+import { interruptAll, refreshCollabIfDirty } from "./collaboration";
 import { currentHubEpoch, currentHubGen, invoke, isHubEpoch, isHubGen } from "./connection";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import {
@@ -324,9 +324,6 @@ export const interrupt = (sessionId: string) =>
   run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
 
 export { interruptAll };
-
-export const detachCollabChild = (parentId: string, childId: string) =>
-  detachChild(parentId, childId, selectSession);
 
 export function decide(sessionId: string, approvalId: string, decision: ApprovalDecision) {
   clearNotificationTarget();

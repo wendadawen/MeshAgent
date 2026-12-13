@@ -107,7 +107,7 @@ export function ArchiveConfirmDialog(props: {
           ))}
         </ul>
         <div className={styles.confirmNote}>
-          协作记录将随主会话一并归档，恢复时仅恢复记录、不重跑任务；已单独继续的独立会话不受影响。
+          协作记录将随主会话一并归档，恢复时仅恢复记录、不重跑任务。
         </div>
       </div>
     </Dialog>,

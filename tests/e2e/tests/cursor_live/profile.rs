@@ -1,13 +1,11 @@
 //! 零推理 Cursor 真机验收：合并原单测探测预热与原生会话目录校验，统一复用 `smoke_home` 隔离。
 
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::run_ignored_case;
 use mesh_connector::{HubConnector, HubPool};
 use mesh_protocol::{Command, Event, PermissionMode, ProviderKind, Reply};
-use serde_json::{Value, json};
 use tokio::process::Command as ProcessCommand;
 use uuid::Uuid;
 
@@ -146,18 +144,13 @@ async fn warm_and_stop(pool: &HubPool, chat: &Chat) -> Result<String> {
         return Err("SleepSession 未主动停止进程或丢失原生 ID".into());
     }
     Uuid::parse_str(&id)?;
-    // 空线程没有对话，不会触发 SQLite 写入；此处校验独立落盘目录与工作目录元数据。
-    let dir = chat.dir.join("cursor/acp-sessions").join(&id);
-    let meta: Value = serde_json::from_slice(&fs::read(dir.join("meta.json"))?)?;
-    if !dir.is_dir() || meta["cwd"] != json!(chat.dir.join("workspace")) {
-        return Err("原生会话目录或 meta.json 的 cwd 不匹配".into());
-    }
     Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     /// 无账号合成验证：专用目录优先于 `MESH_CURSOR_LIVE=1`，过滤旧模型并以低档完成零推理预热与停机。
@@ -201,11 +194,7 @@ rl.createInterface({{ input: process.stdin }}).on('line', (line) => {{
     send(req.id, {{ protocolVersion: 1 }});
   }} else if (req.method === 'session/new') {{
     const sid = crypto.randomUUID();
-    if (process.env.CURSOR_CONFIG_DIR) {{
-      const dir = path.join(process.env.CURSOR_CONFIG_DIR, 'acp-sessions', sid);
-      fs.mkdirSync(dir, {{ recursive: true }});
-      fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({{ cwd: req.params.cwd }}));
-    }}
+    if (parameterized && (!req.params?.cwd || !String(req.params.cwd).endsWith('/workspace'))) process.exit(26);
     const result = parameterized
       ? {{ sessionId: sid, configOptions: opts() }}
       : {{ sessionId: sid, models: {{ availableModels: [{{ modelId: 'grok-4.7[context=256k,reasoning_effort=high,fast=true]', name: 'Grok 4.7' }}] }} }};

@@ -1,4 +1,4 @@
-//! 对话内协作网关分发：顶层最新页协作快照、停止全部、单独继续与按轮只读事件分页。
+//! 对话内协作网关分发：顶层最新页协作快照、停止全部与按轮只读事件分页。
 
 use mesh_protocol::{ErrorPayload, Reply, RpcResult};
 
@@ -45,13 +45,6 @@ pub(super) async fn get_session(
 pub(super) async fn interrupt_session_all(state: &AppState, session_id: &str) -> RpcResult {
     match state.sessions.interrupt_session_all(session_id).await {
         Ok(()) => ok(Reply::Ok),
-        Err(error) => fail(error),
-    }
-}
-
-pub(super) async fn detach_session(state: &AppState, session_id: &str) -> RpcResult {
-    match state.sessions.detach_session(session_id).await {
-        Ok(session) => ok(Reply::Session(Box::new(session))),
         Err(error) => fail(error),
     }
 }

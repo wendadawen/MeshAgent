@@ -44,7 +44,7 @@ pub struct CollabTurn {
     pub finished_at: Option<i64>,
 }
 
-/// 主会话协作视图中的单个协作子会话快照（含已脱离或已归档记录）。
+/// 主会话协作视图中的单个协作子会话快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CollabChild {
     pub child_id: String,
@@ -52,8 +52,6 @@ pub struct CollabChild {
     pub provider: ProviderKind,
     pub model: String,
     pub status: SessionStatus,
-    #[serde(default)]
-    pub detached: bool,
     #[serde(default)]
     pub archived: bool,
     #[serde(default)]
@@ -105,7 +103,6 @@ mod tests {
             provider: ProviderKind::Claude,
             model: "sonnet".into(),
             status: SessionStatus::Idle,
-            detached: false,
             archived: false,
             turns: vec![turn.clone()],
         };
@@ -189,15 +186,6 @@ mod tests {
             stop_all,
             Command::InterruptSessionAll {
                 session_id: "p1".into()
-            }
-        );
-
-        let detach: Command =
-            serde_json::from_str(r#"{"type":"detach_session","session_id":"c1"}"#)?;
-        assert_eq!(
-            detach,
-            Command::DetachSession {
-                session_id: "c1".into()
             }
         );
 

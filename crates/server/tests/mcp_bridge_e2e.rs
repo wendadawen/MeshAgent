@@ -1,5 +1,5 @@
 //! 真实 `mesh-server mcp-bridge` 二进制子进程端到端测试：
-//! 验证未授权降级 `mesh_history` 与授权后 `mesh_team` 双模式、stdio MCP 协议、
+//! 验证未授权不挂载协作 MCP 与授权后 `mesh_team` 挂载、stdio MCP 协议、
 //! `0o600` 令牌文件鉴权、环回 RPC 全局授权派发/读取及跨父会话越权隔离。
 
 use std::collections::BTreeMap;

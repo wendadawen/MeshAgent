@@ -72,7 +72,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     vi.restoreAllMocks();
   });
 
-  it("默认仅展示顶层主会话与单独继续后的独立会话，不渲染旧子会话管理树", () => {
+  it("默认仅展示顶层主会话，不渲染旧子会话管理树", () => {
     const main = makeSession({ id: "p1", title: "发布主会话" });
     const child = makeSession({
       id: "c1",
@@ -86,12 +86,12 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       title: "旧版归档子任务",
       archived: true,
     });
-    const detached = makeSession({ id: "d1", parent_id: null, title: "单独继续独立会话" });
-    useMesh.setState({ sessions: [main, child, oldChild, detached] });
+    const solo = makeSession({ id: "d1", parent_id: null, title: "另一个顶层会话" });
+    useMesh.setState({ sessions: [main, child, oldChild, solo] });
 
     const view = render(<SessionList query="" narrow={false} />);
     expect(view.container.textContent).toContain("发布主会话");
-    expect(view.container.textContent).toContain("单独继续独立会话");
+    expect(view.container.textContent).toContain("另一个顶层会话");
     expect(view.container.textContent).not.toContain("附着子任务");
     expect(view.container.textContent).not.toContain("旧版归档子任务");
     expect(view.container.querySelector('button[title*="子会话"]')).toBeNull();
@@ -276,7 +276,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     if (archBtn) fireEvent.click(archBtn);
 
     await waitFor(() => expect(document.body.textContent).toContain("1 个进行中的附属协作"));
-    expect(document.body.textContent).toContain("已单独继续的独立会话不受影响");
+    expect(document.body.textContent).toContain("协作记录将随主会话一并归档");
     expect(archiveSpy).not.toHaveBeenCalled();
 
     const cancelBtn = Array.from(document.body.querySelectorAll("button")).find(
