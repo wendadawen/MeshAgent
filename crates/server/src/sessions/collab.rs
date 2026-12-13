@@ -400,6 +400,21 @@ impl SessionManager {
                 )));
             }
         }
+        let dispatch = self
+            .next_collab_dispatch(parent_id, child_id, turn_id)
+            .await?;
+        live.touch().await;
+        live.ensure_driver(&self.engine).await?;
+        begin_collab_turn(&self.engine, &live, TurnKind::Chat, text, dispatch).await
+    }
+
+    /// 由持有子会话操作锁的派工和父代答路径共用。
+    pub(super) async fn next_collab_dispatch(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: Uuid,
+    ) -> Result<CollabDispatch, SessionError> {
         let existing = self
             .engine
             .store
@@ -416,14 +431,11 @@ impl SessionManager {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        live.touch().await;
-        live.ensure_driver(&self.engine).await?;
-        let dispatch = CollabDispatch {
+        Ok(CollabDispatch {
             parent_id: parent_id.to_owned(),
             turn_id,
             round,
-        };
-        begin_collab_turn(&self.engine, &live, TurnKind::Chat, text, dispatch).await
+        })
     }
 
     /// 按父会话与明确终态 `turn_id` 列表幂等标记已处理（`Running` 轮次与其他父会话轮次绝不被消费），

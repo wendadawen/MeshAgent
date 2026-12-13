@@ -2,6 +2,7 @@
 
 use mesh_protocol::{
     ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, Session, SessionStatus,
+    TurnKind,
 };
 use uuid::Uuid;
 
@@ -9,7 +10,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, ExtraMcpProvider, ToolAutoApproveChecker, now_ms};
 use crate::sessions::live::{is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
-use crate::sessions::turn::{begin_system_turn, begin_turn};
+use crate::sessions::turn::{begin_collab_turn, begin_system_turn};
 
 const MAX_SYSTEM_QUEUE: usize = 32;
 
@@ -266,7 +267,7 @@ impl SessionManager {
         };
         live.touch().await;
         let _action = live.action.lock().await;
-        let (driver, is_deferred) = {
+        let (driver, is_deferred, collab_parent) = {
             let state = live.inner.lock().await;
             if let Some(parent_id) = expected_parent {
                 Self::check_owned_child(&state.session, parent_id)?;
@@ -292,17 +293,29 @@ impl SessionManager {
                     "该提问已升级给人处理，父会话无权再裁决".into(),
                 ));
             }
-            if item.deferred
-                && (expected_parent.is_some() || actor == DecisionActor::ParentSession)
-                && is_busy(state.session.status)
-            {
+            let collab_parent = match expected_parent {
+                Some(parent_id) => Some(parent_id.to_owned()),
+                None if actor == DecisionActor::ParentSession => state.session.parent_id.clone(),
+                None => None,
+            };
+            if item.deferred && collab_parent.is_some() && is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
-            (state.driver.clone(), item.deferred)
+            (state.driver.clone(), item.deferred, collab_parent)
         };
-        if let Some(parent_id) = expected_parent {
+        if let Some(parent_id) = collab_parent.as_deref() {
             self.ensure_active_top_parent(parent_id).await?;
         }
+        // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；先确认轮号并确保驱动就绪，失败时不提前丢弃待回答提问。
+        let deferred_dispatch = if is_deferred && let Some(parent_id) = collab_parent {
+            let dispatch = self
+                .next_collab_dispatch(&parent_id, session_id, Uuid::new_v4())
+                .await?;
+            live.ensure_driver(&self.engine).await?;
+            Some(dispatch)
+        } else {
+            None
+        };
         if !is_deferred {
             let Some(driver) = driver else {
                 return Err(SessionError::Provider("会话驱动未就绪".into()));
@@ -340,9 +353,8 @@ impl SessionManager {
         .await?;
         engine::publish_session(&self.engine, &session).await?;
         if is_deferred {
-            if expected_parent.is_some() || actor == DecisionActor::ParentSession {
-                live.ensure_driver(&self.engine).await?;
-                begin_turn(&self.engine, &live, answer, Vec::new()).await?;
+            if let Some(dispatch) = deferred_dispatch {
+                begin_collab_turn(&self.engine, &live, TurnKind::Chat, answer, dispatch).await?;
             } else {
                 drop(_action);
                 self.send_message(session_id, answer, Vec::new(), false)
