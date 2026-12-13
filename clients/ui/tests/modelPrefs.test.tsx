@@ -7,7 +7,7 @@ import { createMockBridge } from "../src/bridge/mock";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import type { Command, ModelPrefs, Reply, Session } from "../src/protocol";
-import { openNewChat, setModel, startChat, switchSessionAgent } from "../src/state/actions";
+import { openNewChat, selectSession, setModel, startChat, switchSessionAgent } from "../src/state/actions";
 import { connectHub, startConnection } from "../src/state/connection";
 import {
   EMPTY_MODEL_PREFS,
@@ -230,9 +230,7 @@ describe("跨端模型偏好与本机隔离", () => {
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("cursor"));
       const { unmount } = render(
         <NewChat
-          draftKey="b-draft"
-          dir={null}
-          noDir
+          draft={{ key: "b-draft", dir: null, noDir: true }}
           narrow={false}
           collapsed={false}
           onExpand={() => {}}
@@ -285,7 +283,7 @@ describe("跨端模型偏好与本机隔离", () => {
     try {
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("cursor"));
       openNewChat({ noDir: true });
-      render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+      const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
 
       const before = commands.length;
       fireEvent.click(screen.getByRole("button", { name: /Grok 4\.7/ }));
@@ -312,6 +310,14 @@ describe("跨端模型偏好与本机隔离", () => {
       act(() => emitSettings("hub-a"));
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("claude"));
 
+      expect(screen.getByText("GPT-5.6 Mini")).toBeTruthy();
+      const draftKey = useMesh.getState().newChat?.key;
+      view.unmount();
+      const active = useMesh.getState().sessions[0]!;
+      selectSession(active.id);
+      openNewChat();
+      expect(useMesh.getState().newChat?.key).toBe(draftKey);
+      render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
       expect(screen.getByText("GPT-5.6 Mini")).toBeTruthy();
       expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("保留我的草稿");
     } finally {

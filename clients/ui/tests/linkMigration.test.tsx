@@ -344,7 +344,7 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
           <HubServicePage />
           <McpPage />
           <Composer session={session} />
-          <NewChat draftKey="draft-1" dir={null} noDir narrow={false} collapsed={false} onExpand={() => {}} />
+          <NewChat draft={{ key: "draft-1", dir: null, noDir: true }} narrow={false} collapsed={false} onExpand={() => {}} />
         </>,
       );
 

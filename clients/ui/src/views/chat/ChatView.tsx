@@ -38,16 +38,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     if (sessionId && connected && !loaded) void ensureLoaded(sessionId);
   }, [sessionId, connected, loaded]);
 
-  if (start)
-    return (
-      <NewChat
-        key={start.key}
-        draftKey={start.key}
-        dir={start.dir}
-        noDir={start.noDir}
-        {...props}
-      />
-    );
+  if (start) return <NewChat key={start.key} draft={start} {...props} />;
   if (!session) {
     return (
       <section className={styles.chat}>

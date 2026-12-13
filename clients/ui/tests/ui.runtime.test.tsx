@@ -238,7 +238,7 @@ describe("核心页面与状态机运行时防回归", () => {
       expect(screen.getByText("Claude 4")).toBeTruthy();
       unmount();
 
-      render(<NewChat draftKey="local" narrow collapsed={false} onExpand={()=>{}} dir={null} noDir />);
+      render(<NewChat draft={{ key: "local", dir: null, noDir: true }} narrow collapsed={false} onExpand={()=>{}} />);
       expect(screen.getByText("新建会话")).toBeTruthy();
       expect(screen.getByText("Claude 4")).toBeTruthy();
     } finally {

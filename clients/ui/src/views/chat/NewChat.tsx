@@ -1,5 +1,5 @@
 // 新建是一份本地草稿，不借用已有会话的身份。只有发送首条消息才联系 Hub 创建会话。
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { startChat } from "../../state/actions";
@@ -7,17 +7,14 @@ import { baseName, VENDOR_NAME } from "../../state/format";
 import { resolveNewChatChoice } from "../../state/modelPrefs";
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
-import type { PermissionMode } from "../../state/types";
-import { setNarrowView } from "../../state/ui";
+import type { NewChatDraft } from "../../state/drafts";
+import { setNarrowView, updateNewChat } from "../../state/ui";
 import { Composer } from "../composer/Composer";
-import type { AgentSelection } from "../composer/ModelMenu";
 import { DirPicker } from "../dialogs/DirPicker";
 import styles from "./NewChat.module.css";
 
 export function NewChat(props: {
-  draftKey: string;
-  dir: string | null;
-  noDir: boolean;
+  draft: NewChatDraft;
   narrow: boolean;
   collapsed: boolean;
   onExpand: () => void;
@@ -31,17 +28,23 @@ export function NewChat(props: {
     const hub = useMesh.getState().hubId;
     return resolveLastChoice(hub ? prefs.lastByHub[hub] : undefined, prefs.last);
   });
-  const [selected, setSelected] = useState<AgentSelection | null>(null);
-  const [permission, setPermission] = useState<PermissionMode>(last.permission);
-  const [noDir, setNoDir] = useState(props.noDir);
+  const { key, noDir, selected, permission } = props.draft;
+  // 只把本次挂载后 Hub 确认过的路径交给发送逻辑，不能直接使用缓存路径。
+  const [initial] = useState(props.draft.dir);
   const [dir, setDir] = useState<string | null>(null);
   const [browse, setBrowse] = useState(false);
-  const [initial] = useState(props.dir);
-  const resolved = resolveNewChatChoice(providers, enabled, modelPrefs, selected);
+  const onDirChange = useCallback(
+    (path: string | null) => {
+      setDir(path);
+      if (path) updateNewChat(key, { dir: path });
+    },
+    [key],
+  );
+  const resolved = resolveNewChatChoice(providers, enabled, modelPrefs, selected ?? null);
   const choice = resolved?.choice ?? null;
   const model = resolved?.model;
   const picking = !noDir && (!dir || browse);
-  const mode = hasLink ? permission : "ask";
+  const mode = hasLink ? (permission ?? last.permission) : "ask";
   return (
     <section className={styles.screen}>
       <header className={styles.header}>
@@ -72,7 +75,7 @@ export function NewChat(props: {
               title={dir ?? "选择项目"}
               aria-expanded={picking}
               onClick={() => {
-                setNoDir(false);
+                updateNewChat(key, { noDir: false });
                 setBrowse(!picking);
               }}
             >
@@ -85,7 +88,7 @@ export function NewChat(props: {
               className={styles.none}
               aria-pressed={noDir}
               onClick={() => {
-                setNoDir(true);
+                updateNewChat(key, { noDir: true, dir: null });
                 setDir(null);
                 setBrowse(false);
               }}
@@ -96,7 +99,7 @@ export function NewChat(props: {
           {/* 目录列表不铺满空白聊天，初始目录也必须先经过 Hub 校验。 */}
           {!noDir ? (
             <div hidden={!picking} className={styles.picker}>
-              <DirPicker initial={initial} selected={dir} onChange={setDir} />
+              <DirPicker initial={initial} selected={dir} onChange={onDirChange} />
             </div>
           ) : null}
         </div>
@@ -105,13 +108,13 @@ export function NewChat(props: {
         {choice ? (
           <Composer
             start={{
-              choice: { ...choice, id: props.draftKey, permission: mode },
+              choice: { ...choice, id: key, permission: mode },
               ready: noDir || Boolean(dir),
-              onChoose: setSelected,
-              onPermission: setPermission,
+              onChoose: (selected) => updateNewChat(key, { selected }),
+              onPermission: (permission) => updateNewChat(key, { permission }),
               onSend: (draft) =>
                 startChat(
-                  props.draftKey,
+                  key,
                   {
                     provider: choice.provider,
                     model: choice.model,

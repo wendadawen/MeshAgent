@@ -16,7 +16,7 @@ import { QuotaPopover } from "../src/views/chat/QuotaPopover";
 import { resolveImageMime } from "../src/views/composer/ComposerParts";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { openNewChat } from "../src/state/actions";
-import { NewChat } from "../src/views/chat/NewChat";
+import { ChatView } from "../src/views/chat/ChatView";
 import * as hub from "../src/state/hubActions";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { HubServicePage } from "../src/views/settings/HubPages";
@@ -29,7 +29,7 @@ describe("搜索与筛选能力", () => {
   let stopBoot: (() => void) | null = null;
 
   beforeEach(async () => {
-    useMesh.setState({ panels: {}, mode: "chat" });
+    useMesh.setState({ panels: {}, mode: "chat", newChat: null, drafts: {}, hubDrafts: {} });
     const bridge = createMockBridge();
     stopBoot = startConnection(bridge);
     await waitFor(() => {
@@ -139,7 +139,8 @@ describe("搜索与筛选能力", () => {
 
   it("历史目录失效只退回浏览；不能选中受保护目录，也不能在跳转时沿用旧选择", async () => {
     const listing = vi.spyOn(hub, "listDirs").mockRejectedValueOnce(new Error("目录已删除"));
-    const view = render(<NewChat draftKey="local" narrow collapsed={false} onExpand={()=>{}} dir="/gone" noDir={false} />);
+    openNewChat({ dir: "/gone" });
+    const view = render(<ChatView narrow collapsed={false} onExpand={()=>{}} />);
     fireEvent.change(view.getByPlaceholderText(/发消息给/), {target:{value:"检查目录"}});
     const create = view.getByRole("button", { name: "发送" }) as HTMLButtonElement;
     await view.findByText("Documents");
@@ -147,6 +148,7 @@ describe("搜索与筛选能力", () => {
     expect(create.disabled).toBe(true);
     fireEvent.click(view.getByText("Documents"));
     await waitFor(() => expect(create.disabled).toBe(false));
+    expect(useMesh.getState().newChat?.dir).toMatch(/Documents$/);
     fireEvent.click(view.getByTitle("上级"));
     expect(create.disabled).toBe(true);
     await view.findByText("此目录只能浏览，请选择其他目录");
@@ -162,8 +164,7 @@ describe("搜索与筛选能力", () => {
     useMesh.setState({ sessions: [child, parent], activeId: child.id });
     const listing = vi.spyOn(hub, "listDirs");
     openNewChat();
-    const start = useMesh.getState().newChat!;
-    const view=render(<NewChat draftKey={start.key} dir={start.dir} noDir={start.noDir} narrow collapsed={false} onExpand={()=>{}}/>);
+    const view = render(<ChatView narrow collapsed={false} onExpand={()=>{}} />);
     fireEvent.change(view.getByPlaceholderText(/发消息给/), {target:{value:"检查目录"}});
     await waitFor(() => expect(listing).toHaveBeenCalledWith(parent.cwd));
     expect(listing).not.toHaveBeenCalledWith(child.cwd);
