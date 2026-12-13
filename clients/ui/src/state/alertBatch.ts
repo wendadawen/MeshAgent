@@ -218,7 +218,10 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             markResolved(cleanId(ev.approval_id));
           } else if (ev.type === "question_resolved") {
             markResolved(cleanId(ev.question_id));
-          } else if (ev.type === "session_cleared") {
+          } else if (
+            ev.type === "session_cleared" ||
+            (ev.type === "session_updated" && ev.session.archived)
+          ) {
             dropSessionPending(state.catchupPending, sid, false);
             dropSessionPending(livePending, sid, false);
             dropSessionDeferred(state.deferredRequests, sid);

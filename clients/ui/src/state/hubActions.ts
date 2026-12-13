@@ -3,7 +3,6 @@
 import type { HubNetworkPatch } from "../bridge/interface";
 import type { ExternalMcpServer, ProviderKind, Reply } from "../protocol";
 import {
-  applyHubSettingsReply,
   canSetLocalHubAutoStart,
   connectHub,
   currentHubEpoch,
@@ -17,6 +16,7 @@ import {
   startLocalHub,
   updateHubNetwork,
 } from "./connection";
+import { applyHubSettingsReply, claimSyncSeq, mergeQuotas, nextSyncSeq } from "./hubSync";
 import { alertError, fail, reportError, unexpected } from "./errors";
 import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
@@ -34,10 +34,11 @@ export async function startHub() {
 
 /** 停止当前 Hub（任何管理员 Link 都可以）。 */
 export async function stopHub() {
+  const epoch = currentHubEpoch();
   try {
     await invoke({ type: "stop_hub" });
   } catch (err) {
-    reportError(err);
+    if (isHubEpoch(epoch)) reportError(err);
   }
 }
 
@@ -165,6 +166,7 @@ export async function updateHubSettings(patch: {
 }): Promise<boolean> {
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
+  const reqSeq = nextSyncSeq();
   try {
     const reply = await invoke({
       type: "update_hub_settings",
@@ -184,7 +186,7 @@ export async function updateHubSettings(patch: {
         await updateHubNetwork(targetHubId, { relayUrl: clean });
       }
       if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return true;
-      applyHubSettingsReply(targetHubId, reply, false);
+      applyHubSettingsReply(targetHubId, reply, undefined, reqSeq);
       return true;
     }
     return false;
@@ -224,31 +226,21 @@ export async function refreshQuotas(provider?: ProviderKind, silent = false) {
       provider: provider ?? null,
     });
     if (isHubEpoch(epoch) && reply.type === "quotas") {
-      if (provider) {
-        useMesh.setState((s) => {
-          const next = new Map(reply.quotas.map((q) => [q.provider, q]));
-          const merged = s.quotas.map((q) => next.get(q.provider) ?? q);
-          for (const q of reply.quotas) {
-            if (!merged.some((x) => x.provider === q.provider)) merged.push(q);
-          }
-          return { quotas: merged };
-        });
-      } else {
-        useMesh.setState({ quotas: reply.quotas });
-      }
+      useMesh.setState((s) => ({ quotas: mergeQuotas(s.quotas, reply.quotas, provider) }));
     }
   } catch (err) {
     if (!silent && isHubEpoch(epoch)) reportError(err);
   }
 }
 
-/** 切换单个厂商下某个模型在 Hub 上是否对外显示。 */
+/** 切换单个厂商下某个模型在 Hub 上是否对外显示（设置未拉取前禁止盲写）。 */
 export async function toggleProviderModel(
   provider: ProviderKind,
   modelId: string,
   allIds: string[],
 ) {
-  const curMap = useMesh.getState().enabledModels;
+  const { idleMinutes, enabledModels: curMap } = useMesh.getState();
+  if (idleMinutes === null) return;
   const current = curMap[provider] ?? allIds;
   const nextList = current.includes(modelId)
     ? current.filter((id) => id !== modelId)
@@ -262,11 +254,11 @@ export async function toggleProviderModel(
   await updateHubSettings({ enabledModels: nextMap });
 }
 
-/** 批量设置单个厂商在 Hub 上启用的模型（传 null 表示恢复全部启用）。 */
+/** 批量设置单个厂商在 Hub 上启用的模型（传 null 表示恢复全部启用；设置未拉取前禁止盲写）。 */
 export async function setProviderEnabledModels(provider: ProviderKind, ids: string[] | null) {
-  const nextMap: Partial<Record<ProviderKind, string[]>> = {
-    ...useMesh.getState().enabledModels,
-  };
+  const { idleMinutes, enabledModels } = useMesh.getState();
+  if (idleMinutes === null) return;
+  const nextMap: Partial<Record<ProviderKind, string[]>> = { ...enabledModels };
   if (ids === null) {
     delete nextMap[provider];
   } else {
@@ -275,14 +267,14 @@ export async function setProviderEnabledModels(provider: ProviderKind, ids: stri
   await updateHubSettings({ enabledModels: nextMap });
 }
 
-/** 设置单个厂商在 Hub 上的自动压缩策略（空字符串表示恢复 CLI 默认行为）。 */
+/** 设置单个厂商在 Hub 上的自动压缩策略（空字符串表示恢复 CLI 默认；设置未拉取前禁止盲写）。 */
 export async function setProviderAutoCompact(
   provider: ProviderKind,
   value: string,
 ): Promise<boolean> {
-  const nextMap: Partial<Record<ProviderKind, string>> = {
-    ...useMesh.getState().autoCompact,
-  };
+  const { idleMinutes, autoCompact } = useMesh.getState();
+  if (idleMinutes === null) return false;
+  const nextMap: Partial<Record<ProviderKind, string>> = { ...autoCompact };
   const trimmed = value.trim();
   if (!trimmed) {
     delete nextMap[provider];
@@ -294,9 +286,10 @@ export async function setProviderAutoCompact(
 
 export async function refreshProviders() {
   const epoch = currentHubEpoch();
+  const seq = nextSyncSeq();
   try {
     const reply = await invoke({ type: "list_providers", force_refresh: true });
-    if (isHubEpoch(epoch) && reply.type === "providers") {
+    if (isHubEpoch(epoch) && reply.type === "providers" && claimSyncSeq("providers", seq)) {
       useMesh.setState({ providers: reply.providers });
     }
   } catch (err) {
@@ -306,9 +299,10 @@ export async function refreshProviders() {
 
 export async function refreshLinks() {
   const epoch = currentHubEpoch();
+  const seq = nextSyncSeq();
   try {
     const reply = await invoke({ type: "list_links" });
-    if (isHubEpoch(epoch) && reply.type === "links") {
+    if (isHubEpoch(epoch) && reply.type === "links" && claimSyncSeq("links", seq)) {
       useMesh.setState({ links: reply.links });
     }
   } catch (err) {
@@ -470,9 +464,10 @@ export async function loadPending(): Promise<PendingItem[]> {
 /** 刷新 Hub 通用外部 MCP 清单（仅管理级 Link）。 */
 export async function loadExternalMcps() {
   const epoch = currentHubEpoch();
+  const seq = nextSyncSeq();
   try {
     const reply = await invoke({ type: "list_external_mcps" });
-    if (isHubEpoch(epoch) && reply.type === "external_mcps") {
+    if (isHubEpoch(epoch) && reply.type === "external_mcps" && claimSyncSeq("mcps", seq)) {
       useMesh.setState({ externalMcps: reply.servers });
     }
   } catch (err) {
@@ -483,11 +478,12 @@ export async function loadExternalMcps() {
 /** 新增或更新一条 Hub 通用外部 MCP 配置。 */
 export async function saveExternalMcp(server: ExternalMcpServer): Promise<boolean> {
   const epoch = currentHubEpoch();
+  const seq = nextSyncSeq();
   try {
     const reply = await invoke({ type: "save_external_mcp", server });
     if (reply.type !== "external_mcps") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return false;
-    useMesh.setState({ externalMcps: reply.servers });
+    if (claimSyncSeq("mcps", seq)) useMesh.setState({ externalMcps: reply.servers });
     return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);
@@ -498,11 +494,12 @@ export async function saveExternalMcp(server: ExternalMcpServer): Promise<boolea
 /** 删除一条 Hub 通用外部 MCP 配置。 */
 export async function deleteExternalMcp(name: string): Promise<boolean> {
   const epoch = currentHubEpoch();
+  const seq = nextSyncSeq();
   try {
     const reply = await invoke({ type: "delete_external_mcp", name });
     if (reply.type !== "external_mcps") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return false;
-    useMesh.setState({ externalMcps: reply.servers });
+    if (claimSyncSeq("mcps", seq)) useMesh.setState({ externalMcps: reply.servers });
     return true;
   } catch (err) {
     if (isHubEpoch(epoch)) reportError(err);

@@ -204,7 +204,10 @@ export function restoreSessionList(list: Session[]) {
     const timelines = { ...s.timelines };
     const collabDirty = { ...s.collabDirty };
     for (const session of [...s.sessions, ...sessions]) {
-      if (session.status === "waiting_approval") delete timelines[session.id];
+      if (session.status === "waiting_approval") {
+        delete timelines[session.id];
+        loadingBuffers.delete(session.id);
+      }
       if (session.parent_id && timelines[session.parent_id]?.loaded) {
         collabDirty[session.parent_id] = true;
       }
@@ -323,6 +326,10 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
       if (ev.type === "session_updated") {
         sessions = upsert(sessions, ev.session);
         collabs = patchCollabOnSessionUpdated(collabs, timelines, ev.session);
+        if (ev.session.archived && queues[ev.session.id]?.length) {
+          const { [ev.session.id]: _cleared, ...restQueues } = queues;
+          queues = restQueues;
+        }
       }
       if (ev.type === "collab_turn_updated") {
         if (sid) loadingBuffers.get(sid)?.push(env);

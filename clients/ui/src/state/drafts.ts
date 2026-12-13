@@ -147,6 +147,9 @@ export function switchHubDrafts(
         : prevNew && hasDraft(saved[prevNew.key])
           ? prevNew
           : null;
+    if (prevNew && savedNewChat && prevNew.key !== savedNewChat.key) {
+      delete saved[prevNew.key];
+    }
     hubDrafts = setHubCache(hubDrafts, prevHubId, { drafts: saved, newChat: savedNewChat });
   }
   if (!nextHubId) return { drafts: {}, newChat: null, hubDrafts };

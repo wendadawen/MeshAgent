@@ -13,6 +13,7 @@ export interface CollabTurnEventsState {
   loaded: boolean;
   error: string | null;
   reqId?: number;
+  stale?: boolean;
 }
 
 export type ChildState = "waiting" | "running" | "error" | "interrupted" | "done";
@@ -21,6 +22,7 @@ export const EMPTY_COLLAB: CollabChild[] = [];
 export const EMPTY_TURN_EVENTS: EventEnvelope[] = [];
 
 let reqSeq = 0;
+const refreshReqByParent = new Map<string, number>();
 
 /** 唯一协作轮次归属键：严格绑定 Hub、父会话、子会话与轮次号。 */
 export function collabTurnKey(hubId: string, parentId: string, childId: string, turnId: string) {
@@ -84,19 +86,37 @@ export function mergeCollabTurn(prev: CollabTurn | undefined, next: CollabTurn):
     : merged;
 }
 
-/** 将快照与本地已有协作态单调合并，避免补取回包覆盖更新的实时终态或已处理时间。 */
+/** 将快照与本地已有协作态单调合并，保留补取在途期间到达的实时新轮次与子会话。 */
 export function mergeCollabSnapshot(
   prevList: readonly CollabChild[] | undefined,
   incoming: readonly CollabChild[],
 ): CollabChild[] {
   const prevByChild = new Map(prevList?.map((c) => [c.child_id, c]));
-  return incoming.map((child) => {
-    const prevTurns = new Map(prevByChild.get(child.child_id)?.turns.map((t) => [t.turn_id, t]));
-    return {
-      ...child,
-      turns: sortTurns(child.turns.map((t) => mergeCollabTurn(prevTurns.get(t.turn_id), t))),
-    };
+  const seenChildren = new Set<string>();
+  const merged = incoming.map((child) => {
+    seenChildren.add(child.child_id);
+    const prev = prevByChild.get(child.child_id);
+    const prevTurns = new Map(prev?.turns.map((t) => [t.turn_id, t]));
+    const incomingIds = new Set(child.turns.map((t) => t.turn_id));
+    const turns = sortTurns([
+      ...child.turns.map((t) => mergeCollabTurn(prevTurns.get(t.turn_id), t)),
+      ...(prev?.turns.filter((t) => !incomingIds.has(t.turn_id)) ?? []),
+    ]);
+    const attached = !child.detached && !child.archived;
+    const status =
+      attached && turns.some((t) => t.status === "running")
+        ? child.status === "waiting_approval"
+          ? "waiting_approval"
+          : "running"
+        : child.status;
+    return { ...child, status, turns };
   });
+  if (prevList) {
+    for (const prev of prevList) {
+      if (!seenChildren.has(prev.child_id)) merged.push(prev);
+    }
+  }
+  return merged;
 }
 
 /** 收到 `collab_turn_updated` 时按父/子/轮次单调升级；未知子会话仅标脏等待有限补取。 */
@@ -164,10 +184,14 @@ export function applyCollabTurnUpdated(
     const key = collabTurnKey(state.hubId, parentId, childId, turnId);
     const cached = collabTurnEvents[key];
     if (
-      cached?.loaded &&
+      cached &&
+      (cached.loaded || cached.loading) &&
       (prevTurn?.status !== merged.status || prevTurn?.end_seq !== merged.end_seq)
     ) {
-      collabTurnEvents = { ...collabTurnEvents, [key]: { ...cached, loaded: false } };
+      collabTurnEvents = {
+        ...collabTurnEvents,
+        [key]: { ...cached, loaded: false, ...(cached.loading ? { stale: true } : {}) },
+      };
     }
   }
   return {
@@ -297,6 +321,9 @@ export async function refreshCollabIfDirty(parentId: string, expectedEpoch?: num
   ) {
     return;
   }
+  const reqKey = `${epoch}:${parentId}`;
+  const reqId = (reqSeq += 1);
+  refreshReqByParent.set(reqKey, reqId);
   useMesh.setState((s) => {
     const { [parentId]: _removed, ...rest } = s.collabDirty;
     return { collabDirty: rest };
@@ -308,7 +335,12 @@ export async function refreshCollabIfDirty(parentId: string, expectedEpoch?: num
       before_seq: null,
       limit: 1,
     });
-    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
+    if (
+      !isHubEpoch(epoch) ||
+      useMesh.getState().hubId !== hubId ||
+      refreshReqByParent.get(reqKey) !== reqId
+    )
+      return;
     if (reply.type !== "session_detail" || reply.session.parent_id !== null) return;
     useMesh.setState((s) => ({
       collabs: {
@@ -317,9 +349,15 @@ export async function refreshCollabIfDirty(parentId: string, expectedEpoch?: num
       },
     }));
   } catch {
-    if (isHubEpoch(epoch) && useMesh.getState().hubId === hubId) {
+    if (
+      isHubEpoch(epoch) &&
+      useMesh.getState().hubId === hubId &&
+      refreshReqByParent.get(reqKey) === reqId
+    ) {
       useMesh.setState((s) => ({ collabDirty: { ...s.collabDirty, [parentId]: true } }));
     }
+  } finally {
+    if (refreshReqByParent.get(reqKey) === reqId) refreshReqByParent.delete(reqKey);
   }
 }
 
@@ -357,6 +395,7 @@ export async function loadCollabTurnEvents(
           loaded: cur?.loaded ?? false,
           error: null,
           reqId,
+          stale: false,
         },
       },
     };
@@ -386,9 +425,10 @@ export async function loadCollabTurnEvents(
             events,
             hasMore: reply.has_more,
             loading: false,
-            loaded: true,
+            loaded: !cur.stale,
             error: null,
             reqId,
+            stale: false,
           },
         },
       };

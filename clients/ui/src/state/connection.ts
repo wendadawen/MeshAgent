@@ -16,30 +16,40 @@ import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { fail, reportError } from "./errors";
+import {
+  applyHubName,
+  clearQuotaThrottle,
+  probeQuotasSilent,
+  refreshHubWith,
+  syncHubScopes,
+  type HubSyncDeps,
+} from "./hubSync";
 import * as localHub from "./localHub";
-import { EMPTY_MODEL_PREFS, normalizeModelPrefs } from "./modelPrefs";
+import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
 import { announceAlerts, bindNotifyPrefs } from "./notify";
 import { usePrefs } from "./prefs";
-import { ingest, loadingBuffers, restoreSessionList, toast, useMesh } from "./store";
+import { ingest, loadingBuffers, toast, useMesh } from "./store";
 import { initUpdater, onUpdateEvent } from "./updater";
 
 const BATCH_MS = 16;
 let bridge: ClientBridge | null = null;
 let generation = 0;
-/** 单调递增的 Hub 切换代际号：切 Hub 或移除 Hub 时立即递增，系统性作废所有在途旧回包。 */
 let hubEpoch = 0;
+let hubGenSeq = 0;
+let hubGenBase = 0;
 const hubGen = new Map<string, number>();
-/** 切 Hub 时同步清空 16ms 事件批处理队列，杜绝旧定时器误丢新 Hub 事件。 */
 let clearPendingBatch: () => void = () => undefined;
 
 export const currentHubEpoch = () => hubEpoch;
 export const isHubEpoch = (epoch: number) => epoch === hubEpoch;
-export const currentHubGen = (hubId: string | null) => (hubId ? (hubGen.get(hubId) ?? 0) : 0);
+export const currentHubGen = (hubId: string | null) =>
+  hubId ? (hubGen.get(hubId) ?? hubGenBase) : hubGenBase;
 export const isHubGen = (hubId: string | null, gen: number) => currentHubGen(hubId) === gen;
 const advanceHubEpoch = () => {
   hubEpoch += 1;
   clearPendingBatch();
+  clearQuotaThrottle();
   return hubEpoch;
 };
 
@@ -75,20 +85,6 @@ export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
   bridge?.saveFile ? bridge.saveFile(input) : Promise.resolve(null);
 export const writeNativeClipboard = (text: string): Promise<boolean | null> =>
   bridge?.writeClipboard ? bridge.writeClipboard(text) : Promise.resolve(null);
-
-/** 同步当前 Hub 名称到标题与已保存 Hub 列表，避免改名后侧栏/设置列表仍残留旧名。 */
-export function applyHubName(hubId: string | null, name: string) {
-  const clean = name.trim();
-  if (!clean) return;
-  useMesh.setState((s) => ({
-    hubName: s.hubId === hubId ? clean : s.hubName,
-    hubs: hubId
-      ? s.hubs.map((item) =>
-          item.hubId === hubId && item.name !== clean ? { ...item, name: clean } : item,
-        )
-      : s.hubs,
-  }));
-}
 
 /** 使用系统默认浏览器打开外部 HTTP(S) 链接（阻断控制字符、内嵌凭证与无效主机名）。 */
 export function openExternalUrl(url: string) {
@@ -152,6 +148,7 @@ export function startConnection(b: ClientBridge): () => void {
   bridge = b;
   const gen = (generation += 1);
   advanceHubEpoch();
+  hubGenBase = hubGenSeq += 1;
   hubGen.clear();
   notifyNav.resetNotificationTarget();
   alertBatch.reset();
@@ -169,7 +166,14 @@ export function startConnection(b: ClientBridge): () => void {
     if (event.kind === "update_changed") return onUpdateEvent(event.update);
     if (event.kind === "stream_lagged") return onStreamLagged();
     if (event.kind === "notification_clicked") {
-      notifyNav.receiveNotificationClick(event.target, connectFromNotification, currentHubEpoch);
+      if (
+        notifyNav.receiveNotificationClick(event.target, connectFromNotification, currentHubEpoch)
+      ) {
+        const opened = useMesh.getState().activeId;
+        if (opened && useMesh.getState().collabDirty[opened]) {
+          void refreshCollabIfDirty(opened, currentHubEpoch());
+        }
+      }
       return;
     }
     if (event.hubId !== useMesh.getState().hubId) return;
@@ -194,9 +198,9 @@ export function startConnection(b: ClientBridge): () => void {
         if (activeId && useMesh.getState().collabDirty[activeId]) {
           void refreshCollabIfDirty(activeId, epoch);
         }
-        if (scopes.size > 0) void syncHubScopes(scopes, epoch);
+        if (scopes.size > 0) void syncHubScopes(syncDeps, scopes, epoch);
         for (const provider of finishedProviders) {
-          void probeQuotasSilent(epoch, provider);
+          void probeQuotasSilent(syncDeps, epoch, provider);
         }
       }, BATCH_MS);
     }
@@ -213,7 +217,7 @@ export function startConnection(b: ClientBridge): () => void {
     if (shouldWake) void b.connect(hubId).catch(() => undefined);
   });
   const offPrefs = bindNotifyPrefs(b);
-  useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB, hubDrafts: {} });
+  useMesh.setState({ localHub: localHub.EMPTY_LOCAL_HUB, localHubBusy: false, hubDrafts: {} });
   void bootstrap(b, gen);
   void initUpdater(b);
   return () => {
@@ -232,15 +236,25 @@ export function startConnection(b: ClientBridge): () => void {
 }
 
 async function bootstrap(b: ClientBridge, gen: number) {
+  let resolvedNotify = false;
   try {
-    await refreshLocalHub(gen);
+    await refreshLocalHub(gen).catch(() => undefined);
+    if (gen !== generation) return;
     const saved = await b.listHubs();
     if (gen !== generation) return;
-    const hubs = saved.length > 0 ? saved : await localHub.adoptLocalHubWith(b);
+    let hubs = saved;
+    if (hubs.length === 0) {
+      try {
+        hubs = await localHub.adoptLocalHubWith(b);
+      } catch (err) {
+        if (gen === generation) reportError(err);
+      }
+    }
     if (gen !== generation) return;
     useMesh.setState({ hubs });
     const rawCold = await b.takePendingNotification?.().catch(() => null);
     if (gen !== generation) return;
+    resolvedNotify = true;
     if (notifyNav.resolveBootstrapNotification(rawCold, connectFromNotification, currentHubEpoch))
       return;
     const lastId = usePrefs.getState().lastHubId;
@@ -248,6 +262,10 @@ async function bootstrap(b: ClientBridge, gen: number) {
     if (target) await connectHub(target.hubId);
   } catch (err) {
     if (gen === generation) reportError(err);
+  } finally {
+    if (gen === generation && !resolvedNotify) {
+      notifyNav.resolveBootstrapNotification(null, connectFromNotification, currentHubEpoch);
+    }
   }
 }
 
@@ -318,13 +336,15 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   if (isHubEpoch(epoch)) onConnection(state);
 }
 
-/** 更新单个 Hub 在本 Link 保存的网络偏好，并刷新内存中的 Hub 列表。 */
 export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {
   const b = requireBridge();
+  const gen = generation;
   const updated = await b.updateHubNetwork(hubId, patch);
-  useMesh.setState((s) => ({
-    hubs: s.hubs.map((item) => (item.hubId === hubId ? updated : item)),
-  }));
+  if (gen === generation) {
+    useMesh.setState((s) => ({
+      hubs: s.hubs.map((item) => (item.hubId === hubId ? updated : item)),
+    }));
+  }
   return updated;
 }
 
@@ -359,23 +379,25 @@ function refreshLocalHub(gen = generation) {
   return localHub.refreshLocalHubStatus(bridge, () => gen === generation);
 }
 
-/** 用配对码添加或重新配对 Hub：无当前 Hub 或重配当前 Hub（如被踢后重连）时立即用新凭证连接。 */
 export async function pairHub(code: string): Promise<HubEntry> {
   const b = requireBridge();
+  const gen = generation;
   const entry = await b.pairHub(code);
-  useMesh.setState({ hubs: await b.listHubs() });
+  if (gen !== generation) return entry;
+  const hubs = await b.listHubs();
+  if (gen !== generation) return entry;
+  useMesh.setState({ hubs });
   const currentHubId = useMesh.getState().hubId;
-  if (!currentHubId || currentHubId === entry.hubId) {
-    await connectHub(entry.hubId);
-  }
+  if (!currentHubId || currentHubId === entry.hubId) await connectHub(entry.hubId);
   return entry;
 }
 
 export async function removeHub(hubId: string) {
   const b = requireBridge();
+  const gen = generation;
   notifyNav.clearNotificationTarget(hubId);
   alertBatch.clearHub(hubId);
-  hubGen.set(hubId, currentHubGen(hubId) + 1);
+  hubGen.set(hubId, (hubGenSeq += 1));
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
@@ -389,7 +411,9 @@ export async function removeHub(hubId: string) {
     useMesh.setState((s) => ({ hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
   }
   await b.removeHub(hubId);
+  if (gen !== generation) return;
   const hubs = await b.listHubs();
+  if (gen !== generation) return;
   useMesh.setState({ hubs });
   if (hubs.length === 0) usePrefs.getState().set({ lastHubId: null });
   if (wasCurrent && isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
@@ -438,162 +462,19 @@ function onStreamLagged() {
   void refreshHub();
 }
 
-/** 将 `hub_settings` 回包统一写入状态并按需同步本地中继地址。 */
-export function applyHubSettingsReply(
-  hubId: string | null,
-  reply: Extract<Reply, { type: "hub_settings" }>,
-  syncRelay = true,
-) {
-  applyHubName(hubId, reply.name);
-  if (syncRelay) syncHubRelay(hubId, reply.relay_url ?? null);
-  useMesh.setState({
-    idleMinutes: reply.idle_minutes,
-    enabledModels: reply.enabled_models,
-    delegatedModels: reply.delegated_models ?? {},
-    autoCompact: reply.auto_compact ?? {},
-    modelPrefs: normalizeModelPrefs(reply.model_prefs),
-    relayUrl: reply.relay_url ?? null,
-  });
-}
+const syncDeps: HubSyncDeps = {
+  invoke,
+  currentHubEpoch,
+  isHubEpoch,
+  updateHubNetwork,
+  refreshCollabIfDirty,
+};
 
-async function syncCurrentLink(epoch: number) {
-  const reply = await invoke({ type: "current_link" });
-  if (!isHubEpoch(epoch) || reply.type !== "link") return;
-  const { type: _, ...currentLink } = reply;
-  useMesh.setState({ currentLink });
-  if (currentLink.level === "admin") {
-    const [linksReply, mcpsReply] = await Promise.all([
-      invoke({ type: "list_links" }),
-      invoke({ type: "list_external_mcps" }),
-    ]);
-    if (isHubEpoch(epoch)) {
-      useMesh.setState({
-        ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
-        ...(mcpsReply.type === "external_mcps" ? { externalMcps: mcpsReply.servers } : {}),
-      });
-    }
-  } else {
-    useMesh.setState({ links: [], externalMcps: [] });
-  }
-}
-
-/** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号防串台。 */
-async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
-  const tasks: Promise<unknown>[] = [];
-  if (scopes.has("links")) {
-    tasks.push(syncCurrentLink(epoch));
-  }
-  if (scopes.has("settings")) {
-    tasks.push(
-      invoke({ type: "get_hub_settings" }).then((reply) => {
-        if (!isHubEpoch(epoch) || reply.type !== "hub_settings") return;
-        applyHubSettingsReply(useMesh.getState().hubId, reply);
-      }),
-    );
-  }
-  if (scopes.has("providers")) {
-    tasks.push(
-      invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
-        if (!isHubEpoch(epoch) || reply.type !== "providers") return;
-        useMesh.setState({ providers: reply.providers });
-      }),
-    );
-  }
-  if (scopes.has("mcps") && useMesh.getState().currentLink?.level === "admin") {
-    tasks.push(
-      invoke({ type: "list_external_mcps" }).then((reply) => {
-        if (!isHubEpoch(epoch) || reply.type !== "external_mcps") return;
-        useMesh.setState({ externalMcps: reply.servers });
-      }),
-    );
-  }
-  await Promise.allSettled(tasks);
-}
-
-/**
- * 连上 Hub 后拉取会话、厂商、Hub 设置与本 Link 身份。各项到了就各自生效，互不等待：
- * 厂商检测要跑各家 CLI 列模型，可能要几秒。全部写入均校验 Hub 代际号，杜绝切 Hub 串台。
- */
-async function refreshHub() {
-  const epoch = currentHubEpoch();
-  notifyNav.markSessionsLoading(epoch);
-  const results = await Promise.allSettled([
-    invoke({ type: "list_sessions", include_archived: true, query: null })
-      .then((reply) => {
-        if (!isHubEpoch(epoch)) return;
-        if (reply.type !== "sessions") {
-          notifyNav.clearNotificationTargetForEpoch(epoch);
-          return;
-        }
-        restoreSessionList(reply.sessions);
-        const opened = notifyNav.applyNotificationOnSessionsReady(
-          useMesh.getState().hubId,
-          epoch,
-          isHubEpoch,
-        );
-        if (opened && useMesh.getState().collabDirty[opened]) {
-          void refreshCollabIfDirty(opened, epoch);
-        }
-      })
-      .catch((err) => {
-        notifyNav.clearNotificationTargetForEpoch(epoch);
-        throw err;
-      }),
-    invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
-      if (isHubEpoch(epoch) && reply.type === "providers")
-        useMesh.setState({ providers: reply.providers });
-    }),
-    invoke({ type: "get_hub_settings" }).then((reply) => {
-      if (isHubEpoch(epoch) && reply.type === "hub_settings")
-        applyHubSettingsReply(useMesh.getState().hubId, reply);
-    }),
-    syncCurrentLink(epoch),
-  ]);
-  if (!isHubEpoch(epoch)) return;
-  const failed = results.find((r) => r.status === "rejected");
-  if (failed?.status === "rejected") reportError(failed.reason);
-  // 后台静默预热全厂商额度，不阻塞首屏且失败不打扰用户，确保对话顶栏胶囊立即可见。
-  void probeQuotasSilent(epoch);
-}
-
-const QUOTA_THROTTLE_MS = 120_000;
-const lastQuotaProbe = new Map<string, number>();
-
-async function probeQuotasSilent(epoch: number, provider?: ProviderKind) {
-  const key = `${epoch}:${provider ?? "all"}`;
-  const now = Date.now();
-  if (now - (lastQuotaProbe.get(key) ?? 0) < QUOTA_THROTTLE_MS) return;
-  lastQuotaProbe.set(key, now);
-  try {
-    const reply = await invoke({ type: "probe_provider_quotas", provider: provider ?? null });
-    if (!isHubEpoch(epoch) || reply.type !== "quotas") return;
-    if (!provider) {
-      useMesh.setState({ quotas: reply.quotas });
-      return;
-    }
-    useMesh.setState((s) => {
-      const next = new Map(reply.quotas.map((q) => [q.provider, q]));
-      const merged = s.quotas.map((q) => next.get(q.provider) ?? q);
-      for (const q of reply.quotas) {
-        if (!merged.some((x) => x.provider === q.provider)) merged.push(q);
-      }
-      return { quotas: merged };
-    });
-  } catch {
-    // 后台预拉额度失败静默忽略，用户点击弹层刷新时仍可显式报错。
-  }
+function refreshHub() {
+  return refreshHubWith(syncDeps);
 }
 
 // 连接模块持有通信桥单例，热更新替换会清空通信桥导致界面卡在假离线，开发模式下直接整页刷新。
 if (import.meta.hot) {
   import.meta.hot.accept(() => window.location.reload());
-}
-
-/** 将 Hub 广播/拉取到的脱敏中继地址自动落盘到本 Link 的本地 Hub 列表，确保已配对手机出局域网后可直接走中继。 */
-function syncHubRelay(hubId: string | null, rawRelay: string | null) {
-  if (!hubId) return;
-  const clean = (rawRelay ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
-  const saved = useMesh.getState().hubs.find((h) => h.hubId === hubId)?.relayUrl ?? "";
-  if (clean === saved) return;
-  void updateHubNetwork(hubId, { relayUrl: clean }).catch(() => undefined);
 }

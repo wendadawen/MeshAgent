@@ -343,12 +343,12 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
         queues.set(command.session_id, list);
         push(command.session_id, { type: "queue_updated", queue: [...list] });
         if (!item) throw mockError("not_found");
-        return send(command.session_id, item.text, item.images, runs.has(command.session_id));
+        return send(command.session_id, item.text, item.images, false);
       }
       case "cancel_queued_message": {
-        const list = (queues.get(command.session_id) ?? []).filter(
-          (q) => q.id !== command.queue_id,
-        );
+        const prev = queues.get(command.session_id) ?? [];
+        const list = prev.filter((q) => q.id !== command.queue_id);
+        if (list.length === prev.length) throw mockError("not_found");
         queues.set(command.session_id, list);
         push(command.session_id, { type: "queue_updated", queue: [...list] });
         return { type: "ok" };

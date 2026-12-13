@@ -28,6 +28,7 @@ const DEFAULT_CONFIG: UpdateConfig = {
 
 let activeBridge: ClientBridge | null = null;
 let silentCheckRunning = false;
+let checkSeq = 0;
 
 export const useUpdater = create<UpdaterStore>(() => ({
   supported: false,
@@ -47,22 +48,26 @@ export function onUpdateEvent(update: UpdateState) {
 
 export async function initUpdater(bridge: ClientBridge) {
   activeBridge = bridge;
+  const seq = (checkSeq += 1);
+  silentCheckRunning = false;
   const supported = bridge.capabilities.canAutoUpdate;
   useUpdater.setState({ supported });
   try {
     const [state, config] = await Promise.all([bridge.getUpdateState(), bridge.getUpdateConfig()]);
+    if (activeBridge !== bridge || seq !== checkSeq) return;
     useUpdater.setState({ state, config });
     if (supported && config.autoCheck) {
       silentCheckRunning = true;
       try {
         const next = await bridge.checkUpdate();
+        if (activeBridge !== bridge || seq !== checkSeq) return;
         if (next.status === "error") {
           useUpdater.setState({ state: { status: "idle", current: next.current } });
         } else {
           useUpdater.setState({ state: next });
         }
       } finally {
-        silentCheckRunning = false;
+        if (activeBridge === bridge && seq === checkSeq) silentCheckRunning = false;
       }
     }
   } catch {
@@ -71,14 +76,17 @@ export async function initUpdater(bridge: ClientBridge) {
 }
 
 export async function checkForUpdates() {
-  if (!activeBridge) return;
+  const b = activeBridge;
+  if (!b) return;
+  const seq = (checkSeq += 1);
   silentCheckRunning = false;
   useUpdater.setState({ dismissedVersion: null });
   try {
-    const next = await activeBridge.checkUpdate();
+    const next = await b.checkUpdate();
+    if (activeBridge !== b || seq !== checkSeq) return;
     useUpdater.setState({ state: next });
   } catch (err) {
-    reportError(err);
+    if (activeBridge === b && seq === checkSeq) reportError(err);
   }
 }
 
