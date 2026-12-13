@@ -3,24 +3,20 @@
 use std::path::Path;
 
 use crate::common::*;
-use mesh_connector::{HubConnector, HubEvent, HubPool};
+use mesh_connector::{ConnectionState, HubEvent, HubPool};
 use mesh_protocol::{
-    ApprovalDecision, Command, ErrorCode, Event, PAIRING_PREFIX, PermissionMode, ProviderKind,
-    Reply,
+    ApprovalDecision, Command, ErrorCode, Event, PermissionMode, ProviderKind, Reply,
 };
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
+use mesh_transport::PAIRING_PREFIX;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 async fn verify_baseline(pool: &HubPool, hub_id: &str) -> Result<(), String> {
-    match rpc(pool, hub_id, Command::Ping).await? {
-        Reply::Pong { .. } => {}
-        other => return Err(format!("Ping 失败: {other:?}")),
-    }
-    match rpc(pool, hub_id, Command::ServerInfo).await? {
-        Reply::ServerInfo(info) if info.name == "e2e-mac" && !info.node_id.is_empty() => {}
-        Reply::ServerInfo(info) => return Err(format!("节点信息不正确: {info:?}")),
-        other => return Err(format!("ServerInfo 失败: {other:?}")),
+    match pool.state(hub_id).await {
+        Some(ConnectionState::Connected { server, .. })
+            if server.name == "e2e-mac" && !server.node_id.is_empty() => {}
+        other => return Err(format!("握手节点信息不正确: {other:?}")),
     }
     match rpc(
         pool,
@@ -300,16 +296,13 @@ async fn verify_pairing(
     if data_dir.join(FIRST_PAIRING_FILE).exists() {
         return Err("首次配对码核销后应立即作废删除".into());
     }
-    let Reply::Link(first_info) = rpc(first, hub_id, Command::CurrentLink).await? else {
-        return Err("CurrentLink 返回类型不符".into());
-    };
+    let first_info = current_link(first, hub_id).await?;
 
     // 未配对连接只能兑换配对码，其他任意指令一律返回 Unauthorized。
     pairing::assert_unpaired_unauthorized(
         ws_url,
         pub_key,
         [
-            Command::CurrentLink,
             Command::ListLinks,
             Command::CreatePairingCode,
             Command::GetHubSettings,
@@ -344,12 +337,11 @@ async fn verify_pairing(
         },
     )
     .await?;
-    let Reply::Paired { link, token } = reply else {
+    let Reply::Paired { token } = reply else {
         return Err(format!("兑换配对码失败: {reply:?}"));
     };
-    let link_json = serde_json::to_value(&link).map_err(|err| err.to_string())?;
-    if link_json.get("level").is_some() || link.name != "e2e-phone" || token.trim().is_empty() {
-        return Err(format!("新配对应返回无等级平等 Link 凭证: {link:?}"));
+    if token.trim().is_empty() {
+        return Err("新配对未返回凭证".into());
     }
     let _ = pair_pool.disconnect("e2e-pair").await;
 
@@ -368,8 +360,13 @@ async fn verify_pairing(
     let _ = replay_pool.disconnect("e2e-pair-replay").await;
     replay_check?;
 
-    // 已配对两端完全平等：新端可执行会话/设备管理与签发配对码，但同样禁止撤销自身。
+    // 已配对两端完全平等：新端握手 Welcome.link 不含 level，可执行会话/设备管理与签发配对码，但同样禁止撤销自身。
     let (peer, mut peer_events) = connect(ws_url, pub_key, Some(&token), "e2e-peer").await?;
+    let link = current_link(&peer, "e2e-peer").await?;
+    let link_json = serde_json::to_value(&link).map_err(|err| err.to_string())?;
+    if link_json.get("level").is_some() || link.name != "e2e-phone" {
+        return Err(format!("新配对应返回无等级平等 Link 信息: {link:?}"));
+    }
     let Reply::Links { links } = rpc(&peer, "e2e-peer", Command::ListLinks).await? else {
         return Err("新配对平等 Link 无法调用 ListLinks".into());
     };

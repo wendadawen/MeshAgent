@@ -377,7 +377,7 @@ describe("核心页面与状态机运行时防回归", () => {
     expect(screen.getByText("mermaid")).toBeTruthy();
   });
 
-  it("分页起点为孤立 TurnStarted 时不被误吞为压缩注记，且 /clear 后停止向前翻页", () => {
+  it("分页起点为孤立 TurnStarted 时不被误吞为压缩注记，且前置切换注记正常保留", () => {
     const page = foldEvents(
       [
         { seq: 50, ts: 1, session_id: "s1", event: { type: "turn_started", turn_id: "t50", kind: "chat" } },
@@ -405,13 +405,20 @@ describe("核心页面与状态机运行时防回归", () => {
     expect(page.entries).toHaveLength(1);
     expect(page.entries[0]?.kind).toBe("turn");
 
-    const afterClear = prependOlderEvents(
-      [{ seq: 40, ts: 0, session_id: "s1", event: { type: "session_cleared" } }],
-      true,
+    const afterSwitch = prependOlderEvents(
+      [
+        {
+          seq: 40,
+          ts: 0,
+          session_id: "s1",
+          event: { type: "agent_switched", to_provider: "cursor", to_model: "claude-4" },
+        },
+      ],
+      false,
       { ...page, hasMore: true },
     );
-    expect(afterClear.cleared).toBe(true);
-    expect(afterClear.hasMore).toBe(false);
+    expect(afterSwitch.hasMore).toBe(false);
+    expect(afterSwitch.entries[0]?.kind).toBe("note");
   });
 
   it("Popover 通过 Portal 挂到 document.body 顶层，避免被父容器 overflow 裁切", () => {

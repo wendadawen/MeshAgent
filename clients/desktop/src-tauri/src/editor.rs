@@ -2,7 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use mesh_connector::{ConnectionState, HubConnector, HubStore};
+use mesh_connector::ConnectionState;
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 use serde::Deserialize;
 use tauri::State;

@@ -66,6 +66,7 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
     return {
       state: "connected",
       server: hub.server(),
+      link: hub.currentLink(),
       latestSeq: seq,
       latencyMs: 6,
       via: current?.networkMode === "relay_only" ? "relay" : "lan",
@@ -153,12 +154,17 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
         request: {
           id,
           session_id: sid,
-          prompt: "要继续修改文件吗？",
-          options: [
-            { id: "a", label: "继续修改" },
-            { id: "b", label: "先不改" },
+          items: [
+            {
+              id: "q-0",
+              prompt: "要继续修改文件吗？",
+              options: [
+                { id: "a", label: "继续修改" },
+                { id: "b", label: "先不改" },
+              ],
+              multi_select: false,
+            },
           ],
-          items: [],
           deferred: false,
           awaiting_parent: false,
           created_at: Date.now(),
@@ -297,7 +303,7 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
         const s = find(command.session_id);
         if (!s) throw mockError("not_found");
         const info = PROVIDERS.find((p) => p.kind === command.provider);
-        const saved = s.agent_profiles?.find((profile) => profile.provider === command.provider);
+        const saved = s.agent_models?.[command.provider];
         const model = command.model ?? saved?.model ?? info?.default_model ?? "default";
         const fromProvider = s.provider;
         patch(s.id, {
@@ -307,31 +313,26 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
           fast: command.fast,
           thinking: command.thinking,
           context_tier: command.context_tier ?? null,
-          agent_profiles: [
-            ...(s.agent_profiles ?? []).filter((profile) => profile.provider !== fromProvider),
-            {
-              provider: fromProvider,
+          agent_models: {
+            ...(s.agent_models ?? {}),
+            [fromProvider]: {
               model: s.model,
               effort: s.effort,
               fast: s.fast,
               thinking: s.thinking,
               context_tier: s.context_tier,
-              external_id: s.external_id,
-              through_seq: 0,
             },
-          ],
-          external_id: saved?.external_id ?? null,
+          },
+          external_id: null,
           context_used: null,
           context_limit: 0,
           status: "idle",
         });
         push(s.id, {
           type: "agent_switched",
-          from_provider: fromProvider,
           to_provider: command.provider,
           to_model: model,
-          handoff_path: null,
-          resumed: Boolean(saved?.external_id),
+          resumed: Boolean(saved),
         });
         return { type: "session", ...s };
       }
@@ -371,7 +372,6 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
                 type: "approval_resolved",
                 approval_id: command.approval_id,
                 decision: command.decision,
-                resolved_by: "human",
               }
             : {
                 type: "question_resolved",

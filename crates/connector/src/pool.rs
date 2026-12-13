@@ -5,10 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use mesh_protocol::{Command, PairingPayload, Reply};
+use mesh_protocol::{Command, Reply};
 use mesh_transport::{
-    MeshTransport, Transport, decode_public_key, lan_url, sanitize_relay_url_for_pairing,
+    Dialer, MeshDialer, PairingPayload, decode_public_key, lan_url, sanitize_relay_url_for_pairing,
     validate_relay_url,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
@@ -16,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::conn::pair::redeem_pairing_once;
 use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, spawn_conn};
-use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent};
+use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
 /// 广播事件通道容量（大于服务端单批 2000 补齐上限，避免移动后台 WebView 挂起致 Lagged 丢帧）。
 const EVENTS_BROADCAST_CAP: usize = 4096;
@@ -27,12 +26,12 @@ struct HubSlot {
     wake: Arc<Notify>,
     state_rx: watch::Receiver<(ConnectionState, u64)>,
     rpc_tx: mpsc::Sender<PendingRpc>,
-    join: StdMutex<Option<JoinHandle<()>>>,
+    join: JoinHandle<()>,
 }
 
 /// Link 原生端共享的多 Hub 连接池。
 pub struct HubPool {
-    transport: Arc<dyn Transport>,
+    dialer: Arc<dyn Dialer>,
     events_tx: broadcast::Sender<HubEvent>,
     hubs: StdMutex<HashMap<String, HubSlot>>,
     /// 跨重连/重建保留的 `hub_id -> (last_seq, synced)` 续传游标，仅在显式 disconnect 时清除。
@@ -45,24 +44,19 @@ pub struct HubPool {
 }
 
 impl HubPool {
-    pub fn new(transport: Arc<dyn Transport>) -> Self {
-        Self::with_profile(transport, ConnectionProfile::Desktop)
+    pub fn new(dialer: Arc<dyn Dialer>) -> Self {
+        Self::with_timing(dialer, ConnTiming::default())
     }
 
-    /// 按客户端运行形态创建使用默认 `MeshTransport` 的连接池（屏蔽桌面/移动壳对 `mesh-transport` 的直接依赖）。
+    /// 按客户端运行形态创建使用默认 `MeshDialer` 的连接池（屏蔽桌面/移动壳对 `mesh-transport` 的直接依赖）。
     pub fn default_client(profile: ConnectionProfile) -> Self {
-        Self::with_profile(Arc::new(MeshTransport::client()), profile)
+        Self::with_timing(Arc::new(MeshDialer), ConnTiming::for_profile(profile))
     }
 
-    /// 按客户端运行形态（桌面端/移动端）构造连接池。
-    pub fn with_profile(transport: Arc<dyn Transport>, profile: ConnectionProfile) -> Self {
-        Self::with_timing(transport, ConnTiming::for_profile(profile))
-    }
-
-    pub(crate) fn with_timing(transport: Arc<dyn Transport>, timing: ConnTiming) -> Self {
+    pub(crate) fn with_timing(dialer: Arc<dyn Dialer>, timing: ConnTiming) -> Self {
         let (events_tx, _) = broadcast::channel(EVENTS_BROADCAST_CAP);
         Self {
-            transport,
+            dialer,
             events_tx,
             hubs: StdMutex::new(HashMap::new()),
             cursors: Arc::new(StdMutex::new(HashMap::new())),
@@ -110,7 +104,7 @@ impl HubPool {
             network_mode: Default::default(),
         };
         let token = redeem_pairing_once(
-            Arc::clone(&self.transport),
+            Arc::clone(&self.dialer),
             &hub,
             code,
             link_name,
@@ -131,12 +125,14 @@ impl HubPool {
         Ok(hub)
     }
 
-    async fn connect_slot(&self, slot_id: String, config: HubConfig) {
+    /// 注册并启动对某个 Hub 的持久连接（含自动心跳与秒级重连）。
+    pub async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError> {
         let _guard = self.slot_lock.lock().await;
+        let hub_id = config.hub_id.clone();
         // 若同配置槽位已在运行（如移动端切回前台触发重连/探活），只发唤醒信号保留原 ConnMachine 与 last_seq，绝不销毁重建！
         {
             let hubs = lock(&self.hubs);
-            if let Some(existing) = hubs.get(&slot_id)
+            if let Some(existing) = hubs.get(&hub_id)
                 && existing.config == config
                 && !matches!(
                     existing.state_rx.borrow().0,
@@ -144,14 +140,14 @@ impl HubPool {
                 )
             {
                 existing.wake.notify_one();
-                return;
+                return Ok(());
             }
         }
         let conn_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        lock(&self.active_gens).insert(slot_id.clone(), conn_gen);
-        self.stop_hub_locked(&slot_id, false).await;
+        lock(&self.active_gens).insert(hub_id.clone(), conn_gen);
+        self.stop_hub_locked(&hub_id, false).await;
         let (initial_seq, initial_synced) = lock(&self.cursors)
-            .get(&slot_id)
+            .get(&hub_id)
             .copied()
             .unwrap_or((0, false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -159,9 +155,8 @@ impl HubPool {
         let (rpc_tx, rpc_rx) = mpsc::channel(64);
         let wake = Arc::new(Notify::new());
         let args = ConnArgs {
-            slot_id: slot_id.clone(),
             config: config.clone(),
-            transport: Arc::clone(&self.transport),
+            dialer: Arc::clone(&self.dialer),
             events_tx: self.events_tx.clone(),
             cursors: Arc::clone(&self.cursors),
             active_gens: Arc::clone(&self.active_gens),
@@ -173,21 +168,69 @@ impl HubPool {
         };
         let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx);
         lock(&self.hubs).insert(
-            slot_id,
+            hub_id,
             HubSlot {
                 config,
                 cancel_tx,
                 wake,
                 state_rx,
                 rpc_tx,
-                join: StdMutex::new(Some(join)),
+                join,
             },
         );
+        Ok(())
     }
 
-    async fn stop_hub(&self, hub_id: &str) -> bool {
+    /// 断开并移除指定 Hub。
+    pub async fn disconnect(&self, hub_id: &str) -> Result<(), ConnectorError> {
         let _guard = self.slot_lock.lock().await;
-        self.stop_hub_locked(hub_id, true).await
+        if self.stop_hub_locked(hub_id, true).await {
+            Ok(())
+        } else {
+            Err(ConnectorError::HubNotFound(hub_id.to_owned()))
+        }
+    }
+
+    /// 获取指定 Hub 当前连接状态。
+    pub async fn state(&self, hub_id: &str) -> Option<ConnectionState> {
+        lock(&self.hubs)
+            .get(hub_id)
+            .map(|slot| slot.state_rx.borrow().0.clone())
+    }
+
+    /// 向指定 Hub 发送强类型 RPC 指令并等待带超时的响应。
+    pub async fn send_command(
+        &self,
+        hub_id: &str,
+        command: Command,
+    ) -> Result<Reply, ConnectorError> {
+        let (rpc_tx, mut state_rx) = {
+            let hubs = lock(&self.hubs);
+            let slot = hubs
+                .get(hub_id)
+                .ok_or_else(|| ConnectorError::HubNotFound(hub_id.to_owned()))?;
+            (slot.rpc_tx.clone(), slot.state_rx.clone())
+        };
+        let epoch = wait_ready(&mut state_rx, hub_id, self.timing.connect_wait).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        rpc_tx
+            .send(PendingRpc {
+                session_epoch: epoch,
+                command,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
+        match tokio::time::timeout(self.timing.request_timeout, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
+            Err(_) => Err(ConnectorError::Timeout(hub_id.to_owned())),
+        }
+    }
+
+    /// 订阅全部 Hub 的实时事件与连接状态变更。
+    pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
+        self.events_tx.subscribe()
     }
 
     async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
@@ -199,21 +242,16 @@ impl HubPool {
             let mut hubs = lock(&self.hubs);
             hubs.remove(hub_id)
         };
-        let Some(slot) = slot else {
+        let Some(mut slot) = slot else {
             return false;
         };
         let _ = slot.cancel_tx.send(true);
         slot.wake.notify_one();
-        let handle = lock(&slot.join).take();
-        drop(slot);
-        let Some(mut handle) = handle else {
-            return true;
-        };
-        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+        if tokio::time::timeout(Duration::from_secs(2), &mut slot.join)
             .await
             .is_err()
         {
-            handle.abort();
+            slot.join.abort();
         }
         true
     }
@@ -243,58 +281,6 @@ async fn wait_ready(
         }
     }
     Err(ConnectorError::Disconnected(hub_id.to_owned()))
-}
-
-#[async_trait]
-impl HubConnector for HubPool {
-    async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError> {
-        let slot_id = config.hub_id.clone();
-        self.connect_slot(slot_id, config).await;
-        Ok(())
-    }
-
-    async fn disconnect(&self, hub_id: &str) -> Result<(), ConnectorError> {
-        if self.stop_hub(hub_id).await {
-            Ok(())
-        } else {
-            Err(ConnectorError::HubNotFound(hub_id.to_owned()))
-        }
-    }
-
-    async fn state(&self, hub_id: &str) -> Option<ConnectionState> {
-        lock(&self.hubs)
-            .get(hub_id)
-            .map(|slot| slot.state_rx.borrow().0.clone())
-    }
-
-    async fn send_command(&self, hub_id: &str, command: Command) -> Result<Reply, ConnectorError> {
-        let (rpc_tx, mut state_rx) = {
-            let hubs = lock(&self.hubs);
-            let slot = hubs
-                .get(hub_id)
-                .ok_or_else(|| ConnectorError::HubNotFound(hub_id.to_owned()))?;
-            (slot.rpc_tx.clone(), slot.state_rx.clone())
-        };
-        let epoch = wait_ready(&mut state_rx, hub_id, self.timing.connect_wait).await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        rpc_tx
-            .send(PendingRpc {
-                session_epoch: epoch,
-                command,
-                reply_tx,
-            })
-            .await
-            .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
-        match tokio::time::timeout(self.timing.request_timeout, reply_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
-            Err(_) => Err(ConnectorError::Timeout(hub_id.to_owned())),
-        }
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
-        self.events_tx.subscribe()
-    }
 }
 
 #[cfg(test)]

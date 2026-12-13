@@ -47,7 +47,6 @@ export type {
   QuestionOption,
   QueuedMessage,
   QuotaBucket,
-  QuotaSource,
   Session,
   SessionProcessEntry,
   SessionProcessInfo,
@@ -172,7 +171,6 @@ export interface TurnEntry {
 export interface SwitchNoteMeta {
   provider: ProviderKind;
   model: string;
-  handoffPath: string | null;
   hasContext: boolean;
   resumed: boolean;
 }

@@ -427,8 +427,9 @@ function onConnection(next: HubConnectionState) {
     toast(missed > 0 ? `已重连，补齐 ${missed} 条事件` : "已重连", "check");
   }
   if (prev !== "connected") {
-    // 仅在刚建立连接时用握手名初始化并同步本地列表，避免每轮心跳覆盖改名后的状态。
+    // 仅在刚建立连接时用握手名与本 Link 身份初始化，避免每轮心跳覆盖改名后的状态。
     applyHubName(useMesh.getState().hubId, next.server.name);
+    if (next.link) useMesh.setState({ currentLink: next.link });
     void refreshHub();
   }
 }

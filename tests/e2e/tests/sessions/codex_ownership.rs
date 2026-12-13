@@ -1,8 +1,7 @@
 //! 一个 app-server 连接交错报告主、子线程。子线程的报告、审批和完成绝不能冒充主线程。
 #![cfg(unix)]
 use crate::common::*;
-use mesh_connector::HubConnector;
-use mesh_protocol::{Command, Event, PermissionMode, ProviderKind};
+use mesh_protocol::{Command, Event, ModelSelection, PermissionMode, ProviderKind};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -105,11 +104,7 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
             "hub",
             Command::CreateSession {
                 provider: ProviderKind::Codex,
-                model: None,
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
+                selection: ModelSelection::default(),
                 cwd: None,
                 title: None,
                 permission: Some(PermissionMode::Auto),

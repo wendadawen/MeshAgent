@@ -3,16 +3,15 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use mesh_transport::shared::{MAX_WS_FRAME_BYTES, send_fragmented};
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::protocol::frame::Frame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tracing::debug;
 
 use crate::guard::{LimitedStream, PrefixedStream};
 
-pub(crate) const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 pub(crate) const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -60,25 +59,10 @@ async fn forward_fragmented<S, E>(sink: &mut S, bytes: Bytes, first: Data) -> Re
 where
     S: SinkExt<Message, Error = E> + Unpin,
 {
-    let fut = async {
-        let total = bytes.len();
-        let mut offset = 0usize;
-        while offset < total {
-            let end = (offset + MAX_WS_FRAME_BYTES).min(total);
-            let opcode = if offset == 0 {
-                OpCode::Data(first)
-            } else {
-                OpCode::Data(Data::Continue)
-            };
-            let frame = Frame::message(bytes.slice(offset..end), opcode, end == total);
-            sink.feed(Message::Frame(frame)).await.map_err(|_| ())?;
-            offset = end;
-        }
-        sink.flush().await.map_err(|_| ())
-    };
-    tokio::time::timeout(RELAY_WRITE_TIMEOUT, fut)
+    tokio::time::timeout(RELAY_WRITE_TIMEOUT, send_fragmented(sink, bytes, first))
         .await
         .map_err(|_| ())?
+        .map_err(|_| ())
 }
 
 pub(crate) async fn forward_msg<S, E>(sink: &mut S, msg: Message) -> Result<(), ()>

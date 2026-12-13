@@ -156,12 +156,6 @@ async fn sleep_preserves_thread_and_history_and_rejects_busy() -> TestResult {
             .iter()
             .any(|env| matches!(&env.event, Event::UserMessage { text, .. } if text == "first"))
     );
-    assert!(
-        !after
-            .events
-            .iter()
-            .any(|env| matches!(env.event, Event::SessionCleared))
-    );
     send_hold(&manager, &mut rx, &session.id, "block").await?;
     assert!(manager.sleep_session(&session.id).await.is_err());
     assert!(manager.driver_of(&session.id).await.is_some());

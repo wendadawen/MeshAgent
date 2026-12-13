@@ -49,7 +49,6 @@ impl<A: AcpAdapter> AcpSession<A> {
             .map(str::to_owned);
         let state = Arc::new(AcpState {
             adapter,
-            scope: spec.scope,
             cwd: spec.cwd,
             mcp_servers: spec.mcp_servers,
             system_prompt,

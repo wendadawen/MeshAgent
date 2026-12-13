@@ -417,7 +417,7 @@ mod tests {
             .read_file(&root, "src/main.rs")
             .await
             .map_err(|e| e.to_string())?;
-        assert!(!rs.binary && !rs.truncated && rs.total_lines == 3);
+        assert!(!rs.binary && !rs.truncated && rs.content.lines().count() == 3);
         assert!(rs.content.contains("hello_mesh"));
 
         let bin = fs

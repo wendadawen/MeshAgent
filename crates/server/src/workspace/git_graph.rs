@@ -188,7 +188,6 @@ pub(super) async fn load_git_graph(
     );
     let status_out = status_res?;
     let dirty_files = parse_status_files_z(&status_out, &repo_root, data_dir);
-    let dirty_count = dirty_files.len() as u32;
     let branch_out = branch_res.unwrap_or_default();
 
     let mut current_branch = None;
@@ -200,7 +199,6 @@ pub(super) async fn load_git_graph(
         }
         let head = parts[0].trim();
         let name = parts[1].trim();
-        let sha = parts[2].trim();
         let full_ref = parts[3].trim();
         let track = parts.get(4).copied().unwrap_or("");
         if name.is_empty() || name.ends_with("/HEAD") || full_ref.ends_with("/HEAD") {
@@ -215,7 +213,6 @@ pub(super) async fn load_git_graph(
         branches.push(GitBranchInfo {
             name: name.to_owned(),
             current,
-            head_sha: sha.to_owned(),
             remote,
             ahead,
             behind,
@@ -230,7 +227,6 @@ pub(super) async fn load_git_graph(
         {
             return Ok(GitGraphData {
                 current_branch,
-                dirty_count,
                 dirty_files,
                 branches,
                 commits: Vec::new(),
@@ -262,7 +258,6 @@ pub(super) async fn load_git_graph(
 
     Ok(GitGraphData {
         current_branch,
-        dirty_count,
         dirty_files,
         branches,
         commits,

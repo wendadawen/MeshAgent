@@ -170,17 +170,21 @@ pub(super) async fn begin_turn_with_kind(
     let started_at = Instant::now();
     let images_count = images.len();
     let images_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
-    let (pending, session) = {
+    let (pending, session, handoff_after_seq) = {
         let mut state = live.inner.lock().await;
-        (state.pending_handoff.take(), state.session.clone())
+        (
+            state.pending_handoff.take(),
+            state.session.clone(),
+            state.handoff_after_seq,
+        )
     };
     let handoff_started = Instant::now();
-    let handoff = match (pending, session.handoff_after_seq) {
+    let handoff = match (pending, handoff_after_seq) {
         (None, Some(seq)) => build_handoff_context(engine, &session.id, seq, None).await?,
         (pending, _) => pending,
     };
     let driver_text = if let Some(ctx) = handoff.as_ref() {
-        match wrap_with_handoff(engine, &session, ctx, text).await {
+        match wrap_with_handoff(engine, &session, handoff_after_seq, ctx, text).await {
             Ok(payload) => payload,
             Err(err) => {
                 live.inner.lock().await.pending_handoff = handoff;
@@ -188,8 +192,9 @@ pub(super) async fn begin_turn_with_kind(
             }
         }
     } else {
-        if session.handoff_after_seq.is_some() {
-            live.inner.lock().await.session.handoff_after_seq = None;
+        if handoff_after_seq.is_some() {
+            live.inner.lock().await.handoff_after_seq = None;
+            let _ = engine.store.set_handoff_after_seq(&session.id, None).await;
         }
         text.to_owned()
     };
@@ -431,15 +436,13 @@ async fn reserve_turn(
                     else {
                         return Err(err);
                     };
-                    let _ = engine::persist(engine, &finished.session).await;
-                    let _ = engine::publish_session(engine, &finished.session).await;
+                    let _ = engine::persist_finished(engine, &finished).await;
                     let _ = publish_turn_finished(
                         engine,
                         &finished,
                         false,
                         false,
                         Some(ErrorPayload::new(ErrorCode::TurnFailed, err.to_string())),
-                        None,
                         None,
                         None,
                     )
@@ -474,8 +477,7 @@ pub(super) async fn finish_launch(
     let Some(finished) = live.inner.lock().await.finish_turn_state(false, false) else {
         return Err(provider_err(err));
     };
-    let _ = engine::persist(engine, &finished.session).await;
-    let _ = engine::publish_session(engine, &finished.session).await;
+    let _ = engine::persist_finished(engine, &finished).await;
     let collab_meta = collab.map(|c| CollabFinish {
         parent_id: c.parent_id.as_str(),
         force_handled: true,
@@ -487,7 +489,6 @@ pub(super) async fn finish_launch(
         false,
         false,
         Some(error),
-        None,
         None,
         collab_meta,
     )

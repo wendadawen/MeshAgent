@@ -149,12 +149,15 @@ impl DriverSession for ScriptedSession {
             let deferred = text.contains("[deferred_question]");
             emit(DriverEvent::QuestionRequested {
                 question_id: format!("q-script-{}", Uuid::new_v4()),
-                prompt: "请确认继续方案？".into(),
-                options: vec![QuestionOption {
-                    id: "a".into(),
-                    label: "继续".into(),
+                items: vec![mesh_protocol::QuestionItem {
+                    id: "q1".into(),
+                    prompt: "请确认继续方案？".into(),
+                    options: vec![QuestionOption {
+                        id: "a".into(),
+                        label: "继续".into(),
+                    }],
+                    multi_select: false,
                 }],
-                items: Vec::new(),
                 deferred,
             })
             .await;
@@ -370,7 +373,7 @@ pub(super) async fn wait_awaiting_question(
     )
     .await?;
     match ev.event {
-        Event::QuestionRequested { request } => Ok((request.id, request.prompt)),
+        Event::QuestionRequested { request } => Ok((request.id.clone(), request.summary())),
         _ => Err("预期 QuestionRequested".into()),
     }
 }
@@ -563,9 +566,11 @@ async fn parent_failure_escalates_question_without_waking_parent() -> Result<(),
         matches!(ev, Event::TurnFinished { ok: false, .. })
     })
     .await?;
-    wait_session_ev(&mut rx, &child_id, |ev| {
-        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &qid)
-    })
+    wait_session_ev(
+        &mut rx,
+        &child_id,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &qid),
+    )
     .await?;
     wait_child_no_questions(&coord, &parent.id, &child_id, "等待父失败后清理提问").await?;
     assert_eq!(

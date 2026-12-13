@@ -191,40 +191,50 @@ describe("ChatView & Sidebar core interactions", () => {
     cursorView.unmount();
   });
 
-  it("额度页仅渲染官方百分比、官方余额、重置时间与不可用状态，忽略本机统计且离线不刷新", () => {
+  it("额度页仅渲染官方百分比、官方余额、重置时间与不可用状态且离线不刷新", () => {
     const future = Date.now() + 3 * 60 * 60 * 1000;
     const refreshSpy = vi.spyOn(hubActionsMod, "refreshQuotas");
-    // 模拟收到混有旧统计字段的响应，验证页面不会拿本机累计作为官方额度。
-    const mk = <T extends Partial<QuotaBucket> & Pick<QuotaBucket, "label" | "source">>(p: T): QuotaBucket => ({
-      remaining_percent: null, resets_at: null, ...p,
+    const mk = <T extends Partial<QuotaBucket> & Pick<QuotaBucket, "label">>(p: T): QuotaBucket => ({
+      remaining_percent: null,
+      resets_at: null,
+      ...p,
     });
     useMesh.setState({
       quotas: [
         {
-          provider: "agy", logged_in: true, plan_label: "Antigravity",
+          provider: "agy",
+          logged_in: true,
+          plan_label: "Antigravity",
           buckets: [
-            mk({ label: "Gemini · 5 小时", source: "official", remaining_percent: 84, resets_at: future }),
-            mk({ label: "Claude / GPT · 5 小时", source: "official", detail: "受周额度限制，暂不适用" }),
+            mk({ label: "Gemini · 5 小时", remaining_percent: 84, resets_at: future }),
+            mk({ label: "Claude / GPT · 5 小时", detail: "受周额度限制，暂不适用" }),
+          ],
+        },
+        {
+          provider: "cursor",
+          logged_in: true,
+          plan_label: "Team",
+          buckets: [
             mk({
-              label: "", source: "local_stats", window: "days7", input_tokens: 200_000, output_tokens: 15_000,
-              cache_read_tokens: 120_000, has_token_usage: true, turns: 8, cost_usd_micros: 1_250_000,
+              label: "本账期套餐",
+              remaining_percent: 24,
+              resets_at: future,
+              detail: "剩余 $4.84 / $20.00",
             }),
+            mk({ label: "按量上限", detail: "已用 $2.50" }),
           ],
         },
         {
-          provider: "cursor", logged_in: true, plan_label: "Team",
-          buckets: [
-            mk({ label: "本账期套餐", source: "official", remaining_percent: 24, resets_at: future, detail: "剩余 $4.84 / $20.00" }),
-            mk({ label: "按量上限", source: "official", detail: "已用 $2.50" }),
-          ],
+          provider: "codex",
+          logged_in: true,
+          plan_label: null,
+          buckets: [],
         },
         {
-          provider: "codex", logged_in: true, plan_label: null,
-          buckets: [mk({ label: "", source: "local_stats", window: "days7", input_tokens: 50_000, has_token_usage: true, turns: 4, cost_usd_micros: 450_000 })],
-        },
-        {
-          provider: "claude", logged_in: false, plan_label: null,
-          buckets: [mk({ label: "", source: "local_stats", window: "days7", turns: 3, cost_usd_micros: 320_000 })],
+          provider: "claude",
+          logged_in: false,
+          plan_label: null,
+          buckets: [],
         },
       ],
     });
@@ -470,7 +480,6 @@ describe("ChatView & Sidebar core interactions", () => {
           type: "approval_resolved",
           approval_id: "ap-x",
           decision: "allow",
-          resolved_by: "parent_session",
         },
       },
       {
@@ -519,7 +528,7 @@ describe("ChatView & Sidebar core interactions", () => {
     const turn = stitched.entries.find((e) => e.kind === "turn");
     const part = turn?.kind === "turn" ? turn.parts.find((p) => p.kind === "approval") : undefined;
     expect(part?.kind === "approval" ? part.decision : null).toBe("allow");
-    expect(part?.kind === "approval" ? part.by : null).toBe("parent_session");
+    expect(part?.kind === "approval" ? part.by : null).toBe("human");
 
     // 4. 排队消息点击「撤回并编辑」后，服务端撤回成功且文本与图片完整回填至输入框
     const cancelSpy = vi.spyOn(actionsMod, "cancelQueued").mockResolvedValue(true);

@@ -6,7 +6,7 @@ use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mesh_connector::{ConnectionProfile, HubConnector, HubPool};
+use mesh_connector::{ConnectionProfile, ConnectionState, HubPool};
 use mesh_desktop::local_hub::{LocalHub, LocalHubOptions};
 use mesh_protocol::{Command, Reply};
 
@@ -243,11 +243,19 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
     pool.connect(hub.clone())
         .await
         .map_err(|err| err.to_string())?;
-    let link = pool
-        .send_command(&hub.hub_id, Command::CurrentLink)
+    let links = pool
+        .send_command(&hub.hub_id, Command::ListLinks)
         .await
         .map_err(|err| err.to_string())?;
-    assert!(matches!(link, Reply::Link(info) if info.name == "集成测试"));
+    assert!(matches!(
+        links,
+        Reply::Links { links: items } if items.iter().any(|l| l.name == "集成测试")
+    ));
+    let state = pool.state(&hub.hub_id).await;
+    assert!(matches!(
+        state,
+        Some(ConnectionState::Connected { link: Some(info), .. }) if info.name == "集成测试"
+    ));
 
     // 4. 管理员 Link 经协议停止 Hub，进程退出并清理发现文件；复查状态不会自动重启。
     let stopped = pool

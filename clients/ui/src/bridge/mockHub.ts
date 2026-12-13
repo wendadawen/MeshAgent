@@ -42,6 +42,7 @@ function cleanDelegatedModels(
 export interface MockHub {
   running(): boolean;
   server(): ServerInfo;
+  currentLink(): LinkInfo | null;
   listHubs(): HubEntry[];
   pairHub(code: string): HubEntry;
   removeHub(hubId: string): void;
@@ -90,7 +91,6 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     const link: LinkInfo = {
       id: crypto.randomUUID(),
       name: LINK_NAME,
-      paired_at: now,
       last_seen_at: now,
     };
     links = [...links, link];
@@ -135,16 +135,14 @@ export function createMockHub(onRunningChange: () => void): MockHub {
         return { type: "ok" };
       case "list_links":
         return { type: "links", links: [...links] };
-      case "current_link": {
+      case "rename_current_link": {
+        links = links.map((link) =>
+          link.id === selfId ? { ...link, name: command.name.trim() } : link,
+        );
         const link = self();
         if (!link) throw mockError("unauthorized");
         return { type: "link", ...link };
       }
-      case "rename_current_link":
-        links = links.map((link) =>
-          link.id === selfId ? { ...link, name: command.name.trim() } : link,
-        );
-        return answer({ type: "current_link" });
       case "create_pairing_code":
         if (!self()) throw mockError("unauthorized");
         return {
@@ -184,6 +182,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
       data_dir: "/Users/me/.meshagent",
       log_path: "/Users/me/.meshagent/server.log",
     }),
+    currentLink: () => self(),
     listHubs: () => [...saved],
     pairHub,
     removeHub: (hubId) => {

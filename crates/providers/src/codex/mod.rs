@@ -103,7 +103,7 @@ async fn probe_codex_cli() -> ProviderInfo {
 async fn probe_codex_models(bin: &Path) -> Vec<ModelInfo> {
     let cwd = std::env::temp_dir();
     let args = vec!["app-server".to_string(), "--stdio".to_string()];
-    let Ok((ch, rx)) = NdjsonChannel::probe(bin, &args, &cwd, &[]) else {
+    let Ok((ch, rx)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
         return Vec::new();
     };
     let (rpc, inbound) = JsonRpcClient::new(ch, rx);

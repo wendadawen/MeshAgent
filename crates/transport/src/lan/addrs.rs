@@ -47,11 +47,7 @@ fn probe_local_ipv4s() -> Vec<Ipv4Addr> {
         let IpAddr::V4(ip) = local.ip() else {
             continue;
         };
-        let [a, b, _, _] = ip.octets();
-        let allowed_lan = ip.is_private()
-            || (a == 100 && (64..=127).contains(&b))
-            || (a == 198 && (b == 18 || b == 19));
-        if !allowed_lan || found.contains(&ip) {
+        if ip.is_loopback() || !super::is_allowed_lan_ip(IpAddr::V4(ip)) || found.contains(&ip) {
             continue;
         }
         found.push(ip);

@@ -81,7 +81,6 @@ export const PROVIDERS: ProviderInfo[] = [
       mode: "configurable",
       supports_off: true,
       supports_percent: false,
-      min_tokens: 1000,
       presets: ["off", "900000"],
     },
     models: [
@@ -124,7 +123,6 @@ export const PROVIDERS: ProviderInfo[] = [
       mode: "configurable",
       supports_off: true,
       supports_percent: true,
-      min_tokens: 100_000,
       presets: ["off", "85%", "95%"],
     },
     models: [
@@ -305,7 +303,7 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
           created_at: 0,
         },
       },
-      { type: "approval_resolved", approval_id: id, decision: "allow", resolved_by: "human" },
+      { type: "approval_resolved", approval_id: id, decision: "allow" },
       {
         type: "tool_started",
         call_id: `x1-${i}`,

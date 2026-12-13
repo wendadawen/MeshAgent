@@ -17,8 +17,7 @@ pub(super) fn sample_session(
         fast: false,
         thinking: false,
         context_tier: Some("256k".to_owned()),
-        agent_profiles: None,
-        handoff_after_seq: None,
+        agent_models: Default::default(),
         cwd: Some(cwd.to_owned()),
         permission: PermissionMode::Ask,
         status: SessionStatus::Idle,
@@ -93,7 +92,14 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
             },
         )
         .await?;
-    let second = store.append_event(None, Event::SessionCleared).await?;
+    let second = store
+        .append_event(
+            None,
+            Event::HubInvalidated {
+                scope: mesh_protocol::HubScope::Links,
+            },
+        )
+        .await?;
     let third = store
         .append_event(
             Some("s1"),
@@ -134,7 +140,6 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
                 wait_ms: 0,
                 model: None,
                 provider: Some(ProviderKind::Cursor),
-                external_id: None,
                 usage: None,
             },
         )
@@ -154,7 +159,15 @@ async fn session_snapshot_rolls_back_when_a_transition_event_cannot_be_saved()
     store.save_session(&session).await?;
     session.title = "切换后的会话".into();
     let result = store
-        .save_session_events(&session, vec![Event::SessionCleared, Event::BgTasksChanged])
+        .save_session_events(
+            &session,
+            vec![
+                Event::TextDelta {
+                    text: "rollback".into(),
+                },
+                Event::BgTasksChanged,
+            ],
+        )
         .await;
     assert!(result.is_err());
     assert_eq!(store.latest_seq().await?, 0);
@@ -172,10 +185,10 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         info: LinkInfo {
             id: "link-1".into(),
             name: "Pixel".into(),
-            paired_at: 10,
             last_seen_at: 10,
         },
         token_hash: "hash-1".into(),
+        paired_at: 10,
     };
     store.save_link(&link).await?;
     store.touch_link("link-1", 99).await?;
@@ -253,9 +266,9 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     busy_child.parent_id = Some("s-parent".into());
     busy_child.status = SessionStatus::Running;
     busy_child.external_id = Some("交接中的原生线程".into());
-    busy_child.handoff_after_seq = Some(80);
     busy_child.context_used = Some(15_000);
     reopened.save_session(&busy_child).await?;
+    reopened.set_handoff_after_seq("c-busy", Some(80)).await?;
     reopened
         .save_external_mcp(&ExternalMcpServer {
             name: "docs".into(),
@@ -277,7 +290,13 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     assert_eq!(c_loaded.status, SessionStatus::Idle);
     assert_eq!(c_loaded.external_id, None);
     assert_eq!(c_loaded.context_used, None);
-    assert_eq!(c_loaded.handoff_after_seq, Some(0));
+    assert_eq!(
+        after_restart
+            .get_session_handoff("c-busy")
+            .await?
+            .handoff_after_seq,
+        Some(0)
+    );
     assert_eq!(after_restart.list_external_mcps().await?.len(), 1);
     drop(after_restart);
     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -291,7 +310,15 @@ async fn event_queries_paginate_strictly_without_legacy_event_filters() -> Resul
         .append_event(Some("s1"), Event::TextDelta { text: "a".into() })
         .await?
         .seq;
-    let s2 = store.append_event(None, Event::SessionCleared).await?.seq;
+    let s2 = store
+        .append_event(
+            None,
+            Event::HubInvalidated {
+                scope: mesh_protocol::HubScope::Links,
+            },
+        )
+        .await?
+        .seq;
     let s3 = store
         .append_event(Some("s1"), Event::TextDelta { text: "b".into() })
         .await?
@@ -377,10 +404,10 @@ async fn restricted_rows_never_count_as_paired_or_get_promoted() -> Result<(), S
                     info: LinkInfo {
                         id: level.into(),
                         name: "新设备".into(),
-                        paired_at: 2,
-                        last_seen_at: 2
+                        last_seen_at: 2,
                     },
                     token_hash: "replacement".into(),
+                    paired_at: 2,
                 })
                 .await
                 .is_err()
@@ -399,7 +426,7 @@ async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), St
     store.save_session(&s).await?;
 
     // 空会话：无断点、无可交接事件。
-    assert_eq!(store.latest_checkpoint_seq("s1", "ext-1").await?, None);
+    assert_eq!(store.latest_checkpoint_seq("s1").await?, None);
     assert!(!store.has_handoff_events_after("s1", 0).await?);
 
     // 写入一组非交接控制事件，仍不算存在可交接对话历史。
@@ -436,19 +463,15 @@ async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), St
                 model: None,
                 provider: None,
                 usage: None,
-                external_id: Some("ext-1".into()),
             },
         )
         .await?;
     assert!(store.has_handoff_events_after("s1", 0).await?);
     assert!(!store.has_handoff_events_after("s1", u1.seq).await?);
-    assert_eq!(
-        store.latest_checkpoint_seq("s1", "ext-1").await?,
-        Some(f1.seq)
-    );
+    assert_eq!(store.latest_checkpoint_seq("s1").await?, Some(f1.seq));
 
-    // 失败轮次仅在 external_id 匹配时可作为断点；切换/清屏/Switch 重置后旧断点被阻断。
-    let f_other = store
+    // 失败轮次不覆盖最近成功检查点；切换/Switch 重置后旧断点被阻断。
+    store
         .append_event(
             Some("s1"),
             Event::TurnFinished {
@@ -461,18 +484,10 @@ async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), St
                 model: None,
                 provider: None,
                 usage: None,
-                external_id: Some("ext-other".into()),
             },
         )
         .await?;
-    assert_eq!(
-        store.latest_checkpoint_seq("s1", "ext-1").await?,
-        Some(f1.seq)
-    );
-    assert_eq!(
-        store.latest_checkpoint_seq("s1", "ext-other").await?,
-        Some(f_other.seq)
-    );
+    assert_eq!(store.latest_checkpoint_seq("s1").await?, Some(f1.seq));
 
     store
         .append_event(
@@ -485,12 +500,52 @@ async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), St
             },
         )
         .await?;
-    assert_eq!(store.latest_checkpoint_seq("s1", "ext-1").await?, None);
+    assert_eq!(store.latest_checkpoint_seq("s1").await?, None);
 
-    store
-        .append_event(Some("s1"), Event::SessionCleared)
-        .await?;
+    // 存量 v4 库中遗留的 session_cleared 行仍保持交接边界并在解码时优雅跳过。
+    sqlx::query(
+        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (100, 's1', 'session_cleared', '{\"type\":\"session_cleared\"}')",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(query_err)?;
     assert!(!store.has_handoff_events_after("s1", 0).await?);
+    let legacy_clear_read = store.list_session_events_before("s1", None, 20).await?;
+    assert!(!legacy_clear_read.is_empty());
+
+    // 存量 v4 库中旧版 context_updated(reset=clear) 与旧版单题 question_requested 均无损兼容解码。
+    sqlx::query(
+        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES \
+         (101, 's1', 'context_updated', '{\"type\":\"context_updated\",\"used\":0,\"limit\":0,\"measured\":false,\"reset\":\"clear\"}'), \
+         (102, 's1', 'question_requested', '{\"type\":\"question_requested\",\"request\":{\"id\":\"q-old\",\"session_id\":\"s1\",\"prompt\":\"继续吗\",\"options\":[{\"id\":\"y\",\"label\":\"是\"}],\"created_at\":102}}')",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(query_err)?;
+    let decoded = store.list_session_events_before("s1", None, 5).await?;
+    assert!(decoded.iter().any(|env| matches!(
+        &env.event,
+        Event::ContextUpdated {
+            reset: Some(ContextResetKind::Switch),
+            ..
+        }
+    )));
+    assert!(decoded.iter().any(|env| matches!(
+        &env.event,
+        Event::QuestionRequested { request }
+            if request.id == "q-old"
+                && request.items.len() == 1
+                && request.items[0].prompt == "继续吗"
+                && request.items[0].options.len() == 1
+    )));
+    let telemetry = store.list_session_telemetry_events("s1").await?;
+    assert!(telemetry.iter().any(|env| matches!(
+        &env.event,
+        Event::ContextUpdated {
+            reset: Some(ContextResetKind::Switch),
+            ..
+        }
+    )));
 
     // 合批落盘：clear_auto_continue_paused=false 保留暂停标记；为 true 时同事务原子清除并落盘多事件。
     assert!(store.set_auto_continue_paused("s1", true).await?);

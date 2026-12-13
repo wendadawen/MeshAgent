@@ -1,16 +1,12 @@
-//! 原生连接引擎抽象接口。
+//! 原生连接引擎核心数据结构与错误定义。
 //!
-//! 将“连接与续传逻辑”和各操作系统的“Hub 列表与凭证保存”彻底解耦。
-
-use std::sync::Mutex;
+//! 定义多 Hub 配置、连接状态快照、实时事件与统一错误映射，供桌面端与移动端共享。
 
 use std::fmt;
 
-use async_trait::async_trait;
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply, ServerInfo};
+use mesh_protocol::{ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, ServerInfo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::broadcast;
 
 /// 连接引擎统一错误。
 #[derive(Debug, Error)]
@@ -145,6 +141,9 @@ pub enum ConnectionState {
         latency_ms: Option<u64>,
         #[serde(default)]
         via: ConnectionVia,
+        /// 握手 `Welcome` 下发的本端 Link 信息（免去建连后额外一次 `CurrentLink` RTT）。
+        #[serde(default)]
+        link: Option<LinkInfo>,
     },
     Reconnecting {
         attempt: u32,
@@ -164,120 +163,4 @@ pub enum HubEvent {
         hub_id: String,
         envelope: EventEnvelope,
     },
-}
-
-/// Hub 连接池核心抽象接口。
-#[async_trait]
-pub trait HubConnector: Send + Sync {
-    /// 注册并启动对某个 Hub 的持久连接（含自动心跳与秒级重连）。
-    async fn connect(&self, config: HubConfig) -> Result<(), ConnectorError>;
-    /// 断开并移除指定 Hub。
-    async fn disconnect(&self, hub_id: &str) -> Result<(), ConnectorError>;
-    /// 获取指定 Hub 当前连接状态。
-    async fn state(&self, hub_id: &str) -> Option<ConnectionState>;
-    /// 向指定 Hub 发送强类型 RPC 指令并等待带超时的响应。
-    async fn send_command(&self, hub_id: &str, command: Command) -> Result<Reply, ConnectorError>;
-    /// 订阅全部 Hub 的实时事件与连接状态变更。
-    fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
-}
-
-/// Link 本地保存的 Hub 列表与凭证（桌面端私有文件 / 移动端安全存储 / 内存测试实现）。
-pub trait HubStore: Send + Sync {
-    /// 按添加顺序列出已保存的 Hub。
-    fn list(&self) -> Result<Vec<HubConfig>, ConnectorError>;
-    /// 新增或更新（同一 `hub_id` 原位替换）。
-    fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError>;
-    fn remove(&self, hub_id: &str) -> Result<(), ConnectorError>;
-    /// 锁内原子更新单个已保存 Hub 的局部字段（闭包返回 `true` 才写盘），杜绝并发读-改-写丢失更新。
-    fn mutate_hub(
-        &self,
-        hub_id: &str,
-        change: Box<dyn FnOnce(&mut HubConfig) -> bool + Send>,
-    ) -> Result<Option<HubConfig>, ConnectorError> {
-        let Some(mut hub) = self.list()?.into_iter().find(|item| item.hub_id == hub_id) else {
-            return Ok(None);
-        };
-        if change(&mut hub) {
-            self.save(&hub)?;
-        }
-        Ok(Some(hub))
-    }
-}
-
-/// 内存实现（供单元测试使用）。
-#[derive(Debug, Default)]
-pub struct MemoryHubStore {
-    hubs: Mutex<Vec<HubConfig>>,
-}
-
-impl MemoryHubStore {
-    fn hubs(&self) -> Result<std::sync::MutexGuard<'_, Vec<HubConfig>>, ConnectorError> {
-        self.hubs
-            .lock()
-            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))
-    }
-}
-
-impl HubStore for MemoryHubStore {
-    fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
-        Ok(self.hubs()?.clone())
-    }
-
-    fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
-        upsert_hub(&mut *self.hubs()?, hub.clone());
-        Ok(())
-    }
-
-    fn remove(&self, hub_id: &str) -> Result<(), ConnectorError> {
-        self.hubs()?.retain(|hub| hub.hub_id != hub_id);
-        Ok(())
-    }
-
-    fn mutate_hub(
-        &self,
-        hub_id: &str,
-        change: Box<dyn FnOnce(&mut HubConfig) -> bool + Send>,
-    ) -> Result<Option<HubConfig>, ConnectorError> {
-        let mut hubs = self.hubs()?;
-        let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
-            return Ok(None);
-        };
-        let _ = change(target);
-        Ok(Some(target.clone()))
-    }
-}
-
-/// 同一 Hub 原位替换，新 Hub 追加到末尾（各平台实现共用）。
-pub fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
-    match hubs.iter_mut().find(|item| item.hub_id == hub.hub_id) {
-        Some(existing) => *existing = hub,
-        None => hubs.push(hub),
-    }
-}
-
-/// 当 Hub 远端名称发生变化时，原子同步刷新本地 `HubStore` 中的持久化名称（无变化时不写盘）。
-pub fn sync_hub_name(
-    store: &dyn HubStore,
-    hub_id: &str,
-    name: &str,
-) -> Result<bool, ConnectorError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Ok(false);
-    }
-    let next = trimmed.to_owned();
-    let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = std::sync::Arc::clone(&changed);
-    let _ = store.mutate_hub(
-        hub_id,
-        Box::new(move |hub| {
-            if hub.name == next {
-                return false;
-            }
-            hub.name = next;
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            true
-        }),
-    )?;
-    Ok(changed.load(std::sync::atomic::Ordering::Relaxed))
 }

@@ -2,7 +2,7 @@
 //! 停止全部范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, wait_for_event};
-use mesh_connector::{ConnectorError, HubConnector, HubEvent, HubPool};
+use mesh_connector::{ConnectorError, HubEvent, HubPool};
 use mesh_protocol::{
     CollabChild, CollabTurn, CollabTurnStatus, Command, ErrorCode, Event, EventEnvelope,
     PermissionMode, ProviderKind, Reply, Session, SessionStatus, TurnKind,
@@ -174,7 +174,6 @@ async fn seed_collab_turn(
         model: Some("mock-fast".into()),
         provider: Some(ProviderKind::Mock),
         usage: None,
-        external_id: None,
     };
     let finished = store
         .append_event(Some(child_id), fin_ev)

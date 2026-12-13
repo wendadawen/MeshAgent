@@ -225,21 +225,12 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
     let dragged = web
-        .cdp_extract_text("stream-a", true)
+        .cdp_extract_selection("stream-a")
         .await
         .map_err(|e| e.to_string())?;
     assert!(
         dragged.contains("MeshAgent"),
         "真实拖拽选区提取失败，实际={dragged:?}"
-    );
-
-    let full_text = web
-        .cdp_extract_text("stream-a", false)
-        .await
-        .map_err(|e| e.to_string())?;
-    assert!(
-        full_text.contains("Hello MeshAgent Copyable"),
-        "全文提取缺少目标文本，实际={full_text:?}"
     );
 
     // 聚焦输入框并发送 Cmd+A (modifiers=4)，验证原生编辑快捷键选区提取
@@ -267,7 +258,7 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
     let selected_input = web
-        .cdp_extract_text("stream-a", true)
+        .cdp_extract_selection("stream-a")
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(

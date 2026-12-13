@@ -6,7 +6,8 @@ use mesh_protocol::{CollabTurn, CollabTurnStatus, EventEnvelope, Session};
 use sqlx::{FromRow, SqlitePool};
 
 use super::codec::{
-    EventRow, SESSION_COLS, SessionRow, as_i64, enum_token, opt_i64, opt_u64, parse_enum, query_err,
+    EventRow, SESSION_COLS, SessionRow, as_i64, decode_envelopes, enum_token, opt_i64, opt_u64,
+    parse_enum, query_err,
 };
 use crate::storage::traits::StoreError;
 
@@ -428,7 +429,5 @@ pub(super) async fn list_events_range(
         .await
         .map_err(query_err)?,
     };
-    rows.into_iter()
-        .map(|row| row.into_envelope(attachments_dir))
-        .collect()
+    decode_envelopes(rows, attachments_dir)
 }

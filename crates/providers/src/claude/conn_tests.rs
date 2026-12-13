@@ -23,8 +23,6 @@ fn test_state(
     let ext = external_id.map(str::to_owned);
     let state = Arc::new(ClaudeState {
         bin: PathBuf::from("claude"),
-        scope: mesh_execution::SessionScope::new(&std::env::temp_dir(), "claude-test")
-            .expect("测试范围"),
         cwd: std::env::temp_dir(),
         env: Vec::new(),
         mcp_servers: Vec::new(),

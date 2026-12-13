@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command as StdCommand;
 
 use crate::common::*;
-use mesh_connector::{ConnectorError, HubConnector};
+use mesh_connector::ConnectorError;
 use mesh_protocol::{Command, ErrorCode, GitStatusFile, Reply};
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -143,7 +143,6 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     let sid = create_session(&pool, "gitview", &project_dir).await?;
 
     let Reply::WorkspaceGitGraph {
-        dirty_count,
         dirty_files,
         commits,
         ..
@@ -162,7 +161,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         return Err("期望 WorkspaceGitGraph 响应".into());
     };
 
-    assert_eq!(dirty_count as usize, dirty_files.len());
+    assert!(!dirty_files.is_empty());
     assert!(
         dirty_files
             .iter()

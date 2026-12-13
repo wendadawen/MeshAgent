@@ -325,7 +325,7 @@ impl NoiseCipher {
 }
 
 /// 包装任意底层 `Channel` 与 `NoiseCipher` 的端到端加密通道。
-pub struct EncryptedChannel {
+pub(crate) struct EncryptedChannel {
     inner: Box<dyn Channel>,
     cipher: NoiseCipher,
     send_gate: Mutex<()>,
@@ -436,22 +436,18 @@ pub(crate) fn require_pinned_pub_key(
     Ok(key)
 }
 
-/// 客户端（发起方）按固定或临时密钥对执行带公钥钉扎的 Noise XX 握手。
+/// 客户端（发起方）按临时密钥对执行带公钥钉扎的 Noise XX 握手。
 pub(crate) async fn handshake_pinned_initiator(
     inner: Box<dyn Channel>,
-    keypair: Option<&NoiseKeypair>,
     pinned_pub_key: &str,
 ) -> Result<Box<dyn Channel>, TransportError> {
-    let kp = match keypair {
-        Some(kp) => kp.clone(),
-        None => NoiseKeypair::generate()?,
-    };
+    let kp = NoiseKeypair::generate()?;
     let enc = handshake_initiator(inner, &kp, Some(pinned_pub_key)).await?;
     Ok(Box::new(enc))
 }
 
 /// 客户端（发起方）执行 Noise XX 三步握手，并校验 Hub 静态公钥（若指定）。
-pub async fn handshake_initiator(
+pub(crate) async fn handshake_initiator(
     inner: Box<dyn Channel>,
     local_keypair: &NoiseKeypair,
     expected_remote_pub_b64: Option<&str>,
@@ -523,7 +519,7 @@ async fn run_initiator(
 }
 
 /// 服务端（响应方）执行 Noise XX 三步握手。
-pub async fn handshake_responder(
+pub(crate) async fn handshake_responder(
     inner: Box<dyn Channel>,
     local_keypair: &NoiseKeypair,
 ) -> Result<EncryptedChannel, TransportError> {

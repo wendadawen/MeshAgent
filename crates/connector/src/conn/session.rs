@@ -2,23 +2,22 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
+    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, RpcResult,
+    ServerFrame,
 };
-use mesh_transport::{Channel, Endpoint, TransportError};
+use mesh_transport::{Channel, TransportError};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::traits::{ConnectionState, ConnectionVia, ConnectorError};
 
-use super::routes::build_endpoints;
+use super::routes::{DialError, dial_candidates};
 use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled};
 
-/// 存在中继回退时单条局域网地址的快速探测上限，避免离开局域网后被 TCP SYN 超时拖慢。
-pub(super) const LAN_FALLBACK_PROBE: Duration = Duration::from_secs(2);
 /// 单连接最大同时在途 RPC 数量上限，防超时后堆积泄漏。
 const MAX_PENDING_RPCS: usize = 256;
 
@@ -27,6 +26,7 @@ struct LiveView {
     latest_seq: u64,
     latency_ms: Option<u64>,
     via: ConnectionVia,
+    link: Option<LinkInfo>,
 }
 
 enum Beat {
@@ -123,131 +123,30 @@ impl ConnMachine {
     }
 
     async fn open_channel(&self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
-        let candidates = build_endpoints(&self.args.config);
-        if candidates.is_empty() {
-            let reason = match self.args.config.network_mode {
-                crate::NetworkMode::RelayOnly => "仅中继模式未配置中继地址，请切回自动或配置中继",
-                crate::NetworkMode::LanOnly => "仅局域网模式没有可用地址，请切回自动或重新配对",
-                crate::NetworkMode::Auto => "没有可用的局域网或中继地址",
-            };
-            return Err(SessionEnd::Rejected(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                reason,
-            )));
-        }
-        let mut last_error = String::from("连接失败");
-        let mut relay_key_rejected: Option<String> = None;
-        let mut lan_key_rejected: Option<String> = None;
-        let mut relay_transient_failed = false;
-
-        // 按连续的通道类型分组：同批局域网多网卡/VPN IP 并发竞速，避免 4G/5G 下串行超时拖爆中继回退。
-        let mut groups: Vec<(ConnectionVia, Vec<Endpoint>)> = Vec::new();
-        for (via, endpoint) in candidates {
-            if let Some(last) = groups.last_mut()
-                && last.0 == via
-            {
-                last.1.push(endpoint);
-            } else {
-                groups.push((via, vec![endpoint]));
-            }
-        }
-        let group_count = groups.len();
-        for (idx, (via, endpoints)) in groups.into_iter().enumerate() {
-            let has_more = idx + 1 < group_count;
-            let dial_limit = if matches!(via, ConnectionVia::Lan) && has_more {
-                self.args.timing.handshake_timeout.min(LAN_FALLBACK_PROBE)
-            } else {
-                self.args.timing.handshake_timeout
-            };
-            match self.race_endpoints(endpoints, dial_limit).await {
-                Ok(channel) => return Ok((channel, via)),
-                Err(RaceError::Cancelled) => return Err(SessionEnd::Cancelled),
-                Err(RaceError::KeyMismatch(detail)) => {
-                    match via {
-                        ConnectionVia::Relay => relay_key_rejected = Some(detail.clone()),
-                        ConnectionVia::Lan => lan_key_rejected = Some(detail.clone()),
+        dial_candidates(
+            &self.args.dialer,
+            &self.args.config,
+            self.args.timing.handshake_timeout,
+            Some(&self.cancel_rx),
+        )
+        .await
+        .map_err(|err| match err {
+            DialError::NoEndpoints => {
+                let reason = match self.args.config.network_mode {
+                    crate::NetworkMode::RelayOnly => {
+                        "仅中继模式未配置中继地址，请切回自动或配置中继"
                     }
-                    last_error = detail;
-                }
-                Err(RaceError::Transient(msg)) => {
-                    if matches!(via, ConnectionVia::Relay) {
-                        relay_transient_failed = true;
-                    }
-                    last_error = msg;
-                }
+                    crate::NetworkMode::LanOnly => "仅局域网模式没有可用地址，请切回自动或重新配对",
+                    crate::NetworkMode::Auto => "没有可用的局域网或中继地址",
+                };
+                SessionEnd::Rejected(ErrorPayload::new(ErrorCode::InvalidInput, reason))
             }
-        }
-        // 中继按 hub_id 精准路由，公钥失配必为中间人或 Hub 重置，立即 Rejected；
-        // 若仅局域网旧 IP 遇公钥失配且中继遭遇临时断网抖动，则继续退避重连等待中继恢复。
-        if let Some(detail) = relay_key_rejected {
-            return Err(SessionEnd::Rejected(ErrorPayload::new(
-                ErrorCode::HubKeyMismatch,
-                detail,
-            )));
-        }
-        if !relay_transient_failed && let Some(detail) = lan_key_rejected {
-            return Err(SessionEnd::Rejected(ErrorPayload::new(
-                ErrorCode::HubKeyMismatch,
-                detail,
-            )));
-        }
-        Err(SessionEnd::Lost(last_error))
-    }
-
-    /// 并发竞速同一组候选端点：任一成功立即胜出并中止其余在途探测，整体受同一上限超时约束。
-    async fn race_endpoints(
-        &self,
-        endpoints: Vec<Endpoint>,
-        dial_limit: Duration,
-    ) -> Result<Box<dyn Channel>, RaceError> {
-        let mut tasks = tokio::task::JoinSet::new();
-        for endpoint in endpoints {
-            let transport = Arc::clone(&self.args.transport);
-            tasks.spawn(async move { transport.connect(&endpoint).await });
-        }
-        let deadline = tokio::time::sleep(dial_limit);
-        tokio::pin!(deadline);
-        let mut cancel_rx = self.cancel_rx.clone();
-        let mut key_err: Option<String> = None;
-        let mut last_err = String::from("建立通道超时");
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = until_cancelled(&mut cancel_rx) => {
-                    tasks.abort_all();
-                    return Err(RaceError::Cancelled);
-                }
-                _ = &mut deadline => {
-                    tasks.abort_all();
-                    break;
-                }
-                next = tasks.join_next() => {
-                    let Some(joined) = next else {
-                        break;
-                    };
-                    match joined {
-                        Ok(Ok(channel)) => {
-                            tasks.abort_all();
-                            return Ok(channel);
-                        }
-                        Ok(Err(TransportError::PublicKeyMismatch(detail))) => {
-                            key_err = Some(detail.clone());
-                            last_err = detail;
-                        }
-                        Ok(Err(err)) => {
-                            last_err = err.to_string();
-                        }
-                        Err(_) => {}
-                    }
-                }
+            DialError::Cancelled => SessionEnd::Cancelled,
+            DialError::KeyMismatch(detail) => {
+                SessionEnd::Rejected(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
             }
-        }
-        if let Some(detail) = key_err {
-            Err(RaceError::KeyMismatch(detail))
-        } else {
-            Err(RaceError::Transient(last_err))
-        }
+            DialError::Transient(msg) => SessionEnd::Lost(msg),
+        })
     }
 
     async fn drive(&mut self, io: &mut ConnIo, via: ConnectionVia) -> SessionEnd {
@@ -274,55 +173,47 @@ impl ConnMachine {
         send_client(&io.outgoing, &hello)?;
         let deadline = Instant::now() + self.args.timing.handshake_timeout;
         let mut cancel_rx = self.cancel_rx.clone();
-        loop {
-            let wake = tokio::select! {
-                biased;
-                _ = until_cancelled(&mut cancel_rx) => Wake::Cancel,
-                incoming = io.incoming.recv() => Wake::Incoming(incoming),
-                _ = tokio::time::sleep_until(deadline) => Wake::Timer,
-            };
-            match wake {
-                Wake::Cancel => return Err(SessionEnd::Cancelled),
-                Wake::ProbeNow => {}
-                Wake::Timer => return Err(SessionEnd::Lost("握手超时".into())),
-                Wake::Rpc(_) => {}
-                Wake::Incoming(Some(Ok(Some(bytes)))) => {
-                    let frame = decode_server(&bytes)?;
-                    match frame {
-                        ServerFrame::Welcome {
-                            server, latest_seq, ..
-                        } => {
-                            // 首次连接或 Hub 清库重建导致本地游标大于服务端最新序号时，对齐到 Welcome 序号。
-                            if since_seq.is_none_or(|seq| seq > latest_seq) {
-                                self.last_seq = latest_seq;
-                            }
-                            self.synced = true;
-                            self.save_cursor();
-                            self.attempt = 0;
-                            self.backoff = self.args.timing.backoff_initial;
-                            return Ok(LiveView {
-                                server,
-                                latest_seq,
-                                latency_ms: None,
-                                via,
-                            });
+        tokio::select! {
+            biased;
+            _ = until_cancelled(&mut cancel_rx) => Err(SessionEnd::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(SessionEnd::Lost("握手超时".into())),
+            incoming = io.incoming.recv() => match incoming {
+                Some(Ok(Some(bytes))) => match decode_server(&bytes)? {
+                    ServerFrame::Welcome {
+                        server,
+                        latest_seq,
+                        link,
+                        ..
+                    } => {
+                        // 首次连接或 Hub 清库重建导致本地游标大于服务端最新序号时，对齐到 Welcome 序号。
+                        if since_seq.is_none_or(|seq| seq > latest_seq) {
+                            self.last_seq = latest_seq;
                         }
-                        ServerFrame::Rejected { error } => {
-                            // 瞬态传输/限流类拒绝走指数退避重连，绝不永久终止自动重连。
-                            if matches!(error.code, ErrorCode::Transport | ErrorCode::Timeout) {
-                                return Err(SessionEnd::Lost(error.detail));
-                            }
-                            return Err(SessionEnd::Rejected(error));
-                        }
-                        _ => return Err(SessionEnd::Lost("握手响应无效".into())),
+                        self.synced = true;
+                        self.save_cursor();
+                        self.attempt = 0;
+                        self.backoff = self.args.timing.backoff_initial;
+                        Ok(LiveView {
+                            server,
+                            latest_seq,
+                            latency_ms: None,
+                            via,
+                            link,
+                        })
                     }
-                }
-                Wake::Incoming(Some(Ok(None))) => {
-                    return Err(SessionEnd::Lost("握手时连接关闭".into()));
-                }
-                Wake::Incoming(Some(Err(err))) => return Err(SessionEnd::Lost(err.to_string())),
-                Wake::Incoming(None) => return Err(SessionEnd::Lost("读通道已关闭".into())),
-            }
+                    ServerFrame::Rejected { error } => {
+                        // 瞬态传输/限流类拒绝走指数退避重连，绝不永久终止自动重连。
+                        if matches!(error.code, ErrorCode::Transport | ErrorCode::Timeout) {
+                            return Err(SessionEnd::Lost(error.detail));
+                        }
+                        Err(SessionEnd::Rejected(error))
+                    }
+                    _ => Err(SessionEnd::Lost("握手响应无效".into())),
+                },
+                Some(Ok(None)) => Err(SessionEnd::Lost("握手时连接关闭".into())),
+                Some(Err(err)) => Err(SessionEnd::Lost(err.to_string())),
+                None => Err(SessionEnd::Lost("读通道已关闭".into())),
+            },
         }
     }
 
@@ -333,7 +224,7 @@ impl ConnMachine {
             next: Instant::now(),
         };
         let mut cancel_rx = self.cancel_rx.clone();
-        let hub_id = self.args.slot_id.clone();
+        let hub_id = self.hub_id().to_owned();
         let mut last_wall = std::time::SystemTime::now();
         let end = loop {
             // 检测 Android Doze / 系统休眠导致的壁钟跳变，立即缩短探活窗口避免假在线盲区；
@@ -365,8 +256,8 @@ impl ConnMachine {
             match wake {
                 Wake::Cancel => break SessionEnd::Cancelled,
                 Wake::ProbeNow => {
-                    last_wall = std::time::SystemTime::now();
-                    let token_ts = chrono::Utc::now().timestamp_millis();
+                    last_wall = SystemTime::now();
+                    let token_ts = now_millis();
                     let frame = ClientFrame::Heartbeat { ts: token_ts };
                     if let Err(end) = send_client(&io.outgoing, &frame) {
                         break end;
@@ -432,9 +323,7 @@ impl ConnMachine {
                     }
                     Beat::Idle { .. } => {
                         pending.retain(|_, tx| !tx.is_closed());
-                        let frame = ClientFrame::Heartbeat {
-                            ts: chrono::Utc::now().timestamp_millis(),
-                        };
+                        let frame = ClientFrame::Heartbeat { ts: now_millis() };
                         if let Err(end) = send_client(&io.outgoing, &frame) {
                             break end;
                         }
@@ -461,7 +350,7 @@ impl ConnMachine {
     ) -> Result<(), SessionEnd> {
         match decode_server(bytes)? {
             ServerFrame::HeartbeatAck { ts } => {
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = now_millis();
                 view.latency_ms = Some(u64::try_from(now.saturating_sub(ts)).unwrap_or(0));
                 let ack_ok = match beat {
                     Beat::WaitAck { .. } => true,
@@ -507,10 +396,10 @@ impl ConnMachine {
     }
 
     fn on_event(&mut self, envelope: EventEnvelope, view: &mut LiveView) {
-        // `seq == 0` 为工作区瞬态流式帧（PTY 字节、后台任务日志、CDP 画面），直接透传且不污染聊天续传游标。
+        // `seq == 0` 为工作区瞬态流式帧（后台任务变化、CDP 画面），直接透传且不污染聊天续传游标。
         if envelope.seq == 0 {
             let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
-                hub_id: self.args.slot_id.clone(),
+                hub_id: self.hub_id().to_owned(),
                 envelope,
             });
             return;
@@ -531,7 +420,7 @@ impl ConnMachine {
             });
         }
         let _ = self.args.events_tx.send(crate::traits::HubEvent::Envelope {
-            hub_id: self.args.slot_id.clone(),
+            hub_id: self.hub_id().to_owned(),
             envelope,
         });
     }
@@ -542,8 +431,15 @@ impl ConnMachine {
             latest_seq: view.latest_seq,
             latency_ms: view.latency_ms,
             via: view.via,
+            link: view.link.clone(),
         });
     }
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn fail_pending(
@@ -565,12 +461,6 @@ fn send_client(tx: &mpsc::Sender<Vec<u8>>, frame: &ClientFrame) -> Result<(), Se
         mpsc::error::TrySendError::Full(_) => SessionEnd::Lost("发送队列已满，链路疑似失活".into()),
         mpsc::error::TrySendError::Closed(_) => SessionEnd::Lost("发送通道已关闭".into()),
     })
-}
-
-enum RaceError {
-    Cancelled,
-    KeyMismatch(String),
-    Transient(String),
 }
 
 fn decode_server(bytes: &[u8]) -> Result<ServerFrame, SessionEnd> {

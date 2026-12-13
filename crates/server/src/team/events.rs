@@ -117,10 +117,11 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
             });
         }
         Event::QuestionRequested { request } if request.awaiting_parent => {
+            let prompt = request.summary();
             let epoch = coord.questions.lock().await.register_incoming(
                 &sid,
                 &request.id,
-                &request.prompt,
+                &prompt,
                 request.deferred,
             );
             if let Some(epoch) = epoch {

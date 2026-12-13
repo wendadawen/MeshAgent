@@ -10,18 +10,34 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# 默认开启 android 下载验签栈以便工作区统一校验；桌面端通过 default-features = false 剔除重依赖。
+default = ["android"]
+android = [
+    "dep:base64",
+    "dep:futures-util",
+    "dep:hex",
+    "dep:minisign-verify",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:semver",
+    "dep:sha2",
+    "dep:tracing",
+    "dep:webpki-roots",
+]
+
 [dependencies]
-base64.workspace = true
-futures-util.workspace = true
-hex.workspace = true
-minisign-verify = "0.3"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-semver = "1"
+base64 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+minisign-verify = { version = "0.3", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"], optional = true }
+rustls = { workspace = true, optional = true }
+semver = { version = "1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 tokio.workspace = true
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
 url = "2"
-webpki-roots = "1"
+webpki-roots = { workspace = true, optional = true }

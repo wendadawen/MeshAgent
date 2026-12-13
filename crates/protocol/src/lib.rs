@@ -6,19 +6,16 @@
 /// Hub 与本机启动器共用的默认相对目录。显式指定的数据目录不拼接此路径。
 pub const DEFAULT_HUB_SUBDIR: &str = ".meshagent/v4";
 
-mod agent;
 pub mod collab;
 pub mod command;
 pub mod error;
 pub mod event;
 pub mod model;
 mod model_prefs;
-pub mod pairing;
 mod usage;
 pub mod wire;
 pub mod workspace;
 
-pub use agent::AgentProfile;
 pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
 pub use command::{Command, Reply, RpcResult};
 pub use error::{ErrorCode, ErrorPayload};
@@ -26,12 +23,11 @@ pub use event::{Event, EventEnvelope, HubScope, TurnKind};
 pub use model::{
     ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
     DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, ImageAttachment, LinkInfo,
-    MAX_TURN_INFERENCES, ModelInfo, ModelPref, ModelPrefs, PermissionMode, ProviderInfo,
-    ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
-    QuotaBucket, QuotaSource, ServerInfo, Session, SessionProcessInfo, SessionStats, SessionStatus,
-    TurnInference, TurnUsage,
+    MAX_TURN_INFERENCES, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode,
+    ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest,
+    QueuedMessage, QuotaBucket, ServerInfo, Session, SessionProcessInfo, SessionStats,
+    SessionStatus, TurnInference, TurnUsage,
 };
-pub use pairing::{PAIRING_PREFIX, PairingError, PairingPayload};
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
@@ -46,15 +42,15 @@ mod ts_export {
 
     use crate::{
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
-        CdpTargetInfo, ClientFrame, CollabChild, CollabTurn, CollabTurnStatus, Command,
-        ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
-        Event, EventEnvelope, ExternalMcpServer, FileContent, FileEntry, FileSearchMatch,
-        GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile, HubScope,
-        HubSettings, ImageAttachment, LinkInfo, ModelInfo, ModelPref, ModelPrefs, PairingPayload,
-        PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem, QuestionOption,
-        QuestionRequest, QueuedMessage, QuotaBucket, QuotaSource, Reply, RpcResult, ServerFrame,
-        ServerInfo, Session, SessionProcessEntry, SessionProcessInfo, SessionStats, SessionStatus,
-        TurnInference, TurnKind, TurnUsage, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
+        CdpTargetInfo, CollabChild, CollabTurn, CollabTurnStatus, Command, ContextResetKind,
+        ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
+        ExternalMcpServer, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
+        GitCommitInfo, GitFileChange, GitStatusFile, HubScope, HubSettings, ImageAttachment,
+        LinkInfo, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo,
+        ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
+        QuotaBucket, Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
+        SessionStats, SessionStatus, TurnInference, TurnKind, TurnUsage, WebBrowserInfo,
+        WebCdpInputEvent, WebCdpNavAction,
     };
 
     #[test]
@@ -68,6 +64,7 @@ mod ts_export {
             PermissionMode::export_all_to(&out_dir),
             SessionStatus::export_all_to(&out_dir),
             ModelInfo::export_all_to(&out_dir),
+            ModelSelection::export_all_to(&out_dir),
             ModelPref::export_all_to(&out_dir),
             ModelPrefs::export_all_to(&out_dir),
             AutoCompactSpec::export_all_to(&out_dir),
@@ -94,14 +91,11 @@ mod ts_export {
             CollabTurnStatus::export_all_to(&out_dir),
             CollabTurn::export_all_to(&out_dir),
             CollabChild::export_all_to(&out_dir),
-            QuotaSource::export_all_to(&out_dir),
             QuotaBucket::export_all_to(&out_dir),
             ProviderQuota::export_all_to(&out_dir),
             ExternalMcpServer::export_all_to(&out_dir),
-            PairingPayload::export_all_to(&out_dir),
             ErrorCode::export_all_to(&out_dir),
             ErrorPayload::export_all_to(&out_dir),
-            RpcResult::export_all_to(&out_dir),
             Command::export_all_to(&out_dir),
             Reply::export_all_to(&out_dir),
             BgTaskKind::export_all_to(&out_dir),
@@ -111,8 +105,6 @@ mod ts_export {
             HubScope::export_all_to(&out_dir),
             TurnKind::export_all_to(&out_dir),
             Event::export_all_to(&out_dir),
-            ClientFrame::export_all_to(&out_dir),
-            ServerFrame::export_all_to(&out_dir),
             FileEntry::export_all_to(&out_dir),
             FileContent::export_all_to(&out_dir),
             FileSearchMatch::export_all_to(&out_dir),

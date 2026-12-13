@@ -1,8 +1,7 @@
 //! 第 3 阶段端到端测试：会话中途无损切换 Agent 上下文交接 + 厂商额度来源。
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, send_text, wait_for_event};
-use mesh_connector::HubConnector;
-use mesh_protocol::{Command, Event, ProviderKind, Reply};
+use mesh_protocol::{Command, Event, ModelSelection, ProviderKind, Reply};
 
 #[tokio::test]
 async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
@@ -22,11 +21,7 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
             "e2e-p3",
             Command::CreateSession {
                 provider: ProviderKind::Mock,
-                model: None,
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
+                selection: ModelSelection::default(),
                 cwd: None,
                 title: Some("中途切 Agent 会话".into()),
                 permission: None,
@@ -53,11 +48,10 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
             Command::SwitchSessionAgent {
                 session_id: sid.clone(),
                 provider: ProviderKind::Mock,
-                model: Some("mock-pro".into()),
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
+                selection: ModelSelection {
+                    model: Some("mock-pro".into()),
+                    ..ModelSelection::default()
+                },
             },
         )
         .await

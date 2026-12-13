@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::run_ignored_case;
-use mesh_connector::{HubConnector, HubPool};
+use mesh_connector::HubPool;
 use mesh_protocol::{Command, Event, PermissionMode, ProviderKind, Reply};
 use tokio::process::Command as ProcessCommand;
 use uuid::Uuid;

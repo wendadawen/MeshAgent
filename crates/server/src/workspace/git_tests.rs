@@ -89,7 +89,6 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
     let ops = LocalGitOps::new();
     let graph = ops.git_graph(&root, 20, None, None).await?;
     assert!(!graph.branches.is_empty());
-    assert_eq!(graph.dirty_count, 1);
     assert_eq!(graph.dirty_files.len(), 1);
     assert_eq!(graph.dirty_files[0].path, "dirty.txt");
     let (dirty_diff, _) = ops.git_diff(&root, Some("dirty.txt"), false).await?;

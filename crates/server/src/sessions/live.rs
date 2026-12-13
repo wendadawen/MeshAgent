@@ -70,6 +70,9 @@ pub(super) struct LiveState {
     pub applied_auto_compact: Option<String>,
     /// 本轮执行中发生切模型/切档位，收尾时清零 `context_limit`，防旧模型尾包污染新模型。
     pub reset_context_on_finish: bool,
+    /// Hub 内部维护的跨 Agent / 断线交接断点序号（与 `sessions.handoff_after_seq` 同步，不下发客户端）。
+    pub handoff_after_seq: Option<u64>,
+    handoff_dirty: bool,
 }
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
@@ -82,6 +85,7 @@ pub(super) struct FinishedTurn {
     pub wait_ms: u64,
     pub hold_queue: bool,
     pub reset_failed_handoff_driver: bool,
+    pub handoff_after_seq_update: Option<Option<u64>>,
 }
 
 impl LiveState {
@@ -120,10 +124,18 @@ impl LiveState {
 
     /// 轮次未确认时保留最早断点，下次由本会话的事件重建输入，不根据原生 ID 猜测。
     pub(super) fn preserve_turn_input(&mut self) {
-        if let Some(seq) = self.turn_input_seq {
-            self.session
-                .handoff_after_seq
-                .get_or_insert(seq.saturating_sub(1));
+        if let Some(seq) = self.turn_input_seq
+            && self.handoff_after_seq.is_none()
+        {
+            self.handoff_after_seq = Some(seq.saturating_sub(1));
+            self.handoff_dirty = true;
+        }
+    }
+
+    fn set_handoff_after_seq(&mut self, next: Option<u64>) {
+        if self.handoff_after_seq != next {
+            self.handoff_after_seq = next;
+            self.handoff_dirty = true;
         }
     }
 
@@ -149,11 +161,11 @@ impl LiveState {
             let keep_thread =
                 ok || (interrupted && self.session.external_id.is_some() && turn_progressed);
             if keep_thread {
-                self.session.handoff_after_seq = None;
+                self.set_handoff_after_seq(None);
             } else {
-                let resumed = self.session.handoff_after_seq.is_some_and(|seq| seq > 0);
+                let resumed = self.handoff_after_seq.is_some_and(|seq| seq > 0);
                 self.pending_handoff = (!resumed).then_some(handoff);
-                self.session.handoff_after_seq = Some(0);
+                self.set_handoff_after_seq(Some(0));
                 reset_failed_handoff_driver = self.session.external_id.is_some();
                 self.session.external_id = None;
                 self.session.context_used = None;
@@ -183,6 +195,8 @@ impl LiveState {
         let now = now_ms();
         self.session.updated_at = now;
         self.mark_active(now);
+        let handoff_after_seq_update =
+            std::mem::take(&mut self.handoff_dirty).then_some(self.handoff_after_seq);
         Some(FinishedTurn {
             session: self.session.clone(),
             turn_id,
@@ -192,6 +206,7 @@ impl LiveState {
             wait_ms,
             hold_queue,
             reset_failed_handoff_driver,
+            handoff_after_seq_update,
         })
     }
 
@@ -227,7 +242,7 @@ pub(super) fn is_busy(status: SessionStatus) -> bool {
 }
 
 impl LiveSession {
-    pub(super) fn new(session: Session) -> Self {
+    pub(super) fn new(session: Session, handoff_after_seq: Option<u64>) -> Self {
         let last_active_at = session.updated_at;
         Self {
             inner: Mutex::new(LiveState {
@@ -258,6 +273,8 @@ impl LiveSession {
                 mcp_dirty: false,
                 applied_auto_compact: None,
                 reset_context_on_finish: false,
+                handoff_after_seq,
+                handoff_dirty: false,
             }),
             action: Mutex::new(()),
             driver_init: Mutex::new(()),
@@ -268,13 +285,13 @@ impl LiveSession {
     /// - 驱动已热常驻且配置未脏 -> 返回 `Ok(false)` 走同步快路径；
     /// - 需要拉起/重建 -> 同步校验厂商与目录合法性、异步回收旧脏驱动，返回 `Ok(true)` 走秒回异步冷启动。
     pub(super) async fn prepare_cold_launch(&self, engine: &Engine) -> Result<bool, SessionError> {
-        if is_shutting_down(engine) {
+        if engine.is_shutting_down() {
             return Err(SessionError::Provider(
                 "Hub 正在停机，已拒绝启动新进程".into(),
             ));
         }
         let session = self.inner.lock().await.session.clone();
-        let auto_compact = resolved_auto_compact(engine, &session).await;
+        let auto_compact = engine.resolved_auto_compact(&session).await;
         {
             let state = self.inner.lock().await;
             if state.driver.is_some()
@@ -313,13 +330,13 @@ impl LiveSession {
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
             let _init = self.driver_init.lock().await;
-            if is_shutting_down(engine) {
+            if engine.is_shutting_down() {
                 return Err(SessionError::Provider(
                     "Hub 正在停机，已拒绝启动新进程".into(),
                 ));
             }
             let session = self.inner.lock().await.session.clone();
-            let auto_compact = resolved_auto_compact(engine, &session).await;
+            let auto_compact = engine.resolved_auto_compact(&session).await;
             let (stale_driver, start_gen) = {
                 let mut state = self.inner.lock().await;
                 if state.session.archived {
@@ -368,8 +385,6 @@ impl LiveSession {
             let system_prompt =
                 crate::sessions::prompt::build_system_prompt(&session, &mcp_servers);
             let spec = SessionLaunchSpec {
-                scope: mesh_execution::SessionScope::new(&engine.data_dir, &session.id)
-                    .map_err(|err| SessionError::Provider(err.to_string()))?,
                 cwd,
                 model: session.model.clone(),
                 effort: session.effort.clone(),
@@ -414,7 +429,7 @@ impl LiveSession {
             let now = now_ms();
             let (generation, session_to_emit) = {
                 let mut state = self.inner.lock().await;
-                if is_shutting_down(engine) || launch_obsolete(&state, &session, start_gen) {
+                if engine.is_shutting_down() || launch_obsolete(&state, &session, start_gen) {
                     drop(state);
                     stop_driver(driver).await;
                     return Err(SessionError::Provider(
@@ -533,20 +548,6 @@ impl LiveSession {
     }
 }
 
-async fn resolved_auto_compact(engine: &Engine, session: &Session) -> Option<String> {
-    let raw = engine
-        .auto_compact
-        .read()
-        .await
-        .get(&session.provider)
-        .cloned();
-    mesh_providers::auto_compact::resolve_launch_auto_compact(
-        session.provider,
-        raw.as_deref(),
-        session.context_limit,
-    )
-}
-
 fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> bool {
     let s = &state.session;
     state.driver_gen != start_gen
@@ -558,12 +559,6 @@ fn launch_obsolete(state: &LiveState, expected: &Session, start_gen: u64) -> boo
         || s.thinking != expected.thinking
         || s.context_tier != expected.context_tier
         || s.permission != expected.permission
-}
-
-fn is_shutting_down(engine: &Engine) -> bool {
-    engine
-        .shutting_down
-        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 pub(super) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessage> {

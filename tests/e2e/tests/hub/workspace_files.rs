@@ -3,7 +3,7 @@
 use crate::common::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use mesh_connector::{ConnectorError, HubConnector, HubPool};
+use mesh_connector::{ConnectorError, HubPool};
 use mesh_protocol::{Command, ErrorCode, Event, Reply, RpcResult};
 
 fn preview(session: &str, path: &str) -> Command {

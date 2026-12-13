@@ -4,118 +4,44 @@ mod listener;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 
-use crate::crypto::{NoiseKeypair, handshake_pinned_initiator, require_pinned_pub_key};
-use crate::traits::{Channel, Endpoint, Listener, Transport, TransportError};
-use crate::ws::{
-    PRE_AUTH_READ_LIMIT, WsChannel, build_tls_client_config, connect_client_ws, ws_config,
-};
+use crate::crypto::{handshake_pinned_initiator, require_pinned_pub_key};
+use crate::shared::{percent_decode, ws_config};
+use crate::traits::{Channel, TransportError};
+use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
 
-use listener::WssListener;
+pub use listener::WssListener;
 
-/// WSS 中继传输实现。
-#[derive(Debug, Default, Clone)]
-pub struct WssTransport {
-    hub_identity: Option<(String, Arc<NoiseKeypair>)>,
-    client_keypair: Option<Arc<NoiseKeypair>>,
-    extra_tls_roots: Vec<Vec<u8>>,
-}
-
-impl WssTransport {
-    /// 客户端模式：用于 Link 通过中继拨号连接 Hub。
-    pub fn client(keypair: Option<NoiseKeypair>) -> Self {
-        Self {
-            hub_identity: None,
-            client_keypair: keypair.map(Arc::new),
-            extra_tls_roots: Vec::new(),
-        }
-    }
-
-    /// 服务端模式：用于 Hub 注册到 WSS 中继并接收远端 Link 接入。
-    pub fn for_hub(node_id: String, keypair: NoiseKeypair) -> Self {
-        Self {
-            hub_identity: Some((node_id, Arc::new(keypair))),
-            client_keypair: None,
-            extra_tls_roots: Vec::new(),
-        }
-    }
-
-    /// 附加受信任的 DER 根证书（用于本地自签 TLS 中继端到端测试，绝不跳过证书链校验）。
-    #[doc(hidden)]
-    pub fn with_extra_tls_root_der(mut self, cert_der: Vec<u8>) -> Self {
-        self.extra_tls_roots.push(cert_der);
-        self
-    }
-
-    fn tls_config(&self) -> Result<Option<Arc<rustls::ClientConfig>>, TransportError> {
-        if self.extra_tls_roots.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(build_tls_client_config(&self.extra_tls_roots)?))
-        }
-    }
-}
-
-#[async_trait]
-impl Transport for WssTransport {
-    fn name(&self) -> &'static str {
-        "wss"
-    }
-
-    async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
-        match endpoint {
-            Endpoint::WssRelay {
-                relay_url,
-                node_id,
-                expected_pub_key,
-            } => {
-                let pinned = require_pinned_pub_key(expected_pub_key.as_deref())?;
-                let ws_url = build_relay_ws_url(relay_url, "link", "node_id", node_id, false)?;
-                let display = sanitize_relay_url_for_pairing(relay_url);
-                let tls_cfg = self.tls_config()?;
-                let (socket, budget) = connect_client_ws(
-                    ws_url.as_str(),
-                    ws_config(),
-                    tls_cfg,
-                    PRE_AUTH_READ_LIMIT,
-                    true,
-                    &display,
-                )
-                .await?;
-                let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(
-                    socket,
-                    format!("relay:{node_id}"),
-                    budget,
-                ));
-                let ch =
-                    handshake_pinned_initiator(raw, self.client_keypair.as_deref(), pinned).await?;
-                ch.unlock_large_frames();
-                Ok(ch)
-            }
-            Endpoint::LanWs { .. } => Err(TransportError::Connect(
-                "WssTransport 不处理局域网端点".into(),
-            )),
-        }
-    }
-
-    async fn listen(&self, bind_addr: &str) -> Result<Box<dyn Listener>, TransportError> {
-        let Some((node_id, keypair)) = &self.hub_identity else {
-            return Err(TransportError::Bind(
-                "WSS 监听需要通过 WssTransport::for_hub 指定节点身份与密钥对".into(),
-            ));
-        };
-        let tls_cfg = self.tls_config()?;
-        Ok(Box::new(WssListener::connect(
-            bind_addr,
-            node_id.clone(),
-            Arc::clone(keypair),
-            tls_cfg,
-        )?))
-    }
+/// 客户端经由远程 WSS 中继建立端到端 Noise XX 加密通道（强制公钥钉扎）。
+pub(crate) async fn connect_wss(
+    relay_url: &str,
+    node_id: &str,
+    expected_pub_key: Option<&str>,
+    tls_cfg: Option<Arc<rustls::ClientConfig>>,
+) -> Result<Box<dyn Channel>, TransportError> {
+    let pinned = require_pinned_pub_key(expected_pub_key)?;
+    let ws_url = build_relay_ws_url(relay_url, "link", "node_id", node_id, false)?;
+    let display = sanitize_relay_url_for_pairing(relay_url);
+    let (socket, budget) = connect_client_ws(
+        ws_url.as_str(),
+        ws_config(),
+        tls_cfg,
+        PRE_AUTH_READ_LIMIT,
+        true,
+        &display,
+    )
+    .await?;
+    let raw: Box<dyn Channel> = Box::new(WsChannel::from_client(
+        socket,
+        format!("relay:{node_id}"),
+        budget,
+    ));
+    let ch = handshake_pinned_initiator(raw, pinned).await?;
+    ch.unlock_large_frames();
+    Ok(ch)
 }
 
 /// 校验并规范化中继地址：用标准 `http::Uri` 解析，非本机地址强制要求 `wss://` 且禁止嵌入 `user:pass@`。
@@ -212,10 +138,26 @@ pub(super) fn build_relay_ws_url(
     include_query: bool,
 ) -> Result<String, TransportError> {
     let normalized = validate_relay_url(relay_url)?;
+    Ok(build_relay_ws_url_normalized(
+        &normalized,
+        route,
+        param_key,
+        param_val,
+        include_query,
+    ))
+}
+
+fn build_relay_ws_url_normalized(
+    normalized: &str,
+    route: &str,
+    param_key: &str,
+    param_val: &str,
+    include_query: bool,
+) -> String {
     let query = normalized
         .split_once('?')
         .map(|(_, q)| q.split('#').next().unwrap_or(""));
-    let base = sanitize_relay_url_for_pairing(&normalized);
+    let base = sanitize_relay_url_for_pairing(normalized);
     let encoded_val = percent_encode_param(param_val);
     let mut out = format!("{base}/{route}?{param_key}={encoded_val}");
     if include_query
@@ -227,7 +169,7 @@ pub(super) fn build_relay_ws_url(
                 continue;
             }
             let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
-            let decoded_key = percent_decode_param(raw_key);
+            let decoded_key = percent_decode(raw_key);
             // 解码后再比对，防止 %74oken 或 %6eode_id 绕过剥离与防覆盖过滤。
             if decoded_key == "token" || decoded_key == param_key {
                 continue;
@@ -236,7 +178,7 @@ pub(super) fn build_relay_ws_url(
             out.push_str(pair);
         }
     }
-    Ok(out)
+    out
 }
 
 /// 构造 Hub 侧连接中继的 HTTP 升级请求：将 `token` 从 URL 迁入 `Authorization: Bearer` 头，避免进入代理/反代访问日志。
@@ -248,7 +190,7 @@ pub(super) fn build_relay_request(
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, TransportError> {
     let normalized = validate_relay_url(relay_url)?;
     let token = extract_relay_token(&normalized);
-    let ws_url = build_relay_ws_url(&normalized, route, param_key, param_val, true)?;
+    let ws_url = build_relay_ws_url_normalized(&normalized, route, param_key, param_val, true);
     let mut req = ws_url
         .into_client_request()
         .map_err(|err| TransportError::Connect(format!("构造中继请求失败: {err}")))?;
@@ -264,10 +206,10 @@ fn extract_relay_token(raw: &str) -> Option<String> {
     let query = raw.split_once('?')?.1.split('#').next().unwrap_or("");
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
-            && percent_decode_param(k) == "token"
+            && percent_decode(k) == "token"
             && !v.is_empty()
         {
-            return Some(percent_decode_param(v));
+            return Some(percent_decode(v));
         }
     }
     None
@@ -275,34 +217,6 @@ fn extract_relay_token(raw: &str) -> Option<String> {
 
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-fn percent_decode_param(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn percent_encode_param(input: &str) -> String {
@@ -465,23 +379,12 @@ mod tests {
             where
                 S: SinkExt<Message, Error = E> + Unpin,
             {
-                use tokio_tungstenite::tungstenite::protocol::frame::Frame;
-                use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+                use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
                 match msg {
-                    Message::Binary(bytes) if bytes.len() > crate::ws::MAX_WS_FRAME_BYTES => {
-                        let mut off = 0;
-                        while off < bytes.len() {
-                            let end = (off + crate::ws::MAX_WS_FRAME_BYTES).min(bytes.len());
-                            let op = if off == 0 {
-                                OpCode::Data(Data::Binary)
-                            } else {
-                                OpCode::Data(Data::Continue)
-                            };
-                            let f = Frame::message(bytes.slice(off..end), op, end == bytes.len());
-                            sink.feed(Message::Frame(f)).await.map_err(|_| ())?;
-                            off = end;
-                        }
-                        sink.flush().await.map_err(|_| ())
+                    Message::Binary(bytes) if bytes.len() > crate::shared::MAX_WS_FRAME_BYTES => {
+                        crate::shared::send_fragmented(sink, bytes, Data::Binary)
+                            .await
+                            .map_err(|_| ())
                     }
                     other => sink.send(other).await.map_err(|_| ()),
                 }
@@ -505,29 +408,29 @@ mod tests {
         });
 
         // 2. 用真实 wss:// 地址连接（验证显式 rustls ring 配置 + Noise XX + 公钥钉扎 + 大帧）
-        let hub_kp = NoiseKeypair::generate().expect("hub kp");
+        let hub_kp = Arc::new(crate::crypto::NoiseKeypair::generate().expect("hub kp"));
         let hub_pub = hub_kp.public_base64();
-        let hub_wss = WssTransport::for_hub("node-tls-1".into(), hub_kp)
-            .with_extra_tls_root_der(cert_der.clone());
-        let hub_listener = hub_wss
-            .listen(&format!("wss://localhost:{port}?token=tls-secret"))
-            .await
-            .expect("hub listen");
+        let tls_cfg = crate::ws::build_tls_client_config(&[cert_der]).expect("tls cfg");
+        let hub_listener = WssListener::connect_with_tls(
+            &format!("wss://localhost:{port}?token=tls-secret"),
+            "node-tls-1".into(),
+            hub_kp,
+            Arc::clone(&tls_cfg),
+        )
+        .expect("hub listen");
 
         tokio::time::timeout(std::time::Duration::from_secs(5), hub_ready.notified())
             .await
             .expect("等待 Hub 完成真 TLS /hub 注册超时");
 
-        let client_wss = WssTransport::client(None).with_extra_tls_root_der(cert_der);
-        let endpoint = Endpoint::WssRelay {
-            relay_url: format!("wss://localhost:{port}"),
-            node_id: "node-tls-1".into(),
-            expected_pub_key: Some(hub_pub),
-        };
-
+        let relay_url = format!("wss://localhost:{port}");
         let (client_ch, server_ch) =
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(client_wss.connect(&endpoint), hub_listener.accept())
+                use crate::traits::Listener;
+                tokio::join!(
+                    connect_wss(&relay_url, "node-tls-1", Some(&hub_pub), Some(tls_cfg)),
+                    hub_listener.accept()
+                )
             })
             .await
             .expect("wss tls 建连超时");

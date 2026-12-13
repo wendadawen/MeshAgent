@@ -3,4 +3,4 @@
 /**
  * 会话上下文曲线上的回落/重置类型。
  */
-export type ContextResetKind = "compact" | "clear" | "switch";
+export type ContextResetKind = "compact" | "switch";

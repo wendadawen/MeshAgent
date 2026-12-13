@@ -4,58 +4,31 @@
 //! - 显式构造 `rustls`（`ring` 后端 + `webpki-roots`）TLS 连接器，杜绝无默认 CryptoProvider 运行时崩溃。
 //! - 单帧硬限 64 KiB（超长载荷按 RFC 6455 自动分片发送）并叠加 `LimitedStream` 读限额，根除 14 字节帧头触发 36 MiB 堆分配的攻击。
 
-use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::CertificateDer;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, watch};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::protocol::frame::Frame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
+use crate::shared::{LimitedStream, MAX_WS_FRAME_BYTES, send_fragmented};
 use crate::traits::{Channel, TransportError};
 
-/// 完整消息最大字节数（覆盖 32 MiB 明文与 Noise 分片开销）。
-pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 36 * 1024 * 1024;
-/// 单 WebSocket 帧硬上限（64 KiB）：彻底封死 `tungstenite` 解析 14 字节帧头即预分配 36 MiB 的放大攻击。
-pub(crate) const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
-/// 控制通道（中继 `/hub`）单帧上限，仅承载几十字节 JSON 通知。
-const CONTROL_WS_MESSAGE_BYTES: usize = 16 * 1024;
 /// 握手与鉴权完成前的底层读入字节上限（足敷 TLS 证书链 + HTTP 升级 + Noise XX + Hello）。
 pub(crate) const PRE_AUTH_READ_LIMIT: usize = 64 * 1024;
 pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-
-pub(crate) fn ws_config() -> WebSocketConfig {
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
-    cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
-    cfg.max_write_buffer_size = MAX_WS_MESSAGE_BYTES;
-    cfg
-}
-
-pub(crate) fn control_ws_config() -> WebSocketConfig {
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(CONTROL_WS_MESSAGE_BYTES);
-    cfg.max_frame_size = Some(CONTROL_WS_MESSAGE_BYTES);
-    cfg.write_buffer_size = 16 * 1024;
-    cfg.max_write_buffer_size = 64 * 1024;
-    cfg
-}
 
 /// 构建显式绑定 `ring` 后端与 `webpki-roots` 的 `rustls::ClientConfig`（可附加测试根证书）。
 pub(crate) fn build_tls_client_config(
@@ -83,87 +56,6 @@ pub(crate) fn default_tls_client_config() -> Result<Arc<rustls::ClientConfig>, T
     match DEFAULT_TLS.get_or_init(|| build_tls_client_config(&[]).map_err(|e| e.to_string())) {
         Ok(cfg) => Ok(Arc::clone(cfg)),
         Err(msg) => Err(TransportError::Connect(msg.clone())),
-    }
-}
-
-/// 读字节限额流：在握手/鉴权完成前限制底层累计读入字节，配合 64 KiB 单帧上限双重防内存放大。
-pub(crate) struct LimitedStream<S> {
-    inner: S,
-    budget: Arc<AtomicUsize>,
-}
-
-impl<S> LimitedStream<S> {
-    pub(crate) fn new(inner: S, initial_limit: usize) -> (Self, Arc<AtomicUsize>) {
-        let budget = Arc::new(AtomicUsize::new(initial_limit));
-        (
-            Self {
-                inner,
-                budget: Arc::clone(&budget),
-            },
-            budget,
-        )
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for LimitedStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let remaining = self.budget.load(Ordering::Acquire);
-        if remaining == usize::MAX {
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
-        }
-        if remaining == 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "握手或鉴权前读取字节数超出安全上限",
-            )));
-        }
-        let max_take = buf.remaining().min(remaining);
-        let slice = buf.initialize_unfilled_to(max_take);
-        let mut sub = ReadBuf::new(slice);
-        match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Ready(Ok(())) => {
-                let n = sub.filled().len();
-                buf.advance(n);
-                let mut cur = self.budget.load(Ordering::Acquire);
-                while cur != usize::MAX {
-                    let next = cur.saturating_sub(n);
-                    match self.budget.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur = actual,
-                    }
-                }
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for LimitedStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -261,13 +153,6 @@ impl WsWriter {
         }
     }
 
-    async fn feed(&mut self, message: Message) -> Result<(), WsError> {
-        match self {
-            Self::Client(sink) => sink.feed(message).await,
-            Self::Server(sink) => sink.feed(message).await,
-        }
-    }
-
     async fn flush(&mut self) -> Result<(), WsError> {
         match self {
             Self::Client(sink) => sink.flush().await,
@@ -280,21 +165,11 @@ impl WsWriter {
         if payload.len() <= MAX_WS_FRAME_BYTES {
             return self.send(Message::binary(payload)).await;
         }
-        let total = payload.len();
-        let mut offset = 0usize;
-        while offset < total {
-            let end = (offset + MAX_WS_FRAME_BYTES).min(total);
-            let opcode = if offset == 0 {
-                OpCode::Data(Data::Binary)
-            } else {
-                OpCode::Data(Data::Continue)
-            };
-            let is_final = end == total;
-            let frame = Frame::message(payload[offset..end].to_vec(), opcode, is_final);
-            self.feed(Message::Frame(frame)).await?;
-            offset = end;
+        let bytes = Bytes::from(payload);
+        match self {
+            Self::Client(sink) => send_fragmented(sink, bytes, Data::Binary).await,
+            Self::Server(sink) => send_fragmented(sink, bytes, Data::Binary).await,
         }
-        self.flush().await
     }
 }
 

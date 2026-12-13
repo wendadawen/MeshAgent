@@ -2,7 +2,6 @@
 
 use mesh_protocol::{
     ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, QuestionItem,
-    QuestionOption,
 };
 use serde_json::{Value, json};
 
@@ -25,8 +24,6 @@ pub(crate) struct ParsedClaudeApproval {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedClaudeQuestion {
     pub request_id: String,
-    pub prompt: String,
-    pub options: Vec<QuestionOption>,
     pub items: Vec<QuestionItem>,
     pub question_keys: Vec<String>,
     pub input: Value,
@@ -90,8 +87,6 @@ pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion
     {
         return Some(ParsedClaudeQuestion {
             request_id,
-            prompt: parsed.prompt,
-            options: parsed.options,
             items: parsed.items,
             question_keys: parsed.keys,
             input,
@@ -108,9 +103,12 @@ pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion
     Some(ParsedClaudeQuestion {
         request_id,
         question_keys: vec![prompt.clone()],
-        prompt,
-        options: Vec::new(),
-        items: Vec::new(),
+        items: vec![QuestionItem {
+            id: "q-0".into(),
+            prompt,
+            options: Vec::new(),
+            multi_select: false,
+        }],
         input,
     })
 }
@@ -351,7 +349,8 @@ mod tests {
             }
         });
         let parsed_q = parse_control_question(&q).expect("should parse question");
-        assert_eq!(parsed_q.prompt, "选择方案？");
-        assert_eq!(parsed_q.options.len(), 2);
+        assert_eq!(parsed_q.items.len(), 1);
+        assert_eq!(parsed_q.items[0].prompt, "选择方案？");
+        assert_eq!(parsed_q.items[0].options.len(), 2);
     }
 }

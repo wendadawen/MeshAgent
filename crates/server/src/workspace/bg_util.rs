@@ -6,7 +6,6 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 const MAX_LOG_BYTES: usize = 256 * 1024;
-const PREVIEW_CHARS: usize = 160;
 
 /// 固定上限的字节级环形日志缓存，防止长时任务内存失控。
 #[derive(Default)]
@@ -73,24 +72,6 @@ impl LogBuf {
         let tail: String = full.chars().skip(total - max_chars).collect();
         (tail, true)
     }
-
-    pub(super) fn preview(&self) -> String {
-        let full = String::from_utf8_lossy(&self.data);
-        let last_line = full
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("");
-        let chars: Vec<char> = last_line.chars().collect();
-        if chars.len() <= PREVIEW_CHARS {
-            last_line.to_owned()
-        } else {
-            let mut s: String = chars[..PREVIEW_CHARS].iter().collect();
-            s.push('…');
-            s
-        }
-    }
 }
 
 /// 将字节偏移向前对齐到 UTF-8 字符首字节，避免切半多字节字符。
@@ -101,18 +82,14 @@ fn align_utf8_start(bytes: &[u8], mut offset: usize) -> usize {
     offset
 }
 
-pub(super) fn build_shell_command(
-    scope: &mesh_execution::SessionScope,
-    command: &str,
-    cwd: &Path,
-) -> std::io::Result<Command> {
+pub(super) fn build_shell_command(command: &str, cwd: &Path) -> Command {
     #[cfg(unix)]
     let (shell, option) = ("/bin/sh", "-c");
     #[cfg(windows)]
     let (shell, option) = ("cmd", "/C");
-    let mut cmd = scope.background(Path::new(shell), cwd)?;
+    let mut cmd = mesh_execution::background_command(Path::new(shell), cwd);
     cmd.arg(option).arg(command);
-    Ok(cmd)
+    cmd
 }
 
 pub(super) fn short_task_id(prefix: &str) -> String {

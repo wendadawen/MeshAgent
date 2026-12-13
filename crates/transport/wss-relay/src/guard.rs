@@ -2,19 +2,22 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use mesh_transport::shared::{normalize_ip, percent_decode};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+
+pub(crate) use mesh_transport::shared::LimitedStream;
 
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
@@ -29,20 +32,6 @@ const MAX_RAW_HANDSHAKES_PER_IP: usize = 16;
 const MAX_LINK_HANDSHAKES_PER_IP: usize = 60;
 /// 单 IP 每分钟 `/hub` / `/bridge` 口令失败上限（超限后先拒 429 再校验，彻底封死暴力猜口令）。
 const MAX_AUTH_FAILS_PER_IP: usize = 20;
-
-/// 归一化 IP 限流键：IPv4-mapped IPv6 还原为 IPv4，IPv6 按 `/64` 网段聚合以防 `/128` 轮换绕过。
-pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return IpAddr::V4(mapped);
-            }
-            let s = v6.segments();
-            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-    }
-}
 
 /// 握手与建桥阶段未认证 `/link` 的底层读入字节上限（48 KiB）。
 pub(crate) const PRE_BRIDGE_READ_LIMIT: usize = 48 * 1024;
@@ -117,87 +106,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// 底层 TCP 读字节限额流：在已认证 Hub 下发 `unlock` 前阻断未认证 `/link` 灌入超量字节。
-pub(crate) struct LimitedStream<S> {
-    inner: S,
-    budget: Arc<AtomicUsize>,
-}
-
-impl<S> LimitedStream<S> {
-    pub(crate) fn new(inner: S, initial_limit: usize) -> (Self, Arc<AtomicUsize>) {
-        let budget = Arc::new(AtomicUsize::new(initial_limit));
-        (
-            Self {
-                inner,
-                budget: Arc::clone(&budget),
-            },
-            budget,
-        )
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for LimitedStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let remaining = self.budget.load(Ordering::Acquire);
-        if remaining == usize::MAX {
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
-        }
-        if remaining == 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "未认证连接读入字节超出限额",
-            )));
-        }
-        let max_take = buf.remaining().min(remaining);
-        let slice = buf.initialize_unfilled_to(max_take);
-        let mut sub = ReadBuf::new(slice);
-        match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Ready(Ok(())) => {
-                let n = sub.filled().len();
-                buf.advance(n);
-                let mut cur = self.budget.load(Ordering::Acquire);
-                while cur != usize::MAX {
-                    let next = cur.saturating_sub(n);
-                    match self.budget.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => cur = actual,
-                    }
-                }
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for LimitedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -539,34 +447,6 @@ pub(crate) fn parse_query(query: &str) -> HashMap<String, String> {
         }
     }
     map
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(crate) fn http_reply(status: StatusCode, body: &str) -> ErrorResponse {

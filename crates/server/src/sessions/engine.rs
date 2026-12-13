@@ -58,6 +58,23 @@ impl Engine {
             .map_err(|err| SessionError::Storage(format!("创建无项目沙箱目录失败: {err}")))?;
         Ok(sandbox)
     }
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) async fn resolved_auto_compact(&self, session: &Session) -> Option<String> {
+        let raw = self
+            .auto_compact
+            .read()
+            .await
+            .get(&session.provider)
+            .cloned();
+        mesh_providers::auto_compact::resolve_launch_auto_compact(
+            session.provider,
+            raw.as_deref(),
+            session.context_limit,
+        )
+    }
 }
 
 pub(super) fn now_ms() -> i64 {
@@ -73,6 +90,22 @@ pub(super) fn map_store(err: StoreError) -> SessionError {
 
 pub(super) async fn persist(engine: &Engine, session: &Session) -> Result<(), SessionError> {
     engine.store.save_session(session).await.map_err(map_store)
+}
+
+/// 持久化并广播单轮收尾后的会话快照，并按需同步 Hub 内部交接断点。
+pub(super) async fn persist_finished(
+    engine: &Engine,
+    finished: &crate::sessions::live::FinishedTurn,
+) -> Result<(), SessionError> {
+    persist(engine, &finished.session).await?;
+    if let Some(after_seq) = finished.handoff_after_seq_update {
+        engine
+            .store
+            .set_handoff_after_seq(&finished.session.id, after_seq)
+            .await
+            .map_err(map_store)?;
+    }
+    publish_session(engine, &finished.session).await
 }
 
 /// 落盘一条事件并按严格单调序号顺序广播给已连接的客户端。

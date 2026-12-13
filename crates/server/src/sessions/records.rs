@@ -1,5 +1,6 @@
 //! 会话落盘、内存装载与字段更新。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mesh_protocol::{
@@ -88,8 +89,7 @@ impl SessionManager {
             fast,
             thinking,
             context_tier,
-            agent_profiles: None,
-            handoff_after_seq: None,
+            agent_models: BTreeMap::new(),
             cwd,
             permission: params.permission.unwrap_or_default(),
             status: SessionStatus::Idle,
@@ -118,11 +118,17 @@ impl SessionManager {
         }
         // 不跨 SQLite I/O 持有全局 lives 锁，避免单次慢查询阻塞所有会话。
         let stored = self.stored_session(session_id).await?;
+        let handoff = self
+            .engine
+            .store
+            .get_session_handoff(session_id)
+            .await
+            .map_err(engine::map_store)?;
         let mut lives = self.lives.lock().await;
         Ok(Arc::clone(
             lives
                 .entry(session_id.to_owned())
-                .or_insert_with(|| Arc::new(LiveSession::new(stored))),
+                .or_insert_with(|| Arc::new(LiveSession::new(stored, handoff.handoff_after_seq))),
         ))
     }
 

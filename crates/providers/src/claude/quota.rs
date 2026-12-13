@@ -5,7 +5,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use mesh_protocol::{QuotaBucket, QuotaSource};
+use mesh_protocol::QuotaBucket;
 use serde_json::Value;
 
 use crate::claude::find_claude_bin;
@@ -161,7 +161,6 @@ fn parse_window(label: &str, win: &Value) -> Option<QuotaBucket> {
         });
     Some(QuotaBucket {
         label: label.to_owned(),
-        source: QuotaSource::Official,
         remaining_percent,
         resets_at,
         detail: None,

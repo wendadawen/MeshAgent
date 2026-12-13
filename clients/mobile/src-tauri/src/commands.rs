@@ -3,10 +3,9 @@
 use std::sync::Arc;
 
 use mesh_connector::{
-    ConnectionState, ConnectionVia, FileHubStore, HubConnector, HubEntry, HubNetworkPatch, HubPool,
-    HubStore, sync_hub_name,
+    ConnectionState, ConnectionVia, FileHubStore, HubEntry, HubNetworkPatch, HubPool,
 };
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, ServerInfo};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, LinkInfo, Reply, ServerInfo};
 use serde::Serialize;
 use tauri::State;
 
@@ -31,6 +30,7 @@ pub enum HubConnectionStateDto {
     #[serde(rename_all = "camelCase")]
     Connected {
         server: ServerInfo,
+        link: Option<LinkInfo>,
         latest_seq: u64,
         latency_ms: Option<u64>,
         via: ConnectionVia,
@@ -47,11 +47,13 @@ impl From<ConnectionState> for HubConnectionStateDto {
             ConnectionState::Connecting => Self::Connecting,
             ConnectionState::Connected {
                 server,
+                link,
                 latest_seq,
                 latency_ms,
                 via,
             } => Self::Connected {
                 server,
+                link,
                 latest_seq,
                 latency_ms,
                 via,
@@ -160,7 +162,7 @@ pub async fn mesh_send_command(
     let reply = state.pool.send_command(&hub_id, command).await?;
     state.notifier.observe_reply(&hub_id, &reply);
     if let Reply::HubSettings(ref settings) = reply
-        && let Err(err) = sync_hub_name(state.hubs.as_ref(), &hub_id, &settings.name)
+        && let Err(err) = state.hubs.sync_hub_name(&hub_id, &settings.name)
     {
         tracing::warn!(hub = %hub_id, "同步移动端 Hub 设置名称失败: {err}");
     }

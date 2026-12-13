@@ -23,18 +23,15 @@ const session = makeSession({
   title: "切换测试",
   provider: "codex",
   model: "gpt-5.6-sol",
-  agent_profiles: [
-    {
-      provider: "claude",
+  agent_models: {
+    claude: {
       model: "sonnet",
       effort: "high",
       fast: false,
       thinking: false,
       context_tier: "1m",
-      external_id: "native-claude",
-      through_seq: 30,
     },
-  ],
+  },
 });
 
 beforeEach(() => {

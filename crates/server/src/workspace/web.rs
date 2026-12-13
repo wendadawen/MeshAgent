@@ -519,12 +519,8 @@ impl WebPreviewManager {
             .map_err(|_| WorkspaceError::Io("CDP 输入队列繁忙或已断开".into()))
     }
 
-    /// 提取已附着 CDP 页面的当前选中文本或全文纯文本（供桌面剪贴板复制与移动端正文阅读）。
-    pub async fn cdp_extract_text(
-        &self,
-        tab_id: &str,
-        selection_only: bool,
-    ) -> Result<String, WorkspaceError> {
+    /// 提取已附着 CDP 页面的当前选中文本（供快捷键复制与剪切）。
+    pub async fn cdp_extract_selection(&self, tab_id: &str) -> Result<String, WorkspaceError> {
         let tx = {
             let map = self.cdp_tabs.lock().await;
             map.get(tab_id)
@@ -532,14 +528,11 @@ impl WebPreviewManager {
                 .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.try_send(CdpControl::ExtractText {
-            selection_only,
-            reply: reply_tx,
-        })
-        .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))?;
+        tx.try_send(CdpControl::ExtractSelection { reply: reply_tx })
+            .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))?;
         tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx)
             .await
-            .map_err(|_| WorkspaceError::Io("提取页面文本超时".into()))?
+            .map_err(|_| WorkspaceError::Io("提取页面选中文本超时".into()))?
             .map_err(|_| WorkspaceError::Io("CDP 实况流已断开".into()))?
     }
 

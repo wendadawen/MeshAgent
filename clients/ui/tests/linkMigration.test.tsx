@@ -43,7 +43,6 @@ const REMOTE_HUB: HubEntry = {
 
 function makeLink(overrides: Partial<LinkInfo> & Pick<LinkInfo, "id" | "name">): LinkInfo {
   return {
-    paired_at: 1_000,
     last_seen_at: Date.now() - 60_000,
     ...overrides,
   };
@@ -60,7 +59,7 @@ async function setupMockBridge(opts: {
   let links = [...opts.links];
   const sent: Command[] = [];
   const listeners = new Set<(event: BridgeEvent) => void>();
-  let releaseLink: ((reply: Reply) => void) | null = null;
+  let releaseLinks: ((reply: Reply) => void) | null = null;
   const caps: BridgeCapabilities = {
     platform: "macos",
     canStartLocalHub: true,
@@ -82,6 +81,7 @@ async function setupMockBridge(opts: {
       data_dir: "/tmp/meshagent-test",
       log_path: "/tmp/meshagent-test/server.log",
     },
+    link: opts.holdCurrentLink ? null : opts.currentLink,
     latestSeq: 1,
     latencyMs: 5,
     via: "lan",
@@ -112,15 +112,12 @@ async function setupMockBridge(opts: {
             expires_at: Math.floor(Date.now() / 1000) + 600,
           };
         case "list_links":
-          return { type: "links", links: [...links] };
-        case "current_link":
-          if (opts.holdCurrentLink) {
+          if (opts.holdCurrentLink && releaseLinks === null) {
             return new Promise<Reply>((resolve) => {
-              releaseLink = resolve;
+              releaseLinks = resolve;
             });
           }
-          if (!opts.currentLink) throw { code: "unauthorized", detail: "" };
-          return { type: "link", ...opts.currentLink };
+          return { type: "links", links: [...links] };
         case "list_sessions":
           return { type: "sessions", sessions: [] };
         case "list_providers":
@@ -198,8 +195,33 @@ async function setupMockBridge(opts: {
         for (const fn of listeners) fn({ kind: "state_changed", hubId: opts.hub.hubId, connection: next });
       });
     },
-    resolveLink: (link: LinkInfo) => {
-      act(() => releaseLink?.({ type: "link", ...link }));
+    confirmLink: (link: LinkInfo) => {
+      act(() => {
+        for (const fn of listeners) {
+          fn({ kind: "state_changed", hubId: opts.hub.hubId, connection: { state: "connecting" } });
+        }
+        connection = {
+          state: "connected",
+          server: {
+            node_id: opts.hub.hubId,
+            name: opts.hub.name,
+            version: "0.5.31",
+            platform: "macos",
+            data_dir: "/tmp/meshagent-test",
+            log_path: "/tmp/meshagent-test/server.log",
+          },
+          link,
+          latestSeq: 2,
+          latencyMs: 5,
+          via: "lan",
+        };
+        for (const fn of listeners) {
+          fn({ kind: "state_changed", hubId: opts.hub.hubId, connection });
+        }
+      });
+    },
+    resolveLateLinks: (items: LinkInfo[]) => {
+      act(() => releaseLinks?.({ type: "links", links: items }));
     },
   };
 }
@@ -242,21 +264,21 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
     // 模拟 Hub 首次与后续配对全部平等且无 level，禁止自撤销、允许撤销对端
     const mockHub = createMockHub(() => undefined);
     mockHub.pairHub("ma1-mock-first");
-    const first = mockHub.answer({ type: "current_link" });
-    expect(first?.type).toBe("link");
+    const first = mockHub.currentLink();
+    expect(first).not.toBeNull();
     expect("level" in (first ?? {})).toBe(false);
     const codeReply = mockHub.answer({ type: "create_pairing_code" });
     expect(codeReply?.type).toBe("pairing_code");
     mockHub.pairHub(codeReply?.type === "pairing_code" ? codeReply.code : "");
-    const second = mockHub.answer({ type: "current_link" });
-    expect(second?.type).toBe("link");
+    const second = mockHub.currentLink();
+    expect(second).not.toBeNull();
     expect("level" in (second ?? {})).toBe(false);
     expect(mockHub.answer({ type: "create_pairing_code" })?.type).toBe("pairing_code");
     expect(() =>
-      mockHub.answer({ type: "revoke_link", link_id: second?.type === "link" ? second.id : "" }),
+      mockHub.answer({ type: "revoke_link", link_id: second?.id ?? "" }),
     ).toThrow(expect.objectContaining({ code: "invalid_input" }));
     expect(
-      mockHub.answer({ type: "revoke_link", link_id: first?.type === "link" ? first.id : "" }),
+      mockHub.answer({ type: "revoke_link", link_id: first?.id ?? "" }),
     ).toEqual({ type: "ok" });
   });
 
@@ -378,7 +400,7 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       expect(env.sent).toEqual([]);
 
       // 身份确认后恢复，撤销断线（unauthorized）后立即清空 currentLink、links 与 externalMcps
-      env.resolveLink(self);
+      env.confirmLink(self);
       await waitFor(() => expect(useMesh.getState().currentLink?.id).toBe(self.id));
       useMesh.setState({ externalMcps: [{ name: "docs", command: "npx", args: [], env: [] }] });
       env.emitState({
@@ -398,7 +420,7 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
     const env = await setupMockBridge({ hub: REMOTE_HUB, currentLink: self, links: [self], holdCurrentLink: true });
     try {
       env.emitState({ state: "disconnected", reason: { code: "unauthorized", detail: "revoked" } });
-      await act(async () => env.resolveLink(self));
+      await act(async () => env.resolveLateLinks([self]));
       expect(useMesh.getState().currentLink).toBeNull();
       expect(useMesh.getState().links).toEqual([]);
       expect(await hubActions.createPairingCode()).toBeNull();

@@ -282,7 +282,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
   it("WebStage 切走上下文后作废在途剪切回包与滚轮帧，不再向旧页面发输入", async () => {
     const cutText = deferred<string>();
     const extractSpy = vi
-      .spyOn(workspace, "extractCdpText")
+      .spyOn(workspace, "extractCdpSelection")
       .mockImplementation(() => cutText.promise);
     const inputSpy = vi.spyOn(workspace, "sendCdpInput").mockResolvedValue(undefined);
     let rafCallback: FrameRequestCallback | null = null;
@@ -312,7 +312,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
     fireEvent.wheel(canvas, { clientX: 100, clientY: 100, deltaY: 120 });
     const ime = view.container.querySelector("input")!;
     fireEvent.keyDown(ime, { key: "x", metaKey: true });
-    expect(extractSpy).toHaveBeenCalledWith("old-tab", true);
+    expect(extractSpy).toHaveBeenCalledWith("old-tab");
 
     // 立即切换会话并切走附着句柄。
     attachedTabRef.current = "new-tab";

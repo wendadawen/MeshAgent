@@ -296,20 +296,31 @@ async fn lag_reconcile_cleans_stale_escalates_lost_deferred_error_and_paused_par
         super::super::events::run_event_loop(loop_coord, ev_rx, loop_stop).await;
     });
 
-    wait_session_ev(&mut rx_def, &def_child, |ev| {
-        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &def_qid)
-    })
+    wait_session_ev(
+        &mut rx_def,
+        &def_child,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &def_qid),
+    )
     .await?;
-    wait_session_ev(&mut rx_err, &err_child, |ev| {
-        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &err_qid)
-    })
+    wait_session_ev(
+        &mut rx_err,
+        &err_child,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &err_qid),
+    )
     .await?;
-    wait_session_ev(&mut rx_paused, &paused_child, |ev| {
-        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &paused_qid)
-    })
+    wait_session_ev(
+        &mut rx_paused,
+        &paused_child,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &paused_qid),
+    )
     .await?;
 
-    wait_session_ev(&mut rx_idle, &deferred, |ev| matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &qid)).await?;
+    wait_session_ev(
+        &mut rx_idle,
+        &deferred,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &qid),
+    )
+    .await?;
     assert_eq!(system_turn_count(&sessions, &idle.id).await?, 0);
 
     wait_child_pending(

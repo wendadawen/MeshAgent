@@ -7,7 +7,7 @@ use mesh_protocol::{
     ClientFrame, Command, ErrorCode, Event, EventEnvelope, PROTOCOL_VERSION, Reply, RpcResult,
     ServerFrame, ServerInfo,
 };
-use mesh_transport::{Channel, LanTransport, Transport};
+use mesh_transport::{Channel, Dialer, LanListener, Listener, MeshDialer, NoiseKeypair};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
@@ -179,12 +179,12 @@ async fn drive_conn(
                         write_frame(channel.as_ref(), &ServerFrame::HeartbeatAck { ts }).await;
                     }
                     ClientFrame::Request { id, command } => match command {
-                        Command::Ping => {
+                        Command::ListLinks => {
                             write_frame(
                                 channel.as_ref(),
                                 &ServerFrame::Response {
                                     id,
-                                    result: RpcResult::Ok(Box::new(Reply::Pong { server_time: 42 })),
+                                    result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
                                 },
                             )
                             .await;
@@ -218,8 +218,10 @@ async fn drive_conn(
 
 #[tokio::test]
 async fn handshake_rpc_heartbeat_resume_and_dedup() {
-    let transport = Arc::new(LanTransport::new());
-    let listener = transport.listen("127.0.0.1:0").await.expect("监听");
+    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
+    let hub_pub = kp.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
+    let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
     let url = format!("ws://{}", listener.local_addr());
     let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -259,10 +261,10 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
         }
     });
 
-    let pool = Arc::new(HubPool::with_timing(transport, fast_timing()));
+    let pool = Arc::new(HubPool::with_timing(dialer, fast_timing()));
     let mut events = pool.subscribe();
     let missing = pool
-        .send_command("missing", Command::Ping)
+        .send_command("missing", Command::ListLinks)
         .await
         .expect_err("未知 Hub");
     assert!(matches!(missing, ConnectorError::HubNotFound(_)));
@@ -272,21 +274,21 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
         name: "本机".into(),
         lan_urls: vec![dead_url, url],
         relay_url: None,
-        hub_pub_key: None,
+        hub_pub_key: Some(hub_pub),
         token: Some("tok".into()),
         network_mode: Default::default(),
     })
     .await
     .expect("启动连接");
 
-    let pong = pool
-        .send_command("h1", Command::Ping)
+    let links = pool
+        .send_command("h1", Command::ListLinks)
         .await
         .expect("握手后立即 RPC");
-    assert_eq!(pong, Reply::Pong { server_time: 42 });
+    assert_eq!(links, Reply::Links { links: vec![] });
 
     let denied = pool
-        .send_command("h1", Command::ServerInfo)
+        .send_command("h1", Command::ListProcesses)
         .await
         .expect_err("远端错误");
     assert!(matches!(denied, ConnectorError::Remote(ref e) if e.code == ErrorCode::Forbidden));
@@ -395,8 +397,10 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
 
 #[tokio::test]
 async fn auth_error_does_not_reconnect() {
-    let transport = Arc::new(LanTransport::new());
-    let listener = transport.listen("127.0.0.1:0").await.expect("监听");
+    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
+    let hub_pub = kp.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
+    let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
     let url = format!("ws://{}", listener.local_addr());
     let (count_tx, mut count_rx) = mpsc::channel(4);
     tokio::spawn(async move {
@@ -419,14 +423,14 @@ async fn auth_error_does_not_reconnect() {
         }
     });
 
-    let pool = HubPool::with_timing(transport, fast_timing());
+    let pool = HubPool::with_timing(dialer, fast_timing());
     let mut events = pool.subscribe();
     pool.connect(HubConfig {
         hub_id: "h2".into(),
         name: "远端".into(),
         lan_urls: vec![url],
         relay_url: None,
-        hub_pub_key: None,
+        hub_pub_key: Some(hub_pub),
         token: Some("nope".into()),
         network_mode: Default::default(),
     })
@@ -462,40 +466,34 @@ async fn auth_error_does_not_reconnect() {
 
 #[tokio::test]
 async fn lan_failure_falls_back_to_relay_and_reports_via() {
-    use mesh_transport::{Endpoint, Listener, TransportError};
+    use mesh_transport::{Endpoint, TransportError};
 
-    struct RelayFallbackTransport {
-        lan: LanTransport,
+    struct RelayFallbackDialer {
         relay_target_url: String,
     }
 
     #[async_trait::async_trait]
-    impl Transport for RelayFallbackTransport {
-        fn name(&self) -> &'static str {
-            "test-fallback"
-        }
-
+    impl Dialer for RelayFallbackDialer {
         async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
             match endpoint {
-                Endpoint::LanWs { .. } => self.lan.connect(endpoint).await,
-                Endpoint::WssRelay { .. } => {
-                    self.lan
+                Endpoint::LanWs { .. } => MeshDialer.connect(endpoint).await,
+                Endpoint::WssRelay {
+                    expected_pub_key, ..
+                } => {
+                    MeshDialer
                         .connect(&Endpoint::LanWs {
                             url: self.relay_target_url.clone(),
-                            expected_pub_key: None,
+                            expected_pub_key: expected_pub_key.clone(),
                         })
                         .await
                 }
             }
         }
-
-        async fn listen(&self, bind_addr: &str) -> Result<Box<dyn Listener>, TransportError> {
-            self.lan.listen(bind_addr).await
-        }
     }
 
-    let lan = LanTransport::new();
-    let listener = lan.listen("127.0.0.1:0").await.expect("监听");
+    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
+    let hub_pub = kp.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
     let relay_target_url = format!("ws://{}", listener.local_addr());
     let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -511,28 +509,25 @@ async fn lan_failure_falls_back_to_relay_and_reports_via() {
         }
     });
 
-    let transport = Arc::new(RelayFallbackTransport {
-        lan,
-        relay_target_url,
-    });
-    let pool = HubPool::with_timing(transport, fast_timing());
+    let dialer: Arc<dyn Dialer> = Arc::new(RelayFallbackDialer { relay_target_url });
+    let pool = HubPool::with_timing(dialer, fast_timing());
     pool.connect(HubConfig {
         hub_id: "h-relay".into(),
         name: "远程".into(),
         lan_urls: vec![dead_url],
         relay_url: Some("wss://relay.example.com".into()),
-        hub_pub_key: None,
+        hub_pub_key: Some(hub_pub),
         token: Some("tok".into()),
         network_mode: Default::default(),
     })
     .await
     .expect("连接");
 
-    let pong = pool
-        .send_command("h-relay", Command::Ping)
+    let links = pool
+        .send_command("h-relay", Command::ListLinks)
         .await
-        .expect("Ping");
-    assert_eq!(pong, Reply::Pong { server_time: 42 });
+        .expect("ListLinks");
+    assert_eq!(links, Reply::Links { links: vec![] });
     assert!(matches!(
         pool.state("h-relay").await,
         Some(ConnectionState::Connected {
@@ -541,8 +536,8 @@ async fn lan_failure_falls_back_to_relay_and_reports_via() {
         })
     ));
 
-    // 已在线的同一 Hub 再次提交配对码必须被拒绝，防止误自配对或用低权限码覆盖管理员凭证。
-    let dup_code = mesh_protocol::PairingPayload {
+    // 已在线的同一 Hub 再次提交配对码必须被拒绝，防止误自配对或覆盖凭证。
+    let dup_code = mesh_transport::PairingPayload {
         version: 1,
         node_id: "h-relay".into(),
         name: "远程".into(),

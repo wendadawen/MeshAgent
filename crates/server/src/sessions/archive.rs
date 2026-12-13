@@ -251,6 +251,13 @@ impl SessionManager {
         let publish_result = async {
             engine::publish_session(&self.engine, &next).await?;
             if let Some(turn) = interrupted {
+                if let Some(after_seq) = turn.handoff_after_seq_update {
+                    let _ = self
+                        .engine
+                        .store
+                        .set_handoff_after_seq(session_id, after_seq)
+                        .await;
+                }
                 engine::publish(
                     &self.engine,
                     Some(session_id),
@@ -263,7 +270,6 @@ impl SessionManager {
                         wait_ms: turn.wait_ms,
                         model: Some(turn.model_label),
                         provider: Some(turn.provider),
-                        external_id: next.external_id.clone(),
                         usage: None,
                     },
                 )

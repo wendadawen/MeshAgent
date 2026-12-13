@@ -21,7 +21,7 @@ impl WebPreviewManager {
         owner_id: Option<&str>,
     ) -> Result<WebBrowserInfo, WorkspaceError> {
         let mut guard = self.browser.lock().await;
-        let (port, browser_name, managed) = if let Some(browser) = guard.as_mut()
+        let (port, _browser_name, managed) = if let Some(browser) = guard.as_mut()
             && browser.is_running()
         {
             let port = browser.port;
@@ -57,13 +57,7 @@ impl WebPreviewManager {
             }
         };
         let targets = self.activate_browser(port, managed, owner_id).await?;
-        Ok(WebBrowserInfo {
-            port,
-            cdp_url: format!("http://127.0.0.1:{port}"),
-            browser_name,
-            managed,
-            targets,
-        })
+        Ok(WebBrowserInfo { port, targets })
     }
 
     /// 由持有浏览器锁的调用方执行，保证并发连接与自动恢复只创建一次旧标签。

@@ -175,7 +175,7 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
         return Vec::new();
     };
     let args = ["acp".to_owned()];
-    let Ok((channel, inbound)) = NdjsonChannel::probe(bin, &args, &cwd, &[]) else {
+    let Ok((channel, inbound)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
         return Vec::new();
     };
     let (rpc, rx) = JsonRpcClient::new(channel, inbound);

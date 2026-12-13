@@ -28,7 +28,7 @@ pub struct EventEnvelope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HubScope {
-    /// 已配对 Link 列表、名称、权限或在线时间发生变化。
+    /// 已配对 Link 列表、名称或在线时间发生变化。
     Links,
     /// Hub 名称、空闲休眠、启用模型、自动压缩或中继配置发生变化。
     Settings,
@@ -55,7 +55,7 @@ pub enum TurnKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    /// Hub 级控制面状态已更新，在线客户端按自身权限拉取最新快照。
+    /// Hub 级控制面状态已更新，在线客户端按域拉取最新快照。
     HubInvalidated { scope: HubScope },
     /// 会话元数据或状态发生变化。
     SessionUpdated { session: Box<Session> },
@@ -100,8 +100,6 @@ pub enum Event {
     ApprovalResolved {
         approval_id: String,
         decision: ApprovalDecision,
-        #[serde(default)]
-        resolved_by: DecisionActor,
     },
     /// Agent 发起提问请求。
     QuestionRequested { request: QuestionRequest },
@@ -112,21 +110,12 @@ pub enum Event {
         #[serde(default)]
         resolved_by: DecisionActor,
     },
-    /// 子会话审批或提问由父会话上报给人（或超时自动升级），立即进入全局「待处理」。
-    RequestEscalated {
-        request_id: String,
-        #[serde(default)]
-        is_question: bool,
-    },
-    /// 历史清空边界：只用于回放旧记录，仍以此作为视图和交接起点，不能生成新的清空事件。
-    SessionCleared,
-    /// 会话中途切换了执行 Agent（在时间线留下清晰切换注记，同时记录交接文件路径）。
+    /// 子会话提问由父会话上报给人（或超时自动升级），立即进入全局「待处理」。
+    RequestEscalated { request_id: String },
+    /// 会话中途切换了执行 Agent（在时间线留下清晰切换注记）。
     AgentSwitched {
-        from_provider: ProviderKind,
         to_provider: ProviderKind,
         to_model: String,
-        #[serde(default)]
-        handoff_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         resumed: Option<bool>,
@@ -166,10 +155,6 @@ pub enum Event {
         provider: Option<ProviderKind>,
         #[serde(default)]
         usage: Option<TurnUsage>,
-        // 费用累计量所属的原生线程。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        external_id: Option<String>,
     },
     /// 网页标签 CDP 实时画面帧（JPEG/PNG Base64，`seq = 0` 瞬态帧）。
     WebScreencastFrame {
@@ -252,7 +237,7 @@ mod tests {
         assert!(reencoded["request"].get("awaiting_parent").is_none());
         assert!(reencoded["request"].get("history").is_none());
 
-        // 历史 ParentSession 与旧 history_source_id 审批回执仍可读，重编码不再输出已退役字段。
+        // 历史多余字段（resolved_by / history_source_id）被静默忽略，重编码不再输出已退役字段。
         let legacy_res: Event = serde_json::from_value(serde_json::json!({
             "type": "approval_resolved",
             "approval_id": "ap-1",
@@ -261,17 +246,15 @@ mod tests {
             "resolved_by": "parent_session"
         }))?;
         assert!(matches!(
-            legacy_res,
+            &legacy_res,
             Event::ApprovalResolved {
-                resolved_by: DecisionActor::ParentSession,
-                ..
-            }
+                approval_id,
+                decision: ApprovalDecision::Allow,
+            } if approval_id == "ap-1"
         ));
-        assert!(
-            serde_json::to_value(&legacy_res)?
-                .get("history_source_id")
-                .is_none()
-        );
+        let reencoded_res = serde_json::to_value(&legacy_res)?;
+        assert!(reencoded_res.get("history_source_id").is_none());
+        assert!(reencoded_res.get("resolved_by").is_none());
 
         // 已退役的 child_archive_failed 与 web_download_requested 不能反序列化成其他事件。
         for retired_json in [

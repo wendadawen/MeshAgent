@@ -284,20 +284,7 @@ export function reconcilePending(
   }
   for (const req of questions) {
     if (existingQuestions.has(req.id)) continue;
-    extraParts.push({
-      kind: "question",
-      id: req.id,
-      ts: req.created_at,
-      prompt: req.prompt,
-      options: req.options,
-      items: req.items ?? [],
-      deferred: Boolean(req.deferred),
-      answer: null,
-      by: "human",
-      awaitingParent: req.awaiting_parent,
-      resolvedAt: null,
-      cancelled: false,
-    });
+    extraParts.push(questionPart(req, req.created_at));
   }
   if (extraParts.length === 0) return base;
   const openEntry = base.open !== null ? base.entries[base.open] : undefined;
@@ -467,38 +454,55 @@ export function upsertApprovalPart(parts: Part[], req: ApprovalRequest, ts: numb
   return next;
 }
 
+function questionSummary(req: QuestionRequest) {
+  const first = req.items[0];
+  if (req.items.length <= 1) {
+    return { prompt: first?.prompt ?? "", options: first?.options ?? [] };
+  }
+  return {
+    prompt: req.items
+      .map((item) => item.prompt.trim())
+      .filter(Boolean)
+      .join("\n"),
+    options: [],
+  };
+}
+
+function questionPart(req: QuestionRequest, ts: number): Extract<Part, { kind: "question" }> {
+  const { prompt, options } = questionSummary(req);
+  return {
+    kind: "question",
+    id: req.id,
+    ts,
+    prompt,
+    options,
+    items: req.items,
+    deferred: Boolean(req.deferred),
+    answer: null,
+    by: "human",
+    awaitingParent: req.awaiting_parent,
+    resolvedAt: null,
+    cancelled: false,
+  };
+}
+
 /** 按 `id` 幂等插入或原地更新待提问卡片。 */
 export function upsertQuestionPart(parts: Part[], req: QuestionRequest, ts: number): Part[] {
   const exists = parts.some((p) => p.kind === "question" && p.id === req.id);
   if (exists) {
+    const { prompt, options } = questionSummary(req);
     return parts.map((p) =>
       p.kind === "question" && p.id === req.id
         ? {
             ...p,
-            prompt: req.prompt,
-            options: req.options,
-            items: req.items ?? [],
+            prompt,
+            options,
+            items: req.items,
             deferred: Boolean(req.deferred),
             awaitingParent: req.awaiting_parent,
           }
         : p,
     );
   }
-  return [
-    ...parts,
-    {
-      kind: "question",
-      id: req.id,
-      ts,
-      prompt: req.prompt,
-      options: req.options,
-      items: req.items ?? [],
-      deferred: Boolean(req.deferred),
-      answer: null,
-      by: "human",
-      awaitingParent: req.awaiting_parent,
-      resolvedAt: null,
-      cancelled: false,
-    },
-  ];
+  return [...parts, questionPart(req, ts)];
 }

@@ -3,11 +3,9 @@
 use mesh_protocol::{QuestionItem, QuestionOption};
 use serde_json::Value;
 
-/// 统一解析后的提问集合（同时保留首题摘要供旧客户端兼容，以及完整多题清单与回答键）。
+/// 统一解析后的提问集合（完整子问题清单与回答键）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedQuestionSet {
-    pub prompt: String,
-    pub options: Vec<QuestionOption>,
     pub items: Vec<QuestionItem>,
     pub keys: Vec<String>,
 }
@@ -209,19 +207,10 @@ fn parse_options(arr: &[Value]) -> Vec<QuestionOption> {
 }
 
 fn build_question_set(items: Vec<QuestionItem>, keys: Vec<String>) -> Option<ParsedQuestionSet> {
-    let first = items.first()?;
-    let prompt = if items.len() == 1 {
-        first.prompt.clone()
-    } else {
-        format!("{}（共 {} 题）", first.prompt, items.len())
-    };
-    let options = first.options.clone();
-    Some(ParsedQuestionSet {
-        prompt,
-        options,
-        items,
-        keys,
-    })
+    if items.is_empty() {
+        return None;
+    }
+    Some(ParsedQuestionSet { items, keys })
 }
 
 fn detect_multi_select_hint(prompt: &str) -> bool {
@@ -279,9 +268,9 @@ mod tests {
             { "title": "你想让我接下来做什么？", "options": ["方案A", "方案B"] }
         ]);
         let parsed = parse_structured_questions(codex.as_array().expect("arr")).expect("parsed");
-        assert_eq!(parsed.prompt, "你想让我接下来做什么？");
         assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.options.len(), 2);
+        assert_eq!(parsed.items[0].prompt, "你想让我接下来做什么？");
+        assert_eq!(parsed.items[0].options.len(), 2);
 
         let claude = json!([
             {

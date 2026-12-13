@@ -73,7 +73,7 @@ export function UsagePage() {
       ) : (
         <div className={styles.stack}>
           {list.map((q) => {
-            const official = q.buckets.filter((b) => b.source === "official");
+            const official = q.buckets;
             return (
               <div key={q.provider} className={styles.card}>
                 <div className={styles.head}>

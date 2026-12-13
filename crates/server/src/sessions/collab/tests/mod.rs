@@ -63,9 +63,12 @@ impl DriverSession for ScriptSession {
         if input.text == "[DEFERRED_Q]" {
             let _ = self.tx.send(DriverEvent::QuestionRequested {
                 question_id: "q-def".into(),
-                prompt: "请确认".into(),
-                options: Vec::new(),
-                items: Vec::new(),
+                items: vec![mesh_protocol::QuestionItem {
+                    id: "q1".into(),
+                    prompt: "请确认".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
                 deferred: true,
             });
             let _ = self.tx.send(DriverEvent::TurnFinished {

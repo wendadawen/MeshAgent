@@ -43,7 +43,6 @@ type ControlWaiter = (usize, oneshot::Sender<Result<Value, ProviderError>>);
 
 pub(super) struct ClaudeState {
     pub bin: PathBuf,
-    pub scope: mesh_execution::SessionScope,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
@@ -187,13 +186,7 @@ impl ClaudeState {
             self.auto_compact_tokens.as_deref(),
             self.system_prompt.as_deref(),
         );
-        let cmd = self.scope.agent(
-            &self.bin,
-            &self.cwd,
-            mesh_protocol::ProviderKind::Claude,
-            resume_id,
-        );
-        let (channel, rx) = NdjsonChannel::session(cmd, &args, &self.cwd, &self.env)?;
+        let (channel, rx) = NdjsonChannel::spawn(&self.bin, &args, &self.cwd, &self.env)?;
         let channel = Arc::new(channel);
         let (activate_tx, activate_rx) = oneshot::channel();
         let state_loop = Arc::clone(self);
@@ -536,8 +529,6 @@ async fn handle_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel
         );
         let _ = state.events.send(DriverEvent::QuestionRequested {
             question_id,
-            prompt: parsed_q.prompt,
-            options: parsed_q.options,
             items: parsed_q.items,
             deferred: false,
         });

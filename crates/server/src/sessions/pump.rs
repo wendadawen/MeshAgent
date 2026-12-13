@@ -215,11 +215,9 @@ async fn handle_event(
         } => on_approval(engine, live, approval_id, tool_name, summary, detail).await,
         DriverEvent::QuestionRequested {
             question_id,
-            prompt,
-            options,
             items,
             deferred,
-        } => on_question(engine, live, question_id, prompt, options, items, deferred).await,
+        } => on_question(engine, live, question_id, items, deferred).await,
         DriverEvent::ContextUpdated { used, limit } => {
             on_context(engine, live, Some(used), limit, None).await
         }
@@ -316,7 +314,7 @@ async fn on_session_reset(
     tracing::warn!(%reason, "底层会话已重建，自动生成交接上下文以防失忆");
     let session = {
         let mut state = live.inner.lock().await;
-        state.session.handoff_after_seq = Some(0);
+        state.handoff_after_seq = Some(0);
         state.pending_handoff = None;
         state.in_flight_handoff = None;
         state.session.external_id = None;
@@ -325,6 +323,11 @@ async fn on_session_reset(
         state.session.clone()
     };
     engine::persist(engine, &session).await?;
+    engine
+        .store
+        .set_handoff_after_seq(&session.id, Some(0))
+        .await
+        .map_err(engine::map_store)?;
     relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
     engine::publish_session(engine, &session).await
 }
@@ -345,18 +348,8 @@ async fn on_turn_finished(
             ErrorCode::AgentConnection | ErrorCode::AgentExited
         )
     });
-    let (
-        external_id,
-        collab_parent,
-        finished,
-        had_handoff,
-        promoted,
-        drain_user,
-        drain_system,
-        detach,
-    ) = {
+    let (collab_parent, finished, had_handoff, promoted, drain_user, drain_system, detach) = {
         let mut state = live.inner.lock().await;
-        let external_id = state.session.external_id.clone();
         let had_handoff = state.in_flight_handoff.is_some();
         let collab_parent = state
             .dispatched
@@ -382,7 +375,6 @@ async fn on_turn_finished(
         let drain_system =
             !detach && promoted.is_none() && !drain_user && !state.system_queue.is_empty();
         (
-            external_id,
             collab_parent,
             finished,
             had_handoff,
@@ -402,15 +394,13 @@ async fn on_turn_finished(
         }
         err
     });
-    engine::persist(engine, &finished.session).await?;
-    engine::publish_session(engine, &finished.session).await?;
+    engine::persist_finished(engine, &finished).await?;
     publish_turn_finished(
         engine,
         &finished,
         ok,
         interrupted,
         error,
-        external_id,
         usage,
         CollabFinish::async_turn(collab_parent.as_deref()),
     )
@@ -498,18 +488,18 @@ async fn on_driver_closed(
         }
     };
     let (session, active_turn) = outcome;
-    engine::persist(engine, &session).await?;
-    engine::publish_session(engine, &session).await?;
     let Some((finished, collab_parent, promoted)) = active_turn else {
+        engine::persist(engine, &session).await?;
+        engine::publish_session(engine, &session).await?;
         return Ok(());
     };
+    engine::persist_finished(engine, &finished).await?;
     publish_turn_finished(
         engine,
         &finished,
         false,
         false,
         Some(ErrorCode::AgentExited.into()),
-        None,
         None,
         CollabFinish::async_turn(collab_parent.as_deref()),
     )

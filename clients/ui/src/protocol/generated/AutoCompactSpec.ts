@@ -13,10 +13,6 @@ supports_off: boolean,
  */
 supports_percent: boolean, 
 /**
- * 允许的最小 token 上限。
- */
-min_tokens: number, 
-/**
  * 推荐快捷预设值列表（不含空串“默认”）。
  */
 presets: Array<string>, } | { "mode": "fixed_default", default_label: string, } | { "mode": "cloud_managed" };

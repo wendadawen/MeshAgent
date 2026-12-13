@@ -10,8 +10,10 @@ mod smoke_home;
 const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::NativeAndMock;
 
 use common::*;
-use mesh_connector::{HubConnector, HubPool};
-use mesh_protocol::{ApprovalDecision, Command, ErrorCode, Event, PermissionMode, ProviderKind};
+use mesh_connector::HubPool;
+use mesh_protocol::{
+    ApprovalDecision, Command, ErrorCode, Event, ModelSelection, PermissionMode, ProviderKind,
+};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -61,11 +63,13 @@ impl Chat {
                 "hub",
                 Command::CreateSession {
                     provider: ProviderKind::Cursor,
-                    model: Some(MODEL.into()),
-                    effort: Some("low".into()),
-                    fast: false,
-                    thinking: false,
-                    context_tier: None,
+                    selection: ModelSelection {
+                        model: Some(MODEL.into()),
+                        effort: Some("low".into()),
+                        fast: false,
+                        thinking: false,
+                        context_tier: None,
+                    },
                     cwd: None,
                     title: Some("临时隔离测试".into()),
                     permission: Some(permission),

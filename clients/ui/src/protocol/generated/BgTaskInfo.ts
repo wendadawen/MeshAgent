@@ -9,4 +9,4 @@ export type BgTaskInfo = { id: string, name: string, kind: BgTaskKind,
 /**
  * 命令正文或定时唤醒提示语。
  */
-command: string, status: BgTaskStatus, pid: number | null, exit_code: number | null, started_at: number, finished_at: number | null, fire_at: number | null, log_preview: string, };
+command: string, status: BgTaskStatus, pid: number | null, exit_code: number | null, started_at: number, finished_at: number | null, fire_at: number | null, };

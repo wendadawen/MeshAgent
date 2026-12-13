@@ -6,16 +6,15 @@
 
 use std::sync::Arc;
 
-use mesh_connector::{ConnectionState, ConnectorError, HubConfig, HubConnector, HubEvent, HubPool};
+use mesh_connector::{ConnectionState, ConnectorError, HubConfig, HubEvent, HubPool};
 use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, LinkInfo, PAIRING_PREFIX, PROTOCOL_VERSION, Reply, RpcResult,
-    ServerFrame,
+    ClientFrame, Command, ErrorCode, LinkInfo, PROTOCOL_VERSION, Reply, RpcResult, ServerFrame,
 };
-use mesh_transport::{Endpoint, MeshTransport, Transport};
+use mesh_transport::{Dialer, Endpoint, MeshDialer, PAIRING_PREFIX};
 use tokio::sync::broadcast;
 use tokio::time::{Instant, timeout};
 
-use super::{CONNECT_TIMEOUT, connect, rpc};
+use super::{CONNECT_TIMEOUT, connect, current_link, rpc};
 
 /// 由已配对端生成一次性配对码，完成真实配对并建立新连接。
 pub async fn pair_link(
@@ -34,16 +33,14 @@ pub async fn pair_link(
     if !code.starts_with(PAIRING_PREFIX) {
         return Err(format!("配对码前缀不正确: {code}"));
     }
-    let token = HubPool::new(Arc::new(MeshTransport::client()))
+    let token = HubPool::new(Arc::new(MeshDialer))
         .pair(&code, link_name)
         .await
         .map_err(|err| format!("配对 {link_name} 失败: {err}"))?
         .token
         .ok_or_else(|| format!("配对 {link_name} 未返回凭证"))?;
     let (pool, events) = connect(ws_url, pub_key, Some(&token), peer_hub).await?;
-    let Reply::Link(info) = rpc(&pool, peer_hub, Command::CurrentLink).await? else {
-        return Err("CurrentLink 返回类型不符".into());
-    };
+    let info = current_link(&pool, peer_hub).await?;
     if info.name != link_name.trim() {
         return Err(format!("配对后的 Link 名称不符: {info:?}"));
     }
@@ -134,7 +131,7 @@ pub async fn assert_connect_rejected(
     token: &str,
     expected: ErrorCode,
 ) -> Result<(), String> {
-    let pool = HubPool::new(Arc::new(MeshTransport::client()));
+    let pool = HubPool::new(Arc::new(MeshDialer));
     let mut events = pool.subscribe();
     let hub_id = "e2e-rejected";
     pool.connect(HubConfig {
@@ -160,7 +157,7 @@ pub async fn raw_authenticated_request(
     token: &str,
     command: serde_json::Value,
 ) -> Result<RpcResult, String> {
-    let ch = MeshTransport::client()
+    let ch = MeshDialer
         .connect(&Endpoint::LanWs {
             url: ws_url.to_owned(),
             expected_pub_key: Some(pub_key.to_owned()),
@@ -218,7 +215,7 @@ pub async fn raw_hello_since_seq(
     token: Option<&str>,
     since_seq: u64,
 ) -> Result<Vec<ServerFrame>, String> {
-    let ch = MeshTransport::client()
+    let ch = MeshDialer
         .connect(&Endpoint::LanWs {
             url: ws_url.to_owned(),
             expected_pub_key: Some(pub_key.to_owned()),

@@ -147,7 +147,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             {
                 Ok(data) => ok(Reply::WorkspaceGitGraph {
                     current_branch: data.current_branch,
-                    dirty_count: data.dirty_count,
                     dirty_files: data.dirty_files,
                     branches: data.branches,
                     commits: data.commits,
@@ -339,17 +338,12 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Err(err) => fail(err),
             }
         }
-        Command::WebCdpExtractText {
-            tab_id,
-            selection_only,
-        } => match state
-            .web_preview
-            .cdp_extract_text(&tab_id, selection_only)
-            .await
-        {
-            Ok(text) => ok(Reply::WebCdpText { text }),
-            Err(err) => fail(err),
-        },
+        Command::WebCdpExtractSelection { tab_id } => {
+            match state.web_preview.cdp_extract_selection(&tab_id).await {
+                Ok(text) => ok(Reply::WebCdpText { text }),
+                Err(err) => fail(err),
+            }
+        }
         _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
     }
 }

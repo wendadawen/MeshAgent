@@ -166,9 +166,12 @@ impl DriverSession for QuestionSession {
         if input.text == "ask" {
             let _ = self.tx.send(DriverEvent::QuestionRequested {
                 question_id: "q-1".into(),
-                prompt: "请确认方案".into(),
-                options: vec![],
-                items: vec![],
+                items: vec![mesh_protocol::QuestionItem {
+                    id: "q1".into(),
+                    prompt: "请确认方案".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
                 deferred: false,
             });
             return Ok(());

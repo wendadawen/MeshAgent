@@ -111,7 +111,6 @@ pub(super) async fn publish_turn_finished(
     ok: bool,
     interrupted: bool,
     error: Option<ErrorPayload>,
-    external_id: Option<String>,
     usage: Option<TurnUsage>,
     collab: Option<CollabFinish<'_>>,
 ) -> Result<EventEnvelope, SessionError> {
@@ -125,7 +124,6 @@ pub(super) async fn publish_turn_finished(
         wait_ms: finished.wait_ms,
         model: Some(finished.model_label.clone()),
         provider: Some(finished.provider),
-        external_id,
         usage,
     };
     let status = if interrupted {

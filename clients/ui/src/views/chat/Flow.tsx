@@ -2,13 +2,12 @@
 
 import { memo, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
 import { dayLabel, modelLabel, sessionDir, tailPath, VENDOR_NAME } from "../../state/format";
 import { useModels, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Entry, ModelInfo, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
-import { fillComposer, openWorkspaceFile } from "../../state/ui";
+import { fillComposer } from "../../state/ui";
 import { useNow } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnView } from "./TurnView";
@@ -117,26 +116,20 @@ const EntryView = memo(function EntryView(props: {
         />
       );
     case "note":
-      return <NoteRow sessionId={props.sessionId} text={entry.text} switched={entry.switched} />;
+      return <NoteRow text={entry.text} switched={entry.switched} />;
     case "error":
       return <div className={styles.error}>{errorLine(entry.error)}</div>;
   }
 });
 
-function NoteRow(props: { sessionId: string; text: string; switched?: SwitchNoteMeta }) {
+function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
   const models = useModels(props.switched?.provider);
-  const archive = props.switched?.handoffPath;
   const label = props.switched
     ? `已切换至 ${VENDOR_NAME[props.switched.provider]} · ${modelLabel(models, props.switched.model, null, false)}`
     : props.text;
   return (
     <div className={styles.note}>
       <span className={styles.noteText}>{label}</span>
-      {archive ? (
-        <Button size="xs" onClick={() => openWorkspaceFile(props.sessionId, archive)}>
-          查看交接归档
-        </Button>
-      ) : null}
     </div>
   );
 }

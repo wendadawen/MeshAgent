@@ -3,23 +3,26 @@
 //! 统一维护内置国内加速镜像、配置持久化、minisign 公钥验签、semver 比较与 Android APK 安全下载，
 //! 彻底消除双端更新路由漂移与 Kotlin 手搓校验。
 
-pub mod android;
-pub mod mirror;
-pub mod verify;
+#[cfg(feature = "android")]
+mod android;
+mod mirror;
+#[cfg(feature = "android")]
+mod verify;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "android")]
 pub use android::{
     VerifiedAndroidRelease, check_android_update, cleanup_stale_apks, download_verified_apk,
 };
 pub use mirror::{
-    BUILTIN_MIRRORS, GITHUB_HOSTS, MirrorMode, UpdaterConfig, UpdaterConfigDto,
-    apply_mirror_prefix, build_check_attempts, build_download_attempts, is_allowed_release_asset,
-    load_config, normalize_mirror_prefix, save_config, system_proxy_url,
+    MirrorMode, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix, build_check_attempts,
+    build_download_attempts, is_allowed_release_asset, load_config, normalize_mirror_prefix,
+    save_config, system_proxy_url,
 };
-pub use verify::{AndroidManifest, is_newer_version, verify_minisign};
 
 /// 官方 Release 更新签名公钥（与 `clients/desktop/src-tauri/tauri.conf.json` 保持完全一致）。
+#[cfg(feature = "android")]
 pub const EMBEDDED_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVCNTAyRkM3MTNEQjk4MjQKUldRa21Oc1R4eTlRNjB0WDFkbWFnL1VxL2JrUnhSQitiWGdHNytKQzY5bkRHcU8rR3cweFVWR2UK";
 
 /// 默认 GitHub 仓库路径（构建期可通过 `MESHAGENT_GITHUB_REPO` 覆盖，供 fork 自行发版）。

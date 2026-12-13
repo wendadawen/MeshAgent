@@ -1,7 +1,7 @@
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ErrorCode, ErrorPayload, Event,
-    EventEnvelope, PermissionMode, ProviderKind, QuestionRequest, QueuedMessage, Reply, Session,
-    SessionStatus,
+    EventEnvelope, PermissionMode, ProviderKind, QuestionItem, QuestionRequest, QueuedMessage,
+    Reply, Session, SessionStatus,
 };
 
 use super::{MobileNotifier, NotifyPrefs};
@@ -16,8 +16,7 @@ fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session {
         fast: false,
         thinking: false,
         context_tier: None,
-        agent_profiles: None,
-        handoff_after_seq: None,
+        agent_models: Default::default(),
         cwd: None,
         permission: PermissionMode::Auto,
         status: SessionStatus::Idle,
@@ -79,7 +78,6 @@ fn finish(turn_id: &str, ok: bool, interrupted: bool, detail: Option<&str>) -> E
         wait_ms: 0,
         model: None,
         provider: None,
-        external_id: None,
         usage: None,
     }
 }
@@ -102,9 +100,12 @@ fn question(id: &str, sid: &str, awaiting_parent: bool, deferred: bool) -> Event
         request: QuestionRequest {
             id: id.to_owned(),
             session_id: sid.to_owned(),
-            prompt: "继续吗？".to_owned(),
-            options: Vec::new(),
-            items: Vec::new(),
+            items: vec![QuestionItem {
+                id: "q-0".into(),
+                prompt: "继续吗？".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+            }],
             deferred,
             awaiting_parent,
             created_at: 0,
@@ -112,10 +113,9 @@ fn question(id: &str, sid: &str, awaiting_parent: bool, deferred: bool) -> Event
     }
 }
 
-fn escalated(request_id: &str, is_question: bool) -> Event {
+fn escalated(request_id: &str) -> Event {
     Event::RequestEscalated {
         request_id: request_id.to_owned(),
-        is_question,
     }
 }
 
@@ -209,7 +209,7 @@ fn suppresses_attached_child_turns_but_keeps_human_requests_and_main_results() {
     );
     assert!(send(&n, "h1", 5, Some("c1"), question("q2", "c1", true, false)).is_empty());
     assert_eq!(
-        send(&n, "h1", 6, Some("c1"), escalated("q2", true)),
+        send(&n, "h1", 6, Some("c1"), escalated("q2")),
         vec![note("调研子任务", "子会话提问已上报，需人工回答")]
     );
     assert_eq!(
@@ -231,14 +231,8 @@ fn notifies_after_child_detaches_and_ignores_stale_reply_events() {
         session: Box::new(session("c1", "独立候选", None)),
     };
     assert!(send(&n, "h1", 3, Some("c1"), detached).is_empty());
-    // 较旧的 Reply::Events 历史快照不能把已脱离会话覆写回子会话。
-    n.observe_reply(
-        "h1",
-        &Reply::Events {
-            events: vec![env(1, Some("c1"), child_ev)],
-            latest_seq: 3,
-        },
-    );
+    // 较旧的 seq=1 历史快照不能把已脱离会话覆写回子会话。
+    assert!(send(&n, "h1", 1, Some("c1"), child_ev).is_empty());
 
     assert!(send(&n, "h1", 4, Some("c1"), finish("old", true, false, None)).is_empty());
     assert_eq!(
@@ -296,7 +290,7 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
         vec![note("排查", "等待审批：Bash")]
     );
     assert!(send(&n, "h1", 14, Some("s1"), approval("ap1", "s1", "Bash")).is_empty());
-    assert!(send(&n, "h1", 15, Some("s1"), escalated("ap1", false)).is_empty());
+    assert!(send(&n, "h1", 15, Some("s1"), escalated("ap1")).is_empty());
 
     assert!(send(&n, "h1", 16, Some("s1"), question("qd", "s1", true, false)).is_empty());
     let resolved = Event::QuestionResolved {
@@ -305,7 +299,7 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
         resolved_by: DecisionActor::ParentSession,
     };
     assert!(send(&n, "h1", 17, Some("s1"), resolved).is_empty());
-    assert!(send(&n, "h1", 18, Some("s1"), escalated("qd", true)).is_empty());
+    assert!(send(&n, "h1", 18, Some("s1"), escalated("qd")).is_empty());
 }
 
 #[test]
@@ -334,7 +328,6 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
             Event::ApprovalResolved {
                 approval_id: "ap-done".into(),
                 decision: ApprovalDecision::Allow,
-                resolved_by: DecisionActor::Human,
             },
         ),
         env(13, Some("p1"), question("q-sync", "p1", false, false)),
@@ -342,7 +335,7 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
         env(15, Some("p1"), finish("t-catchup", true, false, None)),
         env(16, Some("c1"), approval("ap-c", "c1", "Edit")),
         env(17, Some("c1"), question("q-esc", "c1", true, false)),
-        env(18, Some("c1"), escalated("q-esc", true)),
+        env(18, Some("c1"), escalated("q-esc")),
         env(0, Some("p1"), Event::BgTasksChanged),
         env(19, Some("c1"), finish("ct-catchup", true, false, None)),
     ];
@@ -428,7 +421,6 @@ fn isolates_multiple_hubs_switching_and_db_reset() {
     let resolved = Event::ApprovalResolved {
         approval_id: "req-1".into(),
         decision: ApprovalDecision::Allow,
-        resolved_by: DecisionActor::Human,
     };
     assert!(send(&n, "ha", 50, Some("s1"), resolved).is_empty());
     assert_eq!(

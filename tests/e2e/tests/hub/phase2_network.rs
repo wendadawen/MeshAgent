@@ -5,16 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::{
-    EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, server_config, wait_connected,
-    wait_for_event,
+    EVENT_TIMEOUT, Running, TempDir, connect, current_link, pairing, rpc, server_config,
+    wait_connected, wait_for_event,
 };
-use mesh_connector::{ConnectionState, ConnectionVia, HubConnector, HubPool};
+use mesh_connector::{ConnectionState, ConnectionVia, HubPool};
 use mesh_protocol::{
-    Command, ErrorCode, Event, HubSettings, PairingPayload, ProviderKind, Reply, ServerFrame,
+    Command, ErrorCode, Event, HubSettings, ModelSelection, ProviderKind, Reply, ServerFrame,
 };
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::start_server;
-use mesh_transport::{MeshTransport, NoiseKeypair, Transport};
+use mesh_transport::{Dialer, MeshDialer, NoiseKeypair, PairingPayload};
 use mesh_wss_relay::{RelayConfig, serve as serve_relay};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
@@ -50,8 +50,8 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     let first_code = std::fs::read_to_string(dir.path().join(FIRST_PAIRING_FILE))
         .map_err(|e| format!("读取首次配对码失败: {e}"))?;
 
-    let transport: Arc<dyn Transport> = Arc::new(MeshTransport::client());
-    let desktop_pool = HubPool::new(Arc::clone(&transport));
+    let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
+    let desktop_pool = HubPool::new(Arc::clone(&dialer));
     let desktop_cfg = desktop_pool
         .pair(&first_code, "桌面端")
         .await
@@ -125,7 +125,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     let relay_only_code = relay_only_payload.encode().map_err(|e| e.to_string())?;
 
     // 等待 Hub 控制通道连上中继（重试配对直到连通，最长 5 秒，无固定 sleep）
-    let mobile_pool = HubPool::new(Arc::clone(&transport));
+    let mobile_pool = HubPool::new(Arc::clone(&dialer));
     let mobile_cfg = timeout(Duration::from_secs(5), async {
         loop {
             match mobile_pool.pair(&relay_only_code, "测试手机").await {
@@ -152,10 +152,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
         })
     ));
 
-    let Reply::Link(mobile_info) = rpc(&mobile_pool, &hub_node_id, Command::CurrentLink).await?
-    else {
-        return Err("CurrentLink 返回类型不符".into());
-    };
+    let mobile_info = current_link(&mobile_pool, &hub_node_id).await?;
     assert_eq!(mobile_info.name, "测试手机");
 
     // 4.5 验证经 WSS 中继双向传输 > 64 KiB 大帧（覆盖 /hub 显式 unlock 放行与 RFC 6455 64 KiB 分片重组）
@@ -165,11 +162,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
         &hub_node_id,
         Command::CreateSession {
             provider: ProviderKind::Mock,
-            model: None,
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
+            selection: ModelSelection::default(),
             cwd: Some(work_dir.path().display().to_string()),
             title: Some("relay-large-frame".into()),
             permission: None,
@@ -204,7 +197,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     let fake_key = NoiseKeypair::generate()
         .map_err(|e| e.to_string())?
         .public_base64();
-    let bad_pool = HubPool::new(Arc::clone(&transport));
+    let bad_pool = HubPool::new(Arc::clone(&dialer));
     let mut bad_events = bad_pool.subscribe();
     let mut bad_cfg = mobile_cfg.clone();
     bad_cfg.hub_pub_key = Some(fake_key);
@@ -220,10 +213,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     let _ = bad_pool.disconnect(&hub_node_id).await;
 
     // 6. 两端平等、不能自撤、并发互撤至少保留一端、落后补齐拒绝被撤销端且重启后保持生效
-    let Reply::Link(desktop_info) = rpc(&desktop_pool, &hub_node_id, Command::CurrentLink).await?
-    else {
-        return Err("查询桌面端 Link 失败".into());
-    };
+    let desktop_info = current_link(&desktop_pool, &hub_node_id).await?;
     for (pool, info) in [(&desktop_pool, &desktop_info), (&mobile_pool, &mobile_info)] {
         let Reply::Links { links } = rpc(pool, &hub_node_id, Command::ListLinks).await? else {
             return Err("ListLinks 返回类型不符".into());

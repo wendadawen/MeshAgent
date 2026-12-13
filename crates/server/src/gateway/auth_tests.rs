@@ -170,7 +170,6 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
     };
     for cmd in [
         update,
-        Command::CurrentLink,
         Command::GetHubSettings,
         Command::CreatePairingCode,
         Command::StopHub,
@@ -190,11 +189,7 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
         },
         Command::CreateSession {
             provider: ProviderKind::Mock,
-            model: None,
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
+            selection: Default::default(),
             cwd: None,
             title: None,
             permission: Some(PermissionMode::Auto),
@@ -267,8 +262,7 @@ fn seed_session(
         fast: false,
         thinking: false,
         context_tier: None,
-        agent_profiles: None,
-        handoff_after_seq: None,
+        agent_models: Default::default(),
         cwd: None,
         permission,
         status: mesh_protocol::SessionStatus::Idle,

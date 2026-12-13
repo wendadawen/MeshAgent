@@ -70,7 +70,20 @@ async fn restores_model_and_native_thread_with_only_intervening_history_after_re
     assert!(restored.fast);
     assert!(restored.thinking);
     assert_eq!(restored.external_id.as_deref(), Some("ext-1"));
-    assert!(restored.handoff_after_seq.is_some_and(|seq| seq > 0));
+    assert!(
+        restored
+            .agent_models
+            .get(&ProviderKind::Mock)
+            .is_some_and(|pref| pref.model == "chosen-a")
+    );
+    assert!(
+        h.store
+            .get_session_handoff(id)
+            .await
+            .map_err(|err| err.to_string())?
+            .handoff_after_seq
+            .is_some_and(|seq| seq > 0)
+    );
 
     h.manager.shutdown_all().await;
     let manager = SessionManager::new(h.store.clone(), h.providers.clone(), h.data_dir.clone());
@@ -94,8 +107,8 @@ async fn restores_model_and_native_thread_with_only_intervening_history_after_re
         Some(&(ProviderKind::Mock, Some("ext-1".into())))
     );
     assert!(
-        manager
-            .get_session(id)
+        h.store
+            .get_session_handoff(id)
             .await
             .map_err(|err| err.to_string())?
             .handoff_after_seq
@@ -111,24 +124,14 @@ async fn restores_model_and_native_thread_with_only_intervening_history_after_re
         .await
         .map_err(|err| err.to_string())?;
     assert_eq!(untouched.external_id.as_deref(), Some("ext-1"));
-    assert!(untouched.handoff_after_seq.is_none());
-    // 旧版本已落盘的清空事件仍是交接边界；不因移除指令而重新带入清空前的对话。
-    manager.shutdown_all().await;
-    let mut legacy = untouched;
-    legacy.external_id = None;
-    legacy.agent_profiles = None;
-    legacy.context_used = Some(0);
-    h.store
-        .save_session_events(&legacy, vec![Event::SessionCleared])
-        .await
-        .map_err(|err| err.to_string())?;
-    let manager = SessionManager::new(h.store.clone(), h.providers.clone(), h.data_dir.clone());
-    let cleared = manager
-        .switch_session_agent(switch(id, ProviderKind::Claude))
-        .await
-        .map_err(|err| err.to_string())?;
-    assert!(cleared.external_id.is_none());
-    assert!(cleared.handoff_after_seq.is_none());
+    assert!(
+        h.store
+            .get_session_handoff(id)
+            .await
+            .map_err(|err| err.to_string())?
+            .handoff_after_seq
+            .is_none()
+    );
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&h.data_dir).await;
     Ok(())
@@ -161,9 +164,15 @@ async fn lost_native_thread_gets_full_history_before_first_request() -> Result<(
         .map_err(|err| err.to_string())?
         .ok_or("会话未保存")?;
     missing.external_id = Some("missing-thread".into());
-    missing.handoff_after_seq = Some(u64::try_from(i64::MAX).map_err(|err| err.to_string())?);
     h.store
         .save_session(&missing)
+        .await
+        .map_err(|err| err.to_string())?;
+    h.store
+        .set_handoff_after_seq(
+            id,
+            Some(u64::try_from(i64::MAX).map_err(|err| err.to_string())?),
+        )
         .await
         .map_err(|err| err.to_string())?;
     let manager = SessionManager::new(h.store.clone(), h.providers.clone(), h.data_dir.clone());
@@ -372,7 +381,14 @@ async fn switch_detaches_slow_driver_async_and_defers_bounded_handoff_under_larg
     .map_err(|_| "switch_session_agent 阻塞等待了旧驱动退出".to_owned())?
     .map_err(|e| e.to_string())?;
     assert_eq!(switched.provider, ProviderKind::Claude);
-    assert_eq!(switched.handoff_after_seq, Some(0));
+    assert_eq!(
+        store
+            .get_session_handoff(id)
+            .await
+            .map_err(|e| e.to_string())?
+            .handoff_after_seq,
+        Some(0)
+    );
     // 切换阶段延迟构建交接，不落盘 handoff-raw.md。
     assert!(
         !root

@@ -15,10 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mesh_connector::{
-    ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool, HubStore,
-    sync_hub_name,
-};
+use mesh_connector::{ConnectionProfile, ConnectionState, FileHubStore, HubEvent, HubPool};
 use mesh_protocol::EventEnvelope;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -81,7 +78,7 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubSt
                         // 落盘含原子重命名与 fsync，交由后台阻塞线程池执行，绝不卡住事件转发任务。
                         tauri::async_runtime::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || {
-                                sync_hub_name(store.as_ref(), &id, &name)
+                                store.sync_hub_name(&id, &name)
                             })
                             .await;
                             if let Ok(Err(err)) = res {

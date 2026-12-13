@@ -3,4 +3,4 @@
 /**
  * 已配对 Link 元数据。
  */
-export type LinkInfo = { id: string, name: string, paired_at: number, last_seen_at: number, };
+export type LinkInfo = { id: string, name: string, last_seen_at: number, };

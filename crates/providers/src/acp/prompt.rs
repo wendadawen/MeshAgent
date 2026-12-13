@@ -164,8 +164,6 @@ impl ActivePrompt {
             if let Some(q) = parsed {
                 let _ = self.events.send(DriverEvent::QuestionRequested {
                     question_id: Uuid::new_v4().to_string(),
-                    prompt: q.prompt,
-                    options: q.options,
                     items: q.items,
                     deferred: true,
                 });

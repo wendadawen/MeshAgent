@@ -513,13 +513,10 @@ mod tests {
             .await
             .expect("ensure_browser");
         assert_eq!(info.port, isolated_port);
-        assert_eq!(info.cdp_url, format!("http://127.0.0.1:{isolated_port}"));
-        assert!(info.managed);
         assert!(!dir.join("browser-profile").exists());
         eprintln!(
-            "[smoke] ensure_browser OK in {:?}: {} on port {}, {} target(s)",
+            "[smoke] ensure_browser OK in {:?}: port {}, {} target(s)",
             t0.elapsed(),
-            info.browser_name,
             info.port,
             info.targets.len()
         );

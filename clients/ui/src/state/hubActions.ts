@@ -382,13 +382,20 @@ export async function loadPending(): Promise<PendingItem[]> {
       }
       for (const q of reply.pending_questions) {
         if (q.awaiting_parent) continue;
+        const first = q.items[0];
+        const single = q.items.length <= 1;
         items.push({
           kind: "question",
           sessionId: session.id,
           ts: q.created_at,
           id: q.id,
-          prompt: q.prompt,
-          options: q.options,
+          prompt: single
+            ? (first?.prompt ?? "")
+            : q.items
+                .map((item) => item.prompt.trim())
+                .filter(Boolean)
+                .join("\n"),
+          options: single ? (first?.options ?? []) : [],
         });
       }
       return items;

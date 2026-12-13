@@ -65,13 +65,9 @@ pub trait Listener: Send + Sync {
     fn local_addr(&self) -> String;
 }
 
-/// 传输方式工厂接口（服务端调用 `listen`，客户端调用 `connect`）。
+/// 客户端拨号工厂接口（仅负责主动建连；服务端监听直接使用具体 `LanListener` / `WssListener`）。
 #[async_trait]
-pub trait Transport: Send + Sync {
-    /// 传输方式短标识（如 `"lan"`、`"wss"`、`"p2p"`）。
-    fn name(&self) -> &'static str;
+pub trait Dialer: Send + Sync {
     /// 主动连接到远端或本机目标。
     async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError>;
-    /// 在指定地址启动监听。
-    async fn listen(&self, bind_addr: &str) -> Result<Box<dyn Listener>, TransportError>;
 }

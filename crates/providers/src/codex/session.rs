@@ -60,7 +60,6 @@ impl CodexSession {
             .map(str::to_owned);
         let state = Arc::new(CodexState {
             bin,
-            scope: spec.scope,
             cwd: spec.cwd,
             mcp_servers: spec.mcp_servers,
             auto_compact_tokens,

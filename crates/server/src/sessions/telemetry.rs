@@ -62,12 +62,8 @@ pub(super) async fn on_context(
     engine::publish_session(engine, &session).await
 }
 
-/// 从最近一次清屏开始累计实际观测与明确的边界事件。
+/// 累计实际观测与明确的边界事件。
 pub(crate) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
-    let start = events
-        .iter()
-        .rposition(|env| matches!(env.event, Event::SessionCleared))
-        .unwrap_or(0);
     let mut stats = SessionStats {
         as_of_seq: page_last_seq,
         ..SessionStats::default()
@@ -75,7 +71,7 @@ pub(crate) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) 
     let mut peak = 0;
     let mut compactions: u32 = 0;
 
-    for env in &events[start..] {
+    for env in events {
         stats.as_of_seq = stats.as_of_seq.max(env.seq);
         let (used, limit, measured, reset) = match &env.event {
             Event::TurnFinished { usage, .. } => {
@@ -86,7 +82,6 @@ pub(crate) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) 
                 }
                 continue;
             }
-            Event::SessionCleared => (0, 0, Some(false), Some(ContextResetKind::Clear)),
             Event::AgentSwitched { .. } => (0, 0, Some(false), Some(ContextResetKind::Switch)),
             Event::ContextUpdated {
                 used,
@@ -177,7 +172,6 @@ mod tests {
                 wait_ms: 0,
                 model: Some("gemini-4-neon".into()),
                 provider: None,
-                external_id: None,
                 usage: Some(TurnUsage {
                     input_tokens: input,
                     output_tokens: output,
@@ -191,10 +185,16 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_full_turns_usage_and_compaction_cliffs_after_last_clear() {
+    fn aggregates_full_turns_usage_and_compaction_cliffs() {
         let events = vec![
-            turn_done(1, 50_000, 1_000),
-            env(2, Event::SessionCleared),
+            env(
+                2,
+                Event::AgentSwitched {
+                    to_provider: mesh_protocol::ProviderKind::Agy,
+                    to_model: "gemini-4-neon".into(),
+                    resumed: Some(false),
+                },
+            ),
             env(
                 3,
                 Event::ContextUpdated {
@@ -235,7 +235,7 @@ mod tests {
         assert_eq!(stats.context_history.len(), 4);
         assert_eq!(
             stats.context_history[0].reset,
-            Some(ContextResetKind::Clear)
+            Some(ContextResetKind::Switch)
         );
         assert_eq!(
             stats.context_history[3].reset,

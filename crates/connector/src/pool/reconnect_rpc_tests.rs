@@ -26,8 +26,10 @@ async fn wait_event(rx: &mut broadcast::Receiver<HubEvent>, pred: impl Fn(&HubEv
 
 #[tokio::test]
 async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
-    let transport = Arc::new(LanTransport::new());
-    let listener = transport.listen("127.0.0.1:0").await.expect("监听");
+    let kp = Arc::new(NoiseKeypair::generate().expect("kp"));
+    let hub_pub = kp.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", kp).await.expect("监听");
+    let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
     let url = format!("ws://{}", listener.local_addr());
 
     let (drop_first_tx, drop_first_rx) = watch::channel(false);
@@ -76,7 +78,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
                             cmd_cnt.fetch_add(1, Ordering::SeqCst);
                             let resp = ServerFrame::Response {
                                 id,
-                                result: RpcResult::Ok(Box::new(Reply::Pong { server_time: 1 })),
+                                result: RpcResult::Ok(Box::new(Reply::Links { links: vec![] })),
                             };
                             write_frame(ch.as_ref(), &resp).await;
                         }
@@ -88,7 +90,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
     });
 
     let pool = Arc::new(HubPool::with_timing(
-        transport,
+        dialer,
         ConnTiming {
             heartbeat_interval: Duration::from_secs(5),
             heartbeat_timeout: Duration::from_secs(5),
@@ -101,7 +103,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
         name: "主机".into(),
         lan_urls: vec![url],
         relay_url: None,
-        hub_pub_key: None,
+        hub_pub_key: Some(hub_pub),
         token: Some("tok".into()),
         network_mode: NetworkMode::LanOnly,
     })
@@ -140,7 +142,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
     // 1. 断线重连期间调用 send_command 必须立即失败，绝不挂起等待重连后自动补发。
     let err = timeout(
         Duration::from_millis(200),
-        pool.send_command("hub-reconn", Command::Ping),
+        pool.send_command("hub-reconn", Command::ListLinks),
     )
     .await
     .expect("Reconnecting 期间 send_command 必须立即失败")
@@ -156,7 +158,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
     rpc_tx
         .send(PendingRpc {
             session_epoch: old_epoch,
-            command: Command::Ping,
+            command: Command::ListLinks,
             reply_tx: stale_tx,
         })
         .await
@@ -182,11 +184,11 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
     assert_eq!(second_got_cmd.load(Ordering::SeqCst), 0);
 
     // 3. 恢复连接后用户手动重发可正常成功。
-    let pong = pool
-        .send_command("hub-reconn", Command::Ping)
+    let links = pool
+        .send_command("hub-reconn", Command::ListLinks)
         .await
         .expect("重连后手动发送");
-    assert_eq!(pong, Reply::Pong { server_time: 1 });
+    assert_eq!(links, Reply::Links { links: vec![] });
     assert_eq!(second_got_cmd.load(Ordering::SeqCst), 1);
     pool.disconnect("hub-reconn").await.expect("收尾断开");
 }

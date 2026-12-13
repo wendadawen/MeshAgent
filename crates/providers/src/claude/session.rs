@@ -68,7 +68,6 @@ impl ClaudeSession {
         let parser_ext_id = external_id.clone();
         let state = Arc::new(ClaudeState {
             bin,
-            scope: spec.scope,
             cwd: spec.cwd,
             env,
             mcp_servers: spec.mcp_servers,

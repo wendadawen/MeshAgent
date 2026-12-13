@@ -218,10 +218,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             markResolved(cleanId(ev.approval_id));
           } else if (ev.type === "question_resolved") {
             markResolved(cleanId(ev.question_id));
-          } else if (
-            ev.type === "session_cleared" ||
-            (ev.type === "session_updated" && ev.session.archived)
-          ) {
+          } else if (ev.type === "session_updated" && ev.session.archived) {
             dropSessionPending(state.catchupPending, sid, false);
             dropSessionPending(livePending, sid, false);
             dropSessionDeferred(state.deferredRequests, sid);
@@ -235,7 +232,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
           } else if (ev.type === "request_escalated") {
             const id = cleanId(ev.request_id);
             const deferred = Boolean(id && state.deferredRequests.has(makeKey(sid, id)));
-            recordDecision(ev.is_question ? "question" : "approval", id, deferred);
+            recordDecision("question", id, deferred);
           } else if (ev.type === "turn_finished") {
             const turnId = cleanId(ev.turn_id);
             const freshTurn =

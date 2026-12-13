@@ -344,7 +344,12 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
     parent.title = "更新标题".into();
     store.save_session(&parent).await?;
     store
-        .save_session_events(&parent, vec![Event::SessionCleared])
+        .save_session_events(
+            &parent,
+            vec![Event::TextDelta {
+                text: "keep".into(),
+            }],
+        )
         .await?;
     assert!(store.is_auto_continue_paused("p1").await?);
 

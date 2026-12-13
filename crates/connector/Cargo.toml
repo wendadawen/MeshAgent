@@ -11,8 +11,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-async-trait.workspace = true           # 异步接口
-chrono.workspace = true                # 时间计算
 mesh-protocol = { path = "../protocol" }   # 通信消息结构
 mesh-transport = { path = "../transport" } # 底层网络连接
 serde.workspace = true                 # 序列化支持
@@ -20,3 +18,6 @@ serde_json.workspace = true            # JSON 编解码
 thiserror.workspace = true             # 错误定义
 tokio.workspace = true                 # 异步任务与超时控制
 tracing.workspace = true               # 运行日志
+
+[dev-dependencies]
+async-trait.workspace = true           # 测试替身实现 Dialer

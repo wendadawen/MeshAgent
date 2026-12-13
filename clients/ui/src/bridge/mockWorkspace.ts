@@ -117,7 +117,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           path: command.path,
           content,
           size: content.length,
-          total_lines: content.split("\n").length,
           truncated: false,
           binary: false,
           mime_type: null,
@@ -170,13 +169,11 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return {
           type: "workspace_git_graph",
           current_branch: "main",
-          dirty_count: 1,
           dirty_files: [{ path: "crates/server/src/lib.rs", status: "M", staged: false }],
           branches: [
             {
               name: "main",
               current: true,
-              head_sha: "a1b2c3d",
               remote: false,
               ahead: 1,
               behind: 0,
@@ -184,7 +181,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
             {
               name: "origin/main",
               current: false,
-              head_sha: "9988776",
               remote: true,
               ahead: 0,
               behind: 0,
@@ -264,7 +260,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
             started_at: now - 45_000,
             finished_at: bgStopped.has(`${command.session_id}:bg-demo01`) ? now : null,
             fire_at: null,
-            log_preview: "✓ CI passed, waiting for Release macOS...",
           },
         ];
         return { type: "bg_tasks", tasks };
@@ -312,9 +307,6 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return {
           type: "web_browser",
           port: 9222,
-          cdp_url: "http://127.0.0.1:9222",
-          browser_name: "Chrome/135.0",
-          managed: true,
           targets,
         };
       }
@@ -353,12 +345,10 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       case "web_cdp_input":
       case "web_cdp_navigate":
         return { type: "ok" };
-      case "web_cdp_extract_text":
+      case "web_cdp_extract_selection":
         return {
           type: "web_cdp_text",
-          text: command.selection_only
-            ? "MeshAgent Preview"
-            : "MeshAgent Preview\nhttps://github.com/wendadawen/MeshAgent",
+          text: "MeshAgent Preview",
         };
       default:
         return null;

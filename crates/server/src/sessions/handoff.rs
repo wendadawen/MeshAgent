@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use mesh_protocol::{AgentProfile, Event, EventEnvelope, ProviderKind, Session, SessionStatus};
+use mesh_protocol::{Event, EventEnvelope, ProviderKind, Session, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
@@ -11,6 +11,7 @@ use crate::sessions::handoff_render::{
 };
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::records::resolve_provider_model;
+use crate::storage::{AgentCheckpoint, SessionHandoff};
 
 const HANDOFF_BATCH_SIZE: u32 = 1000;
 /// 单次交接向回扫描的持久化事件条数上限，避免超长会话（数十万事件）扫全表卡顿。
@@ -64,7 +65,11 @@ fn event_text_bytes(event: &Event) -> usize {
             input_summary,
             ..
         } => output_summary.len() + input_summary.as_deref().map_or(0, str::len),
-        Event::QuestionRequested { request } => request.prompt.len(),
+        Event::QuestionRequested { request } => request
+            .items
+            .iter()
+            .map(|item| item.prompt.len())
+            .sum::<usize>(),
         Event::QuestionResolved { answer, .. } => answer.len(),
         _ => 64,
     }
@@ -81,8 +86,8 @@ pub struct SwitchAgentParams {
     pub context_tier: Option<String>,
 }
 
-/// 通过游标从尾部有界向前分页加载最近一次 `/clear` 之后的会话事件，严格限制扫描行数与体量。
-async fn load_events_since_clear(
+/// 通过游标从尾部有界向前分页加载会话事件，严格限制扫描行数与体量。
+async fn load_events_for_handoff(
     engine: &Engine,
     session_id: &str,
     after_seq: u64,
@@ -112,13 +117,9 @@ async fn load_events_since_clear(
         }
         let raw_len = batch.len();
         scanned = scanned.saturating_add(raw_len);
-        let reached_clear = batch
-            .iter()
-            .any(|e| matches!(e.event, Event::SessionCleared));
         before_seq = batch.first().map(|e| e.seq);
-        let reached_boundary = raw_len < limit as usize
-            || reached_clear
-            || before_seq.is_some_and(|seq| seq <= after_seq);
+        let reached_boundary =
+            raw_len < limit as usize || before_seq.is_some_and(|seq| seq <= after_seq);
         let batch: Vec<_> = batch
             .into_iter()
             .filter(|env| env.seq > after_seq)
@@ -130,8 +131,7 @@ async fn load_events_since_clear(
                             image.data_base64 = String::new();
                         }
                     }
-                    Event::SessionCleared
-                    | Event::TextDelta { .. }
+                    Event::TextDelta { .. }
                     | Event::ToolStarted { .. }
                     | Event::ToolFinished { .. }
                     | Event::ApprovalResolved { .. }
@@ -172,7 +172,7 @@ pub(super) async fn build_handoff_context(
     before_seq_exclusive: Option<u64>,
 ) -> Result<Option<PendingHandoff>, SessionError> {
     let loaded =
-        load_events_since_clear(engine, session_id, after_seq, before_seq_exclusive).await?;
+        load_events_for_handoff(engine, session_id, after_seq, before_seq_exclusive).await?;
     let rendered = render_budgeted_transcript(&loaded.events);
     if rendered.inline.trim().is_empty() {
         return Ok(None);
@@ -212,6 +212,7 @@ pub(super) fn is_context_overflow_error(detail: &str) -> bool {
 pub(super) async fn wrap_with_handoff(
     engine: &Engine,
     session: &Session,
+    handoff_after_seq: Option<u64>,
     handoff: &PendingHandoff,
     user_text: &str,
 ) -> Result<String, SessionError> {
@@ -237,7 +238,7 @@ pub(super) async fn wrap_with_handoff(
             save_archive(
                 engine,
                 &session.id,
-                session.handoff_after_seq.unwrap_or_default(),
+                handoff_after_seq.unwrap_or_default(),
                 &handoff.inline,
             )
             .await?
@@ -269,7 +270,7 @@ pub(super) async fn switch_agent(
     params: SwitchAgentParams,
 ) -> Result<Session, SessionError> {
     let _action = live.action.lock().await;
-    let prev = {
+    let (prev, prev_handoff_after_seq) = {
         let state = live.inner.lock().await;
         if state.session.archived {
             return Err(SessionError::Archived);
@@ -277,10 +278,15 @@ pub(super) async fn switch_agent(
         if is_busy(state.session.status) || !state.queue.is_empty() {
             return Err(SessionError::Busy);
         }
-        state.session.clone()
+        (state.session.clone(), state.handoff_after_seq)
     };
 
-    let mut profiles = prev.agent_profiles.clone().unwrap_or_default();
+    let mut profiles = engine
+        .store
+        .get_session_handoff(&prev.id)
+        .await
+        .map_err(engine::map_store)?
+        .profiles;
     let saved = profiles
         .iter()
         .find(|profile| profile.provider == params.provider);
@@ -327,10 +333,11 @@ pub(super) async fn switch_agent(
         .has_handoff_events_after(&prev.id, after_seq)
         .await
         .map_err(engine::map_store)?;
-    let checkpoint = checkpoint_for(engine, &prev, &profiles).await?;
+    let checkpoint = checkpoint_for(engine, &prev, prev_handoff_after_seq, &profiles).await?;
     profiles.retain(|profile| profile.provider != prev.provider);
     profiles.push(checkpoint);
     let resumed = target_thread.is_some();
+    let next_handoff_after_seq = has_handoff.then_some(after_seq);
 
     let mut updated = prev.clone();
     updated.provider = params.provider;
@@ -340,30 +347,36 @@ pub(super) async fn switch_agent(
     updated.thinking = thinking;
     updated.context_tier = context_tier;
     updated.external_id = target_thread.map(|(id, _)| id);
-    updated.agent_profiles = Some(profiles);
-    updated.handoff_after_seq = has_handoff.then_some(after_seq);
+    updated.agent_models = profiles
+        .iter()
+        .map(|profile| (profile.provider, profile.to_model_pref()))
+        .collect();
     updated.context_used = None;
     updated.context_limit = 0;
     updated.status = SessionStatus::Idle;
     updated.process_alive = false;
     updated.updated_at = now_ms();
 
+    let next_handoff = SessionHandoff {
+        profiles,
+        handoff_after_seq: next_handoff_after_seq,
+    };
+
     // 旧驱动立即分离并在后台异步退出，切换结果和注记在同一事务里落盘。
     let _ = live.detach_driver_async().await;
     let _publish = engine.publish_lock.lock().await;
     let events = engine
         .store
-        .save_session_events(
+        .save_session_handoff_events(
             &updated,
+            &next_handoff,
             vec![
                 Event::SessionUpdated {
                     session: Box::new(updated.clone()),
                 },
                 Event::AgentSwitched {
-                    from_provider: prev.provider,
                     to_provider: params.provider,
                     to_model: model,
-                    handoff_path: None,
                     resumed: Some(resumed),
                 },
             ],
@@ -375,6 +388,7 @@ pub(super) async fn switch_agent(
         state.pending_handoff = None;
         state.pending_questions.clear();
         state.in_flight_handoff = None;
+        state.handoff_after_seq = next_handoff_after_seq;
         state.session = updated.clone();
     }
     for envelope in events {
@@ -386,11 +400,12 @@ pub(super) async fn switch_agent(
 async fn checkpoint_for(
     engine: &Engine,
     session: &Session,
-    profiles: &[AgentProfile],
-) -> Result<AgentProfile, SessionError> {
+    handoff_after_seq: Option<u64>,
+    profiles: &[AgentCheckpoint],
+) -> Result<AgentCheckpoint, SessionError> {
     let mut through_seq = 0;
     if let Some(external_id) = session.external_id.as_deref() {
-        through_seq = if let Some(after_seq) = session.handoff_after_seq {
+        through_seq = if let Some(after_seq) = handoff_after_seq {
             after_seq
         } else {
             let inherited = profiles
@@ -402,13 +417,13 @@ async fn checkpoint_for(
                 .map_or(0, |profile| profile.through_seq);
             engine
                 .store
-                .latest_checkpoint_seq(&session.id, external_id)
+                .latest_checkpoint_seq(&session.id)
                 .await
                 .map_err(engine::map_store)?
                 .unwrap_or(inherited)
         };
     }
-    Ok(AgentProfile {
+    Ok(AgentCheckpoint {
         provider: session.provider,
         model: session.model.clone(),
         effort: session.effort.clone(),
@@ -429,7 +444,7 @@ async fn save_archive(
     if after_seq == 0 {
         return write_raw_archive(engine, session_id, raw).await;
     }
-    let loaded = load_events_since_clear(engine, session_id, 0, None).await?;
+    let loaded = load_events_for_handoff(engine, session_id, 0, None).await?;
     let full = render_full_transcript(&loaded.events);
     write_raw_archive(engine, session_id, &full).await
 }
@@ -492,12 +507,13 @@ pub(super) async fn complete_cold_chat_turn(
         .await;
         return;
     }
-    let (driver, pending, session) = {
+    let (driver, pending, session, handoff_after_seq) = {
         let mut state = live.inner.lock().await;
         (
             state.driver.clone(),
             state.pending_handoff.take(),
             state.session.clone(),
+            state.handoff_after_seq,
         )
     };
     let Some(driver) = driver else {
@@ -512,7 +528,7 @@ pub(super) async fn complete_cold_chat_turn(
         .await;
         return;
     };
-    let handoff = match (pending, session.handoff_after_seq) {
+    let handoff = match (pending, handoff_after_seq) {
         (None, Some(seq)) => {
             match build_handoff_context(&engine, &session.id, seq, user_input_seq).await {
                 Ok(ctx) => ctx,
@@ -531,7 +547,7 @@ pub(super) async fn complete_cold_chat_turn(
         (pending, _) => pending,
     };
     let driver_text = if let Some(ctx) = handoff.as_ref() {
-        match wrap_with_handoff(&engine, &session, ctx, &text).await {
+        match wrap_with_handoff(&engine, &session, handoff_after_seq, ctx, &text).await {
             Ok(payload) => payload,
             Err(err) => {
                 live.inner.lock().await.pending_handoff = handoff;
@@ -546,8 +562,9 @@ pub(super) async fn complete_cold_chat_turn(
             }
         }
     } else {
-        if session.handoff_after_seq.is_some() {
-            live.inner.lock().await.session.handoff_after_seq = None;
+        if handoff_after_seq.is_some() {
+            live.inner.lock().await.handoff_after_seq = None;
+            let _ = engine.store.set_handoff_after_seq(&session.id, None).await;
         }
         text
     };

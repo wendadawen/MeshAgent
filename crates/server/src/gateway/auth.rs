@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{LinkInfo, PairingPayload};
-use mesh_transport::{NoiseKeypair, sanitize_relay_url_for_pairing};
+use mesh_protocol::LinkInfo;
+use mesh_transport::{NoiseKeypair, PairingPayload, sanitize_relay_url_for_pairing};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -251,7 +251,6 @@ impl AuthService {
         let info = LinkInfo {
             id: Uuid::new_v4().to_string(),
             name: link_name,
-            paired_at: seen,
             last_seen_at: seen,
         };
         let hash = token_hash(&token);
@@ -260,6 +259,7 @@ impl AuthService {
             .save_link(&StoredLink {
                 info: info.clone(),
                 token_hash: hash.clone(),
+                paired_at: seen,
             })
             .await
         {

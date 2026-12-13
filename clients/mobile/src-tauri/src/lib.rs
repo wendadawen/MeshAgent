@@ -7,10 +7,7 @@ pub mod updater;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use mesh_connector::{
-    ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool, HubStore,
-    sync_hub_name,
-};
+use mesh_connector::{ConnectionProfile, ConnectionState, FileHubStore, HubEvent, HubPool};
 use mesh_protocol::EventEnvelope;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -63,7 +60,7 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubSt
                         && synced_names.get(&hub_id).map(String::as_str)
                             != Some(server.name.as_str())
                     {
-                        match sync_hub_name(hubs.as_ref(), &hub_id, &server.name) {
+                        match hubs.sync_hub_name(&hub_id, &server.name) {
                             Ok(_) => {
                                 synced_names.insert(hub_id.clone(), server.name.clone());
                             }
@@ -256,6 +253,7 @@ mod tests {
                 data_dir: "/tmp".into(),
                 log_path: "/tmp/server.log".into(),
             },
+            link: None,
             latest_seq,
             latency_ms: Some(1),
             via: ConnectionVia::Lan,
@@ -276,7 +274,6 @@ mod tests {
                 wait_ms: 0,
                 model: None,
                 provider: None,
-                external_id: None,
                 usage: None,
             },
         }

@@ -123,44 +123,41 @@ pub fn apply_mirror_prefix(prefix: Option<&str>, target: &Url) -> Url {
     Url::parse(&format!("{clean}{target}")).unwrap_or_else(|_| target.clone())
 }
 
-/// 按当前模式生成「检查更新」的尝试顺序：`(镜像前缀, 是否走系统代理)`。
-pub fn build_check_attempts(cfg: &UpdaterConfig, has_proxy: bool) -> Vec<(Option<String>, bool)> {
+/// 统一的镜像与代理尝试序列构造：`(镜像前缀, 是否走系统代理)`。
+fn build_route_attempts(
+    preferred_prefix: Option<&str>,
+    cfg: &UpdaterConfig,
+    has_proxy: bool,
+) -> Vec<(Option<String>, bool)> {
     let mut attempts = Vec::new();
     let mut push = |item: (Option<String>, bool)| {
         if !attempts.contains(&item) {
             attempts.push(item);
         }
     };
-    match cfg.mode {
-        MirrorMode::Auto => {
-            for mirror in BUILTIN_MIRRORS {
-                push((Some((*mirror).to_owned()), false));
-            }
-            if has_proxy {
-                push((None, true));
-            }
-            push((None, false));
+    if cfg.mode != MirrorMode::Direct {
+        if let Some(prefix) = preferred_prefix.and_then(normalize_mirror_prefix) {
+            push((Some(prefix), false));
         }
-        MirrorMode::Custom => {
-            if let Some(custom) = normalize_mirror_prefix(&cfg.custom_url) {
-                push((Some(custom), false));
-            }
-            for mirror in BUILTIN_MIRRORS {
-                push((Some((*mirror).to_owned()), false));
-            }
-            if has_proxy {
-                push((None, true));
-            }
-            push((None, false));
+        if cfg.mode == MirrorMode::Custom
+            && let Some(custom) = normalize_mirror_prefix(&cfg.custom_url)
+        {
+            push((Some(custom), false));
         }
-        MirrorMode::Direct => {
-            if has_proxy {
-                push((None, true));
-            }
-            push((None, false));
+        for mirror in BUILTIN_MIRRORS {
+            push((Some((*mirror).to_owned()), false));
         }
     }
+    if has_proxy {
+        push((None, true));
+    }
+    push((None, false));
     attempts
+}
+
+/// 按当前模式生成「检查更新」的尝试顺序：`(镜像前缀, 是否走系统代理)`。
+pub fn build_check_attempts(cfg: &UpdaterConfig, has_proxy: bool) -> Vec<(Option<String>, bool)> {
+    build_route_attempts(None, cfg, has_proxy)
 }
 
 /// 生成安装包下载候选序列：`(目标 URL, 镜像前缀, 是否走系统代理)`。
@@ -173,40 +170,15 @@ pub fn build_download_attempts(
     original: &Url,
 ) -> Vec<(Url, Option<String>, bool)> {
     let mut out = Vec::new();
-    let mut push = |url: Url, prefix: Option<String>, use_proxy: bool| {
+    for (prefix, use_proxy) in build_route_attempts(winning_prefix, cfg, has_proxy) {
+        let url = apply_mirror_prefix(prefix.as_deref(), original);
         if !out
             .iter()
             .any(|(u, _, p): &(Url, Option<String>, bool)| u == &url && *p == use_proxy)
         {
             out.push((url, prefix, use_proxy));
         }
-    };
-    if cfg.mode == MirrorMode::Direct {
-        if has_proxy {
-            push(original.clone(), None, true);
-        }
-        push(original.clone(), None, false);
-        return out;
     }
-    if let Some(prefix) = winning_prefix.and_then(normalize_mirror_prefix) {
-        let mapped = apply_mirror_prefix(Some(&prefix), original);
-        push(mapped, Some(prefix), false);
-    }
-    if cfg.mode == MirrorMode::Custom
-        && let Some(custom) = normalize_mirror_prefix(&cfg.custom_url)
-    {
-        let mapped = apply_mirror_prefix(Some(&custom), original);
-        push(mapped, Some(custom), false);
-    }
-    for mirror in BUILTIN_MIRRORS {
-        let prefix = (*mirror).to_owned();
-        let mapped = apply_mirror_prefix(Some(&prefix), original);
-        push(mapped, Some(prefix), false);
-    }
-    if has_proxy {
-        push(original.clone(), None, true);
-    }
-    push(original.clone(), None, false);
     out
 }
 

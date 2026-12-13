@@ -4,7 +4,7 @@ import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { copyAsyncText } from "../../state/ui";
-import { extractCdpText, sendCdpInput } from "../../state/workspace";
+import { extractCdpSelection, sendCdpInput } from "../../state/workspace";
 import type { WebCdpInputEvent } from "../../protocol";
 import {
   clampStageZoom,
@@ -447,7 +447,7 @@ export function WebStage(props: WebStageProps) {
       if (lower === "c" && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         copyAsyncText(
-          extractCdpText(id, true)
+          extractCdpSelection(id)
             .then((text) => (attachedTabRef.current === id ? text : ""))
             .catch((err) => {
               if (attachedTabRef.current === id) reportError(err);
@@ -459,7 +459,7 @@ export function WebStage(props: WebStageProps) {
       }
       if (lower === "x" && !e.altKey && !e.shiftKey) {
         e.preventDefault();
-        const extracted = extractCdpText(id, true)
+        const extracted = extractCdpSelection(id)
           .then((text) => (attachedTabRef.current === id ? text : ""))
           .catch((err) => {
             if (attachedTabRef.current === id) reportError(err);

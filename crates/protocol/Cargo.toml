@@ -11,8 +11,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-base64.workspace = true      # 配对码编解码
 serde.workspace = true       # 结构体序列化
 serde_json.workspace = true  # JSON 编解码
-thiserror.workspace = true   # 错误定义
 ts-rs.workspace = true       # 导出前端类型定义

@@ -55,13 +55,7 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
         .await
         .map_err(|e| e.to_string())?;
     wait_session_ev(&mut rx, &ap_child, |ev| {
-        matches!(
-            ev,
-            Event::ApprovalResolved {
-                resolved_by: DecisionActor::Human,
-                ..
-            }
-        )
+        matches!(ev, Event::ApprovalResolved { .. })
     })
     .await?;
     wait_session_ev(
@@ -142,7 +136,7 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
     wait_session_ev(&mut rx, &esc_child, |ev| {
         matches!(
             ev,
-            Event::RequestEscalated { request_id, is_question: true } if request_id == &esc_q_id
+            Event::RequestEscalated { request_id } if request_id == &esc_q_id
         )
     })
     .await?;
@@ -213,7 +207,7 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
     wait_session_ev(&mut rx, &to_child, |ev| {
         matches!(
             ev,
-            Event::RequestEscalated { request_id, is_question: true } if request_id == &to_q_id
+            Event::RequestEscalated { request_id } if request_id == &to_q_id
         )
     })
     .await?;

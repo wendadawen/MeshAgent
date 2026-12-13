@@ -247,13 +247,6 @@ impl MobileNotifier {
                     state.record_collab_child(&session.id, child);
                 }
             }
-            Reply::Events { events, .. } => {
-                for envelope in events {
-                    if let Event::SessionUpdated { session } = &envelope.event {
-                        state.record_session(session, Some(envelope.seq));
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -407,8 +400,7 @@ mod detail_tests {
             fast: false,
             thinking: false,
             context_tier: None,
-            agent_profiles: None,
-            handoff_after_seq: None,
+            agent_models: Default::default(),
             cwd: None,
             permission: PermissionMode::Auto,
             status: SessionStatus::Running,
@@ -439,7 +431,6 @@ mod detail_tests {
                 wait_ms: 0,
                 model: None,
                 provider: None,
-                external_id: None,
                 usage: None,
             },
         }

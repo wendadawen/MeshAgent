@@ -7,11 +7,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mesh_connector::{ConnectionState, HubConfig, HubConnector, HubEvent, HubPool};
-use mesh_protocol::{Command, Event, EventEnvelope, ProviderKind, Reply, Session};
+use mesh_connector::{ConnectionState, HubConfig, HubEvent, HubPool};
+use mesh_protocol::{
+    Command, Event, EventEnvelope, LinkInfo, ModelSelection, ProviderKind, Reply, Session,
+};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::{ServerConfig, ServerHandle, start_server};
-use mesh_transport::{MeshTransport, Transport};
+use mesh_transport::{Dialer, MeshDialer};
 use tokio::sync::broadcast;
 use tokio::time::{Duration, Instant, timeout};
 
@@ -79,7 +81,7 @@ impl Running {
             .map_err(|err| format!("启动服务失败: {err}"))?;
         let code = std::fs::read_to_string(data_dir.join(FIRST_PAIRING_FILE))
             .map_err(|err| format!("读取首次配对码失败: {err}"))?;
-        let hub = HubPool::new(Arc::new(MeshTransport::client()))
+        let hub = HubPool::new(Arc::new(MeshDialer))
             .pair(&code, "e2e-mac")
             .await
             .map_err(|err| format!("首次配对失败: {err}"))?;
@@ -179,8 +181,8 @@ pub async fn connect(
     token: Option<&str>,
     hub_id: &str,
 ) -> Result<(HubPool, broadcast::Receiver<HubEvent>), String> {
-    let transport: Arc<dyn Transport> = Arc::new(MeshTransport::client());
-    let pool = HubPool::new(transport);
+    let dialer: Arc<dyn Dialer> = Arc::new(MeshDialer);
+    let pool = HubPool::new(dialer);
     let mut events = pool.subscribe();
     pool.connect(HubConfig {
         hub_id: hub_id.to_owned(),
@@ -252,6 +254,15 @@ pub fn message_accepted(reply: Reply) -> Result<(bool, Option<String>), String> 
     }
 }
 
+pub async fn current_link(pool: &HubPool, hub_id: &str) -> Result<LinkInfo, String> {
+    match pool.state(hub_id).await {
+        Some(ConnectionState::Connected {
+            link: Some(info), ..
+        }) => Ok(info),
+        other => Err(format!("期望已连接且包含 Welcome.link，实际 {other:?}")),
+    }
+}
+
 pub fn expect_sessions(reply: Reply) -> Result<Vec<Session>, String> {
     match reply {
         Reply::Sessions { sessions } => Ok(sessions),
@@ -259,10 +270,26 @@ pub fn expect_sessions(reply: Reply) -> Result<Vec<Session>, String> {
     }
 }
 
-pub fn expect_events(reply: Reply) -> Result<EventPage, String> {
-    match reply {
-        Reply::Events { events, latest_seq } => Ok(EventPage { events, latest_seq }),
-        other => Err(format!("期望事件页，实际 {other:?}")),
+pub async fn session_events(
+    pool: &HubPool,
+    hub_id: &str,
+    session_id: &str,
+) -> Result<(Session, Vec<EventEnvelope>), String> {
+    match rpc(
+        pool,
+        hub_id,
+        Command::GetSession {
+            session_id: session_id.to_owned(),
+            before_seq: None,
+            limit: Some(500),
+        },
+    )
+    .await?
+    {
+        Reply::SessionDetail {
+            session, events, ..
+        } => Ok((*session, events)),
+        other => Err(format!("期望会话详情，实际 {other:?}")),
     }
 }
 
@@ -294,11 +321,7 @@ pub async fn create_session(pool: &HubPool, hub_id: &str, cwd: &Path) -> Result<
         hub_id,
         Command::CreateSession {
             provider: ProviderKind::Mock,
-            model: None,
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
+            selection: ModelSelection::default(),
             cwd: Some(cwd.display().to_string()),
             title: Some("e2e-seed".into()),
             permission: None,

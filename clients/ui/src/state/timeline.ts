@@ -257,14 +257,14 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
             ? {
                 ...p,
                 decision: ev.decision,
-                by: ev.resolved_by ?? "human",
+                by: "human",
                 resolvedAt: env.ts,
               }
             : p,
         {
           kind: "approval",
           decision: ev.decision,
-          by: ev.resolved_by ?? "human",
+          by: "human",
           resolvedAt: env.ts,
         },
       );
@@ -329,32 +329,11 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     }
     case "turn_finished":
       return finishTurn(t, env, ev);
-    case "session_cleared":
-      return {
-        ...EMPTY_TIMELINE,
-        loaded: t.loaded,
-        cleared: true,
-        lastSeq: env.seq,
-        lastChatSeq: env.seq,
-        statsSeq: env.seq,
-        statsAuthoritative: t.statsAuthoritative,
-        context: 0,
-        contextHistory: [
-          { seq: env.seq, ts: env.ts, used: 0, limit: 0, reset: "clear", measured: false },
-        ],
-      };
     case "agent_switched": {
       const c = closeOpen(t);
-      const hasContext =
-        Boolean(ev.handoff_path) || c.entries.some((e) => e.kind === "user" || e.kind === "turn");
+      const hasContext = c.entries.some((e) => e.kind === "user" || e.kind === "turn");
       const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
-      const suffix = ev.resumed
-        ? "（待恢复原线程）"
-        : ev.handoff_path
-          ? "（已归档历史）"
-          : hasContext
-            ? "（待续接对话）"
-            : "";
+      const suffix = ev.resumed ? "（待恢复原线程）" : hasContext ? "（待续接对话）" : "";
       const nextHistory =
         env.seq > c.statsSeq
           ? pushContextPoint(c.contextHistory, {
@@ -375,7 +354,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           switched: {
             provider: ev.to_provider,
             model: ev.to_model,
-            handoffPath: ev.handoff_path ?? null,
             hasContext,
             resumed: ev.resumed ?? false,
           },

@@ -56,18 +56,17 @@ pub(super) const SCHEMA: &[&str] = &[
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
 ];
 
-pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, handoff_after_seq, cwd, permission, \
+pub(super) const SESSION_COLS: &str = "id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, cwd, permission, \
     status, external_id, parent_id, archived, unread, pinned_at, \
     context_used, context_limit, created_at, updated_at";
 
-pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, agent_profiles_json, handoff_after_seq, cwd, \
+pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, cwd, \
     permission, status, external_id, parent_id, \
     archived, unread, pinned_at, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, context_tier = excluded.context_tier, cwd = excluded.cwd, \
-    agent_profiles_json = excluded.agent_profiles_json, handoff_after_seq = excluded.handoff_after_seq, \
     permission = excluded.permission, status = excluded.status, \
     external_id = excluded.external_id, \
     parent_id = excluded.parent_id, archived = excluded.archived, \
@@ -86,7 +85,6 @@ pub(super) struct SessionRow {
     thinking: i64,
     context_tier: Option<String>,
     agent_profiles_json: Option<String>,
-    handoff_after_seq: Option<i64>,
     cwd: String,
     permission: String,
     status: String,
@@ -144,7 +142,6 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::QuestionRequested { .. } => "question_requested",
         Event::QuestionResolved { .. } => "question_resolved",
         Event::RequestEscalated { .. } => "request_escalated",
-        Event::SessionCleared => "session_cleared",
         Event::AgentSwitched { .. } => "agent_switched",
         Event::ContextUpdated { .. } => "context_updated",
         Event::TurnFinished { .. } => "turn_finished",
@@ -196,6 +193,17 @@ pub(super) fn like_pattern(query: &str) -> String {
 impl SessionRow {
     pub(super) fn into_session(self) -> Result<Session, StoreError> {
         let cwd = (!self.cwd.trim().is_empty()).then_some(self.cwd);
+        let profiles: Vec<crate::storage::traits::AgentCheckpoint> = self
+            .agent_profiles_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(codec_err)?
+            .unwrap_or_default();
+        let agent_models = profiles
+            .into_iter()
+            .map(|p| (p.provider, p.to_model_pref()))
+            .collect();
         Ok(Session {
             id: self.id,
             title: self.title,
@@ -205,13 +213,7 @@ impl SessionRow {
             fast: self.fast != 0,
             thinking: self.thinking != 0,
             context_tier: self.context_tier,
-            agent_profiles: self
-                .agent_profiles_json
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(codec_err)?,
-            handoff_after_seq: opt_u64(self.handoff_after_seq, "handoff_after_seq")?,
+            agent_models,
             cwd,
             permission: parse_enum(&self.permission)?,
             status: parse_enum(&self.status)?,
@@ -229,20 +231,107 @@ impl SessionRow {
     }
 }
 
+enum LegacyEvent {
+    Skip,
+    Mapped(Event),
+    Unknown,
+}
+
+/// 兼容存量 v4 数据库里的历史事件：优雅跳过已退役的 `session_cleared`，升级旧 `context_updated(clear)` 与旧单题 `question_requested`。
+fn decode_legacy_event(raw: &str) -> Result<LegacyEvent, StoreError> {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok(LegacyEvent::Unknown);
+    };
+    let Some(kind) = val.get("type").and_then(serde_json::Value::as_str) else {
+        return Ok(LegacyEvent::Unknown);
+    };
+    if kind == "session_cleared" {
+        return Ok(LegacyEvent::Skip);
+    }
+    if kind == "context_updated"
+        && val.get("reset").and_then(serde_json::Value::as_str) == Some("clear")
+    {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("reset".into(), serde_json::Value::String("switch".into()));
+        }
+        return serde_json::from_value(val)
+            .map(LegacyEvent::Mapped)
+            .map_err(codec_err);
+    }
+    if kind == "question_requested"
+        && let Some(req) = val
+            .get_mut("request")
+            .and_then(serde_json::Value::as_object_mut)
+        && req
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        let prompt = req
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let options = req
+            .get("options")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        req.insert(
+            "items".into(),
+            serde_json::json!([{
+                "id": "q-0",
+                "prompt": prompt,
+                "options": options,
+                "multi_select": false
+            }]),
+        );
+        return serde_json::from_value(val)
+            .map(LegacyEvent::Mapped)
+            .map_err(codec_err);
+    }
+    Ok(LegacyEvent::Unknown)
+}
+
 impl EventRow {
     pub(super) fn into_envelope(
         self,
         attachments_dir: Option<&std::path::Path>,
-    ) -> Result<EventEnvelope, StoreError> {
-        let mut event: Event = serde_json::from_str(&self.payload_json).map_err(codec_err)?;
+    ) -> Result<Option<EventEnvelope>, StoreError> {
+        let mut event: Event = match serde_json::from_str(&self.payload_json) {
+            Ok(Event::QuestionRequested { ref request }) if request.items.is_empty() => {
+                match decode_legacy_event(&self.payload_json)? {
+                    LegacyEvent::Mapped(ev) => ev,
+                    _ => serde_json::from_str(&self.payload_json).map_err(codec_err)?,
+                }
+            }
+            Ok(ev) => ev,
+            Err(err) => match decode_legacy_event(&self.payload_json)? {
+                LegacyEvent::Skip => return Ok(None),
+                LegacyEvent::Mapped(ev) => ev,
+                LegacyEvent::Unknown => return Err(codec_err(err)),
+            },
+        };
         super::attachments::hydrate_event(attachments_dir, &mut event);
-        Ok(EventEnvelope {
+        Ok(Some(EventEnvelope {
             seq: as_u64(self.seq, "seq")?,
             ts: self.ts,
             session_id: self.session_id,
             event,
-        })
+        }))
     }
+}
+
+pub(super) fn decode_envelopes(
+    rows: Vec<EventRow>,
+    attachments_dir: Option<&std::path::Path>,
+) -> Result<Vec<EventEnvelope>, StoreError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(env) = row.into_envelope(attachments_dir)? {
+            out.push(env);
+        }
+    }
+    Ok(out)
 }
 
 impl From<LinkRow> for StoredLink {
@@ -251,10 +340,10 @@ impl From<LinkRow> for StoredLink {
             info: LinkInfo {
                 id: row.id,
                 name: row.name,
-                paired_at: row.paired_at,
                 last_seen_at: row.last_seen_at,
             },
             token_hash: row.token_hash,
+            paired_at: row.paired_at,
         }
     }
 }
@@ -367,15 +456,6 @@ pub(super) async fn write_session<'a>(
         .bind(fast)
         .bind(thinking)
         .bind(&session.context_tier)
-        .bind(
-            session
-                .agent_profiles
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(codec_err)?,
-        )
-        .bind(opt_i64(session.handoff_after_seq, "handoff_after_seq")?)
         .bind(cwd)
         .bind(permission)
         .bind(status)

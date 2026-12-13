@@ -80,9 +80,11 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
 
     // 撤销全部授权：待处理提问应立即转人工；人工回答后子轮次完成，不得唤醒父也不得标记 handled。
     set_delegated_models(&store, &sessions, &coord, BTreeMap::new()).await?;
-    wait_session_ev(&mut rx, &child_id, |ev| {
-        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &q_id)
-    })
+    wait_session_ev(
+        &mut rx,
+        &child_id,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &q_id),
+    )
     .await?;
     sessions
         .respond_question(&child_id, &q_id, "人工回答继续")
@@ -325,9 +327,11 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
         Event::QuestionRequested { request } => request.id,
         _ => return Err("预期暂停期子提问".into()),
     };
-    wait_session_ev(&mut rx, &paused_child, |ev| {
-        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &pq_id)
-    })
+    wait_session_ev(
+        &mut rx,
+        &paused_child,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &pq_id),
+    )
     .await?;
     sessions
         .respond_question(&paused_child, &pq_id, "人工直接接手")
@@ -406,9 +410,11 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
         matches!(ev, Event::TurnFinished { ok: true, .. })
     })
     .await?;
-    wait_session_ev(&mut rx, &idle_child, |ev| {
-        matches!(ev, Event::RequestEscalated { request_id, is_question: true } if request_id == &iq_id)
-    })
+    wait_session_ev(
+        &mut rx,
+        &idle_child,
+        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &iq_id),
+    )
     .await?;
     sessions
         .respond_question(&idle_child, &iq_id, "超时人工回答")

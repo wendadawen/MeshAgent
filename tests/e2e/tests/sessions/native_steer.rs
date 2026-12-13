@@ -1,8 +1,7 @@
 //! 真实 Hub + 模拟 app-server。客户端只能请求原生插话，不能用停止伪造插话。
 #![cfg(unix)]
 use crate::common::*;
-use mesh_connector::HubConnector;
-use mesh_protocol::{Command, Event, ProviderKind};
+use mesh_protocol::{Command, Event, ModelSelection, ProviderKind};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -71,11 +70,7 @@ async fn steer_does_not_stop_or_replay() -> Result<(), Box<dyn std::error::Error
             "hub",
             Command::CreateSession {
                 provider: ProviderKind::Codex,
-                model: None,
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
+                selection: ModelSelection::default(),
                 cwd: None,
                 title: None,
                 permission: None,

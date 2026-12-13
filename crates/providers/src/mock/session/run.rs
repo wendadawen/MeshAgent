@@ -77,18 +77,21 @@ async fn question_turn(shared: &Shared, ctrl: &TurnCtrl) -> Outcome {
     *shared.question.lock().await = Some((question_id.clone(), tx));
     let requested = DriverEvent::QuestionRequested {
         question_id,
-        prompt: "请选择继续方式？".into(),
-        options: vec![
-            QuestionOption {
-                id: "a".into(),
-                label: "方案A".into(),
-            },
-            QuestionOption {
-                id: "b".into(),
-                label: "方案B".into(),
-            },
-        ],
-        items: Vec::new(),
+        items: vec![mesh_protocol::QuestionItem {
+            id: "q-0".into(),
+            prompt: "请选择继续方式？".into(),
+            options: vec![
+                QuestionOption {
+                    id: "a".into(),
+                    label: "方案A".into(),
+                },
+                QuestionOption {
+                    id: "b".into(),
+                    label: "方案B".into(),
+                },
+            ],
+            multi_select: false,
+        }],
         deferred: false,
     };
     if !send(shared, requested) {

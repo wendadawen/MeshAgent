@@ -3,7 +3,10 @@
 //! 上层会话与网关模块只依赖本接口读写状态，绝不直接编写 SQL 或触碰数据库文件细节。
 
 use async_trait::async_trait;
-use mesh_protocol::{CollabTurn, Event, EventEnvelope, ExternalMcpServer, LinkInfo, Session};
+use mesh_protocol::{
+    CollabTurn, Event, EventEnvelope, ExternalMcpServer, LinkInfo, ModelPref, ProviderKind, Session,
+};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// 存储层统一错误。
@@ -21,11 +24,50 @@ pub enum StoreError {
     Conflict(String),
 }
 
-/// 持久化的已配对 Link 记录（含凭证哈希，不存明文）。
+/// 持久化的已配对 Link 记录（含凭证哈希与建联时间戳，不存明文）。
 #[derive(Debug, Clone)]
 pub struct StoredLink {
     pub info: LinkInfo,
     pub token_hash: String,
+    pub paired_at: i64,
+}
+
+/// Hub 内部保存的跨 Agent 交接检查点（持久化于 `sessions.agent_profiles_json`，不下发客户端）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCheckpoint {
+    pub provider: ProviderKind,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+    #[serde(default)]
+    pub thinking: bool,
+    #[serde(default)]
+    pub context_tier: Option<String>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub through_seq: u64,
+}
+
+impl AgentCheckpoint {
+    pub fn to_model_pref(&self) -> ModelPref {
+        ModelPref {
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            fast: self.fast,
+            thinking: self.thinking,
+            context_tier: self.context_tier.clone(),
+        }
+    }
+}
+
+/// Hub 内部维护的会话交接检查点状态（不下发客户端）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionHandoff {
+    pub profiles: Vec<AgentCheckpoint>,
+    pub handoff_after_seq: Option<u64>,
 }
 
 /// 核心持久化存储接口。
@@ -44,7 +86,22 @@ pub trait Store: Send + Sync {
 
     /// 会话增删改查（支持按关键词搜索与归档筛选）。
     async fn save_session(&self, session: &Session) -> Result<(), StoreError>;
-    /// 原子写入会话快照和对应事件，避免重启时看到缺半的切换状态。
+    /// 读取会话内部的跨 Agent 交接检查点与待交接起始序号。
+    async fn get_session_handoff(&self, session_id: &str) -> Result<SessionHandoff, StoreError>;
+    /// 单独更新会话待交接起始序号（不影响已保存的各 Agent 检查点）。
+    async fn set_handoff_after_seq(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<(), StoreError>;
+    /// 原子写入会话快照、交接检查点状态与切换事件，避免重启看到缺半的切换状态。
+    async fn save_session_handoff_events(
+        &self,
+        session: &Session,
+        handoff: &SessionHandoff,
+        events: Vec<Event>,
+    ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 原子写入会话快照和对应事件。
     async fn save_session_events(
         &self,
         session: &Session,
@@ -152,12 +209,8 @@ pub trait Store: Send + Sync {
         &self,
         session_id: &str,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
-    /// 通过索引查询会话在最近一次清屏/切换边界之后的最新匹配回合结束序号（用于切换 Agent 保存原线程断点）。
-    async fn latest_checkpoint_seq(
-        &self,
-        session_id: &str,
-        external_id: &str,
-    ) -> Result<Option<u64>, StoreError>;
+    /// 通过索引查询会话在最近一次切换边界之后的最新成功回合结束序号（用于切换 Agent 保存原线程断点）。
+    async fn latest_checkpoint_seq(&self, session_id: &str) -> Result<Option<u64>, StoreError>;
     /// 通过覆盖索引判断会话在 `max(after_seq, 最近清屏序号)` 之后是否存在可交接事件（避免切换时全表扫描）。
     async fn has_handoff_events_after(
         &self,

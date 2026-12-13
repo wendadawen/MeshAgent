@@ -3,7 +3,7 @@ import type { ContextSample } from "./ContextSample";
 import type { TurnUsage } from "./TurnUsage";
 
 /**
- * 会话全量统计与上下文变化曲线（自建会话或最近一次 `/clear` 起的权威聚合，确保多端一致）。
+ * 会话全量统计与上下文变化曲线（自建会话起的权威聚合，确保多端一致）。
  */
 export type SessionStats = { 
 /**

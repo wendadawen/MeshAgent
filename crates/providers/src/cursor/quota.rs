@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use mesh_protocol::{QuotaBucket, QuotaSource};
+use mesh_protocol::QuotaBucket;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -267,7 +267,6 @@ fn make_official_bucket(
 ) -> QuotaBucket {
     QuotaBucket {
         label: label.to_owned(),
-        source: QuotaSource::Official,
         remaining_percent,
         resets_at,
         detail,

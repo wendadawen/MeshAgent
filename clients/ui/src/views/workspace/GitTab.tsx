@@ -407,13 +407,13 @@ export function GitTab(props: { session: Session }) {
             }}
           />
         </div>
-        {graph && graph.dirty_count > 0 ? (
+        {graph && graph.dirty_files.length > 0 ? (
           <button
             type="button"
             className={dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip}
             onClick={() => setDirtyOpen((v) => !v)}
           >
-            {graph.dirty_count} 项未提交
+            {graph.dirty_files.length} 项未提交
           </button>
         ) : null}
         <IconButton title="刷新" onClick={() => void reload(selectedBranch, searchText, limit)}>

@@ -12,9 +12,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_cdp::{
-    CdpViewport, MAX_HI_RES_PNG_B64_BYTES, capture_screenshot_jpeg_params,
-    capture_screenshot_png_params, cdp_input_messages, device_metrics_params,
-    extract_text_expression, screencast_params,
+    CdpViewport, EXTRACT_SELECTION_EXPR, MAX_HI_RES_PNG_B64_BYTES, capture_screenshot_jpeg_params,
+    capture_screenshot_png_params, cdp_input_messages, device_metrics_params, screencast_params,
 };
 
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -39,8 +38,7 @@ pub(super) enum CdpControl {
     Input(WebCdpInputEvent),
     Navigate(WebCdpNavAction),
     Resize(CdpViewport),
-    ExtractText {
-        selection_only: bool,
+    ExtractSelection {
         reply: oneshot::Sender<Result<String, WorkspaceError>>,
     },
     Detach,
@@ -232,10 +230,7 @@ where
                             }
                         }
                     }
-                    Some(CdpControl::ExtractText {
-                        selection_only,
-                        reply,
-                    }) => {
+                    Some(CdpControl::ExtractSelection { reply }) => {
                         let eval_id = next_id;
                         next_id += 1;
                         pending_evals.insert(eval_id, reply);
@@ -243,7 +238,7 @@ where
                             eval_id,
                             "Runtime.evaluate",
                             json!({
-                                "expression": extract_text_expression(selection_only),
+                                "expression": EXTRACT_SELECTION_EXPR,
                                 "returnByValue": true,
                             }),
                         );

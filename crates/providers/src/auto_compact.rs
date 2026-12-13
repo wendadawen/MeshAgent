@@ -16,19 +16,16 @@ pub fn auto_compact_spec(provider: ProviderKind) -> AutoCompactSpec {
         ProviderKind::Claude => AutoCompactSpec::Configurable {
             supports_off: true,
             supports_percent: true,
-            min_tokens: MIN_CLAUDE_AUTO_COMPACT_TOKENS,
             presets: vec!["off".into(), "85%".into(), "95%".into()],
         },
         ProviderKind::Codex => AutoCompactSpec::Configurable {
             supports_off: true,
             supports_percent: true,
-            min_tokens: MIN_AUTO_COMPACT_TOKENS,
             presets: vec!["off".into(), "85%".into(), "95%".into()],
         },
         ProviderKind::Mock => AutoCompactSpec::Configurable {
             supports_off: true,
             supports_percent: true,
-            min_tokens: MIN_AUTO_COMPACT_TOKENS,
             presets: Vec::new(),
         },
     }

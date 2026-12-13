@@ -18,8 +18,7 @@ fn sample_session() -> Session {
         fast: false,
         thinking: true,
         context_tier: None,
-        agent_profiles: None,
-        handoff_after_seq: None,
+        agent_models: Default::default(),
         permission: PermissionMode::Auto,
         cwd: Some("/tmp".into()),
         status: SessionStatus::Idle,
@@ -38,7 +37,7 @@ fn sample_session() -> Session {
 
 #[test]
 fn mark_active_and_idle_elapsed_cover_wall_clock_advance() {
-    let live = LiveSession::new(sample_session());
+    let live = LiveSession::new(sample_session(), None);
     let mut state = live.inner.blocking_lock();
     state.mark_active(10_000);
     assert_eq!(state.last_active_at, 10_000);
@@ -54,9 +53,8 @@ fn handoff_interrupt_preserves_progressed_thread_and_rolls_back_early_interrupt(
     // 1. 交接首轮已建立原生线程并产出内容/工具进展后被用户手动停止：保留新线程，不触发二次线程切换。
     let mut s = sample_session();
     s.external_id = Some("new-ext-1".into());
-    s.handoff_after_seq = Some(0);
     s.status = SessionStatus::Running;
-    let live = LiveSession::new(s);
+    let live = LiveSession::new(s, Some(0));
     let mut state = live.inner.blocking_lock();
     state.turn_id = Some("t-1".into());
     state.in_flight_handoff = Some(PendingHandoff::stub_for_test());
@@ -65,14 +63,15 @@ fn handoff_interrupt_preserves_progressed_thread_and_rolls_back_early_interrupt(
         .finish_turn_state(false, true)
         .unwrap_or_else(|| unreachable!("turn_id 已设置"));
     assert!(!fin.reset_failed_handoff_driver);
+    assert_eq!(fin.handoff_after_seq_update, Some(None));
     assert_eq!(state.session.external_id.as_deref(), Some("new-ext-1"));
-    assert!(state.session.handoff_after_seq.is_none());
+    assert!(state.handoff_after_seq.is_none());
     assert!(state.pending_handoff.is_none());
 
     // 2. 交接首轮尚未产生任何进展即被打断，或失败结束：回滚交接并重置驱动，确保历史不丢失。
     state.session.status = SessionStatus::Running;
     state.session.external_id = Some("new-ext-2".into());
-    state.session.handoff_after_seq = Some(0);
+    state.handoff_after_seq = Some(0);
     state.turn_id = Some("t-2".into());
     state.in_flight_handoff = Some(PendingHandoff::stub_for_test());
     state.turn_progressed = false;
@@ -81,7 +80,7 @@ fn handoff_interrupt_preserves_progressed_thread_and_rolls_back_early_interrupt(
         .unwrap_or_else(|| unreachable!("turn_id 已设置"));
     assert!(fin_early.reset_failed_handoff_driver);
     assert!(state.session.external_id.is_none());
-    assert_eq!(state.session.handoff_after_seq, Some(0));
+    assert_eq!(state.handoff_after_seq, Some(0));
     assert!(state.pending_handoff.is_some());
 }
 

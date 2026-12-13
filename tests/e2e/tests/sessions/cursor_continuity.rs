@@ -5,8 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use crate::common::*;
-use mesh_connector::{HubConnector, HubEvent, HubPool};
-use mesh_protocol::{Command, ErrorCode, Event, EventEnvelope, PermissionMode, ProviderKind};
+use mesh_connector::{HubEvent, HubPool};
+use mesh_protocol::{
+    Command, ErrorCode, Event, EventEnvelope, ModelSelection, PermissionMode, ProviderKind,
+};
 use tokio::sync::broadcast;
 
 // 模拟 Cursor 的协议行为：连接失败只产生一帧正文，随后仍返回正常 end_turn。
@@ -156,11 +158,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 async fn create_cursor(pool: &HubPool) -> Result<String, String> {
     let cmd = Command::CreateSession {
         provider: ProviderKind::Cursor,
-        model: None,
-        effort: None,
-        fast: false,
-        thinking: false,
-        context_tier: None,
+        selection: ModelSelection::default(),
         cwd: None,
         title: None,
         permission: Some(PermissionMode::Auto),

@@ -1,6 +1,6 @@
 use mesh_protocol::{
     ApprovalDecision, ApprovalRequest, DecisionActor, ErrorCode, ErrorPayload, Event,
-    EventEnvelope, QuestionRequest,
+    EventEnvelope, QuestionItem, QuestionRequest,
 };
 use serde::Serialize;
 
@@ -43,7 +43,6 @@ fn finish(turn_id: &str, ok: bool, detail: Option<&str>) -> Event {
         wait_ms: 0,
         model: None,
         provider: None,
-        external_id: None,
         usage: None,
     }
 }
@@ -66,9 +65,12 @@ fn question(id: &str, sid: &str, deferred: bool) -> Event {
         request: QuestionRequest {
             id: id.to_owned(),
             session_id: sid.to_owned(),
-            prompt: "私钥 token=secret-123".to_owned(),
-            options: Vec::new(),
-            items: Vec::new(),
+            items: vec![QuestionItem {
+                id: "q-0".into(),
+                prompt: "私钥 token=secret-123".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+            }],
             deferred,
             awaiting_parent: false,
             created_at: 0,
@@ -130,7 +132,6 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
                 Some("c1"),
                 Event::RequestEscalated {
                     request_id: "q2".into(),
-                    is_question: true,
                 },
             ),
             vec![
@@ -227,7 +228,6 @@ fn click_resolution_trusts_only_sent_table_and_degrades_resolved_cross_host_and_
     let resolved = Event::ApprovalResolved {
         approval_id: "ap1".into(),
         decision: ApprovalDecision::Allow,
-        resolved_by: DecisionActor::Human,
     };
     assert!(
         n.process_envelope("h1", &env(2, Some("s1"), resolved))

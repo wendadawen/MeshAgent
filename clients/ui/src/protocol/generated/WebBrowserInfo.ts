@@ -4,4 +4,4 @@ import type { CdpTargetInfo } from "./CdpTargetInfo";
 /**
  * Hub 宿主机真实浏览器实况状态（自动发现已有调试浏览器或按需拉起本机 Chrome）。
  */
-export type WebBrowserInfo = { port: number, cdp_url: string, browser_name: string, managed: boolean, targets: Array<CdpTargetInfo>, };
+export type WebBrowserInfo = { port: number, targets: Array<CdpTargetInfo>, };

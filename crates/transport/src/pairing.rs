@@ -1,19 +1,20 @@
 //! 一次性 Link 配对码数据结构与编解码（无相机扫码依赖，纯文本粘贴即可配对）。
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ts_rs::TS;
+
+use crate::lan::is_allowed_lan_ip;
 
 /// MeshAgent 配对码统一前缀。
 pub const PAIRING_PREFIX: &str = "ma1-";
 
 /// 一次性配对码载荷。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingPayload {
     pub version: u8,
     pub node_id: String,
@@ -28,7 +29,6 @@ pub struct PairingPayload {
     /// 一次性随机配对密钥。
     pub secret: String,
     /// Unix 秒级过期时间。
-    #[ts(type = "number")]
     pub expires_at: i64,
 }
 
@@ -67,28 +67,6 @@ const MAX_PAIRING_LAN_ADDRS: usize = 16;
 /// 配对码原始文本与清洗后最大长度上限（防止超大 Base64 载荷耗尽内存）。
 const MAX_PAIRING_RAW_BYTES: usize = 16 * 1024;
 const MAX_PAIRING_CLEAN_BYTES: usize = 8 * 1024;
-
-/// 判断 IP 是否属于合法局域网/回环/私网地址（拦截公网、未指定地址、组播与 `169.254.0.0/16` 云元数据段）。
-fn is_allowed_lan_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() {
-                return false;
-            }
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 198 && (b == 18 || b == 19))
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_unspecified() || v6.is_multicast() {
-                return false;
-            }
-            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
-}
 
 impl PairingPayload {
     /// 编码为便于复制粘贴的 `ma1-...` 配对码字符串。

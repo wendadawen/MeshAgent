@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mesh_protocol::{Command, ErrorPayload, Reply};
-use mesh_transport::Transport;
+use mesh_transport::Dialer;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -77,10 +77,8 @@ pub(crate) struct PendingRpc {
 }
 
 pub(crate) struct ConnArgs {
-    /// 连接池内部键与对外事件 `hub_id`（正常连接与 `config.hub_id` 相同；配对探测为临时键）。
-    pub slot_id: String,
     pub config: HubConfig,
-    pub transport: Arc<dyn Transport>,
+    pub dialer: Arc<dyn Dialer>,
     pub events_tx: broadcast::Sender<HubEvent>,
     pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
@@ -175,9 +173,13 @@ impl ConnMachine {
         self.fail_queued();
     }
 
+    fn hub_id(&self) -> &str {
+        &self.args.config.hub_id
+    }
+
     fn save_cursor(&self) {
         if let Ok(mut map) = self.args.cursors.lock() {
-            map.insert(self.args.slot_id.clone(), (self.last_seq, self.synced));
+            map.insert(self.hub_id().to_owned(), (self.last_seq, self.synced));
         }
     }
 
@@ -186,20 +188,20 @@ impl ConnMachine {
             .args
             .active_gens
             .lock()
-            .map(|m| m.get(&self.args.slot_id).copied() == Some(self.args.conn_gen))
+            .map(|m| m.get(self.hub_id()).copied() == Some(self.args.conn_gen))
             .unwrap_or(true);
         if !is_current {
             return;
         }
         let _ = self.state_tx.send((state.clone(), self.session_seq));
         let _ = self.args.events_tx.send(HubEvent::StateChanged {
-            hub_id: self.args.slot_id.clone(),
+            hub_id: self.hub_id().to_owned(),
             state,
         });
     }
 
     fn fail_queued(&mut self) {
-        let hub_id = self.args.slot_id.clone();
+        let hub_id = self.hub_id().to_owned();
         while let Ok(rpc) = self.rpc_rx.try_recv() {
             let _ = rpc
                 .reply_tx
@@ -219,7 +221,7 @@ impl ConnMachine {
                     Some(rpc) => {
                         let _ = rpc
                             .reply_tx
-                            .send(Err(ConnectorError::Disconnected(self.args.slot_id.clone())));
+                            .send(Err(ConnectorError::Disconnected(self.hub_id().to_owned())));
                     }
                     None => return Err(()),
                 },

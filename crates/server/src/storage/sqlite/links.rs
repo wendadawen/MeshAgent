@@ -1,9 +1,9 @@
 //! Link 凭证只存哈希。开发期 v4 库可能含旧等级，仅承认已明确配对为 admin 的行。
 
-use mesh_protocol::LinkInfo;
+use mesh_protocol::{ExternalMcpServer, LinkInfo};
 use sqlx::SqlitePool;
 
-use super::codec::{LinkRow, query_err};
+use super::codec::{LinkRow, codec_err, query_err};
 use crate::storage::traits::{StoreError, StoredLink};
 
 pub(super) async fn save(pool: &SqlitePool, link: &StoredLink) -> Result<(), StoreError> {
@@ -14,7 +14,7 @@ pub(super) async fn save(pool: &SqlitePool, link: &StoredLink) -> Result<(), Sto
     .bind(&link.info.id)
     .bind(&link.info.name)
     .bind(&link.token_hash)
-    .bind(link.info.paired_at)
+    .bind(link.paired_at)
     .bind(link.info.last_seen_at)
     .execute(pool)
     .await
@@ -95,4 +95,43 @@ pub(super) async fn delete(pool: &SqlitePool, link_id: &str) -> Result<bool, Sto
         .await
         .map_err(query_err)?;
     Ok(result.rows_affected() > 0)
+}
+
+pub(super) async fn list_external_mcps(
+    pool: &SqlitePool,
+) -> Result<Vec<ExternalMcpServer>, StoreError> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT payload_json FROM external_mcps ORDER BY name ASC")
+            .fetch_all(pool)
+            .await
+            .map_err(query_err)?;
+    rows.into_iter()
+        .map(|row| serde_json::from_str(&row.0).map_err(codec_err))
+        .collect()
+}
+
+pub(super) async fn save_external_mcp(
+    pool: &SqlitePool,
+    mcp: &ExternalMcpServer,
+) -> Result<(), StoreError> {
+    let payload = serde_json::to_string(mcp).map_err(codec_err)?;
+    sqlx::query(
+        "INSERT INTO external_mcps (name, payload_json) VALUES (?, ?) \
+         ON CONFLICT(name) DO UPDATE SET payload_json = excluded.payload_json",
+    )
+    .bind(&mcp.name)
+    .bind(payload)
+    .execute(pool)
+    .await
+    .map_err(query_err)?;
+    Ok(())
+}
+
+pub(super) async fn delete_external_mcp(pool: &SqlitePool, name: &str) -> Result<bool, StoreError> {
+    let res = sqlx::query("DELETE FROM external_mcps WHERE name = ?")
+        .bind(name)
+        .execute(pool)
+        .await
+        .map_err(query_err)?;
+    Ok(res.rows_affected() > 0)
 }

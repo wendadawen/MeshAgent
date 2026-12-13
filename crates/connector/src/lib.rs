@@ -8,10 +8,9 @@ pub mod store;
 pub mod traits;
 
 pub use conn::ConnectionProfile;
-pub use mesh_transport::{sanitize_relay_url_for_pairing, validate_relay_url};
 pub use pool::HubPool;
 pub use store::FileHubStore;
 pub use traits::{
-    ConnectionState, ConnectionVia, ConnectorError, HubConfig, HubConnector, HubEntry, HubEvent,
-    HubNetworkPatch, HubStore, MemoryHubStore, NetworkMode, sync_hub_name, upsert_hub,
+    ConnectionState, ConnectionVia, ConnectorError, HubConfig, HubEntry, HubEvent, HubNetworkPatch,
+    NetworkMode,
 };

@@ -991,7 +991,6 @@ name = "mesh-connector"
 version = "0.6.5"
 dependencies = [
  "async-trait",
- "chrono",
  "mesh-protocol",
  "mesh-transport",
  "serde",
@@ -1021,7 +1020,6 @@ dependencies = [
 name = "mesh-execution"
 version = "0.6.5"
 dependencies = [
- "mesh-protocol",
  "nix",
  "tokio",
 ]
@@ -1030,10 +1028,8 @@ dependencies = [
 name = "mesh-protocol"
 version = "0.6.5"
 dependencies = [
- "base64 0.22.1",
  "serde",
  "serde_json",
- "thiserror",
  "ts-rs",
 ]
 
@@ -1118,7 +1114,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "webpki-roots 1.0.12",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -1126,6 +1122,7 @@ name = "mesh-wss-relay"
 version = "0.6.5"
 dependencies = [
  "futures-util",
+ "mesh-transport",
  "serde",
  "serde_json",
  "subtle",

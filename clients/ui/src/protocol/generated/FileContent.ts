@@ -3,7 +3,7 @@
 /**
  * 工作区文件只读预览载荷（超大文本自动截断，图片与 PDF 按预览上限返回）。
  */
-export type FileContent = { path: string, content: string, truncated: boolean, binary: boolean, total_lines: number, size: number, 
+export type FileContent = { path: string, content: string, truncated: boolean, binary: boolean, size: number, 
 /**
  * 图片等可渲染二进制文件的 MIME 类型（如 `image/png`、`image/svg+xml`）。
  */

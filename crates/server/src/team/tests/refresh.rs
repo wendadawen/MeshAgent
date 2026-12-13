@@ -181,10 +181,7 @@ async fn wait_escalated_and_detached(
             if env.session_id.as_deref() == Some(cid)
                 && matches!(
                     &env.event,
-                    Event::RequestEscalated {
-                        request_id,
-                        is_question: true
-                    } if request_id == qid
+                    Event::RequestEscalated { request_id } if request_id == qid
                 )
             {
                 escalated = true;

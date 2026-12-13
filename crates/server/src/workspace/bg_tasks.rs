@@ -41,7 +41,6 @@ pub type BgWakeCallback = Arc<dyn Fn(BgWakeNotice) + Send + Sync>;
 
 /// Hub 托管后台命令与定时唤醒管理器。
 pub struct BackgroundTaskManager {
-    data_dir: PathBuf,
     store: SnapshotStore,
     tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
     /// 按会话隔离的唤醒闸门（弱引用自动回收，严格位于 `io_lock` 与 `tasks` 之前）。
@@ -57,7 +56,6 @@ impl BackgroundTaskManager {
     pub fn new(ephemeral_tx: broadcast::Sender<EventEnvelope>, data_dir: PathBuf) -> Arc<Self> {
         let store = SnapshotStore::new(&data_dir);
         Arc::new(Self {
-            data_dir,
             store,
             tasks: Arc::new(Mutex::new(HashMap::new())),
             wake_gates: SessionLockMap::default(),
@@ -104,10 +102,12 @@ impl BackgroundTaskManager {
         }
         self.ensure_capacity(session_id).await?;
 
-        let scope = mesh_execution::SessionScope::new(&self.data_dir, session_id)
-            .map_err(|e| WorkspaceError::InvalidPath(e.to_string()))?;
-        let mut proc_cmd = build_shell_command(&scope, &cmd_text, &cwd)
-            .map_err(|e| WorkspaceError::Io(format!("建立后台任务隔离失败: {e}")))?;
+        if !is_valid_session_id(session_id) {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "非法会话编号: {session_id}"
+            )));
+        }
+        let mut proc_cmd = build_shell_command(&cmd_text, &cwd);
         proc_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

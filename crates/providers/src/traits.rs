@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use mesh_protocol::{
     ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionItem, QuestionOption, QuotaBucket, TurnUsage,
+    ProviderInfo, ProviderKind, QuestionItem, QuotaBucket, TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -44,9 +44,7 @@ impl TurnInput {
 /// 启动或恢复底层 CLI 会话所需的完整上下文。
 #[derive(Debug, Clone)]
 pub struct SessionLaunchSpec {
-    /// 不随 cwd、工作区共享或权限模式变化的执行归属。
-    pub scope: mesh_execution::SessionScope,
-    /// 实际运行工作目录；不能把它当成文件系统隔离边界。
+    /// 实际运行工作目录。
     pub cwd: PathBuf,
     /// 使用的模型族 ID。
     pub model: String,
@@ -113,8 +111,6 @@ pub enum DriverEvent {
     /// Agent 发起结构化或自由输入提问。
     QuestionRequested {
         question_id: String,
-        prompt: String,
-        options: Vec<QuestionOption>,
         items: Vec<QuestionItem>,
         /// 是否为回合结束后通过下一条纯文本回复回答的异步提问。
         deferred: bool,

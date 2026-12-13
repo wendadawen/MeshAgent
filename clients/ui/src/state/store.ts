@@ -392,7 +392,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         pendingVersion += 1;
       } else if (ev.type === "request_escalated") {
         pendingVersion += 1;
-        pushAlert(sid, ev.is_question ? "question" : "approval", null, {
+        pushAlert(sid, "question", null, {
           requestId: ev.request_id,
         });
       }

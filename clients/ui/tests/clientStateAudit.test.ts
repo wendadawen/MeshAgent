@@ -62,7 +62,6 @@ const HUB_B = hub("hub-b", "Hub B", "ws://192.168.1.9:4132/ws");
 const SELF_LINK: LinkInfo = {
   id: "l-self",
   name: "Mac",
-  paired_at: 1,
   last_seen_at: 2,
 };
 
@@ -79,6 +78,7 @@ const connectedOf = (entry: HubEntry): HubConnectionState => ({
     data_dir: "/tmp/mesh",
     log_path: "/tmp/mesh/server.log",
   },
+  link: SELF_LINK,
   latestSeq: 10,
   latencyMs: 2,
   via: "lan",
@@ -170,7 +170,6 @@ function makeHarness(opts: {
         return { type: "sessions", sessions: opts.sessionsByHub?.[hubId] ?? [] };
       if (cmd.type === "list_providers") return { type: "providers", providers: PROVIDERS };
       if (cmd.type === "get_hub_settings") return { type: "hub_settings", ...settingsOf(hubId) };
-      if (cmd.type === "current_link") return { type: "link", ...SELF_LINK };
       if (cmd.type === "list_links") return { type: "links", links: [SELF_LINK] };
       if (cmd.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
       if (cmd.type === "probe_provider_quotas") return { type: "quotas", quotas: [] };
@@ -351,11 +350,10 @@ describe("client 状态与桥接终审回归", () => {
           return (setN += 1) === 1
             ? slowSet.promise
             : { type: "hub_settings", ...settingsOf("Hub A") };
-        if (cmd.type === "current_link")
+        if (cmd.type === "list_links")
           return (linkN += 1) === 1
-            ? { type: "link", ...SELF_LINK }
+            ? slowLinks.promise
             : Promise.reject({ code: "unauthorized", detail: "revoked" });
-        if (cmd.type === "list_links") return slowLinks.promise;
         if (cmd.type === "list_sessions")
           return (sessN += 1) === 1
             ? slowSess.promise

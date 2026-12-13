@@ -1,9 +1,10 @@
 //! 子进程树先在父进程仍存活时确认，再发取消。仅凭进程名、cwd、进程组不能判断任务归属。
+#![cfg(unix)]
+
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::time::timeout;
 
-#[cfg(unix)]
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -11,7 +12,6 @@ use nix::{
 
 /// 先对独立进程组请求退出，超时才强制结束。另建进程组的后代由快照单独处理。
 pub async fn terminate(child: &mut Child) {
-    #[cfg(unix)]
     if let Some(pid) = child.id().filter(|p| *p > 1 && *p <= i32::MAX as u32) {
         let mut children = Children::capture(Some(pid)).await;
         let group = Pid::from_raw(pid as i32);
@@ -36,23 +36,8 @@ pub async fn terminate(child: &mut Child) {
     let _ = timeout(Duration::from_secs(2), child.wait()).await;
 }
 
-#[cfg(not(unix))]
-pub struct Children;
-#[cfg(not(unix))]
-impl Children {
-    pub async fn capture(_: Option<u32>) -> Option<Self> {
-        None
-    }
-    pub async fn since(&self) -> Option<Self> {
-        None
-    }
-    pub async fn reap(self) {}
-}
-
-#[cfg(unix)]
 pub use snapshot::Children;
 
-#[cfg(unix)]
 mod snapshot {
     use nix::{
         sys::signal::{Signal, kill},

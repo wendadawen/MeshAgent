@@ -18,8 +18,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
+use crate::shared::{control_ws_config, ws_config};
 use crate::traits::{Channel, Listener, TransportError};
-use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws, control_ws_config, ws_config};
+use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel, connect_client_ws};
 
 use super::{build_relay_request, sanitize_relay_url_for_pairing, validate_relay_url};
 
@@ -49,14 +50,33 @@ struct UnlockNotice<'a> {
     conn_id: &'a str,
 }
 
-pub(super) struct WssListener {
+/// Hub 侧 WSS 中继监听器（主动维持 `/hub` 控制通道并按通知建桥完成 Noise XX 握手）。
+pub struct WssListener {
     display_addr: String,
     incoming: Mutex<mpsc::Receiver<Box<dyn Channel>>>,
     task: JoinHandle<()>,
 }
 
 impl WssListener {
-    pub(super) fn connect(
+    pub fn connect(
+        relay_url: &str,
+        node_id: String,
+        keypair: Arc<NoiseKeypair>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_inner(relay_url, node_id, keypair, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn connect_with_tls(
+        relay_url: &str,
+        node_id: String,
+        keypair: Arc<NoiseKeypair>,
+        tls_cfg: Arc<rustls::ClientConfig>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_inner(relay_url, node_id, keypair, Some(tls_cfg))
+    }
+
+    fn connect_inner(
         relay_url: &str,
         node_id: String,
         keypair: Arc<NoiseKeypair>,
@@ -137,22 +157,7 @@ async fn hub_control_loop(
                 // 控制通道重连成功后，优先补发此前因断线滞留的 unlock 指令。
                 let mut flush_ok = true;
                 while let Some(conn_id) = pending_unlocks.front() {
-                    let text = serde_json::to_string(&UnlockNotice {
-                        kind: "unlock",
-                        conn_id,
-                    });
-                    let sent_ok = match text {
-                        Ok(text) => matches!(
-                            tokio::time::timeout(
-                                CONTROL_WRITE_TIMEOUT,
-                                ws.send(Message::Text(text.into())),
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        ),
-                        Err(_) => false,
-                    };
-                    if sent_ok {
+                    if send_unlock(&mut ws, conn_id, CONTROL_WRITE_TIMEOUT).await {
                         pending_unlocks.pop_front();
                     } else {
                         flush_ok = false;
@@ -168,20 +173,7 @@ async fn hub_control_loop(
                         tokio::select! {
                             maybe_unlock = unlock_rx.recv() => {
                                 let Some(conn_id) = maybe_unlock else { break; };
-                                let ok = serde_json::to_string(&UnlockNotice {
-                                    kind: "unlock",
-                                    conn_id: &conn_id,
-                                })
-                                .ok()
-                                .map(|text| ws.send(Message::Text(text.into())));
-                                let sent_ok = match ok {
-                                    Some(fut) => matches!(
-                                        tokio::time::timeout(CONTROL_WRITE_TIMEOUT, fut).await,
-                                        Ok(Ok(()))
-                                    ),
-                                    None => false,
-                                };
-                                if !sent_ok {
+                                if !send_unlock(&mut ws, &conn_id, CONTROL_WRITE_TIMEOUT).await {
                                     // 发送失败则暂存以便控制连接重连后补发，绝不静默丢弃已认证通道的放行通知。
                                     if pending_unlocks.len() >= MAX_PENDING_UNLOCKS {
                                         pending_unlocks.pop_front();
@@ -264,6 +256,22 @@ async fn hub_control_loop(
         tokio::time::sleep(backoff + jitter_ms(500)).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+async fn send_unlock<S, E>(ws: &mut S, conn_id: &str, timeout: Duration) -> bool
+where
+    S: SinkExt<Message, Error = E> + Unpin,
+{
+    let Ok(text) = serde_json::to_string(&UnlockNotice {
+        kind: "unlock",
+        conn_id,
+    }) else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(timeout, ws.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn bridge_and_enqueue(

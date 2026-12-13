@@ -1,6 +1,6 @@
 //! Codex `app-server` 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可单测）。
 
-use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode, QuestionItem, QuestionOption};
+use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode, QuestionItem};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -25,8 +25,6 @@ pub(crate) struct ParsedCodexApproval {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedCodexQuestion {
-    pub prompt: String,
-    pub options: Vec<QuestionOption>,
     pub items: Vec<QuestionItem>,
     pub question_keys: Vec<String>,
 }
@@ -294,8 +292,6 @@ pub(crate) fn parse_user_question(params: &Value) -> Option<ParsedCodexQuestion>
         && let Some(parsed) = parse_structured_questions(arr)
     {
         return Some(ParsedCodexQuestion {
-            prompt: parsed.prompt,
-            options: parsed.options,
             items: parsed.items,
             question_keys: parsed.keys,
         });
@@ -309,9 +305,12 @@ pub(crate) fn parse_user_question(params: &Value) -> Option<ParsedCodexQuestion>
         return None;
     }
     Some(ParsedCodexQuestion {
-        prompt,
-        options: Vec::new(),
-        items: Vec::new(),
+        items: vec![QuestionItem {
+            id: "q-0".into(),
+            prompt,
+            options: Vec::new(),
+            multi_select: false,
+        }],
         question_keys: vec!["answer".to_owned()],
     })
 }
@@ -333,8 +332,6 @@ pub(crate) fn map_agent_message_completed(
     {
         return vec![DriverEvent::QuestionRequested {
             question_id: Uuid::new_v4().to_string(),
-            prompt: parsed.prompt,
-            options: parsed.options,
             items: parsed.items,
             deferred: true,
         }];
@@ -480,8 +477,8 @@ mod tests {
         let events = map_agent_message_completed(&completed, false);
         assert!(matches!(
             events.as_slice(),
-            [DriverEvent::QuestionRequested { prompt, options, items, deferred: true, .. }]
-                if prompt == "选哪个？" && options.len() == 2 && items.len() == 1
+            [DriverEvent::QuestionRequested { items, deferred: true, .. }]
+                if items.len() == 1 && items[0].prompt == "选哪个？" && items[0].options.len() == 2
         ));
 
         let plain = json!({

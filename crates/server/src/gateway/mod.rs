@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 use mesh_protocol::{EventEnvelope, Reply, ServerInfo};
 use mesh_providers::ProviderRegistry;
 use mesh_transport::{
-    LanTransport, Listener, NoiseKeypair, Transport, TransportError, WssTransport,
-    detect_lan_addrs, lan_url,
+    LanListener, Listener, NoiseKeypair, TransportError, WssListener, detect_lan_addrs, lan_url,
 };
 use tokio::sync::{Mutex, Notify, Semaphore, broadcast, oneshot, watch};
 
@@ -224,9 +223,7 @@ pub async fn serve(
         data_dir: meta.data_dir.clone(),
         log_path: meta.log_path.clone(),
     };
-    let transport: Arc<dyn Transport> = Arc::new(LanTransport::encrypted(Some(keypair.clone())));
-    let listener = transport
-        .listen(&bind_addr)
+    let listener = LanListener::bind(&bind_addr, Arc::new(keypair.clone()))
         .await
         .map_err(|err| ServerError::Transport(err.to_string()))?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -251,7 +248,6 @@ pub async fn serve(
                         wait_ms: 0,
                         model: None,
                         provider: None,
-                        external_id: None,
                         usage: None,
                     },
                 )
@@ -324,7 +320,7 @@ pub async fn serve(
             Arc::clone(&state),
             stop_rx,
         ));
-        accept_loop(listener.as_ref(), shutdown_rx, Arc::clone(&state)).await;
+        accept_loop(&listener, shutdown_rx, Arc::clone(&state)).await;
         // 先广播停机取消在途连接并封锁新子进程，再释放监听端口与全部会话，最后删 `server.json`。
         let _ = stop_tx.send(true);
         drop(listener);
@@ -386,8 +382,8 @@ async fn relay_supervisor(
             continue;
         };
 
-        let wss = WssTransport::for_hub(node_id.clone(), keypair.clone());
-        let listener = match wss.listen(&url).await {
+        let listener = match WssListener::connect(&url, node_id.clone(), Arc::new(keypair.clone()))
+        {
             Ok(l) => l,
             Err(err) => {
                 tracing::warn!(

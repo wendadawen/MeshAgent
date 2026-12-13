@@ -10,8 +10,8 @@ use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings,
-    ImageAttachment, LinkInfo, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
-    QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo, SessionStats,
+    ImageAttachment, LinkInfo, ModelSelection, PermissionMode, ProviderInfo, ProviderKind,
+    ProviderQuota, QuestionRequest, QueuedMessage, Session, SessionProcessInfo, SessionStats,
 };
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
@@ -19,16 +19,19 @@ use crate::workspace::{
     WebCdpInputEvent, WebCdpNavAction,
 };
 
-// 仅此指令要求空参数，避免把旧设备请求的受限配对静默当成平等配对。
-fn pairing_request<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+/// 拒绝单元指令附带未知字段（如旧版 `create_pairing_code` 携带已退役 `level` 参数），避免静默越权。
+fn reject_extra_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Empty {}
     Empty::deserialize(deserializer).map(|_| ())
 }
 
-/// RPC 调用结果（前后端统一判别联合体）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// RPC 调用结果（纯 Rust 线协议载荷，不向前端单独导出）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum RpcResult {
     Ok(Box<Reply>),
@@ -39,10 +42,6 @@ pub enum RpcResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    /// 心跳连通性探测。
-    Ping,
-    /// 获取当前 Hub 基础信息。
-    ServerInfo,
     /// 停止 Hub 服务（停止后只能在 Hub 所在机器上重新启动）。
     StopHub,
     /// 获取 Hub 可调设置。
@@ -67,15 +66,13 @@ pub enum Command {
         #[ts(optional)]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
     },
-    /// 生成一次性 Link 配对码，配对后各端平等。
-    #[serde(deserialize_with = "pairing_request")]
+    /// 生成一次性 Link 配对码，配对后各端平等（拒绝旧版带 `level` 参数的请求以防越权发码）。
+    #[serde(deserialize_with = "reject_extra_fields")]
     CreatePairingCode,
     /// 使用一次性配对码换取 Link 凭证。
     RedeemPairingCode { code: String, link_name: String },
     /// 列出已配对 Link。
     ListLinks,
-    /// 获取发起请求的 Link 自己的信息。
-    CurrentLink,
     /// 修改发起请求的 Link 自己的名称。
     RenameCurrentLink { name: String },
     /// 撤销指定 Link 凭证（一键踢下线）。
@@ -100,16 +97,8 @@ pub enum Command {
     /// 新建会话（`cwd` 为空表示无项目，后台自动分配独立沙箱目录）。
     CreateSession {
         provider: ProviderKind,
-        model: Option<String>,
-        #[serde(default)]
-        effort: Option<String>,
-        #[serde(default)]
-        fast: bool,
-        #[serde(default)]
-        thinking: bool,
-        #[serde(default)]
-        #[ts(optional)]
-        context_tier: Option<String>,
+        #[serde(flatten)]
+        selection: ModelSelection,
         #[serde(default)]
         cwd: Option<String>,
         title: Option<String>,
@@ -122,16 +111,8 @@ pub enum Command {
     SwitchSessionAgent {
         session_id: String,
         provider: ProviderKind,
-        model: Option<String>,
-        #[serde(default)]
-        effort: Option<String>,
-        #[serde(default)]
-        fast: bool,
-        #[serde(default)]
-        thinking: bool,
-        #[serde(default)]
-        #[ts(optional)]
-        context_tier: Option<String>,
+        #[serde(flatten)]
+        selection: ModelSelection,
     },
     /// 获取单个会话详情与分段历史事件流（`before_seq` 为空取最新一段，`limit` 控制每页事件上限）。
     GetSession {
@@ -212,9 +193,9 @@ pub enum Command {
     },
     /// 列出 Hub 通用外部 MCP 配置。
     ListExternalMcps,
-    /// 新增或更新外部 MCP 配置（仅管理级 Link 可操作）。
+    /// 新增或更新外部 MCP 配置。
     SaveExternalMcp { server: ExternalMcpServer },
-    /// 删除外部 MCP 配置（仅管理级 Link 可操作）。
+    /// 删除外部 MCP 配置。
     DeleteExternalMcp { name: String },
     /// 修改会话标题。
     RenameSession { session_id: String, title: String },
@@ -232,13 +213,7 @@ pub enum Command {
     WakeSession { session_id: String },
     /// 手动休眠单个会话的空闲后台 CLI 子进程（保留会话与续聊 ID）。
     SleepSession { session_id: String },
-    /// 拉取指定序号之后的全部增量事件（断线续传核心指令）。
-    EventsSince {
-        #[ts(type = "number")]
-        since_seq: u64,
-        limit: Option<u32>,
-    },
-    /// 第 5 期：列出工作区目录文件（路径相对会话根目录）。
+    /// 列出工作区目录文件（路径相对会话根目录）。
     WorkspaceListFiles {
         session_id: String,
         path: Option<String>,
@@ -275,15 +250,15 @@ pub enum Command {
     WorkspaceGitCommit { session_id: String, sha: String },
     /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
     SessionProcessTree { session_id: String },
-    /// 优雅终止当前会话进程树中的指定派生子进程（仅管理员可用，禁止终止根进程）。
+    /// 优雅终止当前会话进程树中的指定派生子进程（禁止终止根进程）。
     KillSessionProcess { session_id: String, pid: u32 },
     /// 列出当前会话的 Hub 托管后台任务与定时唤醒（运行中与最近完成）。
     BgTaskList { session_id: String },
     /// 读取指定托管后台任务的尾部输出日志。
     BgTaskLog { session_id: String, task_id: String },
-    /// 停止运行中的托管后台任务或取消待触发定时器（仅管理员可用）。
+    /// 停止运行中的托管后台任务或取消待触发定时器。
     BgTaskStop { session_id: String, task_id: String },
-    /// 读取 Hub 服务日志尾部内容（仅管理员可调用，桌面端与手机端通用排障）。
+    /// 读取 Hub 服务日志尾部内容（桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
     /// 确保 Hub 宿主机真实浏览器已就绪（按根会话隔离标签页列表，同时共享登录态）。
     WebBrowserEnsure {
@@ -343,12 +318,8 @@ pub enum Command {
         tab_id: String,
         action: WebCdpNavAction,
     },
-    /// 提取已附着 CDP 页面的当前选中文本（`selection_only = true`）用于快捷键复制。
-    WebCdpExtractText {
-        tab_id: String,
-        #[serde(default)]
-        selection_only: bool,
-    },
+    /// 提取已附着 CDP 页面的当前选中文本（用于快捷键复制与剪切）。
+    WebCdpExtractSelection { tab_id: String },
 }
 
 /// 对应指令的强类型返回载荷。
@@ -356,11 +327,6 @@ pub enum Command {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
-    Pong {
-        #[ts(type = "number")]
-        server_time: i64,
-    },
-    ServerInfo(ServerInfo),
     HubSettings(HubSettings),
     PairingCode {
         code: String,
@@ -368,7 +334,6 @@ pub enum Reply {
         expires_at: i64,
     },
     Paired {
-        link: LinkInfo,
         token: String,
     },
     Links {
@@ -423,11 +388,6 @@ pub enum Reply {
         queued: bool,
         queue_id: Option<String>,
     },
-    Events {
-        events: Vec<EventEnvelope>,
-        #[ts(type = "number")]
-        latest_seq: u64,
-    },
     Processes {
         processes: Vec<SessionProcessInfo>,
     },
@@ -444,7 +404,6 @@ pub enum Reply {
     },
     WorkspaceGitGraph {
         current_branch: Option<String>,
-        dirty_count: u32,
         #[serde(default)]
         dirty_files: Vec<GitStatusFile>,
         branches: Vec<GitBranchInfo>,
@@ -492,7 +451,6 @@ mod tests {
     fn quota_keeps_official_balance_without_local_usage_or_cost() {
         let bucket = crate::QuotaBucket {
             label: "本账期".into(),
-            source: crate::QuotaSource::Official,
             remaining_percent: None,
             resets_at: Some(1234),
             detail: Some("余额 $4.84".into()),
@@ -501,7 +459,7 @@ mod tests {
         assert_eq!(
             data,
             json!({
-                "label": "本账期", "source": "official", "remaining_percent": null,
+                "label": "本账期", "remaining_percent": null,
                 "resets_at": 1234, "detail": "余额 $4.84"
             })
         );
@@ -547,13 +505,8 @@ mod tests {
         let cmd: Command = serde_json::from_value(plain.clone()).unwrap();
         assert_eq!(serde_json::to_value(cmd).unwrap(), plain);
         for level in ["write", "admin"] {
-            for action in ["create_pairing_code", "update_link_level"] {
-                let mut msg = json!({"type": action, "level": level});
-                if action == "update_link_level" {
-                    msg["link_id"] = json!("a");
-                }
-                assert!(serde_json::from_value::<Command>(msg).is_err());
-            }
+            let msg = json!({"type": "update_link_level", "link_id": "a", "level": level});
+            assert!(serde_json::from_value::<Command>(msg).is_err());
         }
     }
 }

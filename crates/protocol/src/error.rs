@@ -13,7 +13,7 @@ use ts_rs::TS;
 pub enum ErrorCode {
     /// Link 凭证无效或已被撤销。
     Unauthorized,
-    /// 本 Link 权限不足。
+    /// 当前操作被 Hub 拒绝。
     Forbidden,
     /// Hub 与 Link 的协议版本不一致。
     ProtocolMismatch,

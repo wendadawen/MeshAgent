@@ -1,5 +1,7 @@
 //! 会话编排支撑原语：子会话创建、系统唤醒、归属方审批/提问裁决、请求升级与热进程 MCP 刷新。
 
+use std::collections::BTreeMap;
+
 use mesh_protocol::{
     ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, Session, SessionStatus,
     TurnKind,
@@ -82,8 +84,7 @@ impl SessionManager {
             fast: params.fast,
             thinking: params.thinking,
             context_tier: params.context_tier,
-            agent_profiles: None,
-            handoff_after_seq: None,
+            agent_models: BTreeMap::new(),
             cwd: params.cwd,
             permission: params.permission,
             status: SessionStatus::Idle,
@@ -194,7 +195,6 @@ impl SessionManager {
             Event::ApprovalResolved {
                 approval_id: approval_id.to_owned(),
                 decision,
-                resolved_by: DecisionActor::Human,
             },
         )
         .await?;
@@ -413,7 +413,6 @@ impl SessionManager {
                 Some(session_id),
                 Event::RequestEscalated {
                     request_id: request_id.to_owned(),
-                    is_question: true,
                 },
             )
             .await?;

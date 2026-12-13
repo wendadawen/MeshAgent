@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use chrono::DateTime;
-use mesh_protocol::{QuotaBucket, QuotaSource};
+use mesh_protocol::QuotaBucket;
 use serde_json::Value;
 
 use crate::process::{find_binary, run_short};
@@ -69,7 +69,6 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
             let detail = disabled.then(|| "受周额度限制，暂不适用".to_owned());
             buckets.push(QuotaBucket {
                 label,
-                source: QuotaSource::Official,
                 remaining_percent,
                 resets_at,
                 detail,

@@ -32,7 +32,7 @@ export function ModelMenu({
   onChoose,
   onClose,
 }: {
-  session: AgentSelection & Pick<Session, "id" | "agent_profiles">;
+  session: AgentSelection & Pick<Session, "id"> & { agent_models?: Session["agent_models"] };
   busy: boolean;
   onChoose?: (next: AgentSelection) => void;
   onClose?: () => void;
@@ -92,9 +92,9 @@ export function ModelMenu({
     }
     const info = providers.find((entry) => entry.kind === provider);
     const available = filterVisibleModels(info?.models ?? [], enabledModels[provider]);
-    const saved = session.agent_profiles?.find((profile) => profile.provider === provider);
-    const pref = saved ? undefined : modelPrefs.by_provider[provider];
-    const prior = saved ?? (pref ? prefToSelection(pref) : undefined);
+    const saved = session.agent_models?.[provider];
+    const pref = saved ?? modelPrefs.by_provider[provider];
+    const prior = pref ? prefToSelection(pref) : undefined;
     const { selection } = resolveProviderModel(info, available, prior);
     setDraft({ provider, ...selection });
   };

@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::storage::secrets::{ensure_private_dir, precreate_private_file, tighten_private_file};
-use crate::storage::traits::{Store, StoreError, StoredLink};
+use crate::storage::traits::{SessionHandoff, Store, StoreError, StoredLink};
 
 mod attachments;
 mod codec;
@@ -20,7 +20,7 @@ mod links;
 mod queries;
 
 use codec::{
-    EventRow, SESSION_COLS, SessionRow, as_i64, as_u64, codec_err, like_pattern, query_err,
+    EventRow, SESSION_COLS, SessionRow, as_i64, as_u64, decode_envelopes, like_pattern, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -164,6 +164,34 @@ impl Store for SqliteStore {
 
     async fn save_session(&self, session: &Session) -> Result<(), StoreError> {
         codec::write_session(&self.pool, session).await
+    }
+
+    async fn get_session_handoff(&self, session_id: &str) -> Result<SessionHandoff, StoreError> {
+        queries::get_session_handoff(&self.pool, session_id).await
+    }
+
+    async fn set_handoff_after_seq(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<(), StoreError> {
+        queries::set_handoff_after_seq(&self.pool, session_id, after_seq).await
+    }
+
+    async fn save_session_handoff_events(
+        &self,
+        session: &Session,
+        handoff: &SessionHandoff,
+        events: Vec<Event>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        queries::save_session_handoff_events(
+            &self.pool,
+            self.attachments_dir.as_deref(),
+            session,
+            handoff,
+            events,
+        )
+        .await
     }
 
     async fn save_session_events(
@@ -371,8 +399,7 @@ impl Store for SqliteStore {
         .fetch_all(&self.pool)
         .await
         .map_err(query_err)?;
-        let dir = self.attachments_dir.as_deref();
-        rows.into_iter().map(|row| row.into_envelope(dir)).collect()
+        decode_envelopes(rows, self.attachments_dir.as_deref())
     }
 
     async fn list_session_events_before(
@@ -408,8 +435,7 @@ impl Store for SqliteStore {
             .await
             .map_err(query_err)?,
         };
-        let dir = self.attachments_dir.as_deref();
-        rows.into_iter().map(|row| row.into_envelope(dir)).collect()
+        decode_envelopes(rows, self.attachments_dir.as_deref())
     }
 
     async fn list_session_events_range(
@@ -447,7 +473,10 @@ impl Store for SqliteStore {
         .await
         .map_err(query_err)?;
         let dir = self.attachments_dir.as_deref();
-        row.map(|r| r.into_envelope(dir)).transpose()
+        match row {
+            Some(r) => r.into_envelope(dir),
+            None => Ok(None),
+        }
     }
 
     async fn snapshot_dialogue(
@@ -480,9 +509,7 @@ impl Store for SqliteStore {
         .fetch_all(&self.pool)
         .await
         .map_err(query_err)?;
-        rows.into_iter()
-            .map(|row| row.into_envelope(None))
-            .collect()
+        decode_envelopes(rows, None)
     }
 
     async fn latest_seq(&self) -> Result<u64, StoreError> {
@@ -500,12 +527,8 @@ impl Store for SqliteStore {
         queries::list_session_telemetry_events(&self.pool, session_id).await
     }
 
-    async fn latest_checkpoint_seq(
-        &self,
-        session_id: &str,
-        external_id: &str,
-    ) -> Result<Option<u64>, StoreError> {
-        queries::latest_checkpoint_seq(&self.pool, session_id, external_id).await
+    async fn latest_checkpoint_seq(&self, session_id: &str) -> Result<Option<u64>, StoreError> {
+        queries::latest_checkpoint_seq(&self.pool, session_id).await
     }
 
     async fn has_handoff_events_after(
@@ -548,37 +571,15 @@ impl Store for SqliteStore {
     }
 
     async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT payload_json FROM external_mcps ORDER BY name ASC")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(query_err)?;
-        rows.into_iter()
-            .map(|row| serde_json::from_str(&row.0).map_err(codec_err))
-            .collect()
+        links::list_external_mcps(&self.pool).await
     }
 
     async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {
-        let payload = serde_json::to_string(mcp).map_err(codec_err)?;
-        sqlx::query(
-            "INSERT INTO external_mcps (name, payload_json) VALUES (?, ?) \
-             ON CONFLICT(name) DO UPDATE SET payload_json = excluded.payload_json",
-        )
-        .bind(&mcp.name)
-        .bind(payload)
-        .execute(&self.pool)
-        .await
-        .map_err(query_err)?;
-        Ok(())
+        links::save_external_mcp(&self.pool, mcp).await
     }
 
     async fn delete_external_mcp(&self, name: &str) -> Result<bool, StoreError> {
-        let res = sqlx::query("DELETE FROM external_mcps WHERE name = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await
-            .map_err(query_err)?;
-        Ok(res.rows_affected() > 0)
+        links::delete_external_mcp(&self.pool, name).await
     }
 }
 

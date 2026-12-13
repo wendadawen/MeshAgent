@@ -194,7 +194,6 @@ impl ManagedTask {
             started_at: self.started_at,
             finished_at: guard.finished_at,
             fire_at: self.fire_at,
-            log_preview: guard.log.preview(),
         }
     }
 

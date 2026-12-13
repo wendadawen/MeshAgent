@@ -161,7 +161,6 @@ pub(super) async fn read_file_content(
                 content: String::new(),
                 truncated: false,
                 binary: true,
-                total_lines: 0,
                 size,
                 mime_type: Some(mime.to_owned()),
                 data_base64: Some(BASE64.encode(&raw)),
@@ -172,7 +171,6 @@ pub(super) async fn read_file_content(
             content: String::new(),
             truncated: true,
             binary: true,
-            total_lines: 0,
             size,
             mime_type: Some(mime.to_owned()),
             data_base64: None,
@@ -197,7 +195,6 @@ pub(super) async fn read_file_content(
             content: String::new(),
             truncated: false,
             binary: true,
-            total_lines: 0,
             size,
             mime_type: None,
             data_base64: None,
@@ -209,13 +206,11 @@ pub(super) async fn read_file_content(
         None
     };
     let content = String::from_utf8_lossy(&buf).into_owned();
-    let total_lines = content.lines().count() as u32;
     Ok(FileContent {
         path: display_path_str,
         content,
         truncated,
         binary: false,
-        total_lines,
         size,
         mime_type: preview_mime.map(str::to_owned),
         data_base64: svg_b64,

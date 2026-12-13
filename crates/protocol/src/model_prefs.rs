@@ -7,6 +7,22 @@ use ts_rs::TS;
 
 use crate::ProviderKind;
 
+/// 创建会话或切换 Agent 时的模型参数选择（`model` 为空表示采用厂商默认模型）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ModelSelection {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+    #[serde(default)]
+    pub thinking: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub context_tier: Option<String>,
+}
+
 /// 单个 Agent 最近一次由用户显式确认的模型参数偏好（不含权限、工作目录、密钥或草稿）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ModelPref {

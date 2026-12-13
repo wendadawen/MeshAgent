@@ -57,7 +57,7 @@ struct SessionMeta {
     archived: bool,
     /// 仅来自 `Event::QueueUpdated`，标记该会话是否存在待发出队列项。
     has_queued: bool,
-    /// 最近一次已知权威序号，防止 `Reply::Events` 中较旧的 `SessionUpdated` 倒灌覆盖新状态。
+    /// 最近一次已知权威序号，防止乱序或较旧的 `SessionUpdated` 倒灌覆盖新状态。
     last_seq: u64,
     touched: u64,
 }
@@ -362,10 +362,7 @@ impl HubNotifyState {
             Event::QuestionResolved { question_id, .. } => {
                 self.mark_request_resolved(session_id, question_id);
             }
-            Event::RequestEscalated {
-                request_id,
-                is_question,
-            } => {
+            Event::RequestEscalated { request_id } => {
                 let id = request_id.trim();
                 if !id.is_empty()
                     && !self.is_request_resolved(session_id, id)
@@ -376,7 +373,7 @@ impl HubNotifyState {
                     self.catchup_pending.insert(
                         key,
                         PendingCatchup {
-                            is_question: *is_question,
+                            is_question: true,
                             deferred,
                         },
                     );
@@ -406,14 +403,6 @@ impl HubNotifyState {
             }
             Event::QueueUpdated { queue } => {
                 self.record_queue(session_id, !queue.is_empty());
-            }
-            Event::SessionCleared => {
-                if let Some(target) = session_id {
-                    self.catchup_pending
-                        .retain(|(s, _), _| s.as_deref() != Some(target));
-                    self.catchup_deferred
-                        .retain(|(s, _)| s.as_deref() != Some(target));
-                }
             }
             _ => {}
         }
@@ -566,28 +555,20 @@ impl HubNotifyState {
                     ),
                 })
             }
-            Event::RequestEscalated {
-                request_id,
-                is_question,
-            } => {
+            Event::RequestEscalated { request_id } => {
                 if !self.claim_human_request(prefs, session_id, request_id) {
                     return None;
                 }
-                let (kind, body) = if *is_question {
-                    (
-                        NotifyKind::Question,
-                        "子会话提问已上报，需人工回答".to_owned(),
-                    )
-                } else {
-                    (
-                        NotifyKind::Approval,
-                        "子会话审批已上报，需人工处理".to_owned(),
-                    )
-                };
                 Some(NotificationPayload {
                     title: self.title_for(session_id),
-                    body,
-                    target: NotifyTarget::new(hub_id, session_id, kind, None, Some(request_id)),
+                    body: "子会话提问已上报，需人工回答".to_owned(),
+                    target: NotifyTarget::new(
+                        hub_id,
+                        session_id,
+                        NotifyKind::Question,
+                        None,
+                        Some(request_id),
+                    ),
                 })
             }
             _ => None,

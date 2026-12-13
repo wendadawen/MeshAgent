@@ -54,8 +54,8 @@ function checkCrateDag() {
   const allowedDeps = {
     "crates/protocol/Cargo.toml": [],
     "crates/transport/Cargo.toml": [],
-    "crates/transport/wss-relay/Cargo.toml": [],
-    "crates/execution/Cargo.toml": ["mesh-protocol"],
+    "crates/transport/wss-relay/Cargo.toml": ["mesh-transport"],
+    "crates/execution/Cargo.toml": [],
     "crates/providers/Cargo.toml": ["mesh-protocol", "mesh-execution"],
     "crates/connector/Cargo.toml": ["mesh-protocol", "mesh-transport"],
     "crates/updater/Cargo.toml": [],

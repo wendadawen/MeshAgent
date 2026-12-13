@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use mesh_transport::shared::{
+    CONTROL_WS_MESSAGE_BYTES, control_ws_config, ws_config as relay_ws_config,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -22,7 +25,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::ORIGIN;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -31,10 +33,7 @@ use crate::guard::{
     RawHandshakePermit, UnauthLease, bearer_token, check_token, http_reply, parse_query,
     read_request_line, require_param, resolve_client_ip,
 };
-use crate::pipe::{
-    MAX_WS_FRAME_BYTES, RELAY_WRITE_TIMEOUT, WsStream, close_quietly, forward_msg,
-    pipe_bidirectional,
-};
+use crate::pipe::{RELAY_WRITE_TIMEOUT, WsStream, close_quietly, forward_msg, pipe_bidirectional};
 
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,26 +46,6 @@ const MAX_HUB_BRIDGE_CONNS: usize = 384;
 const HUB_NOTICE_QUEUE: usize = 64;
 const MAX_PENDING_GLOBAL: usize = 256;
 const MAX_PENDING_PER_HUB: usize = 32;
-/// 单消息上限（36 MiB），单帧上限硬锁 64 KiB（防 14 字节帧头触发 36 MiB 堆分配）。
-const MAX_WS_MESSAGE_BYTES: usize = 36 * 1024 * 1024;
-const CONTROL_WS_MESSAGE_BYTES: usize = 16 * 1024;
-
-fn relay_ws_config() -> WebSocketConfig {
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
-    cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
-    cfg.max_write_buffer_size = MAX_WS_MESSAGE_BYTES;
-    cfg
-}
-
-fn control_ws_config() -> WebSocketConfig {
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(CONTROL_WS_MESSAGE_BYTES);
-    cfg.max_frame_size = Some(CONTROL_WS_MESSAGE_BYTES);
-    cfg.write_buffer_size = 16 * 1024;
-    cfg.max_write_buffer_size = 64 * 1024;
-    cfg
-}
 
 /// 中继运行配置。
 #[derive(Debug, Clone, Default)]

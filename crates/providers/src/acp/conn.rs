@@ -56,7 +56,6 @@ pub(super) struct DesiredModel {
 
 pub(super) struct AcpState<A: AcpAdapter> {
     pub adapter: Arc<A>,
-    pub scope: mesh_execution::SessionScope,
     pub cwd: PathBuf,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub system_prompt: Option<String>,
@@ -105,10 +104,7 @@ impl<A: AcpAdapter> AcpState<A> {
         let (bin, args) = self.adapter.launch_command()?;
         let cwd_text = utf8_path(&self.cwd)?;
         let saved_id = self.external_id.lock().await.clone();
-        let cmd = self
-            .scope
-            .agent(&bin, &self.cwd, self.adapter.kind(), saved_id.as_deref());
-        let (channel, raw_rx) = NdjsonChannel::session(cmd, &args, &self.cwd, &[])?;
+        let (channel, raw_rx) = NdjsonChannel::spawn(&bin, &args, &self.cwd, &[])?;
         let (rpc, inbound_rx) = JsonRpcClient::new(channel, raw_rx);
         let rpc = Arc::new(rpc);
 

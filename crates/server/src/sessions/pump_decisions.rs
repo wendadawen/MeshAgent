@@ -1,8 +1,6 @@
 //! 驱动审批与提问事件处理：统一处理内置总控免审、待决入队、人工等待计时与事件广播。
 
-use mesh_protocol::{
-    ApprovalRequest, Event, QuestionItem, QuestionOption, QuestionRequest, SessionStatus,
-};
+use mesh_protocol::{ApprovalRequest, Event, QuestionItem, QuestionRequest, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
@@ -75,8 +73,6 @@ pub(super) async fn on_question(
     engine: &Engine,
     live: &LiveSession,
     question_id: String,
-    prompt: String,
-    options: Vec<QuestionOption>,
     items: Vec<QuestionItem>,
     deferred: bool,
 ) -> Result<(), SessionError> {
@@ -91,8 +87,6 @@ pub(super) async fn on_question(
         let request = QuestionRequest {
             id: question_id,
             session_id: state.session.id.clone(),
-            prompt,
-            options,
             items,
             deferred,
             awaiting_parent,

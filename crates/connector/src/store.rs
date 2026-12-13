@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use crate::traits::{ConnectorError, HubConfig, HubEntry, HubNetworkPatch, HubStore, upsert_hub};
+use crate::traits::{ConnectorError, HubConfig, HubEntry, HubNetworkPatch};
 use mesh_protocol::{ErrorCode, ErrorPayload};
 
 struct CachedHubs {
@@ -15,7 +15,7 @@ struct CachedHubs {
     hubs: Vec<HubConfig>,
 }
 
-/// 基于本地私有文件的 `HubStore` 实现（按文件时间戳+长度做内存缓存，避免高频重复读盘与 chmod）。
+/// 基于本地私有文件的 Hub 列表存储（按文件时间戳+长度做内存缓存，避免高频重复读盘与 chmod）。
 pub struct FileHubStore {
     path: PathBuf,
     write_lock: Mutex<Option<CachedHubs>>,
@@ -72,20 +72,79 @@ impl FileHubStore {
                 None => None,
             };
         let hub = self
-            .mutate_hub(
-                hub_id,
-                Box::new(move |hub| {
-                    if let Some(mode) = patch.network_mode {
-                        hub.network_mode = mode;
-                    }
-                    if let Some(url) = relay {
-                        hub.relay_url = url;
-                    }
-                    true
-                }),
-            )?
+            .mutate_hub(hub_id, |hub| {
+                if let Some(mode) = patch.network_mode {
+                    hub.network_mode = mode;
+                }
+                if let Some(url) = relay {
+                    hub.relay_url = url;
+                }
+                true
+            })?
             .ok_or(ErrorCode::HubNotFound)?;
         Ok(HubEntry::from(&hub))
+    }
+
+    /// 按添加顺序列出已保存的 Hub。
+    pub fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
+        let mut cache = self
+            .write_lock
+            .lock()
+            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
+        self.read_locked(&mut cache)
+    }
+
+    /// 新增或更新（同一 `hub_id` 原位替换）。
+    pub fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
+        self.update(|hubs| upsert_hub(hubs, hub.clone()))
+    }
+
+    pub fn remove(&self, hub_id: &str) -> Result<(), ConnectorError> {
+        self.update(|hubs| hubs.retain(|hub| hub.hub_id != hub_id))
+    }
+
+    /// 当 Hub 远端名称发生变化时，原子同步刷新本地持久化名称（无变化时不写盘）。
+    pub fn sync_hub_name(&self, hub_id: &str, name: &str) -> Result<bool, ConnectorError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let _ = self.mutate_hub(hub_id, |hub| {
+            if hub.name == trimmed {
+                return false;
+            }
+            hub.name = trimmed.to_owned();
+            changed = true;
+            true
+        })?;
+        Ok(changed)
+    }
+
+    /// 锁内原子更新单个已保存 Hub 的局部字段（闭包返回 `true` 才写盘），杜绝并发读-改-写丢失更新。
+    pub fn mutate_hub(
+        &self,
+        hub_id: &str,
+        change: impl FnOnce(&mut HubConfig) -> bool,
+    ) -> Result<Option<HubConfig>, ConnectorError> {
+        let mut cache = self
+            .write_lock
+            .lock()
+            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
+        let mut hubs = self.read_locked(&mut cache)?;
+        let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
+            return Ok(None);
+        };
+        let dirty = change(target);
+        let updated = target.clone();
+        if dirty {
+            write_private(&self.path, &hubs)?;
+            *cache = Some(CachedHubs {
+                stamp: self.file_stamp(),
+                hubs,
+            });
+        }
+        Ok(Some(updated))
     }
 
     fn read_locked(
@@ -116,46 +175,10 @@ impl FileHubStore {
     }
 }
 
-impl HubStore for FileHubStore {
-    fn list(&self) -> Result<Vec<HubConfig>, ConnectorError> {
-        let mut cache = self
-            .write_lock
-            .lock()
-            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        self.read_locked(&mut cache)
-    }
-
-    fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
-        self.update(|hubs| upsert_hub(hubs, hub.clone()))
-    }
-
-    fn remove(&self, hub_id: &str) -> Result<(), ConnectorError> {
-        self.update(|hubs| hubs.retain(|hub| hub.hub_id != hub_id))
-    }
-
-    fn mutate_hub(
-        &self,
-        hub_id: &str,
-        change: Box<dyn FnOnce(&mut HubConfig) -> bool + Send>,
-    ) -> Result<Option<HubConfig>, ConnectorError> {
-        let mut cache = self
-            .write_lock
-            .lock()
-            .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        let mut hubs = self.read_locked(&mut cache)?;
-        let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
-            return Ok(None);
-        };
-        let dirty = change(target);
-        let updated = target.clone();
-        if dirty {
-            write_private(&self.path, &hubs)?;
-            *cache = Some(CachedHubs {
-                stamp: self.file_stamp(),
-                hubs,
-            });
-        }
-        Ok(Some(updated))
+fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
+    match hubs.iter_mut().find(|item| item.hub_id == hub.hub_id) {
+        Some(existing) => *existing = hub,
+        None => hubs.push(hub),
     }
 }
 
@@ -249,8 +272,8 @@ mod tests {
         }
         store.remove("a")?;
         assert_eq!(store.list()?.len(), 1);
-        assert!(crate::sync_hub_name(&store, "b", "客厅主机")?);
-        assert!(!crate::sync_hub_name(&store, "b", "客厅主机")?);
+        assert!(store.sync_hub_name("b", "客厅主机")?);
+        assert!(!store.sync_hub_name("b", "客厅主机")?);
         assert_eq!(store.list()?[0].name, "客厅主机");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

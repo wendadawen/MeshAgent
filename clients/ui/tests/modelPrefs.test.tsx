@@ -332,18 +332,15 @@ describe("跨端模型偏好与本机隔离", () => {
       provider: "cursor",
       model: "grok-4.7",
       effort: "low",
-      agent_profiles: [
-        {
-          provider: "claude",
+      agent_models: {
+        claude: {
           model: "sonnet",
           effort: "high",
           fast: false,
           thinking: false,
           context_tier: "1m",
-          external_id: "claude-native",
-          through_seq: 10,
         },
-      ],
+      },
     });
     useMesh.setState({
       hubId: "hub-a",

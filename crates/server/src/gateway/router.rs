@@ -12,7 +12,6 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::mcp::validate_and_normalize_mcp;
 use crate::gateway::settings;
-use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
 use crate::gateway::workspace;
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 
@@ -37,10 +36,6 @@ pub(crate) async fn dispatch(
     };
     let link_id = current_link.as_ref().map_or("", |info| info.id.as_str());
     match command {
-        Command::Ping => ok(Reply::Pong {
-            server_time: chrono::Utc::now().timestamp_millis(),
-        }),
-        Command::ServerInfo => ok(Reply::ServerInfo(state.server_info().await)),
         Command::GetHubSettings => {
             // 中继注册口令（?token=...）严格只写不回显，防止设备失窃或被撤销后仍持有私有中继口令。
             let settings = public_settings(state.settings.get().await);
@@ -88,9 +83,9 @@ pub(crate) async fn dispatch(
                 .redeem_pairing_code(peer, &code, &link_name)
                 .await
             {
-                Ok((link, token)) => {
+                Ok((_link, token)) => {
                     notify_hub(state, HubScope::Links).await;
-                    ok(Reply::Paired { link, token })
+                    ok(Reply::Paired { token })
                 }
                 Err(error) => fail(error),
             }
@@ -98,10 +93,6 @@ pub(crate) async fn dispatch(
         Command::ListLinks => match state.auth.list_links().await {
             Ok(links) => ok(Reply::Links { links }),
             Err(error) => fail(error),
-        },
-        Command::CurrentLink => match current_link {
-            Some(info) => ok(Reply::Link(info)),
-            None => fail(ErrorCode::Unauthorized),
         },
         Command::RenameCurrentLink { name } => match state.auth.rename_link(link_id, &name).await {
             Ok(info) => {
@@ -151,11 +142,7 @@ pub(crate) async fn dispatch(
                     provider,
                     logged_in: snap.logged_in,
                     plan_label: snap.plan_label,
-                    buckets: snap
-                        .buckets
-                        .into_iter()
-                        .filter(|b| b.source == mesh_protocol::QuotaSource::Official)
-                        .collect(),
+                    buckets: snap.buckets,
                 })
                 .collect();
             ok(Reply::Quotas { quotas })
@@ -173,11 +160,7 @@ pub(crate) async fn dispatch(
         },
         Command::CreateSession {
             provider,
-            model,
-            effort,
-            fast,
-            thinking,
-            context_tier,
+            selection,
             cwd,
             title,
             permission,
@@ -197,11 +180,11 @@ pub(crate) async fn dispatch(
                 .sessions
                 .create_session(CreateSessionParams {
                     provider,
-                    model,
-                    effort,
-                    fast,
-                    thinking,
-                    context_tier,
+                    model: selection.model,
+                    effort: selection.effort,
+                    fast: selection.fast,
+                    thinking: selection.thinking,
+                    context_tier: selection.context_tier,
                     cwd,
                     title,
                     permission,
@@ -222,21 +205,17 @@ pub(crate) async fn dispatch(
         Command::SwitchSessionAgent {
             session_id,
             provider,
-            model,
-            effort,
-            fast,
-            thinking,
-            context_tier,
+            selection,
         } => match state
             .sessions
             .switch_session_agent(SwitchAgentParams {
                 session_id,
                 provider,
-                model,
-                effort,
-                fast,
-                thinking,
-                context_tier,
+                model: selection.model,
+                effort: selection.effort,
+                fast: selection.fast,
+                thinking: selection.thinking,
+                context_tier: selection.context_tier,
             })
             .await
         {
@@ -459,16 +438,6 @@ pub(crate) async fn dispatch(
             notify_hub(state, HubScope::Mcps).await;
             match state.store.list_external_mcps().await {
                 Ok(servers) => ok(Reply::ExternalMcps { servers }),
-                Err(error) => fail(error),
-            }
-        }
-        Command::EventsSince { since_seq, limit } => {
-            let limit = limit.unwrap_or(DEFAULT_CATCHUP_LIMIT).clamp(1, 2000);
-            match state.store.list_events_since(since_seq, limit).await {
-                Ok(events) => match state.store.latest_seq().await {
-                    Ok(latest_seq) => ok(Reply::Events { events, latest_seq }),
-                    Err(error) => fail(error),
-                },
                 Err(error) => fail(error),
             }
         }

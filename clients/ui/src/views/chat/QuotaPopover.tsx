@@ -88,16 +88,13 @@ export function resolveSessionQuota(
 ): SessionQuotaSummary | null {
   const item = quotas.find((q) => q.provider === provider);
   if (!item) return null;
-  const official = item.buckets.filter(
-    (b) => b.source === "official" && b.remaining_percent !== null,
-  );
+  const official = item.buckets.filter((b) => b.remaining_percent !== null);
   const picked = pickProviderPrimaryBucket(provider, model, official);
   if (!picked || picked.remaining_percent === null) return null;
 
   const hasOtherAvailable = quotas.some((q) =>
     q.buckets.some(
       (b) =>
-        b.source === "official" &&
         b.remaining_percent !== null &&
         b.remaining_percent > 0 &&
         !(q.provider === provider && b.label === picked.label),
@@ -169,9 +166,7 @@ export function QuotaPopover(props: {
       ) : (
         <div className={styles.list}>
           {list.map((q) => {
-            const rawOfficial = q.buckets.filter(
-              (b) => b.source === "official" && b.remaining_percent !== null,
-            );
+            const rawOfficial = q.buckets.filter((b) => b.remaining_percent !== null);
             const active = q.provider === props.currentProvider;
             const official =
               active && q.provider === "agy"

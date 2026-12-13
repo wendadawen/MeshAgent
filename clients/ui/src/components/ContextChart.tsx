@@ -21,7 +21,6 @@ const BASELINE_Y = VIEW_H - PAD_B;
 
 const RESET_LABEL: Record<ContextResetKind, string> = {
   compact: "压缩完成",
-  clear: "已清空",
   switch: "线程切换",
 };
 
@@ -32,7 +31,7 @@ function formatCompactTokens(n: number): string {
 }
 
 function isMeasured(point: ContextSample): boolean {
-  return point.measured ?? (point.reset !== "clear" && point.reset !== "switch");
+  return point.measured ?? point.reset !== "switch";
 }
 
 type Point = { x: number; y: number; pt: ContextSample; measured: boolean };
@@ -41,7 +40,7 @@ function pathsFor(coords: Point[]): Point[][] {
   const paths: Point[][] = [];
   let segment: Point[] = [];
   for (const point of coords) {
-    if (point.pt.reset === "switch" || point.pt.reset === "clear") {
+    if (point.pt.reset === "switch") {
       if (segment.length > 0) paths.push(segment);
       segment = [];
     }

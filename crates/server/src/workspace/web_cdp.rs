@@ -249,10 +249,8 @@ pub(super) fn cdp_input_messages(ev: WebCdpInputEvent) -> Vec<(&'static str, Val
     }
 }
 
-/// 生成页面选区或全文提取脚本（经 `Runtime.evaluate` 以 `returnByValue: true` 安全读取纯文本）。
-pub(super) fn extract_text_expression(selection_only: bool) -> &'static str {
-    if selection_only {
-        r#"(() => {
+/// 生成页面当前选区提取脚本（经 `Runtime.evaluate` 以 `returnByValue: true` 安全读取选中文本）。
+pub(super) const EXTRACT_SELECTION_EXPR: &str = r#"(() => {
   const readEl = (el) => {
     if (!el) return '';
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
@@ -276,14 +274,7 @@ pub(super) fn extract_text_expression(selection_only: bool) -> &'static str {
   if (fromEl) return fromEl;
   const sel = window.getSelection ? window.getSelection() : null;
   return sel ? String(sel.toString() || '') : '';
-})()"#
-    } else {
-        r#"(() => {
-  const text = (document.body && document.body.innerText) ? document.body.innerText : '';
-  return text.slice(0, 200000);
-})()"#
-    }
-}
+})()"#;
 
 fn map_cdp_shortcut(key: &str, modifiers: u8) -> (String, u32, Vec<&'static str>) {
     let lower = key.to_ascii_lowercase();

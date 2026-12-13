@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, wait_for_event};
-use mesh_connector::HubConnector;
 use mesh_protocol::{
-    Command, ErrorCode, Event, ExternalMcpServer, HubScope, PermissionMode, ProviderKind, Reply,
+    Command, ErrorCode, Event, ExternalMcpServer, HubScope, ModelSelection, PermissionMode,
+    ProviderKind, Reply,
 };
 
 #[tokio::test]
@@ -212,11 +212,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             "e2e-p4-admin",
             Command::CreateSession {
                 provider: ProviderKind::Mock,
-                model: None,
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
+                selection: ModelSelection::default(),
                 cwd: None,
                 title: Some("全局授权热切会话".into()),
                 permission: Some(PermissionMode::Auto),

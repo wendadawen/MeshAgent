@@ -281,20 +281,12 @@ fn build_rustls_config() -> Result<rustls::ClientConfig, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(provider)
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| format!("初始化 TLS 协议失败: {err}"))?
         .with_root_certificates(roots)
-        .with_no_client_auth()
-        .pipe(Ok)
+        .with_no_client_auth())
 }
-
-trait Pipe: Sized {
-    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
-        f(self)
-    }
-}
-impl<T> Pipe for T {}
 
 async fn fetch_bounded(client: &Client, url: &Url, max_bytes: usize) -> Result<Vec<u8>, String> {
     let resp = client

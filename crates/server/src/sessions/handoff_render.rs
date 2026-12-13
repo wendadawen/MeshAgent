@@ -32,21 +32,13 @@ enum ToolBudget {
     },
 }
 
-fn since_clear(events: &[EventEnvelope]) -> &[EventEnvelope] {
-    let start = events
-        .iter()
-        .rposition(|e| matches!(e.event, Event::SessionCleared))
-        .map_or(0, |idx| idx + 1);
-    &events[start..]
-}
-
 pub(super) fn render_full_transcript(events: &[EventEnvelope]) -> String {
-    render_turns(&split_turns(since_clear(events)), ToolBudget::Full)
+    render_turns(&split_turns(events), ToolBudget::Full)
 }
 
 /// 首先缩减工具日志，优先保留用户要求与对话正文。
 pub(super) fn render_budgeted_transcript(events: &[EventEnvelope]) -> RenderedHandoff {
-    let turns = split_turns(since_clear(events));
+    let turns = split_turns(events);
     if turns.is_empty() {
         return RenderedHandoff {
             inline: String::new(),
@@ -295,7 +287,7 @@ fn render_single_turn(events: &[EventEnvelope], from_end: usize, budget: ToolBud
             }
             Event::QuestionRequested { request } => {
                 flush_assistant(&mut assistant_buf, &mut out);
-                let _ = writeln!(out, "- 助手提问：{}", request.prompt);
+                let _ = writeln!(out, "- 助手提问：{}", request.summary());
             }
             Event::QuestionResolved { answer, .. } => {
                 flush_assistant(&mut assistant_buf, &mut out);

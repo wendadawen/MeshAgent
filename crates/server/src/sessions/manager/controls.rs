@@ -358,10 +358,9 @@ async fn interrupt_live_locked(
     let Some(driver) = driver else {
         // 处于冷启动预热阶段尚未发往驱动：直接本地收口为已打断，后台预热完成后核对 turn_id 自动放弃。
         if let Some(finished) = live.inner.lock().await.finish_turn_state(false, true) {
-            let _ = engine::persist(engine, &finished.session).await;
-            let _ = engine::publish_session(engine, &finished.session).await;
+            let _ = engine::persist_finished(engine, &finished).await;
             let _ = crate::sessions::collab::publish_turn_finished(
-                engine, &finished, false, true, None, None, None, None,
+                engine, &finished, false, true, None, None, None,
             )
             .await;
         }
@@ -439,10 +438,9 @@ async fn promote_busy_locked(
     };
     engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
     if let Some(finished) = live.inner.lock().await.finish_turn_state(false, true) {
-        let _ = engine::persist(engine, &finished.session).await;
-        let _ = engine::publish_session(engine, &finished.session).await;
+        let _ = engine::persist_finished(engine, &finished).await;
         let _ = crate::sessions::collab::publish_turn_finished(
-            engine, &finished, false, true, None, None, None, None,
+            engine, &finished, false, true, None, None, None,
         )
         .await;
     }

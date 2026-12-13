@@ -85,33 +85,14 @@ impl Drop for NdjsonChannel {
 }
 
 impl NdjsonChannel {
-    /// 短命探测不接收用户输入，与会话启动路径分开。
-    pub(crate) fn probe(
+    /// 拉起常驻或探测用 NDJSON 子进程（独立进程组，drop 时自动回收）。
+    pub(crate) fn spawn(
         bin: &Path,
         args: &[String],
         cwd: &Path,
         extra_env: &[(String, String)],
     ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
-        Self::spawn(tokio::process::Command::new(bin), args, cwd, extra_env)
-    }
-
-    /// 执行带有会话归属的命令，不能隐式回退到没有隔离的启动方式。
-    pub(crate) fn session(
-        program: std::io::Result<tokio::process::Command>,
-        args: &[String],
-        cwd: &Path,
-        extra_env: &[(String, String)],
-    ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
-        let cmd = program.map_err(|e| ProviderError::Process(format!("建立会话隔离失败: {e}")))?;
-        Self::spawn(cmd, args, cwd, extra_env)
-    }
-
-    fn spawn(
-        cmd: tokio::process::Command,
-        args: &[String],
-        cwd: &Path,
-        extra_env: &[(String, String)],
-    ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
+        let cmd = mesh_execution::agent_command(bin, cwd);
         let mut child = spawn_piped(cmd, args, cwd, extra_env)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use mesh_protocol::{QuotaBucket, QuotaSource};
+use mesh_protocol::QuotaBucket;
 use serde_json::{Value, json};
 
 use crate::codex::find_codex_bin;
@@ -36,7 +36,7 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
 
     let cwd = std::env::temp_dir();
     let args = vec!["app-server".to_string(), "--stdio".to_string()];
-    let Ok((ch, rx)) = NdjsonChannel::probe(&bin, &args, &cwd, &[]) else {
+    let Ok((ch, rx)) = NdjsonChannel::spawn(&bin, &args, &cwd, &[]) else {
         return ProviderQuotaSnapshot {
             logged_in: true,
             plan_label: None,
@@ -127,7 +127,6 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
             .map(normalize_epoch_ms);
         buckets.push(QuotaBucket {
             label,
-            source: QuotaSource::Official,
             remaining_percent,
             resets_at,
             detail: None,

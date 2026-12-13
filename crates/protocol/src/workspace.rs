@@ -21,7 +21,6 @@ pub struct FileContent {
     pub content: String,
     pub truncated: bool,
     pub binary: bool,
-    pub total_lines: u32,
     #[ts(type = "number")]
     pub size: u64,
     /// 图片等可渲染二进制文件的 MIME 类型（如 `image/png`、`image/svg+xml`）。
@@ -60,7 +59,6 @@ pub struct FileSearchMatch {
 pub struct GitBranchInfo {
     pub name: String,
     pub current: bool,
-    pub head_sha: String,
     #[serde(default)]
     pub remote: bool,
     #[serde(default)]
@@ -131,9 +129,6 @@ pub struct SessionProcessEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WebBrowserInfo {
     pub port: u16,
-    pub cdp_url: String,
-    pub browser_name: String,
-    pub managed: bool,
     pub targets: Vec<CdpTargetInfo>,
 }
 
@@ -235,5 +230,4 @@ pub struct BgTaskInfo {
     pub finished_at: Option<i64>,
     #[ts(type = "number | null")]
     pub fire_at: Option<i64>,
-    pub log_preview: String,
 }

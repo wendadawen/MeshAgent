@@ -263,13 +263,6 @@ impl SessionManager {
                 align_page_to_boundary(&mut raw);
             }
         }
-        // `/clear` 是当前视图起点：本页已触达清屏事件时保留完整原始事件，但不再继续向前翻页。
-        if raw
-            .iter()
-            .any(|env| matches!(env.event, Event::SessionCleared))
-        {
-            has_more = false;
-        }
         let stats = telemetry_events.map(|events| {
             let page_last_seq = raw.last().map_or(0, |e| e.seq);
             telemetry::build_session_stats(&events, page_last_seq)
@@ -565,7 +558,7 @@ pub(super) fn align_page_to_boundary(events: &mut Vec<EventEnvelope>) {
 fn is_page_boundary(event: &Event) -> bool {
     matches!(
         event,
-        Event::UserMessage { .. } | Event::SessionCleared | Event::AgentSwitched { .. }
+        Event::UserMessage { .. } | Event::AgentSwitched { .. }
     )
 }
 

@@ -1,7 +1,7 @@
 //! 真实子进程回收边界回归：验证取消与终止时另起进程组及脱离后代均可被回收，且不误伤同会话托管任务与其他会话。
 #![cfg(unix)]
 use crate::common::TempDir;
-use mesh_execution::{Children, SessionScope, terminate};
+use mesh_execution::{Children, background_command, terminate};
 use mesh_server::workspace::BackgroundTaskManager;
 use std::fs;
 use std::path::Path;
@@ -56,10 +56,8 @@ fn probe_script(port: u16, tag: char) -> String {
 #[tokio::test]
 async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_peers() -> Result {
     let data = TempDir::create()?;
-    let scope_a = SessionScope::new(data.path(), "a")?;
-    let scope_b = SessionScope::new(data.path(), "b")?;
-    let cwd_a = scope_a.session_dir().join("workspace");
-    let cwd_b = scope_b.session_dir().join("workspace");
+    let cwd_a = data.path().join("sessions/a/workspace");
+    let cwd_b = data.path().join("sessions/b/workspace");
     fs::create_dir_all(&cwd_a)?;
     fs::create_dir_all(&cwd_b)?;
 
@@ -100,8 +98,7 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
         grandchild = probe('G'),
     );
 
-    let mut cli = scope_a
-        .background(Path::new("/usr/bin/env"), &cwd_a)?
+    let mut cli = background_command(Path::new("/usr/bin/env"), &cwd_a)
         .args(["node", "-e", &cli_script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -115,8 +112,7 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
 
     let before = Children::capture(cli.id()).await.ok_or("基线快照失败")?;
 
-    let mut peer_cli = scope_b
-        .background(Path::new("/usr/bin/env"), &cwd_b)?
+    let mut peer_cli = background_command(Path::new("/usr/bin/env"), &cwd_b)
         .args(["node", "-e", &probe('P')])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -196,8 +192,7 @@ async fn reap_cleans_detached_and_late_descendants_without_touching_baseline_or_
 #[tokio::test]
 async fn terminate_reaps_detached_child_spawned_during_sigterm_window() -> Result {
     let data = TempDir::create()?;
-    let scope = SessionScope::new(data.path(), "term")?;
-    let cwd = scope.session_dir().join("workspace");
+    let cwd = data.path().join("sessions/term/workspace");
     fs::create_dir_all(&cwd)?;
 
     let server = TcpListener::bind("127.0.0.1:0").await?;
@@ -213,8 +208,7 @@ async fn terminate_reaps_detached_child_spawned_during_sigterm_window() -> Resul
          setInterval(()=>{{}},60000);"
     );
 
-    let mut child = scope
-        .background(Path::new("/usr/bin/env"), &cwd)?
+    let mut child = background_command(Path::new("/usr/bin/env"), &cwd)
         .args(["node", "-e", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -231,15 +225,13 @@ async fn terminate_reaps_detached_child_spawned_during_sigterm_window() -> Resul
 #[tokio::test]
 async fn probe_handles_coalesced_bytes_and_exits_on_eof() -> Result {
     let data = TempDir::create()?;
-    let scope = SessionScope::new(data.path(), "probe")?;
-    let cwd = scope.session_dir().join("workspace");
+    let cwd = data.path().join("sessions/probe/workspace");
     fs::create_dir_all(&cwd)?;
 
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let port = server.local_addr()?.port();
 
-    let mut coalesced = scope
-        .background(Path::new("/usr/bin/env"), &cwd)?
+    let mut coalesced = background_command(Path::new("/usr/bin/env"), &cwd)
         .args(["node", "-e", &probe_script(port, 'K')])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -257,8 +249,7 @@ async fn probe_handles_coalesced_bytes_and_exits_on_eof() -> Result {
             .success()
     );
 
-    let mut on_eof = scope
-        .background(Path::new("/usr/bin/env"), &cwd)?
+    let mut on_eof = background_command(Path::new("/usr/bin/env"), &cwd)
         .args(["node", "-e", &probe_script(port, 'E')])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

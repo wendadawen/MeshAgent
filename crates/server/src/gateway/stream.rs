@@ -513,7 +513,12 @@ mod tests {
             .map_err(|e| e.to_string())?;
         state
             .store
-            .append_event(None, Event::SessionCleared)
+            .append_event(
+                None,
+                Event::HubInvalidated {
+                    scope: mesh_protocol::HubScope::Links,
+                },
+            )
             .await
             .map_err(|e| e.to_string())?;
 

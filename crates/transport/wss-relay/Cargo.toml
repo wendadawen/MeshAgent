@@ -1,4 +1,4 @@
-# 国内自建 WSS 盲转中继服务（零内部 crate 依赖，单二进制部署）
+# 国内自建 WSS 盲转中继服务（仅复用同组 mesh-transport 安全原语，独立单二进制部署）
 
 [package]
 name = "mesh-wss-relay"
@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 futures-util.workspace = true       # WebSocket 双向流转发
+mesh-transport = { path = ".." }    # 复用限额流、WebSocket 安全配置、分片发送与 IP/URL 原语
 serde.workspace = true              # 控制信令序列化
 serde_json.workspace = true         # 控制信令 JSON 编解码
 subtle.workspace = true             # 常量时间口令校验

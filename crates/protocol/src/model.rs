@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub use crate::model_prefs::{ModelPref, ModelPrefs};
+pub use crate::model_prefs::{ModelPref, ModelPrefs, ModelSelection};
 pub use crate::usage::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 
 fn default_true() -> bool {
@@ -110,9 +110,6 @@ pub enum AutoCompactSpec {
         supports_off: bool,
         /// 是否支持百分比格式（如 `"85%"`）。
         supports_percent: bool,
-        /// 允许的最小 token 上限。
-        #[ts(type = "number")]
-        min_tokens: u64,
         /// 推荐快捷预设值列表（不含空串“默认”）。
         presets: Vec<String>,
     },
@@ -163,14 +160,10 @@ pub struct Session {
     /// 当前上下文窗口档位（若模型支持，如 `"200k"` / `"1m"` / `"256k"`）。
     #[serde(default)]
     pub context_tier: Option<String>,
-    // 此会话在各 Agent 中最近使用的模型配置和线程位置。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub agent_profiles: Option<Vec<crate::AgentProfile>>,
-    // 待注入的历史起点。0 表示自会话建立或最近一次清屏起。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number", optional)]
-    pub handoff_after_seq: Option<u64>,
+    /// 此会话在各 Agent 中最近使用的模型配置（仅含展示/切回所需的模型参数，不含后端检查点）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(as = "Option<BTreeMap<ProviderKind, ModelPref>>", optional)]
+    pub agent_models: BTreeMap<ProviderKind, ModelPref>,
     /// 项目工作目录；为空表示无项目（侧栏归入「无项目」，后台使用独立沙箱目录）。
     #[serde(default)]
     pub cwd: Option<String>,
@@ -297,10 +290,7 @@ pub struct QuestionItem {
 pub struct QuestionRequest {
     pub id: String,
     pub session_id: String,
-    pub prompt: String,
-    pub options: Vec<QuestionOption>,
-    /// 完整子问题列表（支持多题与多选；单题旧事件为空时前端回退使用 `prompt`/`options`）。
-    #[serde(default)]
+    /// 完整子问题列表（统一表示单题与多题提问）。
     pub items: Vec<QuestionItem>,
     /// 是否为回合结束后仍等待用户回复的异步提问（如 Codex `request_user_input_async`、Agy `ask_question`）；
     /// 为 `true` 时正常结束本轮后保留卡片不取消，回答时自动作为下一条纯文本消息发出。
@@ -313,12 +303,23 @@ pub struct QuestionRequest {
     pub created_at: i64,
 }
 
+impl QuestionRequest {
+    /// 汇总子问题文案（供交接记录、通知与父会话代答展示）。
+    pub fn summary(&self) -> String {
+        self.items
+            .iter()
+            .map(|item| item.prompt.trim())
+            .filter(|prompt| !prompt.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 /// 会话上下文曲线上的回落/重置类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextResetKind {
     Compact,
-    Clear,
     Switch,
 }
 
@@ -342,7 +343,7 @@ pub struct ContextSample {
     pub measured: Option<bool>,
 }
 
-/// 会话全量统计与上下文变化曲线（自建会话或最近一次 `/clear` 起的权威聚合，确保多端一致）。
+/// 会话全量统计与上下文变化曲线（自建会话起的权威聚合，确保多端一致）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SessionStats {
     /// 已纳入本次统计的最新事件序号（前端增量叠加实时事件时的精确去重基线）。
@@ -373,8 +374,6 @@ pub struct DirEntryInfo {
 pub struct LinkInfo {
     pub id: String,
     pub name: String,
-    #[ts(type = "number")]
-    pub paired_at: i64,
     #[ts(type = "number")]
     pub last_seen_at: i64,
 }
@@ -419,19 +418,10 @@ pub struct HubSettings {
     pub model_prefs: ModelPrefs,
 }
 
-/// 区分来源，避免把非官方数据当作厂商额度。Hub 只下发官方项。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum QuotaSource {
-    Official,
-    LocalStats,
-}
-
-/// 厂商额度：百分比、重置时间及余额说明均由厂商提供。
+/// 厂商官方额度桶：百分比、重置时间及余额说明均由厂商提供。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct QuotaBucket {
     pub label: String,
-    pub source: QuotaSource,
     pub remaining_percent: Option<u8>,
     #[ts(type = "number | null")]
     pub resets_at: Option<i64>,

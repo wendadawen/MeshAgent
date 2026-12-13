@@ -21,7 +21,6 @@ export { onWorkspaceEvent } from "./workspaceEvents";
 
 export interface GitGraphResult {
   branch: string | null;
-  dirty_count: number;
   dirty_files: GitStatusFile[];
   branches: GitBranchInfo[];
   commits: GitCommitInfo[];
@@ -72,7 +71,6 @@ export async function loadGitGraph(
   if (reply.type !== "workspace_git_graph") throw unexpected(reply);
   return {
     branch: reply.current_branch,
-    dirty_count: reply.dirty_count,
     dirty_files: reply.dirty_files ?? [],
     branches: reply.branches,
     commits: reply.commits,
@@ -209,11 +207,10 @@ export async function navigateCdp(tabId: string, action: WebCdpNavAction): Promi
   if (reply.type !== "ok") throw unexpected(reply);
 }
 
-export async function extractCdpText(tabId: string, selectionOnly: boolean): Promise<string> {
+export async function extractCdpSelection(tabId: string): Promise<string> {
   const reply = await invoke({
-    type: "web_cdp_extract_text",
+    type: "web_cdp_extract_selection",
     tab_id: tabId,
-    selection_only: selectionOnly,
   });
   if (reply.type !== "web_cdp_text") throw unexpected(reply);
   return reply.text;

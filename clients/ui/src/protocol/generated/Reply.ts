@@ -20,7 +20,6 @@ import type { ProviderInfo } from "./ProviderInfo";
 import type { ProviderQuota } from "./ProviderQuota";
 import type { QuestionRequest } from "./QuestionRequest";
 import type { QueuedMessage } from "./QueuedMessage";
-import type { ServerInfo } from "./ServerInfo";
 import type { Session } from "./Session";
 import type { SessionProcessEntry } from "./SessionProcessEntry";
 import type { SessionProcessInfo } from "./SessionProcessInfo";
@@ -30,7 +29,7 @@ import type { WebBrowserInfo } from "./WebBrowserInfo";
 /**
  * 对应指令的强类型返回载荷。
  */
-export type Reply = { "type": "ok" } | { "type": "pong", server_time: number, } | { "type": "server_info" } & ServerInfo | { "type": "hub_settings" } & HubSettings | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", link: LinkInfo, token: string, } | { "type": "links", links: Array<LinkInfo>, } | { "type": "link" } & LinkInfo | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "quotas", quotas: Array<ProviderQuota>, } | { "type": "dirs", current: string, parent: string | null, entries: Array<DirEntryInfo>, 
+export type Reply = { "type": "ok" } | { "type": "hub_settings" } & HubSettings | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", token: string, } | { "type": "links", links: Array<LinkInfo>, } | { "type": "link" } & LinkInfo | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "quotas", quotas: Array<ProviderQuota>, } | { "type": "dirs", current: string, parent: string | null, entries: Array<DirEntryInfo>, 
 /**
  * 当前目录可浏览但不能用于新建会话时，给出原因。
  */
@@ -46,4 +45,4 @@ stats?: SessionStats,
 /**
  * 顶层会话的协作子会话及轮次状态快照（仅顶层最新页下发，向前翻页或子会话省略/为空）。
  */
-collab?: Array<CollabChild>, } | { "type": "collab_turn_events", events: Array<EventEnvelope>, has_more: boolean, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "events", events: Array<EventEnvelope>, latest_seq: number, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, } | { "type": "workspace_files", entries: Array<FileEntry>, } | { "type": "workspace_file" } & FileContent | { "type": "file_chunk" } & FileChunk | { "type": "workspace_search", matches: Array<FileSearchMatch>, } | { "type": "workspace_git_graph", current_branch: string | null, dirty_count: number, dirty_files: Array<GitStatusFile>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, };
+collab?: Array<CollabChild>, } | { "type": "collab_turn_events", events: Array<EventEnvelope>, has_more: boolean, } | { "type": "message_accepted", queued: boolean, queue_id: string | null, } | { "type": "processes", processes: Array<SessionProcessInfo>, } | { "type": "external_mcps", servers: Array<ExternalMcpServer>, } | { "type": "workspace_files", entries: Array<FileEntry>, } | { "type": "workspace_file" } & FileContent | { "type": "file_chunk" } & FileChunk | { "type": "workspace_search", matches: Array<FileSearchMatch>, } | { "type": "workspace_git_graph", current_branch: string | null, dirty_files: Array<GitStatusFile>, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "web_browser" } & WebBrowserInfo | { "type": "web_cdp_targets", targets: Array<CdpTargetInfo>, } | { "type": "web_cdp_target" } & CdpTargetInfo | { "type": "web_cdp_text", text: string, };

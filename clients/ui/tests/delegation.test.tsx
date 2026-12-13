@@ -123,11 +123,12 @@ function makeBridge(
         state: "connected",
         via: "lan",
         latestSeq: 1,
+        latencyMs: 1,
+        link: { id: "l1", name: "Mac", last_seen_at: 1 },
         server: {
-          hub_id: hubId,
+          node_id: hubId,
           name: hubs[hubId]!.settings.name,
           version: "0.5.31",
-          protocol_version: 4,
           platform: "macos",
           data_dir: "/tmp/mesh",
           log_path: "/tmp/mesh/server.log",
@@ -164,14 +165,6 @@ function makeBridge(
           return { type: "providers", providers: h.providers };
         case "list_sessions":
           return { type: "sessions", sessions: [] };
-        case "current_link":
-          return {
-            type: "link",
-            id: "l1",
-            name: "Mac",
-            paired_at: 1,
-            last_seen_at: 1,
-          };
         case "list_links":
           return { type: "links", links: [] };
         case "list_external_mcps":

@@ -3,7 +3,14 @@
 // `state/` 与 `views/` 只允许依赖本接口，严禁直接导入 Tauri API 或原生 WebSocket；
 // 桌面端、移动端与未来网页端通过替换本接口的实现做到 100% 界面代码共用。
 
-import type { Command, ErrorPayload, EventEnvelope, Reply, ServerInfo } from "../protocol";
+import type {
+  Command,
+  ErrorPayload,
+  EventEnvelope,
+  LinkInfo,
+  Reply,
+  ServerInfo,
+} from "../protocol";
 
 /** 本机可用的外部工作区编辑器，由原生壳固定映射到对应应用。 */
 export type WorkspaceEditor = "vscode" | "cursor";
@@ -35,6 +42,7 @@ export type HubConnectionState =
   | {
       state: "connected";
       server: ServerInfo;
+      link?: LinkInfo | null;
       latestSeq: number;
       latencyMs: number | null;
       via: ConnectionVia;

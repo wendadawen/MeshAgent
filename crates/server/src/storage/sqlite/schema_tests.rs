@@ -193,10 +193,10 @@ async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Res
             info: LinkInfo {
                 id: "link-v4".into(),
                 name: "Mac".into(),
-                paired_at: 10,
                 last_seen_at: 20,
             },
             token_hash: "hash-v4".into(),
+            paired_at: 10,
         })
         .await?;
     store

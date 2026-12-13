@@ -3,12 +3,35 @@
 use std::path::Path;
 
 use crate::common::*;
-use mesh_connector::{HubConnector, HubEvent, HubPool};
-use mesh_protocol::{Command, Reply};
+use mesh_connector::{HubEvent, HubPool};
+use mesh_protocol::{Command, Reply, ServerFrame};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
+async fn catchup_since(running: &Running, since_seq: u64) -> Result<EventPage, String> {
+    let frames = pairing::raw_hello_since_seq(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        since_seq,
+    )
+    .await?;
+    let latest_seq = match frames.first() {
+        Some(ServerFrame::Welcome { latest_seq, .. }) => *latest_seq,
+        other => return Err(format!("补齐握手未返回 Welcome: {other:?}")),
+    };
+    let events = frames
+        .into_iter()
+        .filter_map(|frame| match frame {
+            ServerFrame::Event { envelope } => Some(envelope),
+            _ => None,
+        })
+        .collect();
+    Ok(EventPage { events, latest_seq })
+}
+
 async fn finish_turn1(
+    running: &Running,
     pool: &HubPool,
     events: &mut broadcast::Receiver<HubEvent>,
     cwd: &Path,
@@ -19,33 +42,12 @@ async fn finish_turn1(
         return Err("第 1 轮不应排队".into());
     }
     collect_own_turn(events, &session_id, "你好 MeshAgent", EVENT_TIMEOUT).await?;
-    let session = session_from(
-        rpc(
-            pool,
-            "e2e-admin",
-            Command::GetSession {
-                session_id: session_id.clone(),
-                before_seq: None,
-                limit: None,
-            },
-        )
-        .await?,
-    )?;
+    let (session, _) = session_events(pool, "e2e-admin", &session_id).await?;
     let external_id = match session.external_id {
         Some(id) if !id.is_empty() => id,
         _ => return Err("第 1 轮后缺少 external_id".into()),
     };
-    let history = expect_events(
-        rpc(
-            pool,
-            "e2e-admin",
-            Command::EventsSince {
-                since_seq: 0,
-                limit: None,
-            },
-        )
-        .await?,
-    )?;
+    let history = catchup_since(running, 0).await?;
     ensure_strict_seq(&history.events, 0)?;
     if history.events.last().map(|env| env.seq) != Some(history.latest_seq) {
         return Err("第 1 轮事件页未覆盖最新序号".into());
@@ -69,32 +71,11 @@ async fn verify_turn2(
         "e2e-resume",
     )
     .await?;
-    let session = session_from(
-        rpc(
-            &pool,
-            "e2e-resume",
-            Command::GetSession {
-                session_id: session_id.to_owned(),
-                before_seq: None,
-                limit: None,
-            },
-        )
-        .await?,
-    )?;
+    let (session, _) = session_events(&pool, "e2e-resume", session_id).await?;
     if session.id != session_id || session.external_id.as_deref() != Some(external_id) {
         return Err(format!("重启后会话未保留: {session:?}"));
     }
-    let restored = expect_events(
-        rpc(
-            &pool,
-            "e2e-resume",
-            Command::EventsSince {
-                since_seq: 0,
-                limit: None,
-            },
-        )
-        .await?,
-    )?;
+    let restored = catchup_since(running, 0).await?;
     if restored.latest_seq != seq_after_turn1
         || !joined_text(&restored.events).contains("[model=mock-fast]")
     {
@@ -112,18 +93,7 @@ async fn verify_turn2(
         return Err(format!("第 2 轮输出缺少 {marker}: {}", joined_text(&live)));
     }
     ensure_finished_ok(&live, session_id)?;
-    let session = session_from(
-        rpc(
-            &pool,
-            "e2e-resume",
-            Command::GetSession {
-                session_id: session_id.to_owned(),
-                before_seq: None,
-                limit: None,
-            },
-        )
-        .await?,
-    )?;
+    let (session, _) = session_events(&pool, "e2e-resume", session_id).await?;
     if session.external_id.as_deref() != Some(external_id) {
         return Err("第 2 轮后 external_id 发生变化".into());
     }
@@ -131,24 +101,8 @@ async fn verify_turn2(
         .await
         .map_err(|err| format!("断开续聊连接失败: {err}"))?;
 
-    let (catchup, _events) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(running.token()),
-        "e2e-catchup",
-    )
-    .await?;
-    let incremental = expect_events(
-        rpc(
-            &catchup,
-            "e2e-catchup",
-            Command::EventsSince {
-                since_seq: seq_after_turn1,
-                limit: None,
-            },
-        )
-        .await?,
-    )?;
+    // 通过真实 Hello { since_seq } 握手验证增量补齐完整覆盖第 2 轮事件。
+    let incremental = catchup_since(running, seq_after_turn1).await?;
     ensure_strict_seq(&incremental.events, seq_after_turn1)?;
     if incremental.events.last().map(|env| env.seq) != Some(incremental.latest_seq) {
         return Err("增量事件页未覆盖最新序号".into());
@@ -157,10 +111,6 @@ async fn verify_turn2(
         return Err(format!("补齐事件缺少 {marker}"));
     }
     ensure_live_covered(&live, &incremental.events, seq_after_turn1)?;
-    catchup
-        .disconnect("e2e-catchup")
-        .await
-        .map_err(|err| format!("断开补齐连接失败: {err}"))?;
     Ok(())
 }
 
@@ -198,7 +148,7 @@ async fn restart_resume_and_reconnect_catchup() -> Result<(), String> {
             "e2e-admin",
         )
         .await?;
-        let result = finish_turn1(&pool, &mut events, work.path()).await;
+        let result = finish_turn1(&running, &pool, &mut events, work.path()).await;
         let disconnected = pool
             .disconnect("e2e-admin")
             .await
@@ -305,14 +255,6 @@ fn rewind_timer_fire_at(
     let updated = serde_json::to_vec(&doc).map_err(|e| format!("序列化快照失败: {e}"))?;
     std::fs::write(&path, updated).map_err(|e| format!("回写快照失败: {e}"))?;
     Ok(())
-}
-
-async fn events_all(pool: &HubPool, hub_id: &str) -> Result<EventPage, String> {
-    let cmd = Command::EventsSince {
-        since_seq: 0,
-        limit: None,
-    };
-    expect_events(rpc(pool, hub_id, cmd).await?)
 }
 
 async fn bg_list(
@@ -461,7 +403,19 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     let interrupted = find(&running_cmd.id)?;
     assert_eq!(interrupted.status, BgTaskStatus::Stopped);
     assert_eq!(interrupted.pid, None);
-    assert!(interrupted.log_preview.contains("Hub 重启中断"));
+    match rpc(
+        &pool,
+        "e2e-bg-r1",
+        Command::BgTaskLog {
+            session_id: s_active.clone(),
+            task_id: running_cmd.id.clone(),
+        },
+    )
+    .await?
+    {
+        Reply::BgTaskLog { log, .. } => assert!(log.contains("Hub 重启中断")),
+        other => return Err(format!("期望 BgTaskLog，实际 {other:?}")),
+    }
     assert_eq!(find(&cancelled_tmr.id)?.status, BgTaskStatus::Stopped);
     assert_eq!(find(&future_tmr.id)?.status, BgTaskStatus::Running);
     assert_eq!(find(&overdue_tmr.id)?.status, BgTaskStatus::Completed);
@@ -498,38 +452,38 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
     }
 
     // 先查历史，若补发回合尚未结束则通过事件通道等待 TurnFinished（禁用固定 sleep）。
-    let mut page = events_all(&pool, "e2e-bg-r1").await?;
-    let has_done = |p: &EventPage| {
-        p.events.iter().any(|e| {
-            e.session_id.as_deref() == Some(&s_active)
-                && matches!(e.event, Event::TurnFinished { ok: true, .. })
-        })
+    let mut active_events = session_events(&pool, "e2e-bg-r1", &s_active).await?.1;
+    let has_done = |evs: &[mesh_protocol::EventEnvelope]| {
+        evs.iter()
+            .any(|e| matches!(e.event, Event::TurnFinished { ok: true, .. }))
     };
-    if !has_done(&page) {
+    if !has_done(&active_events) {
         let _ = wait_for_event(&mut events, EVENT_TIMEOUT, |e| {
             e.session_id.as_deref() == Some(&s_active)
                 && matches!(e.event, Event::TurnFinished { ok: true, .. })
         })
         .await?;
-        page = events_all(&pool, "e2e-bg-r1").await?;
+        active_events = session_events(&pool, "e2e-bg-r1", &s_active).await?.1;
     }
-    let count_overdue = |p: &EventPage| {
-        p.events
-            .iter()
+    let count_overdue = |evs: &[mesh_protocol::EventEnvelope]| {
+        evs.iter()
             .filter(|e| {
-                e.session_id.as_deref() == Some(&s_active)
-                    && matches!(&e.event, Event::UserMessage { text, .. } if text.contains("已逾期") && text.contains("补发巡检提醒"))
+                matches!(&e.event, Event::UserMessage { text, .. } if text.contains("已逾期") && text.contains("补发巡检提醒"))
             })
             .count()
     };
-    assert_eq!(count_overdue(&page), 1, "逾期定时器必须且只能补发一次");
+    assert_eq!(
+        count_overdue(&active_events),
+        1,
+        "逾期定时器必须且只能补发一次"
+    );
+    let archived_events = session_events(&pool, "e2e-bg-r1", &s_archived).await?.1;
     assert!(
-        page.events.iter().all(|e| {
-            e.session_id.as_deref() != Some(&s_archived)
-                || !matches!(
-                    e.event,
-                    Event::UserMessage { .. } | Event::TurnStarted { .. }
-                )
+        archived_events.iter().all(|e| {
+            !matches!(
+                e.event,
+                Event::UserMessage { .. } | Event::TurnStarted { .. }
+            )
         }),
         "已归档会话绝不能被逾期定时器唤醒"
     );
@@ -562,9 +516,9 @@ async fn hub_restart_restores_bg_tasks_reconciles_commands_and_wakes_overdue_onc
             .map(|t| t.status),
         Some(BgTaskStatus::Stopped)
     );
-    let page2 = events_all(&pool2, "e2e-bg-r2").await?;
+    let active_events2 = session_events(&pool2, "e2e-bg-r2", &s_active).await?.1;
     assert_eq!(
-        count_overdue(&page2),
+        count_overdue(&active_events2),
         1,
         "二次重启后逾期定时器绝不能重复补发"
     );

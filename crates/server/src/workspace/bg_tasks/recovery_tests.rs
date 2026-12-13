@@ -210,7 +210,6 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
         .ok_or("缺少中断命令")?;
     assert_eq!(stale.status, BgTaskStatus::Stopped);
     assert_eq!(stale.pid, None);
-    assert!(stale.log_preview.contains("Hub 重启中断"));
     let (stale_log, _) = h2
         .mgr
         .read_log("s1", "bg-stale1", 4096)
@@ -322,8 +321,13 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
     );
     let after_due = hf.mgr.list("s1").await;
     assert_eq!(after_due[0].status, BgTaskStatus::Failed);
-    assert!(after_due[0].log_preview.contains("状态落盘失败"));
-    assert!(after_due[0].log_preview.contains("未发送唤醒通知"));
+    let (due_log, _) = hf
+        .mgr
+        .read_log("s1", &t.id, 4096)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(due_log.contains("状态落盘失败"));
+    assert!(due_log.contains("未发送唤醒通知"));
     assert!(
         hf.mgr.ensure_capacity("s1").await.is_ok(),
         "运行槽位应已释放"

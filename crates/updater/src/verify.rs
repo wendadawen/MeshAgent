@@ -10,8 +10,6 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct AndroidManifest {
     pub version: String,
-    #[serde(default)]
-    pub tag: String,
     pub url: String,
     pub sha256: String,
     #[serde(default)]

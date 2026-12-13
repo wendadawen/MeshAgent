@@ -38,7 +38,6 @@ pub struct DirListing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitGraphData {
     pub current_branch: Option<String>,
-    pub dirty_count: u32,
     pub dirty_files: Vec<GitStatusFile>,
     pub branches: Vec<GitBranchInfo>,
     pub commits: Vec<GitCommitInfo>,

@@ -119,25 +119,27 @@ export function clearLinkIdentity(seq = nextSyncSeq()) {
   useMesh.setState({ currentLink: null, links: [], externalMcps: [] });
 }
 
-async function syncCurrentLink(deps: HubSyncDeps, epoch: number) {
+async function syncLinksAndMcps(deps: HubSyncDeps, epoch: number) {
   const seq = nextSyncSeq();
-  let reply: Reply;
+  let linksReply: Reply;
+  let mcpsReply: Reply;
   try {
-    reply = await deps.invoke({ type: "current_link" });
+    [linksReply, mcpsReply] = await Promise.all([
+      deps.invoke({ type: "list_links" }),
+      deps.invoke({ type: "list_external_mcps" }),
+    ]);
   } catch (err) {
     if (deps.isHubEpoch(epoch) && toError(err).code === "unauthorized") clearLinkIdentity(seq);
     throw err;
   }
-  if (!deps.isHubEpoch(epoch) || reply.type !== "link" || !claimSyncSeq("links", seq)) return;
-  const { type: _, ...currentLink } = reply;
-  useMesh.setState({ currentLink });
-  const [linksReply, mcpsReply] = await Promise.all([
-    deps.invoke({ type: "list_links" }),
-    deps.invoke({ type: "list_external_mcps" }),
-  ]);
-  if (!deps.isHubEpoch(epoch) || seq < appliedSync.links) return;
+  if (!deps.isHubEpoch(epoch) || !claimSyncSeq("links", seq)) return;
+  const cur = useMesh.getState().currentLink;
+  const nextCurrent =
+    linksReply.type === "links" && cur
+      ? (linksReply.links.find((item) => item.id === cur.id) ?? cur)
+      : cur;
   useMesh.setState({
-    ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
+    ...(linksReply.type === "links" ? { links: linksReply.links, currentLink: nextCurrent } : {}),
     ...(mcpsReply.type === "external_mcps" && claimSyncSeq("mcps", seq)
       ? { externalMcps: mcpsReply.servers }
       : {}),
@@ -147,7 +149,7 @@ async function syncCurrentLink(deps: HubSyncDeps, epoch: number) {
 /** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号与单调序号防串台乱序。 */
 export async function syncHubScopes(deps: HubSyncDeps, scopes: Set<HubScope>, epoch: number) {
   const tasks: Promise<unknown>[] = [];
-  if (scopes.has("links")) tasks.push(syncCurrentLink(deps, epoch));
+  if (scopes.has("links")) tasks.push(syncLinksAndMcps(deps, epoch));
   if (scopes.has("settings")) {
     const seq = nextSyncSeq();
     tasks.push(
@@ -222,7 +224,7 @@ export async function refreshHubWith(deps: HubSyncDeps) {
         applyHubSettingsReply(useMesh.getState().hubId, reply, deps.updateHubNetwork, setSeq);
       }
     }),
-    syncCurrentLink(deps, epoch),
+    syncLinksAndMcps(deps, epoch),
   ]);
   if (!deps.isHubEpoch(epoch)) return;
   const failed = results.find((r) => r.status === "rejected");

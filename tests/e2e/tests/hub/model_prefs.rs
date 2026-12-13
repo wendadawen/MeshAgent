@@ -5,9 +5,10 @@
 use std::collections::BTreeMap;
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, wait_for_event};
-use mesh_connector::{HubConnector, HubEvent, HubPool};
+use mesh_connector::{HubEvent, HubPool};
 use mesh_protocol::{
-    Command, Event, HubScope, ModelPref, ModelPrefs, PermissionMode, ProviderKind, Reply, Session,
+    Command, Event, HubScope, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderKind,
+    Reply, Session,
 };
 use mesh_server::storage::{SqliteStore, Store};
 use tokio::sync::broadcast;
@@ -80,11 +81,13 @@ fn create_cmd(
 ) -> Command {
     Command::CreateSession {
         provider,
-        model: Some(p.model),
-        effort: p.effort,
-        fast: p.fast,
-        thinking: p.thinking,
-        context_tier: p.context_tier,
+        selection: ModelSelection {
+            model: Some(p.model),
+            effort: p.effort,
+            fast: p.fast,
+            thinking: p.thinking,
+            context_tier: p.context_tier,
+        },
         cwd,
         title: None,
         permission,
@@ -264,11 +267,10 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         Command::SwitchSessionAgent {
             session_id: s2.id.clone(),
             provider: ProviderKind::Claude,
-            model: Some("sonnet".into()),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
+            selection: ModelSelection {
+                model: Some("sonnet".into()),
+                ..ModelSelection::default()
+            },
         },
     ] {
         assert!(pool_a.send_command("a", bad_cmd).await.is_err());
@@ -288,11 +290,13 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         Command::SwitchSessionAgent {
             session_id: s2.id.clone(),
             provider: ProviderKind::Mock,
-            model: Some("mock-fast".into()),
-            effort: Some("high".into()),
-            fast: true,
-            thinking: false,
-            context_tier: None,
+            selection: ModelSelection {
+                model: Some("mock-fast".into()),
+                effort: Some("high".into()),
+                fast: true,
+                thinking: false,
+                context_tier: None,
+            },
         },
     )
     .await?
