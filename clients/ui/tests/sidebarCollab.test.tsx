@@ -10,6 +10,7 @@ import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
+import { testConnectedState } from "./fixtures/bridge";
 
 function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
   return {
@@ -47,7 +48,6 @@ function makeBgTask(overrides: Partial<BgTaskInfo> & { id: string }): BgTaskInfo
     started_at: 1_000,
     finished_at: null,
     fire_at: null,
-    log_preview: "",
     ...overrides,
   };
 }
@@ -188,15 +188,14 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       pending_approvals: [
         {
           id: "ap-1",
-          tool: "bash",
+          session_id: "c-wait",
+          tool_name: "bash",
           summary: "rm -rf build",
           detail: "清理构建目录",
           created_at: Date.now() - 5_000,
-          history: false,
         },
       ],
       pending_questions: [],
-      stats: { input_tokens: 0, output_tokens: 0, total_tokens: 0, turns: 0, duration_ms: 0 },
       collab: [],
     });
     const decideSpy = vi.spyOn(actionsMod, "decide").mockResolvedValue(undefined);
@@ -226,7 +225,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       b.textContent?.includes("待处理"),
     );
     expect(inboxBtns).toHaveLength(1);
-    fireEvent.click(inboxBtns[0]);
+    fireEvent.click(inboxBtns[0]!);
     const allowBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "允许",
     );
@@ -313,7 +312,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       status: "running",
     });
     useMesh.setState({
-      connection: { state: "connected", via: "lan" },
+      connection: testConnectedState("hub-1", "本机 Hub"),
       sessions: [pBg, pIdle, pFail, detachedRunning],
     });
 

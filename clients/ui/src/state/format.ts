@@ -242,6 +242,13 @@ export function describeModel(models: ModelInfo[], raw: string): string {
   return modelLabel(models, id, effort, rest.includes("fast"), rest.includes("thinking"), tier);
 }
 
+/** 格式化文件与日志字节数（B / KB / MB）。 */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 /** 内存占用「142 MB / 1.2 GB」 */
 export function memorySize(bytes: number | null): string {
   if (bytes === null || bytes <= 0) return "—";

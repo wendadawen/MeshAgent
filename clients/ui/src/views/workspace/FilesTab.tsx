@@ -6,13 +6,14 @@ import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
+import { formatBytes } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { FileContent, FileEntry, FileSearchMatch, Session } from "../../state/types";
 import { clearFileOpenRequest } from "../../state/ui";
 import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../../state/workspace";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FilePreviewPane } from "./filePreview";
-import { FilterInput, formatBytes } from "./FilterInput";
+import { FilterInput } from "./FilterInput";
 import styles from "./FilesTab.module.css";
 
 interface PreviewEntry {

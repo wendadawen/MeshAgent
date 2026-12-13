@@ -1,9 +1,5 @@
 // 网页标签视口与坐标映射：桌面侧栏始终保持桌面排版避免被缩成移动端微字，触屏窄屏自动启用高分移动排版。
 
-import { invoke } from "../../state/connection";
-import { unexpected } from "../../state/errors";
-import type { CdpTargetInfo } from "../../state/types";
-
 interface WebViewportSpec {
   width: number;
   height: number;
@@ -221,22 +217,6 @@ export function paintStageCanvas(
   );
   ctx.drawImage(img, 0, 0, rect.width, rect.height);
   return clamped;
-}
-
-export async function createWebTab(
-  port: number,
-  sessionId: string,
-  url: string | null = null,
-): Promise<CdpTargetInfo> {
-  const reply = await invoke({
-    type: "web_cdp_new_tab",
-    port,
-    url,
-    session_id: sessionId,
-  });
-  if (reply.type !== "web_cdp_target") throw unexpected(reply);
-  const { type: _, ...target } = reply;
-  return target;
 }
 
 export function computeWebViewport(stage: HTMLElement | null, isDesktop: boolean): WebViewportSpec {

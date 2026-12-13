@@ -20,7 +20,6 @@ const codexWithPercent: ProviderInfo = {
     mode: "configurable",
     supports_off: true,
     supports_percent: true,
-    min_tokens: 1000,
     presets: ["off", "85%", "95%"],
   },
 };
@@ -97,7 +96,7 @@ describe("自动压缩百分比设置", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
 
     rerender(<AgentDetail kind="agy" onBack={() => {}} />);
-    expect(screen.getByText("默认 (~512K)")).toBeTruthy();
+    expect(screen.getByText("默认 · ~512K")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
   });

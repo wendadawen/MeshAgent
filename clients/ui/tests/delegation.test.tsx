@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { ClientBridge, HubConnectionState, HubEntry } from "../src/bridge/interface";
+import type { HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { mockError } from "../src/bridge/mockHub";
 import type {
   Command,
@@ -17,6 +17,14 @@ import { useMesh } from "../src/state/store";
 import { AgentsPage } from "../src/views/settings/AgentPages";
 import { Delegation } from "../src/views/settings/Delegation";
 import { HubServicePage } from "../src/views/settings/HubPages";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testConnectedState,
+  testHub,
+  testHubSettings,
+  testLink,
+} from "./fixtures/bridge";
 
 afterEach(() => {
   cleanup();
@@ -47,15 +55,19 @@ const prov = (
   version: available ? "1.0.0" : null,
   protocol: "acp",
   default_model: models[0]?.[0] ?? null,
+  native_steer: false,
+  native_compact: false,
   models: models.map(([id, label]) => ({
     id,
     label,
+    efforts: [],
+    default_effort: null,
+    supports_fast: false,
+    supports_thinking: false,
+    default_thinking: false,
     supports_image: true,
-    effort: { levels: [], default_level: null },
-    fast: { supported: false },
-    thinking: { supported: false },
     context_tiers: [],
-    context_limit: 200_000,
+    default_context_tier: null,
   })),
   auto_compact: { mode: "cloud_managed" },
 });
@@ -65,22 +77,14 @@ const fixture = (
   settings: Partial<HubSettings>,
   providers: ProviderInfo[],
 ): Fixture => ({
-  entry: {
-    hubId,
-    name: settings.name ?? hubId,
-    lanUrls: ["ws://127.0.0.1:39771/ws"],
-    relayUrl: null,
-    networkMode: "auto",
-  },
-  settings: {
-    name: settings.name ?? hubId,
+  entry: testHub(hubId, settings.name ?? hubId, { lanUrls: ["ws://127.0.0.1:39771/ws"] }),
+  settings: testHubSettings(settings.name ?? hubId, {
     idle_minutes: 30,
     enabled_models: { codex: ["gpt-5.4"] },
-    delegated_models: {},
     relay_url: "wss://relay.example.com",
     auto_compact: { claude: "85%" },
     ...settings,
-  },
+  }),
   providers,
 });
 
@@ -88,29 +92,14 @@ function makeBridge(
   hubs: Record<string, Fixture>,
   onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined,
 ) {
-  type Listener = Parameters<ClientBridge["subscribe"]>[0];
-  const listeners = new Set<Listener>();
   const states = new Map<string, HubConnectionState>();
   const updates: { hubId: string; cmd: Extract<Command, { type: "update_hub_settings" }> }[] = [];
-  const emit = (ev: Parameters<Listener>[0]) => listeners.forEach((fn) => fn(ev));
-  const noop = async () => undefined;
 
-  const bridge: ClientBridge = {
-    capabilities: {
-      platform: "macos",
-      canStartLocalHub: false,
-      canNativeNotify: false,
-      nativeBackgroundNotify: false,
-      canManageBatteryOptimization: false,
-      canAutoUpdate: false,
-      canScanQr: false,
-      hasHardwareKeyboard: true,
-    },
+  const { bridge, emit } = createTestBridge({
     listHubs: async () => Object.values(hubs).map((h) => h.entry),
     pairHub: async () => {
       throw mockError("unsupported");
     },
-    removeHub: noop,
     updateHubNetwork: async (hubId, patch) => {
       hubs[hubId]!.entry = {
         ...hubs[hubId]!.entry,
@@ -119,21 +108,10 @@ function makeBridge(
       return hubs[hubId]!.entry;
     },
     connect: async (hubId) => {
-      const conn: HubConnectionState = {
-        state: "connected",
-        via: "lan",
-        latestSeq: 1,
+      const conn = testConnectedState(hubId, hubs[hubId]!.settings.name, {
         latencyMs: 1,
-        link: { id: "l1", name: "Mac", last_seen_at: 1 },
-        server: {
-          node_id: hubId,
-          name: hubs[hubId]!.settings.name,
-          version: "0.5.31",
-          platform: "macos",
-          data_dir: "/tmp/mesh",
-          log_path: "/tmp/mesh/server.log",
-        },
-      };
+        link: testLink("l1", "Mac"),
+      });
       states.set(hubId, conn);
       emit({ kind: "state_changed", hubId, connection: conn });
     },
@@ -147,58 +125,30 @@ function makeBridge(
       const hit = await onInvoke?.(hubId, cmd);
       if (hit) return hit;
       const h = hubs[hubId]!;
-      switch (cmd.type) {
-        case "get_hub_settings":
-          return { type: "hub_settings", ...h.settings };
-        case "update_hub_settings":
-          updates.push({ hubId, cmd });
-          h.settings = {
-            name: cmd.name ?? h.settings.name,
-            idle_minutes: cmd.idle_minutes ?? h.settings.idle_minutes,
-            enabled_models: cmd.enabled_models ?? h.settings.enabled_models,
-            delegated_models: cmd.delegated_models ?? h.settings.delegated_models,
-            relay_url: cmd.relay_url !== null ? cmd.relay_url || null : h.settings.relay_url,
-            auto_compact: cmd.auto_compact ?? h.settings.auto_compact,
-          };
-          return { type: "hub_settings", ...h.settings };
-        case "list_providers":
-          return { type: "providers", providers: h.providers };
-        case "list_sessions":
-          return { type: "sessions", sessions: [] };
-        case "list_links":
-          return { type: "links", links: [] };
-        case "list_external_mcps":
-          return { type: "external_mcps", servers: [] };
-        case "list_processes":
-          return { type: "processes", processes: [] };
-        case "probe_provider_quotas":
-          return { type: "quotas", quotas: [] };
-        default:
-          return { type: "ok" };
+      if (cmd.type === "update_hub_settings") {
+        updates.push({ hubId, cmd });
+        h.settings = {
+          ...h.settings,
+          name: cmd.name ?? h.settings.name,
+          idle_minutes: cmd.idle_minutes ?? h.settings.idle_minutes,
+          enabled_models: cmd.enabled_models ?? h.settings.enabled_models,
+          delegated_models: cmd.delegated_models ?? h.settings.delegated_models,
+          relay_url: cmd.relay_url !== null ? cmd.relay_url || null : h.settings.relay_url,
+          auto_compact: cmd.auto_compact ?? h.settings.auto_compact,
+          browser_mcp_enabled: cmd.browser_mcp_enabled ?? h.settings.browser_mcp_enabled,
+        };
+        return { type: "hub_settings", ...h.settings };
       }
+      return defaultHubReply(cmd, {
+        name: h.settings.name,
+        providers: h.providers,
+        settings: h.settings,
+      });
     },
-    subscribe: (fn) => {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-    localHubStatus: async () => ({ supported: false, running: false, pairingCode: null }),
-    startLocalHub: noop,
-    openExternal: noop,
-    notify: () => undefined,
-    syncNotifyPrefs: noop,
-    onBackRequest: () => () => undefined,
-    onHostResume: () => () => undefined,
-    isIgnoringBatteryOptimizations: async () => true,
-    requestIgnoreBatteryOptimizations: noop,
-    requestCamera: async () => true,
-    checkUpdate: noop,
-    downloadUpdate: noop,
-    installUpdate: noop,
-    getUpdateState: async () => ({ status: "idle" }),
-  };
+  });
 
   const pushEvent = (hubId: string, envelope: EventEnvelope) =>
-    emit({ kind: "event", hubId, envelope });
+    emit({ kind: "envelope", hubId, envelope });
   return { bridge, updates, pushEvent };
 }
 

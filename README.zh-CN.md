@@ -89,7 +89,7 @@ Hub 默认将数据存放在 `~/.meshagent/v4/`（可通过 `--data-dir` 或 `ME
 ├── crates/
 │   ├── protocol/    # 唯一通信契约源（自动导出前端 TypeScript 类型）
 │   ├── transport/   # Noise 端到端加密、局域网传输与 WSS 盲转中继
-│   ├── execution/   # 进程边界、PATH 补全与子进程树回收
+│   ├── execution/   # PATH 补全与子进程树回收
 │   ├── providers/   # 四家原生 CLI 驱动与 Mock 驱动
 │   ├── server/      # Hub 后台主服务（storage / workspace / sessions / team / gateway）
 │   ├── connector/   # 客户端连接管理、路由切换与断线补齐

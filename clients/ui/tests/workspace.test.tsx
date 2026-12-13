@@ -291,7 +291,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
       expect(commandTypes.filter((t) => t === "probe_provider_quotas")).toHaveLength(2);
       expect(commandTypes).not.toContain("session_usage_ranking");
     } finally {
-      release?.();
+      (release as (() => void) | null)?.();
       invokeSpy.mockRestore();
     }
   });

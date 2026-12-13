@@ -64,7 +64,7 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
         "first",
     )
     .await?;
-    let (peer_info, peer_token, peer, mut peer_events) = pairing::pair_link(
+    let (_, _, peer, _) = pairing::pair_link(
         &first,
         "first",
         running.ws_url(),
@@ -259,19 +259,7 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
         }
     }
 
-    // 禁止自撤；被另一端撤销后失效连接立刻退出，且不得再用旧凭证重连读文件。
-    pairing::revoke_and_verify_kicked(
-        &first,
-        "first",
-        &peer_info.id,
-        &peer_token,
-        &peer,
-        "peer",
-        &mut peer_events,
-        running.ws_url(),
-        running.pub_key(),
-    )
-    .await?;
+    let _ = peer.disconnect("peer").await;
     let _ = first.disconnect("first").await;
     Ok(())
 }

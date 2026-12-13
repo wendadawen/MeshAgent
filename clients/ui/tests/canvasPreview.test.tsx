@@ -79,7 +79,6 @@ it("文件默认渲染画布，交互更新并可切换源码", async () => {
         binary: false,
         truncated: false,
         size: source.length,
-        total_lines: 1,
         mime_type: null,
         data_base64: null,
       }}
@@ -206,7 +205,6 @@ it("保留图表、筛选、本地点击与安全链接，移除并忽略宿主�
         binary: false,
         truncated: false,
         size: source.length,
-        total_lines: 1,
         mime_type: null,
         data_base64: null,
       }}

@@ -89,7 +89,7 @@ Hub runtime data is stored in `~/.meshagent/v4/` by default (override via `--dat
 ├── crates/
 │   ├── protocol/    # Single source of truth for wire contracts (auto-generates TS types)
 │   ├── transport/   # Noise E2EE framing, LAN WebSocket, and blind WSS relay
-│   ├── execution/   # Process boundaries, PATH resolution, and process-tree cleanup
+│   ├── execution/   # PATH resolution and process-tree cleanup
 │   ├── providers/   # Native CLI drivers (Cursor, Antigravity, Codex, Claude Code, Mock)
 │   ├── server/      # Persistent Hub service (storage, workspace, sessions, team, gateway)
 │   ├── connector/   # Client-side connection manager, routing, and reconnect catch-up

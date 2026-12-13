@@ -1,13 +1,7 @@
 // 通知批次收敛、重连补齐静默与 connectHub 晚回包防串台回归测试。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  BridgeEvent,
-  ClientBridge,
-  HubConnectionState,
-  HubEntry,
-} from "../src/bridge/interface";
-import { createMockBridge } from "../src/bridge/mock";
+import type { HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { makeSession, seedEvents } from "../src/bridge/mockData";
 import type {
   ApprovalRequest,
@@ -21,6 +15,7 @@ import { connectHub, startConnection } from "../src/state/connection";
 import { ingest, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Alert } from "../src/state/types";
+import { createTestBridge, defaultHubReply, testConnectedState } from "./fixtures/bridge";
 
 const SAMPLE_APPROVAL: ApprovalRequest = (() => {
   const found = seedEvents().find(
@@ -54,7 +49,6 @@ const approvalRes = (approval_id: string): MeshEvent => ({
   type: "approval_resolved",
   approval_id,
   decision: "allow",
-  resolved_by: "human",
 });
 
 const questionReq = (
@@ -67,9 +61,7 @@ const questionReq = (
   request: {
     id,
     session_id,
-    prompt: "继续？",
-    options: [],
-    items: [],
+    items: [{ id: "q-0", prompt: "继续？", options: [], multi_select: false }],
     deferred,
     awaiting_parent,
     created_at: 1,
@@ -107,20 +99,8 @@ const mkAlert = (hubId: string, sessionId: string, kind: Alert["kind"], id: stri
       : { hubId, sessionId, kind, requestId: id },
 });
 
-const connected = (hubId: string, name: string, latestSeq: number): HubConnectionState => ({
-  state: "connected",
-  server: {
-    node_id: `node-${hubId}`,
-    name,
-    version: "0.5.31",
-    platform: "macos",
-    data_dir: "/tmp",
-    log_path: "",
-  },
-  latestSeq,
-  latencyMs: 3,
-  via: "lan",
-});
+const connected = (hubId: string, name: string, latestSeq: number): HubConnectionState =>
+  testConnectedState(hubId, name, { latestSeq });
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -131,8 +111,6 @@ function createDeferred<T>() {
 }
 
 function createBridgeHarness(hubs: HubEntry[], sessionsByHub: Record<string, Session[]>) {
-  const base = createMockBridge();
-  const listeners = new Set<(event: BridgeEvent) => void>();
   const states = new Map<string, HubConnectionState>(
     hubs.map((h) => [h.hubId, connected(h.hubId, h.name, 10)]),
   );
@@ -140,60 +118,24 @@ function createBridgeHarness(hubs: HubEntry[], sessionsByHub: Record<string, Ses
   const invoked: Array<{ hubId: string; type: string }> = [];
   const getHubStateOverride = new Map<string, () => Promise<HubConnectionState>>();
 
-  const bridge: ClientBridge = {
-    ...base,
-    capabilities: {
-      ...base.capabilities,
-      platform: "macos",
-      canStartLocalHub: false,
-      canNativeNotify: true,
-    },
-    listHubs: () => Promise.resolve(hubs),
-    connect: (hubId) => Promise.resolve(void hubId),
-    disconnect: () => Promise.resolve(),
+  const { bridge, emit } = createTestBridge({
+    capabilities: { canNativeNotify: true },
+    listHubs: async () => hubs,
     getHubState: (hubId) =>
       getHubStateOverride.get(hubId)?.() ??
       Promise.resolve(states.get(hubId) ?? { state: "disconnected", reason: null }),
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
     invoke: async (hubId, command): Promise<Reply> => {
       invoked.push({ hubId, type: command.type });
-      if (command.type === "list_sessions")
-        return { type: "sessions", sessions: sessionsByHub[hubId] ?? [] };
-      if (command.type === "list_providers") return { type: "providers", providers: [] };
-      if (command.type === "probe_provider_quotas") return { type: "quotas", quotas: [] };
-      if (command.type === "get_hub_settings") {
-        const entry = hubs.find((h) => h.hubId === hubId);
-        return {
-          type: "hub_settings",
-          name: entry?.name ?? "Hub",
-          idle_minutes: 0,
-          enabled_models: {},
-          delegated_models: {},
-          auto_compact: {},
-          model_prefs: { last_provider: null, by_provider: {} },
-          relay_url: null,
-        };
-      }
-      if (command.type === "current_link") {
-        return {
-          type: "link",
-          id: "l1",
-          name: "Mac",
-          paired_at: 1,
-          last_seen_at: 1,
-        };
-      }
-      if (command.type === "list_links") return { type: "links", links: [] };
-      if (command.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
-      return { type: "ok" };
+      const entry = hubs.find((h) => h.hubId === hubId);
+      return defaultHubReply(command, {
+        name: entry?.name ?? "Hub",
+        sessions: sessionsByHub[hubId] ?? [],
+        settings: { idle_minutes: 0 },
+      });
     },
     notify,
-  };
+  });
 
-  const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
   return { bridge, emit, notify, invoked, states, getHubStateOverride };
 }
 
@@ -207,7 +149,7 @@ describe("alertBatch 纯状态机收敛与隔离", () => {
       env(4, "s1", questionRes("q-1")),
       env(5, "s2", approvalReq("ap-2", "s2")),
       env(6, "s2", approvalReq("ap-2", "s2")),
-      env(7, "s2", { type: "request_escalated", request_id: "ap-2", is_question: false }),
+      env(7, "s2", { type: "request_escalated", request_id: "ap-2" }),
       env(8, "s1", turnFin("t-1", true)),
       env(9, "s1", turnFin("t-1", true)),
     ];
@@ -233,7 +175,7 @@ describe("alertBatch 纯状态机收敛与隔离", () => {
       [
         env(10, "s1", approvalReq("ap-open", "s1")),
         env(11, "s1", turnFin("t-1", true)),
-        env(12, "s2", { type: "request_escalated", request_id: "ap-2", is_question: false }),
+        env(12, "s2", { type: "request_escalated", request_id: "ap-2" }),
       ],
       [
         mkAlert("hub-a", "s1", "approval", "ap-open"),
@@ -399,7 +341,7 @@ describe("alertBatch 纯状态机收敛与隔离", () => {
     expect(
       bounded.processBatch(
         "hub-a",
-        [env(11, "s1", { type: "request_escalated", request_id: "ap-3", is_question: false })],
+        [env(11, "s1", { type: "request_escalated", request_id: "ap-3" })],
         [mkAlert("hub-a", "s1", "approval", "ap-3")],
       ),
     ).toEqual([]);

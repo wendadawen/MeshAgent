@@ -17,6 +17,7 @@ import {
 } from "../../state/ui";
 import {
   closeCdpTab,
+  createWebTab,
   ensureWebBrowser,
   listCdpTargets,
   onWorkspaceEvent,
@@ -25,7 +26,6 @@ import { FilesTab } from "./FilesTab";
 import { GitTab } from "./GitTab";
 import { TasksTab } from "./TasksTab";
 import { WebTab } from "./WebTab";
-import { createWebTab } from "./webViewport";
 import styles from "./Workspace.module.css";
 
 export function Workspace(props: { narrow: boolean }) {

@@ -123,19 +123,27 @@ export function createTauriBridge(): ClientBridge {
     },
     onBackRequest: (handler) => registerAndroidBackHandler(handler),
     onHostResume: (handler) => registerHostResume(handler),
-    localHubStatus: () => invoke<LocalHubStatus>("mesh_local_hub_status"),
-    startLocalHub: () => invoke("mesh_start_local_hub"),
+    localHubStatus: () =>
+      isMobile
+        ? Promise.resolve({ supported: false, running: false, pairingCode: null })
+        : invoke<LocalHubStatus>("mesh_local_hub_status"),
+    startLocalHub: () =>
+      isMobile
+        ? Promise.reject({ code: "unsupported", detail: "移动端不支持启动本机 Hub" })
+        : invoke("mesh_start_local_hub"),
     notify: (title, body, target) =>
       isMobile
         ? Promise.resolve()
         : invoke("mesh_notify", target ? { title, body, target } : { title, body }),
     takePendingNotification: () => invoke<NotifyTarget | null>("mesh_take_pending_notification"),
     syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
-      invoke("mesh_sync_notify_prefs", {
-        done: prefs.done,
-        failed: prefs.failed,
-        approval: prefs.approval,
-      }),
+      isMobile
+        ? invoke("mesh_sync_notify_prefs", {
+            done: prefs.done,
+            failed: prefs.failed,
+            approval: prefs.approval,
+          })
+        : Promise.resolve(),
     isIgnoringBatteryOptimizations: () => Promise.resolve(isAndroidIgnoringBatteryOptimizations()),
     requestIgnoreBatteryOptimizations: () => {
       requestAndroidIgnoreBatteryOptimizations();
@@ -143,7 +151,11 @@ export function createTauriBridge(): ClientBridge {
     },
     requestCamera: () => requestAndroidCamera(),
     openExternal: (url: string) =>
-      openAndroidExternal(url) ? Promise.resolve() : invoke("mesh_open_external", { url }),
+      openAndroidExternal(url)
+        ? Promise.resolve()
+        : isMobile
+          ? Promise.resolve(void window.open(url, "_blank", "noopener,noreferrer"))
+          : invoke("mesh_open_external", { url }),
     ...(isMobile
       ? hasAndroidFileSaver()
         ? { saveFile: saveAndroidFile }

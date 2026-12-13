@@ -41,7 +41,12 @@ it("列表以单行标题为主，分支经过其他提交时不断线，点击�
     diff: "",
     truncated: false,
   });
-  const session = makeSession({ id: "git-view", title: "项目", provider: "codex" });
+  const session = makeSession({
+    id: "git-view",
+    title: "项目",
+    provider: "codex",
+    model: "gpt-5.6-sol",
+  });
   render(<GitTab session={session} />);
   const topic = await screen.findByRole("button", { name: /提交 topic/ });
   expect(screen.queryByText("干净")).toBeNull();
@@ -56,7 +61,8 @@ it("列表以单行标题为主，分支经过其他提交时不断线，点击�
 });
 
 it("主线直通，支线颜色跨行保持到共同父节点", () => {
-  const [merge, topic, base, root] = layoutGitGraph(history);
+  const rows = layoutGitGraph(history);
+  const [merge, topic, base, root] = [rows[0]!, rows[1]!, rows[2]!, rows[3]!];
   expect(merge.edges).toEqual([
     { from: 0, to: 0, color: merge.color, part: "out" },
     { from: 0, to: 1, color: topic.color, part: "out" },
@@ -71,12 +77,13 @@ it("主线直通，支线颜色跨行保持到共同父节点", () => {
 });
 
 it("筛选缺失第一父提交时不误连主线，其他父提交独立分叉", () => {
-  const [tip, unrelated, second, third] = layoutGitGraph([
+  const rows = layoutGitGraph([
     commit("tip", "missing", "second", "third"),
     commit("unrelated", "omitted"),
     commit("second"),
     commit("third"),
   ]);
+  const [tip, unrelated, second, third] = [rows[0]!, rows[1]!, rows[2]!, rows[3]!];
   expect(tip.edges.map((edge) => edge.to)).toEqual([1, 2]);
   expect(unrelated.edges.every((edge) => edge.part === "through")).toBe(true);
   expect(second.lane).toBe(1);

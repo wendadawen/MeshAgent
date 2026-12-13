@@ -2,13 +2,7 @@
 
 import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  BridgeEvent,
-  ClientBridge,
-  HubConnectionState,
-  HubEntry,
-  UpdateState,
-} from "../src/bridge/interface";
+import type { HubConnectionState, UpdateState } from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
@@ -21,6 +15,13 @@ import { usePrefs } from "../src/state/prefs";
 import { ingest, useMesh } from "../src/state/store";
 import { setDraft } from "../src/state/ui";
 import { checkForUpdates, initUpdater, useUpdater } from "../src/state/updater";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testConnectedState,
+  testHub,
+  testLink,
+} from "./fixtures/bridge";
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -28,20 +29,8 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const HUB_A: HubEntry = {
-  hubId: "hub-a",
-  name: "Hub A",
-  lanUrls: ["ws://127.0.0.1:4132/ws"],
-  relayUrl: null,
-  networkMode: "auto",
-};
-const HUB_B: HubEntry = {
-  hubId: "hub-b",
-  name: "Hub B",
-  lanUrls: ["ws://192.168.1.9:4132/ws"],
-  relayUrl: null,
-  networkMode: "auto",
-};
+const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
+const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
 
 const env = (seq: number, session_id: string | null, event: MeshEvent): EventEnvelope => ({
   seq,
@@ -99,68 +88,30 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
     });
     const cancelD = deferred<Reply>();
     let cancelN = 0;
-    const listeners = new Set<(e: BridgeEvent) => void>();
     const states = new Map<string, HubConnectionState>();
-    const emit = (e: BridgeEvent) => listeners.forEach((fn) => fn(e));
-    const base = createMockBridge();
-    const bridge: ClientBridge = {
-      ...base,
-      capabilities: { ...base.capabilities, canAutoUpdate: true },
+    const { bridge, emit } = createTestBridge({
+      capabilities: { canAutoUpdate: true },
       listHubs: async () => [HUB_A, HUB_B],
       connect: async (hubId) => {
         const entry = hubId === HUB_B.hubId ? HUB_B : HUB_A;
-        const st: HubConnectionState = {
-          state: "connected",
-          server: {
-            node_id: entry.hubId,
-            name: entry.name,
-            version: "0.5.31",
-            platform: "macos",
-            data_dir: "/tmp/mesh",
-            log_path: "/tmp/mesh/server.log",
-          },
+        const st = testConnectedState(entry.hubId, entry.name, {
+          link: testLink("l1", "Mac", { last_seen_at: 2 }),
           latestSeq: 10,
           latencyMs: 2,
-          via: "lan",
-        };
+        });
         states.set(hubId, st);
         emit({ kind: "state_changed", hubId, connection: st });
       },
-      disconnect: async () => undefined,
       getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-      subscribe: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
-      localHubStatus: async () => ({ supported: false, running: false, pairingCode: null }),
-      takePendingNotification: async () => null,
       invoke: async (hubId, cmd): Promise<Reply> => {
         if (cmd.type === "cancel_queued_message") return ((cancelN += 1), cancelD.promise);
-        if (cmd.type === "list_sessions")
-          return { type: "sessions", sessions: hubId === HUB_A.hubId ? [s1] : [] };
-        if (cmd.type === "list_providers") return { type: "providers", providers: PROVIDERS };
-        if (cmd.type === "get_hub_settings")
-          return {
-            type: "hub_settings",
-            name: hubId,
-            idle_minutes: 15,
-            enabled_models: {},
-            delegated_models: {},
-            auto_compact: {},
-            model_prefs: { by_provider: {} },
-            relay_url: null,
-          };
-        if (cmd.type === "current_link")
-          return {
-            type: "link",
-            id: "l1",
-            name: "Mac",
-            paired_at: 1,
-            last_seen_at: 2,
-          };
-        if (cmd.type === "list_links") return { type: "links", links: [] };
-        if (cmd.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
-        if (cmd.type === "probe_provider_quotas") return { type: "quotas", quotas: [] };
-        return { type: "ok" };
+        return defaultHubReply(cmd, {
+          name: hubId,
+          sessions: hubId === HUB_A.hubId ? [s1] : [],
+          providers: PROVIDERS,
+        });
       },
-    };
+    });
     stopConn = startConnection(bridge);
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
 
@@ -197,9 +148,7 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
           request: {
             id: "q-def",
             session_id: "s1",
-            prompt: "确认？",
-            options: [],
-            items: [],
+            items: [{ id: "q-0", prompt: "确认？", options: [], multi_select: false }],
             deferred: true,
             awaiting_parent: false,
             created_at: 1,
@@ -207,7 +156,13 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
         }),
         env(10, "s1", {
           type: "session_updated",
-          session: makeSession({ id: "s1", archived: true }),
+          session: makeSession({
+            id: "s1",
+            title: "队列会话",
+            provider: "codex",
+            model: "gpt-5.6-sol",
+            archived: true,
+          }),
         }),
       ],
       [
@@ -224,13 +179,10 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
   });
 
   it("手动检查到更新后，静默检查的迟到错误不能覆盖结果", async () => {
-    const bridge = createMockBridge();
     const silentCheck = deferred<UpdateState>();
     let checkN = 0;
-    const updBridge: ClientBridge = {
-      ...bridge,
-      capabilities: { ...bridge.capabilities, canAutoUpdate: true },
-      getUpdateState: async () => ({ status: "idle", current: "0.5.31" }),
+    const { bridge: updBridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true },
       getUpdateConfig: async () => ({
         mode: "auto",
         customUrl: "",
@@ -240,13 +192,13 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
       checkUpdate: async () =>
         (checkN += 1) === 1
           ? silentCheck.promise
-          : { status: "available", current: "0.5.31", version: "0.6.0", notes: "new" },
-    };
+          : { status: "available", current: "0.6.5", version: "0.7.0", notes: "new" },
+    });
     const pInit = initUpdater(updBridge);
     await waitFor(() => expect(checkN).toBe(1));
     await checkForUpdates();
     expect(useUpdater.getState().state.status).toBe("available");
-    silentCheck.resolve({ status: "error", current: "0.5.31", message: "timeout" });
+    silentCheck.resolve({ status: "error", current: "0.6.5", message: "timeout" });
     await pInit;
     expect(useUpdater.getState().state.status).toBe("available");
   });

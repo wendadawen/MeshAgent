@@ -4,8 +4,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   BridgeCapabilities,
-  BridgeEvent,
-  ClientBridge,
   HubConnectionState,
   HubEntry,
 } from "../src/bridge/interface";
@@ -26,28 +24,23 @@ import { HubServicePage, LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
 import { AboutPage, McpPage } from "../src/views/settings/MorePages";
 import { SettingsView } from "../src/views/settings/SettingsView";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testConnectedState,
+  testHub,
+  testLink,
+} from "./fixtures/bridge";
 
-const LOCAL_HUB: HubEntry = {
-  hubId: "hub-local",
-  name: "本机 Mac",
+const LOCAL_HUB: HubEntry = testHub("hub-local", "本机 Mac", {
   lanUrls: ["ws://127.0.0.1:4132/ws"],
-  relayUrl: null,
-  networkMode: "auto",
-};
-
-const REMOTE_HUB: HubEntry = {
-  hubId: "hub-remote",
-  name: "工作室 Mac",
+});
+const REMOTE_HUB: HubEntry = testHub("hub-remote", "工作室 Mac", {
   lanUrls: ["ws://192.168.1.20:4132/ws"],
-  relayUrl: null,
-  networkMode: "auto",
-};
+});
 
 function makeLink(overrides: Partial<LinkInfo> & Pick<LinkInfo, "id" | "name">): LinkInfo {
-  return {
-    last_seen_at: Date.now() - 60_000,
-    ...overrides,
-  };
+  return testLink(overrides.id, overrides.name, { last_seen_at: Date.now() - 60_000, ...overrides });
 }
 
 async function setupMockBridge(opts: {
@@ -60,120 +53,49 @@ async function setupMockBridge(opts: {
 }) {
   let links = [...opts.links];
   const sent: Command[] = [];
-  const listeners = new Set<(event: BridgeEvent) => void>();
   let releaseLinks: ((reply: Reply) => void) | null = null;
-  const caps: BridgeCapabilities = {
-    platform: "macos",
-    canStartLocalHub: true,
-    canNativeNotify: false,
-    nativeBackgroundNotify: false,
-    canManageBatteryOptimization: false,
-    canAutoUpdate: false,
-    canScanQr: false,
-    hasHardwareKeyboard: true,
-    ...opts.caps,
-  };
-  let connection: HubConnectionState = {
-    state: "connected",
-    server: {
-      node_id: opts.hub.hubId,
-      name: opts.hub.name,
-      version: "0.5.31",
-      platform: "macos",
-      data_dir: "/tmp/meshagent-test",
-      log_path: "/tmp/meshagent-test/server.log",
-    },
+  const canStartLocalHub = opts.caps?.canStartLocalHub ?? true;
+  let connection: HubConnectionState = testConnectedState(opts.hub.hubId, opts.hub.name, {
     link: opts.holdCurrentLink ? null : opts.currentLink,
-    latestSeq: 1,
     latencyMs: 5,
-    via: "lan",
-  };
-  const updateState = { status: "idle" as const, current: "0.5.31" };
-  const updateConfig = {
-    mode: "auto" as const,
-    customUrl: "",
-    autoCheck: false,
-    builtinMirrors: [],
-  };
-  const bridge: ClientBridge = {
-    capabilities: caps,
+  });
+
+  const { bridge, emit } = createTestBridge({
+    capabilities: { canStartLocalHub, ...opts.caps },
     listHubs: vi.fn(async () => opts.hubs ?? [opts.hub]),
     pairHub: vi.fn(async () => opts.hub),
-    removeHub: vi.fn(async () => undefined),
     updateHubNetwork: vi.fn(async () => opts.hub),
-    connect: vi.fn(async () => undefined),
-    disconnect: vi.fn(async () => undefined),
     getHubState: vi.fn(async () => connection),
-    invoke: vi.fn(async (_hubId: string, command: Command): Promise<Reply> => {
-      sent.push(command);
-      switch (command.type) {
-        case "create_pairing_code":
-          return {
-            type: "pairing_code",
-            code: "ma1-mock-equal-code",
-            expires_at: Math.floor(Date.now() / 1000) + 600,
-          };
-        case "list_links":
-          if (opts.holdCurrentLink && releaseLinks === null) {
-            return new Promise<Reply>((resolve) => {
-              releaseLinks = resolve;
-            });
-          }
-          return { type: "links", links: [...links] };
-        case "list_sessions":
-          return { type: "sessions", sessions: [] };
-        case "list_providers":
-          return { type: "providers", providers: PROVIDERS };
-        case "get_hub_settings":
-          return {
-            type: "hub_settings",
-            name: opts.hub.name,
-            idle_minutes: 15,
-            enabled_models: {},
-            delegated_models: {},
-            relay_url: null,
-            auto_compact: {},
-          };
-        case "probe_provider_quotas":
-          return { type: "quotas", quotas: [] };
-        case "list_external_mcps":
-          return { type: "external_mcps", servers: [] };
-        case "revoke_link":
-          links = links.filter((item) => item.id !== command.link_id);
-          return { type: "ok" };
-        case "stop_hub":
-          return { type: "ok" };
-        case "list_processes":
-          return { type: "processes", processes: [] };
-        default:
-          return { type: "ok" };
-      }
-    }),
-    subscribe: vi.fn((fn) => {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    }),
-    onBackRequest: vi.fn(() => () => undefined),
-    onHostResume: vi.fn(() => () => undefined),
     localHubStatus: vi.fn(async () => ({
-      supported: caps.canStartLocalHub,
+      supported: canStartLocalHub,
       running: true,
       pairingCode: null,
     })),
-    startLocalHub: vi.fn(async () => undefined),
-    notify: vi.fn(async () => undefined),
-    syncNotifyPrefs: vi.fn(async () => undefined),
-    isIgnoringBatteryOptimizations: vi.fn(async () => true),
-    requestIgnoreBatteryOptimizations: vi.fn(async () => undefined),
-    requestCamera: vi.fn(async () => true),
-    openExternal: vi.fn(async () => undefined),
-    openLocalPath: caps.canStartLocalHub ? vi.fn(async () => undefined) : undefined,
-    getUpdateState: vi.fn(async () => updateState),
-    checkUpdate: vi.fn(async () => updateState),
-    installUpdate: vi.fn(async () => undefined),
-    getUpdateConfig: vi.fn(async () => updateConfig),
-    setUpdateConfig: vi.fn(async () => updateConfig),
-  };
+    openLocalPath: canStartLocalHub ? vi.fn(async () => undefined) : undefined,
+    invoke: vi.fn(async (_hubId: string, command: Command): Promise<Reply> => {
+      sent.push(command);
+      if (command.type === "create_pairing_code") {
+        return {
+          type: "pairing_code",
+          code: "ma1-mock-equal-code",
+          expires_at: Math.floor(Date.now() / 1000) + 600,
+        };
+      }
+      if (command.type === "list_links") {
+        if (opts.holdCurrentLink && releaseLinks === null) {
+          return new Promise<Reply>((resolve) => {
+            releaseLinks = resolve;
+          });
+        }
+        return { type: "links", links: [...links] };
+      }
+      if (command.type === "revoke_link") {
+        links = links.filter((item) => item.id !== command.link_id);
+        return { type: "ok" };
+      }
+      return defaultHubReply(command, { name: opts.hub.name, providers: PROVIDERS });
+    }),
+  });
 
   usePrefs.setState({ lastHubId: opts.hub.hubId, last: { permission: "auto", dir: null }, lastByHub: {} });
   const stop = startConnection(bridge);
@@ -193,33 +115,17 @@ async function setupMockBridge(opts: {
     sent,
     emitState: (next: HubConnectionState) => {
       connection = next;
-      act(() => {
-        for (const fn of listeners) fn({ kind: "state_changed", hubId: opts.hub.hubId, connection: next });
-      });
+      act(() => emit({ kind: "state_changed", hubId: opts.hub.hubId, connection: next }));
     },
     confirmLink: (link: LinkInfo) => {
       act(() => {
-        for (const fn of listeners) {
-          fn({ kind: "state_changed", hubId: opts.hub.hubId, connection: { state: "connecting" } });
-        }
-        connection = {
-          state: "connected",
-          server: {
-            node_id: opts.hub.hubId,
-            name: opts.hub.name,
-            version: "0.5.31",
-            platform: "macos",
-            data_dir: "/tmp/meshagent-test",
-            log_path: "/tmp/meshagent-test/server.log",
-          },
+        emit({ kind: "state_changed", hubId: opts.hub.hubId, connection: { state: "connecting" } });
+        connection = testConnectedState(opts.hub.hubId, opts.hub.name, {
           link,
           latestSeq: 2,
           latencyMs: 5,
-          via: "lan",
-        };
-        for (const fn of listeners) {
-          fn({ kind: "state_changed", hubId: opts.hub.hubId, connection });
-        }
+        });
+        emit({ kind: "state_changed", hubId: opts.hub.hubId, connection });
       });
     },
     resolveLateLinks: (items: LinkInfo[]) => {
@@ -313,7 +219,13 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(screen.getByRole("button", { name: "外部 MCP" })).toBeTruthy();
       settingsView.unmount();
 
-      const session = makeSession({ id: "s1", title: "测试", provider: "codex", permission: "ask" });
+      const session = makeSession({
+        id: "s1",
+        title: "测试",
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        permission: "ask",
+      });
       render(<Composer session={session} />);
       const permBtn = screen.getByRole("button", { name: "当前权限：需审批，点击切换全自动" });
       expect((permBtn as HTMLButtonElement).disabled).toBe(false);

@@ -1,4 +1,4 @@
-// 通用轻量过滤输入框、多关键词日志行过滤与字节数格式化工具。
+// 通用轻量过滤输入框与多关键词日志行过滤工具。
 
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { Icon } from "../../components/Icon";
@@ -24,13 +24,6 @@ export function filterLogLines(content: string, query: string): FilteredLogResul
     return tokens.every((tok) => lower.includes(tok));
   });
   return { active: true, text: kept.join("\n"), matched: kept.length, total: lines.length };
-}
-
-/** 格式化文件与日志字节数（B / KB / MB）。 */
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function FilterInput(props: {

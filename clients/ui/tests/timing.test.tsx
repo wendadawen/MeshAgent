@@ -176,8 +176,7 @@ describe("turn timing", () => {
       env(4, 31_600, {
         type: "approval_resolved",
         approval_id: "ap1",
-        decision: "allow_once",
-        resolved_by: "human",
+        decision: "allow",
       }),
       env(5, 32_600, { type: "tool_finished", call_id: "c1", ok: true, output_summary: "ok" }),
       env(6, 33_100, { type: "text_delta", text: "第一段简短输出内容" }),

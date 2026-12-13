@@ -2,17 +2,11 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  BridgeCapabilities,
-  BridgeEvent,
-  ClientBridge,
-  HubConnectionState,
-  HubEntry,
-} from "../src/bridge/interface";
+import type { BridgeCapabilities, HubConnectionState, HubEntry } from "../src/bridge/interface";
 import { ErrorBoundary } from "../src/components/ErrorBoundary";
 import { Markdown } from "../src/components/Markdown";
 import { Popover } from "../src/components/overlays";
-import type { Command, LinkInfo, ProviderInfo, Reply } from "../src/protocol";
+import type { Command, EventEnvelope, LinkInfo, ProviderInfo, Reply } from "../src/protocol";
 import { pairHub, startConnection } from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
@@ -24,14 +18,18 @@ import { GeneralPage } from "../src/views/settings/LinkPages";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { TurnView } from "../src/views/chat/TurnView";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testConnectedState,
+  testHub,
+  testLink,
+  testServerInfo,
+} from "./fixtures/bridge";
 
-const SAMPLE_HUB: HubEntry = {
-  hubId: "hub-1",
-  name: "主力 Mac",
+const SAMPLE_HUB: HubEntry = testHub("hub-1", "主力 Mac", {
   lanUrls: ["ws://192.168.1.2:4132/ws"],
-  relayUrl: null,
-  networkMode: "auto",
-};
+});
 
 const SAMPLE_PROVIDERS: ProviderInfo[] = [
   {
@@ -41,6 +39,8 @@ const SAMPLE_PROVIDERS: ProviderInfo[] = [
     available: true,
     version: "1.0.0",
     default_model: "claude-4",
+    native_steer: false,
+    native_compact: false,
     auto_compact: { mode: "cloud_managed" },
     models: [
       {
@@ -60,126 +60,60 @@ const SAMPLE_PROVIDERS: ProviderInfo[] = [
 ];
 
 const SAMPLE_LINKS: LinkInfo[] = [
-  {
-    id: "link-self",
-    name: "Android 手机",
-    paired_at: 1000,
-    last_seen_at: 2000,
-  },
-  {
-    id: "link-mac",
-    name: "MacBook Pro",
-    paired_at: 1000,
-    last_seen_at: 2000,
-  },
+  testLink("link-self", "Android 手机", { last_seen_at: 2000 }),
+  testLink("link-mac", "MacBook Pro", { last_seen_at: 2000 }),
 ];
 
 function makeFakeBridge(
   capsOverride: Partial<BridgeCapabilities> = {},
   onInvoke?: (command: Command) => Reply,
 ) {
-  const listeners = new Set<(event: BridgeEvent) => void>();
-  let state: HubConnectionState = {
-    state: "connected",
-    server: { node_id: "hub-1", name: "主力 Mac", version: "0.3.5", platform: "macos" },
-    latestSeq: 1,
+  let state: HubConnectionState = testConnectedState("hub-1", "主力 Mac", {
+    server: testServerInfo("hub-1", "主力 Mac", { version: "0.3.5" }),
+    link: SAMPLE_LINKS[0]!,
     latencyMs: 5,
-    via: "lan",
-  };
-  const connect = vi.fn(async () => {
-    state = {
-      state: "connected",
-      server: {
-        node_id: "hub-1",
-        name: "主力 Mac",
-        version: "0.3.5",
-        platform: "macos",
-        data_dir: "/Users/me/.meshagent",
-        log_path: "/Users/me/.meshagent/server.log",
-      },
-      latestSeq: 2,
-      latencyMs: 4,
-      via: "lan",
-    };
-    listeners.forEach((fn) => fn({ kind: "state_changed", hubId: "hub-1", connection: state }));
   });
   const invoke = vi.fn(async (_hubId: string, command: Command): Promise<Reply> => {
     if (onInvoke) return onInvoke(command);
-    switch (command.type) {
-      case "list_sessions":
-        return { type: "sessions", sessions: [] };
-      case "list_providers":
-        return { type: "providers", providers: SAMPLE_PROVIDERS };
-      case "get_hub_settings":
-        return {
-          type: "hub_settings",
-          name: "主力 Mac",
-          idle_minutes: 15,
-          enabled_models: {},
-          delegated_models: {},
-          relay_url: null,
-          auto_compact: {},
-        };
-      case "list_links":
-        return { type: "links", links: SAMPLE_LINKS };
-      case "current_link":
-        return { type: "link", ...SAMPLE_LINKS[0]! };
-      case "list_processes":
-        return { type: "processes", processes: [] };
-      case "probe_account_quotas":
-        return { type: "quotas", quotas: [] };
-      case "list_dirs":
-        return { type: "dirs", current: "/tmp", parent: "/", entries: [] };
-      default:
-        return { type: "ok" };
+    if (command.type === "list_dirs") {
+      return { type: "dirs", current: "/tmp", parent: "/", entries: [] };
     }
+    return defaultHubReply(command, {
+      name: "主力 Mac",
+      providers: SAMPLE_PROVIDERS,
+      links: SAMPLE_LINKS,
+    });
   });
-  const bridge: ClientBridge = {
-    capabilities: {
-      platform: "macos",
-      canStartLocalHub: true,
-      canNativeNotify: false,
-      nativeBackgroundNotify: false,
-      canManageBatteryOptimization: false,
-      canAutoUpdate: false,
-      canScanQr: false,
-      hasHardwareKeyboard: true,
-      ...capsOverride,
-    },
+  const { bridge, emit } = createTestBridge({
+    capabilities: { canStartLocalHub: true, ...capsOverride },
     listHubs: async () => [SAMPLE_HUB],
     pairHub: async () => SAMPLE_HUB,
-    removeHub: async () => undefined,
     updateHubNetwork: async () => SAMPLE_HUB,
-    connect,
-    disconnect: async () => undefined,
     getHubState: async () => state,
     invoke,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    onBackRequest: () => () => undefined,
-    onHostResume: () => () => undefined,
-    localHubStatus: async () => ({ supported: false, running: false, pairingCode: null }),
-    startLocalHub: async () => undefined,
-    notify: async () => undefined,
-    syncNotifyPrefs: async () => undefined,
-    isIgnoringBatteryOptimizations: async () => true,
-    requestIgnoreBatteryOptimizations: async () => undefined,
-    requestCamera: async () => true,
-    openExternal: async () => undefined,
     getUpdateState: async () => ({ status: "idle", current: "0.3.5" }),
     checkUpdate: async () => ({ status: "up_to_date", current: "0.3.5" }),
-    installUpdate: async () => undefined,
     getUpdateConfig: async () => ({
       mode: "auto",
       customUrl: "",
       autoCheck: true,
       builtinMirrors: [],
     }),
-    setUpdateConfig: async (input) => ({ ...input, builtinMirrors: [] }),
-  };
-  const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
+  });
+  const connect = vi.fn(async () => {
+    state = testConnectedState("hub-1", "主力 Mac", {
+      server: testServerInfo("hub-1", "主力 Mac", {
+        version: "0.3.5",
+        data_dir: "/Users/me/.meshagent",
+        log_path: "/Users/me/.meshagent/server.log",
+      }),
+      link: SAMPLE_LINKS[0]!,
+      latestSeq: 2,
+      latencyMs: 4,
+    });
+    emit({ kind: "state_changed", hubId: "hub-1", connection: state });
+  });
+  bridge.connect = connect;
   return { bridge, connect, invoke, emit };
 }
 
@@ -278,21 +212,11 @@ describe("核心页面与状态机运行时防回归", () => {
     let linksSnapshot: LinkInfo[] = SAMPLE_LINKS;
     const { bridge, connect, emit } = makeFakeBridge({}, (command) => {
       if (command.type === "list_links") return { type: "links", links: linksSnapshot };
-      if (command.type === "current_link") return { type: "link", ...SAMPLE_LINKS[0]! };
-      if (command.type === "list_sessions") return { type: "sessions", sessions: [] };
-      if (command.type === "list_providers") return { type: "providers", providers: SAMPLE_PROVIDERS };
-      if (command.type === "get_hub_settings") {
-        return {
-          type: "hub_settings",
-          name: "主力 Mac",
-          idle_minutes: 15,
-          enabled_models: {},
-          delegated_models: {},
-          relay_url: null,
-          auto_compact: {},
-        };
-      }
-      return { type: "ok" };
+      return defaultHubReply(command, {
+        name: "主力 Mac",
+        providers: SAMPLE_PROVIDERS,
+        links: linksSnapshot,
+      });
     });
     const stop = startConnection(bridge);
     try {
@@ -446,26 +370,13 @@ describe("核心页面与状态机运行时防回归", () => {
     const nextProviders: ProviderInfo[] = [
       { ...SAMPLE_PROVIDERS[0]!, version: "2.0.0" },
     ];
-    const { bridge, emit } = makeFakeBridge({}, (command) => {
-      if (command.type === "get_hub_settings") {
-        return {
-          type: "hub_settings",
-          name: "客厅 Mac Mini",
-          idle_minutes: 15,
-          enabled_models: {},
-          delegated_models: {},
-          relay_url: null,
-          auto_compact: {},
-        };
-      }
-      if (command.type === "list_providers") {
-        return { type: "providers", providers: nextProviders };
-      }
-      if (command.type === "list_sessions") return { type: "sessions", sessions: [] };
-      if (command.type === "list_links") return { type: "links", links: SAMPLE_LINKS };
-      if (command.type === "current_link") return { type: "link", ...SAMPLE_LINKS[0]! };
-      return { type: "ok" };
-    });
+    const { bridge, emit } = makeFakeBridge({}, (command) =>
+      defaultHubReply(command, {
+        name: "客厅 Mac Mini",
+        providers: nextProviders,
+        links: SAMPLE_LINKS,
+      }),
+    );
     const stop = startConnection(bridge);
     try {
       emit({
@@ -499,7 +410,7 @@ describe("核心页面与状态机运行时防回归", () => {
           isLast
           turn={{
             kind: "turn",
-            id: "t1",
+            key: "t1",
             ts: 1000,
             finishedAt: 3000,
             durationMs: 2000,
@@ -507,6 +418,7 @@ describe("核心页面与状态机运行时防回归", () => {
             state: "done",
             error: null,
             retry: null,
+            compactFrom: null,
             provider: "cursor",
             model: "claude-4",
             usage: {
@@ -516,7 +428,7 @@ describe("核心页面与状态机运行时防回归", () => {
               cache_read_tokens: 12800,
               cache_creation_tokens: 900,
             },
-            parts: [{ kind: "text", text: "ok" }],
+            parts: [{ kind: "text", id: "p-1", text: "ok" }],
             genMs: 2000,
             genEstTokens: 0,
             lastStreamAt: null,

@@ -2,7 +2,6 @@
 
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientBridge } from "../src/bridge/interface";
 import { Toasts } from "../src/components/overlays";
 import * as actionsMod from "../src/state/actions";
 import { alertError, fail } from "../src/state/errors";
@@ -15,6 +14,7 @@ import { TopBar } from "../src/views/chat/TopBar";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { toneOf } from "../src/views/sidebar/SessionRow";
+import { createTestBridge } from "./fixtures/bridge";
 
 function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
   return {
@@ -23,6 +23,7 @@ function makeSession(overrides: Partial<Session> & { id: string; title: string }
     effort: null,
     fast: false,
     thinking: false,
+    context_tier: null,
     cwd: "/tmp/mesh",
     permission: "auto",
     status: "idle",
@@ -92,7 +93,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     const moreButtons = view.container.querySelectorAll('button[title="更多操作"]');
     expect(moreButtons.length).toBe(3);
     // 打开「普通会话」的更多菜单并点击置顶
-    fireEvent.click(moreButtons[2]);
+    fireEvent.click(moreButtons[2]!);
     const pinItem = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "置顶",
     );
@@ -101,7 +102,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     await waitFor(() => expect(pinSpy).toHaveBeenCalledWith("s3", true));
 
     // 打开「后置顶」的更多菜单并点击归档
-    fireEvent.click(moreButtons[0]);
+    fireEvent.click(moreButtons[0]!);
     const archiveItem = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "归档",
     );
@@ -170,10 +171,10 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
 
   it("T2 通知仅走系统原生通知，兼容无 target 普通通知并为实时事件附带真实定位 ID（不含正文或密钥）", () => {
     const notify = vi.fn().mockResolvedValue(undefined);
-    const bridge = {
+    const { bridge } = createTestBridge({
       capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
       notify,
-    } as unknown as ClientBridge;
+    });
 
     // 普通无 target 通知保持 2 参数调用兼容。
     announceAlerts(bridge, [{ title: "MeshAgent 开发", kind: "done", error: null, away: true }]);
@@ -522,9 +523,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
           request: {
             id: "qs-1",
             session_id: "p-main",
-            prompt: "确认？",
-            options: [],
-            items: [],
+            items: [{ id: "q-0", prompt: "确认？", options: [], multi_select: false }],
             deferred: false,
             awaiting_parent: false,
             created_at: 2_012,
@@ -544,7 +543,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       { kind: "done", title: "主任务", target: { sessionId: "p-main", turnId: "t-final" } },
     ]);
 
-    // 4. 无关会话繁忙/排队、子会话已独立或已归档均不抑制父完成，已独立子会话自身完成也正常提醒。
+    // 4. 无关会话繁忙/排队与已归档子会话均不抑制父完成，独立会话自身完成正常提醒。
     const otherParent = makeSession({ id: "p-other", title: "别的主会话", status: "running" });
     const otherChild = makeSession({
       id: "c-other",
@@ -560,26 +559,13 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       archived: true,
     });
     useMesh.setState({
-      sessions: [parent, child, otherParent, otherChild, archivedChild],
+      sessions: [parent, otherParent, otherChild, archivedChild],
       queues: { "p-other": [q1] },
     });
 
-    const afterDetach = ingest([
-      {
-        seq: 15,
-        ts: 2_015,
-        session_id: "c-1",
-        event: {
-          type: "session_updated",
-          session: { ...child, parent_id: null, status: "running" },
-        },
-      },
-      fin(16, "p-main", "t-after-detach"),
-      fin(17, "c-1", "t-child-detached"),
-    ]);
-    expect(afterDetach.map((a) => [a.kind, a.target?.sessionId, a.target?.turnId])).toEqual([
-      ["done", "p-main", "t-after-detach"],
-      ["done", "c-1", "t-child-detached"],
+    const isolatedDone = ingest([fin(15, "p-main", "t-isolated"), fin(16, "p-other", "t-other")]);
+    expect(isolatedDone.map((a) => [a.kind, a.target?.sessionId, a.target?.turnId])).toEqual([
+      ["done", "p-main", "t-isolated"],
     ]);
   });
 });

@@ -275,8 +275,8 @@ describe("timeline contextHistory & cross-page stitching", () => {
           tool: "run",
           command: "cargo test",
           reason: null,
-          decision: "allow_once",
-          by: "local",
+          decision: "allow",
+          by: "human",
           resolvedAt: 1_041_000,
           cancelled: false,
         },
@@ -438,6 +438,9 @@ describe("timeline contextHistory & cross-page stitching", () => {
       context_used: 126_500,
       context_limit: 1_000_000,
       parent_id: null,
+      external_id: null,
+      unread: false,
+      pinned_at: null,
       created_at: Date.now() - 60_000,
       updated_at: Date.now(),
       archived: false,
@@ -447,10 +450,8 @@ describe("timeline contextHistory & cross-page stitching", () => {
     const future = Date.now() + 2 * 3_600_000;
     const mkBucket = (label: string, remaining_percent: number) => ({
       label,
-      source: "official" as const,
       remaining_percent,
       resets_at: future,
-      detail: null,
     });
     const geminiSession = mkSession({});
     const claudeOnAgy = mkSession({ id: "s-claude", model: "claude-opus-5-5" });
@@ -464,21 +465,18 @@ describe("timeline contextHistory & cross-page stitching", () => {
           logged_in: true,
           plan_label: "Plus",
           buckets: [mkBucket("5 小时", 78), mkBucket("7 天", 36)],
-          updated_at: Date.now(),
         },
         {
           provider: "claude",
           logged_in: false,
           plan_label: null,
           buckets: [],
-          updated_at: Date.now(),
         },
         {
           provider: "agy",
           logged_in: true,
           plan_label: "Antigravity",
           buckets: [mkBucket("Gemini · 5 小时", 84), mkBucket("Claude / GPT · 5 小时", 0)],
-          updated_at: Date.now(),
         },
       ],
     });

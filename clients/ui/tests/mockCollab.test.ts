@@ -38,7 +38,7 @@ async function boot(scenario?: MockScenario) {
     return r;
   };
   const list = async () => {
-    const r = await call({ type: "list_sessions" });
+    const r = await call({ type: "list_sessions", include_archived: true, query: null });
     if (r.type !== "sessions") throw new Error("expected sessions");
     return r.sessions;
   };

@@ -87,7 +87,7 @@ describe("搜索与筛选能力", () => {
     );
     const trigger = await findByTitle("全部分支");
     fireEvent.click(trigger);
-    const input = getByPlaceholderText("搜索分支（支持多关键词）…");
+    const input = getByPlaceholderText("搜索分支…");
     fireEvent.change(input, { target: { value: "origin" } });
     expect(queryByText("HEAD -> main")).toBeTruthy();
     fireEvent.click(await findByText("origin/main"));
@@ -152,23 +152,36 @@ describe("搜索与筛选能力", () => {
 
   it("ChatSearchBar 的匹配函数支持消息、回复与工具内容多关键词匹配", () => {
     const entries: Entry[] = [
-      { key: "u1", kind: "user", text: "帮我查一下 relay 加密握手", images: [] },
+      { key: "u1", kind: "user", ts: 1, text: "帮我查一下 relay 加密握手", images: [] },
       {
         key: "t1",
         kind: "turn",
-        done: true,
+        ts: 2,
+        state: "done",
+        error: null,
+        finishedAt: 3,
+        durationMs: 1,
+        waitMs: 0,
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        usage: null,
+        retry: null,
+        compactFrom: null,
+        genMs: 0,
+        genEstTokens: 0,
+        lastStreamAt: null,
+        streamSamples: [],
         parts: [
           { id: "p1", kind: "text", text: "已核对 X25519 密钥交换与防重放校验" },
           {
-            id: "p2",
+            id: "c1",
             kind: "tool",
-            callId: "c1",
             name: "bash",
-            category: "shell",
             input: "cargo test -p mesh-transport",
             output: "test result: ok",
-            done: true,
             ok: true,
+            startedAt: 2,
+            durationMs: 1,
           },
         ],
       },
@@ -201,13 +214,13 @@ describe("搜索与筛选能力", () => {
     fireEvent.change(procFilter, { target: { value: "CI passed" } });
     await procView.findByText(/匹配 1 \/ \d+ 行/);
     fireEvent.change(procFilter, { target: { value: "not-found-xyz" } });
-    await procView.findByText("（无匹配日志行）");
+    await procView.findByText("无匹配日志行");
     cleanup();
 
     const hubView = render(<HubServicePage />);
     fireEvent.click(await hubView.findByText("查看"));
     await hubView.findByText(/MeshAgent Hub 已启动/);
-    const hubFilter = hubView.getByPlaceholderText("筛选日志（多关键词用空格分隔）…");
+    const hubFilter = hubView.getByPlaceholderText("筛选日志…");
     fireEvent.change(hubFilter, { target: { value: "INFO 已启动" } });
     await hubView.findByText(/匹配 1 \/ \d+ 行/);
   });
@@ -223,6 +236,8 @@ describe("搜索与筛选能力", () => {
       supports_thinking: false,
       default_thinking: false,
       supports_image: true,
+      context_tiers: [],
+      default_context_tier: null,
     });
     const manyModels = Array.from({ length: 9 }, (_, i) =>
       makeModel(`model-${i + 1}`, i === 6 ? "Claude Opus 4.6" : `Model ${i + 1}`),
@@ -253,14 +268,11 @@ describe("搜索与筛选能力", () => {
           plan_label: "Antigravity",
           buckets: [
             {
-              source: "official",
               label: "Gemini · 7 天",
               remaining_percent: 100,
               resets_at: future,
-              detail: null,
             },
           ],
-          updated_at: Date.now(),
         },
       ],
     });
@@ -411,7 +423,7 @@ describe("搜索与筛选能力", () => {
     const { findByText, getByPlaceholderText, queryByText } = render(<HubServicePage />);
     fireEvent.click(await findByText("查看"));
     await findByText(/MeshAgent Hub 已启动/);
-    const filterInput = getByPlaceholderText("筛选日志（多关键词用空格分隔）…");
+    const filterInput = getByPlaceholderText("筛选日志…");
     fireEvent.change(filterInput, { target: { value: "INFO" } });
     fireEvent.keyDown(filterInput, { key: "Escape" });
     expect((filterInput as HTMLInputElement).value).toBe("");

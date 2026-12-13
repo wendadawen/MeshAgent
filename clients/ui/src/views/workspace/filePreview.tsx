@@ -11,6 +11,7 @@ import { loadCanvasData } from "../../state/canvas";
 import { useMesh } from "../../state/store";
 import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
+import { formatBytes } from "../../state/format";
 import {
   handleMarkdownLink,
   isAbsoluteFilePath,
@@ -22,7 +23,6 @@ import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
-import { formatBytes } from "./FilterInput";
 import { base64ToBytes, EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";

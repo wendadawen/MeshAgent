@@ -20,7 +20,7 @@ use tokio::time::{Duration, Instant, timeout};
 pub mod pairing;
 
 pub const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct TempDir(PathBuf);
 
@@ -42,18 +42,18 @@ impl Drop for TempDir {
     }
 }
 
-pub struct ServerGuard {
+struct ServerGuard {
     handle: Option<ServerHandle>,
 }
 
 impl ServerGuard {
-    pub fn new(handle: ServerHandle) -> Self {
+    fn new(handle: ServerHandle) -> Self {
         Self {
             handle: Some(handle),
         }
     }
 
-    pub fn shutdown(&mut self) {
+    fn shutdown(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.shutdown();
         }
@@ -247,7 +247,7 @@ pub fn session_from(reply: Reply) -> Result<Session, String> {
     }
 }
 
-pub fn message_accepted(reply: Reply) -> Result<(bool, Option<String>), String> {
+fn message_accepted(reply: Reply) -> Result<(bool, Option<String>), String> {
     match reply {
         Reply::MessageAccepted { queued, queue_id } => Ok((queued, queue_id)),
         other => Err(format!("期望消息受理，实际 {other:?}")),
@@ -341,7 +341,7 @@ pub fn is_user(env: &EventEnvelope, session_id: &str, text: &str) -> bool {
         && matches!(&env.event, Event::UserMessage { text: body, .. } if body == text)
 }
 
-pub fn is_turn_started(env: &EventEnvelope, session_id: &str) -> bool {
+fn is_turn_started(env: &EventEnvelope, session_id: &str) -> bool {
     env.session_id.as_deref() == Some(session_id) && matches!(env.event, Event::TurnStarted { .. })
 }
 

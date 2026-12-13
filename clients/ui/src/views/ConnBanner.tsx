@@ -6,7 +6,7 @@ import { errorText } from "../state/errors";
 import { startHub, setHubNetwork } from "../state/hubActions";
 import { useHubStatus } from "../state/selectors";
 import { useMesh } from "../state/store";
-import styles from "./ConnBanner.module.css";
+import styles from "./Banner.module.css";
 
 export function ConnBanner() {
   const connection = useMesh((s) => s.connection);
@@ -16,7 +16,7 @@ export function ConnBanner() {
   if (busy || connection.state === "connected" || connection.state === "connecting") return null;
   if (localStopped) {
     return (
-      <div className={styles.conn}>
+      <div className={`${styles.banner} ${styles.warn}`}>
         <Icon name="power" size={13} />
         Hub 服务已停止
         <Button size="xs" variant="primary" onClick={() => void startHub()}>
@@ -33,7 +33,7 @@ export function ConnBanner() {
     ) : null;
   if (connection.state === "disconnected" && connection.reason) {
     return (
-      <div className={styles.conn}>
+      <div className={`${styles.banner} ${styles.warn}`}>
         <Icon name="alert" size={13} />
         无法连接 {hubName}：{errorText(connection.reason)}
         {reset}
@@ -42,7 +42,7 @@ export function ConnBanner() {
   }
   if (connection.state !== "reconnecting") return null;
   return (
-    <div className={styles.conn}>
+    <div className={`${styles.banner} ${styles.warn}`}>
       <Icon name="spin" size={13} spin />与 {hubName} 的连接已断开，正在重连（第{" "}
       {connection.attempt} 次）
       {reset}

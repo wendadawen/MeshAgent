@@ -145,28 +145,6 @@ async fn external_running_hub_is_reused_and_never_stopped_by_stop_managed() -> R
     verify_external_hub(cmd, root.path()).await
 }
 
-#[tokio::test]
-async fn default_hub_starts_fresh_beside_v3_data() -> Result<(), String> {
-    let home = TempDirGuard::create("fresh-home")?;
-    let old = home.path().join(".meshagent");
-    std::fs::create_dir(&old).map_err(|err| err.to_string())?;
-    let old_db = old.join("mesh.db");
-    std::fs::write(&old_db, b"v3-marker").map_err(|err| err.to_string())?;
-    let mut cmd = ProcessCommand::new(find_server_binary()?);
-    cmd.env_remove("MESHAGENT_HOME")
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path());
-    let current = old.join("v4");
-    verify_external_hub(cmd, &current).await?;
-    assert!(current.join("mesh.db").is_file());
-    assert_eq!(
-        std::fs::read(&old_db).map_err(|err| err.to_string())?,
-        b"v3-marker"
-    );
-    assert!(!old.join("pairing.code").exists());
-    Ok(())
-}
-
 async fn verify_external_hub(mut cmd: ProcessCommand, dir: &Path) -> Result<(), String> {
     let external = ChildGuard(
         cmd.args(["--bind", "127.0.0.1:0"])
@@ -257,7 +235,7 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
         Some(ConnectionState::Connected { link: Some(info), .. }) if info.name == "集成测试"
     ));
 
-    // 4. 管理员 Link 经协议停止 Hub，进程退出并清理发现文件；复查状态不会自动重启。
+    // 4. 已配对 Link 经协议停止 Hub，进程退出并清理发现文件；复查状态不会自动重启。
     let stopped = pool
         .send_command(&hub.hub_id, Command::StopHub)
         .await

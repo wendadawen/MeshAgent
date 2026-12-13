@@ -253,7 +253,7 @@ function AutoCompactSection(props: {
         <Group title="上下文自动压缩" />
         <Card>
           <Row label="触发阈值">
-            <Value tone="off">默认 ({props.spec.default_label})</Value>
+            <Value tone="off">默认 · {props.spec.default_label}</Value>
           </Row>
         </Card>
       </>

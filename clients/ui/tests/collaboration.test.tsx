@@ -162,7 +162,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
 
       fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
       expect(collab.querySelectorAll("[data-collab-child]")).toHaveLength(4);
-      expect(within(collab).queryByRole("button", { name: "单独继续" })).toBeNull();
       fireEvent.click(within(collab).getByRole("button", { name: /手机视口/ }));
       fireEvent.click(within(collab).getByRole("button", { name: /第 2 轮/ }));
 
@@ -197,7 +196,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     },
   );
 
-  it("归档后保留只读快照，不提供停止全部与单独继续按钮", async () => {
+  it("归档后保留只读快照，不提供停止全部按钮", async () => {
     await bootCollab(async (bridge) => {
       await bridge.invoke(MOCK_HUB_ID, {
         type: "archive_session",
@@ -211,7 +210,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     expect(within(collab).queryByRole("button", { name: "停止全部" })).toBeNull();
     fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
     expect(within(collab).getAllByText("已归档").length).toBeGreaterThan(0);
-    expect(within(collab).queryByRole("button", { name: "单独继续" })).toBeNull();
 
     fireEvent.click(within(collab).getByRole("button", { name: /归档压测/ }));
     fireEvent.click(within(collab).getByRole("button", { name: /第 1 轮/ }));
@@ -438,9 +436,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
         request: {
           id: "q-1",
           session_id: "s-collab-4",
-          prompt: "请选择方案",
-          options: [],
-          items: [],
+          items: [{ id: "qi-1", prompt: "请选择方案", options: [], multi_select: false }],
           deferred: false,
           awaiting_parent: false,
           created_at: 1028,

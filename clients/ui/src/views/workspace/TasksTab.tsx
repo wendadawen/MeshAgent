@@ -437,7 +437,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                           {!logText
                             ? "暂无输出"
                             : filteredLog.active && filteredLog.matched === 0
-                              ? "（无匹配日志行）"
+                              ? "无匹配日志行"
                               : filteredLog.text}
                         </pre>
                       </div>

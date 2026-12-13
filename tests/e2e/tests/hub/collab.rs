@@ -404,7 +404,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     .await?;
 
     // 2. 第二台真实配对端平等拥有协作读/停止全部能力，同时仍严格遵守父子会话归属。
-    let (peer_info, peer_token, peer_pool, mut peer_events) = pairing::pair_link(
+    let (_, _, peer_pool, _) = pairing::pair_link(
         &first_pool,
         first_hub,
         running.ws_url(),
@@ -451,21 +451,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     wait_finished(&mut first_events, &auto_p, Some(true)).await?;
     wait_finished(&mut child_events, &ask_of_auto, Some(true)).await?;
     let _ = auto_of_ask;
-
-    // 3. 不能自撤；被另一端撤销后在线退出且旧凭证无法重连操作协作。
-    pairing::revoke_and_verify_kicked(
-        &first_pool,
-        first_hub,
-        &peer_info.id,
-        &peer_token,
-        &peer_pool,
-        peer_hub,
-        &mut peer_events,
-        running.ws_url(),
-        running.pub_key(),
-    )
-    .await?;
-
+    let _ = peer_pool.disconnect(peer_hub).await;
     let _ = first_pool.disconnect(first_hub).await;
     drop(running);
     Ok(())

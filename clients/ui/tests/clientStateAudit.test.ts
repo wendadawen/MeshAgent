@@ -2,14 +2,7 @@
 
 import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  BridgeEvent,
-  ClientBridge,
-  HubConnectionState,
-  HubEntry,
-  LocalHubStatus,
-} from "../src/bridge/interface";
-import { createMockBridge } from "../src/bridge/mock";
+import type { HubConnectionState, HubEntry, LocalHubStatus } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type {
   CollabChild,
@@ -42,6 +35,14 @@ import { usePrefs } from "../src/state/prefs";
 import { ingest, loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import { setDraft } from "../src/state/ui";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testConnectedState,
+  testHub,
+  testHubSettings,
+  testLink,
+} from "./fixtures/bridge";
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -50,39 +51,15 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-const hub = (hubId: string, name: string, url: string): HubEntry => ({
-  hubId,
-  name,
-  lanUrls: [url],
-  relayUrl: null,
-  networkMode: "auto",
-});
-const HUB_A = hub("hub-a", "Hub A", "ws://127.0.0.1:4132/ws");
-const HUB_B = hub("hub-b", "Hub B", "ws://192.168.1.9:4132/ws");
-const SELF_LINK: LinkInfo = {
-  id: "l-self",
-  name: "Mac",
-  last_seen_at: 2,
-};
+const HUB_A = testHub("hub-a", "Hub A", { lanUrls: ["ws://127.0.0.1:4132/ws"] });
+const HUB_B = testHub("hub-b", "Hub B", { lanUrls: ["ws://192.168.1.9:4132/ws"] });
+const SELF_LINK: LinkInfo = testLink("l-self", "Mac", { last_seen_at: 2 });
 
 const sess = (id: string, title: string, extra?: Partial<Session>) =>
   makeSession({ id, title, provider: "codex", model: "gpt-5.6-sol", ...extra });
 
-const connectedOf = (entry: HubEntry): HubConnectionState => ({
-  state: "connected",
-  server: {
-    node_id: entry.hubId,
-    name: entry.name,
-    version: "0.5.31",
-    platform: "macos",
-    data_dir: "/tmp/mesh",
-    log_path: "/tmp/mesh/server.log",
-  },
-  link: SELF_LINK,
-  latestSeq: 10,
-  latencyMs: 2,
-  via: "lan",
-});
+const connectedOf = (entry: HubEntry): HubConnectionState =>
+  testConnectedState(entry.hubId, entry.name, { link: SELF_LINK, latestSeq: 10, latencyMs: 2 });
 
 const env = (seq: number, session_id: string | null, event: MeshEvent): EventEnvelope => ({
   seq,
@@ -91,16 +68,8 @@ const env = (seq: number, session_id: string | null, event: MeshEvent): EventEnv
   event,
 });
 
-const settingsOf = (name: string, extra?: Partial<HubSettings>): HubSettings => ({
-  name,
-  idle_minutes: 15,
-  enabled_models: {},
-  delegated_models: {},
-  auto_compact: {},
-  model_prefs: { by_provider: {} },
-  relay_url: null,
-  ...extra,
-});
+const settingsOf = (name: string, extra?: Partial<HubSettings>): HubSettings =>
+  testHubSettings(name, extra);
 
 const detailOf = (
   session: Session,
@@ -125,15 +94,11 @@ function makeHarness(opts: {
   onInvoke?: (hubId: string, cmd: Command) => Promise<Reply> | Reply | undefined;
 }) {
   let hubs = [...(opts.hubs ?? [HUB_A, HUB_B])];
-  const listeners = new Set<(e: BridgeEvent) => void>();
   const states = new Map<string, HubConnectionState>();
-  const emit = (e: BridgeEvent) => listeners.forEach((fn) => fn(e));
   const connectCalls: string[] = [];
-  const base = createMockBridge();
 
-  const bridge: ClientBridge = {
-    ...base,
-    capabilities: { ...base.capabilities, canStartLocalHub: true, canAutoUpdate: true },
+  const { bridge, emit } = createTestBridge({
+    capabilities: { canStartLocalHub: true, canAutoUpdate: true },
     listHubs: async () => [...hubs],
     pairHub: async (code) => {
       const entry = opts.pairHub ? await opts.pairHub(code) : HUB_A;
@@ -156,26 +121,21 @@ function makeHarness(opts: {
       emit({ kind: "state_changed", hubId, connection: st });
     },
     getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    subscribe: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
     localHubStatus: () =>
       opts.localHub
         ? opts.localHub()
         : Promise.resolve({ supported: true, running: true, pairingCode: null }),
-    startLocalHub: async () => undefined,
-    takePendingNotification: async () => null,
     invoke: async (hubId, cmd): Promise<Reply> => {
       const custom = await opts.onInvoke?.(hubId, cmd);
       if (custom) return custom;
-      if (cmd.type === "list_sessions")
-        return { type: "sessions", sessions: opts.sessionsByHub?.[hubId] ?? [] };
-      if (cmd.type === "list_providers") return { type: "providers", providers: PROVIDERS };
-      if (cmd.type === "get_hub_settings") return { type: "hub_settings", ...settingsOf(hubId) };
-      if (cmd.type === "list_links") return { type: "links", links: [SELF_LINK] };
-      if (cmd.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
-      if (cmd.type === "probe_provider_quotas") return { type: "quotas", quotas: [] };
-      return { type: "ok" };
+      return defaultHubReply(cmd, {
+        name: hubId,
+        sessions: opts.sessionsByHub?.[hubId] ?? [],
+        providers: PROVIDERS,
+        links: [SELF_LINK],
+      });
     },
-  };
+  });
   return { bridge, emit, connectCalls, setHubs: (next: HubEntry[]) => (hubs = next) };
 }
 

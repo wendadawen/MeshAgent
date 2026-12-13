@@ -16,14 +16,14 @@ import {
 import { Dialog } from "../../components/overlays";
 import * as conn from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { relAgo } from "../../state/format";
+import { formatBytes, relAgo } from "../../state/format";
 import { readServerLog } from "../../state/workspace";
 import * as hubActions from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useModalBack, useNow } from "../hooks";
-import { FilterInput, filterLogLines, formatBytes } from "../workspace/FilterInput";
+import { FilterInput, filterLogLines } from "../workspace/FilterInput";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
@@ -257,7 +257,7 @@ function ServerLogModal(props: {
       <FilterInput
         className={styles.logFilter}
         value={filter}
-        placeholder="筛选日志（多关键词用空格分隔）…"
+        placeholder="筛选日志…"
         ariaLabel="筛选 Hub 服务日志"
         clearLabel="清空筛选"
         onChange={setFilter}

@@ -6,7 +6,7 @@ import { upgradeLocalHub } from "../state/hubActions";
 import { useHubStatus } from "../state/selectors";
 import { useMesh } from "../state/store";
 import { dismissUpdateBanner, installUpdate, useUpdater } from "../state/updater";
-import styles from "./UpdateBanner.module.css";
+import styles from "./Banner.module.css";
 
 export function UpdateBanner() {
   const update = useUpdater((s) => s.state);
@@ -17,7 +17,7 @@ export function UpdateBanner() {
   if (update.status === "available") {
     if (dismissed !== update.version) {
       return (
-        <div className={styles.banner}>
+        <div className={`${styles.banner} ${styles.accent}`}>
           <Icon name="download" size={13} />
           发现新版本 v{update.version}
           <Button size="xs" variant="primary" onClick={() => void installUpdate()}>
@@ -33,7 +33,7 @@ export function UpdateBanner() {
 
   if (update.status === "downloading") {
     return (
-      <div className={styles.banner}>
+      <div className={`${styles.banner} ${styles.accent}`}>
         <Icon name="spin" size={13} spin />
         正在下载 v{update.version}（{update.percent}%）
       </div>
@@ -42,7 +42,7 @@ export function UpdateBanner() {
 
   if (update.status === "installing") {
     return (
-      <div className={styles.banner}>
+      <div className={`${styles.banner} ${styles.accent}`}>
         <Icon name="spin" size={13} spin />
         正在准备安装 v{update.version}…
       </div>
@@ -51,7 +51,7 @@ export function UpdateBanner() {
 
   if (localOutdated) {
     return (
-      <div className={styles.banner}>
+      <div className={`${styles.banner} ${styles.accent}`}>
         <Icon name="restore" size={13} />
         本机 Hub 仍在运行旧版 v{localOutdated.serverVersion}（当前应用 v{localOutdated.appVersion}）
         <Button size="xs" variant="primary" disabled={busy} onClick={() => void upgradeLocalHub()}>

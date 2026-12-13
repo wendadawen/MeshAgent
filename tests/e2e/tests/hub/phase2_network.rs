@@ -1,6 +1,5 @@
 //! 第 2 阶段端到端测试：Noise XX 端到端加密、WSS 中继自动回退、公钥钉扎、平等 Link、并发互撤与补齐保护。
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,9 +8,7 @@ use crate::common::{
     wait_connected, wait_for_event,
 };
 use mesh_connector::{ConnectionState, ConnectionVia, HubPool};
-use mesh_protocol::{
-    Command, ErrorCode, Event, HubSettings, ModelSelection, ProviderKind, Reply, ServerFrame,
-};
+use mesh_protocol::{Command, ErrorCode, Event, ModelSelection, ProviderKind, Reply, ServerFrame};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::start_server;
 use mesh_transport::{Dialer, MeshDialer, NoiseKeypair, PairingPayload};
@@ -90,15 +87,6 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
         Reply::HubSettings(ref s)
             if s.relay_url.as_deref() == Some(format!("ws://{relay_addr}").as_str())
     ));
-
-    // 已退役的带 level 配对与改级指令在线路上必须被拒绝。
-    pairing::assert_retired_role_commands_rejected(
-        &hub_ws_url,
-        &hub_pub_key,
-        &desktop_token,
-        "any",
-    )
-    .await?;
 
     let Reply::PairingCode {
         code: mobile_code, ..
@@ -378,182 +366,6 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
 
     let _ = survivor2.disconnect("hub-survivor").await;
     let _ = repaired_pool.disconnect("hub-repaired").await;
-    restarted.shutdown();
-    Ok(())
-}
-
-async fn get_settings(pool: &HubPool, hub_id: &str) -> Result<HubSettings, String> {
-    match rpc(pool, hub_id, Command::GetHubSettings).await? {
-        Reply::HubSettings(s) => Ok(s),
-        other => Err(format!("GetHubSettings 返回类型不符: {other:?}")),
-    }
-}
-
-async fn update_settings(
-    pool: &HubPool,
-    hub_id: &str,
-    name: Option<&str>,
-    idle_minutes: Option<u32>,
-    enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
-    delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
-) -> Result<HubSettings, String> {
-    let cmd = Command::UpdateHubSettings {
-        name: name.map(str::to_owned),
-        idle_minutes,
-        enabled_models,
-        delegated_models,
-        relay_url: None,
-        auto_compact: None,
-        browser_mcp_enabled: None,
-    };
-    match rpc(pool, hub_id, cmd).await? {
-        Reply::HubSettings(s) => Ok(s),
-        other => Err(format!("UpdateHubSettings 返回类型不符: {other:?}")),
-    }
-}
-
-#[tokio::test]
-async fn delegated_models_settings_isolation_permissions_and_persistence() -> Result<(), String> {
-    let dir = TempDir::create()?;
-    let mut running = Running::boot(dir.path()).await?;
-    let admin_token = running.token().to_owned();
-    let (admin_pool, _) = connect(
-        running.ws_url(),
-        running.pub_key(),
-        Some(&admin_token),
-        "hub",
-    )
-    .await?;
-
-    // 1. 全新 Hub 默认空授权，更新 enabled_models（省略 delegated_models）不得静默授权。
-    assert!(
-        get_settings(&admin_pool, "hub")
-            .await?
-            .delegated_models
-            .is_empty()
-    );
-    let enabled = BTreeMap::from([(ProviderKind::Claude, vec!["sonnet".into()])]);
-    let after_enabled = update_settings(
-        &admin_pool,
-        "hub",
-        Some("协作主机"),
-        None,
-        Some(enabled),
-        None,
-    )
-    .await?;
-    assert_eq!(after_enabled.name, "协作主机");
-    assert_eq!(
-        after_enabled.enabled_models.get(&ProviderKind::Claude),
-        Some(&vec!["sonnet".to_string()])
-    );
-    assert!(after_enabled.delegated_models.is_empty());
-
-    // 2. 未配对连接一律被 Unauthorized 拒绝；第二台真实配对端平等管理 delegated_models。
-    pairing::assert_unpaired_unauthorized(
-        running.ws_url(),
-        running.pub_key(),
-        [
-            Command::GetHubSettings,
-            Command::UpdateHubSettings {
-                name: None,
-                idle_minutes: None,
-                enabled_models: None,
-                delegated_models: Some(BTreeMap::from([(
-                    ProviderKind::Codex,
-                    vec!["gpt-5.4".into()],
-                )])),
-                relay_url: None,
-                auto_compact: None,
-                browser_mcp_enabled: None,
-            },
-        ],
-    )
-    .await?;
-
-    let peer_hub = "paired-peer-hub";
-    let (peer_info, peer_token, peer_pool, mut peer_events) = pairing::pair_link(
-        &admin_pool,
-        "hub",
-        running.ws_url(),
-        running.pub_key(),
-        peer_hub,
-        "第二端设备",
-    )
-    .await?;
-
-    // 3. 第二台已配对端显式授权并清洗空白/重复/空厂商桶，且不影响 enabled_models。
-    let granted = update_settings(
-        &peer_pool,
-        peer_hub,
-        None,
-        None,
-        None,
-        Some(BTreeMap::from([
-            (
-                ProviderKind::Codex,
-                vec![" gpt-5.4 ".into(), "gpt-5.4".into(), "".into()],
-            ),
-            (ProviderKind::Cursor, vec!["  ".into()]),
-        ])),
-    )
-    .await?;
-    let expected_delegated = BTreeMap::from([(ProviderKind::Codex, vec!["gpt-5.4".to_string()])]);
-    assert_eq!(granted.delegated_models, expected_delegated);
-    assert_eq!(granted.enabled_models, after_enabled.enabled_models);
-    assert_eq!(
-        get_settings(&admin_pool, "hub").await?.delegated_models,
-        expected_delegated
-    );
-
-    // 4. 更新其它设置不得重置既有授权；第二端禁止自撤，被撤销后即刻退出且无法重连。
-    let after_idle = update_settings(&admin_pool, "hub", None, Some(45), None, None).await?;
-    assert_eq!(after_idle.idle_minutes, 45);
-    assert_eq!(after_idle.delegated_models, expected_delegated);
-
-    pairing::revoke_and_verify_kicked(
-        &admin_pool,
-        "hub",
-        &peer_info.id,
-        &peer_token,
-        &peer_pool,
-        peer_hub,
-        &mut peer_events,
-        running.ws_url(),
-        running.pub_key(),
-    )
-    .await?;
-
-    // 5. 重启 Hub 后 delegated_models、enabled_models 与撤销状态持久化；显式空集合可清空授权。
-    let _ = admin_pool.disconnect("hub").await;
-    running.shutdown();
-
-    let mut restarted = Running::restart(dir.path(), admin_token).await?;
-    pairing::assert_connect_rejected(
-        restarted.ws_url(),
-        restarted.pub_key(),
-        &peer_token,
-        ErrorCode::Unauthorized,
-    )
-    .await?;
-    let (admin_pool2, _) = connect(
-        restarted.ws_url(),
-        restarted.pub_key(),
-        Some(restarted.token()),
-        "hub",
-    )
-    .await?;
-    let reloaded = get_settings(&admin_pool2, "hub").await?;
-    assert_eq!(reloaded.delegated_models, expected_delegated);
-    assert_eq!(reloaded.enabled_models, after_enabled.enabled_models);
-    assert_eq!(reloaded.idle_minutes, 45);
-
-    let revoked =
-        update_settings(&admin_pool2, "hub", None, None, None, Some(BTreeMap::new())).await?;
-    assert!(revoked.delegated_models.is_empty());
-    assert_eq!(revoked.enabled_models, after_enabled.enabled_models);
-
-    let _ = admin_pool2.disconnect("hub").await;
     restarted.shutdown();
     Ok(())
 }

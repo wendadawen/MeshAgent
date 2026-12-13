@@ -2,14 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type {
-  BridgeEvent,
-  ClientBridge,
-  HubConnectionState,
-  HubEntry,
-  NotifyTarget,
-} from "../src/bridge/interface";
-import { createMockBridge } from "../src/bridge/mock";
+import type { HubConnectionState, HubEntry, NotifyTarget } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { Command, ImageAttachment, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
@@ -19,6 +12,12 @@ import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { draftOf, setDraft } from "../src/state/ui";
 import { Composer } from "../src/views/composer/Composer";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testConnectedState,
+  testHub,
+} from "./fixtures/bridge";
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -32,31 +31,12 @@ const SESSION_BASE = { provider: "cursor", model: "grok-4.7" } as const;
 const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
   makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
 
-const makeHub = (hubId: string, name: string): HubEntry => ({
-  hubId,
-  name,
-  lanUrls: ["ws://127.0.0.1:9000"],
-  relayUrl: null,
-  networkMode: "auto",
-});
+const makeHub = (hubId: string, name: string): HubEntry =>
+  testHub(hubId, name, { lanUrls: ["ws://127.0.0.1:9000"] });
 
 const IMG_A: ImageAttachment = { name: "a.png", mime_type: "image/png", data_base64: "QUFB" };
 const IMG_NEW_A: ImageAttachment = { name: "n.png", mime_type: "image/png", data_base64: "TkVX" };
 const IMG_B: ImageAttachment = { name: "b.jpg", mime_type: "image/jpeg", data_base64: "QkJC" };
-
-const BASE_REPLIES: Partial<Record<Command["type"], Reply>> = {
-  list_providers: { type: "providers", providers: PROVIDERS },
-  list_links: { type: "links", links: [] },
-  list_external_mcps: { type: "external_mcps", servers: [] },
-  probe_provider_quotas: { type: "quotas", quotas: [] },
-  current_link: {
-    type: "link",
-    id: "l1",
-    name: "Mac",
-    paired_at: 1,
-    last_seen_at: 1,
-  },
-};
 
 interface HubFixture {
   entry: HubEntry;
@@ -68,13 +48,9 @@ interface HubFixture {
 function createHarness(fixtures: HubFixture[]) {
   let hubs = fixtures.map((f) => f.entry);
   const map = new Map(fixtures.map((f) => [f.entry.hubId, f]));
-  const listeners = new Set<(e: BridgeEvent) => void>();
   const states = new Map<string, HubConnectionState>();
   const invoked: Array<{ hubId: string; command: Command }> = [];
-  const emit = (e: BridgeEvent) => listeners.forEach((fn) => fn(e));
-  const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
-  const bridge: ClientBridge = {
-    ...createMockBridge(),
+  const { bridge, emit } = createTestBridge({
     listHubs: async () => [...hubs],
     pairHub: async (code) => {
       const target = map.get(code)?.entry ?? makeHub(code, code);
@@ -87,20 +63,7 @@ function createHarness(fixtures: HubFixture[]) {
     },
     connect: async (hubId) => {
       const entry = map.get(hubId)!.entry;
-      const next: HubConnectionState = {
-        state: "connected",
-        server: {
-          node_id: `node-${hubId}`,
-          name: entry.name,
-          version: "0.5.31",
-          platform: "macos",
-          data_dir: "/tmp",
-          log_path: "",
-        },
-        latestSeq: 1,
-        latencyMs: 2,
-        via: "lan",
-      };
+      const next = testConnectedState(hubId, entry.name, { latencyMs: 2 });
       states.set(hubId, next);
       emit({ kind: "state_changed", hubId, connection: next });
     },
@@ -110,29 +73,13 @@ function createHarness(fixtures: HubFixture[]) {
       emit({ kind: "state_changed", hubId, connection: next });
     },
     getHubState: async (hubId) => states.get(hubId) ?? { state: "disconnected", reason: null },
-    subscribe: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
-    takePendingNotification: async () => null,
     invoke: async (hubId, command) => {
       invoked.push({ hubId, command });
       const fix = map.get(hubId);
       const custom = fix?.onInvoke?.(command);
       if (custom !== undefined) return custom;
-      if (command.type === "list_sessions") {
-        return fix?.pendingList
-          ? fix.pendingList.promise
-          : { type: "sessions", sessions: fix?.sessions ?? [] };
-      }
-      if (command.type === "get_hub_settings") {
-        return {
-          type: "hub_settings",
-          name: fix?.entry.name ?? hubId,
-          idle_minutes: 0,
-          enabled_models: {},
-          delegated_models: {},
-          auto_compact: {},
-          model_prefs: {},
-          relay_url: null,
-        };
+      if (command.type === "list_sessions" && fix?.pendingList) {
+        return fix.pendingList.promise;
       }
       if (command.type === "get_session") {
         return {
@@ -147,9 +94,15 @@ function createHarness(fixtures: HubFixture[]) {
           pending_questions: [],
         };
       }
-      return BASE_REPLIES[command.type] ?? { type: "ok" };
+      return defaultHubReply(command, {
+        name: fix?.entry.name ?? hubId,
+        sessions: fix?.sessions ?? [],
+        providers: PROVIDERS,
+        settings: { idle_minutes: 0 },
+      });
     },
-  };
+  });
+  const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
   return { bridge, map, invoked, tap };
 }
 

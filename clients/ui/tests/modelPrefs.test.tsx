@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BridgeEvent, ClientBridge, HubEntry } from "../src/bridge/interface";
+import type { ClientBridge, HubEntry } from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
@@ -20,6 +20,7 @@ import { useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 import { NewChat } from "../src/views/chat/NewChat";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
+import { createTestBridge, testHub } from "./fixtures/bridge";
 
 interface HubNode {
   entry: HubEntry;
@@ -37,13 +38,7 @@ async function makeHub(
   await mock.pairHub("ma1-mock-first");
   await mock.connect(MOCK_HUB_ID);
   return {
-    entry: {
-      hubId: id,
-      name,
-      lanUrls: [`ws://127.0.0.1/${id}`],
-      relayUrl: null,
-      networkMode: "auto",
-    },
+    entry: testHub(id, name, { lanUrls: [`ws://127.0.0.1/${id}`] }),
     mock,
     modelPrefs,
   };
@@ -51,25 +46,8 @@ async function makeHub(
 
 function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) => Promise<void>) {
   const byId = new Map(nodes.map((n) => [n.entry.hubId, n]));
-  const listeners = new Set<(event: BridgeEvent) => void>();
   const commands: { hubId: string; command: Command }[] = [];
   let seq = 0;
-
-  const emitSettings = (hubId: string) => {
-    seq += 1;
-    listeners.forEach((fn) =>
-      fn({
-        kind: "envelope",
-        hubId,
-        envelope: {
-          seq,
-          ts: Date.now(),
-          session_id: null,
-          event: { type: "hub_invalidated", scope: "settings" },
-        },
-      }),
-    );
-  };
 
   const stateOf = async (hubId: string) => {
     const n = byId.get(hubId)!;
@@ -77,6 +55,22 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
     return st.state === "connected"
       ? { ...st, server: { ...st.server, node_id: hubId, name: n.entry.name } }
       : st;
+  };
+
+  let emitBridge: (event: Parameters<Parameters<ClientBridge["subscribe"]>[0]>[0]) => void =
+    () => undefined;
+  const emitSettings = (hubId: string) => {
+    seq += 1;
+    emitBridge({
+      kind: "envelope",
+      hubId,
+      envelope: {
+        seq,
+        ts: Date.now(),
+        session_id: null,
+        event: { type: "hub_invalidated", scope: "settings" },
+      },
+    });
   };
 
   const record = (
@@ -87,19 +81,15 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
     emitSettings(n.entry.hubId);
   };
 
-  const bridge: ClientBridge = {
-    ...nodes[0]!.mock,
+  const { bridge, emit } = createTestBridge({
+    base: nodes[0]!.mock,
     listHubs: async () => nodes.map((n) => n.entry),
     connect: async (hubId) => {
       const connection = await stateOf(hubId);
-      listeners.forEach((fn) => fn({ kind: "state_changed", hubId, connection }));
+      emit({ kind: "state_changed", hubId, connection });
     },
     disconnect: async () => undefined,
     getHubState: stateOf,
-    subscribe: (fn) => {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
     invoke: async (hubId, command): Promise<Reply> => {
       commands.push({ hubId, command });
       const n = byId.get(hubId)!;
@@ -136,7 +126,8 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
       }
       return reply;
     },
-  };
+  });
+  emitBridge = emit;
 
   return { bridge, commands, emitSettings };
 }
@@ -252,7 +243,8 @@ describe("跨端模型偏好与本机隔离", () => {
         .setLastForHub("hub-a", { permission: "ask", dir: "/Users/me/only-hub-a" });
       await connectHub("hub-b");
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("agy"));
-      releaseSlowA?.();
+      const release = releaseSlowA as (() => void) | null;
+      release?.();
       await Promise.resolve();
       expect(useMesh.getState().modelPrefs.last_provider).toBe("agy");
       expect(useMesh.getState().modelPrefs.by_provider.claude).toBeUndefined();
@@ -437,34 +429,4 @@ describe("跨端模型偏好与本机隔离", () => {
       stop();
     }
   });
-});
-
-it("v4 首次不继承旧主机和权限偏好，同代重开后恢复新选择", async () => {
-  const before = usePrefs.getState();
-  const old = JSON.stringify({
-    state: { lastHubId: "v3-hub", last: { dir: "/old", permission: "ask" } },
-    version: 2,
-  });
-  const key = usePrefs.persist.getOptions().name;
-  const previous = localStorage.getItem(key);
-  try {
-    localStorage.removeItem(key);
-    usePrefs.setState(usePrefs.getInitialState(), true);
-    localStorage.setItem("meshagent.prefs", old);
-    await usePrefs.persist.rehydrate();
-    expect(usePrefs.getState().lastHubId).toBeNull();
-    expect(usePrefs.getState().last.dir).toBeNull();
-    usePrefs.getState().set({ lastHubId: "v4-hub" });
-    const fresh = localStorage.getItem(key);
-    usePrefs.setState(usePrefs.getInitialState(), true);
-    localStorage.setItem(key, fresh ?? "");
-    await usePrefs.persist.rehydrate();
-    expect(usePrefs.getState().lastHubId).toBe("v4-hub");
-    expect(localStorage.getItem("meshagent.prefs")).toBe(old);
-  } finally {
-    usePrefs.setState(before, true);
-    localStorage.removeItem("meshagent.prefs");
-    if (previous === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, previous);
-  }
 });

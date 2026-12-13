@@ -390,7 +390,7 @@ export function GitTab(props: { session: Session }) {
             groups={branchGroups}
             icon="branch"
             wide
-            searchPlaceholder="搜索分支（支持多关键词）…"
+            searchPlaceholder="搜索分支…"
             emptyText="没有匹配的分支"
             onChange={(v) => {
               setSelectedBranch(v);

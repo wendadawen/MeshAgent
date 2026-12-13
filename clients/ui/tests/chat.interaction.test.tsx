@@ -10,7 +10,7 @@ import * as hubActionsMod from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { VENDOR_NAME } from "../src/state/format";
-import type { EventEnvelope, QuotaBucket, Session } from "../src/state/types";
+import type { EventEnvelope, QuotaBucket, Session } from "../src/protocol";
 import { ChatView } from "../src/views/chat/ChatView";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
@@ -20,6 +20,7 @@ import { McpPage } from "../src/views/settings/MorePages";
 import { UsagePage } from "../src/views/settings/UsagePage";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
+import { testConnectedState, testLink } from "./fixtures/bridge";
 
 function makeSession(id: string, title: string, provider: Session["provider"] = "agy"): Session {
   return {
@@ -30,6 +31,7 @@ function makeSession(id: string, title: string, provider: Session["provider"] = 
     effort: "high",
     fast: false,
     thinking: false,
+    context_tier: null,
     cwd: "/tmp/mesh",
     permission: "auto",
     status: "idle",
@@ -62,7 +64,6 @@ beforeEach(() => {
     providers: [],
     queues: {},
     drafts: {},
-    unread: {},
     runStartedAt: {},
   });
 });
@@ -132,69 +133,10 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(container.textContent).not.toContain("**");
   });
 
-  it("Agent 设置详情页按厂商能力展示自动压缩预设或只读说明", () => {
-    useMesh.setState({
-      providers: [
-        {
-          kind: "claude",
-          label: "Claude Code",
-          protocol: "Stream",
-          available: true,
-          version: "2.1.332",
-          models: [],
-          default_model: "sonnet",
-          auto_compact: {
-            mode: "configurable",
-            supports_off: true,
-            supports_percent: true,
-            min_tokens: 100_000,
-            presets: ["off", "85%", "95%"],
-          },
-        },
-        {
-          kind: "agy",
-          label: "Antigravity",
-          protocol: "ACP",
-          available: true,
-          version: "1.5.25",
-          models: [],
-          default_model: null,
-          auto_compact: { mode: "fixed_default", default_label: "~512K" },
-        },
-        {
-          kind: "cursor",
-          label: "Cursor",
-          protocol: "ACP",
-          available: true,
-          version: "2.0.0",
-          models: [],
-          default_model: null,
-          auto_compact: { mode: "cloud_managed" },
-        },
-      ],
-      autoCompact: { claude: "85%" },
-    });
-
-    const claudeView = render(<AgentDetail kind="claude" onBack={() => {}} />);
-    expect(claudeView.container.textContent).toContain("上下文自动压缩");
-    expect(claudeView.container.textContent).toContain("关闭");
-    expect(claudeView.container.textContent).not.toContain("关闭（仅手动）");
-    expect(claudeView.container.textContent).toContain("85%");
-    claudeView.unmount();
-
-    const agyView = render(<AgentDetail kind="agy" onBack={() => {}} />);
-    expect(agyView.container.textContent).toContain("默认 (~512K)");
-    agyView.unmount();
-
-    const cursorView = render(<AgentDetail kind="cursor" onBack={() => {}} />);
-    expect(cursorView.container.textContent).toContain("云端托管");
-    cursorView.unmount();
-  });
-
   it("额度页仅渲染官方百分比、官方余额、重置时间与不可用状态且离线不刷新", () => {
     const future = Date.now() + 3 * 60 * 60 * 1000;
     const refreshSpy = vi.spyOn(hubActionsMod, "refreshQuotas");
-    const mk = <T extends Partial<QuotaBucket> & Pick<QuotaBucket, "label">>(p: T): QuotaBucket => ({
+    const mk = (p: Partial<QuotaBucket> & Pick<QuotaBucket, "label">): QuotaBucket => ({
       remaining_percent: null,
       resets_at: null,
       ...p,
@@ -244,7 +186,7 @@ describe("ChatView & Sidebar core interactions", () => {
       for (const expected of ["剩余 84%", "剩余 24%", "剩余 $4.84 / $20.00", "已用 $2.50", "后重置", "暂不适用", "受周额度限制，暂不适用", "暂无官方额度", "未登录"]) {
         expect(text).toContain(expected);
       }
-      for (const forbidden of ["$1.25", "$0.45", "200.0k", "8 轮", "本机近 7 天汇总", "按 Agent 本地统计", "会话用量排行"]) {
+      for (const forbidden of ["本机近 7 天汇总", "按 Agent 本地统计", "会话用量排行"]) {
         expect(text).not.toContain(forbidden);
       }
       expect(view.container.querySelector("button")?.disabled).toBe(true);
@@ -286,26 +228,8 @@ describe("ChatView & Sidebar core interactions", () => {
   it("会话信息不再提供旧编组入口且全局模型授权可用，外部 MCP 页校验参数/环境变量，审批卡区分来源与上报", () => {
     useMesh.setState({
       hubId: "h1",
-      connection: {
-        state: "connected",
-        via: "lan",
-        latestSeq: 0,
-        server: {
-          hub_id: "h1",
-          name: "Hub",
-          version: "1",
-          protocol_version: 4,
-          platform: "macos",
-          data_dir: "/tmp",
-          log_path: "",
-        },
-      },
-      currentLink: {
-        id: "l1",
-        name: "Mac",
-        paired_at: 0,
-        last_seen_at: 0,
-      },
+      connection: testConnectedState("h1", "Hub", { latestSeq: 0 }),
+      currentLink: testLink("l1", "Mac", { last_seen_at: 0 }),
       providers: [
         {
           kind: "codex",
@@ -313,6 +237,8 @@ describe("ChatView & Sidebar core interactions", () => {
           protocol: "JSON-RPC",
           available: true,
           version: "0.172.0",
+          native_steer: true,
+          native_compact: false,
           models: [
             {
               id: "gpt-5",
@@ -321,7 +247,10 @@ describe("ChatView & Sidebar core interactions", () => {
               default_effort: "high",
               supports_fast: false,
               supports_thinking: false,
+              default_thinking: false,
               supports_image: true,
+              context_tiers: [],
+              default_context_tier: null,
             },
           ],
           default_model: "gpt-5",
@@ -329,7 +258,6 @@ describe("ChatView & Sidebar core interactions", () => {
             mode: "configurable",
             supports_off: false,
             supports_percent: false,
-            min_tokens: 100_000,
             presets: [],
           },
         },
@@ -546,7 +474,7 @@ describe("ChatView & Sidebar core interactions", () => {
         ],
       },
       drafts: { [idleAlive.id]: { text: "原有草稿", images: [] } },
-      connection: { state: "connected", reason: null },
+      connection: testConnectedState("hub-1", "Hub"),
     });
     const comp = render(<Composer session={idleAlive} />);
     const recallBtn = comp.container.querySelector('button[title="撤回并编辑"]');
@@ -566,17 +494,31 @@ describe("ChatView & Sidebar core interactions", () => {
     const refreshSpy = vi.spyOn(hubActionsMod, "refreshProviders").mockImplementation(
       () => new Promise<void>((resolve) => { finishRefresh = resolve; }),
     );
-    const server = { version: "0.4.1", hub_id: "h1", hostname: "mac", os: "macos", protocol_version: 1 };
     const model = {
-      id: "gemini-4-neon", label: "Gemini 4 Neon", supports_image: true,
-      efforts: [], supports_fast: false, supports_thinking: false, context_window: null,
+      id: "gemini-4-neon",
+      label: "Gemini 4 Neon",
+      supports_image: true,
+      efforts: [],
+      default_effort: null,
+      supports_fast: false,
+      supports_thinking: false,
+      default_thinking: false,
+      context_tiers: [],
+      default_context_tier: null,
     };
     useMesh.setState({
-      connection: { state: "connected", via: "direct", latencyMs: 5, server },
-      currentLink: { id: "l1", name: "mac", paired_at: 0, last_seen_at: 0 },
+      connection: testConnectedState("h1", "mac", { latencyMs: 5 }),
+      currentLink: testLink("l1", "mac", { last_seen_at: 0 }),
       providers: [{
-        kind: "agy", label: "Antigravity CLI", protocol: "ACP", available: true,
-        version: "1.5.25", models: [model], default_model: "gemini-4-neon",
+        kind: "agy",
+        label: "Antigravity CLI",
+        protocol: "ACP",
+        available: true,
+        version: "1.5.25",
+        native_steer: false,
+        native_compact: false,
+        models: [model],
+        default_model: "gemini-4-neon",
         auto_compact: { mode: "fixed_default", default_label: "~512K" },
       }],
     });

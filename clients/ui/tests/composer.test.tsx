@@ -308,7 +308,7 @@ it("Mac 停止不抢焦点且焦点回归输入框，切换不串草稿，弹窗
   document.body.appendChild(outside);
   outside.focus();
   act(() => {
-    useMesh.setState((s) => ({ dialog: { kind: "new_hub" }, focusTick: s.focusTick + 1 }));
+    useMesh.setState((s) => ({ dialog: { kind: "addHub" }, focusTick: s.focusTick + 1 }));
   });
   expect(document.activeElement).toBe(outside);
   outside.remove();

@@ -30,7 +30,6 @@ function makeTask(partial: Partial<BgTaskInfo> & { id: string; name: string }): 
     started_at: 1_700_000_000_000,
     finished_at: null,
     fire_at: null,
-    log_preview: "",
     ...partial,
   };
 }

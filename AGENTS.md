@@ -18,7 +18,7 @@
 - **Rust Workspace 单向无环依赖**：
   - `crates/protocol`：零内部依赖，唯一数据契约源，自动导出前端 TypeScript 类型至 `clients/ui/src/protocol/generated/`。
   - `crates/transport`：零内部依赖（含 `wss-relay` 盲转中继）。
-  - `crates/execution`：仅依赖 `protocol`，统一约束会话进程边界、PATH 补全与子进程树回收。
+  - `crates/execution`：零内部依赖，负责 PATH 补全与子进程树回收。
   - `crates/providers`：仅依赖 `protocol`、`execution`。
   - `crates/connector`：仅依赖 `protocol`、`transport`。
   - `crates/updater`：零内部依赖，桌面端与移动端共用的更新镜像路由、minisign 验签与安全下载引擎。

@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { checkFrontendRules, checkTauriCommandContract } from "./frontend.mjs";
 
 const ROOT = process.cwd();
 const errors = [];
@@ -154,7 +155,7 @@ function isRustTestOnlyFile(relPath) {
   );
 }
 
-// 4. 检查 Rust 生产代码禁止 unwrap / expect / panic
+// 4. 检查 Rust 生产代码禁止 unwrap / expect / panic / todo / unimplemented / dbg / unsafe
 function checkRustHygiene() {
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
@@ -167,6 +168,7 @@ function checkRustHygiene() {
     const raw = fs.readFileSync(file, "utf8");
     const prod = stripRustTestSection(raw);
     const strippedComments = prod
+      .replace(/\/\*[\s\S]*?\*\//g, "")
       .split("\n")
       .filter((line) => !line.trimStart().startsWith("//"))
       .join("\n");
@@ -179,275 +181,11 @@ function checkRustHygiene() {
     if (/\bpanic!\s*\(/.test(strippedComments)) {
       fail("rust-no-panic", `${r} 生产代码禁止使用 panic!()`);
     }
-  }
-}
-
-// 4. 检查前端四层单向依赖、样式与类型红线
-function checkFrontendRules() {
-  const uiSrc = path.join(ROOT, "clients/ui/src");
-  if (!fs.existsSync(uiSrc)) return;
-
-  // 4.1 协议生成产物必须存在，且严禁已删旧等级、编组或工作树协议类型与命令回流
-  const genDir = path.join(uiSrc, "protocol/generated");
-  for (const required of [
-    "Command.ts",
-    "Reply.ts",
-    "EventEnvelope.ts",
-    "Session.ts",
-    "CollabChild.ts",
-    "CollabTurn.ts",
-    "ExternalMcpServer.ts",
-  ]) {
-    if (!fs.existsSync(path.join(genDir, required))) {
-      fail("protocol-sync", `缺少自动生成的协议类型文件 clients/ui/src/protocol/generated/${required}`);
+    if (/\b(?:todo!|unimplemented!|dbg!)\s*\(/.test(strippedComments)) {
+      fail("rust-no-todo", `${r} 生产代码禁止使用 todo!()/unimplemented!()/dbg!()`);
     }
-  }
-  for (const retired of [
-    "SessionRoster.ts",
-    "RosterRow.ts",
-    "LinkLevel.ts",
-    "WebDownloadInfo.ts",
-    "WebDownloadStatus.ts",
-  ]) {
-    if (fs.existsSync(path.join(genDir, retired))) {
-      fail("protocol-retired", `已删除协议类型不应回流: clients/ui/src/protocol/generated/${retired}`);
-    }
-  }
-  const protocolChecks = [
-    ["clients/ui/src/protocol/generated/LinkInfo.ts", /\blevel\s*:/],
-    [
-      "clients/ui/src/protocol/index.ts",
-      /\b(SessionRoster|RosterRow|LinkLevel|WebDownloadInfo|WebDownloadStatus)\b/,
-    ],
-    [
-      "clients/ui/src/protocol/generated/Session.ts",
-      /\b(SessionRoster|RosterRow|roster|roster_row_id|worktree_branch|worktree_base_branch)\b/,
-    ],
-    [
-      "clients/ui/src/protocol/generated/Command.ts",
-      /\b(SessionRoster|RosterRow|LinkLevel|update_link_level|set_session_roster|grant_history|detach_session|web_download_list|web_download_read|web_download_remove|search_content)\b|"type":\s*"create_session"[^}]*\broster\b/,
-    ],
-    ["clients/ui/src/protocol/generated/CollabChild.ts", /\bdetached\s*\??:/],
-    [
-      "clients/ui/src/protocol/generated/Event.ts",
-      /\b(history_source_id|web_download_requested)\b/,
-    ],
-    ["clients/ui/src/protocol/generated/ApprovalRequest.ts", /\bhistory\s*\??:/],
-  ];
-  for (const [r, pattern] of protocolChecks) {
-    const abs = path.join(ROOT, r);
-    if (fs.existsSync(abs) && pattern.test(fs.readFileSync(abs, "utf8"))) {
-      fail("protocol-retired", `${r} 不允许包含已删除的协议类型、字段或命令`);
-    }
-  }
-  for (const file of walkFiles(path.join(ROOT, "crates/protocol/src"), (f) => f.endsWith(".rs"))) {
-    const prod = fs.readFileSync(file, "utf8").split("#[cfg(test)]")[0] ?? "";
-    if (
-      /\b(SessionRoster|RosterRow|LinkLevel|UpdateLinkLevel|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch|GrantHistory|DetachSession|history_source_id|WebDownloadInfo|WebDownloadStatus|WebDownloadList|WebDownloadRead|WebDownloadRemove|WebDownloadRequested|search_content)\b|\b(?:roster|detached)\s*:/.test(
-        prod,
-      )
-    ) {
-      fail("protocol-retired", `${rel(file)} 协议定义不允许回流已删除的类型、字段或命令`);
-    }
-  }
-
-  // 4.2 全局 CSS 仅允许 reset.css 与 tokens.css，且所有 :hover / ::-webkit-scrollbar 必须限定在精细指针媒体查询内
-  const cssFiles = walkFiles(uiSrc, (f) => f.endsWith(".css"));
-  for (const file of cssFiles) {
-    const r = rel(file);
-    const isAllowedGlobal =
-      r === "clients/ui/src/styles/reset.css" || r === "clients/ui/src/styles/tokens.css";
-    if (!isAllowedGlobal && !r.endsWith(".module.css")) {
-      fail("css-module", `${r} 必须使用局部 .module.css，禁止新增全局样式文件`);
-    }
-    const content = fs.readFileSync(file, "utf8");
-    if (r !== "clients/ui/src/styles/tokens.css" && /#[0-9a-fA-F]{3,8}\b/.test(content)) {
-      fail("css-token", `${r} 禁止硬编码十六进制色值，请使用 tokens.css 变量`);
-    }
-    checkCssTouchSafety(content, r);
-  }
-
-  // 4.3 TS/TSX 依赖方向、类型安全与体量上限
-  const tsFiles = walkFiles(uiSrc, (f) => f.endsWith(".ts") || f.endsWith(".tsx"));
-  for (const file of tsFiles) {
-    const r = rel(file);
-    if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
-
-    const content = fs.readFileSync(file, "utf8");
-    const noComments = content.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-    if (/\bany\b/.test(noComments)) {
-      const hasTypeAny =
-        /:\s*any\b|\bas\s+any\b|<[^>]*\bany\b[^>]*>|=>\s*any\b|type\s+\w+\s*=\s*any\b/.test(
-          noComments,
-        );
-      if (hasTypeAny) {
-        fail("ts-no-any", `${r} 禁止使用 any 类型`);
-      }
-    }
-    if (/@ts-ignore|@ts-expect-error/.test(content)) {
-      fail("ts-no-ignore", `${r} 禁止使用 @ts-ignore / @ts-expect-error`);
-    }
-    if (r.endsWith(".tsx") && /\bstyle=\{\{/.test(content)) {
-      fail("ui-no-inline-style", `${r} 禁止内联 style={{...}}，请使用 CSS Modules`);
-    }
-    if (r.endsWith(".tsx") && /#[0-9a-fA-F]{3,8}\b/.test(content)) {
-      fail("ui-no-hard-color", `${r} 禁止在组件中硬编码色值`);
-    }
-
-    // 层级依赖检查
-    if (r.startsWith("clients/ui/src/components/")) {
-      if (/from\s+["'][^"']*\/(state|bridge|views)\b/.test(content)) {
-        fail("ui-layer", `${r} 纯展示组件禁止引用 state/、bridge/ 或 views/`);
-      }
-    }
-    if (r.startsWith("clients/ui/src/state/")) {
-      if (/from\s+["'][^"']*\/(components|views)\b/.test(content)) {
-        fail("ui-layer", `${r} 状态层禁止反向引用 components/ 或 views/`);
-      }
-    }
-    if (
-      r.startsWith("clients/ui/src/components/") ||
-      r.startsWith("clients/ui/src/state/") ||
-      r.startsWith("clients/ui/src/views/")
-    ) {
-      if (/from\s+["']@tauri-apps\//.test(content) || /\bnew\s+WebSocket\s*\(/.test(content)) {
-        fail("ui-layer", `${r} 禁止直接调用 Tauri API 或原生 WebSocket，必须经由 bridge/interface.ts`);
-      }
-    }
-
-    // 4.4 禁止在 bridge/ 之外触碰原生全局钩子与宿主私有事件
-    if (!r.startsWith("clients/ui/src/bridge/")) {
-      if (/\b__mesh[A-Za-z0-9_]*\b|["']mesh-host-resume["']/.test(content)) {
-        fail("ui-no-native-global", `${r} 禁止绕过 bridge/interface.ts 直接访问原生全局钩子或宿主事件`);
-      }
-    }
-
-    // 4.5 校验 CSS Modules 引用的类名全部真实存在（杜绝 undefined 类名导致排版错乱）
-    checkCssModuleKeys(file, content, r);
-
-    // 4.6 校验 Zustand selector 不构造新数组/新对象引用（杜绝 React 19 无限重渲染白屏）
-    checkZustandSelectors(content, r);
-  }
-}
-
-/** 校验 CSS 中所有 :hover 与 ::-webkit-scrollbar 均处于 @media (hover: hover) 块内，避免触屏粘滞高亮与占位滚动槽。 */
-function checkCssTouchSafety(content, relPath) {
-  let i = 0;
-  const n = content.length;
-  while (i < n) {
-    if (/\s/.test(content[i])) {
-      i += 1;
-      continue;
-    }
-    if (content[i] === "/" && content[i + 1] === "*") {
-      const end = content.indexOf("*/", i + 2);
-      i = end === -1 ? n : end + 2;
-      continue;
-    }
-    const start = i;
-    let brace = -1;
-    while (i < n) {
-      if (content[i] === "/" && content[i + 1] === "*") {
-        const end = content.indexOf("*/", i + 2);
-        i = end === -1 ? n : end + 2;
-        continue;
-      }
-      if (content[i] === "{") {
-        brace = i;
-        break;
-      }
-      if (content[i] === ";") {
-        i += 1;
-        break;
-      }
-      i += 1;
-    }
-    if (brace === -1) continue;
-    let depth = 1;
-    i = brace + 1;
-    while (i < n && depth > 0) {
-      if (content[i] === "{") depth += 1;
-      else if (content[i] === "}") depth -= 1;
-      i += 1;
-    }
-    const header = content.slice(start, brace).trim();
-    const block = content.slice(brace, i);
-    if (header.startsWith("@media") && /\bhover\s*:\s*hover\b/.test(header)) {
-      continue;
-    }
-    if (header.startsWith("@media") && (/:hover\b|::-webkit-scrollbar/.test(block))) {
-      fail(
-        "css-touch-safe",
-        `${relPath} 的非 hover 媒体查询块内包含 :hover 或 ::-webkit-scrollbar，请放进 @media (hover: hover)`,
-      );
-      continue;
-    }
-    if (/:hover\b/.test(header)) {
-      fail("css-touch-safe", `${relPath} 存在裸 :hover 规则「${header.slice(0, 60)}」，请放进 @media (hover: hover)`);
-    }
-    if (/::-webkit-scrollbar/.test(header)) {
-      fail("css-touch-safe", `${relPath} 存在全局 ::-webkit-scrollbar，请放进 @media (hover: hover)`);
-    }
-  }
-}
-
-/** 静态核对每个 `import styles from "./X.module.css"` 引用的类名是否都在 CSS 中定义（兼容点号与括号下标）。 */
-function checkCssModuleKeys(filePath, content, relPath) {
-  const imports = [...content.matchAll(/import\s+(\w+)\s+from\s+["']([^"']+\.module\.css)["']/g)];
-  for (const [, ident, cssSpec] of imports) {
-    const cssPath = path.resolve(path.dirname(filePath), cssSpec);
-    if (!fs.existsSync(cssPath)) {
-      fail("css-module-key", `${relPath} 引用的样式文件不存在: ${cssSpec}`);
-      continue;
-    }
-    const cssText = fs.readFileSync(cssPath, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-    const defined = new Set([...cssText.matchAll(/\.([A-Za-z_][A-Za-z0-9_-]*)/g)].map((m) => m[1]));
-    const dotRefs = [...content.matchAll(new RegExp(`\\b${ident}\\.([A-Za-z_][A-Za-z0-9_]*)`, "g"))];
-    const bracketRefs = [
-      ...content.matchAll(new RegExp(`\\b${ident}\\[["']([A-Za-z_][A-Za-z0-9_-]*)["']\\]`, "g")),
-    ];
-    for (const [, key] of [...dotRefs, ...bracketRefs]) {
-      if (!defined.has(key)) {
-        fail("css-module-key", `${relPath} 引用了未定义的样式类 ${ident}.${key}（${cssSpec} 中不存在 .${key}）`);
-      }
-    }
-  }
-}
-
-/** 平衡括号提取完整 Zustand selector 表达式，拦截返回新数组/新对象引用的写法，防止 React 19 无限重渲染。 */
-function checkZustandSelectors(content, relPath) {
-  const callRe = /\b(?:useMesh|usePrefs|useUpdater)\s*\(/g;
-  let match;
-  while ((match = callRe.exec(content)) !== null) {
-    let i = match.index + match[0].length;
-    let depth = 1;
-    while (i < content.length && depth > 0) {
-      const ch = content[i];
-      if (ch === "(") depth += 1;
-      else if (ch === ")") depth -= 1;
-      i += 1;
-    }
-    if (depth !== 0) continue;
-    const arg = content.slice(match.index + match[0].length, i - 1).trim();
-    const arrowIdx = arg.indexOf("=>");
-    if (arrowIdx === -1) continue;
-    const body = arg.slice(arrowIdx + 2).trim();
-    const lineNo = content.slice(0, match.index).split("\n").length;
-    if (/^\(\s*\{|^\[|\?\?\s*(?:\[\s*\]|\{\s*\})/.test(body)) {
-      fail(
-        "zustand-stable-selector",
-        `${relPath}:${lineNo} Zustand selector 禁止直接构造新对象或空数组字面量，请改用 useMemo 或静态常量`,
-      );
-      continue;
-    }
-    const stripped = body.replace(/\.(?:length|some|every|find|findIndex|includes)\b[\s\S]*$/, "");
-    if (/\.(?:filter|map|slice|concat)\s*\(|\bObject\.(?:keys|values|entries)\s*\(/.test(stripped)) {
-      if (!/\.(?:length|some|every|find|findIndex|includes)\b/.test(body)) {
-        fail(
-          "zustand-stable-selector",
-          `${relPath}:${lineNo} Zustand selector 禁止直接返回 .filter()/.map()/.slice()/Object.* 新数组，请改用 useMemo 派生`,
-        );
-      }
+    if (/\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)/.test(strippedComments)) {
+      fail("rust-no-unsafe", `${r} 生产代码禁止使用 unsafe`);
     }
   }
 }
@@ -538,7 +276,8 @@ checkCrateDag();
 checkServerLayers();
 checkFileSizes();
 checkRustHygiene();
-checkFrontendRules();
+checkFrontendRules(ROOT, walkFiles, rel, fail);
+checkTauriCommandContract(ROOT, fail);
 checkVersionConsistency();
 checkKatexAbiConsistency();
 checkTestHygiene();

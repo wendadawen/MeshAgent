@@ -32,7 +32,6 @@ function makeFile(path: string, content: string, extra?: Partial<FileContent>): 
     path,
     content,
     size: content.length,
-    total_lines: content.split("\n").length,
     truncated: false,
     binary: false,
     mime_type: null,

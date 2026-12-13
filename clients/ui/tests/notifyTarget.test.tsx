@@ -2,14 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  BridgeEvent,
-  ClientBridge,
-  HubConnectionState,
-  HubEntry,
-  NotifyTarget,
-} from "../src/bridge/interface";
-import { createMockBridge } from "../src/bridge/mock";
+import type { HubConnectionState, HubEntry, NotifyTarget } from "../src/bridge/interface";
 import { makeSession } from "../src/bridge/mockData";
 import { createTauriBridge } from "../src/bridge/tauri";
 import type { Command, Event as MeshEvent, EventEnvelope, Reply, Session } from "../src/protocol";
@@ -19,6 +12,12 @@ import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { useMesh } from "../src/state/store";
 import { openSettings } from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";
+import {
+  createTestBridge,
+  defaultHubReply,
+  testConnectedState,
+  testHub,
+} from "./fixtures/bridge";
 
 const tauriInvokeMock = vi.fn();
 const tauriListenMock = vi.fn();
@@ -37,20 +36,8 @@ function deferred<T>() {
 }
 type Deferred<T> = ReturnType<typeof deferred<T>>;
 
-const connectedState = (hubId: string, name: string, latestSeq = 10): HubConnectionState => ({
-  state: "connected",
-  server: {
-    node_id: `node-${hubId}`,
-    name,
-    version: "0.5.31",
-    platform: "macos",
-    data_dir: "/tmp",
-    log_path: "",
-  },
-  latestSeq,
-  latencyMs: 3,
-  via: "lan",
-});
+const connectedState = (hubId: string, name: string, latestSeq = 10): HubConnectionState =>
+  testConnectedState(hubId, name, { latestSeq });
 
 const envelopes = (sessionId: string, events: MeshEvent[]): EventEnvelope[] =>
   events.map((event, i) => ({ seq: i + 1, ts: 10_000 + i, session_id: sessionId, event }));
@@ -85,27 +72,8 @@ const SESSION_BASE = { provider: "cursor", model: "grok-4.7" } as const;
 const testSession = (id: string, title: string, at: number, extra?: Partial<Session>) =>
   makeSession({ id, title, ...SESSION_BASE, created_at: at - 1_000, updated_at: at, ...extra });
 
-const makeHub = (hubId: string, name: string): HubEntry => ({
-  hubId,
-  name,
-  lanUrls: ["ws://127.0.0.1:9000"],
-  relayUrl: null,
-  networkMode: "auto",
-});
-
-const BASE_REPLIES: Partial<Record<Command["type"], Reply>> = {
-  list_providers: { type: "providers", providers: [] },
-  list_links: { type: "links", links: [] },
-  list_external_mcps: { type: "external_mcps", servers: [] },
-  probe_provider_quotas: { type: "quotas", quotas: [] },
-  current_link: {
-    type: "link",
-    id: "link-1",
-    name: "Mac",
-    paired_at: 1,
-    last_seen_at: 1,
-  },
-};
+const makeHub = (hubId: string, name: string): HubEntry =>
+  testHub(hubId, name, { lanUrls: ["ws://127.0.0.1:9000"] });
 
 interface HubFixture {
   entry: HubEntry;
@@ -132,25 +100,15 @@ function createHarness(
 ) {
   let hubs = fixtures.map((f) => f.entry);
   const fixtureMap = new Map(fixtures.map((f) => [f.entry.hubId, f]));
-  const listeners = new Set<(event: BridgeEvent) => void>();
   const states = new Map<string, HubConnectionState>();
   const invoked: Array<{ hubId: string; command: Command }> = [];
   const connectCalls: string[] = [];
   let pendingOnce = options?.pendingNotification ?? null;
   const deferConnect = options?.deferConnectFor ?? new Set<string>();
   const connectDeferred = new Map<string, Deferred<void>>();
-  const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
-  const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
 
-  const base = createMockBridge();
-  const bridge: ClientBridge = {
-    ...base,
-    capabilities: {
-      ...base.capabilities,
-      platform: "macos",
-      canStartLocalHub: false,
-      canNativeNotify: true,
-    },
+  const { bridge, emit } = createTestBridge({
+    capabilities: { canNativeNotify: true },
     listHubs: () =>
       options?.deferListHubs ? options.deferListHubs.promise : Promise.resolve([...hubs]),
     removeHub: async (hubId) => {
@@ -200,31 +158,19 @@ function createHarness(
           collab: [],
         };
       }
-      if (command.type === "get_hub_settings") {
-        return {
-          type: "hub_settings",
-          name: fix.entry.name,
-          idle_minutes: 0,
-          enabled_models: {},
-          delegated_models: {},
-          auto_compact: {},
-          relay_url: null,
-        };
-      }
-      return BASE_REPLIES[command.type] ?? { type: "ok" };
+      return defaultHubReply(command, {
+        name: fix.entry.name,
+        settings: { idle_minutes: 0 },
+      });
     },
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    localHubStatus: async () => ({ supported: false, running: false, pairingCode: null }),
     notify: vi.fn().mockResolvedValue(undefined),
     takePendingNotification: vi.fn(async () => {
       const next = pendingOnce;
       pendingOnce = null;
       return next;
     }),
-  };
+  });
+  const tap = (target: NotifyTarget) => act(() => emit({ kind: "notification_clicked", target }));
 
   const finishConnect = (hubId: string) => {
     const fix = fixtureMap.get(hubId);
@@ -309,6 +255,9 @@ describe("通知点击定位与跨主机导航", () => {
     tauriInvokeMock.mockResolvedValueOnce(target);
     expect(await macBridge.takePendingNotification?.()).toEqual(target);
     expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_take_pending_notification");
+    tauriInvokeMock.mockClear();
+    await macBridge.syncNotifyPrefs({ done: true, failed: true, approval: true });
+    expect(tauriInvokeMock).not.toHaveBeenCalled();
 
     tauriInvokeMock.mockClear();
     stubUa("Mozilla/5.0 (Linux; Android 14; Pixel 8)");
@@ -319,7 +268,18 @@ describe("通知点击定位与跨主机导航", () => {
       kind: "approval",
       requestId: "ap-1",
     });
+    expect(await androidBridge.localHubStatus()).toEqual({
+      supported: false,
+      running: false,
+      pairingCode: null,
+    });
     expect(tauriInvokeMock).not.toHaveBeenCalled();
+    await androidBridge.syncNotifyPrefs({ done: true, failed: false, approval: true });
+    expect(tauriInvokeMock).toHaveBeenCalledWith("mesh_sync_notify_prefs", {
+      done: true,
+      failed: false,
+      approval: true,
+    });
     await androidBridge.takePendingNotification?.();
     expect(tauriInvokeMock).toHaveBeenCalledWith("mesh_take_pending_notification");
     stubUa(origUa);
@@ -339,16 +299,21 @@ describe("通知点击定位与跨主机导航", () => {
       turnFin("t-err", false),
       { type: "turn_started", turn_id: "t2", kind: "chat" },
       approvalEv("ap-old", "s1", "echo old"),
-      { type: "approval_resolved", approval_id: "ap-old", decision: "allow", resolved_by: "human" },
+      { type: "approval_resolved", approval_id: "ap-old", decision: "allow" },
       approvalEv("ap-live", "s1", "echo live"),
       {
         type: "question_requested",
         request: {
           id: "q-live",
           session_id: "s1",
-          prompt: "选择发布渠道？",
-          options: [{ id: "o1", label: "内测" }],
-          items: [],
+          items: [
+            {
+              id: "qi-live",
+              prompt: "选择发布渠道？",
+              options: [{ id: "o1", label: "内测" }],
+              multi_select: false,
+            },
+          ],
           deferred: false,
           awaiting_parent: false,
           created_at: 3,
@@ -362,7 +327,6 @@ describe("通知点击定位与跨主机导航", () => {
         type: "approval_resolved",
         approval_id: "ap-done",
         decision: "allow",
-        resolved_by: "human",
       },
       { type: "text_delta", text: "审批后最终答复" },
       turnFin("td1", true),
