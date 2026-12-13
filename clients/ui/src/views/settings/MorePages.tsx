@@ -101,7 +101,7 @@ function parseEnvLines(raw: string): { entries: [string, string][]; error: strin
 export function McpPage() {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const hasLink = useMesh((s) => s.currentLink !== null);
   const servers = useMesh((s) => s.externalMcps);
   const [editingName, setEditingName] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -121,15 +121,17 @@ export function McpPage() {
     setEnvText("");
     setFormError(null);
     setOverwriteArmed(null);
-    if (isAdmin && connected) {
+    if (hasLink && connected) {
       void loadExternalMcps();
     }
-  }, [hubId, isAdmin, connected]);
+  }, [hubId, hasLink, connected]);
 
-  if (!isAdmin) {
+  if (!hasLink) {
     return (
       <Card>
-        <EmptyRow>仅管理级 Link 可查看和修改 Hub 外部 MCP 配置</EmptyRow>
+        <EmptyRow>
+          {connected ? "正在确认当前 Link 身份…" : "请先连接 Hub 后查看和修改外部 MCP 配置"}
+        </EmptyRow>
       </Card>
     );
   }

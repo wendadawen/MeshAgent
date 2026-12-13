@@ -7,7 +7,6 @@ import type {
   ErrorPayload,
   HubSettings,
   LinkInfo,
-  LinkLevel,
   ProviderKind,
   Reply,
   ServerInfo,
@@ -89,12 +88,10 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     if ((first && firstCodeUsed) || !code.startsWith("ma1-"))
       throw mockError("pairing_code_invalid");
     firstCodeUsed ||= first;
-    const level: LinkLevel = first ? "admin" : "write";
     const now = Date.now();
     const link: LinkInfo = {
       id: crypto.randomUUID(),
       name: LINK_NAME,
-      level,
       paired_at: now,
       last_seen_at: now,
     };
@@ -151,27 +148,22 @@ export function createMockHub(onRunningChange: () => void): MockHub {
         );
         return answer({ type: "current_link" });
       case "create_pairing_code":
+        if (!self()) throw mockError("unauthorized");
         return {
           type: "pairing_code",
           code: `ma1-${Math.random().toString(36).slice(2, 10)}`,
           expires_at: Math.floor(Date.now() / 1000) + 600,
         };
       case "revoke_link": {
-        const admins = links.filter((link) => link.level === "admin");
-        if (admins.length === 1 && admins[0]?.id === command.link_id) throw mockError("last_admin");
+        if (!self()) throw mockError("unauthorized");
+        if (command.link_id === selfId) {
+          throw mockError("invalid_input", "不能踢掉当前正在使用的 Link");
+        }
+        if (!links.some((link) => link.id === command.link_id)) {
+          throw mockError("not_found", command.link_id);
+        }
         links = links.filter((link) => link.id !== command.link_id);
         return { type: "ok" };
-      }
-      case "update_link_level": {
-        const target = links.find((link) => link.id === command.link_id);
-        if (!target) throw mockError("not_found");
-        const admins = links.filter((link) => link.level === "admin");
-        if (target.level === "admin" && command.level !== "admin" && admins.length <= 1) {
-          throw mockError("last_admin");
-        }
-        const updated: LinkInfo = { ...target, level: command.level };
-        links = links.map((link) => (link.id === command.link_id ? updated : link));
-        return { type: "link", ...updated };
       }
       default:
         return null;

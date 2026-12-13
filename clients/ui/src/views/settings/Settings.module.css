@@ -394,18 +394,6 @@
   color: var(--color-text-3);
 }
 
-.warnTag {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px var(--radius-sm);
-  border-radius: var(--radius-full);
-  background: var(--color-warn-soft);
-  box-shadow: 0 0 0 1px var(--color-warn-ring);
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-warn);
-}
-
 .rowText .warnText {
   color: var(--color-warn);
 }

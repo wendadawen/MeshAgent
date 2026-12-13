@@ -235,10 +235,10 @@ function upsert(list: Session[], session: Session): Session[] {
 /** 正在加载历史的会话：先缓存期间到达的实时事件，历史到齐后再补上。 */
 export const loadingBuffers = new Map<string, EventEnvelope[]>();
 
-/** 展示与点击时共用资格判定。单次查阅只能在当前 Hub 的接收会话内由管理员决定。 */
+/** 展示与点击时共用资格判定。单次查阅只能在当前 Hub 的接收会话内由已确认身份的 Link 决定。 */
 export function historyBlockReason(state: MeshState, sessionId: string): string | null {
   if (!state.hubId || state.connection.state !== "connected") return "等待 Hub 连接";
-  if (state.currentLink?.level !== "admin") return "仅管理员可决定";
+  if (!state.currentLink) return "等待确认当前 Link 身份";
   const receiver = state.sessions.find((s) => s.id === sessionId);
   if (state.activeId !== sessionId || !receiver || receiver.archived || receiver.parent_id) {
     return "当前会话不可审批";

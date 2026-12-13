@@ -168,7 +168,6 @@ function makeBridge(
             type: "link",
             id: "l1",
             name: "Mac",
-            level: "admin",
             paired_at: 1,
             last_seen_at: 1,
           };
@@ -404,7 +403,7 @@ it("切换 Hub 清空旧设置并作废在途旧写回包，不串显不串写",
   }
 });
 
-it("Delegation 纯 props 组件：非管理员只读，管理员可清空", () => {
+it("Delegation 纯 props 组件：不可编辑态只读，可编辑态可清空", () => {
   const onClear = vi.fn();
   const base = {
     providers: [prov("codex", true, [["gpt-5.4", "GPT-5.4"]])],

@@ -291,8 +291,7 @@ describe("ChatView & Sidebar core interactions", () => {
       },
       currentLink: {
         id: "l1",
-        name: "Admin",
-        level: "admin",
+        name: "Mac",
         paired_at: 0,
         last_seen_at: 0,
       },
@@ -564,7 +563,7 @@ describe("ChatView & Sidebar core interactions", () => {
     };
     useMesh.setState({
       connection: { state: "connected", via: "direct", latencyMs: 5, server },
-      currentLink: { id: "l1", name: "mac", level: "admin", created_at: 0, last_seen_at: 0 },
+      currentLink: { id: "l1", name: "mac", paired_at: 0, last_seen_at: 0 },
       providers: [{
         kind: "agy", label: "Antigravity CLI", protocol: "ACP", available: true,
         version: "1.5.25", models: [model], default_model: "gemini-4-neon",

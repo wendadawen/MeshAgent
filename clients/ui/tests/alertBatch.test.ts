@@ -182,10 +182,8 @@ function createBridgeHarness(hubs: HubEntry[], sessionsByHub: Record<string, Ses
           type: "link",
           id: "l1",
           name: "Mac",
-          level: "admin",
-          created_at: 1,
+          paired_at: 1,
           last_seen_at: 1,
-          online: true,
         };
       }
       if (command.type === "list_links") return { type: "links", links: [] };

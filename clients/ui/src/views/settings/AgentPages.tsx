@@ -60,7 +60,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   const currentLink = useMesh((s) => s.currentLink);
   const connection = useMesh((s) => s.connection);
   const online = connection.state === "connected";
-  const canEdit = online && currentLink?.level === "admin";
+  const canEdit = online && currentLink !== null;
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
 

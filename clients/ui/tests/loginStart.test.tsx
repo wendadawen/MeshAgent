@@ -115,7 +115,6 @@ async function setupMock(opts: {
             type: "link",
             id: "l-self",
             name: "MacBook Pro",
-            level: "admin",
             paired_at: 1_000,
             last_seen_at: 2_000,
           };

@@ -2,7 +2,7 @@
 
 import type { HubEntry, HubNetworkPatch } from "../bridge/interface";
 import type { Command, HubScope, ProviderKind, ProviderQuota, Reply } from "../protocol";
-import { reportError } from "./errors";
+import { reportError, toError } from "./errors";
 import { normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
 import { restoreSessionList, useMesh } from "./store";
@@ -112,28 +112,36 @@ export async function probeQuotasSilent(deps: HubSyncDeps, epoch: number, provid
   }
 }
 
+/** 断线后先让旧连接上尚未返回的身份和列表请求失效。 */
+export function clearLinkIdentity(seq = nextSyncSeq()) {
+  if (!claimSyncSeq("links", seq)) return;
+  claimSyncSeq("mcps", seq);
+  useMesh.setState({ currentLink: null, links: [], externalMcps: [] });
+}
+
 async function syncCurrentLink(deps: HubSyncDeps, epoch: number) {
   const seq = nextSyncSeq();
-  const reply = await deps.invoke({ type: "current_link" });
+  let reply: Reply;
+  try {
+    reply = await deps.invoke({ type: "current_link" });
+  } catch (err) {
+    if (deps.isHubEpoch(epoch) && toError(err).code === "unauthorized") clearLinkIdentity(seq);
+    throw err;
+  }
   if (!deps.isHubEpoch(epoch) || reply.type !== "link" || !claimSyncSeq("links", seq)) return;
   const { type: _, ...currentLink } = reply;
   useMesh.setState({ currentLink });
-  if (currentLink.level === "admin") {
-    const [linksReply, mcpsReply] = await Promise.all([
-      deps.invoke({ type: "list_links" }),
-      deps.invoke({ type: "list_external_mcps" }),
-    ]);
-    if (!deps.isHubEpoch(epoch) || seq < appliedSync.links) return;
-    useMesh.setState({
-      ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
-      ...(mcpsReply.type === "external_mcps" && claimSyncSeq("mcps", seq)
-        ? { externalMcps: mcpsReply.servers }
-        : {}),
-    });
-  } else {
-    claimSyncSeq("mcps", seq);
-    useMesh.setState({ links: [], externalMcps: [] });
-  }
+  const [linksReply, mcpsReply] = await Promise.all([
+    deps.invoke({ type: "list_links" }),
+    deps.invoke({ type: "list_external_mcps" }),
+  ]);
+  if (!deps.isHubEpoch(epoch) || seq < appliedSync.links) return;
+  useMesh.setState({
+    ...(linksReply.type === "links" ? { links: linksReply.links } : {}),
+    ...(mcpsReply.type === "external_mcps" && claimSyncSeq("mcps", seq)
+      ? { externalMcps: mcpsReply.servers }
+      : {}),
+  });
 }
 
 /** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号与单调序号防串台乱序。 */
@@ -159,7 +167,7 @@ export async function syncHubScopes(deps: HubSyncDeps, scopes: Set<HubScope>, ep
       }),
     );
   }
-  if (scopes.has("mcps") && useMesh.getState().currentLink?.level === "admin") {
+  if (scopes.has("mcps") && useMesh.getState().currentLink !== null) {
     const seq = nextSyncSeq();
     tasks.push(
       deps.invoke({ type: "list_external_mcps" }).then((reply) => {

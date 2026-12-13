@@ -24,7 +24,7 @@ const a = { ...receiver, id: "a-12345678", title: "同名", status: "idle" as co
 const b = { ...a, id: "b-12345678" };
 const archived = { ...a, id: "archived", archived: true };
 const sessions = [receiver, a, b, archived];
-const admin = { id: "phone", name: "手机", level: "admin" as const, paired_at: 0, last_seen_at: 0 };
+const peerLink = { id: "phone", name: "手机", paired_at: 0, last_seen_at: 0 };
 const request: ApprovalRequest = {
   id: "approval",
   session_id: receiver.id,
@@ -88,7 +88,7 @@ beforeEach(() => {
   useMesh.setState({
     hubId: "hub",
     activeId: receiver.id,
-    currentLink: admin,
+    currentLink: peerLink,
     sessions,
     mode: "chat",
     narrowView: "chat",
@@ -180,7 +180,7 @@ describe("单次查阅授权", () => {
     expect(screen.queryByRole("button", { name: "拒绝" })).toBeNull();
   });
 
-  it("来源归档、移除或切换会话 / Hub 不沿用旧选择，非管理员与掉线时禁止决定", () => {
+  it("来源归档、移除或切换会话 / Hub 不沿用旧选择，身份未知与掉线时禁止决定", () => {
     const invoke = vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
     render(<Flow session={receiver} />);
     push(requested());
@@ -189,7 +189,6 @@ describe("单次查阅授权", () => {
       { sessions: [receiver, b] },
       { activeId: b.id },
       { hubId: "other" },
-      { currentLink: { ...admin, level: "write" as const } },
       { currentLink: null },
       { connection: { state: "reconnecting" as const, attempt: 1 } },
     ]) {
@@ -201,6 +200,9 @@ describe("单次查阅授权", () => {
       if ("currentLink" in change || "connection" in change || "activeId" in change) {
         expect(select().disabled).toBe(true);
         expect(deny().disabled).toBe(true);
+        if ("currentLink" in change) {
+          expect(screen.getByText("等待确认当前 Link 身份")).toBeTruthy();
+        }
         fireEvent.click(deny());
       }
       act(() => useMesh.setState(before));
@@ -210,7 +212,7 @@ describe("单次查阅授权", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("提交瞬间复核权限、来源和在途卡片，普通允许不能穿透", async () => {
+  it("提交瞬间复核身份、来源和在途卡片，普通允许不能穿透", async () => {
     const invoke = vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
     push(requested());
     const turn = useMesh.getState().timelines[receiver.id]?.entries[0];
@@ -221,10 +223,10 @@ describe("单次查阅授权", () => {
       expect(await decideHistory("hub", receiver.id, part, id)).toBe(false);
     }
     expect(await decideHistory("old", receiver.id, part, a.id)).toBe(false);
-    useMesh.setState({ currentLink: { ...admin, level: "write" } });
+    useMesh.setState({ currentLink: null });
     expect(await decideHistory("hub", receiver.id, part, null)).toBe(false);
     expect(await decideHistory("hub", receiver.id, part, a.id)).toBe(false);
-    useMesh.setState({ currentLink: admin });
+    useMesh.setState({ currentLink: peerLink });
     push(resolved());
     expect(await decideHistory("hub", receiver.id, part, a.id)).toBe(false);
     expect(invoke).not.toHaveBeenCalled();
@@ -349,7 +351,7 @@ describe("单次查阅授权", () => {
     useMesh.setState({ hubId: null, currentLink: null, timelines: {}, sessions: [] });
     const stop = connection.startConnection(bridge);
     try {
-      await waitFor(() => expect(useMesh.getState().currentLink?.level).toBe("admin"));
+      await waitFor(() => expect(useMesh.getState().currentLink?.id).toBeTruthy());
       render(<ChatView narrow={narrow} collapsed={false} onExpand={() => {}} />);
       await waitFor(() => expect(useMesh.getState().timelines[receiver.id]?.loaded).toBe(true));
       await act(() => bridge.disconnect("mock-hub"));

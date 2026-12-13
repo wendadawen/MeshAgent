@@ -32,7 +32,8 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
   const online = useMesh((s) => s.connection.state === "connected");
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const hasLink = useMesh((s) => s.currentLink !== null);
+  const canManageHost = online && hasLink;
   const canScan = capabilities().canScanQr;
 
   return (
@@ -142,16 +143,16 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
           <button
             type="button"
             className={styles.procBtn}
-            disabled={!isAdmin}
+            disabled={!canManageHost}
             title={
-              isAdmin
+              canManageHost
                 ? aliveCount > 0
                   ? `${aliveCount} 个后台进程常驻中，点击查看管理`
                   : "当前没有常驻后台进程，点击管理"
                 : `${aliveCount} 个后台进程常驻中`
             }
             onClick={() => {
-              if (isAdmin) openSettings("host");
+              if (canManageHost) openSettings("host");
             }}
           >
             <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />

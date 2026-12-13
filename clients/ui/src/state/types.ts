@@ -36,7 +36,6 @@ export type {
   GitFileChange,
   GitStatusFile,
   LinkInfo,
-  LinkLevel,
   ImageAttachment,
   ModelInfo,
   ModelPref,

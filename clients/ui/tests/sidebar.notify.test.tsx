@@ -260,7 +260,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
   });
 
   it("错误提示具备独立 error 语义与关闭按钮，配对码空值走弹窗内联提示", () => {
-    alertError(fail("forbidden", "仅管理员可操作"));
+    alertError(fail("forbidden", "无权执行该操作"));
     const toasts = useMesh.getState().toasts;
     expect(toasts).toHaveLength(1);
     expect(toasts[0]?.tone).toBe("error");

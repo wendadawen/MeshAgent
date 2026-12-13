@@ -152,7 +152,6 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
             type: "link",
             id: "l1",
             name: "Mac",
-            level: "admin",
             paired_at: 1,
             last_seen_at: 2,
           };

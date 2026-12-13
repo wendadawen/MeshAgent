@@ -11,7 +11,6 @@ const TEXT: Record<ErrorCode, string> = {
   pairing_code_invalid: "配对码无效或已被使用",
   pairing_code_expired: "配对码已过期，请重新生成",
   pairing_code_limit: "待使用的配对码太多，请稍后再生成",
-  last_admin: "最后一个管理员 Link 不能降级或被踢下线",
   not_found: "内容不存在或已被删除",
   session_archived: "会话已归档",
   session_busy: "会话正在生成，请稍后再试",

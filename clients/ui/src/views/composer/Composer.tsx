@@ -57,7 +57,7 @@ export function Composer(
   const focusTick = useMesh((s) => s.focusTick);
   const composerInsert = useMesh((s) => s.composerInsert);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const hasLink = useMesh((s) => s.currentLink !== null);
   const queue = useQueue(sid);
   const models = useModels(session.provider);
   const sendKey = usePrefs((s) => s.sendKey);
@@ -344,7 +344,7 @@ export function Composer(
             </div>
             <button
               type="button"
-              disabled={archived || (!isAdmin && session.permission === "ask")}
+              disabled={archived || (!hasLink && session.permission === "ask")}
               className={
                 session.permission === "ask"
                   ? `${styles.chip} ${styles.perm} ${styles.chipAsk}`
@@ -352,16 +352,16 @@ export function Composer(
               }
               aria-label={
                 session.permission === "ask"
-                  ? isAdmin
+                  ? hasLink
                     ? "当前权限：需审批，点击切换全自动"
-                    : "当前权限：需审批（仅管理员可切换全自动）"
+                    : "当前权限：需审批（等待确认当前 Link 身份）"
                   : "当前权限：全自动，点击切换需审批"
               }
               title={
                 session.permission === "ask"
-                  ? isAdmin
+                  ? hasLink
                     ? "需审批"
-                    : "需审批（仅管理员可切换全自动）"
+                    : "需审批（等待确认当前 Link 身份）"
                   : "全自动"
               }
               onClick={() => {

@@ -102,10 +102,8 @@ const BASE_REPLIES: Partial<Record<Command["type"], Reply>> = {
     type: "link",
     id: "link-1",
     name: "Mac",
-    level: "admin",
-    created_at: 1,
+    paired_at: 1,
     last_seen_at: 1,
-    online: true,
   },
 };
 

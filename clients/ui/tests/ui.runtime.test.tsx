@@ -63,14 +63,12 @@ const SAMPLE_LINKS: LinkInfo[] = [
   {
     id: "link-self",
     name: "Android 手机",
-    level: "admin",
     paired_at: 1000,
     last_seen_at: 2000,
   },
   {
     id: "link-mac",
     name: "MacBook Pro",
-    level: "admin",
     paired_at: 1000,
     last_seen_at: 2000,
   },

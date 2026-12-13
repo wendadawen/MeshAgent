@@ -6,6 +6,7 @@ import { IconButton } from "../../components/controls";
 import { registerBackHandler } from "../../state/back";
 import { VENDOR_NAME } from "../../state/format";
 import { refreshLinks, refreshProcesses } from "../../state/hubActions";
+import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
@@ -42,7 +43,7 @@ const TITLES = Object.fromEntries(
   [...LINK_PAGES, ...HUB_PAGES, ["about", "关于", "info"]].map(([k, t]) => [k, t]),
 ) as Record<Page, string>;
 
-const ADMIN_ONLY_PAGES = new Set<Page>(["host", "links", "mcp"]);
+const LINK_IDENTITY_PAGES = new Set<Page>(["host", "links", "mcp"]);
 
 export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
   const requested = useMesh((s) => s.settingsPage);
@@ -51,6 +52,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
   );
   const [agent, setAgent] = useState<string | null>(null);
   const currentLink = useMesh((s) => s.currentLink);
+  const { localStopped } = useHubStatus();
 
   useEffect(() => {
     if (!requested) return;
@@ -77,20 +79,19 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     });
   }, [props.narrow]);
 
-  // 管理级专属页面严格白名单仅 admin 可见；网络（含本机局域网/中继开关）、Agents（只读）与用量页对读写 Link 保持开放。
-  const hideAdminPages = currentLink?.level !== "admin";
-  const visibleHubPages = hideAdminPages
-    ? HUB_PAGES.filter(([k]) => !ADMIN_ONLY_PAGES.has(k))
-    : HUB_PAGES;
+  // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动与登录自启。
+  const canOpenPage = (p: Page) =>
+    !LINK_IDENTITY_PAGES.has(p) || currentLink !== null || (p === "host" && localStopped);
+  const visibleHubPages = HUB_PAGES.filter(([k]) => canOpenPage(k));
   const rawCurrent: Page = page ?? "general";
-  const current: Page = hideAdminPages && ADMIN_ONLY_PAGES.has(rawCurrent) ? "general" : rawCurrent;
+  const current: Page = canOpenPage(rawCurrent) ? rawCurrent : "general";
   const showContent = !props.narrow || page !== null;
 
   const go = (next: Page) => {
     setPage(next);
     setAgent(null);
-    if (next === "links") void refreshLinks();
-    if (next === "host") void refreshProcesses();
+    if (next === "links" && currentLink) void refreshLinks();
+    if (next === "host" && currentLink) void refreshProcesses();
   };
   const back = () => {
     if (agent) setAgent(null);

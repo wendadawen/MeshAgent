@@ -32,8 +32,9 @@ export async function startHub() {
   }
 }
 
-/** 停止当前 Hub（任何管理员 Link 都可以）。 */
+/** 停止当前 Hub（任何已确认身份的配对 Link 都可以）。 */
 export async function stopHub() {
+  if (!useMesh.getState().currentLink) return;
   const epoch = currentHubEpoch();
   try {
     await invoke({ type: "stop_hub" });
@@ -129,10 +130,12 @@ export async function setHubNetwork(patch: HubNetworkPatch) {
 
 /** 修改本 Link 在当前 Hub 上显示的名称。 */
 export async function renameCurrentLink(name: string) {
+  if (!useMesh.getState().currentLink) return;
   const epoch = currentHubEpoch();
+  const seq = nextSyncSeq();
   try {
     const reply = await invoke({ type: "rename_current_link", name });
-    if (isHubEpoch(epoch) && reply.type === "link") {
+    if (isHubEpoch(epoch) && reply.type === "link" && claimSyncSeq("links", seq)) {
       const { type: _, ...currentLink } = reply;
       useMesh.setState({ currentLink });
     }
@@ -164,6 +167,7 @@ export async function updateHubSettings(patch: {
   autoCompact?: Partial<Record<ProviderKind, string>>;
   relayUrl?: string;
 }): Promise<boolean> {
+  if (!useMesh.getState().currentLink) return false;
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   const reqSeq = nextSyncSeq();
@@ -298,6 +302,7 @@ export async function refreshProviders() {
 }
 
 export async function refreshLinks() {
+  if (!useMesh.getState().currentLink) return;
   const epoch = currentHubEpoch();
   const seq = nextSyncSeq();
   try {
@@ -348,12 +353,12 @@ export async function sleepSession(sessionId: string) {
   }
 }
 
-/** 生成新的一次性配对码（统一签发平等的管理员权限，不再提供读写/管理分级）。 */
+/** 生成新的一次性配对码（所有配对端完全平等，不区分设备等级）。 */
 export async function createPairingCode(): Promise<{ code: string; expiresAt: number } | null> {
-  if (useMesh.getState().currentLink?.level !== "admin") return null;
+  if (!useMesh.getState().currentLink) return null;
   const epoch = currentHubEpoch();
   try {
-    const reply = await invoke({ type: "create_pairing_code", level: "admin" });
+    const reply = await invoke({ type: "create_pairing_code" });
     if (reply.type !== "pairing_code") throw unexpected(reply);
     if (!isHubEpoch(epoch)) return null;
     return { code: reply.code, expiresAt: reply.expires_at * 1000 };
@@ -365,34 +370,11 @@ export async function createPairingCode(): Promise<{ code: string; expiresAt: nu
 
 export async function revokeLink(linkId: string): Promise<boolean> {
   const current = useMesh.getState().currentLink;
-  if (current?.level !== "admin" || current.id === linkId) return false;
+  if (!current || current.id === linkId) return false;
   const epoch = currentHubEpoch();
   try {
     await invoke({ type: "revoke_link", link_id: linkId });
     if (!isHubEpoch(epoch)) return false;
-    await refreshLinks();
-    return true;
-  } catch (err) {
-    if (isHubEpoch(epoch)) reportError(err);
-    return false;
-  }
-}
-
-/** 由已授权管理员明确批准旧版读写 Link 升级为平等 Link（单向升级，不支持降级）。 */
-export async function approveLinkUpgrade(linkId: string): Promise<boolean> {
-  const { currentLink, links } = useMesh.getState();
-  if (currentLink?.level !== "admin" || currentLink.id === linkId) return false;
-  const target = links.find((item) => item.id === linkId);
-  if (target && target.level === "admin") return false;
-  const epoch = currentHubEpoch();
-  try {
-    const reply = await invoke({ type: "update_link_level", link_id: linkId, level: "admin" });
-    if (!isHubEpoch(epoch)) return false;
-    if (reply.type !== "link") throw unexpected(reply);
-    const { type: _, ...updated } = reply;
-    useMesh.setState((s) => ({
-      links: s.links.map((item) => (item.id === updated.id ? updated : item)),
-    }));
     await refreshLinks();
     return true;
   } catch (err) {
@@ -461,8 +443,9 @@ export async function loadPending(): Promise<PendingItem[]> {
   return out.sort((a, b) => b.ts - a.ts);
 }
 
-/** 刷新 Hub 通用外部 MCP 清单（仅管理级 Link）。 */
+/** 刷新 Hub 通用外部 MCP 清单。 */
 export async function loadExternalMcps() {
+  if (!useMesh.getState().currentLink) return;
   const epoch = currentHubEpoch();
   const seq = nextSyncSeq();
   try {
@@ -477,6 +460,7 @@ export async function loadExternalMcps() {
 
 /** 新增或更新一条 Hub 通用外部 MCP 配置。 */
 export async function saveExternalMcp(server: ExternalMcpServer): Promise<boolean> {
+  if (!useMesh.getState().currentLink) return false;
   const epoch = currentHubEpoch();
   const seq = nextSyncSeq();
   try {
@@ -493,6 +477,7 @@ export async function saveExternalMcp(server: ExternalMcpServer): Promise<boolea
 
 /** 删除一条 Hub 通用外部 MCP 配置。 */
 export async function deleteExternalMcp(name: string): Promise<boolean> {
+  if (!useMesh.getState().currentLink) return false;
   const epoch = currentHubEpoch();
   const seq = nextSyncSeq();
   try {

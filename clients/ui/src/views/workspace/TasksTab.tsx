@@ -122,7 +122,7 @@ export function TasksTab(props: { session: Session }) {
 /** 主会话只汇总直接子会话。所有后续日志与取消仍发往任务的原始会话。 */
 function TasksPane(props: { session: Session; connected: boolean }) {
   const { session, connected } = props;
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const hasLink = useMesh((s) => s.currentLink !== null);
   const owners = useTaskOwnerIds(session.id);
   const sessions = useMesh((s) => s.sessions);
   const [bgTasks, setBgTasks] = useState<Task[]>([]);
@@ -402,7 +402,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                           {isOpen ? "收起日志" : "日志"}
                         </Button>
                       ) : null}
-                      {isRunning && isAdmin ? (
+                      {isRunning && hasLink ? (
                         <Button
                           size="xs"
                           variant={armed ? "danger" : undefined}
@@ -528,7 +528,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                 <div key={p.pid} className={depthCls ? `${styles.row} ${depthCls}` : styles.row}>
                   <div className={styles.rowTop}>
                     <span className={styles.procName}>{shortProcessName(p.command)}</span>
-                    {!p.is_root && isAdmin ? (
+                    {!p.is_root && hasLink ? (
                       <Button
                         size="xs"
                         variant={armed ? "danger" : undefined}

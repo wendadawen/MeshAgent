@@ -35,10 +35,8 @@ beforeEach(() => {
     currentLink: {
       id: "link-1",
       name: "Mac",
-      level: "admin",
-      created_at: 0,
+      paired_at: 0,
       last_seen_at: 0,
-      online: true,
     },
   });
 });

@@ -18,6 +18,7 @@ import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { fail, reportError } from "./errors";
 import {
   applyHubName,
+  clearLinkIdentity,
   clearQuotaThrottle,
   probeQuotasSilent,
   refreshHubWith,
@@ -421,8 +422,7 @@ export async function removeHub(hubId: string) {
 
 function onConnection(next: HubConnectionState) {
   const prev = useMesh.getState().connection.state;
-  // 重连须重新确认 Link 权限，不能用掉线前的管理员身份审批。
-  if (next.state === "connected" && prev !== "connected") useMesh.setState({ currentLink: null });
+  if (next.state !== "connected" || prev !== "connected") clearLinkIdentity();
   useMesh.setState({ connection: next });
   if (next.state !== "connected") {
     if (next.state === "disconnected" && next.reason !== null) {

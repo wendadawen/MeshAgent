@@ -25,14 +25,14 @@ export function NewChat(props: {
   const providers = useMesh((s) => s.providers);
   const enabled = useMesh((s) => s.enabledModels);
   const modelPrefs = useMesh((s) => s.modelPrefs);
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const hasLink = useMesh((s) => s.currentLink !== null);
   const [last] = useState(() => {
     const prefs = usePrefs.getState();
     const hub = useMesh.getState().hubId;
     return resolveLastChoice(hub ? prefs.lastByHub[hub] : undefined, prefs.last);
   });
   const [selected, setSelected] = useState<AgentSelection | null>(null);
-  const [permission, setPermission] = useState<PermissionMode>(isAdmin ? last.permission : "ask");
+  const [permission, setPermission] = useState<PermissionMode>(last.permission);
   const [noDir, setNoDir] = useState(props.noDir);
   const [dir, setDir] = useState<string | null>(null);
   const [browse, setBrowse] = useState(false);
@@ -41,7 +41,7 @@ export function NewChat(props: {
   const choice = resolved?.choice ?? null;
   const model = resolved?.model;
   const picking = !noDir && (!dir || browse);
-  const mode = isAdmin ? permission : "ask";
+  const mode = hasLink ? permission : "ask";
   return (
     <section className={styles.screen}>
       <header className={styles.header}>

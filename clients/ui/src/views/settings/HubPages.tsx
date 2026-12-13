@@ -56,10 +56,10 @@ export function HubServicePage() {
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
   const delegatedModels = useMesh((s) => s.delegatedModels);
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const hasLink = useMesh((s) => s.currentLink !== null);
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
   const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
-  const canEdit = online && isAdmin;
+  const canEdit = online && hasLink;
   const server = connection.state === "connected" ? connection.server : null;
   const isLocal = conn.isOnThisMachine(current);
   const canLocalStart = conn.capabilities().canStartLocalHub;
@@ -223,7 +223,7 @@ export function HubServicePage() {
         }
         onClear={() => void runGuard("delegation", hubActions.clearDelegatedModels)}
       />
-      <ProcessCard online={online} />
+      <ProcessCard online={canEdit} />
       {logOpen ? (
         <ServerLogModal
           logPath={server?.log_path ?? null}
@@ -362,14 +362,12 @@ export function LinksPage() {
   const hubId = useMesh((s) => s.hubId);
   const links = useMesh((s) => s.links);
   const currentLink = useMesh((s) => s.currentLink);
-  const canEdit =
-    useMesh((s) => s.connection.state === "connected") && currentLink?.level === "admin";
+  const canEdit = useMesh((s) => s.connection.state === "connected") && currentLink !== null;
   const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const { armed, trigger, disarm } = useConfirmAction();
   const now = useNow(pair ? 1000 : links.length > 0 ? 30_000 : null);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
-  const legacyCount = links.filter((d) => d.level === "write").length;
 
   useEffect(() => {
     if (pair && left === 0) setPair(null);
@@ -395,12 +393,7 @@ export function LinksPage() {
 
   const busy = busyKey !== null;
   const act = (key: string, task: () => Promise<unknown>) => trigger(key, () => run(key, task));
-  const extra =
-    legacyCount > 0 ? <span className={styles.warnTag}>{legacyCount} 台待升级</span> : null;
-  const pairSub =
-    currentLink?.level === "write"
-      ? "当前为旧版读写 Link（待升级），请由已有平等设备批准升级，或移除后用新配对码重配。"
-      : "新配对的手机、平板和电脑与当前设备完全平等，不再区分读写与管理。";
+  const pairSub = "已配对的手机、平板和电脑完全平等，均可管理 Hub、其他设备与外部 MCP。";
 
   return (
     <>
@@ -448,23 +441,14 @@ export function LinksPage() {
           </Row>
         )}
       </Card>
-      <Group title="已配对" extra={extra} />
+      <Group title="已配对" />
       <Card>
         {links.length === 0 ? <EmptyRow>无</EmptyRow> : null}
         {links.map((d) => {
-          const isSelf = d.id === currentLink?.id;
-          const legacy = d.level === "write";
-          const ak = `a:${d.id}`;
+          const isSelf = currentLink !== null && d.id === currentLink.id;
           const rk = `r:${d.id}`;
-          const approving = armed === ak;
           const revoking = armed === rk;
-          const sub = approving ? (
-            <span className={styles.warnText} role="alert">
-              批准后将升级为平等 Link，可管理 Hub 与其他设备，且不可降级。
-            </span>
-          ) : (
-            `${legacy ? "旧版读写 Link · 保持受限，等待已授权设备批准或移除" : "平等 Link"} · 最近在线 ${relAgo(d.last_seen_at, now)}`
-          );
+          const sub = `平等 Link · 最近在线 ${relAgo(d.last_seen_at, now)}`;
           const iconName = /mac|pc|windows/i.test(d.name) ? "monitor" : "phone";
           return (
             <Row
@@ -474,23 +458,12 @@ export function LinksPage() {
                 <>
                   {d.name}
                   {isSelf ? <Tag accent>本 Link</Tag> : null}
-                  {legacy ? <span className={styles.warnTag}>待升级</span> : null}
                 </>
               }
               sub={sub}
             >
-              {isSelf ? null : (
+              {!currentLink || isSelf ? null : (
                 <div className={styles.linkActs}>
-                  {legacy ? (
-                    <Button
-                      size="xs"
-                      variant={approving ? "primary" : undefined}
-                      disabled={!canEdit || busy}
-                      onClick={() => act(ak, () => hubActions.approveLinkUpgrade(d.id))}
-                    >
-                      {busyKey === ak ? "批准中…" : approving ? "确认批准" : "批准升级"}
-                    </Button>
-                  ) : null}
                   <Button
                     size="xs"
                     variant={revoking ? "danger" : undefined}
@@ -512,7 +485,7 @@ export function LinksPage() {
 export function NetworkPage() {
   const { current, online, meta } = useHubStatus();
   const relayUrl = useMesh((s) => s.relayUrl);
-  const isAdmin = useMesh((s) => s.currentLink?.level === "admin");
+  const hasLink = useMesh((s) => s.currentLink !== null);
   const [draftRelay, setDraftRelay] = useState(relayUrl ?? "");
 
   useEffect(() => {
@@ -520,7 +493,7 @@ export function NetworkPage() {
   }, [relayUrl]);
 
   const dirty = draftRelay.trim() !== (relayUrl ?? "");
-  const canEdit = online && isAdmin;
+  const canEdit = online && hasLink;
 
   return (
     <>

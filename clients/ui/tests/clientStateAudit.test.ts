@@ -59,14 +59,12 @@ const hub = (hubId: string, name: string, url: string): HubEntry => ({
 });
 const HUB_A = hub("hub-a", "Hub A", "ws://127.0.0.1:4132/ws");
 const HUB_B = hub("hub-b", "Hub B", "ws://192.168.1.9:4132/ws");
-const ADMIN: LinkInfo = {
+const SELF_LINK: LinkInfo = {
   id: "l-self",
   name: "Mac",
-  level: "admin",
   paired_at: 1,
   last_seen_at: 2,
 };
-const WRITE: LinkInfo = { ...ADMIN, level: "write" };
 
 const sess = (id: string, title: string, extra?: Partial<Session>) =>
   makeSession({ id, title, provider: "codex", model: "gpt-5.6-sol", ...extra });
@@ -172,8 +170,8 @@ function makeHarness(opts: {
         return { type: "sessions", sessions: opts.sessionsByHub?.[hubId] ?? [] };
       if (cmd.type === "list_providers") return { type: "providers", providers: PROVIDERS };
       if (cmd.type === "get_hub_settings") return { type: "hub_settings", ...settingsOf(hubId) };
-      if (cmd.type === "current_link") return { type: "link", ...ADMIN };
-      if (cmd.type === "list_links") return { type: "links", links: [ADMIN] };
+      if (cmd.type === "current_link") return { type: "link", ...SELF_LINK };
+      if (cmd.type === "list_links") return { type: "links", links: [SELF_LINK] };
       if (cmd.type === "list_external_mcps") return { type: "external_mcps", servers: [] };
       if (cmd.type === "probe_provider_quotas") return { type: "quotas", quotas: [] };
       return { type: "ok" };
@@ -354,7 +352,9 @@ describe("client 状态与桥接终审回归", () => {
             ? slowSet.promise
             : { type: "hub_settings", ...settingsOf("Hub A") };
         if (cmd.type === "current_link")
-          return { type: "link", ...((linkN += 1) === 1 ? ADMIN : WRITE) };
+          return (linkN += 1) === 1
+            ? { type: "link", ...SELF_LINK }
+            : Promise.reject({ code: "unauthorized", detail: "revoked" });
         if (cmd.type === "list_links") return slowLinks.promise;
         if (cmd.type === "list_sessions")
           return (sessN += 1) === 1
@@ -367,7 +367,7 @@ describe("client 状态与桥接终审回归", () => {
       },
     });
     stopConn = startConnection(h.bridge);
-    await waitFor(() => expect(useMesh.getState().currentLink?.level).toBe("admin"));
+    await waitFor(() => expect(useMesh.getState().currentLink?.id).toBe(SELF_LINK.id));
 
     expect(useMesh.getState().idleMinutes).toBeNull();
     await toggleProviderModel("claude", "sonnet", ["sonnet"]);
@@ -396,9 +396,9 @@ describe("client 状态与桥接终审回归", () => {
     expect(useMesh.getState().modelPrefs.last_provider).toBe("claude");
 
     h.emit({ kind: "stream_lagged" });
-    await waitFor(() => expect(useMesh.getState().currentLink?.level).toBe("write"));
+    await waitFor(() => expect(useMesh.getState().currentLink).toBeNull());
     await waitFor(() => expect(useMesh.getState().sessions[0]?.title).toBe("最新标题"));
-    slowLinks.resolve({ type: "links", links: [ADMIN] });
+    slowLinks.resolve({ type: "links", links: [SELF_LINK] });
     slowSess.resolve({ type: "sessions", sessions: [{ ...s1, title: "过期标题" }] });
     await Promise.resolve();
     await Promise.resolve();
