@@ -7,6 +7,7 @@ import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { listBgTasks } from "../../state/workspace";
+import { useModalBack } from "../hooks";
 import styles from "./Sidebar.module.css";
 
 export interface ArchivePlan {
@@ -82,6 +83,7 @@ export function ArchiveConfirmDialog(props: {
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  useModalBack(props.onCancel);
   const { plan } = props;
   return createPortal(
     <Dialog

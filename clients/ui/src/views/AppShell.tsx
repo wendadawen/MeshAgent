@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
+import { isNativeImeEvent } from "../components/keys";
 import { Lightbox, Toasts } from "../components/overlays";
 import { openNewChat } from "../state/actions";
 import { registerBackHandler } from "../state/back";
@@ -13,8 +14,8 @@ import { closeDialog, openLightbox, setNarrowView } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
 import { ConnBanner } from "./ConnBanner";
 import { UpdateBanner } from "./UpdateBanner";
-import { Dialogs } from "./dialogs/Dialogs";
-import { clamp, useDragSize, useNarrow } from "./hooks";
+import { Dialogs } from "./dialogs/AddHubDialog";
+import { clamp, useDragSize, useModalBack, useNarrow } from "./hooks";
 import { SettingsView } from "./settings/SettingsView";
 import { Sidebar } from "./sidebar/Sidebar";
 import { Workspace } from "./workspace/Workspace";
@@ -53,27 +54,16 @@ export function AppShell() {
     });
   }, [narrow]);
 
-  useEffect(() => {
-    if (!lightbox) return;
-    return registerBackHandler(() => {
-      openLightbox(null);
-      return true;
-    });
-  }, [lightbox]);
+  useModalBack(() => openLightbox(null), lightbox !== null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = capabilities().platform === "macos" ? e.metaKey && !e.ctrlKey : e.ctrlKey;
-      if (!mod) return;
+      if (!mod || e.defaultPrevented || isNativeImeEvent(e)) return;
+      if (document.querySelector('[role="dialog"], [data-fullscreen-overlay]')) return;
       const key = e.key.toLowerCase();
       const s = useMesh.getState();
-      if (
-        key === "n" &&
-        s.hubId &&
-        !s.dialog &&
-        !s.lightbox &&
-        !document.querySelector("[data-fullscreen-overlay]")
-      ) {
+      if (key === "n" && s.hubId && !s.dialog && !s.lightbox) {
         e.preventDefault();
         openNewChat();
       } else if (key === "b" && !narrow) {

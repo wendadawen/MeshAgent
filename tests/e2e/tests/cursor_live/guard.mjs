@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 仅真机测试使用。按行原样转发 ACP，不记录正文、目录、原生 ID 或 MCP 配置。
 import { spawn } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, renameSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const model = "grok-4.7[context=256k,reasoning_effort=low,fast=false]";
@@ -15,7 +15,7 @@ cli.on("close", () => process.stdin.destroy());
 const hub = createInterface({ input: process.stdin });
 hub.on("close", () => cli.stdin.end());
 
-let selection, confirmed, prompted, permission;
+let selection, confirmed, prompted, permission, cut;
 function block(reason) {
   record(`拒绝：${reason}`);
   hub.close();
@@ -53,7 +53,16 @@ hub.on("line", (line) => {
 });
 
 createInterface({ input: cli.stdout }).on("line", (line) => {
+  if (cut) return;
   const frame = JSON.parse(line);
+  // 已收到真实模型输出，故意让本次测试的 ACP 管道在结束帧前断开。不操作系统网络。
+  if (prompted && frame.method === "session/update" && frame.params.sessionId === selection.session &&
+      frame.params.update?.sessionUpdate === "agent_message_chunk" && existsSync("../cut-once")) {
+    cut = true;
+    renameSync("../cut-once", "../cut-seen");
+    cli.kill("SIGKILL");
+    return;
+  }
   if (selection && !frame.method && frame.id === selection.id) {
     if (frame.error || !frame.result) return block(`CLI 拒绝模型或参数，错误码 ${frame.error?.code}`);
     if (selection.option) {

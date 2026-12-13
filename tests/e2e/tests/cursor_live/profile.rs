@@ -4,44 +4,17 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::run_ignored_case;
 use mesh_connector::{HubConnector, HubPool};
 use mesh_protocol::{Command, Event, PermissionMode, ProviderKind, Reply};
 use serde_json::{Value, json};
 use tokio::process::Command as ProcessCommand;
-use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, rpc, session_from, wait_for_event};
 use crate::{Chat, MODEL, Result, smoke_home};
 
 pub(crate) const CASE: &str = "profile::native_cursor_profile";
-
-// libtest 的 --exact 写错名称也会以 0 退出，必须核对确有 1 条用例通过。
-async fn run_ignored_case(case: &str, limit: Duration, cmd: &mut ProcessCommand) -> Result {
-    let out = timeout(
-        limit,
-        cmd.args([
-            "--exact",
-            case,
-            "--ignored",
-            "--nocapture",
-            "--format=pretty",
-        ])
-        .kill_on_drop(true)
-        .output(),
-    )
-    .await??;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() || !stdout.contains("test result: ok. 1 passed;") {
-        return Err(format!(
-            "隔离进程未成功执行 {case}：{}\n{stdout}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        )
-        .into());
-    }
-    Ok(())
-}
 
 /// 零推理探测与预热：校验旧 `claude-*` 过滤、`grok-4.7 low / fast=false` 预热、主动停止、双会话独立原生 ID 与 `meta.json`。
 #[tokio::test]

@@ -13,7 +13,7 @@ import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import { openDialog } from "../src/state/ui";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
-import { Dialogs } from "../src/views/dialogs/Dialogs";
+import { Dialogs } from "../src/views/dialogs/AddHubDialog";
 
 describe("移除旧会话编组并保留 Hub 配对", () => {
   afterEach(() => {
@@ -108,6 +108,13 @@ describe("移除旧会话编组并保留 Hub 配对", () => {
     fireEvent.click(view.getByRole("button", { name: "连接" }));
     expect(view.getByRole("alert").textContent).toBe("请输入配对码");
     expect(useMesh.getState().toasts).toHaveLength(0);
+
+    // 从侧栏直接扫码时，扫码器和外层同帧挂载，仍应逐层返回。
+    act(() => expect(dispatchBack()).toBe(true));
+    act(() => openDialog({ kind: "addHub", scan: true }));
+    expect(view.getByRole("dialog", { name: "扫码配对" })).toBeTruthy();
+    act(() => expect(dispatchBack()).toBe(true));
+    expect(view.getByRole("dialog", { name: "添加 Hub" })).toBeTruthy();
 
     // 填写配对码正常提交并关闭弹窗
     fireEvent.change(view.getByPlaceholderText(/ma1-/), { target: { value: "ma1-test-code" } });

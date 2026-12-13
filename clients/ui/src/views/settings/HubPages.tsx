@@ -16,7 +16,6 @@ import {
 } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
-import { registerBackHandler } from "../../state/back";
 import * as conn from "../../state/connection";
 import { reportError } from "../../state/errors";
 import { homePath, relAgo, VENDOR_NAME } from "../../state/format";
@@ -25,7 +24,7 @@ import * as hubActions from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
-import { useConfirmAction, useNow } from "../hooks";
+import { useConfirmAction, useModalBack, useNow } from "../hooks";
 import { Delegation } from "./Delegation";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
@@ -265,19 +264,10 @@ function ServerLogModal(props: {
     }
   }, []);
 
-  const onCloseRef = useRef(props.onClose);
-  onCloseRef.current = props.onClose;
-
+  useModalBack(props.onClose);
   useEffect(() => {
     void load();
   }, [load]);
-
-  useEffect(() => {
-    return registerBackHandler(() => {
-      onCloseRef.current();
-      return true;
-    });
-  }, []);
 
   const filterResult = useMemo(() => {
     const tokens = filter.trim().toLowerCase().split(/\s+/).filter(Boolean);

@@ -1,16 +1,22 @@
 // 用配对码或扫码添加 Hub 的弹窗。
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Icon } from "../../components/Icon";
 import { QrScanner } from "../../components/QrScanner";
 import { Button, TextInput } from "../../components/controls";
 import { isPlainEnter } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
-import { registerBackHandler } from "../../state/back";
+import { useMesh } from "../../state/store";
 import { capabilities, requestCamera } from "../../state/connection";
 import { addHub } from "../../state/hubActions";
 import { closeDialog } from "../../state/ui";
+import { useModalBack } from "../hooks";
 import styles from "./Dialogs.module.css";
+
+export function Dialogs() {
+  const dialog = useMesh((s) => s.dialog);
+  return dialog ? <AddHubDialog initialScan={dialog.scan} /> : null;
+}
 
 export function AddHubDialog(props: { initialScan?: boolean }) {
   const canScan = capabilities().canScanQr;
@@ -19,13 +25,10 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
 
-  useEffect(() => {
-    if (!scanning) return;
-    return registerBackHandler(() => {
-      setScanning(false);
-      return true;
-    });
-  }, [scanning]);
+  useModalBack(() => {
+    if (scanning) setScanning(false);
+    else closeDialog();
+  });
 
   const connectWith = async (raw: string) => {
     if (!raw.trim()) {

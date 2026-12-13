@@ -1,8 +1,9 @@
 // 侧栏主会话组织、旧归档协作找回、待人处理可见性与父归档整体确认回归测试。
 
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as actionsMod from "../src/state/actions";
+import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { restoreSessionList, useMesh } from "../src/state/store";
 import type { BgTaskInfo, Session } from "../src/state/types";
@@ -240,6 +241,21 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(allowBtn).toBeDefined();
     if (allowBtn) fireEvent.click(allowBtn);
     expect(decideSpy).toHaveBeenCalledWith("c-wait", "ap-1", "allow");
+  });
+
+  it("归档核查期间新打开的菜单不能遮住确认框，系统返回只取消本次归档", async () => {
+    const archive = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    useMesh.setState({ sessions: [makeSession({ id: "p", title: "主会话", status: "running" })] });
+    const view = render(<SessionList query="" narrow />);
+    const more = view.getByTitle("更多操作");
+    fireEvent.click(more);
+    fireEvent.click(view.getByText("归档"));
+    fireEvent.click(more);
+    await view.findByRole("dialog", { name: "确认归档会话" });
+    expect(document.querySelector("[data-mesh-popover]")).toBeNull();
+    act(() => expect(dispatchBack()).toBe(true));
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(archive).not.toHaveBeenCalled();
   });
 
   it("父归档涉及运行中附属协作或主执行时必须整体确认，取消不归档，确认后仅调用归档", async () => {

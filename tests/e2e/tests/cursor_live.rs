@@ -11,7 +11,7 @@ const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::NativeAndMock;
 
 use common::*;
 use mesh_connector::{HubConnector, HubPool};
-use mesh_protocol::{ApprovalDecision, Command, Event, PermissionMode, ProviderKind};
+use mesh_protocol::{ApprovalDecision, Command, ErrorCode, Event, PermissionMode, ProviderKind};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -340,6 +340,69 @@ async fn cursor_scoped_tools() -> Result {
     .await
 }
 
+#[tokio::test]
+#[ignore = "需授权的真实 Cursor 登录；两条会话各两次低档请求，仅终止临时会话自己的 CLI"]
+async fn cursor_stream_disconnect() -> Result {
+    with_pair("cursor_stream_disconnect", 2, async |pool, a, b, _| {
+        let peer = b.recall(pool, false).await?;
+        fs::create_dir_all(&a.dir)?;
+        fs::write(a.dir.join("cut-once"), "")?;
+        let prompt = format!("Reply with only this code, no tools: {}", a.marker);
+        let mut rx = pool.subscribe();
+        send_text(pool, "hub", &a.id, &prompt, false).await?;
+        let events = collect_own_turn(&mut rx, &a.id, &prompt, TURN).await?;
+        assert!(a.dir.join("cut-seen").is_file());
+        assert!(events.iter().any(|e| matches!(&e.event,
+            Event::TurnFinished { ok: false, interrupted: false, error: Some(err), .. }
+                if err.code == ErrorCode::AgentConnection
+        )));
+        rpc(
+            pool,
+            "hub",
+            Command::SleepSession {
+                session_id: b.id.clone(),
+            },
+        )
+        .await?;
+        let (recovered, other) = tokio::try_join!(a.recall(pool, true), b.recall(pool, true))?;
+        assert_eq!(peer, other);
+        assert_ne!(recovered, other);
+        Ok(())
+    })
+    .await
+}
+
+// libtest 的 --exact 写错名称也会以 0 退出，必须核对确有 1 条用例通过。
+async fn run_ignored_case(
+    case: &str,
+    limit: Duration,
+    cmd: &mut tokio::process::Command,
+) -> Result {
+    let out = timeout(
+        limit,
+        cmd.args([
+            "--exact",
+            case,
+            "--ignored",
+            "--nocapture",
+            "--format=pretty",
+        ])
+        .kill_on_drop(true)
+        .output(),
+    )
+    .await??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !stdout.contains("test result: ok. 1 passed;") {
+        return Err(format!(
+            "隔离进程未成功执行 {case}：{}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn with_pair(
     case: &str,
     turns: usize,
@@ -363,29 +426,19 @@ async fn with_pair(
         fs::write(&guard, GUARD)?;
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o700))?;
         let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
-        cmd.args(["--exact", case, "--ignored", "--nocapture"])
-            .kill_on_drop(true);
         smoke_home::configure_worker(&mut cmd, smoke)?;
-        let status = timeout(
-            Duration::from_secs(210),
-            cmd.env("MESH_REAL_CURSOR_BIN", &real_bin)
-                .env("MESHAGENT_CURSOR_BIN", &guard)
-                .env("MESH_LIVE_WORKER", case)
-                .env(
-                    "MESH_LIVE_PROBE",
-                    if case == "cursor_scoped_tools" {
-                        CMD
-                    } else {
-                        ""
-                    },
-                )
-                .status(),
-        )
-        .await??;
-        if !status.success() {
-            return Err(format!("{case} 真机验收失败").into());
-        }
-        return Ok(());
+        cmd.env("MESH_REAL_CURSOR_BIN", &real_bin)
+            .env("MESHAGENT_CURSOR_BIN", &guard)
+            .env("MESH_LIVE_WORKER", case)
+            .env(
+                "MESH_LIVE_PROBE",
+                if case == "cursor_scoped_tools" {
+                    CMD
+                } else {
+                    ""
+                },
+            );
+        return run_ignored_case(case, Duration::from_secs(210), &mut cmd).await;
     }
     let guard = std::env::var_os("MESHAGENT_CURSOR_BIN").ok_or("缺少真机守卫")?;
     if std::env::var_os("MESHAGENT_HOME").is_some()

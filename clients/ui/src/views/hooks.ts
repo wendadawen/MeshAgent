@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -112,6 +113,26 @@ export function useNarrow(): boolean {
   return narrow;
 }
 
+// 异步核查结束时可能已有另一个菜单打开。切到模态操作前先收起旧菜单，
+// 不能仅靠提高遮罩层级，否则菜单仍会抢占键盘和系统返回。
+const openMenus = new Set<() => void>();
+
+export function useModalBack(onClose: () => void, open = true) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  useLayoutEffect(() => {
+    if (!open) return;
+    for (const dismiss of openMenus) dismiss();
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    return registerBackHandler(() => {
+      close.current();
+      return true;
+    });
+  }, [open]);
+}
+
 /** 点击 ref 之外的区域或触发返回键时关闭（兼容鼠标与触控，同时忽略 Portal 弹层内部点击）。 */
 export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, onClose: () => void) {
   useEffect(() => {
@@ -129,6 +150,7 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
       e.stopPropagation();
       onClose();
     };
+    openMenus.add(onClose);
     const offBack = registerBackHandler(() => {
       onClose();
       return true;
@@ -136,6 +158,7 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, on
     document.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
     return () => {
+      openMenus.delete(onClose);
       offBack();
       document.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey);
