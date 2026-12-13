@@ -69,8 +69,9 @@ impl Default for ConnTiming {
     }
 }
 
-/// 等待中的一条 RPC。
+/// 等待中的 RPC 只允许发给接单时的连接。
 pub(crate) struct PendingRpc {
+    pub session_epoch: u64,
     pub command: Command,
     pub reply_tx: oneshot::Sender<Result<Reply, ConnectorError>>,
 }
@@ -100,7 +101,7 @@ enum SessionEnd {
 
 struct ConnMachine {
     args: ConnArgs,
-    state_tx: watch::Sender<ConnectionState>,
+    state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
     /// 已确认的最大事件序号。首次握手前为 0，且 `synced == false`。
@@ -109,11 +110,13 @@ struct ConnMachine {
     synced: bool,
     attempt: u32,
     backoff: Duration,
+    /// 握手成功后递增，和连接状态一起发布。
+    session_seq: u64,
 }
 
 pub(crate) fn spawn_conn(
     args: ConnArgs,
-    state_tx: watch::Sender<ConnectionState>,
+    state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -130,6 +133,7 @@ pub(crate) fn spawn_conn(
             synced,
             attempt: 0,
             backoff,
+            session_seq: 0,
         };
         machine.run().await;
     })
@@ -187,7 +191,7 @@ impl ConnMachine {
         if !is_current {
             return;
         }
-        let _ = self.state_tx.send(state.clone());
+        let _ = self.state_tx.send((state.clone(), self.session_seq));
         let _ = self.args.events_tx.send(HubEvent::StateChanged {
             hub_id: self.args.slot_id.clone(),
             state,
@@ -203,13 +207,25 @@ impl ConnMachine {
         }
     }
 
-    async fn wait_backoff(&self) -> Result<(), ()> {
+    async fn wait_backoff(&mut self) -> Result<(), ()> {
         let mut cancel_rx = self.cancel_rx.clone();
-        tokio::select! {
-            biased;
-            _ = until_cancelled(&mut cancel_rx) => Err(()),
-            _ = self.args.wake.notified() => Ok(()),
-            _ = tokio::time::sleep(self.backoff) => Ok(()),
+        let sleep = tokio::time::sleep(self.backoff);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                _ = until_cancelled(&mut cancel_rx) => return Err(()),
+                rpc = self.rpc_rx.recv() => match rpc {
+                    Some(rpc) => {
+                        let _ = rpc
+                            .reply_tx
+                            .send(Err(ConnectorError::Disconnected(self.args.slot_id.clone())));
+                    }
+                    None => return Err(()),
+                },
+                _ = self.args.wake.notified() => return Ok(()),
+                _ = &mut sleep => return Ok(()),
+            }
         }
     }
 }

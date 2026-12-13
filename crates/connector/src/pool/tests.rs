@@ -12,6 +12,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use super::*;
+
+#[path = "reconnect_rpc_tests.rs"]
+mod reconnect_rpc_tests;
 use crate::traits::HubEvent;
 
 fn fast_timing() -> ConnTiming {

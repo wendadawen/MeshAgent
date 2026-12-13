@@ -25,7 +25,7 @@ struct HubSlot {
     config: HubConfig,
     cancel_tx: watch::Sender<bool>,
     wake: Arc<Notify>,
-    state_rx: watch::Receiver<ConnectionState>,
+    state_rx: watch::Receiver<(ConnectionState, u64)>,
     rpc_tx: mpsc::Sender<PendingRpc>,
     join: StdMutex<Option<JoinHandle<()>>>,
 }
@@ -139,7 +139,7 @@ impl HubPool {
             if let Some(existing) = hubs.get(&slot_id)
                 && existing.config == config
                 && !matches!(
-                    *existing.state_rx.borrow(),
+                    existing.state_rx.borrow().0,
                     ConnectionState::Disconnected { .. }
                 )
             {
@@ -155,7 +155,7 @@ impl HubPool {
             .copied()
             .unwrap_or((0, false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (state_tx, state_rx) = watch::channel(ConnectionState::Connecting);
+        let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
         let (rpc_tx, rpc_rx) = mpsc::channel(64);
         let wake = Arc::new(Notify::new());
         let args = ConnArgs {
@@ -226,39 +226,23 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// 仅初次连接可以等待。状态与连接编号来自同一次快照，断线后不得换用新连接发送。
 async fn wait_ready(
-    state_rx: &mut watch::Receiver<ConnectionState>,
+    state_rx: &mut watch::Receiver<(ConnectionState, u64)>,
     hub_id: &str,
     limit: Duration,
-) -> Result<(), ConnectorError> {
-    if let Some(result) = ready_result(&state_rx.borrow(), hub_id) {
-        return result;
-    }
-    let wait = state_rx.wait_for(|state| {
-        matches!(
-            state,
-            ConnectionState::Connected { .. } | ConnectionState::Disconnected { .. }
-        )
-    });
-    let reached = tokio::time::timeout(limit, wait).await;
-    match reached {
-        Ok(Ok(state)) => ready_result(&state, hub_id)
-            .unwrap_or_else(|| Err(ConnectorError::Disconnected(hub_id.to_owned()))),
-        _ => Err(ConnectorError::Disconnected(hub_id.to_owned())),
-    }
-}
-
-fn ready_result(state: &ConnectionState, hub_id: &str) -> Option<Result<(), ConnectorError>> {
-    match state {
-        ConnectionState::Connected { .. } => Some(Ok(())),
-        ConnectionState::Disconnected {
-            reason: Some(reason),
-        } => Some(Err(ConnectorError::Remote(reason.clone()))),
-        ConnectionState::Disconnected { reason: None } => {
-            Some(Err(ConnectorError::Disconnected(hub_id.to_owned())))
+) -> Result<u64, ConnectorError> {
+    let wait = state_rx.wait_for(|(state, _)| !matches!(state, ConnectionState::Connecting));
+    if let Ok(Ok(snapshot)) = tokio::time::timeout(limit, wait).await {
+        match &snapshot.0 {
+            ConnectionState::Connected { .. } => return Ok(snapshot.1),
+            ConnectionState::Disconnected { reason: Some(err) } => {
+                return Err(ConnectorError::Remote(err.clone()));
+            }
+            _ => {}
         }
-        _ => None,
     }
+    Err(ConnectorError::Disconnected(hub_id.to_owned()))
 }
 
 #[async_trait]
@@ -280,7 +264,7 @@ impl HubConnector for HubPool {
     async fn state(&self, hub_id: &str) -> Option<ConnectionState> {
         lock(&self.hubs)
             .get(hub_id)
-            .map(|slot| slot.state_rx.borrow().clone())
+            .map(|slot| slot.state_rx.borrow().0.clone())
     }
 
     async fn send_command(&self, hub_id: &str, command: Command) -> Result<Reply, ConnectorError> {
@@ -291,10 +275,14 @@ impl HubConnector for HubPool {
                 .ok_or_else(|| ConnectorError::HubNotFound(hub_id.to_owned()))?;
             (slot.rpc_tx.clone(), slot.state_rx.clone())
         };
-        wait_ready(&mut state_rx, hub_id, self.timing.connect_wait).await?;
+        let epoch = wait_ready(&mut state_rx, hub_id, self.timing.connect_wait).await?;
         let (reply_tx, reply_rx) = oneshot::channel();
         rpc_tx
-            .send(PendingRpc { command, reply_tx })
+            .send(PendingRpc {
+                session_epoch: epoch,
+                command,
+                reply_tx,
+            })
             .await
             .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
         match tokio::time::timeout(self.timing.request_timeout, reply_rx).await {

@@ -255,6 +255,7 @@ impl ConnMachine {
             Ok(view) => view,
             Err(end) => return end,
         };
+        self.session_seq = self.session_seq.wrapping_add(1).max(1);
         self.publish_connected(&view);
         self.steady(io, view).await
     }
@@ -397,6 +398,13 @@ impl ConnMachine {
                     if rpc.reply_tx.is_closed() {
                         continue;
                     }
+                    // 丢弃旧连接中滞留的命令，重连只补事件。
+                    if rpc.session_epoch != self.session_seq {
+                        let _ = rpc
+                            .reply_tx
+                            .send(Err(ConnectorError::Disconnected(hub_id.clone())));
+                        continue;
+                    }
                     pending.retain(|_, tx| !tx.is_closed());
                     if pending.len() >= MAX_PENDING_RPCS {
                         let _ = rpc
@@ -516,7 +524,7 @@ impl ConnMachine {
         if envelope.seq > view.latest_seq {
             view.latest_seq = envelope.seq;
             // 仅静默刷新本地连接快照中的游标，避免流式吐字时向前端高频广播 StateChanged。
-            self.state_tx.send_modify(|state| {
+            self.state_tx.send_modify(|(state, _)| {
                 if let ConnectionState::Connected { latest_seq, .. } = state {
                     *latest_seq = view.latest_seq;
                 }
