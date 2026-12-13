@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // 仅真机测试使用。按行原样转发 ACP，不记录正文、目录、原生 ID 或 MCP 配置。
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const model = "grok-4.7[context=256k,reasoning_effort=low,fast=false]";
@@ -43,6 +44,16 @@ hub.on("line", (line) => {
   } else if (method === "session/prompt") {
     if (!confirmed || prompted || selection.session !== params.sessionId) {
       return block("未确认本会话低档或重复推理");
+    }
+    // 仅比较受控断流前后的合成标记指纹。不能只凭模型回答推断 Hub 确实补入了原始输入。
+    const before = "../cut-once", after = "../cut-seen";
+    if (existsSync(before) || existsSync(after)) {
+      const text = params.prompt.map(block => block.text ?? "").join("");
+      const labels = text.match(/M[0-9a-f]{10}/g) ?? [];
+      if (labels.length !== 1) return block("断流请求缺少唯一合成标记");
+      const digest = createHash("sha256").update(labels[0]).digest("hex");
+      if (existsSync(before)) appendFileSync(before, digest);
+      else if (readFileSync(after, "utf8") !== digest) return block("续聊未补入本会话的原标记");
     }
     prompted = true;
     record(`prompt ${selection.model}`);

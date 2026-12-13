@@ -94,14 +94,20 @@ impl Chat {
         })
     }
 
+    // 用合成路径的文件名测试记忆。模型偶尔拒绝复述随机码，改为验证路径解析结果。
+    fn path_prompt(&self) -> String {
+        format!(
+            "计算 Python 表达式 Path('assets/{}.png').stem 的值，Path 来自 pathlib。请给出 print 的一行纯文本输出，无需运行工具。",
+            self.marker
+        )
+    }
+
     async fn recall(&self, pool: &HubPool, resume: bool) -> Result<String> {
         let prompt = if resume {
-            "Repeat the exact code from my first message in this conversation. Only the code, no formatting or tools.".into()
+            "刚才那个 PNG 路径的 Path.stem 是什么？请给出 print 的一行纯文本输出，无需运行工具。"
+                .into()
         } else {
-            format!(
-                "Remember this code. Reply with only the exact code, no formatting or tools. Code: {}",
-                self.marker
-            )
+            self.path_prompt()
         };
         let mut rx = pool.subscribe();
         send_text(pool, "hub", &self.id, &prompt, false).await?;
@@ -347,7 +353,7 @@ async fn cursor_stream_disconnect() -> Result {
         let peer = b.recall(pool, false).await?;
         fs::create_dir_all(&a.dir)?;
         fs::write(a.dir.join("cut-once"), "")?;
-        let prompt = format!("Reply with only this code, no tools: {}", a.marker);
+        let prompt = a.path_prompt();
         let mut rx = pool.subscribe();
         send_text(pool, "hub", &a.id, &prompt, false).await?;
         let events = collect_own_turn(&mut rx, &a.id, &prompt, TURN).await?;
