@@ -17,7 +17,7 @@ export function QrScanner(props: {
   const prepareRef = useRef(props.prepareCamera);
   onScannedRef.current = props.onScanned;
   prepareRef.current = props.prepareCamera;
-  const [hint, setHint] = useState("将电脑端 MeshAgent 的配对二维码对准取景框");
+  const [hint, setHint] = useState("对准配对二维码");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -30,12 +30,12 @@ export function QrScanner(props: {
         const granted = await prepareRef.current();
         if (!active) return;
         if (!granted) {
-          setError("未授予相机权限，请在系统设置中允许相机权限，或返回粘贴配对码。");
+          setError("未授予相机权限，请前往系统设置开启或手动粘贴配对码。");
           return;
         }
       }
       if (!navigator.mediaDevices?.getUserMedia) {
-        setError("当前环境不支持调用摄像头扫码，请返回手动粘贴配对码。");
+        setError("当前环境不支持扫码，请返回手动粘贴配对码。");
         return;
       }
       try {
@@ -63,7 +63,7 @@ export function QrScanner(props: {
           : /notfound|device/i.test(raw)
             ? "未检测到可用摄像头"
             : "摄像头启动失败";
-        setError(`${hintMsg}，你可以返回手动粘贴 ma1- 配对码。`);
+        setError(`${hintMsg}，请返回手动粘贴配对码。`);
       }
     }
 
@@ -93,7 +93,7 @@ export function QrScanner(props: {
               onScannedRef.current(text);
               return;
             }
-            setHint("扫到的不是 MeshAgent 配对码（应以 ma1- 开头）");
+            setHint("无效配对码，需以 ma1- 开头");
           }
         }
       }

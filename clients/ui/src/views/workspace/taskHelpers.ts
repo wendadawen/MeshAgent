@@ -20,7 +20,7 @@ export function cpuText(tenths: number): string {
   return `${(tenths / 10).toFixed(1)}%`;
 }
 
-export function formatDurationMs(ms: number): string {
+function formatDurationMs(ms: number): string {
   const secs = Math.max(0, Math.floor(ms / 1000));
   if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);

@@ -72,7 +72,7 @@ export async function buildArchivePlan(
     waitingKids > 0 && `${waitingKids} 个等待审批或回答的附属协作`,
     runningCommands > 0 && `${runningCommands} 个运行中的后台命令`,
     runningTimers > 0 && `${runningTimers} 个运行中的定时唤醒`,
-    bgCheckFailed && "未能核实后台命令或定时唤醒状态，归档将一并停止相关后台工作",
+    bgCheckFailed && "后台任务状态未核实，归档将一并停止",
   ].filter((x): x is string => Boolean(x));
 
   return { title, sessionIds: latest.live.map((s) => s.id), reasons };
@@ -106,9 +106,7 @@ export function ArchiveConfirmDialog(props: {
             <li key={item}>{item}</li>
           ))}
         </ul>
-        <div className={styles.confirmNote}>
-          协作记录将随主会话一并归档，恢复时仅恢复记录、不重跑任务。
-        </div>
+        <div className={styles.confirmNote}>协作记录随主会话归档，恢复后不重跑任务。</div>
       </div>
     </Dialog>,
     document.body,

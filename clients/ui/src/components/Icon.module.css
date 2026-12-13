@@ -46,13 +46,6 @@
   background: color-mix(in srgb, var(--vc) 14%, transparent);
 }
 
-.small {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--vc) 14%, transparent);
-}
-
 .tile {
   width: 34px;
   height: 34px;

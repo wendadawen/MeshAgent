@@ -6,13 +6,6 @@
   overflow: auto;
 }
 
-.ibxEmpty {
-  padding: 28px 16px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-4);
-  text-align: center;
-}
-
 .ibxItem {
   padding: 10px;
   border-radius: 9px;

@@ -10,7 +10,7 @@ const DEFAULT_ROW_HEIGHT = 19;
 const MAX_LINE_HIGHLIGHT_LEN = 2000;
 const MAX_HIGHLIGHT_CACHE = 1500;
 
-export interface VirtualWindow {
+interface VirtualWindow {
   start: number;
   end: number;
   topPx: number;

@@ -4,9 +4,9 @@ use mesh_protocol::{
     Reply, Session, SessionStatus,
 };
 
-use super::{MobileNotifier, NotifyPrefs};
+use super::{NotifyEngine, NotifyPrefs};
 
-fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session {
+pub(super) fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session {
     Session {
         id: id.to_owned(),
         title: title.to_owned(),
@@ -59,7 +59,7 @@ fn queue_ev(ids: &[&str]) -> Event {
     }
 }
 
-fn env(seq: u64, sid: Option<&str>, event: Event) -> EventEnvelope {
+pub(super) fn env(seq: u64, sid: Option<&str>, event: Event) -> EventEnvelope {
     EventEnvelope {
         seq,
         ts: seq as i64 * 1000,
@@ -68,7 +68,7 @@ fn env(seq: u64, sid: Option<&str>, event: Event) -> EventEnvelope {
     }
 }
 
-fn finish(turn_id: &str, ok: bool, interrupted: bool, detail: Option<&str>) -> Event {
+pub(super) fn finish(turn_id: &str, ok: bool, interrupted: bool, detail: Option<&str>) -> Event {
     Event::TurnFinished {
         turn_id: turn_id.to_owned(),
         ok,
@@ -82,27 +82,27 @@ fn finish(turn_id: &str, ok: bool, interrupted: bool, detail: Option<&str>) -> E
     }
 }
 
-fn approval(id: &str, sid: &str, tool: &str) -> Event {
+pub(super) fn approval(id: &str, sid: &str, tool: &str, detail: Option<&str>) -> Event {
     Event::ApprovalRequested {
         request: ApprovalRequest {
             id: id.to_owned(),
             session_id: sid.to_owned(),
             tool_name: tool.to_owned(),
-            summary: "cmd".to_owned(),
-            detail: None,
+            summary: "秘密命令 /Users/alice/.ssh/id_rsa".to_owned(),
+            detail: detail.map(str::to_owned),
             created_at: 0,
         },
     }
 }
 
-fn question(id: &str, sid: &str, awaiting_parent: bool, deferred: bool) -> Event {
+pub(super) fn question(id: &str, sid: &str, awaiting_parent: bool, deferred: bool) -> Event {
     Event::QuestionRequested {
         request: QuestionRequest {
             id: id.to_owned(),
             session_id: sid.to_owned(),
             items: vec![QuestionItem {
                 id: "q-0".into(),
-                prompt: "继续吗？".to_owned(),
+                prompt: "私钥 token=secret-123".to_owned(),
                 options: Vec::new(),
                 multi_select: false,
             }],
@@ -119,12 +119,12 @@ fn escalated(request_id: &str) -> Event {
     }
 }
 
-fn note(title: &str, body: &str) -> (String, String) {
+pub(super) fn note(title: &str, body: &str) -> (String, String) {
     (title.to_owned(), body.to_owned())
 }
 
-fn send(
-    n: &MobileNotifier,
+pub(super) fn send(
+    n: &NotifyEngine,
     hub: &str,
     seq: u64,
     sid: Option<&str>,
@@ -138,7 +138,7 @@ fn send(
 
 #[test]
 fn respects_notify_prefs_and_ignores_interrupted_turns() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     n.observe_reply(
         "h1",
         &Reply::Session(Box::new(session("m", "主对话", None))),
@@ -166,18 +166,18 @@ fn respects_notify_prefs_and_ignores_interrupted_turns() {
     );
     assert!(send(&n, "h1", 4, Some("m"), finish("t4", false, true, None)).is_empty());
     assert_eq!(
-        send(&n, "h1", 5, Some("m"), approval("a1", "m", "Bash")),
+        send(&n, "h1", 5, Some("m"), approval("a1", "m", "Bash", None)),
         vec![note("主对话", "等待审批：Bash")]
     );
     assert_eq!(
-        send(&n, "h1", 6, Some("m"), approval("a2", "m", "")),
+        send(&n, "h1", 6, Some("m"), approval("a2", "m", "", None)),
         vec![note("主对话", "等待审批")]
     );
 }
 
 #[test]
 fn suppresses_attached_child_turns_but_keeps_human_requests_and_main_results() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     n.observe_reply(
         "h1",
         &Reply::Sessions {
@@ -200,7 +200,7 @@ fn suppresses_attached_child_turns_but_keeps_human_requests_and_main_results() {
         .is_empty()
     );
     assert_eq!(
-        send(&n, "h1", 3, Some("c1"), approval("a1", "c1", "Shell")),
+        send(&n, "h1", 3, Some("c1"), approval("a1", "c1", "Shell", None)),
         vec![note("调研子任务", "等待审批：Shell")]
     );
     assert_eq!(
@@ -219,31 +219,8 @@ fn suppresses_attached_child_turns_but_keeps_human_requests_and_main_results() {
 }
 
 #[test]
-fn notifies_after_child_detaches_and_ignores_stale_reply_events() {
-    let n = MobileNotifier::new();
-    let child_ev = Event::SessionUpdated {
-        session: Box::new(session("c1", "独立候选", Some("p1"))),
-    };
-    assert!(send(&n, "h1", 1, Some("c1"), child_ev.clone()).is_empty());
-    assert!(send(&n, "h1", 2, Some("c1"), finish("old", true, false, None)).is_empty());
-
-    let detached = Event::SessionUpdated {
-        session: Box::new(session("c1", "独立候选", None)),
-    };
-    assert!(send(&n, "h1", 3, Some("c1"), detached).is_empty());
-    // 较旧的 seq=1 历史快照不能把已脱离会话覆写回子会话。
-    assert!(send(&n, "h1", 1, Some("c1"), child_ev).is_empty());
-
-    assert!(send(&n, "h1", 4, Some("c1"), finish("old", true, false, None)).is_empty());
-    assert_eq!(
-        send(&n, "h1", 5, Some("c1"), finish("new", true, false, None)),
-        vec![note("独立候选", "已完成")]
-    );
-}
-
-#[test]
 fn never_guesses_from_title_and_never_swallows_unknown_sessions() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     assert_eq!(
         send(&n, "h1", 1, Some("u1"), finish("t1", true, false, None)),
         vec![note("MeshAgent", "已完成")]
@@ -271,7 +248,7 @@ fn never_guesses_from_title_and_never_swallows_unknown_sessions() {
 
 #[test]
 fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     n.observe_reply("h1", &Reply::Session(Box::new(session("s1", "排查", None))));
 
     assert_eq!(
@@ -286,10 +263,25 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
     );
 
     assert_eq!(
-        send(&n, "h1", 13, Some("s1"), approval("ap1", "s1", "Bash")),
+        send(
+            &n,
+            "h1",
+            13,
+            Some("s1"),
+            approval("ap1", "s1", "Bash", None)
+        ),
         vec![note("排查", "等待审批：Bash")]
     );
-    assert!(send(&n, "h1", 14, Some("s1"), approval("ap1", "s1", "Bash")).is_empty());
+    assert!(
+        send(
+            &n,
+            "h1",
+            14,
+            Some("s1"),
+            approval("ap1", "s1", "Bash", None)
+        )
+        .is_empty()
+    );
     assert!(send(&n, "h1", 15, Some("s1"), escalated("ap1")).is_empty());
 
     assert!(send(&n, "h1", 16, Some("s1"), question("qd", "s1", true, false)).is_empty());
@@ -304,7 +296,7 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
 
 #[test]
 fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     n.observe_reply(
         "h1",
         &Reply::Sessions {
@@ -321,7 +313,7 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
     n.on_connected("h1", 20);
 
     let batch = [
-        env(11, Some("p1"), approval("ap-done", "p1", "Bash")),
+        env(11, Some("p1"), approval("ap-done", "p1", "Bash", None)),
         env(
             12,
             Some("p1"),
@@ -333,7 +325,7 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
         env(13, Some("p1"), question("q-sync", "p1", false, false)),
         env(14, Some("p1"), question("q-def", "p1", false, true)),
         env(15, Some("p1"), finish("t-catchup", true, false, None)),
-        env(16, Some("c1"), approval("ap-c", "c1", "Edit")),
+        env(16, Some("c1"), approval("ap-c", "c1", "Edit", None)),
         env(17, Some("c1"), question("q-esc", "c1", true, false)),
         env(18, Some("c1"), escalated("q-esc")),
         env(0, Some("p1"), Event::BgTasksChanged),
@@ -377,9 +369,9 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
 
 #[test]
 fn preserves_pending_across_interrupted_catchup_lag_and_skipped_target_seq() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     n.on_connected("h1", 30);
-    assert!(send(&n, "h1", 15, Some("s1"), approval("a1", "s1", "Bash")).is_empty());
+    assert!(send(&n, "h1", 15, Some("s1"), approval("a1", "s1", "Bash", None)).is_empty());
     n.on_connected("h1", 40);
     assert!(send(&n, "h1", 25, Some("s2"), question("q1", "s2", false, false)).is_empty());
     assert_eq!(
@@ -401,7 +393,7 @@ fn preserves_pending_across_interrupted_catchup_lag_and_skipped_target_seq() {
 
 #[test]
 fn isolates_multiple_hubs_switching_and_db_reset() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     n.observe_reply(
         "ha",
         &Reply::Session(Box::new(session("s1", "A 子任务", Some("p1")))),
@@ -424,7 +416,13 @@ fn isolates_multiple_hubs_switching_and_db_reset() {
     };
     assert!(send(&n, "ha", 50, Some("s1"), resolved).is_empty());
     assert_eq!(
-        send(&n, "hb", 11, Some("s1"), approval("req-1", "s1", "Bash")),
+        send(
+            &n,
+            "hb",
+            11,
+            Some("s1"),
+            approval("req-1", "s1", "Bash", None)
+        ),
         vec![note("B 主会话", "等待审批：Bash")]
     );
 
@@ -445,7 +443,7 @@ fn isolates_multiple_hubs_switching_and_db_reset() {
 
 #[test]
 fn suppresses_parent_done_only_for_active_unarchived_direct_children() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     let upd = |h, seq, id, p, st, ar| {
         let ev = Event::SessionUpdated {
             session: Box::new(session_with(id, p, st, ar)),
@@ -481,7 +479,7 @@ fn suppresses_parent_done_only_for_active_unarchived_direct_children() {
         vec![note("主一", "出错：超时")]
     );
     assert_eq!(
-        send(&n, "h1", 3, Some("p1"), approval("ap1", "p1", "Bash")),
+        send(&n, "h1", 3, Some("p1"), approval("ap1", "p1", "Bash", None)),
         vec![note("主一", "等待审批：Bash")]
     );
     assert_eq!(
@@ -489,7 +487,7 @@ fn suppresses_parent_done_only_for_active_unarchived_direct_children() {
         vec![note("主一", "等待回答")]
     );
 
-    // 等人仍抑制；独立后即使仍在运行也不再抑制，且他父协作互不干扰。
+    // 等人仍抑制；子会话回到 Idle 后恢复父完成提醒，且他父协作互不干扰。
     upd(
         "h1",
         5,
@@ -499,7 +497,7 @@ fn suppresses_parent_done_only_for_active_unarchived_direct_children() {
         false,
     );
     assert!(send(&n, "h1", 6, Some("p1"), finish("t3", true, false, None)).is_empty());
-    upd("h1", 7, "c1", None, SessionStatus::Running, false);
+    upd("h1", 7, "c1", Some("p1"), SessionStatus::Idle, false);
     assert_eq!(
         send(&n, "h1", 8, Some("p1"), finish("t4", true, false, None)),
         vec![note("主一", "已完成")]
@@ -521,7 +519,7 @@ fn suppresses_parent_done_only_for_active_unarchived_direct_children() {
 
 #[test]
 fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
-    let n = MobileNotifier::new();
+    let n = NotifyEngine::new();
     n.observe_reply(
         "h1",
         &Reply::Sessions {
@@ -531,7 +529,6 @@ fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
 
     assert!(send(&n, "h1", 1, Some("p1"), queue_ev(&["m1"])).is_empty());
     assert!(send(&n, "h1", 2, Some("p1"), finish("t1", true, false, None)).is_empty());
-    // 队列仅抑制本会话成功提醒：真实失败、提问及无关会话不受抑制。
     let fail = finish("t2", false, false, Some("断流"));
     assert_eq!(
         send(&n, "h1", 3, Some("p1"), fail),
@@ -546,7 +543,6 @@ fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
         vec![note("主二", "已完成")]
     );
 
-    // 清空队列与补齐窗口内的队列变化均同步生效。
     assert!(send(&n, "h1", 6, Some("p1"), queue_ev(&[])).is_empty());
     assert_eq!(
         send(&n, "h1", 7, Some("p1"), finish("t4", true, false, None)),

@@ -1,4 +1,4 @@
-// 个人设备平等管理、身份未知安全边界与旧等级路径退役回归测试（全程使用模拟桥，不触碰真实 Hub）。
+// 设备配对、平等管理、身份安全边界、离线门禁与 Hub/MCP 设置回归测试。
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,18 +12,20 @@ import type {
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { createMockHub } from "../src/bridge/mockHub";
 import type { Command, LinkInfo, Reply } from "../src/protocol";
+import { dispatchBack } from "../src/state/back";
+import * as connectionMod from "../src/state/connection";
 import { startConnection } from "../src/state/connection";
-import { errorText } from "../src/state/errors";
 import * as hubActions from "../src/state/hubActions";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
-import { NewChat } from "../src/views/chat/NewChat";
+import { openDialog } from "../src/state/ui";
+import { useUpdater } from "../src/state/updater";
 import { Composer } from "../src/views/composer/Composer";
+import { Dialogs } from "../src/views/dialogs/AddHubDialog";
 import { HubServicePage, LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
 import { AboutPage, McpPage } from "../src/views/settings/MorePages";
 import { SettingsView } from "../src/views/settings/SettingsView";
-import { useUpdater } from "../src/state/updater";
 
 const LOCAL_HUB: HubEntry = {
   hubId: "hub-local",
@@ -228,10 +230,12 @@ async function setupMockBridge(opts: {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  useMesh.setState({ dialog: null, toasts: [] });
 });
 
-describe("个人设备平等管理、身份未知安全边界与退役路径", () => {
-  it("新配对码无等级参数，切换 Hub 自动清理，模拟 Hub 所有新配对端无 level 且平等可撤销", async () => {
+describe("设备配对、平等管理与身份安全边界", () => {
+  it("生成配对码后切换 Hub 自动清理，模拟 Hub 平等配对且禁止自撤销", async () => {
     const self = makeLink({ id: "l-self", name: "MacBook Pro" });
     const env = await setupMockBridge({
       hub: LOCAL_HUB,
@@ -241,19 +245,11 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
     });
     try {
       render(<LinksPage />);
-      expect(screen.queryByRole("radiogroup")).toBeNull();
-      expect(screen.queryByRole("combobox")).toBeNull();
-      expect(screen.queryByRole("radio", { name: /读写|管理/ })).toBeNull();
-      expect(screen.queryByText(/待升级|批准升级|旧版读写/)).toBeNull();
-      expect(screen.queryByText(/完全平等/)).toBeNull();
-      expect(screen.queryByText(/平等 Link/)).toBeNull();
-
       fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
       await screen.findByText("ma1-mock-equal-code");
-      expect(screen.queryByText(/权限完全平等/)).toBeNull();
-      const pairCmd = env.sent.find((c) => c.type === "create_pairing_code");
-      expect(pairCmd).toEqual({ type: "create_pairing_code" });
-      expect(Object.keys(pairCmd ?? {})).toEqual(["type"]);
+      expect(env.sent.find((c) => c.type === "create_pairing_code")).toEqual({
+        type: "create_pairing_code",
+      });
 
       useMesh.setState({ hubId: REMOTE_HUB.hubId, hubName: REMOTE_HUB.name });
       await waitFor(() => expect(screen.queryByText("ma1-mock-equal-code")).toBeNull());
@@ -261,28 +257,24 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       env.stop();
     }
 
-    // 模拟 Hub 首次与后续配对全部平等且无 level，禁止自撤销、允许撤销对端
     const mockHub = createMockHub(() => undefined);
     mockHub.pairHub("ma1-mock-first");
     const first = mockHub.currentLink();
     expect(first).not.toBeNull();
-    expect("level" in (first ?? {})).toBe(false);
     const codeReply = mockHub.answer({ type: "create_pairing_code" });
     expect(codeReply?.type).toBe("pairing_code");
     mockHub.pairHub(codeReply?.type === "pairing_code" ? codeReply.code : "");
     const second = mockHub.currentLink();
     expect(second).not.toBeNull();
-    expect("level" in (second ?? {})).toBe(false);
-    expect(mockHub.answer({ type: "create_pairing_code" })?.type).toBe("pairing_code");
     expect(() =>
       mockHub.answer({ type: "revoke_link", link_id: second?.id ?? "" }),
     ).toThrow(expect.objectContaining({ code: "invalid_input" }));
-    expect(
-      mockHub.answer({ type: "revoke_link", link_id: first?.id ?? "" }),
-    ).toEqual({ type: "ok" });
+    expect(mockHub.answer({ type: "revoke_link", link_id: first?.id ?? "" })).toEqual({
+      type: "ok",
+    });
   });
 
-  it("已配对端平等管理：二次确认踢下线、禁止自撤销、可访问 Hub 设置并切换需审批/全自动", async () => {
+  it("已配对端平等管理：二次确认踢下线、禁止自撤销、可访问 Hub 设置并切换全自动", async () => {
     const self = makeLink({ id: "l-phone", name: "iPhone" });
     const peer = makeLink({ id: "l-mac", name: "工作室 Mac" });
     const env = await setupMockBridge({
@@ -294,7 +286,6 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
     try {
       const { unmount } = render(<LinksPage />);
       expect(env.sent).toEqual([]);
-      expect(screen.queryByText(/待升级|批准升级/)).toBeNull();
       expect(screen.getByText("本 Link")).toBeTruthy();
 
       const peerRow = screen.getByText("工作室 Mac").closest("div")?.parentElement;
@@ -316,7 +307,6 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       ]);
       unmount();
 
-      // 任何已配对端均可打开 Hub 服务 / Link / 外部 MCP 并自由切换需审批与全自动
       const settingsView = render(<SettingsView narrow={false} collapsed={false} onExpand={() => {}} />);
       expect(screen.getByRole("button", { name: "Hub 服务" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Link" })).toBeTruthy();
@@ -340,7 +330,7 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
     }
   });
 
-  it("currentLink 未取得及撤销断线时维持安全边界：隐藏管理页、禁止发码/撤销/停服与提权全自动", async () => {
+  it("身份未确认时隐藏管理导航与踢人入口，离线时禁用控制操作，撤销断线清空状态", async () => {
     const peer = makeLink({ id: "l-peer", name: "主力 Mac" });
     const self = makeLink({ id: "l-self", name: "当前设备" });
     const env = await setupMockBridge({
@@ -359,47 +349,26 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       expect(screen.queryByRole("button", { name: "Link" })).toBeNull();
       expect(screen.queryByRole("button", { name: "外部 MCP" })).toBeNull();
       expect(screen.getByText("正在确认身份…")).toBeTruthy();
-      expect(screen.queryByText(/待升级|权限状态/)).toBeNull();
       settings.unmount();
 
-      const session = makeSession({ id: "s1", title: "测试", provider: "codex", permission: "ask" });
       render(
         <>
           <GeneralPage />
           <LinksPage />
           <HubServicePage />
           <McpPage />
-          <Composer session={session} />
-          <NewChat draft={{ key: "draft-1", dir: null, noDir: true }} narrow={false} collapsed={false} onExpand={() => {}} />
         </>,
       );
 
-      expect(
-        (screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled,
-      ).toBe(true);
+      // 身份未确认时无法识别本机，严禁渲染踢下线按钮防误自撤
       expect(screen.queryByRole("button", { name: "踢下线" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
-      expect(screen.getByText("正在确认当前 Link 身份…")).toBeTruthy();
-      expect(screen.queryByText(/仅管理级|仅管理员/)).toBeNull();
-      const askButtons = screen.getAllByRole("button", {
-        name: "当前权限：需审批（等待确认当前 Link 身份）",
-      });
-      expect(askButtons.length).toBe(2);
-      for (const btn of askButtons) expect((btn as HTMLButtonElement).disabled).toBe(true);
+      // 在线态不再由 hasLink 假门禁拦截页面渲染
+      expect((screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+      expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
 
-      // 动作层在身份未确认时全部拒绝发出控制面命令
-      expect(await hubActions.createPairingCode()).toBeNull();
-      expect(await hubActions.revokeLink(peer.id)).toBe(false);
-      await hubActions.stopHub();
-      expect(await hubActions.updateHubSettings({ name: "误改" })).toBe(false);
-      expect(
-        await hubActions.saveExternalMcp({ name: "docs", command: "npx", args: [], env: [] }),
-      ).toBe(false);
-      expect(await hubActions.deleteExternalMcp("docs")).toBe(false);
-      await hubActions.loadExternalMcps();
-      expect(env.sent).toEqual([]);
-
-      // 身份确认后恢复，撤销断线（unauthorized）后立即清空 currentLink、links 与 externalMcps
+      // 身份确认后撤销断线：立即清空 currentLink、links 与 externalMcps，并进入离线只读态
       env.confirmLink(self);
       await waitFor(() => expect(useMesh.getState().currentLink?.id).toBe(self.id));
       useMesh.setState({ externalMcps: [{ name: "docs", command: "npx", args: [], env: [] }] });
@@ -410,12 +379,17 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       expect(useMesh.getState().currentLink).toBeNull();
       expect(useMesh.getState().links).toEqual([]);
       expect(useMesh.getState().externalMcps).toEqual([]);
+      expect((screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
+      expect(screen.getByText("请先连接 Hub 后管理 MCP")).toBeTruthy();
     } finally {
       env.stop();
     }
   });
 
-  it("撤销断线后迟到的身份回包不能重新打开管理入口", async () => {
+  it("撤销断线后迟到的身份回包不能重新恢复 currentLink 与 links", async () => {
     const self = makeLink({ id: "late", name: "设备" });
     const env = await setupMockBridge({ hub: REMOTE_HUB, currentLink: self, links: [self], holdCurrentLink: true });
     try {
@@ -423,7 +397,6 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       await act(async () => env.resolveLateLinks([self]));
       expect(useMesh.getState().currentLink).toBeNull();
       expect(useMesh.getState().links).toEqual([]);
-      expect(await hubActions.createPairingCode()).toBeNull();
     } finally {
       env.stop();
     }
@@ -475,22 +448,47 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
     }
   });
 
-  it("退役路径反向验证：不存在改级/升级动作，last_admin 回落通用错误，模拟 Hub 不受理 update_link_level", () => {
-    expect("approveLinkUpgrade" in hubActions).toBe(false);
-    expect("updateLinkLevel" in hubActions).toBe(false);
-    expect(errorText({ code: "last_admin", detail: "legacy" })).toBe("操作失败");
+  it("AddHubDialog 配对提交正常，扫码返回顺序先退出扫码再关闭弹窗", async () => {
+    vi.spyOn(connectionMod, "capabilities").mockReturnValue({
+      platform: "android",
+      canStartLocalHub: false,
+      canNativeNotify: false,
+      nativeBackgroundNotify: false,
+      canManageBatteryOptimization: false,
+      canAutoUpdate: false,
+      canScanQr: true,
+      hasHardwareKeyboard: false,
+    });
+    vi.spyOn(connectionMod, "requestCamera").mockResolvedValue(false);
+    const addHubSpy = vi.spyOn(hubActions, "addHub").mockResolvedValue(true);
 
-    const mockHub = createMockHub(() => undefined);
-    mockHub.pairHub("ma1-mock-first");
-    const retiredCmd = {
-      type: "update_link_level",
-      link_id: "l-1",
-      level: "admin",
-    } as unknown as Command;
-    expect(mockHub.answer(retiredCmd)).toBeNull();
+    openDialog({ kind: "addHub" });
+    const view = render(<Dialogs />);
+    expect(view.container.textContent).toContain("添加 Hub");
+
+    fireEvent.click(view.getByRole("button", { name: "扫码" }));
+    expect(view.getByRole("dialog", { name: "扫码配对" })).toBeTruthy();
+    act(() => expect(dispatchBack()).toBe(true));
+    expect(view.queryByRole("dialog", { name: "扫码配对" })).toBeNull();
+    expect(useMesh.getState().dialog).toEqual({ kind: "addHub" });
+
+    fireEvent.click(view.getByRole("button", { name: "连接" }));
+    expect(view.getByRole("alert").textContent).toBe("请输入配对码");
+    expect(useMesh.getState().toasts).toHaveLength(0);
+
+    act(() => expect(dispatchBack()).toBe(true));
+    act(() => openDialog({ kind: "addHub", scan: true }));
+    expect(view.getByRole("dialog", { name: "扫码配对" })).toBeTruthy();
+    act(() => expect(dispatchBack()).toBe(true));
+    expect(view.getByRole("dialog", { name: "添加 Hub" })).toBeTruthy();
+
+    fireEvent.change(view.getByPlaceholderText(/ma1-/), { target: { value: "ma1-test-code" } });
+    fireEvent.click(view.getByRole("button", { name: "连接" }));
+    await waitFor(() => expect(addHubSpy).toHaveBeenCalledWith("ma1-test-code"));
+    expect(useMesh.getState().dialog).toBeNull();
   });
 
-  it("外部 MCP 默认收起完整命令并支持点击展开；关于页移除项目主页并收起镜像说明", async () => {
+  it("MCP 页内置浏览器开关与外部 MCP 展开正常；关于页说明收进提示气泡", async () => {
     const self = makeLink({ id: "l-self", name: "MacBook Pro" });
     const env = await setupMockBridge({
       hub: LOCAL_HUB,
@@ -500,6 +498,12 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
     try {
       const mcpView = render(<McpPage />);
       await waitFor(() => expect(env.sent).toContainEqual({ type: "list_external_mcps" }));
+      const browserSwitch = screen.getByRole("switch", { name: "内置浏览器" });
+      expect(browserSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(screen.queryByText(/隔离浏览器/)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
+      expect(screen.getByText(/隔离浏览器/)).toBeTruthy();
+
       act(() => {
         useMesh.setState({
           externalMcps: [
@@ -530,12 +534,9 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
         },
       });
       render(<AboutPage />);
-      expect(screen.queryByText("项目主页")).toBeNull();
-      expect(screen.queryByText(/github\.com\/wendadawen\/MeshAgent/)).toBeNull();
-      expect(screen.queryByText(/内置国内镜像/)).toBeNull();
-      const hints = screen.getAllByRole("button", { name: "查看说明" });
-      fireEvent.click(hints[hints.length - 1]!);
-      expect(screen.getByText(/内置国内镜像：https:\/\/ghfast\.top\//)).toBeTruthy();
+      expect(screen.queryByText(/内置镜像/)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
+      expect(screen.getByText(/内置镜像：https:\/\/ghfast\.top\//)).toBeTruthy();
     } finally {
       env.stop();
     }

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -26,7 +27,7 @@ struct PendingSave {
 #[derive(Default)]
 pub(crate) struct FileSaves {
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, PendingSave>>,
+    pending: Mutex<HashMap<u64, Arc<Mutex<PendingSave>>>>,
 }
 
 fn storage_error(err: impl std::fmt::Display) -> ErrorPayload {
@@ -97,8 +98,7 @@ pub(crate) async fn mesh_begin_save_file(
     saves: State<'_, FileSaves>,
     file_name: String,
 ) -> SaveResult<u64> {
-    let mut pending = saves.pending.lock().await;
-    if pending.len() >= MAX_SAVES {
+    if saves.pending.lock().await.len() >= MAX_SAVES {
         return Err(ErrorPayload::new(
             ErrorCode::InvalidInput,
             "同时进行的下载任务过多",
@@ -123,15 +123,24 @@ pub(crate) async fn mesh_begin_save_file(
     .map_err(storage_error)?
     .map_err(storage_error)?;
     let (file, temp) = temp.into_parts();
+    let mut pending = saves.pending.lock().await;
+    if pending.len() >= MAX_SAVES {
+        drop(file);
+        let _ = tokio::task::spawn_blocking(move || drop(temp)).await;
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "同时进行的下载任务过多",
+        ));
+    }
     let token = saves.next_id.fetch_add(1, Ordering::Relaxed);
     pending.insert(
         token,
-        PendingSave {
+        Arc::new(Mutex::new(PendingSave {
             file: File::from_std(file),
             temp,
             name: sanitize_download_name(&file_name),
             dir,
-        },
+        })),
     );
     Ok(token)
 }
@@ -151,8 +160,14 @@ pub(crate) async fn mesh_write_save_file_chunk(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64)
         .map_err(storage_error)?;
-    let mut pending = saves.pending.lock().await;
-    let save = pending.get_mut(&token).ok_or_else(missing_save)?;
+    let handle = saves
+        .pending
+        .lock()
+        .await
+        .get(&token)
+        .cloned()
+        .ok_or_else(missing_save)?;
+    let mut save = handle.lock().await;
     save.file.write_all(&bytes).await.map_err(storage_error)
 }
 
@@ -161,17 +176,20 @@ pub(crate) async fn mesh_finish_save_file(
     saves: State<'_, FileSaves>,
     token: u64,
 ) -> SaveResult<String> {
-    let PendingSave {
-        mut file,
-        temp,
-        name,
-        dir,
-    } = saves
+    let handle = saves
         .pending
         .lock()
         .await
         .remove(&token)
         .ok_or_else(missing_save)?;
+    let PendingSave {
+        mut file,
+        temp,
+        name,
+        dir,
+    } = Arc::into_inner(handle)
+        .ok_or_else(|| storage_error("仍有未完成的下载分片正在写入"))?
+        .into_inner();
     file.flush().await.map_err(storage_error)?;
     file.sync_all().await.map_err(storage_error)?;
     drop(file);
@@ -185,9 +203,11 @@ pub(crate) async fn mesh_abort_save_file(
     saves: State<'_, FileSaves>,
     token: u64,
 ) -> SaveResult<()> {
-    let save = saves.pending.lock().await.remove(&token);
-    if let Some(mut save) = save {
-        let _ = save.file.shutdown().await;
+    if let Some(handle) = saves.pending.lock().await.remove(&token) {
+        let _ = handle.lock().await.file.shutdown().await;
+        if let Ok(save) = Arc::try_unwrap(handle) {
+            let _ = tokio::task::spawn_blocking(move || drop(save.into_inner())).await;
+        }
     }
     Ok(())
 }

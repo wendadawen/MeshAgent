@@ -127,7 +127,7 @@ fn add_usage(total: &mut TurnUsage, usage: &TurnUsage) {
         .saturating_add(usage.cache_creation_tokens);
 }
 
-/// 达到上限时移除最早的普通点。优先保留首尾、边界及其前后水位。
+/// 达到上限时滚动保留最近 `MAX_CONTEXT_SAMPLES` 个连续采样点，避免跨天孤点拉出失真长斜线。
 /// 与 Link 实时追加规则一致，重新加载和持续观看得到同样的采样集合。
 fn push_sample(history: &mut Vec<ContextSample>, point: ContextSample) {
     if let Some(prev) = history.last()
@@ -140,10 +140,7 @@ fn push_sample(history: &mut Vec<ContextSample>, point: ContextSample) {
     }
     history.push(point);
     if history.len() > MAX_CONTEXT_SAMPLES {
-        let index = history
-            .windows(3)
-            .position(|window| window.iter().all(|point| point.reset.is_none()));
-        history.remove(index.map_or(0, |index| index + 1));
+        history.remove(0);
     }
 }
 

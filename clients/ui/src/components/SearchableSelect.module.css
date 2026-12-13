@@ -13,7 +13,7 @@
 .trigger {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
   width: 100%;
   min-width: 0;
   height: 30px;
@@ -39,28 +39,19 @@
   box-shadow: 0 0 0 1.5px var(--color-accent-ring);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .trigger:hover:not(:disabled) {
-    background: var(--color-hover);
-  }
-}
-
-.leadIcon {
+.leadIcon,
+.chev {
   flex: none;
   color: var(--color-text-3);
 }
 
-.triggerText {
+.triggerText,
+.optLabel {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.chev {
-  flex: none;
-  color: var(--color-text-3);
 }
 
 .pop {
@@ -79,8 +70,8 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: var(--space-2);
+  padding: var(--space-3) 10px;
   border-bottom: 1px solid var(--color-line);
   color: var(--color-text-3);
 }
@@ -109,32 +100,25 @@
   color: var(--color-text-3);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .clearBtn:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
 .list {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 4px;
+  padding: var(--space-1);
 }
 
 .group + .group {
-  margin-top: 4px;
-  padding-top: 4px;
+  margin-top: var(--space-1);
+  padding-top: var(--space-1);
   border-top: 1px solid var(--color-line);
 }
 
 .opt {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-3);
   width: 100%;
-  padding: 6px 8px;
+  padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
   color: var(--color-text);
@@ -150,14 +134,6 @@
   background: var(--color-accent-soft);
   color: var(--color-accent);
   font-weight: 560;
-}
-
-.optLabel {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .optMeta {
@@ -180,8 +156,18 @@
 }
 
 .empty {
-  padding: 18px 10px;
+  padding: var(--space-6) 10px;
   text-align: center;
   font-size: var(--fs-xs);
   color: var(--color-text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .trigger:hover:not(:disabled) {
+    background: var(--color-hover);
+  }
+  .clearBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
 }

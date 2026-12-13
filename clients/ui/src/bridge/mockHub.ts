@@ -1,19 +1,18 @@
-// 浏览器模拟桥的 Hub 侧：本 Link 保存的 Hub、同机 Hub 启停、首次配对、Link 管理与 Hub 设置。
-// 初始状态模拟全新安装：本 Link 还没有 Hub，同机 Hub 正在等待首次配对。
+// 浏览器模拟桥的 Hub 侧：本 Link 保存的 Hub、同机 Hub 启停、配对、Link 管理、Hub 设置与外置 MCP。
 
 import type {
   Command,
   ErrorCode,
   ErrorPayload,
+  ExternalMcpServer,
   HubSettings,
   LinkInfo,
-  ProviderKind,
   Reply,
   ServerInfo,
 } from "../protocol";
 import type { HubEntry, HubNetworkPatch, LocalHubStatus } from "./interface";
 
-/** 模拟桥与真实通信桥一样，失败时以错误载荷拒绝。 */
+/** 模拟桥与真实通信桥一致，失败时以错误载荷拒绝。 */
 export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
   return { code, detail };
 }
@@ -21,22 +20,15 @@ export function mockError(code: ErrorCode, detail = ""): ErrorPayload {
 export const MOCK_HUB_ID = "mock-hub";
 const FIRST_CODE = "ma1-mock-first";
 const LINK_NAME = "MacBook Pro";
+const RESERVED_MCP = /^mesh_team($|[_-])/;
 
 function cleanDelegatedModels(
   raw: HubSettings["delegated_models"],
 ): HubSettings["delegated_models"] {
-  const out: HubSettings["delegated_models"] = {};
-  for (const key of Object.keys(raw) as ProviderKind[]) {
-    const ids = raw[key];
-    if (!ids) continue;
-    const deduped: string[] = [];
-    for (const id of ids) {
-      const trimmed = id.trim();
-      if (trimmed && !deduped.includes(trimmed)) deduped.push(trimmed);
-    }
-    if (deduped.length > 0) out[key] = deduped;
-  }
-  return out;
+  const entries = Object.entries(raw)
+    .map(([k, ids]) => [k, [...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean))]])
+    .filter(([, ids]) => (ids as string[]).length > 0);
+  return Object.fromEntries(entries);
 }
 
 export interface MockHub {
@@ -53,14 +45,18 @@ export interface MockHub {
   answer(command: Command): Reply | null;
 }
 
-export function createMockHub(onRunningChange: () => void): MockHub {
+export function createMockHub(
+  onRunningChange: () => void,
+  onInvalidate?: (scope: "mcps") => void,
+): MockHub {
   let running = true;
   let saved: HubEntry[] = [];
   let links: LinkInfo[] = [];
+  let externalMcps: ExternalMcpServer[] = [];
   let selfId: string | null = null;
   let firstCodeUsed = false;
   let settings: HubSettings = {
-    name: "MacBook Pro",
+    name: LINK_NAME,
     idle_minutes: 15,
     enabled_models: {},
     delegated_models: {},
@@ -69,6 +65,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     browser_mcp_enabled: true,
     model_prefs: { by_provider: {} },
   };
+
   const entry = (): HubEntry => ({
     hubId: MOCK_HUB_ID,
     name: settings.name,
@@ -88,12 +85,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     if ((first && firstCodeUsed) || !code.startsWith("ma1-"))
       throw mockError("pairing_code_invalid");
     firstCodeUsed ||= first;
-    const now = Date.now();
-    const link: LinkInfo = {
-      id: crypto.randomUUID(),
-      name: LINK_NAME,
-      last_seen_at: now,
-    };
+    const link: LinkInfo = { id: crypto.randomUUID(), name: LINK_NAME, last_seen_at: Date.now() };
     links = [...links, link];
     selfId = link.id;
     saved = [...saved.filter((hub) => hub.hubId !== MOCK_HUB_ID), entry()];
@@ -138,9 +130,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
       case "list_links":
         return { type: "links", links: [...links] };
       case "rename_current_link": {
-        links = links.map((link) =>
-          link.id === selfId ? { ...link, name: command.name.trim() } : link,
-        );
+        links = links.map((l) => (l.id === selfId ? { ...l, name: command.name.trim() } : l));
         const link = self();
         if (!link) throw mockError("unauthorized");
         return { type: "link", ...link };
@@ -154,25 +144,37 @@ export function createMockHub(onRunningChange: () => void): MockHub {
         };
       case "revoke_link": {
         if (!self()) throw mockError("unauthorized");
-        if (command.link_id === selfId) {
+        if (command.link_id === selfId)
           throw mockError("invalid_input", "不能踢掉当前正在使用的 Link");
-        }
-        if (!links.some((link) => link.id === command.link_id)) {
+        if (!links.some((l) => l.id === command.link_id))
           throw mockError("not_found", command.link_id);
-        }
-        links = links.filter((link) => link.id !== command.link_id);
+        links = links.filter((l) => l.id !== command.link_id);
         return { type: "ok" };
+      }
+      case "list_external_mcps":
+        return { type: "external_mcps", servers: externalMcps };
+      case "save_external_mcp": {
+        const clean = command.server.name.trim();
+        if (!clean || RESERVED_MCP.test(clean.toLowerCase())) {
+          throw mockError("invalid_input", "mesh_team 为内置总控保留名称");
+        }
+        externalMcps = [
+          ...externalMcps.filter((m) => m.name !== clean),
+          { ...command.server, name: clean },
+        ].sort((a, b) => a.name.localeCompare(b.name));
+        onInvalidate?.("mcps");
+        return { type: "external_mcps", servers: externalMcps };
+      }
+      case "delete_external_mcp": {
+        if (!externalMcps.some((m) => m.name === command.name)) throw mockError("not_found");
+        externalMcps = externalMcps.filter((m) => m.name !== command.name);
+        onInvalidate?.("mcps");
+        return { type: "external_mcps", servers: externalMcps };
       }
       default:
         return null;
     }
   }
-
-  const localHubStatus = (): LocalHubStatus => ({
-    supported: true,
-    running,
-    pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
-  });
 
   return {
     running: () => running,
@@ -184,7 +186,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
       data_dir: "/Users/me/.meshagent",
       log_path: "/Users/me/.meshagent/server.log",
     }),
-    currentLink: () => self(),
+    currentLink: self,
     listHubs: () => [...saved],
     pairHub,
     removeHub: (hubId) => {
@@ -193,19 +195,23 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     updateHubNetwork: (hubId, patch) => {
       const target = saved.find((hub) => hub.hubId === hubId);
       if (!target) throw mockError("hub_not_found");
-      const cleanRelay =
+      const relayUrl =
         patch.relayUrl !== undefined
           ? patch.relayUrl.trim().split("?")[0]?.replace(/\/+$/, "") || null
           : target.relayUrl;
       const next: HubEntry = {
         ...target,
         networkMode: patch.networkMode ?? target.networkMode,
-        relayUrl: cleanRelay,
+        relayUrl,
       };
       saved = saved.map((hub) => (hub.hubId === hubId ? next : hub));
       return next;
     },
-    localHubStatus,
+    localHubStatus: () => ({
+      supported: true,
+      running,
+      pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
+    }),
     startLocalHub: () => setRunning(true),
     answer,
   };

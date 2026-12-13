@@ -7,13 +7,13 @@ import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { compact, selectSession } from "../../state/actions";
 import {
-  compactDuration,
+  formatCacheSummary,
   fullTime,
+  idleCountdownText,
   memorySize,
   modelLabel,
   modelParams,
   relAgo,
-  sessionDir,
   tailPath,
   titleOf,
   tokens,
@@ -72,34 +72,20 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
     }
   };
 
-  const idleText = () => {
-    if (busy) return "运行中";
-    if (!proc) return "—";
-    const idleMs = Math.max(0, now - proc.last_active_at);
-    const elapsed = compactDuration(idleMs);
-    if (!idleMinutes || idleMinutes <= 0) return elapsed;
-    const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
-    return remainMs === 0
-      ? `${elapsed} · 即将休眠`
-      : `${elapsed} · ${compactDuration(remainMs)} 后休眠`;
-  };
+  const idleText = busy
+    ? "运行中"
+    : proc
+      ? idleCountdownText(session.status, proc.last_active_at, now, idleMinutes, "compact")
+      : "—";
 
   const hasUsage = timeline.hasUsage;
   const totalIn = timeline.totalUsage.input_tokens;
   const totalOut = timeline.totalUsage.output_tokens;
-  const totalCacheRead = timeline.totalUsage.cache_read_tokens;
-  const totalCacheWrite = timeline.totalUsage.cache_creation_tokens;
-  const cacheSummary = [
-    totalCacheRead > 0 ? `命中 ${tokens(totalCacheRead)}` : null,
-    totalCacheWrite > 0 ? `写入 ${tokens(totalCacheWrite)}` : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
-  const dataDir = useMesh((s) =>
-    s.connection.state === "connected" ? s.connection.server.data_dir : null,
+  const cacheSummary = formatCacheSummary(
+    timeline.totalUsage.cache_read_tokens,
+    timeline.totalUsage.cache_creation_tokens,
+    "long",
   );
-  const dir = sessionDir(session, dataDir);
   const pct = contextPercent(session);
 
   return (
@@ -175,7 +161,7 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
               </span>
             </Row>
             <Row label="闲置">
-              <span className={styles.mono}>{idleText()}</span>
+              <span className={styles.mono}>{idleText}</span>
             </Row>
           </>
         ) : null}
@@ -190,19 +176,30 @@ export function SessionInfo(props: { session: Session; onClose?: () => void }) {
           )}
         >
           {VENDOR_NAME[session.provider]} ·{" "}
-          {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
+          {modelLabel(
+            models,
+            session.model,
+            session.effort,
+            session.fast,
+            session.thinking,
+            session.context_tier,
+          )}
         </Row>
         <div className={styles.ur}>
           <span>目录</span>
-          <button
-            type="button"
-            className={styles.upath}
-            title={dir}
-            onClick={() => copyText(dir, "已复制路径")}
-          >
-            <span>{tailPath(dir)}</span>
-            <Icon name="copy" size={12} />
-          </button>
+          {session.cwd ? (
+            <button
+              type="button"
+              className={styles.upath}
+              title={session.cwd}
+              onClick={() => copyText(session.cwd!, "已复制路径")}
+            >
+              <span>{tailPath(session.cwd)}</span>
+              <Icon name="copy" size={12} />
+            </button>
+          ) : (
+            <b>无项目</b>
+          )}
         </div>
         {session.parent_id ? (
           <div className={styles.ur}>

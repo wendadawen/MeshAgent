@@ -60,11 +60,7 @@ function searchMainSessions(sessions: Session[], q: string): { session: Session;
     if (!matchesQuery(s, q) && !kidHits?.length) continue;
     let note: string | undefined;
     if (kidHits?.length) {
-      const prefix = s.archived
-        ? "已归档 · 含协作"
-        : kidHits.every((k) => k.archived)
-          ? "含旧归档协作"
-          : "含协作";
+      const prefix = s.archived ? "已归档 · 含协作" : "含协作";
       note =
         kidHits.length === 1
           ? `${prefix}：${titleOf(kidHits[0])}`
@@ -221,7 +217,7 @@ export function SessionList(props: { query: string; narrow: boolean }) {
                     variant="danger"
                     onClick={() => trigger(g.key, () => requestArchive(g.sessions, g.name))}
                   >
-                    确认({g.sessions.length})
+                    归档 {g.sessions.length}
                   </Button>
                 ) : (
                   <IconButton

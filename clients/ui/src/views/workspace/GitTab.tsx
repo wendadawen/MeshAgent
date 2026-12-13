@@ -17,6 +17,7 @@ import {
 } from "../../state/workspace";
 import { toast } from "../../state/store";
 import { useNow } from "../hooks";
+import { FilterInput } from "./FilterInput";
 import { layoutGitGraph, type GraphRow } from "./gitGraph";
 import styles from "./GitTab.module.css";
 
@@ -344,24 +345,14 @@ export function GitTab(props: { session: Session }) {
             ) : null}
           </div>
           {detail.files.length >= 6 ? (
-            <div className={styles.inlineFilter}>
-              <Icon name="search" size={12} />
-              <input
-                value={detailFileFilter}
-                placeholder="筛选变更文件…"
-                onChange={(e) => setDetailFileFilter(e.target.value)}
-              />
-              {detailFileFilter ? (
-                <button
-                  type="button"
-                  className={styles.clearBtn}
-                  aria-label="清空文件筛选"
-                  onClick={() => setDetailFileFilter("")}
-                >
-                  <Icon name="x" size={11} />
-                </button>
-              ) : null}
-            </div>
+            <FilterInput
+              variant="compact"
+              className={styles.inlineFilter}
+              value={detailFileFilter}
+              placeholder="筛选变更文件…"
+              clearLabel="清空文件筛选"
+              onChange={setDetailFileFilter}
+            />
           ) : null}
           <div className={styles.fileList}>
             {visibleDetailFiles.map((f) => (
@@ -421,24 +412,13 @@ export function GitTab(props: { session: Session }) {
         </IconButton>
       </div>
 
-      <div className={styles.searchBar}>
-        <Icon name="search" size={13} />
-        <input
-          value={searchText}
-          placeholder="搜索提交信息或 SHA…"
-          onChange={(e) => setSearchText(e.target.value)}
-        />
-        {searchText ? (
-          <button
-            type="button"
-            className={styles.clearBtn}
-            aria-label="清空"
-            onClick={() => setSearchText("")}
-          >
-            <Icon name="x" size={12} />
-          </button>
-        ) : null}
-      </div>
+      <FilterInput
+        variant="bar"
+        value={searchText}
+        placeholder="搜索提交信息或 SHA…"
+        clearLabel="清空"
+        onChange={setSearchText}
+      />
 
       <div className={styles.list}>
         {dirtyOpen && graph && graph.dirty_files.length > 0 ? (
@@ -450,24 +430,14 @@ export function GitTab(props: { session: Session }) {
               </Button>
             </div>
             {graph.dirty_files.length >= 6 ? (
-              <div className={styles.inlineFilter}>
-                <Icon name="search" size={12} />
-                <input
-                  value={dirtyFilter}
-                  placeholder="筛选未提交文件…"
-                  onChange={(e) => setDirtyFilter(e.target.value)}
-                />
-                {dirtyFilter ? (
-                  <button
-                    type="button"
-                    className={styles.clearBtn}
-                    aria-label="清空未提交文件筛选"
-                    onClick={() => setDirtyFilter("")}
-                  >
-                    <Icon name="x" size={11} />
-                  </button>
-                ) : null}
-              </div>
+              <FilterInput
+                variant="compact"
+                className={styles.inlineFilter}
+                value={dirtyFilter}
+                placeholder="筛选未提交文件…"
+                clearLabel="清空未提交文件筛选"
+                onChange={setDirtyFilter}
+              />
             ) : null}
             {visibleDirtyFiles.map((f, i) => (
               <button

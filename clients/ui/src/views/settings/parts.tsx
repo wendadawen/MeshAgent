@@ -75,3 +75,28 @@ export function Value(props: { children: ReactNode; tone?: "ok" | "off" }) {
 export function EmptyRow(props: { children: ReactNode }) {
   return <div className={styles.empty}>{props.children}</div>;
 }
+
+export function ModelCheckRow(props: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  extra?: ReactNode;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={props.checked}
+      disabled={props.disabled}
+      className={props.checked ? styles.checkRow : `${styles.checkRow} ${styles.checkRowOff}`}
+      onClick={props.onToggle}
+    >
+      <span className={props.checked ? `${styles.checkBox} ${styles.checkBoxOn}` : styles.checkBox}>
+        {props.checked ? <Icon name="check" size={12} /> : null}
+      </span>
+      <span className={styles.checkName}>{props.label}</span>
+      {props.extra}
+    </button>
+  );
+}

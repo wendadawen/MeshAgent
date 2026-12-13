@@ -5,7 +5,7 @@ import { makeSession } from "../src/bridge/mockData";
 import { Markdown } from "../src/components/Markdown";
 import { openExternalUrl, startConnection } from "../src/state/connection";
 import {
-  directDownloadUrl,
+  canOpenDownloadOnClient,
   handleMarkdownLink,
   normalizeRelativePath,
   resolveRelativeWorkspacePath,
@@ -49,23 +49,17 @@ describe("linkRouter", () => {
     expect(open).toHaveBeenCalledWith(apk, "_blank", "noopener,noreferrer");
     expect("webOpenRequest" in useMesh.getState()).toBe(false);
     expect(useMesh.getState().panels.s1).toBeUndefined();
-    expect(directDownloadUrl("https://example.com/archive%2Ezip?token=abc")).toBeTruthy();
-    expect(directDownloadUrl("https://github.com/example/app/releases/latest/download/asset")).toBeTruthy();
-    expect(directDownloadUrl("https://github.com/example/app/releases/tag/v1")).toBeNull();
-    expect(directDownloadUrl("https://example.com/page?file=app.dmg")).toBeNull();
-    expect(directDownloadUrl("https://example.com/report.pdf")).toBeNull();
   });
 
   it("远端 Hub 回环下载保留宿主机语义，同机 Mac 可交给系统浏览器", () => {
     const local = "http://127.0.0.1:8080/report.zip";
     const hub = { hubId:"hub",name:"Hub",lanUrls:["ws://192.168.1.5:39771/ws"],relayUrl:null,networkMode:"lan_only" as const };
     useMesh.setState({ hubId:"hub",hubs:[hub] });
-    expect(directDownloadUrl(local)).toBeNull();
-    expect(directDownloadUrl("http://192.168.0.8/report.zip")).toBeNull();
-    expect(directDownloadUrl("https://files.example.com/report.zip", "https://files.example.com/report")).toBeNull();
-    expect(directDownloadUrl("https://localhost.example.com/report.zip")).toBeTruthy();
+    expect(canOpenDownloadOnClient(local)).toBe(false);
+    expect(canOpenDownloadOnClient("http://192.168.0.8/report.zip")).toBe(false);
+    expect(canOpenDownloadOnClient("https://localhost.example.com/report.zip")).toBe(true);
     useMesh.setState({ hubs:[{...hub,lanUrls:["ws://127.0.0.1:39771/ws"]}] });
-    expect(directDownloadUrl(local)).toBe(local);
+    expect(canOpenDownloadOnClient(local)).toBe(true);
   });
 
   it("聊天中点击普通 http/https 链接走本机外部打开，绝不在远端浏览器导航", async () => {

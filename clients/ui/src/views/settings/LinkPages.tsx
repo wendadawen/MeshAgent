@@ -1,4 +1,4 @@
-// 「Link」设置：通用（本 Link 名称、外观、输入、语言）、通知、Hub 列表。
+// 「Link」设置：通用（本 Link 名称、外观、输入）、通知、Hub 列表。
 
 import { useEffect, useState } from "react";
 import { EditableText } from "../../components/EditableText";
@@ -46,7 +46,7 @@ export function GeneralPage() {
     <>
       <Group title="本 Link" />
       <Card>
-        <Row label="名称" hint="显示在当前 Hub 的 Link 列表里，便于区分是哪台设备。">
+        <Row label="名称">
           {currentLink ? (
             <EditableText
               value={currentLink.name}
@@ -91,12 +91,6 @@ export function GeneralPage() {
           </Card>
         </>
       ) : null}
-      <Group title="语言" />
-      <Card>
-        <Row label="界面语言">
-          <Value>简体中文</Value>
-        </Row>
-      </Card>
     </>
   );
 }
@@ -123,17 +117,17 @@ export function NotifyPage() {
     };
   }, [caps.canManageBatteryOptimization]);
 
-  const rows: { key: keyof NotifyPrefs; label: string; hint?: string }[] = [
-    { key: "approval", label: "审批请求", hint: "需要你允许操作或回答提问时提醒" },
-    { key: "done", label: "任务完成", hint: "会话一轮回复结束时提醒" },
-    { key: "failed", label: "异常与卡死", hint: "会话执行失败或中断出错时提醒" },
-    { key: "sound", label: "提示音", hint: "弹出提醒时播放轻柔提示音" },
+  const rows: { key: keyof NotifyPrefs; label: string }[] = [
+    { key: "approval", label: "审批请求" },
+    { key: "done", label: "任务完成" },
+    { key: "failed", label: "异常与卡死" },
+    { key: "sound", label: "提示音" },
   ];
   return (
     <>
       <Card>
-        {rows.map(({ key, label, hint }) => (
-          <Row key={key} label={label} hint={hint}>
+        {rows.map(({ key, label }) => (
+          <Row key={key} label={label}>
             <Switch on={notify[key]} label={label} onChange={(on) => setNotify({ [key]: on })} />
           </Row>
         ))}
@@ -142,10 +136,7 @@ export function NotifyPage() {
         <>
           <Group title="后台保活" />
           <Card>
-            <Row
-              label="忽略电池优化"
-              hint="允许 MeshAgent 在后台保持连接，避免系统休眠或省电策略断网导致漏通知与切回前台重连。"
-            >
+            <Row label="忽略电池优化" hint="允许后台保活，减少系统省电导致的断连与漏通知。">
               <span className={styles.inline}>
                 <Value tone={batteryIgnored ? "ok" : "off"}>
                   {batteryIgnored ? "已放行" : "受限制"}

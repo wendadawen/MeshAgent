@@ -275,7 +275,7 @@ describe("ChatView & Sidebar core interactions", () => {
     );
     const head = view.container.querySelector("button");
     expect(head?.getAttribute("aria-expanded")).toBe("false");
-    expect(view.container.textContent).toContain("已执行 2 项（1 项失败）");
+    expect(view.container.textContent).toContain("已执行 2 项 · 1 项失败");
     expect(view.container.textContent).not.toContain("missing.ts");
     if (head) fireEvent.click(head);
     expect(head?.getAttribute("aria-expanded")).toBe("true");
@@ -467,7 +467,7 @@ describe("ChatView & Sidebar core interactions", () => {
         onArchive={() => {}}
       />,
     );
-    expect(row.container.querySelector('[aria-label="后台进程常驻中"]')).not.toBeNull();
+    expect(row.container.querySelector('[aria-label="进程常驻"]')).not.toBeNull();
     row.unmount();
 
     // 3. 跨页孤立审批终态在 prependOlderEvents 时无损缝合

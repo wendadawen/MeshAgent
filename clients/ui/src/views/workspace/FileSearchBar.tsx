@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
+import { FilterInput } from "./FilterInput";
 import styles from "./FilesTab.module.css";
 
 /** 返回包含关键词（不区分大小写）的 1-based 行号列表。 */
@@ -42,44 +43,29 @@ export function FileSearchBar(props: {
 
   return (
     <div className={styles.previewSearch} role="search" aria-label="文件内搜索">
-      <div className={styles.search}>
-        <Icon name="search" size={13} />
-        <input
-          ref={inputRef}
-          type="text"
-          value={query}
-          placeholder="在文件内查找…"
-          aria-label="在文件内查找"
-          onChange={(e) => props.onQueryChange(e.target.value)}
-          onKeyDown={(e) => {
-            if (isComposing(e)) return;
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              props.onClose();
-            } else if (e.key === "Enter") {
-              e.preventDefault();
-              if (total > 0) {
-                if (e.shiftKey) props.onPrev();
-                else props.onNext();
-              }
+      <FilterInput
+        grow
+        inputRef={inputRef}
+        value={query}
+        placeholder="在文件内查找…"
+        ariaLabel="在文件内查找"
+        clearLabel="清空"
+        onChange={props.onQueryChange}
+        onKeyDown={(e) => {
+          if (isComposing(e)) return;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onClose();
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (total > 0) {
+              if (e.shiftKey) props.onPrev();
+              else props.onNext();
             }
-          }}
-        />
-        {query ? (
-          <button
-            type="button"
-            className={styles.clearBtn}
-            aria-label="清空"
-            onClick={() => {
-              props.onQueryChange("");
-              inputRef.current?.focus();
-            }}
-          >
-            <Icon name="x" size={12} />
-          </button>
-        ) : null}
-      </div>
+          }
+        }}
+      />
       {counter ? <span className={styles.searchCount}>{counter}</span> : null}
       <IconButton
         size="sm"

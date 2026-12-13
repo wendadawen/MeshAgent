@@ -35,7 +35,6 @@ export function useHubStatus(): HubStatus {
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
   const localHub = useMesh((s) => s.localHub);
-  const hasLink = useMesh((s) => s.currentLink !== null);
   const appVersion = useUpdater((s) => s.state.current);
   const current = hubs.find((hub) => hub.hubId === hubId);
   const online = connection.state === "connected";
@@ -43,7 +42,6 @@ export function useHubStatus(): HubStatus {
     !online && localHub.supported && !localHub.running && (!current || isOnThisMachine(current));
   const localOutdated =
     online &&
-    hasLink &&
     capabilities().canStartLocalHub &&
     isOnThisMachine(current) &&
     appVersion &&

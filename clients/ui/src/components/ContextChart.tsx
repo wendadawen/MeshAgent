@@ -58,13 +58,12 @@ export function ContextChart({ points, peak, compactions }: ContextChartProps) {
   const scale = Math.max(peak, 1000);
   const step = 10 ** (Math.floor(Math.log10(scale)) - 1);
   const yMax = Math.ceil(scale / step) * step;
-  // Hub 的序号决定先后，系统时钟回拨时把时间夹到上一采样点。
-  let previousTs = points[0]!.ts;
-  const times = points.map((point) => (previousTs = Math.max(previousTs, point.ts)));
-  const start = times[0]!;
-  const end = times[times.length - 1]!;
+  const start = points[0]!.ts;
+  const end = points[points.length - 1]!.ts;
+  const span = Math.max(1, points.length - 1);
+  // 按采样顺序均匀展开横轴，避免跨天休眠空窗挤扁近期活跃波动；悬停仍显示真实时间。
   const coords = points.map((pt, idx): Point => ({
-    x: PAD_L + (end === start ? 0.5 : (times[idx]! - start) / (end - start)) * PLOT_W,
+    x: PAD_L + (points.length === 1 ? 0.5 : idx / span) * PLOT_W,
     y: PAD_T + (1 - Math.min(1, pt.used / yMax)) * (BASELINE_Y - PAD_T),
     pt,
     measured: isMeasured(pt),
@@ -183,7 +182,7 @@ export function ContextChart({ points, peak, compactions }: ContextChartProps) {
         <span className={styles.footTime}>{shownTime}</span>
         <span className={styles.footVal}>
           {active.measured ? formatCompactTokens(activePt.used) : "—"}
-          {activePct !== null ? ` (${activePct}%)` : null}
+          {activePct !== null ? ` · ${activePct}%` : null}
         </span>
         {activePt.reset ? (
           <span className={styles.footTag}>{RESET_LABEL[activePt.reset]}</span>

@@ -1,7 +1,7 @@
 // 声明式画布图表：仅使用已校验的有限数值和 SVG 图形，不执行画布提供的代码。
 
 import { useEffect, useRef, useState } from "react";
-import { recordOf } from "./types";
+import { array, recordOf, text } from "./types";
 import styles from "./CanvasPreview.module.css";
 
 const COLORS = [
@@ -14,9 +14,6 @@ const COLORS = [
 ];
 const finite = (value: unknown, fallback = 0) =>
   typeof value === "number" && Number.isFinite(value) ? value : fallback;
-const array = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-const text = (value: unknown) =>
-  typeof value === "string" || typeof value === "number" ? String(value) : "";
 
 export function chartColor(index: number, tone?: unknown): string {
   switch (tone) {

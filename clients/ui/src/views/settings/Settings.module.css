@@ -159,7 +159,7 @@
 
 .card {
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: var(--radius-xl);
   background: var(--color-surface-sub);
 }
 
@@ -392,7 +392,7 @@
   flex: none;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--radius-md);
+  gap: 8px;
 }
 
 .procLink {
@@ -456,6 +456,79 @@
     flex: 1 1 0;
     min-height: var(--touch-target);
   }
+
+  .checkRow {
+    min-height: var(--touch-target);
+  }
+}
+
+.vendor {
+  border-top: 1px solid var(--color-line);
+}
+
+.vendorHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px 4px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--color-text-2);
+}
+
+.vendorList {
+  padding: 4px 6px 8px;
+}
+
+.checkRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+  text-align: left;
+}
+
+.checkRow:disabled {
+  opacity: 0.55;
+}
+
+.checkRowOff {
+  color: var(--color-text-3);
+}
+
+.checkBox {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+  color: var(--color-on-accent);
+}
+
+.checkBoxOn {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+
+.checkName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .checkRow:not(:disabled):hover {
+    background: var(--color-hover);
+  }
 }
 
 .logBar {
@@ -479,41 +552,7 @@
 }
 
 .logFilter {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
   margin-bottom: 8px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
-  color: var(--color-text-3);
-}
-
-.logFilter:focus-within {
-  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
-}
-
-.logFilter input {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-xs);
-  color: var(--color-text);
-}
-
-.logFilter input::placeholder {
-  color: var(--color-text-4);
-}
-
-.logFilterClear {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-3);
 }
 
 .logPre {

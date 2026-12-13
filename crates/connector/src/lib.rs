@@ -2,11 +2,16 @@
 //!
 //! 负责用配对码添加 Hub、局域网优先连接、强心跳、秒级断线重连、按 `since_seq` 自动补齐遗漏事件与多 Hub 连接池。
 
+pub mod bridge;
 pub mod conn;
+pub mod notify;
 pub mod pool;
 pub mod store;
 pub mod traits;
 
+pub use bridge::{
+    BRIDGE_EVENT_NAME, BridgeEventDto, HubClient, HubConnectionStateDto, run_event_forwarder,
+};
 pub use conn::ConnectionProfile;
 pub use pool::HubPool;
 pub use store::FileHubStore;

@@ -14,94 +14,99 @@ import { alertBatch } from "./alertBatch";
 import { dispatchBack } from "./back";
 import { refreshCollabIfDirty } from "./collaboration";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
-import { fail, reportError } from "./errors";
+import { reportError } from "./errors";
+import { parseSafeHttpUrl } from "./format";
 import {
   applyHubName,
   clearLinkIdentity,
   clearQuotaThrottle,
   probeQuotasSilent,
-  refreshHubWith,
+  refreshHub,
   syncHubScopes,
-  type HubSyncDeps,
 } from "./hubSync";
 import * as localHub from "./localHub";
-import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
 import { announceAlerts, bindNotifyPrefs } from "./notify";
 import { usePrefs } from "./prefs";
-import { ingest, loadingBuffers, toast, useMesh } from "./store";
+import * as rpc from "./rpc";
+import {
+  createEmptyHubState,
+  EMPTY_LIVE_STATE,
+  ingest,
+  loadingBuffers,
+  toast,
+  useMesh,
+} from "./store";
 import { initUpdater, onUpdateEvent } from "./updater";
 
 const BATCH_MS = 16;
-let bridge: ClientBridge | null = null;
-let generation = 0;
-let hubEpoch = 0;
-let hubGenSeq = 0;
-let hubGenBase = 0;
-const hubGen = new Map<string, number>();
 let clearPendingBatch: () => void = () => undefined;
 
-export const currentHubEpoch = () => hubEpoch;
-export const isHubEpoch = (epoch: number) => epoch === hubEpoch;
-export const currentHubGen = (hubId: string | null) =>
-  hubId ? (hubGen.get(hubId) ?? hubGenBase) : hubGenBase;
-export const isHubGen = (hubId: string | null, gen: number) => currentHubGen(hubId) === gen;
-const advanceHubEpoch = () => {
-  hubEpoch += 1;
-  clearPendingBatch();
-  clearQuotaThrottle();
-  return hubEpoch;
-};
+export const currentHubEpoch = rpc.currentHubEpoch;
+export const isHubEpoch = rpc.isHubEpoch;
+export const currentHubGen = rpc.currentHubGen;
+export const isHubGen = rpc.isHubGen;
+export const isOnThisMachine = localHub.isOnThisMachine;
 
 export function capabilities() {
-  return (
-    bridge?.capabilities ?? {
-      platform: "web" as const,
-      canStartLocalHub: false,
-      canNativeNotify: false,
-      nativeBackgroundNotify: false,
-      canManageBatteryOptimization: false,
-      canAutoUpdate: false,
-      canScanQr: false,
-      hasHardwareKeyboard: true,
-    }
-  );
+  return rpc.capabilities();
+}
+export function invoke(command: Command): Promise<Reply> {
+  return rpc.invoke(command);
+}
+export function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {
+  return rpc.updateHubNetwork(hubId, patch);
 }
 
-export const isIgnoringBatteryOptimizations = () =>
-  bridge ? bridge.isIgnoringBatteryOptimizations() : Promise.resolve(true);
-export const requestIgnoreBatteryOptimizations = () =>
-  bridge ? bridge.requestIgnoreBatteryOptimizations() : Promise.resolve();
-export const subscribeHostResume = (handler: () => void) =>
-  bridge ? bridge.onHostResume(handler) : () => undefined;
-export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.resolve(true));
-export const canOpenLocalPath = () => Boolean(bridge?.openLocalPath);
-export const canOpenWorkspaceEditor = () => Boolean(bridge?.openWorkspaceEditor);
-export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
-  bridge?.saveFile ? bridge.saveFile(input) : Promise.resolve(null);
-export const writeNativeClipboard = (text: string): Promise<boolean | null> =>
-  bridge?.writeClipboard ? bridge.writeClipboard(text) : Promise.resolve(null);
+const advanceHubEpoch = () => {
+  const epoch = rpc.bumpHubEpoch();
+  clearPendingBatch();
+  clearQuotaThrottle();
+  return epoch;
+};
+
+export const isIgnoringBatteryOptimizations = () => {
+  const b = rpc.getBridge();
+  return b ? b.isIgnoringBatteryOptimizations() : Promise.resolve(true);
+};
+export const requestIgnoreBatteryOptimizations = () => {
+  const b = rpc.getBridge();
+  return b ? b.requestIgnoreBatteryOptimizations() : Promise.resolve();
+};
+export const subscribeHostResume = (handler: () => void) => {
+  const b = rpc.getBridge();
+  return b ? b.onHostResume(handler) : () => undefined;
+};
+export const requestCamera = () => {
+  const b = rpc.getBridge();
+  return b ? b.requestCamera() : Promise.resolve(true);
+};
+export const canOpenLocalPath = () => Boolean(rpc.getBridge()?.openLocalPath);
+export const canOpenWorkspaceEditor = () => Boolean(rpc.getBridge()?.openWorkspaceEditor);
+export const saveNativeFile = (input: SaveFileInput): Promise<string | null> => {
+  const b = rpc.getBridge();
+  return b?.saveFile ? b.saveFile(input) : Promise.resolve(null);
+};
+export const writeNativeClipboard = (text: string): Promise<boolean | null> => {
+  const b = rpc.getBridge();
+  return b?.writeClipboard ? b.writeClipboard(text) : Promise.resolve(null);
+};
 
 /** 使用系统默认浏览器打开外部 HTTP(S) 链接（阻断控制字符、内嵌凭证与无效主机名）。 */
 export function openExternalUrl(url: string) {
-  const clean = url.trim();
-  if (!clean || /[\u0000-\u001f\u007f]/.test(clean)) return;
-  try {
-    const u = new URL(clean);
-    const bad = !/^https?:$/.test(u.protocol) || u.username || u.password;
-    if (bad || !u.hostname.replace(/\.$/, "").trim()) return;
-    if (!bridge) window.open(u.href, "_blank", "noopener,noreferrer");
-    else void bridge.openExternal(u.href).catch(reportError);
-  } catch {
-    // 非法 URL 静默拒绝，避免交给宿主外部打开。
-  }
+  const u = parseSafeHttpUrl(url);
+  if (!u) return;
+  const b = rpc.getBridge();
+  if (!b) window.open(u.href, "_blank", "noopener,noreferrer");
+  else void b.openExternal(u.href).catch(reportError);
 }
 
 /** 在系统文件管理器中打开同机 Hub 数据目录或选中其中文件。 */
 export function openLocalPath(path: string) {
   const clean = path.trim();
-  if (!clean || !bridge?.openLocalPath) return;
-  void bridge.openLocalPath(clean).catch(reportError);
+  const b = rpc.getBridge();
+  if (!clean || !b?.openLocalPath) return;
+  void b.openLocalPath(clean).catch(reportError);
 }
 
 export function openWorkspaceEditor(
@@ -110,42 +115,20 @@ export function openWorkspaceEditor(
   relativePath?: string,
 ) {
   const hubId = useMesh.getState().hubId;
-  if (hubId && bridge?.openWorkspaceEditor)
-    void bridge.openWorkspaceEditor(hubId, sessionId, editor, relativePath).catch(reportError);
+  const b = rpc.getBridge();
+  if (hubId && b?.openWorkspaceEditor) {
+    void b.openWorkspaceEditor(hubId, sessionId, editor, relativePath).catch(reportError);
+  }
 }
-
-export const isOnThisMachine = localHub.isOnThisMachine;
-
-function requireBridge(): ClientBridge {
-  if (!bridge) throw new Error("通信桥未就绪");
-  return bridge;
-}
-
-/** 发送指令到当前 Hub。 */
-export async function invoke(command: Command): Promise<Reply> {
-  const hubId = useMesh.getState().hubId;
-  if (!hubId) throw fail("disconnected");
-  return requireBridge().invoke(hubId, command);
-}
-
-const EMPTY_LIVE_STATE = {
-  timelines: {},
-  collabs: {},
-  collabDirty: {},
-  collabTurnEvents: {},
-  queues: {},
-  runStartedAt: {},
-};
 
 const connectFromNotification = (hubId: string) => connectHub(hubId, { fromNotification: true });
 
 /** 启动连接，返回停止函数（重复启动时旧的一次自动作废）。 */
 export function startConnection(b: ClientBridge): () => void {
-  bridge = b;
-  const gen = (generation += 1);
+  rpc.setBridge(b);
+  const gen = rpc.nextGeneration();
   advanceHubEpoch();
-  hubGenBase = hubGenSeq += 1;
-  hubGen.clear();
+  rpc.resetHubGens();
   notifyNav.resetNotificationTarget();
   alertBatch.reset();
   const pending: EventEnvelope[] = [];
@@ -158,7 +141,7 @@ export function startConnection(b: ClientBridge): () => void {
     pending.length = 0;
   };
   const off = b.subscribe((event) => {
-    if (gen !== generation) return;
+    if (!rpc.isGeneration(gen)) return;
     if (event.kind === "update_changed") return onUpdateEvent(event.update);
     if (event.kind === "stream_lagged") return onStreamLagged();
     if (event.kind === "notification_clicked") {
@@ -176,7 +159,7 @@ export function startConnection(b: ClientBridge): () => void {
     if (event.kind === "state_changed") return onConnection(event.connection);
     pending.push(event.envelope);
     if (!timer) {
-      const epoch = hubEpoch;
+      const epoch = currentHubEpoch();
       timer = window.setTimeout(() => {
         timer = 0;
         const batch = pending.splice(0);
@@ -189,21 +172,19 @@ export function startConnection(b: ClientBridge): () => void {
             finishedProviders.add(env.event.provider);
           }
         }
-        announceAlerts(bridge, alertBatch.processBatch(event.hubId, batch, ingest(batch)));
+        announceAlerts(rpc.getBridge(), alertBatch.processBatch(event.hubId, batch, ingest(batch)));
         const activeId = useMesh.getState().activeId;
         if (activeId && useMesh.getState().collabDirty[activeId]) {
           void refreshCollabIfDirty(activeId, epoch);
         }
-        if (scopes.size > 0) void syncHubScopes(syncDeps, scopes, epoch);
-        for (const provider of finishedProviders) {
-          void probeQuotasSilent(syncDeps, epoch, provider);
-        }
+        if (scopes.size > 0) void syncHubScopes(scopes, epoch);
+        for (const provider of finishedProviders) void probeQuotasSilent(epoch, provider);
       }, BATCH_MS);
     }
   });
   const offBack = b.onBackRequest(dispatchBack);
   const offResume = b.onHostResume(() => {
-    if (gen !== generation) return;
+    if (!rpc.isGeneration(gen)) return;
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
     const shouldWake =
@@ -221,8 +202,8 @@ export function startConnection(b: ClientBridge): () => void {
     offBack();
     offResume();
     off();
-    if (gen === generation) {
-      generation += 1;
+    if (rpc.isGeneration(gen)) {
+      rpc.nextGeneration();
       advanceHubEpoch();
       clearPendingBatch = () => undefined;
       notifyNav.resetNotificationTarget();
@@ -235,65 +216,45 @@ async function bootstrap(b: ClientBridge, gen: number) {
   let resolvedNotify = false;
   try {
     await refreshLocalHub(gen).catch(() => undefined);
-    if (gen !== generation) return;
-    const saved = await b.listHubs();
-    if (gen !== generation) return;
-    let hubs = saved;
+    if (!rpc.isGeneration(gen)) return;
+    let hubs = await b.listHubs();
+    if (!rpc.isGeneration(gen)) return;
     if (hubs.length === 0) {
       try {
         hubs = await localHub.adoptLocalHubWith(b);
       } catch (err) {
-        if (gen === generation) reportError(err);
+        if (rpc.isGeneration(gen)) reportError(err);
       }
     }
-    if (gen !== generation) return;
+    if (!rpc.isGeneration(gen)) return;
     useMesh.setState({ hubs });
     const rawCold = await b.takePendingNotification?.().catch(() => null);
-    if (gen !== generation) return;
+    if (!rpc.isGeneration(gen)) return;
     resolvedNotify = true;
-    if (notifyNav.resolveBootstrapNotification(rawCold, connectFromNotification, currentHubEpoch))
+    if (notifyNav.resolveBootstrapNotification(rawCold, connectFromNotification, currentHubEpoch)) {
       return;
+    }
     const lastId = usePrefs.getState().lastHubId;
     const target = hubs.find((h) => h.hubId === lastId) ?? hubs[0];
     if (target) await connectHub(target.hubId);
   } catch (err) {
-    if (gen === generation) reportError(err);
+    if (rpc.isGeneration(gen)) reportError(err);
   } finally {
-    if (gen === generation && !resolvedNotify) {
+    if (rpc.isGeneration(gen) && !resolvedNotify) {
       notifyNav.resolveBootstrapNotification(null, connectFromNotification, currentHubEpoch);
     }
   }
 }
 
-/** 清空归属当前 Hub 的状态（切换或移除当前 Hub 时调用，切离主机时保留按 Hub 隔离的内存草稿）。 */
+/** 原子清空归属当前 Hub 的状态切片（切离主机时保留按 Hub 隔离的内存草稿）。 */
 function clearHubState(prevHubId: string | null, nextHubId: string | null, dropHubId?: string) {
   loadingBuffers.clear();
   if (prevHubId) alertBatch.leaveHub(prevHubId);
   useMesh.setState((s) => ({
-    ...EMPTY_LIVE_STATE,
-    idleMinutes: null,
-    enabledModels: {},
-    delegatedModels: {},
-    autoCompact: {},
-    browserMcpEnabled: true,
-    modelPrefs: EMPTY_MODEL_PREFS,
-    relayUrl: null,
-    quotas: [],
-    currentLink: null,
-    externalMcps: [],
-    providers: [],
-    links: [],
-    processes: [],
-    sessions: [],
-    activeId: null,
+    ...createEmptyHubState(),
     ...(dropHubId
       ? { drafts: {}, newChat: null, hubDrafts: dropHubDrafts(s.hubDrafts, dropHubId) }
       : switchHubDrafts(s, prevHubId, nextHubId)),
-    panels: {},
-    composerInsert: null,
-    fileOpenRequest: null,
-    notificationTarget: null,
-    lastSeq: 0,
     lightbox: null,
     settingsPage: null,
     dialog: s.dialog?.kind === "addHub" ? s.dialog : null,
@@ -304,18 +265,14 @@ function clearHubState(prevHubId: string | null, nextHubId: string | null, dropH
 /** 选中并连接指定 Hub（在首个 await 前同步递增代际号与切换上下文，杜绝连切 Hub 竞态串台）。 */
 export async function connectHub(hubId: string, options?: { fromNotification?: boolean }) {
   if (!options?.fromNotification) notifyNav.clearNotificationTarget();
-  const b = requireBridge();
+  const b = rpc.requireBridge();
   const prevHubId = useMesh.getState().hubId;
   const entry = useMesh.getState().hubs.find((hub) => hub.hubId === hubId);
   const epoch = advanceHubEpoch();
   if (prevHubId && prevHubId !== hubId) clearHubState(prevHubId, hubId);
   else if (!prevHubId) useMesh.setState((s) => switchHubDrafts(s, null, hubId));
   usePrefs.getState().set({ lastHubId: hubId });
-  useMesh.setState({
-    hubId,
-    hubName: entry?.name ?? "Hub",
-    connection: { state: "connecting" },
-  });
+  useMesh.setState({ hubId, hubName: entry?.name ?? "Hub", connection: { state: "connecting" } });
   if (prevHubId && prevHubId !== hubId) {
     await b.disconnect(prevHubId).catch(() => {});
     if (!isHubEpoch(epoch)) return;
@@ -333,42 +290,32 @@ export async function connectHub(hubId: string, options?: { fromNotification?: b
   if (isHubEpoch(epoch)) onConnection(state);
 }
 
-export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): Promise<HubEntry> {
-  const b = requireBridge();
-  const gen = generation;
-  const updated = await b.updateHubNetwork(hubId, patch);
-  if (gen === generation) {
-    useMesh.setState((s) => ({
-      hubs: s.hubs.map((item) => (item.hubId === hubId ? updated : item)),
-    }));
-  }
-  return updated;
-}
-
 /** 启动同机 Hub：本 Link 还没有 Hub 时顺带完成首次配对，否则立即重连当前 Hub（不等重连退避）。 */
 export function startLocalHub() {
-  const gen = generation;
-  return localHub.startLocalHubWith(requireBridge(), connectHub, () => gen === generation);
+  const gen = rpc.currentGeneration();
+  return localHub.startLocalHubWith(rpc.requireBridge(), connectHub, () => rpc.isGeneration(gen));
 }
 
 /** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起并重连。 */
 export function restartLocalHub() {
-  const gen = generation;
+  const gen = rpc.currentGeneration();
   const stop = () => invoke({ type: "stop_hub" }).then(() => undefined);
-  return localHub.restartLocalHubWith(requireBridge(), stop, connectHub, () => gen === generation);
+  return localHub.restartLocalHubWith(rpc.requireBridge(), stop, connectHub, () =>
+    rpc.isGeneration(gen),
+  );
 }
 
-function refreshLocalHub(gen = generation) {
-  return localHub.refreshLocalHubStatus(bridge, () => gen === generation);
+function refreshLocalHub(gen = rpc.currentGeneration()) {
+  return localHub.refreshLocalHubStatus(rpc.getBridge(), () => rpc.isGeneration(gen));
 }
 
 export async function pairHub(code: string): Promise<HubEntry> {
-  const b = requireBridge();
-  const gen = generation;
+  const b = rpc.requireBridge();
+  const gen = rpc.currentGeneration();
   const entry = await b.pairHub(code);
-  if (gen !== generation) return entry;
+  if (!rpc.isGeneration(gen)) return entry;
   const hubs = await b.listHubs();
-  if (gen !== generation) return entry;
+  if (!rpc.isGeneration(gen)) return entry;
   useMesh.setState({ hubs });
   const currentHubId = useMesh.getState().hubId;
   if (!currentHubId || currentHubId === entry.hubId) await connectHub(entry.hubId);
@@ -376,11 +323,11 @@ export async function pairHub(code: string): Promise<HubEntry> {
 }
 
 export async function removeHub(hubId: string) {
-  const b = requireBridge();
-  const gen = generation;
+  const b = rpc.requireBridge();
+  const gen = rpc.currentGeneration();
   notifyNav.clearNotificationTarget(hubId);
   alertBatch.clearHub(hubId);
-  hubGen.set(hubId, (hubGenSeq += 1));
+  rpc.bumpHubGen(hubId);
   const wasCurrent = useMesh.getState().hubId === hubId;
   const epoch = wasCurrent ? advanceHubEpoch() : currentHubEpoch();
   if (wasCurrent) {
@@ -394,9 +341,9 @@ export async function removeHub(hubId: string) {
     useMesh.setState((s) => ({ hubDrafts: dropHubDrafts(s.hubDrafts, hubId) }));
   }
   await b.removeHub(hubId);
-  if (gen !== generation) return;
+  if (!rpc.isGeneration(gen)) return;
   const hubs = await b.listHubs();
-  if (gen !== generation) return;
+  if (!rpc.isGeneration(gen)) return;
   useMesh.setState({ hubs });
   if (hubs.length === 0) usePrefs.getState().set({ lastHubId: null });
   if (wasCurrent && isHubEpoch(epoch) && hubs[0]) await connectHub(hubs[0].hubId);
@@ -438,23 +385,11 @@ function onConnection(next: HubConnectionState) {
 /** 桥接广播溢出导致漏帧时，清空本地过期时间线并触发活跃会话重拉，杜绝界面永久冻结。 */
 function onStreamLagged() {
   if (!useMesh.getState().hubId) return;
-  announceAlerts(bridge, alertBatch.flushCatchup(useMesh.getState().hubId));
+  announceAlerts(rpc.getBridge(), alertBatch.flushCatchup(useMesh.getState().hubId));
   clearPendingBatch();
   loadingBuffers.clear();
   useMesh.setState(EMPTY_LIVE_STATE);
   void refreshHub();
-}
-
-const syncDeps: HubSyncDeps = {
-  invoke,
-  currentHubEpoch,
-  isHubEpoch,
-  updateHubNetwork,
-  refreshCollabIfDirty,
-};
-
-function refreshHub() {
-  return refreshHubWith(syncDeps);
 }
 
 // 连接模块持有通信桥单例，热更新替换会清空通信桥导致界面卡在假离线，开发模式下直接整页刷新。

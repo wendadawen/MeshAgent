@@ -18,24 +18,22 @@ import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { AutoCompactSpec, ProviderKind } from "../../state/types";
 import { Delegation } from "./Delegation";
-import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import { Card, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
 import agentStyles from "./AgentPages.module.css";
 import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const hubId = useMesh((s) => s.hubId);
   const online = useMesh((s) => s.connection.state === "connected");
-  const hasLink = useMesh((s) => s.currentLink !== null);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
   const delegatedModels = useMesh((s) => s.delegatedModels);
-  const canEdit = online && hasLink;
   const [delegationBusy, setDelegationBusy] = useState(false);
 
   useEffect(() => {
     setDelegationBusy(false);
-  }, [hubId, canEdit]);
+  }, [hubId, online]);
 
   const runDelegation = async (task: () => Promise<boolean>) => {
     if (delegationBusy) return;
@@ -84,7 +82,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
         vendorNames={VENDOR_NAME}
         delegatedModels={delegatedModels}
         ready={idleMinutes !== null}
-        canEdit={canEdit}
+        canEdit={online}
         busy={delegationBusy}
         onToggle={(provider, modelId) =>
           void runDelegation(() => toggleDelegatedModel(provider, modelId))
@@ -98,10 +96,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
 export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
   const enabledMap = useMesh((s) => s.enabledModels);
-  const currentLink = useMesh((s) => s.currentLink);
-  const connection = useMesh((s) => s.connection);
-  const online = connection.state === "connected";
-  const canEdit = online && currentLink !== null;
+  const online = useMesh((s) => s.connection.state === "connected");
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
 
@@ -152,14 +147,14 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
               <>
                 <Button
                   size="xs"
-                  disabled={!canEdit || custom === undefined}
+                  disabled={!online || custom === undefined}
                   onClick={() => void setProviderEnabledModels(provider.kind, null)}
                 >
                   全选
                 </Button>
                 <Button
                   size="xs"
-                  disabled={!canEdit || enabledCount === 0}
+                  disabled={!online || enabledCount === 0}
                   onClick={() => void setProviderEnabledModels(provider.kind, [])}
                 >
                   清空
@@ -188,40 +183,22 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
               {filtered.length === 0 ? (
                 <EmptyRow>没有匹配的模型</EmptyRow>
               ) : (
-                filtered.map((m) => {
-                  const on = isEnabled(m.id);
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      disabled={!canEdit}
-                      className={
-                        on
-                          ? agentStyles.modelRow
-                          : `${agentStyles.modelRow} ${agentStyles.modelOff}`
-                      }
-                      onClick={() => void toggleProviderModel(provider.kind, m.id, allIds)}
-                    >
-                      <span
-                        className={
-                          on
-                            ? `${agentStyles.modelBox} ${agentStyles.modelBoxOn}`
-                            : agentStyles.modelBox
-                        }
-                      >
-                        {on ? <Icon name="check" size={12} /> : null}
-                      </span>
-                      <span className={agentStyles.modelName}>{m.label}</span>
-                      {m.supports_image ? null : <Tag>不收图片</Tag>}
-                    </button>
-                  );
-                })
+                filtered.map((m) => (
+                  <ModelCheckRow
+                    key={m.id}
+                    label={m.label}
+                    checked={isEnabled(m.id)}
+                    disabled={!online}
+                    extra={m.supports_image ? null : <Tag>不收图片</Tag>}
+                    onToggle={() => void toggleProviderModel(provider.kind, m.id, allIds)}
+                  />
+                ))
               )}
             </div>
           </>
         )}
       </Card>
-      <AutoCompactSection kind={provider.kind} spec={provider.auto_compact} canEdit={canEdit} />
+      <AutoCompactSection kind={provider.kind} spec={provider.auto_compact} canEdit={online} />
       <Group title="CLI" />
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
@@ -305,7 +282,7 @@ function AutoCompactSection(props: {
   const dirty = draft.trim() !== saved;
   const codexHint =
     props.kind === "codex" && supports_percent
-      ? "按百分比配置时，启动会依当前模型已确认的上下文窗口换算为 token 阈值；窗口未知时暂用原生默认，切模型后重新确认。也支持 off 与绝对值（如 900K）。"
+      ? "按当前模型上下文窗口换算为 token 阈值；也支持 off 或绝对值。"
       : undefined;
 
   return (

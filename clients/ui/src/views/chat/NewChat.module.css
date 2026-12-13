@@ -8,8 +8,8 @@
 .header {
   display: flex;
   align-items: center;
-  gap: var(--radius-md);
-  padding: 0 var(--radius-xl);
+  gap: var(--space-3);
+  padding: 0 var(--space-5);
   height: var(--top-h);
   flex: none;
   font-size: var(--fs-lg);
@@ -29,14 +29,14 @@
 .content {
   margin: auto;
   width: min(100%, var(--read-w));
-  padding: var(--radius-2xl);
+  padding: var(--space-6);
 }
 .agent {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--radius-md);
-  margin-bottom: var(--radius-2xl);
+  gap: var(--space-3);
+  margin-bottom: var(--space-6);
   color: var(--color-text-3);
   font-size: var(--fs-md);
 }
@@ -50,15 +50,15 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: var(--radius-md);
+  gap: var(--space-3);
 }
 .path,
 .none {
   display: inline-flex;
-  gap: var(--radius-md);
+  gap: var(--space-3);
   align-items: center;
   min-height: var(--touch-target);
-  padding: 0 var(--radius-xl);
+  padding: 0 var(--space-5);
   border-radius: var(--radius-full);
   color: var(--color-text-2);
   background: var(--color-surface-sub);
@@ -82,13 +82,13 @@
   background: var(--color-accent-soft);
 }
 .picker {
-  margin-top: var(--radius-xl);
+  margin-top: var(--space-5);
 }
 .compose {
   flex: none;
   margin: 0 auto;
   width: min(100%, var(--read-w));
-  padding: var(--radius-lg);
+  padding: var(--space-4);
 }
 .compose p {
   text-align: center;
@@ -96,6 +96,6 @@
 }
 @media (max-width: 959px) {
   .header {
-    padding-left: var(--radius-sm);
+    padding-left: var(--space-2);
   }
 }

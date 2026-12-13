@@ -39,20 +39,24 @@ pub(super) fn default_data_dir() -> Result<PathBuf, String> {
 
 /// 服务发现文件存在且监听端口可连通，才算 Hub 正在运行。
 pub(super) async fn is_ready(dir: &Path) -> bool {
-    let Some(meta) = read_server(dir) else {
+    let Some(meta) = read_server(dir).await else {
         return false;
     };
     probe_tcp(&tcp_target(&meta)).await
 }
 
-pub(super) fn read_pairing_code(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).ok()?;
+pub(super) async fn read_pairing_code(dir: &Path) -> Option<String> {
+    let text = tokio::fs::read_to_string(dir.join(PAIRING_FILE))
+        .await
+        .ok()?;
     let code = text.trim();
     (!code.is_empty()).then(|| code.to_owned())
 }
 
-fn read_server(dir: &Path) -> Option<ServerFile> {
-    let text = std::fs::read_to_string(dir.join("server.json")).ok()?;
+async fn read_server(dir: &Path) -> Option<ServerFile> {
+    let text = tokio::fs::read_to_string(dir.join("server.json"))
+        .await
+        .ok()?;
     serde_json::from_str(&text).ok()
 }
 

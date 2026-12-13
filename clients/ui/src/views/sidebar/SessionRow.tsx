@@ -26,7 +26,7 @@ export function toneOf(session: Session, unread: boolean): DotTone {
 
 const TONE_TITLE: Partial<Record<DotTone, string>> = {
   running: "执行中",
-  unread: "已完成（未读）",
+  unread: "已完成 · 未读",
   waiting: "等待审批或回答",
   error: "执行失败",
 };
@@ -84,13 +84,13 @@ export function SessionRow(props: {
             className={styles.vendorWrap}
             title={
               session.process_alive
-                ? `${VENDOR_NAME[session.provider]}（后台进程常驻中）`
+                ? `${VENDOR_NAME[session.provider]} · 进程常驻`
                 : VENDOR_NAME[session.provider]
             }
           >
             <VendorMark kind={session.provider} />
             {session.process_alive ? (
-              <span className={styles.aliveBadge} aria-label="后台进程常驻中" />
+              <span className={styles.aliveBadge} aria-label="进程常驻" />
             ) : null}
           </span>
           {time}

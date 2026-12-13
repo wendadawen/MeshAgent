@@ -8,6 +8,7 @@ import { errorText } from "../../state/errors";
 import { baseName, homePath } from "../../state/format";
 import { listDirs, type DirListing } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
+import { FilterInput } from "../workspace/FilterInput";
 import styles from "./Dialogs.module.css";
 
 export function DirPicker(props: {
@@ -119,7 +120,9 @@ export function DirPicker(props: {
               key={dir}
               type="button"
               title={dir}
-              className={selected === dir ? `${styles.recentChip} ${styles.on}` : styles.recentChip}
+              className={
+                selected === dir ? `${styles.recentChip} ${styles.recentChipOn}` : styles.recentChip
+              }
               onClick={() => enter(dir)}
             >
               <Icon name="folder" size={13} />
@@ -148,45 +151,30 @@ export function DirPicker(props: {
             ))}
           </span>
         </div>
-        <div className={styles.fsSearch}>
-          <Icon name="search" size={13} />
-          <input
-            value={filter}
-            placeholder="筛选子目录，或粘贴路径回车跳转…"
-            onChange={(e) => setFilter(e.target.value)}
-            onKeyDown={(e) => {
-              if (isComposing(e)) return;
-              if (e.key === "Escape" && filter) {
-                e.preventDefault();
-                e.stopPropagation();
-                setFilter("");
-                return;
-              }
-              if (e.key !== "Enter") return;
-              if (isJumpPath) {
-                e.preventDefault();
-                enter(trimmedFilter);
-              } else if (visibleEntries.length === 1 && visibleEntries[0]) {
-                e.preventDefault();
-                enter(visibleEntries[0].path);
-              }
-            }}
-          />
-          {isJumpPath ? (
-            <Button size="xs" onClick={() => enter(trimmedFilter)}>
-              跳转
-            </Button>
-          ) : filter ? (
-            <button
-              type="button"
-              className={styles.fsClear}
-              aria-label="清空目录筛选"
-              onClick={() => setFilter("")}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          ) : null}
-        </div>
+        <FilterInput
+          variant="bar"
+          value={filter}
+          placeholder="筛选子目录，或粘贴路径回车跳转…"
+          clearLabel="清空目录筛选"
+          onChange={setFilter}
+          onKeyDown={(e) => {
+            if (isComposing(e) || e.key !== "Enter") return;
+            if (isJumpPath) {
+              e.preventDefault();
+              enter(trimmedFilter);
+            } else if (visibleEntries.length === 1 && visibleEntries[0]) {
+              e.preventDefault();
+              enter(visibleEntries[0].path);
+            }
+          }}
+          trailing={
+            isJumpPath ? (
+              <Button size="xs" onClick={() => enter(trimmedFilter)}>
+                跳转
+              </Button>
+            ) : undefined
+          }
+        />
         <div className={styles.fsList}>
           {error ? <div className={styles.fsEmpty}>{error}</div> : null}
           {listing && listing.entries.length === 0 ? (

@@ -1,13 +1,16 @@
 // 显式协作模拟场景（?scenario=collaboration）契约回归测试。
 
 import { afterEach, describe, expect, it } from "vitest";
-import { createMockBridge } from "../src/bridge/mock";
-import { COLLAB_PARENT_ID, type MockScenario } from "../src/bridge/mockCollab";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import type { Command, EventEnvelope } from "../src/protocol";
+import {
+  COLLAB_PARENT_ID,
+  createCollabMockBridge,
+  type MockScenario,
+} from "./fixtures/mockCollab";
 
 async function boot(scenario?: MockScenario) {
-  const bridge = createMockBridge(scenario ? { scenario } : undefined);
+  const bridge = createCollabMockBridge(scenario);
   await bridge.pairHub("ma1-mock-first");
   await bridge.connect(MOCK_HUB_ID);
   const events: EventEnvelope[] = [];

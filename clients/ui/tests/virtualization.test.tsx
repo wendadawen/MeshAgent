@@ -3,7 +3,7 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Entry } from "../src/state/types";
-import { computeChatWindow } from "../src/views/chat/useChatWindow";
+import { computeChatWindow } from "../src/views/chat/useChatScroll";
 import { computeLineWindow, VirtualCodeLines } from "../src/views/workspace/VirtualCodeLines";
 
 afterEach(cleanup);
@@ -52,7 +52,7 @@ describe("VirtualCodeLines", () => {
   });
 });
 
-describe("useChatWindow", () => {
+describe("useChatScroll virtualization", () => {
   it("200 轮长对话初始仅挂载尾部窗口，上滑按实测高度计算窗口，搜索/通知强制包含目标", () => {
     const entries = makeEntries(200);
     const heights = new Map<string, number>();

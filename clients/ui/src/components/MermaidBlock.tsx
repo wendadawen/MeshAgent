@@ -44,6 +44,28 @@ function mountSvg(container: HTMLDivElement, svgMarkup: string): boolean {
   return true;
 }
 
+/** 统一的复制 + 1600ms 成功回执 Hook（供代码块与 Mermaid 图表块共用）。 */
+export function useCopyFeedback(onCopy?: (text: string) => Promise<boolean>) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef(0);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+  const copy = (text: string) => {
+    const task = onCopy
+      ? onCopy(text)
+      : navigator.clipboard?.writeText(text).then(
+          () => true,
+          () => false,
+        );
+    void task?.then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+  return { copied, copy };
+}
+
 export const MermaidBlock = memo(function MermaidBlock(props: {
   code: string;
   streaming?: boolean;
@@ -57,9 +79,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
   const [showSource, setShowSource] = useState(false);
   const [status, setStatus] = useState<"idle" | "ready" | "error">("idle");
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef(0);
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+  const { copied, copy } = useCopyFeedback(onCopy);
 
   // 跟随应用亮暗主题自动重绘图表。
   useEffect(() => {
@@ -111,21 +131,6 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
     if (!mountSvg(hostRef.current, svgMarkup)) setStatus("error");
   }, [showSource, status, svgMarkup]);
 
-  const copy = () => {
-    const task = onCopy
-      ? onCopy(code)
-      : navigator.clipboard?.writeText(code).then(
-          () => true,
-          () => false,
-        );
-    void task?.then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-    });
-  };
-
   const renderDiagram = !streaming && !showSource && status === "ready" && svgMarkup !== null;
 
   return (
@@ -147,7 +152,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
         <button
           type="button"
           className={copied ? `${styles.act} ${styles.done}` : styles.act}
-          onClick={copy}
+          onClick={() => copy(code)}
         >
           <Icon name={copied ? "check" : "copy"} size={13} />
           {copied ? "已复制" : "复制"}

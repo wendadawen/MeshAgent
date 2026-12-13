@@ -4,7 +4,15 @@ import { createElement, Fragment, useEffect, useRef, useState, type ReactNode } 
 import { Button, Switch } from "../../../components/controls";
 import { CanvasChart, chartColor } from "./CanvasCharts";
 import { applyCanvasStyle, canvasCss } from "./canvasStyle";
-import { eventId, isCanvasNode, recordOf, type CanvasInput, type CanvasNode } from "./types";
+import {
+  array,
+  eventId,
+  isCanvasNode,
+  recordOf,
+  text,
+  type CanvasInput,
+  type CanvasNode,
+} from "./types";
 import styles from "./CanvasPreview.module.css";
 
 export interface CanvasRenderer {
@@ -12,9 +20,6 @@ export interface CanvasRenderer {
   onOpenLink: (href: string) => void;
 }
 
-const array = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-const text = (value: unknown) =>
-  typeof value === "string" || typeof value === "number" ? String(value) : "";
 const tone = (value: unknown) =>
   [
     "success",

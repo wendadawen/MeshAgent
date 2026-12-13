@@ -2,10 +2,12 @@
 
 import {
   Fragment,
+  memo,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
 } from "react";
+import type { ImageAttachment } from "../protocol";
 import { Icon } from "./Icon";
 import styles from "./controls.module.css";
 
@@ -202,3 +204,51 @@ export function ProgressBar(props: {
     </svg>
   );
 }
+
+/** 图片附件缩略条（供消息气泡预览与输入舱待发区共用）。 */
+export const ImageAttachments = memo(function ImageAttachments(props: {
+  images: ImageAttachment[];
+  align?: "end" | "composer";
+  onOpen?: (src: string) => void;
+  onRemove?: (index: number) => void;
+}) {
+  if (props.images.length === 0) return null;
+  const cls = props.align === "composer" ? `${styles.atts} ${styles.attsComposer}` : styles.atts;
+  return (
+    <div className={cls}>
+      {props.images.map((img, i) => {
+        const src = `data:${img.mime_type};base64,${img.data_base64}`;
+        if (props.onOpen) {
+          return (
+            <button
+              key={`${img.name}${i}`}
+              type="button"
+              className={`${styles.att} ${styles.attZoom}`}
+              title={img.name}
+              onClick={() => props.onOpen?.(src)}
+            >
+              <img className={styles.attThumb} src={src} loading="lazy" decoding="async" alt="" />
+              <span className={styles.attName}>{img.name}</span>
+            </button>
+          );
+        }
+        return (
+          <div key={`${img.name}${i}`} className={styles.att}>
+            <img className={styles.attThumb} src={src} loading="lazy" decoding="async" alt="" />
+            <span className={styles.attName}>{img.name}</span>
+            {props.onRemove ? (
+              <button
+                type="button"
+                className={styles.attRemove}
+                aria-label="移除"
+                onClick={() => props.onRemove?.(i)}
+              >
+                <Icon name="x" size={10} />
+              </button>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+});

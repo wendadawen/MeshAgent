@@ -1,78 +1,46 @@
-//! 暴露给前端的原生指令（与 `clients/ui/src/bridge/interface.ts` 字段严格对齐）。
+//! 桌面端暴露给前端的原生指令（与 `clients/ui/src/bridge/interface.ts` 字段严格对齐）。
 //!
-//! 所有指令失败时一律返回 `ErrorPayload`（错误码 + 原始说明），文案由前端按错误码编写。
+//! 通用 Hub 操作直接委托给 `mesh_connector::HubClient`，此处仅保留桌面专属命令（本地 Hub、系统通知与外部打开）。
 
 use std::sync::Arc;
 
-use mesh_connector::{
-    ConnectionState, ConnectionVia, FileHubStore, HubEntry, HubNetworkPatch, HubPool,
-};
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, LinkInfo, Reply, ServerInfo};
-use serde::Serialize;
+use mesh_connector::{HubClient, HubConnectionStateDto, HubEntry, HubNetworkPatch};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
 use tauri::{AppHandle, State};
-use tauri_plugin_notification::NotificationExt;
 use url::Url;
 
 use crate::local_hub::{LocalHub, LocalHubStatus};
-use crate::notify::{EXTRA_TARGET_KEY, NotificationRelay, NotifyTarget};
+use crate::notify::{NotificationRelay, NotifyTarget};
 
 pub struct DesktopState {
-    pub pool: Arc<HubPool>,
-    pub hubs: Arc<FileHubStore>,
+    pub client: HubClient,
     pub local_hub: LocalHub,
     pub notify: Arc<NotificationRelay>,
 }
 
 type CommandResult<T> = Result<T, ErrorPayload>;
 
-/// 推给前端的连接状态快照。
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum HubConnectionStateDto {
-    Disconnected {
-        reason: Option<ErrorPayload>,
-    },
-    Connecting,
-    #[serde(rename_all = "camelCase")]
-    Connected {
-        server: ServerInfo,
-        link: Option<LinkInfo>,
-        latest_seq: u64,
-        latency_ms: Option<u64>,
-        via: ConnectionVia,
-    },
-    Reconnecting {
-        attempt: u32,
-    },
+fn invalid_external_url() -> ErrorPayload {
+    ErrorPayload::new(
+        ErrorCode::InvalidInput,
+        "仅允许打开 http:// 或 https:// 外部链接",
+    )
 }
 
-impl From<ConnectionState> for HubConnectionStateDto {
-    fn from(value: ConnectionState) -> Self {
-        match value {
-            ConnectionState::Disconnected { reason } => Self::Disconnected { reason },
-            ConnectionState::Connecting => Self::Connecting,
-            ConnectionState::Connected {
-                server,
-                link,
-                latest_seq,
-                latency_ms,
-                via,
-            } => Self::Connected {
-                server,
-                link,
-                latest_seq,
-                latency_ms,
-                via,
-            },
-            ConnectionState::Reconnecting { attempt } => Self::Reconnecting { attempt },
-        }
-    }
+fn spawn_detached(mut cmd: tokio::process::Command, err_prefix: &str) -> CommandResult<()> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("{err_prefix}: {err}")))?;
+    // 异步回收短命系统打开器子进程，避免长时间运行累积 <defunct> 僵尸进程，也不阻塞主线程。
+    tauri::async_runtime::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn mesh_list_hubs(state: State<'_, DesktopState>) -> CommandResult<Vec<HubEntry>> {
-    let hubs = state.hubs.list()?;
-    Ok(hubs.iter().map(HubEntry::from).collect())
+    state.client.list_hubs().await
 }
 
 /// 用配对码添加 Hub：换取凭证后保存，Link 名称默认取本机设备名。
@@ -82,22 +50,16 @@ pub async fn mesh_pair_hub(
     code: String,
     device_name: Option<String>,
 ) -> CommandResult<HubEntry> {
-    let link_name = device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(crate::device::device_name);
-    let hub = state.pool.pair(&code, &link_name).await?;
-    state.hubs.save(&hub)?;
-    Ok(HubEntry::from(&hub))
+    state
+        .client
+        .pair_hub(&code, device_name.as_deref(), crate::device::device_name)
+        .await
 }
 
 #[tauri::command]
 pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
-    let _ = state.pool.disconnect(&hub_id).await;
     state.notify.clear_hub(&hub_id);
-    Ok(state.hubs.remove(&hub_id)?)
+    state.client.remove_hub(&hub_id).await
 }
 
 /// 更新本机保存的单个 Hub 的连接方式与中继地址配置。
@@ -107,23 +69,17 @@ pub async fn mesh_update_hub_network(
     hub_id: String,
     patch: HubNetworkPatch,
 ) -> CommandResult<HubEntry> {
-    state.hubs.update_network(&hub_id, patch)
+    state.client.update_hub_network(&hub_id, patch).await
 }
 
 #[tauri::command]
 pub async fn mesh_connect(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
-    let hub = state
-        .hubs
-        .list()?
-        .into_iter()
-        .find(|hub| hub.hub_id == hub_id)
-        .ok_or(ErrorCode::HubNotFound)?;
-    Ok(state.pool.connect(hub).await?)
+    state.client.connect(&hub_id).await
 }
 
 #[tauri::command]
 pub async fn mesh_disconnect(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
-    Ok(state.pool.disconnect(&hub_id).await?)
+    state.client.disconnect(&hub_id).await
 }
 
 #[tauri::command]
@@ -131,10 +87,7 @@ pub async fn mesh_hub_state(
     state: State<'_, DesktopState>,
     hub_id: String,
 ) -> CommandResult<HubConnectionStateDto> {
-    Ok(state.pool.state(&hub_id).await.map_or(
-        HubConnectionStateDto::Disconnected { reason: None },
-        HubConnectionStateDto::from,
-    ))
+    Ok(state.client.hub_state(&hub_id).await)
 }
 
 #[tauri::command]
@@ -143,13 +96,7 @@ pub async fn mesh_send_command(
     hub_id: String,
     command: Command,
 ) -> CommandResult<Reply> {
-    let reply = state.pool.send_command(&hub_id, command).await?;
-    if let Reply::HubSettings(ref settings) = reply
-        && let Err(err) = state.hubs.sync_hub_name(&hub_id, &settings.name)
-    {
-        tracing::warn!(hub = %hub_id, "同步桌面端 Hub 设置名称失败: {err}");
-    }
-    Ok(reply)
+    state.client.send_command(&hub_id, command).await
 }
 
 #[tauri::command]
@@ -162,13 +109,7 @@ pub async fn mesh_local_hub_status(
 /// 以 MeshAgent 自己的身份弹系统通知（文字由界面编写；可选携带纯定位 ID 目标，无目标或非法时降级为普通通知）。
 #[tauri::command]
 pub fn mesh_notify(app: AppHandle, title: String, body: String, target: Option<NotifyTarget>) {
-    let mut builder = app.notification().builder().title(title).body(body);
-    if let Some(value) = target.and_then(NotifyTarget::into_extra_value) {
-        builder = builder.extra(EXTRA_TARGET_KEY, value);
-    }
-    if let Err(err) = builder.show() {
-        tracing::warn!("系统通知发送失败: {err}");
-    }
+    crate::notify::show(&app, title, body, target);
 }
 
 /// 显式取走启动或主窗口重建期间暂存的单条通知点击定位目标，并标记前端就绪。
@@ -176,10 +117,6 @@ pub fn mesh_notify(app: AppHandle, title: String, body: String, target: Option<N
 pub fn mesh_take_pending_notification(state: State<'_, DesktopState>) -> Option<NotifyTarget> {
     state.notify.take_pending()
 }
-
-/// 桌面端 WebView 常驻不冻结，由界面层按本地偏好直接调用 `mesh_notify`，此处保持统一契约为空操作。
-#[tauri::command]
-pub fn mesh_sync_notify_prefs(_done: bool, _failed: bool, _approval: bool) {}
 
 #[tauri::command]
 pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResult<()> {
@@ -190,64 +127,51 @@ pub async fn mesh_start_local_hub(state: State<'_, DesktopState>) -> CommandResu
         .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }
 
-/// 使用系统默认浏览器打开外部链接，通过标准 URL 解析严格限定有效主机名的 `http://` 与 `https://` 链接。
+/// 使用系统默认浏览器打开外部链接，通过标准 URL 解析严格限定无内嵌凭据、有效主机名的 `http://` 与 `https://` 链接。
 #[tauri::command]
-pub fn mesh_open_external(url: String) -> CommandResult<()> {
+pub async fn mesh_open_external(url: String) -> CommandResult<()> {
     let clean = url.trim();
     if clean.chars().any(char::is_control) {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "仅允许打开 http:// 或 https:// 外部链接",
-        ));
+        return Err(invalid_external_url());
     }
-    let parsed = Url::parse(clean).map_err(|_| {
-        ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "仅允许打开 http:// 或 https:// 外部链接",
-        )
-    })?;
+    let parsed = Url::parse(clean).map_err(|_| invalid_external_url())?;
     if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
         || parsed.host_str().is_none_or(|h| h.trim().is_empty())
     {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "仅允许打开 http:// 或 https:// 外部链接",
-        ));
+        return Err(invalid_external_url());
     }
     let safe_url = parsed.as_str();
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
+    let cmd = {
+        let mut c = tokio::process::Command::new("open");
         c.arg(safe_url);
         c
     };
     #[cfg(target_os = "windows")]
-    let mut cmd = {
+    let cmd = {
         // 使用 rundll32 直接交给系统 URL 处理器，避免经由 cmd.exe 解析 `&`/`%` 引发截断或命令注入。
-        let mut c = std::process::Command::new("rundll32.exe");
+        let mut c = tokio::process::Command::new("rundll32.exe");
         c.args(["url.dll,FileProtocolHandler", safe_url]);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
+    let cmd = {
+        let mut c = tokio::process::Command::new("xdg-open");
         c.arg(safe_url);
         c
     };
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| ErrorPayload::new(ErrorCode::Unknown, format!("打开浏览器失败: {err}")))?;
-    // 在独立线程回收短命子进程，避免长时间运行桌面端后累积 <defunct> 僵尸进程。
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    spawn_detached(cmd, "打开浏览器失败")
 }
 
 /// 在系统文件管理器中打开本机 Hub 数据目录或选中其中的日志文件（严格限制在同机 data_dir 内部，防止远端任意路径注入）。
 #[tauri::command]
-pub fn mesh_open_local_path(state: State<'_, DesktopState>, path: String) -> CommandResult<()> {
-    let clean = path.trim();
+pub async fn mesh_open_local_path(
+    state: State<'_, DesktopState>,
+    path: String,
+) -> CommandResult<()> {
+    let clean = path.trim().to_owned();
     if clean.is_empty() || clean.chars().any(char::is_control) {
         return Err(ErrorPayload::new(ErrorCode::InvalidInput, "路径无效"));
     }
@@ -255,32 +179,42 @@ pub fn mesh_open_local_path(state: State<'_, DesktopState>, path: String) -> Com
         .local_hub
         .data_dir()
         .map_err(|detail| ErrorPayload::new(ErrorCode::Workspace, detail))?;
-    let canon_root = std::fs::canonicalize(&root).map_err(|err| {
-        ErrorPayload::new(ErrorCode::Workspace, format!("无法定位数据目录: {err}"))
-    })?;
-    let canon_target = std::fs::canonicalize(clean)
-        .map_err(|err| ErrorPayload::new(ErrorCode::NotFound, format!("目标路径不存在: {err}")))?;
-    if !canon_target.starts_with(&canon_root) {
-        return Err(ErrorPayload::new(
-            ErrorCode::Forbidden,
-            "仅允许打开本机 Hub 数据目录及其内部文件",
-        ));
-    }
+    let (canon_root, canon_target, is_file) = tokio::task::spawn_blocking(move || {
+        let canon_root = std::fs::canonicalize(&root).map_err(|err| {
+            ErrorPayload::new(ErrorCode::Workspace, format!("无法定位数据目录: {err}"))
+        })?;
+        let canon_target = std::fs::canonicalize(&clean).map_err(|err| {
+            ErrorPayload::new(ErrorCode::NotFound, format!("目标路径不存在: {err}"))
+        })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(ErrorPayload::new(
+                ErrorCode::Forbidden,
+                "仅允许打开本机 Hub 数据目录及其内部文件",
+            ));
+        }
+        let is_file = canon_target.is_file();
+        Ok((canon_root, canon_target, is_file))
+    })
+    .await
+    .map_err(|err| ErrorPayload::new(ErrorCode::Workspace, format!("路径校验任务异常: {err}")))??;
+
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        if canon_target.is_file() {
+    let cmd = {
+        let _ = canon_root;
+        let mut c = tokio::process::Command::new("open");
+        if is_file {
             c.arg("-R");
         }
         c.arg(&canon_target);
         c
     };
     #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("explorer.exe");
+    let cmd = {
+        let _ = canon_root;
+        let mut c = tokio::process::Command::new("explorer.exe");
         let raw = canon_target.to_string_lossy();
         let display_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        if canon_target.is_file() {
+        if is_file {
             c.arg(format!("/select,{display_path}"));
         } else {
             c.arg(display_path);
@@ -288,9 +222,9 @@ pub fn mesh_open_local_path(state: State<'_, DesktopState>, path: String) -> Com
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        let dir = if canon_target.is_file() {
+    let cmd = {
+        let mut c = tokio::process::Command::new("xdg-open");
+        let dir = if is_file {
             canon_target.parent().unwrap_or(&canon_root)
         } else {
             &canon_target
@@ -298,11 +232,5 @@ pub fn mesh_open_local_path(state: State<'_, DesktopState>, path: String) -> Com
         c.arg(dir);
         c
     };
-    let mut child = cmd.spawn().map_err(|err| {
-        ErrorPayload::new(ErrorCode::Unknown, format!("打开系统文件管理器失败: {err}"))
-    })?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    spawn_detached(cmd, "打开系统文件管理器失败")
 }

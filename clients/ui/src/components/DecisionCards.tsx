@@ -57,8 +57,8 @@ export function ApprovalCard(props: {
 }
 
 export function QuestionCard(props: {
-  prompt: string;
-  options: QuestionOption[];
+  prompt?: string;
+  options?: QuestionOption[];
   items?: QuestionItem[];
   answer: string | null;
   by: DecisionActor;
@@ -75,7 +75,21 @@ export function QuestionCard(props: {
   const items: QuestionItem[] =
     props.items && props.items.length > 0
       ? props.items
-      : [{ id: "q-0", prompt: props.prompt, options: props.options, multi_select: false }];
+      : [
+          {
+            id: "q-0",
+            prompt: props.prompt ?? "",
+            options: props.options ?? [],
+            multi_select: false,
+          },
+        ];
+  const summaryPrompt =
+    items
+      .map((it) => it.prompt.trim())
+      .filter(Boolean)
+      .join("\n") ||
+    props.prompt ||
+    "";
   const multiMode = items.length > 1 || Boolean(items[0]?.multi_select);
 
   const submitSingle = () => {
@@ -112,7 +126,7 @@ export function QuestionCard(props: {
       if (ans) props.onAnswer(ans);
       return;
     }
-    const lines = items.map((it, idx) => `${idx + 1}. ${buildAnswerFor(it) || "（未选）"}`);
+    const lines = items.map((it, idx) => `${idx + 1}. ${buildAnswerFor(it) || "未选"}`);
     props.onAnswer(lines.join("\n"));
   };
 
@@ -128,7 +142,7 @@ export function QuestionCard(props: {
             <span className={styles.chip}>人工已回答</span>
           ) : null}
         </div>
-        <div className={`${styles.question} ${styles.questionDone}`}>{props.prompt}</div>
+        <div className={`${styles.question} ${styles.questionDone}`}>{summaryPrompt}</div>
         {props.answer ? (
           <div className={styles.answer}>
             <Icon name="check" size={13} className={styles.allowed} />
@@ -148,7 +162,7 @@ export function QuestionCard(props: {
       </div>
       {!multiMode ? (
         <>
-          <div className={styles.question}>{items[0]?.prompt ?? props.prompt}</div>
+          <div className={styles.question}>{items[0]?.prompt ?? summaryPrompt}</div>
           {(items[0]?.options.length ?? 0) > 0 ? (
             <div className={styles.options}>
               {(items[0]?.options ?? []).map((o) => (
@@ -212,7 +226,7 @@ export function QuestionCard(props: {
                 <input
                   className={`${styles.input} ${styles.multiInput}`}
                   value={customs[item.id] ?? ""}
-                  placeholder="补充说明（可选）"
+                  placeholder="补充说明"
                   onChange={(e) => setCustoms((prev) => ({ ...prev, [item.id]: e.target.value }))}
                 />
               </div>

@@ -4,7 +4,7 @@ import { invoke } from "../../state/connection";
 import { unexpected } from "../../state/errors";
 import type { CdpTargetInfo } from "../../state/types";
 
-export interface WebViewportSpec {
+interface WebViewportSpec {
   width: number;
   height: number;
   dpr: number;
@@ -98,7 +98,7 @@ export interface TouchGesture {
   baseZoom: StageZoomState;
 }
 
-export function touchDistance(a: Touch, b: Touch): number {
+function touchDistance(a: Touch, b: Touch): number {
   return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
 }
 
@@ -280,22 +280,6 @@ export function isBlankBrowserUrl(url: string): boolean {
   return !url || url === "about:blank" || url.startsWith("chrome://newtab");
 }
 
-export function formatWebDisplayUrl(url: string): string {
-  const trimmed = url.trim();
-  if (isBlankBrowserUrl(trimmed)) return "";
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      const suffix =
-        parsed.pathname === "/" && !parsed.search ? "" : `${parsed.pathname}${parsed.search}`;
-      return `${parsed.host}${suffix}`;
-    }
-  } catch {
-    // 非标准 URL 原样展示。
-  }
-  return trimmed;
-}
-
 /** 补全用户输入地址的协议头：本机回环补 http://，其余域名补 https://。 */
 export function normalizeWebUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -305,16 +289,6 @@ export function normalizeWebUrl(raw: string): string | null {
     return `http://${trimmed}`;
   }
   return `https://${trimmed}`;
-}
-
-export function webStatusCopy(connected: boolean, hasTarget: boolean): { emptyText: string } {
-  if (!connected) {
-    return { emptyText: "连接已断开，重连后恢复页面" };
-  }
-  if (!hasTarget) {
-    return { emptyText: "输入网址后按回车打开页面" };
-  }
-  return { emptyText: "等待画面…" };
 }
 
 export function matchesWebTabEvent(

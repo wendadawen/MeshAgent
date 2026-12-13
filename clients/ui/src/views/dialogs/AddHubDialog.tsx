@@ -77,7 +77,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
           autoFocus={!canScan}
           className={styles.full}
           value={code}
-          placeholder="ma1-…（在该 Hub 的「Hub → Link」里生成）"
+          placeholder="输入 ma1-… 配对码"
           onChange={(e) => {
             setCode(e.target.value);
             if (error) setError("");

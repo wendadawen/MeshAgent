@@ -6,6 +6,7 @@
 #[cfg(feature = "android")]
 mod android;
 mod mirror;
+mod state;
 #[cfg(feature = "android")]
 mod verify;
 
@@ -17,8 +18,11 @@ pub use android::{
 };
 pub use mirror::{
     MirrorMode, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, is_allowed_release_asset, load_config, normalize_mirror_prefix,
-    save_config, system_proxy_url,
+    build_download_attempts, github_repo_from_endpoint, is_allowed_endpoint_download,
+    is_allowed_release_asset, load_config, normalize_mirror_prefix, save_config, system_proxy_url,
+};
+pub use state::{
+    ConfigError, UpdateBridgeEvent, UpdaterCore, apply_config_in_dir, load_config_in_dir,
 };
 
 /// 官方 Release 更新签名公钥（与 `clients/desktop/src-tauri/tauri.conf.json` 保持完全一致）。

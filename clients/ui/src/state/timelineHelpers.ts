@@ -118,11 +118,7 @@ export function pushContextPoint(history: ContextPoint[], point: ContextPoint): 
   }
   const next = [...history, point];
   if (next.length > MAX_CONTEXT_POINTS) {
-    const index = next.findIndex(
-      (p, i) =>
-        i > 0 && i + 1 < next.length && !p.reset && !next[i - 1]?.reset && !next[i + 1]?.reset,
-    );
-    next.splice(Math.max(0, index), 1);
+    next.splice(0, next.length - MAX_CONTEXT_POINTS);
   }
   return next;
 }
@@ -454,28 +450,11 @@ export function upsertApprovalPart(parts: Part[], req: ApprovalRequest, ts: numb
   return next;
 }
 
-function questionSummary(req: QuestionRequest) {
-  const first = req.items[0];
-  if (req.items.length <= 1) {
-    return { prompt: first?.prompt ?? "", options: first?.options ?? [] };
-  }
-  return {
-    prompt: req.items
-      .map((item) => item.prompt.trim())
-      .filter(Boolean)
-      .join("\n"),
-    options: [],
-  };
-}
-
 function questionPart(req: QuestionRequest, ts: number): Extract<Part, { kind: "question" }> {
-  const { prompt, options } = questionSummary(req);
   return {
     kind: "question",
     id: req.id,
     ts,
-    prompt,
-    options,
     items: req.items,
     deferred: Boolean(req.deferred),
     answer: null,
@@ -490,13 +469,10 @@ function questionPart(req: QuestionRequest, ts: number): Extract<Part, { kind: "
 export function upsertQuestionPart(parts: Part[], req: QuestionRequest, ts: number): Part[] {
   const exists = parts.some((p) => p.kind === "question" && p.id === req.id);
   if (exists) {
-    const { prompt, options } = questionSummary(req);
     return parts.map((p) =>
       p.kind === "question" && p.id === req.id
         ? {
             ...p,
-            prompt,
-            options,
             items: req.items,
             deferred: Boolean(req.deferred),
             awaitingParent: req.awaiting_parent,

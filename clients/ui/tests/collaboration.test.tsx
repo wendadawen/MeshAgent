@@ -3,9 +3,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BridgeEvent, ClientBridge } from "../src/bridge/interface";
-import { createMockBridge } from "../src/bridge/mock";
-import { COLLAB_PARENT_ID } from "../src/bridge/mockCollab";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
+import { COLLAB_PARENT_ID, createCollabMockBridge } from "./fixtures/mockCollab";
 import type {
   CollabChild,
   CollabTurn,
@@ -18,6 +17,7 @@ import type {
 import { ensureLoaded } from "../src/state/actions";
 import { collabTurnKey } from "../src/state/collaboration";
 import * as connection from "../src/state/connection";
+import * as rpc from "../src/state/rpc";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 
@@ -61,7 +61,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
 
   async function bootCollab(beforeLoad?: (bridge: ClientBridge) => Promise<void> | void) {
     useMesh.setState({ collabs: {}, collabDirty: {}, collabTurnEvents: {}, timelines: {} });
-    const bridge = createMockBridge({ scenario: "collaboration" });
+    const bridge = createCollabMockBridge("collaboration");
     let emitEvent: ((e: BridgeEvent) => void) | null = null;
     const rawSubscribe = bridge.subscribe.bind(bridge);
     bridge.subscribe = (cb) => {
@@ -272,7 +272,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     useMesh.setState((s) => ({ collabs: { ...s.collabs, "s-cursor": [sameChild] } }));
 
     const slowA = deferred<Reply>();
-    vi.spyOn(connection, "invoke").mockImplementation((cmd) => {
+    vi.spyOn(rpc, "invoke").mockImplementation((cmd) => {
       if (cmd.type === "get_collab_turn_events" && cmd.parent_id === COLLAB_PARENT_ID) {
         return slowA.promise;
       }

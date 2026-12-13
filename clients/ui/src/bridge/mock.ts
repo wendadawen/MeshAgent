@@ -1,6 +1,7 @@
-// 浏览器模拟桥：按 Hub 的真实语义（排队、插话、审批、提问、压缩、自动标题）模拟四家 Agent。
+// 浏览器模拟桥：按 Hub 语义模拟四家 Agent 的对话、排队、审批、提问与工作区交互。
 
 import type {
+  CollabChild,
   Command,
   Event,
   EventEnvelope,
@@ -9,9 +10,19 @@ import type {
   Reply,
   Session,
 } from "../protocol";
-import type { BridgeEvent, ClientBridge, HubConnectionState } from "./interface";
-import { createMockCollab, resolveMockScenario, type MockScenario } from "./mockCollab";
-import { DIRS, HOME, PROVIDERS, initialSessions, makeSession, seedEvents } from "./mockData";
+import type { BridgeEvent, ClientBridge, HubConnectionState, UpdateConfig } from "./interface";
+import {
+  DEMO_QUESTION_ITEMS,
+  DEMO_REPLY_OK,
+  DEMO_USAGE,
+  DIRS,
+  HOME,
+  PROVIDERS,
+  initialSessions,
+  makeSession,
+  seedEvents,
+  turnDoneEvent,
+} from "./mockData";
 import { MOCK_HUB_ID as HUB, createMockHub, mockError } from "./mockHub";
 import { createMockWorkspaceHandler } from "./mockWorkspace";
 
@@ -22,18 +33,41 @@ interface Run {
   promoted?: QueuedMessage;
 }
 
-export function createMockBridge(options?: { scenario?: MockScenario }): ClientBridge {
+export interface MockBridgeContext {
+  sessions: Session[];
+  history: EventEnvelope[];
+  push: (sid: string | null, event: Event) => number;
+  patch: (id: string, partial: Partial<Session>) => void;
+  stop: (id: string) => boolean;
+}
+
+export interface MockBridgeExtension {
+  listCollab?: (parentId: string) => CollabChild[];
+  answer?: (command: Command) => Reply | null;
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const defaultModel = (kind: Session["provider"]) =>
+  PROVIDERS.find((p) => p.kind === kind)?.default_model ?? "default";
+
+export function createMockBridge(
+  extend?: (ctx: MockBridgeContext) => MockBridgeExtension,
+): ClientBridge {
   const listeners = new Set<(event: BridgeEvent) => void>();
   const sessions = initialSessions();
-  let externalMcps: import("../protocol").ExternalMcpServer[] = [];
   const history: EventEnvelope[] = [];
   const queues = new Map<string, QueuedMessage[]>();
   const runs = new Map<string, Run>();
   let seq = 0;
   let connected = false;
+  let updateConfig: UpdateConfig = {
+    mode: "auto",
+    customUrl: "",
+    autoCheck: true,
+    builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
+  };
 
   const emit = (event: BridgeEvent) => listeners.forEach((fn) => fn(event));
-  const hub = createMockHub(() => emit({ kind: "state_changed", hubId: HUB, connection: state() }));
   const push = (sid: string | null, event: Event): number => {
     seq += 1;
     const envelope = { seq, ts: Date.now(), session_id: sid, event };
@@ -41,28 +75,54 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
     emit({ kind: "envelope", hubId: HUB, envelope });
     return seq;
   };
-  const pushEphemeral = (sid: string | null, event: Event) => {
-    const envelope = { seq: 0, ts: Date.now(), session_id: sid, event };
-    emit({ kind: "envelope", hubId: HUB, envelope });
-  };
+  const pushEphemeral = (sid: string | null, event: Event) =>
+    emit({
+      kind: "envelope",
+      hubId: HUB,
+      envelope: { seq: 0, ts: Date.now(), session_id: sid, event },
+    });
+  const hub = createMockHub(
+    () => emit({ kind: "state_changed", hubId: HUB, connection: state() }),
+    (scope) => push(null, { type: "hub_invalidated", scope }),
+  );
   const find = (id: string) => sessions.find((s) => s.id === id);
-  const workspaceAnswer = createMockWorkspaceHandler({ find, push, pushEphemeral });
+  const need = (id: string) => {
+    const s = find(id);
+    if (!s) throw mockError("not_found");
+    return s;
+  };
   const patch = (id: string, partial: Partial<Session>) => {
     const s = find(id);
     if (!s) return;
     Object.assign(s, partial, { updated_at: Date.now() });
     push(id, { type: "session_updated", session: { ...s } });
   };
-  /** 连着的 Hub 被停止后，与真实连接引擎一样进入重连，Hub 再次启动后自动恢复。 */
+  const setQueue = (sid: string, list: QueuedMessage[]) => {
+    queues.set(sid, list);
+    push(sid, { type: "queue_updated", queue: [...list] });
+  };
+  const stop = (sid: string): boolean => {
+    const run = runs.get(sid);
+    if (!run) return false;
+    run.stopped = true;
+    run.resolve?.(null);
+    return true;
+  };
+
+  const workspaceAnswer = createMockWorkspaceHandler({ find, pushEphemeral });
+  for (const { sessionId, event } of seedEvents()) push(sessionId, event);
+  const ext = extend?.({ sessions, history, push, patch, stop });
+
   const state = (): HubConnectionState => {
     if (!connected) return { state: "disconnected", reason: null };
     if (!hub.running()) return { state: "reconnecting", attempt: 1 };
     const current = hub.listHubs().find((h) => h.hubId === HUB);
-    if (current?.networkMode === "relay_only" && !current.relayUrl)
+    if (current?.networkMode === "relay_only" && !current.relayUrl) {
       return {
         state: "disconnected",
         reason: mockError("invalid_input", "仅中继模式未配置中继地址"),
       };
+    }
     return {
       state: "connected",
       server: hub.server(),
@@ -72,13 +132,6 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
       via: current?.networkMode === "relay_only" ? "relay" : "lan",
     };
   };
-  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-  for (const { sessionId, event } of seedEvents()) push(sessionId, event);
-  const collab = createMockCollab(
-    { sessions, history, push, patch, stop },
-    resolveMockScenario(options?.scenario),
-  );
 
   async function stream(
     sid: string,
@@ -94,13 +147,13 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
 
   async function wait(sid: string, run: Run, event: Event): Promise<string | null> {
     patch(sid, { status: "waiting_approval" });
-    const result = await new Promise<string | null>((resolve) => {
+    const res = await new Promise<string | null>((resolve) => {
       run.resolve = resolve;
       push(sid, event);
     });
     run.resolve = null;
     if (!run.stopped) patch(sid, { status: "running" });
-    return result;
+    return res;
   }
 
   async function turn(sid: string, text: string) {
@@ -110,27 +163,19 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
     runs.set(sid, run);
     patch(sid, { status: "running", unread: false });
     push(sid, { type: "turn_started", turn_id: turnId, kind: "chat" });
-    await stream(
-      sid,
-      run,
-      "thinking_delta",
-      `用户说「${text.slice(0, 20)}」。先看一下当前目录，再给出结论。`,
-    );
+    await stream(sid, run, "thinking_delta", `用户说「${text.slice(0, 20)}」。先看一下当前目录。`);
+
     let ok = true;
     if (!run.stopped && find(sid)?.permission === "ask") {
-      const id = `ap${started}`;
-      const decision = await wait(sid, run, {
-        type: "approval_requested",
-        request: {
-          id,
-          session_id: sid,
-          tool_name: "shell",
-          summary: "ls -la",
-          detail: "当前为需审批模式",
-          created_at: Date.now(),
-        },
-      });
-      ok = decision === "allow";
+      const req = {
+        id: `ap${started}`,
+        session_id: sid,
+        tool_name: "shell",
+        summary: "ls -la",
+        detail: "当前为需审批模式",
+        created_at: Date.now(),
+      };
+      ok = (await wait(sid, run, { type: "approval_requested", request: req })) === "allow";
     }
     if (!run.stopped && ok) {
       push(sid, {
@@ -148,34 +193,23 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
       });
     }
     if (!run.stopped && text.includes("问我")) {
-      const id = `q${started}`;
-      const reply = await wait(sid, run, {
-        type: "question_requested",
-        request: {
-          id,
-          session_id: sid,
-          items: [
-            {
-              id: "q-0",
-              prompt: "要继续修改文件吗？",
-              options: [
-                { id: "a", label: "继续修改" },
-                { id: "b", label: "先不改" },
-              ],
-              multi_select: false,
-            },
-          ],
-          deferred: false,
-          awaiting_parent: false,
-          created_at: Date.now(),
-        },
-      });
+      const req = {
+        id: `q${started}`,
+        session_id: sid,
+        items: DEMO_QUESTION_ITEMS,
+        deferred: false,
+        awaiting_parent: false,
+        created_at: Date.now(),
+      };
+      const reply = await wait(sid, run, { type: "question_requested", request: req });
       await stream(sid, run, "text_delta", `收到：${reply ?? ""}。\n\n`);
     }
-    const body = ok
-      ? "## 结论\n\n目录结构清晰，入口在 `crates/server`：\n\n```12:15:crates/server/src/lib.rs\npub fn start() {}\n```\n\n- 共 4 个包\n- **没有**循环依赖"
-      : "好的，已跳过该命令，**没有执行任何操作**。";
-    await stream(sid, run, "text_delta", body);
+    await stream(
+      sid,
+      run,
+      "text_delta",
+      ok ? DEMO_REPLY_OK : "好的，已跳过该命令，**没有执行任何操作**。",
+    );
     finish(sid, run, turnId, started);
   }
 
@@ -183,33 +217,25 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
     runs.delete(sid);
     const s = find(sid);
     const used = (s?.context_used ?? 0) + 2600;
+    const model = s
+      ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ")
+      : null;
     push(sid, { type: "context_updated", used, limit: s?.context_limit ?? 0 });
-    push(sid, {
-      type: "turn_finished",
-      turn_id: turnId,
-      ok: !run.stopped,
-      interrupted: run.stopped,
-      error: null,
-      duration_ms: Date.now() - started,
-      wait_ms: 0,
-      model: s ? [s.model, s.effort, s.fast ? "fast" : null].filter(Boolean).join(" · ") : null,
-      provider: s?.provider ?? null,
-      usage: {
-        input_tokens: 3200,
-        output_tokens: 420,
-        total_tokens: 3620,
-        cache_read_tokens: 2400,
-        cache_creation_tokens: 0,
-      },
-    });
+    push(
+      sid,
+      turnDoneEvent(turnId, s, {
+        ok: !run.stopped,
+        interrupted: run.stopped,
+        durationMs: Date.now() - started,
+        model,
+        usage: DEMO_USAGE,
+      }),
+    );
     patch(sid, { status: "idle", context_used: used, unread: !run.stopped && !s?.parent_id });
     const next = run.promoted ?? (run.stopped ? undefined : queues.get(sid)?.shift());
-    if (next) {
-      if (!run.promoted) {
-        push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
-      }
-      startTurn(sid, next.text, next.images);
-    }
+    if (!next) return;
+    if (!run.promoted) push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
+    startTurn(sid, next.text, next.images);
   }
 
   function startTurn(sid: string, text: string, images: ImageAttachment[]) {
@@ -237,75 +263,61 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
       return { type: "message_accepted", queued: false, queue_id: null };
     }
     const item = { id: `q${Date.now()}`, text, images, queued_at: Date.now() };
-    const list = queues.get(sid) ?? [];
-    queues.set(sid, [...list, item]);
-    push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
+    setQueue(sid, [...(queues.get(sid) ?? []), item]);
     return { type: "message_accepted", queued: true, queue_id: item.id };
   }
 
-  function stop(sid: string): boolean {
-    const run = runs.get(sid);
-    if (!run) return false;
-    run.stopped = true;
-    run.resolve?.(null);
-    return true;
-  }
-
   function answer(command: Command): Reply {
+    const extra = ext?.answer?.(command);
+    if (extra) return extra;
     switch (command.type) {
       case "list_providers":
         return { type: "providers", providers: PROVIDERS };
       case "list_sessions":
         return { type: "sessions", sessions: sessions.map((s) => ({ ...s })) };
       case "get_session": {
-        const s = find(command.session_id);
-        if (!s) throw mockError("not_found");
+        const s = need(command.session_id);
         const before = command.before_seq;
         const limit = command.limit ?? 300;
         const matched = history.filter(
           (e) => e.session_id === s.id && (before === null || e.seq < before),
         );
         const hasMore = matched.length > limit;
-        const events = hasMore ? matched.slice(-limit) : matched;
         return {
           type: "session_detail",
           session: { ...s },
-          events,
+          events: hasMore ? matched.slice(-limit) : matched,
           has_more: hasMore,
           queue: [...(queues.get(s.id) ?? [])],
           pending_approvals: [],
           pending_questions: [],
-          collab: before === null && !s.parent_id ? collab.listChildren(s.id) : [],
+          collab: before === null && !s.parent_id ? (ext?.listCollab?.(s.id) ?? []) : [],
         };
       }
       case "create_session": {
-        const info = PROVIDERS.find((p) => p.kind === command.provider);
-        const model = command.model ?? info?.default_model ?? "default";
+        const now = Date.now();
         const s = makeSession({
-          id: `s${Date.now()}`,
+          id: `s${now}`,
           title: "",
           provider: command.provider,
-          model,
+          model: command.model ?? defaultModel(command.provider),
           effort: command.effort,
           fast: command.fast,
           thinking: command.thinking,
           context_tier: command.context_tier ?? null,
           cwd: command.cwd,
           permission: command.permission ?? "auto",
-          updated_at: Date.now(),
-          created_at: Date.now(),
+          created_at: now,
+          updated_at: now,
         });
         sessions.unshift(s);
         push(s.id, { type: "session_updated", session: { ...s } });
         return { type: "session", ...s };
       }
       case "switch_session_agent": {
-        const s = find(command.session_id);
-        if (!s) throw mockError("not_found");
-        const info = PROVIDERS.find((p) => p.kind === command.provider);
+        const s = need(command.session_id);
         const saved = s.agent_models?.[command.provider];
-        const model = command.model ?? saved?.model ?? info?.default_model ?? "default";
-        const fromProvider = s.provider;
+        const model = command.model ?? saved?.model ?? defaultModel(command.provider);
         patch(s.id, {
           provider: command.provider,
           model,
@@ -315,7 +327,7 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
           context_tier: command.context_tier ?? null,
           agent_models: {
             ...(s.agent_models ?? {}),
-            [fromProvider]: {
+            [s.provider]: {
               model: s.model,
               effort: s.effort,
               fast: s.fast,
@@ -339,13 +351,11 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
       case "send_message":
         return send(command.session_id, command.text, command.images, command.steer);
       case "promote_queued_message": {
-        const list = queues.get(command.session_id) ?? [];
+        const list = [...(queues.get(command.session_id) ?? [])];
         const idx = list.findIndex((q) => q.id === command.queue_id);
-        if (idx < 0) throw mockError("not_found");
-        const [item] = list.splice(idx, 1);
+        const [item] = idx >= 0 ? list.splice(idx, 1) : [];
         if (!item) throw mockError("not_found");
-        queues.set(command.session_id, list);
-        push(command.session_id, { type: "queue_updated", queue: [...list] });
+        setQueue(command.session_id, list);
         const run = runs.get(command.session_id);
         if (run) {
           run.promoted = item;
@@ -358,8 +368,7 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
         const prev = queues.get(command.session_id) ?? [];
         const list = prev.filter((q) => q.id !== command.queue_id);
         if (list.length === prev.length) throw mockError("not_found");
-        queues.set(command.session_id, list);
-        push(command.session_id, { type: "queue_updated", queue: [...list] });
+        setQueue(command.session_id, list);
         return { type: "ok" };
       }
       case "respond_approval":
@@ -385,20 +394,18 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
       }
       case "set_session_model": {
         const cur = find(command.session_id);
-        const fast = command.fast ?? cur?.fast ?? false;
-        const thinking = command.thinking ?? (cur?.model === command.model ? cur.thinking : false);
-        const context_tier =
-          command.context_tier !== undefined
-            ? command.context_tier || null
-            : cur?.model === command.model
-              ? cur.context_tier
-              : null;
+        const same = cur?.model === command.model;
         patch(command.session_id, {
           model: command.model,
           effort: command.effort,
-          fast,
-          thinking,
-          context_tier,
+          fast: command.fast ?? cur?.fast ?? false,
+          thinking: command.thinking ?? (same ? cur.thinking : false),
+          context_tier:
+            command.context_tier !== undefined
+              ? command.context_tier || null
+              : same
+                ? cur.context_tier
+                : null,
         });
         return { type: "ok" };
       }
@@ -412,37 +419,56 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
         const s = find(command.session_id);
         if (s && !s.archived && !s.parent_id) {
           s.pinned_at = command.pinned ? (s.pinned_at ?? Date.now()) : null;
-          push(command.session_id, { type: "session_updated", session: { ...s } });
+          push(s.id, { type: "session_updated", session: { ...s } });
         }
         return { type: "ok" };
       }
       case "mark_session_read": {
-        const s = find(command.session_id);
-        if (!s) throw mockError("not_found");
+        const s = need(command.session_id);
         if (s.unread) {
           s.unread = false;
-          push(command.session_id, { type: "session_updated", session: { ...s } });
+          push(s.id, { type: "session_updated", session: { ...s } });
+        }
+        return { type: "session", ...s };
+      }
+      case "interrupt_session":
+      case "interrupt_session_all": {
+        const s = need(command.session_id);
+        if (s.archived) throw mockError("session_archived");
+        if (!stop(s.id)) throw mockError("session_idle");
+        return { type: "ok" };
+      }
+      case "archive_session": {
+        const s = need(command.session_id);
+        if (s.parent_id !== null) throw mockError("invalid_input", "子会话随主会话一起归档或恢复");
+        if (command.archived !== s.archived) {
+          if (command.archived) stop(s.id);
+          patch(s.id, {
+            archived: command.archived,
+            status: "idle",
+            unread: false,
+            ...(command.archived ? { pinned_at: null } : {}),
+          });
         }
         return { type: "session", ...s };
       }
       case "compact_session": {
         const sid = command.session_id;
         const turnId = `k${Date.now()}`;
-        const used = Math.round((find(sid)?.context_used ?? 0) * 0.2);
+        const cur = find(sid);
+        const used = Math.round((cur?.context_used ?? 0) * 0.2);
         push(sid, { type: "turn_started", turn_id: turnId, kind: "compact" });
-        push(sid, { type: "context_updated", used, limit: find(sid)?.context_limit ?? 0 });
-        push(sid, {
-          type: "turn_finished",
-          turn_id: turnId,
-          ok: true,
-          interrupted: false,
-          error: null,
-          duration_ms: 900,
-          wait_ms: 0,
-          model: null,
-          provider: find(sid)?.provider ?? null,
-          usage: null,
-        });
+        push(sid, { type: "context_updated", used, limit: cur?.context_limit ?? 0 });
+        push(
+          sid,
+          turnDoneEvent(turnId, cur, {
+            ok: true,
+            interrupted: false,
+            durationMs: 900,
+            model: null,
+            usage: null,
+          }),
+        );
         patch(sid, { context_used: used });
         return { type: "ok" };
       }
@@ -463,67 +489,30 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
               started_at: s.updated_at - 60_000,
             })),
         };
-      case "wake_session": {
-        const s = find(command.session_id);
-        if (!s) return { type: "ok" };
-        patch(s.id, { process_alive: true });
-        return { type: "session", ...s };
-      }
+      case "wake_session":
       case "sleep_session": {
         const s = find(command.session_id);
         if (!s) return { type: "ok" };
-        patch(s.id, { process_alive: false });
+        patch(s.id, { process_alive: command.type === "wake_session" });
         return { type: "session", ...s };
       }
       case "list_dirs": {
         const current = command.path || HOME;
-        const parent = current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null;
         return {
           type: "dirs",
           current,
-          parent,
+          parent: current === HOME ? null : current.slice(0, current.lastIndexOf("/")) || null,
           entries: DIRS[current] ?? [],
           selection_error: current === HOME ? "主目录包含 Hub 数据目录" : undefined,
         };
       }
-      case "list_external_mcps":
-        return { type: "external_mcps", servers: externalMcps };
-      case "save_external_mcp": {
-        const clean = command.server.name.trim();
-        const lower = clean.toLowerCase();
-        if (
-          !clean ||
-          lower === "mesh_team" ||
-          lower.startsWith("mesh_team_") ||
-          lower.startsWith("mesh_team-")
-        ) {
-          throw mockError("invalid_input", "mesh_team 为内置总控保留名称");
-        }
-        externalMcps = [
-          ...externalMcps.filter((m) => m.name !== clean),
-          { ...command.server, name: clean },
-        ].sort((a, b) => a.name.localeCompare(b.name));
-        push(null, { type: "hub_invalidated", scope: "mcps" });
-        return { type: "external_mcps", servers: externalMcps };
-      }
-      case "delete_external_mcp": {
-        const existed = externalMcps.some((m) => m.name === command.name);
-        if (!existed) throw mockError("not_found");
-        externalMcps = externalMcps.filter((m) => m.name !== command.name);
-        push(null, { type: "hub_invalidated", scope: "mcps" });
-        return { type: "external_mcps", servers: externalMcps };
-      }
       default:
-        return collab.answer(command) ?? workspaceAnswer(command) ?? { type: "ok" };
+        return workspaceAnswer(command) ?? { type: "ok" };
     }
   }
 
-  let mockUpdateConfig = {
-    mode: "auto" as "auto" | "direct" | "custom",
-    customUrl: "",
-    autoCheck: true,
-    builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
-  };
+  const noop = async () => undefined;
+  const okTrue = async () => true;
 
   return {
     capabilities: {
@@ -538,54 +527,44 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
     },
     listHubs: async () => hub.listHubs(),
     pairHub: async (code) => hub.pairHub(code),
-    async removeHub(hubId) {
-      connected = false;
-      hub.removeHub(hubId);
-    },
-    updateHubNetwork: async (hubId, patch) => hub.updateHubNetwork(hubId, patch),
-    async connect() {
-      connected = true;
-      emit({ kind: "state_changed", hubId: HUB, connection: state() });
-    },
-    async disconnect() {
-      connected = false;
-      emit({ kind: "state_changed", hubId: HUB, connection: state() });
-    },
+    removeHub: async (hubId) => ((connected = false), hub.removeHub(hubId)),
+    updateHubNetwork: async (hubId, patchNet) => hub.updateHubNetwork(hubId, patchNet),
+    connect: async () => (
+      (connected = true),
+      emit({ kind: "state_changed", hubId: HUB, connection: state() })
+    ),
+    disconnect: async () => (
+      (connected = false),
+      emit({ kind: "state_changed", hubId: HUB, connection: state() })
+    ),
     getHubState: async () => state(),
-    async invoke(_hubId, command) {
+    invoke: async (_hubId, command) => {
       if (state().state !== "connected") throw mockError("disconnected");
       return hub.answer(command) ?? answer(command);
     },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    subscribe: (listener) => (listeners.add(listener), () => listeners.delete(listener)),
     onBackRequest: () => () => undefined,
-    onHostResume(handler) {
-      const onVisible = () => {
-        if (document.visibilityState !== "hidden") handler();
-      };
+    onHostResume: (handler) => {
+      const onVisible = () => document.visibilityState !== "hidden" && handler();
       document.addEventListener("visibilitychange", onVisible);
       return () => document.removeEventListener("visibilitychange", onVisible);
     },
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
-    notify: async () => undefined,
+    notify: noop,
     takePendingNotification: async () => null,
-    syncNotifyPrefs: async () => undefined,
-    isIgnoringBatteryOptimizations: async () => true,
-    requestIgnoreBatteryOptimizations: async () => undefined,
-    requestCamera: async () => true,
-    openExternal: async (url) => {
-      window.open(url, "_blank", "noopener,noreferrer");
-    },
+    syncNotifyPrefs: noop,
+    isIgnoringBatteryOptimizations: okTrue,
+    requestIgnoreBatteryOptimizations: noop,
+    requestCamera: okTrue,
+    openExternal: async (url) => void window.open(url, "_blank", "noopener,noreferrer"),
     getUpdateState: async () => ({ status: "idle", current: "0.1.0" }),
     checkUpdate: async () => ({ status: "up_to_date", current: "0.1.0" }),
-    installUpdate: async () => undefined,
-    getUpdateConfig: async () => mockUpdateConfig,
-    setUpdateConfig: async (input) => {
-      mockUpdateConfig = { ...mockUpdateConfig, ...input };
-      return mockUpdateConfig;
-    },
+    installUpdate: noop,
+    getUpdateConfig: async () => updateConfig,
+    setUpdateConfig: async (input) => (
+      (updateConfig = { ...updateConfig, ...input }),
+      updateConfig
+    ),
   };
 }

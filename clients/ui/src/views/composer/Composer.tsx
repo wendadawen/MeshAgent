@@ -67,7 +67,6 @@ export function Composer(
   const focusTick = useMesh((s) => s.focusTick);
   const composerInsert = useMesh((s) => s.composerInsert);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const hasLink = useMesh((s) => s.currentLink !== null);
   const queue = useQueue(sid);
   const models = useModels(session.provider);
   const sendKey = usePrefs((s) => s.sendKey);
@@ -81,7 +80,6 @@ export function Composer(
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const lastSubmittedDraftRef = useRef<Draft | null>(null);
-  const composingRef = useRef(false);
   const composingEnterAtRef = useRef<number | null>(null);
   const postCompEndAtRef = useRef<number | null>(null);
   const postCompRafRef = useRef<number | null>(null);
@@ -119,7 +117,6 @@ export function Composer(
 
   useEffect(() => {
     setModelOpen(false);
-    composingRef.current = false;
     composingEnterAtRef.current = null;
     lastSubmittedDraftRef.current = null;
     clearPostCompGuard();
@@ -142,6 +139,9 @@ export function Composer(
   }, [sid, focusTick, hasKeyboard, archived, focusInput]);
 
   const update = (patch: Partial<typeof draft>) => setDraft(sid, { ...draftOf(sid), ...patch });
+  const syncDraftFromDom = (value: string) => {
+    if (value !== draftOf(sid).text) update({ text: value });
+  };
 
   const canSend =
     !archived && connected && ready && hasInput && (imagesOk || draft.images.length === 0);
@@ -186,12 +186,7 @@ export function Composer(
     clearPostCompGuard();
     if (isPostCompositionEnter(e, postCompAt)) return;
     // macOS WKWebView 取消中文组词时可能漏发 compositionend，收到非组词键事件立即自愈。
-    if (composingRef.current) {
-      composingRef.current = false;
-      if (e.currentTarget.value !== draftOf(sid).text) {
-        update({ text: e.currentTarget.value });
-      }
-    }
+    syncDraftFromDom(e.currentTarget.value);
     if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
     const wantsSend =
@@ -359,12 +354,10 @@ export function Composer(
             }
             onChange={(e) => update({ text: e.target.value })}
             onCompositionStart={() => {
-              composingRef.current = true;
               composingEnterAtRef.current = null;
               clearPostCompGuard();
             }}
             onCompositionEnd={(e) => {
-              composingRef.current = false;
               const enterAt = composingEnterAtRef.current;
               composingEnterAtRef.current = null;
               const enterHandledBeforeEnd =
@@ -377,21 +370,14 @@ export function Composer(
                   postCompRafRef.current = null;
                 });
               }
-              if (e.currentTarget.value !== draftOf(sid).text) {
-                update({ text: e.currentTarget.value });
-              }
+              syncDraftFromDom(e.currentTarget.value);
             }}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             onFocus={() => setFocused(true)}
             onBlur={(e) => {
               setFocused(false);
-              if (composingRef.current) {
-                composingRef.current = false;
-                if (e.currentTarget.value !== draftOf(sid).text) {
-                  update({ text: e.currentTarget.value });
-                }
-              }
+              syncDraftFromDom(e.currentTarget.value);
             }}
           />
         </div>
@@ -452,7 +438,7 @@ export function Composer(
             </div>
             <button
               type="button"
-              disabled={archived || (!hasLink && session.permission === "ask")}
+              disabled={archived}
               className={
                 session.permission === "ask"
                   ? `${styles.chip} ${styles.perm} ${styles.chipAsk}`
@@ -460,18 +446,10 @@ export function Composer(
               }
               aria-label={
                 session.permission === "ask"
-                  ? hasLink
-                    ? "当前权限：需审批，点击切换全自动"
-                    : "当前权限：需审批（等待确认当前 Link 身份）"
+                  ? "当前权限：需审批，点击切换全自动"
                   : "当前权限：全自动，点击切换需审批"
               }
-              title={
-                session.permission === "ask"
-                  ? hasLink
-                    ? "需审批"
-                    : "需审批（等待确认当前 Link 身份）"
-                  : "全自动"
-              }
+              title={session.permission === "ask" ? "需审批" : "全自动"}
               onClick={() => {
                 const next = session.permission === "ask" ? "auto" : "ask";
                 if (props.start) props.start.onPermission(next);

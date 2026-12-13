@@ -376,3 +376,63 @@
 .barErr {
   fill: var(--color-err);
 }
+
+.atts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.attsComposer {
+  justify-content: flex-start;
+  max-height: 156px;
+  padding: 10px 12px 0;
+  overflow-y: auto;
+}
+
+.att {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: 220px;
+  height: 44px;
+  padding: 0 10px 0 4px;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
+  font-size: var(--fs-xs);
+  color: var(--color-text-2);
+}
+
+.attZoom {
+  cursor: zoom-in;
+}
+
+.attThumb {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+  background: var(--color-active);
+  object-fit: cover;
+}
+
+.attName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attRemove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--color-text);
+  color: var(--color-bg);
+}

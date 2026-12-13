@@ -165,18 +165,12 @@ export function normalizeMathDelimiters(markdown: string): string {
 
   for (const line of lines) {
     if (!fenceCloseRe) {
-      const open = line.match(/^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})/);
-      if (open && open[1]) {
-        const marker = open[1];
-        const rest = line.slice(open[0].length);
-        // Backtick 围栏 info string 不能包含反引号（避免把行首 ```` ```code``` ```` 误判为围栏）。
-        if (marker[0] === "~" || !rest.includes("`")) {
-          flushPlain();
-          const ch = marker[0] ?? "`";
-          fenceCloseRe = new RegExp(`^[ \\t]*(?:>[ \\t]?)*[ \\t]*${ch}{${marker.length},}[ \\t]*$`);
-          out.push(line);
-          continue;
-        }
+      const closeRe = matchFenceOpen(line);
+      if (closeRe) {
+        flushPlain();
+        fenceCloseRe = closeRe;
+        out.push(line);
+        continue;
       }
       plainBuf.push(line);
     } else {
@@ -188,6 +182,18 @@ export function normalizeMathDelimiters(markdown: string): string {
   }
   flushPlain();
   return out.join("\n");
+}
+
+/** 识别 CommonMark 围栏代码块起始行（兼容引用块前缀），命中返回对应闭合正则。 */
+export function matchFenceOpen(line: string): RegExp | null {
+  const open = line.match(/^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})/);
+  if (!open?.[1]) return null;
+  const marker = open[1];
+  const rest = line.slice(open[0].length);
+  // Backtick 围栏 info string 不能包含反引号（避免把行首 ```` ```code``` ```` 误判为围栏）。
+  if (marker[0] !== "~" && rest.includes("`")) return null;
+  const ch = marker[0] ?? "`";
+  return new RegExp(`^[ \\t]*(?:>[ \\t]?)*[ \\t]*${ch}{${marker.length},}[ \\t]*$`);
 }
 
 function isExplicitDoubleDollar(node: MdastNode, expr: string): boolean {

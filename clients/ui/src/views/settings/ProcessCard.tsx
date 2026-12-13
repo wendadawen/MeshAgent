@@ -53,12 +53,10 @@ export function ProcessCard(props: { online: boolean }) {
       <Group
         title={`后台进程（${processes.length}）`}
         extra={
-          <div className={styles.inline}>
-            <Button size="xs" disabled={!props.online} onClick={() => void refreshProcesses()}>
-              <Icon name="refresh" size={12} />
-              刷新
-            </Button>
-          </div>
+          <Button size="xs" disabled={!props.online} onClick={() => void refreshProcesses()}>
+            <Icon name="refresh" size={12} />
+            刷新
+          </Button>
         }
       />
       <Card>

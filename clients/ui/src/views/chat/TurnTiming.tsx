@@ -1,7 +1,14 @@
 // 单轮性能触发器与极简详情面板：展示模型、完成时间、TTFT、TPS、令牌与原生逐次推理表。
 
 import { Icon } from "../../components/Icon";
-import { clock, compactDuration, formatTokRate, fullTime, tokens } from "../../state/format";
+import {
+  clock,
+  compactDuration,
+  formatCacheSummary,
+  formatTokRate,
+  fullTime,
+  tokens,
+} from "../../state/format";
 import { calcFinishedTokRate } from "../../state/timelineHelpers";
 import {
   MAX_TURN_INFERENCES,
@@ -9,26 +16,9 @@ import {
   calcTurnTiming,
   formatStreamMs,
   formatTtft,
-  type InferenceStepMetrics,
 } from "../../state/timing";
 import type { TurnEntry } from "../../state/types";
 import styles from "./TurnTiming.module.css";
-
-function cacheSummary(read: number, write: number): string | null {
-  if (read > 0 && write > 0) return `读 ${tokens(read)} · 写 ${tokens(write)}`;
-  if (read > 0) return tokens(read);
-  if (write > 0) return `写 ${tokens(write)}`;
-  return null;
-}
-
-function stepCacheMeta(step: InferenceStepMetrics): string | null {
-  const read = step.cacheReadTokens;
-  const write = step.cacheCreationTokens;
-  if (read > 0 && write > 0) return `缓 ${tokens(read)} · 写 ${tokens(write)}`;
-  if (read > 0) return `缓 ${tokens(read)}`;
-  if (write > 0) return `写 ${tokens(write)}`;
-  return null;
-}
 
 export function TurnTimingTrigger(props: {
   summary: string;
@@ -70,7 +60,7 @@ export function TurnTiming(props: { turn: TurnEntry; modelLabel?: string | null 
   const inferences = calcTurnInferences(turn);
   const usage = turn.usage;
   const cacheText = usage
-    ? cacheSummary(usage.cache_read_tokens, usage.cache_creation_tokens)
+    ? formatCacheSummary(usage.cache_read_tokens, usage.cache_creation_tokens, "short")
     : null;
   const modelDisplay = props.modelLabel || turn.model;
 
@@ -153,7 +143,11 @@ export function TurnTiming(props: { turn: TurnEntry; modelLabel?: string | null 
               </thead>
               <tbody>
                 {inferences.steps.map((step) => {
-                  const cacheMeta = stepCacheMeta(step);
+                  const cacheMeta = formatCacheSummary(
+                    step.cacheReadTokens,
+                    step.cacheCreationTokens,
+                    "step",
+                  );
                   return (
                     <tr key={step.index}>
                       <td className={styles.stepIdx}>{step.index}</td>

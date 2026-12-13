@@ -106,23 +106,27 @@ describe("timeline contextHistory & cross-page stitching", () => {
     const hits = container.querySelectorAll("rect");
     expect(hits.length).toBe(3);
     fireEvent.click(hits[1]!);
-    expect(screen.getByText("260k (26%)")).toBeTruthy();
+    expect(screen.getByText("260k · 26%")).toBeTruthy();
   });
 
-  it("按实际间隔绘图，线程边界断开曲线且没有虚构的零水位", () => {
+  it("按采样顺序均匀绘图，不因跨天休眠挤扁近期波动，且线程边界断开曲线无虚构零水位", () => {
     const points = [
       { seq: 1, ts: 1000, used: 12_000, limit: 200_000 },
       { seq: 2, ts: 2000, used: 22_000, limit: 200_000 },
       { seq: 3, ts: 3000, used: 0, limit: 0, measured: false, reset: "switch" as const },
-      { seq: 4, ts: 90_000, used: 20_000, limit: 950_000 },
-      { seq: 5, ts: 91_000, used: 35_000, limit: 950_000 },
+      { seq: 4, ts: 90_000_000, used: 20_000, limit: 950_000 },
+      { seq: 5, ts: 90_001_000, used: 35_000, limit: 950_000 },
     ];
     const { container } = render(<ContextChart points={points} peak={35_000} compactions={0} />);
     expect(container.querySelectorAll("path")).toHaveLength(4);
     const hits = container.querySelectorAll("rect");
-    expect(Number(hits[2]?.getAttribute("x"))).toBeLessThan(20);
-    expect(Number(hits[3]?.getAttribute("x"))).toBeGreaterThan(130);
-    expect(hits[2]).toBeDefined();
+    // 5 个点在 280px 画布中均匀分布，不因 25 小时时间跨度把前 3 点挤在最左侧。
+    const x2 = Number(hits[2]?.getAttribute("x"));
+    const x3 = Number(hits[3]?.getAttribute("x"));
+    expect(x2).toBeGreaterThan(80);
+    expect(x2).toBeLessThan(150);
+    expect(x3 - x2).toBeGreaterThan(40);
+    expect(x3 - x2).toBeLessThan(90);
     fireEvent.click(hits[2]!);
     expect(screen.getByText("线程切换")).toBeTruthy();
     expect(screen.getByText("—")).toBeTruthy();
@@ -377,7 +381,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
     expect(screen.getByText("执行中…")).toBeTruthy();
   });
 
-  it("跨页缝合连续流式输出时补齐接缝耗时并恢复 TTFT 与 TPOT", () => {
+  it("跨页缝合连续流式输出时补齐接缝耗时并恢复 TTFT", () => {
     const olderPage: EventEnvelope[] = [
       env(1, { type: "turn_started", turn_id: "t9", kind: "chat" }, 10_000),
       env(2, { type: "text_delta", text: "前半页第一段流式输出内容" }, 10_600),
@@ -406,7 +410,6 @@ describe("timeline contextHistory & cross-page stitching", () => {
     expect(partialTurn?.kind).toBe("turn");
     if (partialTurn?.kind === "turn") {
       expect(calcTurnTiming(partialTurn).ttft.value).toBeNull();
-      expect(calcTurnTiming(partialTurn).tpot.value).toBeNull();
     }
 
     const stitched = prependOlderEvents(olderPage, false, current);
@@ -415,8 +418,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
     if (mergedTurn?.kind === "turn") {
       const timing = calcTurnTiming(mergedTurn);
       expect(mergedTurn.genMs).toBe(500);
-      expect(timing.ttft).toMatchObject({ value: 600, estimated: false });
-      expect(timing.tpot.estimated).toBe(true);
+      expect(timing.ttft).toEqual({ value: 600, estimated: false });
     }
   });
 

@@ -38,42 +38,6 @@
   margin-bottom: 28px;
 }
 
-.atts {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.att {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 220px;
-  height: 44px;
-  padding: 0 10px 0 4px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
-  cursor: zoom-in;
-}
-
-.attThumb {
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 7px;
-  background: var(--color-active);
-  object-fit: cover;
-}
-
-.attName {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .bubble {
   max-width: 80%;
   padding: 9px 15px;

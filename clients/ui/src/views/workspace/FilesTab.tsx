@@ -12,7 +12,7 @@ import { clearFileOpenRequest } from "../../state/ui";
 import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../../state/workspace";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FilePreviewPane } from "./filePreview";
-import { formatBytes } from "./filePreviewHelpers";
+import { FilterInput, formatBytes } from "./FilterInput";
 import styles from "./FilesTab.module.css";
 
 interface PreviewEntry {
@@ -193,9 +193,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
         <div key={entry.path}>
           <button
             type="button"
-            className={
-              preview?.file.path === entry.path ? `${styles.row} ${styles.rowActive}` : styles.row
-            }
+            className={styles.row}
             data-depth={d}
             onClick={() => (entry.is_dir ? toggleDir(entry) : void openFile(entry.path))}
           >
@@ -251,24 +249,13 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
   return (
     <div className={styles.root}>
       <div className={styles.toolbar}>
-        <div className={styles.search}>
-          <Icon name="search" size={14} />
-          <input
-            value={query}
-            placeholder="搜索文件或内容…"
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          {query ? (
-            <button
-              type="button"
-              className={styles.clearBtn}
-              aria-label="清空搜索"
-              onClick={() => setQuery("")}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          ) : null}
-        </div>
+        <FilterInput
+          grow
+          value={query}
+          placeholder="搜索文件或内容…"
+          clearLabel="清空搜索"
+          onChange={setQuery}
+        />
         <EditorOpenMenu sessionId={session.id} />
         <IconButton
           title="刷新目录"

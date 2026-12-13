@@ -3,16 +3,14 @@
 import { memo, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { errorLine } from "../../state/errors";
-import { dayLabel, modelLabel, sessionDir, tailPath, VENDOR_NAME } from "../../state/format";
-import { useModels, useTimeline } from "../../state/selectors";
-import { useMesh } from "../../state/store";
+import { dayLabel, modelLabel, tailPath, VENDOR_NAME } from "../../state/format";
+import { useModels } from "../../state/selectors";
 import type { Entry, ModelInfo, ProviderKind, Session, SwitchNoteMeta } from "../../state/types";
 import { fillComposer } from "../../state/ui";
 import { useNow } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnView } from "./TurnView";
-import type { ScrollNotificationTarget } from "./useChatScroll";
-import { useChatWindow } from "./useChatWindow";
+import type { ChatWindowRange } from "./useChatScroll";
 import styles from "./Flow.module.css";
 
 const DIVIDER_GAP = 30 * 60_000;
@@ -25,36 +23,27 @@ const SUGGESTIONS = [
 
 export const Flow = memo(function Flow(props: {
   session: Session;
-  scrollRef?: RefObject<HTMLDivElement | null>;
-  flowRef?: RefObject<HTMLDivElement | null>;
+  entries: Entry[];
+  loaded: boolean;
+  loadingMore: boolean;
+  range: ChatWindowRange;
+  topSpacerRef: RefObject<HTMLDivElement | null>;
+  bottomSpacerRef: RefObject<HTMLDivElement | null>;
   matchedKeys?: ReadonlySet<string>;
   activeMatchKey?: string | null;
-  notificationTarget?: ScrollNotificationTarget | null;
-  onUnstick?: () => void;
 }) {
-  const { session } = props;
-  const timeline = useTimeline(session.id);
+  const { session, entries, range } = props;
   const models = useModels(session.provider);
   const now = useNow(60_000);
-  const entries = timeline.entries;
   const isChild = Boolean(session.parent_id);
-  const { range, topSpacerRef, bottomSpacerRef } = useChatWindow({
-    sessionId: session.id,
-    entries,
-    scrollRef: props.scrollRef,
-    flowRef: props.flowRef,
-    activeMatchKey: props.activeMatchKey,
-    notificationTarget: props.notificationTarget,
-    onUnstick: props.onUnstick,
-  });
   if (entries.length === 0) {
-    return timeline.loaded ? <EmptyChat session={session} models={models} /> : null;
+    return props.loaded ? <EmptyChat session={session} models={models} /> : null;
   }
   const last = entries.length - 1;
   const visibleEntries = entries.slice(range.start, range.end + 1);
   return (
     <>
-      {timeline.loadingMore ? (
+      {props.loadingMore ? (
         <div className={styles.moreWrap}>
           <span className={styles.moreHint}>
             <Icon name="spin" size={12} spin />
@@ -62,7 +51,7 @@ export const Flow = memo(function Flow(props: {
           </span>
         </div>
       ) : null}
-      {range.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
+      {range.topPx > 0 ? <div ref={props.topSpacerRef} className={styles.virtualSpacer} /> : null}
       {visibleEntries.map((entry, offset) => {
         const i = range.start + offset;
         const prev = entries[i - 1];
@@ -87,7 +76,9 @@ export const Flow = memo(function Flow(props: {
           </div>
         );
       })}
-      {range.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
+      {range.bottomPx > 0 ? (
+        <div ref={props.bottomSpacerRef} className={styles.virtualSpacer} />
+      ) : null}
     </>
   );
 });
@@ -136,18 +127,25 @@ function NoteRow(props: { text: string; switched?: SwitchNoteMeta }) {
 
 function EmptyChat(props: { session: Session; models: ModelInfo[] }) {
   const { session } = props;
-  const dataDir = useMesh((s) =>
-    s.connection.state === "connected" ? s.connection.server.data_dir : null,
-  );
-  const dir = sessionDir(session, dataDir);
   return (
     <div className={styles.empty}>
       <VendorMark kind={session.provider} size="hero" />
       <h2>{VENDOR_NAME[session.provider]}</h2>
       <div className={styles.emptyMeta}>
-        <span title={dir}>{tailPath(dir)}</span>
+        {session.cwd ? (
+          <span title={session.cwd}>{tailPath(session.cwd)}</span>
+        ) : (
+          <span>无项目</span>
+        )}
         <span>
-          {modelLabel(props.models, session.model, session.effort, session.fast, session.thinking)}
+          {modelLabel(
+            props.models,
+            session.model,
+            session.effort,
+            session.fast,
+            session.thinking,
+            session.context_tier,
+          )}
         </span>
         <span>{session.permission === "ask" ? "需审批" : "全自动"}</span>
       </div>

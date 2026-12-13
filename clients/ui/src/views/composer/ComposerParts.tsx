@@ -2,7 +2,7 @@
 
 import { memo } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { IconButton, ImageAttachments } from "../../components/controls";
 import type { ImageAttachment, QueuedMessage } from "../../state/types";
 import styles from "./Composer.module.css";
 
@@ -38,31 +38,7 @@ export const Attachments = memo(function Attachments(props: {
   images: ImageAttachment[];
   onRemove: (index: number) => void;
 }) {
-  if (props.images.length === 0) return null;
-  return (
-    <div className={styles.atts}>
-      {props.images.map((img, i) => (
-        <div key={`${img.name}${i}`} className={styles.att}>
-          <img
-            className={styles.attThumb}
-            src={`data:${img.mime_type};base64,${img.data_base64}`}
-            loading="lazy"
-            decoding="async"
-            alt=""
-          />
-          <span className={styles.attName}>{img.name}</span>
-          <button
-            type="button"
-            className={styles.attRemove}
-            aria-label="移除"
-            onClick={() => props.onRemove(i)}
-          >
-            <Icon name="x" size={10} />
-          </button>
-        </div>
-      ))}
-    </div>
-  );
+  return <ImageAttachments images={props.images} align="composer" onRemove={props.onRemove} />;
 });
 
 const EXT_IMAGE_MIME: Record<string, string> = {

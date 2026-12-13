@@ -75,20 +75,21 @@ export function idleCountdownText(
   lastActiveAt: number,
   now: number,
   idleMinutes: number | null,
-  style: "paren" | "dot" = "paren",
+  _style?: "dot" | "compact",
 ): string {
   if (status === "running" || status === "waiting_approval") {
     return "运行中";
   }
   const idleMs = Math.max(0, now - lastActiveAt);
-  const elapsed = duration(idleMs);
-  const base = style === "dot" ? `闲置 ${elapsed}` : elapsed;
+  const compact = _style === "compact";
+  const elapsed = compact ? compactDuration(idleMs) : duration(idleMs);
+  const base = compact ? elapsed : `闲置 ${elapsed}`;
   if (!idleMinutes || idleMinutes <= 0) return base;
   const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
-  if (style === "dot") {
-    return remainMs === 0 ? `${base} · 即将休眠` : `${base} · 距休眠 ${duration(remainMs)}`;
-  }
-  return remainMs === 0 ? `${base}（即将休眠）` : `${base}（${duration(remainMs)}后休眠）`;
+  if (remainMs === 0) return `${base} · 即将休眠`;
+  return compact
+    ? `${base} · ${compactDuration(remainMs)} 后休眠`
+    : `${base} · 距休眠 ${duration(remainMs)}`;
 }
 
 /** 实时计时「2:37」 */
@@ -178,11 +179,35 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-/** 会话实际工作目录：无项目会话按 Hub 下发的数据目录拼出沙箱路径。 */
-export function sessionDir(session: Session, dataDir?: string | null): string {
-  if (session.cwd) return session.cwd;
-  const base = (dataDir?.trim() || "~/.meshagent").replace(/[/\\]+$/, "");
-  return `${base}/sessions/${session.id}/workspace`;
+/** 校验并解析安全的外部 HTTP(S) URL（阻断控制字符、内嵌凭证与空主机名）。 */
+export function parseSafeHttpUrl(raw: string): URL | null {
+  const clean = raw.trim();
+  if (!clean || /[\u0000-\u001f\u007f]/.test(clean)) return null;
+  try {
+    const u = new URL(clean);
+    const bad = !/^https?:$/.test(u.protocol) || u.username || u.password;
+    return bad || !u.hostname.replace(/\.$/, "").trim() ? null : u;
+  } catch {
+    return null;
+  }
+}
+
+/** 格式化缓存读写摘要（长格式用于会话信息，短格式用于回合详情，step 用于逐次推理单元格）。 */
+export function formatCacheSummary(
+  read: number,
+  write: number,
+  style: "long" | "short" | "step" = "short",
+): string | null {
+  if (read <= 0 && write <= 0) return null;
+  const labels =
+    style === "long"
+      ? (["命中 ", "写入 "] as const)
+      : style === "step"
+        ? (["缓 ", "写 "] as const)
+        : (["读 ", "写 "] as const);
+  if (read > 0 && write > 0) return `${labels[0]}${tokens(read)} · ${labels[1]}${tokens(write)}`;
+  if (read > 0) return style === "short" ? tokens(read) : `${labels[0]}${tokens(read)}`;
+  return `${labels[1]}${tokens(write)}`;
 }
 
 /** 「v2.4.1」：只取版本号部分。 */

@@ -101,14 +101,60 @@ pub fn is_github_host(host: &str) -> bool {
     GITHUB_HOSTS.iter().any(|g| g.eq_ignore_ascii_case(host))
 }
 
-/// 严格锁定发布资产地址必须位于本仓库的 GitHub Releases 下载路径。
+/// 严格锁定发布资产地址必须位于本仓库的 GitHub Releases 下载路径（禁明文凭据与降级协议）。
 pub fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
     let prefix = format!("https://github.com/{repo}/releases/download/");
     url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
         && url
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
         && url.as_str().starts_with(&prefix)
+}
+
+/// 从 GitHub Releases 更新端点提取 `owner/repo` 仓库名。
+pub fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
+    if endpoint.scheme() != "https"
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || !endpoint
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return None;
+    }
+    let mut segs = endpoint.path_segments()?;
+    let owner = segs.next().filter(|s| !s.is_empty())?;
+    let repo = segs.next().filter(|s| !s.is_empty())?;
+    if segs.next() != Some("releases") {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// 校验更新清单返回的下载地址是否严格归属已配置端点的官方 GitHub 发布仓库（含 `latest/download`）。
+pub fn is_allowed_endpoint_download(endpoints: &[Url], download_url: &Url) -> bool {
+    let mut repos: Vec<String> = endpoints
+        .iter()
+        .filter_map(github_repo_from_endpoint)
+        .collect();
+    if repos.is_empty() {
+        repos.push(crate::github_repo().to_owned());
+    }
+    repos.iter().any(|repo| {
+        if is_allowed_release_asset(repo, download_url) {
+            return true;
+        }
+        let latest_prefix = format!("https://github.com/{repo}/releases/latest/download/");
+        download_url.scheme() == "https"
+            && download_url.username().is_empty()
+            && download_url.password().is_none()
+            && download_url
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+            && download_url.as_str().starts_with(&latest_prefix)
+    })
 }
 
 /// 仅对 GitHub 域名拼上加速镜像前缀，其余地址保持不变。
@@ -327,6 +373,41 @@ mod tests {
         let evil = Url::parse("https://github.com/evil/MeshAgent/releases/download/v0.3.14/a.apk")
             .unwrap();
         assert!(!is_allowed_release_asset("wendadawen/MeshAgent", &evil));
+    }
+
+    #[test]
+    fn endpoint_download_url_must_match_configured_release_repo() {
+        let endpoints = vec![
+            Url::parse(
+                "https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json",
+            )
+            .unwrap(),
+        ];
+        let tagged = Url::parse(
+            "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
+        )
+        .unwrap();
+        let latest = Url::parse(
+            "https://github.com/wendadawen/MeshAgent/releases/latest/download/MeshAgent.app.tar.gz",
+        )
+        .unwrap();
+        assert!(is_allowed_endpoint_download(&endpoints, &tagged));
+        assert!(is_allowed_endpoint_download(&endpoints, &latest));
+
+        for rejected in [
+            "http://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
+            "http://127.0.0.1:8080/MeshAgent.app.tar.gz",
+            "https://evil.example/MeshAgent.app.tar.gz",
+            "https://github.com/evil/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
+            "https://github.com/wendadawen/MeshAgent/releases/download/../../evil/MeshAgent/a.tar.gz",
+            "https://user:pass@github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz",
+        ] {
+            let url = Url::parse(rejected).unwrap();
+            assert!(
+                !is_allowed_endpoint_download(&endpoints, &url),
+                "应拒绝非法更新下载地址: {rejected}"
+            );
+        }
     }
 
     #[tokio::test]

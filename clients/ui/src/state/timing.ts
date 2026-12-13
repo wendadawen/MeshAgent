@@ -1,14 +1,14 @@
-// 对话性能 TTFT / TPOT 计算与格式化：复用已有 genMs、genEstTokens 与事件时间戳，不伪造推理边界。
+// 对话性能 TTFT / TPS 计算与格式化：复用已有 genMs、genEstTokens 与事件时间戳，不伪造推理边界。
 
 import type { TurnInference } from "../protocol";
-import { estimateTokens, tokens, toolDuration } from "./format";
+import { estimateTokens, toolDuration } from "./format";
 import type { Part, StreamSample, TurnEntry, TurnTimingData } from "./types";
 
 /** 单轮协议最多保留的逐次推理步数上限（与协议 MAX_TURN_INFERENCES 一致）。 */
 export const MAX_TURN_INFERENCES = 64;
-/** 单次流式推算 TPOT / TPS 所需的最低输出令牌数。 */
+/** 单次流式推算 TPS 所需的最低输出令牌数。 */
 const INFERENCE_MIN_OUTPUT_TOKENS = 2;
-/** 单次流式推算 TPOT / TPS 所需的最低流式耗时（毫秒）。 */
+/** 单次流式推算 TPS 所需的最低流式耗时（毫秒）。 */
 const INFERENCE_MIN_STREAM_MS = 300;
 
 /** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
@@ -18,22 +18,18 @@ export const SPEED_WINDOW_MS = 2500;
 
 export const EMPTY_TIMING: TurnTimingData = {
   firstOutputAt: null,
-  firstOutputKind: null,
   firstEstTokens: 0,
   preBlocked: false,
   streamChunks: 0,
-  totalEstTokens: 0,
 };
 
 export interface MetricValue {
   value: number | null;
   estimated: boolean;
-  note: string;
 }
 
 export interface TurnTimingSummary {
-  ttft: MetricValue & { kind: "think" | "text" | null };
-  tpot: MetricValue;
+  ttft: MetricValue;
 }
 
 export interface InferenceStepMetrics {
@@ -44,7 +40,6 @@ export interface InferenceStepMetrics {
   cacheReadTokens: number;
   cacheCreationTokens: number;
   streamMs: number | null;
-  tpot: MetricValue;
   tps: number | null;
 }
 
@@ -70,7 +65,6 @@ export function mergeRanges(ranges: TimeRange[]): TimeRange[] {
 export function recordStreamTiming(
   turn: TurnEntry,
   ts: number,
-  kind: "think" | "text",
   visibleDelta: string,
   hasNonWhitespace: boolean,
 ): Pick<TurnEntry, "genMs" | "genEstTokens" | "lastStreamAt" | "streamSamples" | "timing"> {
@@ -97,11 +91,9 @@ export function recordStreamTiming(
     streamSamples: samples,
     timing: {
       firstOutputAt: isFirst ? ts : prev.firstOutputAt,
-      firstOutputKind: isFirst ? kind : prev.firstOutputKind,
       firstEstTokens: isFirst ? est : prev.firstEstTokens,
       preBlocked: prev.preBlocked,
       streamChunks: prev.streamChunks + 1,
-      totalEstTokens: prev.totalEstTokens + est,
     },
   };
 }
@@ -131,7 +123,6 @@ export function mergeTurnTiming(
       older.genEstTokens + newer.genEstTokens + (bridgeMs > 0 ? newerT.firstEstTokens : 0),
     timing: {
       firstOutputAt: olderHasOutput ? olderT.firstOutputAt : newerT.firstOutputAt,
-      firstOutputKind: olderHasOutput ? olderT.firstOutputKind : newerT.firstOutputKind,
       firstEstTokens: olderHasOutput ? olderT.firstEstTokens : newerT.firstEstTokens,
       preBlocked: olderHasOutput
         ? olderT.preBlocked
@@ -145,7 +136,6 @@ export function mergeTurnTiming(
               p.kind === "steer",
           ),
       streamChunks: olderT.streamChunks + newerT.streamChunks,
-      totalEstTokens: olderT.totalEstTokens + newerT.totalEstTokens,
     },
   };
 }
@@ -158,27 +148,19 @@ function hasBlockBefore(parts: Part[], endTs: number): boolean {
   );
 }
 
-function calcTtft(turn: TurnEntry): TurnTimingSummary["ttft"] {
+function calcTtft(turn: TurnEntry): MetricValue {
   const timing = turn.timing;
-  if (turn.hasStart !== true) {
-    return { value: null, estimated: false, kind: null, note: "缺少本轮起点" };
-  }
-  if (!timing || timing.firstOutputAt === null) {
-    return {
-      value: null,
-      estimated: false,
-      kind: null,
-      note: turn.state === "live" ? "等待首输出" : "无有效流式输出",
-    };
+  if (turn.hasStart !== true || !timing || timing.firstOutputAt === null) {
+    return { value: null, estimated: false };
   }
   const rawMs = timing.firstOutputAt - turn.ts;
   if (!Number.isFinite(rawMs) || rawMs < 0) {
-    return { value: null, estimated: false, kind: timing.firstOutputKind, note: "时间戳异常" };
+    return { value: null, estimated: false };
   }
 
   // 首步先触发工具/审批/提问/插话时，后续可见文本已属后继推理轮次，首字延迟不可观测。
   if (timing.preBlocked || hasBlockBefore(turn.parts, timing.firstOutputAt)) {
-    return { value: null, estimated: false, kind: timing.firstOutputKind, note: "首步先调工具" };
+    return { value: null, estimated: false };
   }
 
   const singleFlushed =
@@ -190,67 +172,11 @@ function calcTtft(turn: TurnEntry): TurnTimingSummary["ttft"] {
     rawMs >= 300 &&
     turn.durationMs >= 300 &&
     rawMs >= turn.durationMs * 0.9;
-  if (singleFlushed) {
-    return {
-      value: rawMs,
-      estimated: true,
-      kind: timing.firstOutputKind,
-      note: "单块输出，属估计",
-    };
-  }
-  return {
-    value: rawMs,
-    estimated: false,
-    kind: timing.firstOutputKind,
-    note: timing.firstOutputKind === "think" ? "首思考观测" : "首正文观测",
-  };
-}
-
-function calcTpot(turn: TurnEntry): MetricValue {
-  const timing = turn.timing;
-  if (!timing || timing.firstOutputAt === null) {
-    return { value: null, estimated: false, note: "无有效流式输出" };
-  }
-  if (timing.streamChunks < 2 || turn.genMs < 300) {
-    return { value: null, estimated: false, note: "缺少连续流式区间" };
-  }
-
-  const hasToolsOrSteer = turn.parts.some((p) => p.kind === "tool" || p.kind === "steer");
-  // 完整且无工具/插话，且上报输出量与可见流式规模一致时，按上报输出量推算 TPOT。
-  if (
-    turn.state !== "live" &&
-    turn.hasStart === true &&
-    !hasToolsOrSteer &&
-    turn.usage &&
-    turn.usage.output_tokens >= 2 &&
-    timing.totalEstTokens >= 4 &&
-    turn.genEstTokens > 0
-  ) {
-    const ratio = turn.usage.output_tokens / timing.totalEstTokens;
-    const coverage = turn.genEstTokens / timing.totalEstTokens;
-    if (ratio >= 0.25 && ratio <= 4 && coverage >= 0.5) {
-      const timedTokens = Math.min(
-        turn.usage.output_tokens - 1,
-        turn.usage.output_tokens * coverage,
-      );
-      const msPerToken = timedTokens >= 1 ? turn.genMs / timedTokens : 0;
-      if (Number.isFinite(msPerToken) && msPerToken >= 0.5) {
-        return { value: msPerToken, estimated: false, note: "流式区间与上报输出推算" };
-      }
-    }
-  }
-
-  if (turn.genMs >= 400 && turn.genEstTokens >= 4) {
-    const msPerToken = turn.genMs / turn.genEstTokens;
-    if (Number.isFinite(msPerToken) && msPerToken >= 0.5) {
-      return { value: msPerToken, estimated: true, note: "流式区间估算" };
-    }
-  }
-  return { value: null, estimated: false, note: "流式依据不足" };
+  return { value: rawMs, estimated: singleFlushed };
 }
 
 export function calcTurnTiming(turn: TurnEntry): TurnTimingSummary {
-  return { ttft: calcTtft(turn), tpot: calcTpot(turn) };
+  return { ttft: calcTtft(turn) };
 }
 
 function safeTokenCount(n: number): number {
@@ -267,24 +193,13 @@ function calcInferenceStep(inf: TurnInference, index: number): InferenceStepMetr
     typeof inf.stream_ms === "number" && Number.isFinite(inf.stream_ms) && inf.stream_ms >= 0
       ? inf.stream_ms
       : null;
-
-  let tpot: MetricValue;
-  let tps: number | null = null;
-  if (streamMs === null) {
-    tpot = { value: null, estimated: false, note: "缺少流式耗时" };
-  } else if (outputTokens < INFERENCE_MIN_OUTPUT_TOKENS) {
-    tpot = { value: null, estimated: false, note: "输出不足 2 tok" };
-  } else if (streamMs < INFERENCE_MIN_STREAM_MS) {
-    tpot = { value: null, estimated: false, note: "流式耗时不足 300ms" };
-  } else {
-    const msPerToken = streamMs / (outputTokens - 1);
-    if (Number.isFinite(msPerToken) && msPerToken > 0) {
-      tpot = { value: msPerToken, estimated: true, note: "流式观测估算" };
-      tps = 1000 / msPerToken;
-    } else {
-      tpot = { value: null, estimated: false, note: "流式依据不足" };
-    }
-  }
+  const rawTps =
+    streamMs !== null &&
+    outputTokens >= INFERENCE_MIN_OUTPUT_TOKENS &&
+    streamMs >= INFERENCE_MIN_STREAM_MS
+      ? (1000 * (outputTokens - 1)) / streamMs
+      : null;
+  const tps = rawTps !== null && Number.isFinite(rawTps) && rawTps > 0 ? rawTps : null;
 
   return {
     index,
@@ -294,7 +209,6 @@ function calcInferenceStep(inf: TurnInference, index: number): InferenceStepMetr
     cacheReadTokens,
     cacheCreationTokens,
     streamMs,
-    tpot,
     tps,
   };
 }
@@ -315,7 +229,7 @@ function formatMs(ms: number): string {
 }
 
 /** 复用既有 toolDuration 格式化延迟；小于 1s 保留毫秒。 */
-export function formatTtft(ttft: TurnTimingSummary["ttft"]): string {
+export function formatTtft(ttft: MetricValue): string {
   if (ttft.value === null) return "未知";
   const text = formatMs(ttft.value);
   return ttft.estimated ? `~${text}` : text;
@@ -323,25 +237,4 @@ export function formatTtft(ttft: TurnTimingSummary["ttft"]): string {
 
 export function formatStreamMs(ms: number | null): string {
   return ms === null ? "未知" : formatMs(ms);
-}
-
-/** 单次输入令牌展示（缓存读/写为输入子集，标注「含」且绝不重复相加）。 */
-export function formatInferenceInput(
-  step: Pick<InferenceStepMetrics, "inputTokens" | "cacheReadTokens" | "cacheCreationTokens">,
-): string {
-  const base = tokens(step.inputTokens);
-  const read = step.cacheReadTokens;
-  const write = step.cacheCreationTokens;
-  if (read > 0 && write > 0) return `${base}（含缓存读 ${tokens(read)} · 写 ${tokens(write)}）`;
-  if (read > 0) return `${base}（含缓存 ${tokens(read)}）`;
-  if (write > 0) return `${base}（含缓存写 ${tokens(write)}）`;
-  return base;
-}
-
-export function formatTpot(tpot: MetricValue): string {
-  if (tpot.value === null) return "未知";
-  const prefix = tpot.estimated ? "~" : "";
-  if (tpot.value >= 1000) return `${prefix}${toolDuration(tpot.value)}/tok`;
-  if (tpot.value < 0.1) return `${prefix}<0.1ms/tok`;
-  return `${prefix}${tpot.value >= 10 ? Math.round(tpot.value) : tpot.value.toFixed(1)}ms/tok`;
 }

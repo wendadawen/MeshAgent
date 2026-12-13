@@ -435,7 +435,7 @@
 }
 .chartLabel {
   fill: var(--color-text-2);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
 }
 .chartGrid {

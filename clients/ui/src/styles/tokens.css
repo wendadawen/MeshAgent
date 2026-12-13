@@ -21,6 +21,13 @@
   --lh: 1.65;
   --lh-input: calc(23px * var(--fz));
 
+  --space-1: 4px;
+  --space-2: 6px;
+  --space-3: 8px;
+  --space-4: 10px;
+  --space-5: 14px;
+  --space-6: 18px;
+
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 10px;

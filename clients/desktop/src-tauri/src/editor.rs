@@ -87,16 +87,18 @@ pub async fn mesh_open_workspace_editor(
         .local_hub
         .data_dir()
         .map_err(|message| ErrorPayload::new(ErrorCode::Workspace, message))?;
-    let identity: LocalIdentity = std::fs::read(data_dir.join("server.json"))
+    let identity: LocalIdentity = tokio::fs::read(data_dir.join("server.json"))
+        .await
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| ErrorPayload::new(ErrorCode::Forbidden, "未找到同机 Hub 身份"))?;
-    let paired = state.hubs.list()?.into_iter().any(|hub| {
-        hub.hub_id == hub_id && hub.hub_pub_key.as_deref() == Some(identity.pub_key.as_str())
-    });
+    let paired = state
+        .client
+        .has_pinned_hub(&hub_id, &identity.pub_key)
+        .await?;
     if !paired
         || identity.node_id != hub_id
-        || !matches!(state.pool.state(&hub_id).await, Some(ConnectionState::Connected { server, .. }) if server.node_id == hub_id)
+        || !matches!(state.client.pool.state(&hub_id).await, Some(ConnectionState::Connected { server, .. }) if server.node_id == hub_id)
     {
         return Err(ErrorPayload::new(
             ErrorCode::Forbidden,
@@ -104,6 +106,7 @@ pub async fn mesh_open_workspace_editor(
         ));
     }
     let reply = state
+        .client
         .pool
         .send_command(
             &hub_id,
@@ -119,10 +122,13 @@ pub async fn mesh_open_workspace_editor(
     };
     let root = session
         .cwd
-        .as_deref()
         .filter(|_| session.id == session_id)
         .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "当前会话未绑定项目目录"))?;
-    let target = resolve_target(Path::new(root), relative_path.as_deref())?;
+    let target = tokio::task::spawn_blocking(move || {
+        resolve_target(Path::new(&root), relative_path.as_deref())
+    })
+    .await
+    .map_err(|err| ErrorPayload::new(ErrorCode::Workspace, format!("路径校验任务异常: {err}")))??;
 
     #[cfg(target_os = "macos")]
     {

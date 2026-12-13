@@ -36,12 +36,6 @@
   background: var(--color-hover);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .host:hover {
-    background: var(--color-hover);
-  }
-}
-
 .hostName {
   overflow: hidden;
   font-size: var(--fs-md);
@@ -80,13 +74,6 @@
   color: var(--color-text);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .newBtn:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
 .search {
   display: flex;
   align-items: center;
@@ -95,12 +82,6 @@
   padding: 0 10px;
   border-radius: var(--radius-md);
   color: var(--color-text-3);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .search:hover {
-    background: var(--color-hover);
-  }
 }
 
 .search:focus-within {
@@ -134,13 +115,6 @@
 .inboxOn {
   background: var(--color-hover);
   color: var(--color-text);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .inbox:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
 }
 
 .inboxIco {
@@ -196,12 +170,6 @@
   user-select: none;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .group:hover {
-    background: var(--color-hover);
-  }
-}
-
 .groupIco {
   color: var(--color-text-3);
 }
@@ -228,12 +196,6 @@
   transition: opacity 0.12s;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .group:hover .groupAct {
-    opacity: 1;
-  }
-}
-
 .more {
   display: block;
   width: 100%;
@@ -243,13 +205,6 @@
   font-size: var(--fs-sm);
   color: var(--color-text-3);
   text-align: left;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .more:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
 }
 
 .row {
@@ -280,18 +235,9 @@
   background: var(--color-active);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .row:hover {
-    background: var(--color-hover);
-  }
-  .rowOn:hover {
-    background: var(--color-active);
-  }
-}
-
 .rowSub {
   height: auto;
-  padding-block: var(--radius-sm);
+  padding-block: var(--space-2);
 }
 
 .titleBox {
@@ -385,7 +331,7 @@
 .confirmBody {
   display: flex;
   flex-direction: column;
-  gap: var(--radius-md);
+  gap: var(--space-3);
   font-size: var(--fs-ui);
   line-height: var(--lh);
   color: var(--color-text-2);
@@ -393,7 +339,7 @@
 
 .confirmList {
   margin: 0;
-  padding-inline-start: var(--radius-2xl);
+  padding-inline-start: var(--space-6);
   color: var(--color-text);
 }
 
@@ -473,16 +419,31 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .host:hover,
+  .search:hover,
+  .group:hover,
+  .row:hover {
+    background: var(--color-hover);
+  }
+  .newBtn:hover,
+  .inbox:hover,
+  .more:hover,
+  .footBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+  .rowOn:hover {
+    background: var(--color-active);
+  }
+  .group:hover .groupAct {
+    opacity: 1;
+  }
   .pinOn:hover {
     color: var(--color-accent);
   }
   .archHead:hover {
     background: var(--color-hover);
     color: var(--color-text-2);
-  }
-  .footBtn:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
   }
   .procBtn:hover {
     background: var(--color-active);

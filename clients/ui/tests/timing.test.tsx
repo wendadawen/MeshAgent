@@ -10,8 +10,6 @@ import {
   MAX_TURN_INFERENCES,
   calcTurnInferences,
   calcTurnTiming,
-  formatInferenceInput,
-  formatTpot,
   formatTtft,
 } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
@@ -85,7 +83,7 @@ describe("turn timing", () => {
     ]);
 
     const s = calcTurnTiming(turn);
-    expect(s.ttft).toEqual({ value: 600, estimated: false, kind: "text", note: "首正文观测" });
+    expect(s.ttft).toEqual({ value: 600, estimated: false });
 
     const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
     const btn = screen.getByRole("button", { name: /性能详情/ });
@@ -154,10 +152,9 @@ describe("turn timing", () => {
       env(3, 1850, { type: "text_delta", text: "再输出最终正文结论说明" }),
       env(4, 1900, finish({ duration_ms: 900, usage: usage(500, 20) })),
     ]);
-    expect(calcTurnTiming(thinkTurn).ttft).toMatchObject({
+    expect(calcTurnTiming(thinkTurn).ttft).toEqual({
       value: 350,
       estimated: false,
-      kind: "think",
     });
   });
 
@@ -191,8 +188,6 @@ describe("turn timing", () => {
     // 首步先调用工具时后续文本属第 2+ 轮推理，不得把多轮等待拼成虚假 TTFT
     expect(s.ttft.value).toBeNull();
     expect(formatTtft(s.ttft)).toBe("未知");
-    // 既有工具函数向后兼容
-    expect(formatTpot(s.tpot)).toMatch(/^~\d+ms\/tok$/);
 
     const unclosed = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
@@ -439,7 +434,6 @@ describe("turn timing", () => {
     const summary = calcTurnInferences(turn);
     expect(summary.capped).toBe(false);
     expect(summary.steps[0]?.tps).toBeCloseTo(20, 4);
-    expect(formatInferenceInput(summary.steps[0]!)).toBe("10.0k（含缓存读 6.0k · 写 1.5k）");
     expect(summary.steps[1]?.tps).toBeNull();
     expect(summary.steps[2]?.tps).toBeNull();
     expect(summary.steps[3]?.streamMs).toBeNull();

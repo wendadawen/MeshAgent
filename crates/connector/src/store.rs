@@ -94,6 +94,21 @@ impl FileHubStore {
         self.read_locked(&mut cache)
     }
 
+    /// 判断指定 `hub_id` 是否在已配对列表中（命中内存缓存时无需读盘）。
+    pub fn has_hub(&self, hub_id: &str) -> bool {
+        self.list()
+            .map(|list| list.iter().any(|entry| entry.hub_id == hub_id))
+            .unwrap_or(false)
+    }
+
+    /// 判断指定 `hub_id` 是否已配对且钉扎了匹配的 Hub 公钥。
+    pub fn has_pinned_hub(&self, hub_id: &str, hub_pub_key: &str) -> Result<bool, ConnectorError> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .any(|hub| hub.hub_id == hub_id && hub.hub_pub_key.as_deref() == Some(hub_pub_key)))
+    }
+
     /// 新增或更新（同一 `hub_id` 原位替换）。
     pub fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
         self.update(|hubs| upsert_hub(hubs, hub.clone()))

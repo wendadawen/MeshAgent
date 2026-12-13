@@ -31,7 +31,7 @@ export function entrySearchText(entry: Entry): string {
           chunks.push(p.tool, p.command);
           if (p.reason) chunks.push(p.reason);
         } else if (p.kind === "question") {
-          chunks.push(p.prompt);
+          for (const item of p.items) chunks.push(item.prompt);
           if (p.answer) chunks.push(p.answer);
         }
       }
@@ -100,7 +100,7 @@ export function ChatSearchBar(props: {
       {counter ? <span className={styles.searchCount}>{counter}</span> : null}
       <IconButton
         size="sm"
-        title="上一条匹配 (Shift+Enter)"
+        title="上一条匹配"
         disabled={props.matchCount === 0}
         onClick={props.onPrev}
       >
@@ -108,13 +108,13 @@ export function ChatSearchBar(props: {
       </IconButton>
       <IconButton
         size="sm"
-        title="下一条匹配 (Enter)"
+        title="下一条匹配"
         disabled={props.matchCount === 0}
         onClick={props.onNext}
       >
         <Icon name="down" size={13} />
       </IconButton>
-      <IconButton size="sm" title="关闭搜索 (Esc)" onClick={props.onClose}>
+      <IconButton size="sm" title="关闭搜索" onClick={props.onClose}>
         <Icon name="x" size={13} />
       </IconButton>
     </div>

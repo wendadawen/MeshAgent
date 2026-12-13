@@ -109,7 +109,7 @@
   bottom: 0;
   left: 8px;
   height: 2px;
-  border-radius: 2px;
+  border-radius: var(--radius-full);
   background: var(--color-accent);
   animation: tab-bar-in 0.2s var(--ease-spring);
 }
@@ -128,7 +128,7 @@
   width: 18px;
   height: 18px;
   margin-right: -3px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   color: var(--color-text-4);
 }
 

@@ -1,7 +1,7 @@
 // 保存到当前 Link 的下载目录。Hub 文件始终按原始字节传输，预览仅用于显示。
 
 import type { SaveFileInput } from "../bridge/interface";
-import type { Command, FileChunk } from "../protocol";
+import type { FileChunk } from "../protocol";
 import { currentHubEpoch, invoke, isHubEpoch, saveNativeFile } from "./connection";
 import { errorLine, fail, reportError, unexpected } from "./errors";
 import { dismissToast, toast, useMesh } from "./store";
@@ -40,22 +40,13 @@ async function saveChunks(input: SaveFileInput): Promise<void> {
 export async function downloadFile(input: {
   fileName: string;
   mimeType: string;
-  base64?: string;
-  text?: string;
+  base64: string;
 }): Promise<void> {
-  const { fileName, mimeType, base64, text } = input;
+  const { fileName, mimeType, base64 } = input;
   async function* chunks() {
-    if (base64 !== undefined) {
-      const clean = base64.replace(/\s+/g, "");
-      for (let offset = 0; offset < clean.length; offset += BASE64_CHUNK_CHARS) {
-        yield clean.slice(offset, offset + BASE64_CHUNK_CHARS);
-      }
-      return;
-    }
-    const bytes = new TextEncoder().encode(text ?? "");
-    const step = 24 * 1024;
-    for (let offset = 0; offset < bytes.length; offset += step) {
-      yield btoa(String.fromCharCode(...bytes.subarray(offset, offset + step)));
+    const clean = base64.replace(/\s+/g, "");
+    for (let offset = 0; offset < clean.length; offset += BASE64_CHUNK_CHARS) {
+      yield clean.slice(offset, offset + BASE64_CHUNK_CHARS);
     }
   }
   try {
@@ -65,14 +56,23 @@ export async function downloadFile(input: {
   }
 }
 
-type ChunkCommand = Extract<Command, { type: "workspace_read_file_chunk" }>;
-type DownloadSource = Omit<ChunkCommand, "offset" | "revision">;
-
-function waitForChunk(command: ChunkCommand, signal: AbortSignal): Promise<FileChunk> {
+function waitForChunk(
+  sessionId: string,
+  path: string,
+  offset: number,
+  revision: string | null,
+  signal: AbortSignal,
+): Promise<FileChunk> {
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
-    void invoke(command)
+    void invoke({
+      type: "workspace_read_file_chunk",
+      session_id: sessionId,
+      path,
+      offset,
+      revision,
+    })
       .then((reply) => {
         if (reply.type !== "file_chunk") throw unexpected(reply);
         resolve(reply);
@@ -82,9 +82,13 @@ function waitForChunk(command: ChunkCommand, signal: AbortSignal): Promise<FileC
   });
 }
 
-async function downloadFromHub(source: DownloadSource, title: string): Promise<void> {
+export async function downloadWorkspaceFile(
+  sessionId: string,
+  path: string,
+  fileName: string,
+): Promise<void> {
   const epoch = currentHubEpoch();
-  const key = JSON.stringify([epoch, source]);
+  const key = JSON.stringify([epoch, sessionId, path]);
   if (activeDownloads.has(key)) return;
   const controller = new AbortController();
   const { signal } = controller;
@@ -92,7 +96,7 @@ async function downloadFromHub(source: DownloadSource, title: string): Promise<v
   const stopWatching = useMesh.subscribe((state, prev) => {
     if (state.hubId !== prev.hubId) controller.abort();
   });
-  const toastId = toast(`准备下载 ${title}`, "monitor", "", "info", {
+  const toastId = toast(`准备下载 ${fileName}`, "monitor", "", "info", {
     label: "取消下载",
     onClick: () => controller.abort(),
   });
@@ -102,7 +106,7 @@ async function downloadFromHub(source: DownloadSource, title: string): Promise<v
   };
   const read = (offset: number, revision: string | null) => {
     checkActive();
-    return waitForChunk({ ...source, offset, revision }, signal);
+    return waitForChunk(sessionId, path, offset, revision, signal);
   };
 
   try {
@@ -160,11 +164,4 @@ async function downloadFromHub(source: DownloadSource, title: string): Promise<v
     activeDownloads.delete(key);
     dismissToast(toastId);
   }
-}
-
-export function downloadWorkspaceFile(sessionId: string, path: string, fileName: string) {
-  return downloadFromHub(
-    { type: "workspace_read_file_chunk", session_id: sessionId, path },
-    fileName,
-  );
 }

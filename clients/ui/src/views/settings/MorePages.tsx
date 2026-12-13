@@ -1,4 +1,4 @@
-// 外部 MCP 管理页与关于页；用量页拆分在 UsagePage.tsx。
+// 外部 MCP 管理页与关于页。
 
 import { useEffect, useState } from "react";
 import { Icon } from "../../components/Icon";
@@ -22,8 +22,6 @@ import { useConfirmAction } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import moreStyles from "./MorePages.module.css";
 import styles from "./Settings.module.css";
-
-export { UsagePage } from "./UsagePage";
 
 const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
   { value: "auto", label: "自动" },
@@ -108,7 +106,6 @@ function parseEnvLines(raw: string): { entries: [string, string][]; error: strin
 export function McpPage() {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const hasLink = useMesh((s) => s.currentLink !== null);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const browserMcpEnabled = useMesh((s) => s.browserMcpEnabled);
   const servers = useMesh((s) => s.externalMcps);
@@ -132,15 +129,15 @@ export function McpPage() {
     setFormError(null);
     setOverwriteArmed(null);
     setExpandedNames([]);
-    if (hasLink && connected) {
+    if (connected) {
       void loadExternalMcps();
     }
-  }, [hubId, hasLink, connected]);
+  }, [hubId, connected]);
 
-  if (!hasLink) {
+  if (!connected) {
     return (
       <Card>
-        <EmptyRow>{connected ? "正在确认当前 Link 身份…" : "请先连接 Hub 后管理外部 MCP"}</EmptyRow>
+        <EmptyRow>请先连接 Hub 后管理 MCP</EmptyRow>
       </Card>
     );
   }
@@ -218,21 +215,22 @@ export function McpPage() {
 
   return (
     <>
-      <Group title="内置浏览器" />
+      <Group title="内置能力" />
       <Card>
         <Row
-          label="内置隔离浏览器 MCP"
-          sub="默认向会话挂载按根会话隔离的 browser MCP，网页操作在右侧「网页」面板实时可见"
+          label="内置浏览器"
+          hint="为每个主会话自动挂载隔离浏览器，网页操作在右侧工作区实时可见。"
         >
           <Switch
             on={browserMcpEnabled}
+            label="内置浏览器"
             disabled={idleMinutes === null}
             onChange={(next) => void updateHubSettings({ browserMcpEnabled: next })}
           />
         </Row>
       </Card>
 
-      <Group title="已配置" />
+      <Group title="外部 MCP" />
       <Card>
         {servers.length === 0 ? (
           <EmptyRow>暂无外部 MCP</EmptyRow>
@@ -322,7 +320,7 @@ export function McpPage() {
           <textarea
             className={moreStyles.mcpEnv}
             rows={2}
-            placeholder="环境变量（KEY=VALUE）"
+            placeholder="每行一条 KEY=VALUE"
             value={envText}
             onChange={(e) => {
               setEnvText(e.target.value);
@@ -398,8 +396,8 @@ export function AboutPage() {
     update.status === "installing";
   const mirrorHint =
     config.builtinMirrors.length > 0
-      ? `安装包强制校验证书签名，镜像不通时自动回落直连。内置国内镜像：${config.builtinMirrors.join("、")}`
-      : "安装包强制校验证书签名，镜像不通时自动回落直连。";
+      ? `安装包校验签名，镜像不通自动回落直连。内置镜像：${config.builtinMirrors.join("、")}`
+      : "安装包校验签名，镜像不通自动回落直连。";
 
   return (
     <>
@@ -421,7 +419,7 @@ export function AboutPage() {
           )}
         </Row>
         {supported ? (
-          <Row label="启动时自动检查更新" hint="发现新版本后在顶部提示，需要你确认才会下载安装。">
+          <Row label="启动时自动检查更新">
             <Switch
               on={config.autoCheck}
               label="启动时自动检查更新"

@@ -13,7 +13,6 @@ import styles from "./QuotaPopover.module.css";
 
 export interface SessionQuotaSummary {
   remaining: number;
-  label: string;
   shortTag: string;
   resetsAt: number | null;
   /** 当前模型池归零但同厂商其他模型池或其他厂商仍有余量，避免误报「全站没额度」。 */
@@ -102,7 +101,6 @@ export function resolveSessionQuota(
   );
   return {
     remaining: picked.remaining_percent,
-    label: picked.label,
     shortTag: shortQuotaTag(picked.label),
     resetsAt: picked.resets_at,
     hasOtherAvailable,

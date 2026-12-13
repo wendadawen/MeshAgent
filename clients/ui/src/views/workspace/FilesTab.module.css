@@ -31,34 +31,6 @@
   border-bottom: 1px solid var(--color-line);
 }
 
-.search {
-  display: flex;
-  flex: 1;
-  gap: 6px;
-  align-items: center;
-  min-width: 0;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  color: var(--color-text-3);
-}
-
-.search input {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-}
-
-.clearBtn {
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  color: var(--color-text-3);
-}
-
 .list {
   flex: 1;
   min-height: 0;
@@ -100,10 +72,6 @@
 
 .row[data-depth="6"] {
   padding-left: 80px;
-}
-
-.rowActive {
-  background: var(--color-active);
 }
 
 .caret {
@@ -220,7 +188,7 @@
 .truncChip {
   flex: none;
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
@@ -229,7 +197,7 @@
 .extChip {
   flex: none;
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: var(--color-accent-soft);
   font-size: var(--fs-2xs);
   font-weight: 560;

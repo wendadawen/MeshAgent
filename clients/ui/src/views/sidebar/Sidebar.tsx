@@ -17,23 +17,19 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const [archOpen, setArchOpen] = useState(false);
   const sessions = useMesh((s) => s.sessions);
   const aliveCount = useMemo(() => sessions.filter((x) => x.process_alive).length, [sessions]);
-  const { archived, legacy, kidsByParent } = useMemo(() => {
+  const { archived, kidsByParent } = useMemo(() => {
     const kids = new Map<string, number>();
     for (const s of sessions) {
       if (s.parent_id && s.archived) kids.set(s.parent_id, (kids.get(s.parent_id) ?? 0) + 1);
     }
     return {
       archived: sessions.filter((x) => x.archived && !x.parent_id),
-      legacy: sessions.filter((x) => !x.archived && !x.parent_id && (kids.get(x.id) ?? 0) > 0),
       kidsByParent: kids,
     };
   }, [sessions]);
-  const archivedTotal = archived.length + legacy.length;
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const settingsOpen = useMesh((s) => s.mode === "settings");
   const online = useMesh((s) => s.connection.state === "connected");
-  const hasLink = useMesh((s) => s.currentLink !== null);
-  const canManageHost = online && hasLink;
   const canScan = capabilities().canScanQr;
 
   return (
@@ -88,16 +84,15 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
         <SessionList query={query} narrow={props.narrow} />
       </div>
 
-      {archivedTotal > 0 && !query.trim() ? (
+      {archived.length > 0 && !query.trim() ? (
         <div className={styles.arch}>
           <button type="button" className={styles.archHead} onClick={() => setArchOpen((v) => !v)}>
             <Icon name={archOpen ? "chevD" : "chevR"} size={13} />
             已归档
-            <span className={styles.archCount}>{archivedTotal}</span>
+            <span className={styles.archCount}>{archived.length}</span>
           </button>
-          {archOpen ? (
-            <>
-              {archived.map((s) => {
+          {archOpen
+            ? archived.map((s) => {
                 const count = kidsByParent.get(s.id) ?? 0;
                 return (
                   <SessionRow
@@ -112,21 +107,8 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
                     onArchive={() => void archive(s.id, false)}
                   />
                 );
-              })}
-              {legacy.map((s) => (
-                <SessionRow
-                  key={`legacy:${s.id}`}
-                  session={s}
-                  active={!props.narrow && s.id === activeId}
-                  unread={false}
-                  pinned={false}
-                  runStartedAt={null}
-                  note={`原主会话 · 含 ${kidsByParent.get(s.id) ?? 0} 条旧归档协作`}
-                  onSelect={() => selectSession(s.id)}
-                />
-              ))}
-            </>
-          ) : null}
+              })
+            : null}
         </div>
       ) : null}
 
@@ -143,16 +125,16 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
           <button
             type="button"
             className={styles.procBtn}
-            disabled={!canManageHost}
+            disabled={!online}
             title={
-              canManageHost
+              online
                 ? aliveCount > 0
                   ? `${aliveCount} 个后台进程，点击管理`
                   : "管理后台进程"
                 : `${aliveCount} 个后台进程`
             }
             onClick={() => {
-              if (canManageHost) openSettings("host");
+              if (online) openSettings("host");
             }}
           >
             <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />

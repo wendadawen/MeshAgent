@@ -49,12 +49,6 @@ export const ICONS = {
       <path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 12.5h.01M17 12.5h.01M8.5 15h7" />
     </>
   ),
-  file: (
-    <>
-      <path d="M14 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8z" />
-      <path d="M14 3.5V8h4.5" />
-    </>
-  ),
   image: (
     <>
       <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
@@ -143,7 +137,6 @@ export const ICONS = {
       <path d="M9.7 9.5a2.4 2.4 0 0 1 4.7.7c0 1.6-2.4 2-2.4 3.5M12 16.9v.1" />
     </>
   ),
-  minus: <path d="M5 12h14" />,
   more: (
     <>
       <circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
@@ -212,7 +205,6 @@ export const ICONS = {
   ),
   download: <path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" />,
   maximize: <path d="M9 4H4v5M15 4h5v5M20 15v5h-5M4 15v5h5" />,
-  minimize: <path d="M9 4v5H4M15 4v5h5M20 15h-5v5M4 15h5v5" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof ICONS;

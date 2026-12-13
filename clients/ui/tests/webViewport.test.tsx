@@ -178,14 +178,12 @@ describe("网页地址导航与错误恢复", () => {
     vi.restoreAllMocks();
   });
 
-  it("支持地址栏补全协议导航、无正文提取/桌面宽屏/下载按钮，并保留失败重试恢复", async () => {
+  it("收到预览失败事件后展示错误提示并支持点击重试重新附着", async () => {
     const bridge = createMockBridge();
     const external = vi.spyOn(bridge, "openExternal").mockResolvedValue(undefined);
     const invoke = bridge.invoke.bind(bridge);
     let attached = "";
-    const received = vi.fn<(command: Command) => void>();
     bridge.invoke = async (hubId, command) => {
-      received(command);
       if (command.type === "web_cdp_attach") attached = command.tab_id;
       return invoke(hubId, command);
     };
@@ -205,24 +203,6 @@ describe("网页地址导航与错误恢复", () => {
     };
     const view = render(<WebTab session={session} tab={tab} />);
     await waitFor(() => expect(attached).toBeTruthy());
-    const urlInput = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
-    expect(urlInput.value).toBe("https://example.com/docs");
-    expect(view.queryByTitle(/提取页面正文/)).toBeNull();
-    expect(view.queryByTitle(/桌面宽屏/)).toBeNull();
-    expect(view.queryByTitle(/下载/)).toBeNull();
-    expect(view.queryByRole("button", { name: /已打开页面/ })).toBeNull();
-
-    // 输入省略协议的网址后按回车，自动补全 https:// 并向已附着目标发出 goto。
-    fireEvent.focus(urlInput);
-    fireEvent.change(urlInput, { target: { value: "cursor.com/docs" } });
-    fireEvent.keyDown(urlInput, { key: "Enter" });
-    await waitFor(() => {
-      expect(received).toHaveBeenCalledWith({
-        type: "web_cdp_navigate",
-        tab_id: attached,
-        action: { kind: "goto", url: "https://cursor.com/docs" },
-      });
-    });
 
     const { emitWorkspaceEvent } = await import("../src/state/workspaceEvents");
     act(() =>

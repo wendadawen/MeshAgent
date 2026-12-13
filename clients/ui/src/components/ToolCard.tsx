@@ -83,7 +83,7 @@ export const ToolCard = memo(function ToolCard(props: {
   const long = output.length > PREVIEW_CHARS;
   const shown = long && !full ? `${output.slice(0, PREVIEW_CHARS)}…` : output;
   const coloredOut = useMemo(
-    () => (open && props.ok !== null ? colorize(shown || "(无输出)") : null),
+    () => (open && props.ok !== null ? colorize(shown || "无输出") : null),
     [open, props.ok, shown],
   );
   const status =
@@ -114,13 +114,13 @@ export const ToolCard = memo(function ToolCard(props: {
           ) : null}
           {longCmd ? (
             <button type="button" className={styles.more} onClick={() => setFullCmd((v) => !v)}>
-              {fullCmd ? "收起命令" : `展开完整命令（共 ${command.length} 字）`}
+              {fullCmd ? "收起命令" : `展开完整命令 · ${command.length} 字`}
             </button>
           ) : null}
           <pre className={styles.out}>{props.ok === null ? "执行中…" : coloredOut}</pre>
           {long ? (
             <button type="button" className={styles.more} onClick={() => setFull((v) => !v)}>
-              {full ? "收起" : `展开全部（共 ${output.length} 字）`}
+              {full ? "收起" : `展开全部 · ${output.length} 字`}
             </button>
           ) : null}
         </div>
@@ -155,7 +155,7 @@ export function toolSummary(items: readonly { name: string; ok: boolean | null }
     runningCount > 0
       ? `执行中 · 已完成 ${doneCount}/${items.length} 项`
       : failedCount > 0
-        ? `已执行 ${items.length} 项（${failedCount} 项失败）`
+        ? `已执行 ${items.length} 项 · ${failedCount} 项失败`
         : `已执行 ${items.length} 项操作`;
 
   return { runningCount, failedCount, title, breakdown };

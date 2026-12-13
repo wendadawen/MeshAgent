@@ -89,7 +89,7 @@ it("空白聊天只在首次发送时创建；双击不会重复创建，重连�
   expect(useMesh.getState().drafts[start.key]).toBeUndefined();
   expect(useMesh.getState().activeId).toBe(created.id);
   expect(useMesh.getState().modelPrefs.last_provider).toBe(created.provider);
-  expect(usePrefs.getState().lastByHub["hub"]).toEqual({ permission: "ask", dir: null });
+  expect(usePrefs.getState().lastByHub["hub"]).toEqual({ permission: "auto", dir: null });
 });
 
 it("首发等待期间切换会话不串台；发送失败把原文留在新会话", async () => {
@@ -141,4 +141,34 @@ it("新建暂离切回沿用原幂等键；建会话失败留稿可重发，成�
   openNewChat();
   expect(useMesh.getState().newChat?.key).not.toBe(key);
   expect(useMesh.getState().drafts[key]).toBeUndefined();
+});
+
+it("无项目会话不暴露内部沙箱路径，且无 currentLink 时仍允许自由切换需审批与全自动", () => {
+  const noProject = makeSession({
+    id: "no-proj",
+    title: "闲聊",
+    provider: "codex",
+    model: "gpt-5.4",
+    cwd: null,
+    permission: "ask",
+  });
+  useMesh.setState({
+    currentLink: null,
+    sessions: [noProject],
+    activeId: noProject.id,
+    newChat: null,
+    timelines: { [noProject.id]: { ...EMPTY_TIMELINE, loaded: true } },
+  });
+  const { container } = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+  expect(container.textContent).not.toContain(".meshagent/sessions");
+  expect(container.textContent).not.toContain("/workspace");
+  expect(container.textContent).toContain("无项目");
+  const permBtn = screen.getByRole("button", { name: "当前权限：需审批，点击切换全自动" });
+  expect((permBtn as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(permBtn);
+  expect(connection.invoke).toHaveBeenCalledWith({
+    type: "set_session_permission",
+    session_id: noProject.id,
+    permission: "auto",
+  });
 });

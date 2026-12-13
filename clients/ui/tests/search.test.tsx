@@ -45,7 +45,7 @@ describe("搜索与筛选能力", () => {
     stopBoot = null;
   });
 
-  it("SearchableSelect 支持多关键词分组筛选、键盘回车选择与 searchThreshold", () => {
+  it("SearchableSelect 支持多关键词分组筛选与键盘回车选择", () => {
     const onChange = vi.fn();
     const groups = [
       { label: "范围", options: [{ value: "__all__", label: "全部分支" }] },
@@ -78,27 +78,6 @@ describe("搜索与筛选能力", () => {
     expect(queryByText("backup/perf-before-cutlass")).toBeNull();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onChange).toHaveBeenCalledWith("backup/nvfp4-before-regroup-20261112");
-
-    // 选项数低于 searchThreshold 时不渲染搜索框
-    cleanup();
-    const shortRes = render(
-      <SearchableSelect
-        value="a"
-        title="短列表"
-        searchThreshold={8}
-        searchPlaceholder="不会出现"
-        groups={[
-          {
-            options: [
-              { value: "a", label: "A" },
-              { value: "b", label: "B" },
-            ],
-          },
-        ]}
-      />,
-    );
-    fireEvent.click(shortRes.getByTitle("短列表"));
-    expect(shortRes.queryByPlaceholderText("不会出现")).toBeNull();
   });
 
   it("GitTab 支持按关键词搜索并切换分支视图", async () => {
@@ -305,7 +284,7 @@ describe("搜索与筛选能力", () => {
     expect((headBtn.textContent ?? "").length).toBeLessThan(300);
 
     fireEvent.click(headBtn);
-    expect(getByText(/展开完整命令（共 40029 字）/)).toBeTruthy();
+    expect(getByText(/展开完整命令 · 40029 字/)).toBeTruthy();
   });
 
   it("Android 原生分片保存桥与 downloadFile 能将文件写入系统下载并弹成功提示", async () => {
@@ -358,7 +337,7 @@ describe("搜索与筛选能力", () => {
     const customBridge = { ...createMockBridge(), saveFile };
     stopBoot?.();
     stopBoot = startConnection(customBridge);
-    await downloadFile({ fileName: "README.md", mimeType: "text/markdown", text: "# Hi" });
+    await downloadFile({ fileName: "README.md", mimeType: "text/markdown", base64: "IyBIaQ==" });
     expect(saveFile).toHaveBeenCalledTimes(1);
     expect(useMesh.getState().toasts.some((t) => t.text.includes("已保存到「下载」：README.md"))).toBe(
       true,
@@ -393,7 +372,7 @@ describe("搜索与筛选能力", () => {
     });
   });
 
-  it("SearchableSelect 无搜索框时支持方向键选区，按 Esc 仅关闭自身不冒泡", () => {
+  it("SearchableSelect 支持方向键选区，按 Esc 仅关闭自身不冒泡", () => {
     const onChange = vi.fn();
     const onParentEsc = vi.fn();
     const groups = [
@@ -404,25 +383,27 @@ describe("搜索与筛选能力", () => {
         ],
       },
     ];
-    const { getByRole, queryByRole } = render(
+    const { getByRole, getByPlaceholderText, queryByRole } = render(
       <div
         onKeyDown={(e) => {
           if (e.key === "Escape") onParentEsc();
         }}
       >
-        <SearchableSelect value="a" groups={groups} searchThreshold={8} onChange={onChange} />
+        <SearchableSelect value="a" groups={groups} onChange={onChange} />
       </div>,
     );
     const trigger = getByRole("button");
     fireEvent.click(trigger);
     expect(queryByRole("listbox")).toBeTruthy();
-    fireEvent.keyDown(trigger, { key: "Escape" });
+    const input = getByPlaceholderText("搜索…");
+    fireEvent.keyDown(input, { key: "Escape" });
     expect(queryByRole("listbox")).toBeNull();
     expect(onParentEsc).not.toHaveBeenCalled();
 
     fireEvent.click(trigger);
-    fireEvent.keyDown(trigger, { key: "ArrowDown" });
-    fireEvent.keyDown(trigger, { key: "Enter" });
+    const input2 = getByPlaceholderText("搜索…");
+    fireEvent.keyDown(input2, { key: "ArrowDown" });
+    fireEvent.keyDown(input2, { key: "Enter" });
     expect(onChange).toHaveBeenCalledWith("b");
   });
 

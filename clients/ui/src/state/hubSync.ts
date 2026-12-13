@@ -1,19 +1,12 @@
 // Hub 控制面同步与单调序号守卫：负责设置、厂商、会话、Link/MCP 刷新与额度合并，避免同 Hub 乱序覆盖。
 
-import type { HubEntry, HubNetworkPatch } from "../bridge/interface";
-import type { Command, HubScope, ProviderKind, ProviderQuota, Reply } from "../protocol";
+import type { HubScope, ProviderKind, ProviderQuota, Reply } from "../protocol";
+import { refreshCollabIfDirty } from "./collaboration";
 import { reportError, toError } from "./errors";
 import { normalizeModelPrefs } from "./modelPrefs";
 import * as notifyNav from "./notificationTarget";
+import { currentHubEpoch, invoke, isHubEpoch, updateHubNetwork } from "./rpc";
 import { restoreSessionList, useMesh } from "./store";
-
-export interface HubSyncDeps {
-  invoke: (command: Command) => Promise<Reply>;
-  currentHubEpoch: () => number;
-  isHubEpoch: (epoch: number) => boolean;
-  updateHubNetwork: (hubId: string, patch: HubNetworkPatch) => Promise<HubEntry>;
-  refreshCollabIfDirty: (parentId: string, epoch?: number) => Promise<void>;
-}
 
 let syncSeq = 0;
 const appliedSync = {
@@ -49,11 +42,7 @@ export function applyHubName(hubId: string | null, name: string) {
 }
 
 /** 将 Hub 下发的脱敏中继地址同步到本 Link 列表，确保手机离开局域网后可直接走中继。 */
-function syncHubRelay(
-  hubId: string | null,
-  rawRelay: string | null,
-  updateHubNetwork: HubSyncDeps["updateHubNetwork"],
-) {
+function syncHubRelay(hubId: string | null, rawRelay: string | null) {
   if (!hubId) return;
   const clean = (rawRelay ?? "").split("?")[0]?.replace(/\/+$/, "") ?? "";
   const saved = useMesh.getState().hubs.find((h) => h.hubId === hubId)?.relayUrl ?? "";
@@ -65,12 +54,12 @@ function syncHubRelay(
 export function applyHubSettingsReply(
   hubId: string | null,
   reply: Extract<Reply, { type: "hub_settings" }>,
-  updateHubNetwork?: HubSyncDeps["updateHubNetwork"],
+  syncRelay = false,
   reqSeq?: number,
 ) {
   if (reqSeq !== undefined && !claimSyncSeq("settings", reqSeq)) return;
   applyHubName(hubId, reply.name);
-  if (updateHubNetwork) syncHubRelay(hubId, reply.relay_url ?? null, updateHubNetwork);
+  if (syncRelay) syncHubRelay(hubId, reply.relay_url ?? null);
   const applyPrefs = reqSeq === undefined || claimSyncSeq("modelPrefs", reqSeq);
   useMesh.setState((s) => ({
     idleMinutes: reply.idle_minutes,
@@ -99,14 +88,14 @@ const QUOTA_THROTTLE_MS = 120_000;
 const lastQuotaProbe = new Map<string, number>();
 export const clearQuotaThrottle = () => lastQuotaProbe.clear();
 
-export async function probeQuotasSilent(deps: HubSyncDeps, epoch: number, provider?: ProviderKind) {
+export async function probeQuotasSilent(epoch: number, provider?: ProviderKind) {
   const key = `${epoch}:${provider ?? "all"}`;
   const now = Date.now();
   if (now - (lastQuotaProbe.get(key) ?? 0) < QUOTA_THROTTLE_MS) return;
   lastQuotaProbe.set(key, now);
   try {
-    const reply = await deps.invoke({ type: "probe_provider_quotas", provider: provider ?? null });
-    if (!deps.isHubEpoch(epoch) || reply.type !== "quotas") return;
+    const reply = await invoke({ type: "probe_provider_quotas", provider: provider ?? null });
+    if (!isHubEpoch(epoch) || reply.type !== "quotas") return;
     useMesh.setState((s) => ({ quotas: mergeQuotas(s.quotas, reply.quotas, provider) }));
   } catch {
     // 后台预拉额度失败静默忽略，用户点击弹层刷新时仍可显式报错。
@@ -120,20 +109,20 @@ export function clearLinkIdentity(seq = nextSyncSeq()) {
   useMesh.setState({ currentLink: null, links: [], externalMcps: [] });
 }
 
-async function syncLinksAndMcps(deps: HubSyncDeps, epoch: number) {
+async function syncLinksAndMcps(epoch: number) {
   const seq = nextSyncSeq();
   let linksReply: Reply;
   let mcpsReply: Reply;
   try {
     [linksReply, mcpsReply] = await Promise.all([
-      deps.invoke({ type: "list_links" }),
-      deps.invoke({ type: "list_external_mcps" }),
+      invoke({ type: "list_links" }),
+      invoke({ type: "list_external_mcps" }),
     ]);
   } catch (err) {
-    if (deps.isHubEpoch(epoch) && toError(err).code === "unauthorized") clearLinkIdentity(seq);
+    if (isHubEpoch(epoch) && toError(err).code === "unauthorized") clearLinkIdentity(seq);
     throw err;
   }
-  if (!deps.isHubEpoch(epoch) || !claimSyncSeq("links", seq)) return;
+  if (!isHubEpoch(epoch) || !claimSyncSeq("links", seq)) return;
   const cur = useMesh.getState().currentLink;
   const nextCurrent =
     linksReply.type === "links" && cur
@@ -148,15 +137,15 @@ async function syncLinksAndMcps(deps: HubSyncDeps, epoch: number) {
 }
 
 /** 收到 Hub 控制面变更广播后按域轻量同步，并按代际号与单调序号防串台乱序。 */
-export async function syncHubScopes(deps: HubSyncDeps, scopes: Set<HubScope>, epoch: number) {
+export async function syncHubScopes(scopes: Set<HubScope>, epoch: number) {
   const tasks: Promise<unknown>[] = [];
-  if (scopes.has("links")) tasks.push(syncLinksAndMcps(deps, epoch));
+  if (scopes.has("links")) tasks.push(syncLinksAndMcps(epoch));
   if (scopes.has("settings")) {
     const seq = nextSyncSeq();
     tasks.push(
-      deps.invoke({ type: "get_hub_settings" }).then((reply) => {
-        if (deps.isHubEpoch(epoch) && reply.type === "hub_settings") {
-          applyHubSettingsReply(useMesh.getState().hubId, reply, deps.updateHubNetwork, seq);
+      invoke({ type: "get_hub_settings" }).then((reply) => {
+        if (isHubEpoch(epoch) && reply.type === "hub_settings") {
+          applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq);
         }
       }),
     );
@@ -164,18 +153,20 @@ export async function syncHubScopes(deps: HubSyncDeps, scopes: Set<HubScope>, ep
   if (scopes.has("providers")) {
     const seq = nextSyncSeq();
     tasks.push(
-      deps.invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
-        if (deps.isHubEpoch(epoch) && reply.type === "providers" && claimSyncSeq("providers", seq))
+      invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
+        if (isHubEpoch(epoch) && reply.type === "providers" && claimSyncSeq("providers", seq)) {
           useMesh.setState({ providers: reply.providers });
+        }
       }),
     );
   }
-  if (scopes.has("mcps") && useMesh.getState().currentLink !== null) {
+  if (scopes.has("mcps")) {
     const seq = nextSyncSeq();
     tasks.push(
-      deps.invoke({ type: "list_external_mcps" }).then((reply) => {
-        if (deps.isHubEpoch(epoch) && reply.type === "external_mcps" && claimSyncSeq("mcps", seq))
+      invoke({ type: "list_external_mcps" }).then((reply) => {
+        if (isHubEpoch(epoch) && reply.type === "external_mcps" && claimSyncSeq("mcps", seq)) {
           useMesh.setState({ externalMcps: reply.servers });
+        }
       }),
     );
   }
@@ -183,17 +174,16 @@ export async function syncHubScopes(deps: HubSyncDeps, scopes: Set<HubScope>, ep
 }
 
 /** 连上 Hub 后并发拉取会话、厂商、设置与 Link 身份；全部写入按代际号与单调序号守卫。 */
-export async function refreshHubWith(deps: HubSyncDeps) {
-  const epoch = deps.currentHubEpoch();
+export async function refreshHub() {
+  const epoch = currentHubEpoch();
   const sessSeq = nextSyncSeq();
   const provSeq = nextSyncSeq();
   const setSeq = nextSyncSeq();
   notifyNav.markSessionsLoading(epoch);
   const results = await Promise.allSettled([
-    deps
-      .invoke({ type: "list_sessions", include_archived: true, query: null })
+    invoke({ type: "list_sessions", include_archived: true, query: null })
       .then((reply) => {
-        if (!deps.isHubEpoch(epoch) || !claimSyncSeq("sessions", sessSeq)) return;
+        if (!isHubEpoch(epoch) || !claimSyncSeq("sessions", sessSeq)) return;
         if (reply.type !== "sessions") {
           notifyNav.clearNotificationTargetForEpoch(epoch);
           return;
@@ -202,33 +192,30 @@ export async function refreshHubWith(deps: HubSyncDeps) {
         const opened = notifyNav.applyNotificationOnSessionsReady(
           useMesh.getState().hubId,
           epoch,
-          deps.isHubEpoch,
+          isHubEpoch,
         );
         if (opened && useMesh.getState().collabDirty[opened]) {
-          void deps.refreshCollabIfDirty(opened, epoch);
+          void refreshCollabIfDirty(opened, epoch);
         }
       })
       .catch((err) => {
         notifyNav.clearNotificationTargetForEpoch(epoch);
         throw err;
       }),
-    deps.invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
-      if (
-        deps.isHubEpoch(epoch) &&
-        reply.type === "providers" &&
-        claimSyncSeq("providers", provSeq)
-      )
+    invoke({ type: "list_providers", force_refresh: false }).then((reply) => {
+      if (isHubEpoch(epoch) && reply.type === "providers" && claimSyncSeq("providers", provSeq)) {
         useMesh.setState({ providers: reply.providers });
-    }),
-    deps.invoke({ type: "get_hub_settings" }).then((reply) => {
-      if (deps.isHubEpoch(epoch) && reply.type === "hub_settings") {
-        applyHubSettingsReply(useMesh.getState().hubId, reply, deps.updateHubNetwork, setSeq);
       }
     }),
-    syncLinksAndMcps(deps, epoch),
+    invoke({ type: "get_hub_settings" }).then((reply) => {
+      if (isHubEpoch(epoch) && reply.type === "hub_settings") {
+        applyHubSettingsReply(useMesh.getState().hubId, reply, true, setSeq);
+      }
+    }),
+    syncLinksAndMcps(epoch),
   ]);
-  if (!deps.isHubEpoch(epoch)) return;
+  if (!isHubEpoch(epoch)) return;
   const failed = results.find((r) => r.status === "rejected");
   if (failed?.status === "rejected") reportError(failed.reason);
-  void probeQuotasSilent(deps, epoch);
+  void probeQuotasSilent(epoch);
 }

@@ -1,4 +1,4 @@
-// 文件预览纯辅助函数：语言映射、字节格式化、Base64 解码、CSV/TSV 解析与行级语法高亮。
+// 文件预览纯辅助函数：语言映射、Base64 解码、CSV/TSV 解析与行级语法高亮。
 
 import { createLowlight, common } from "lowlight";
 import type { ReactNode } from "react";
@@ -6,7 +6,6 @@ import type { ReactNode } from "react";
 const lowlight = createLowlight(common);
 
 export const MAX_HIGHLIGHT_CHARS = 200_000;
-export const MAX_HIGHLIGHT_LINES = 4_000;
 
 export const EXT_LANG: Record<string, string> = {
   rs: "rust",
@@ -79,12 +78,6 @@ export function fileExt(path: string): string {
 
 export function fileName(path: string): string {
   return path.split("/").pop() || "download";
-}
-
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {

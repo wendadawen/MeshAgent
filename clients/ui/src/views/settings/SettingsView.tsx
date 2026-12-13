@@ -11,7 +11,8 @@ import { useMesh } from "../../state/store";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
-import { AboutPage, McpPage, UsagePage } from "./MorePages";
+import { AboutPage, McpPage } from "./MorePages";
+import { UsagePage } from "./UsagePage";
 import styles from "./Settings.module.css";
 
 type Page =
@@ -79,7 +80,7 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     });
   }, [props.narrow]);
 
-  // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动与登录自启。
+  // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动。
   const canOpenPage = (p: Page) =>
     !LINK_IDENTITY_PAGES.has(p) || currentLink !== null || (p === "host" && localStopped);
   const visibleHubPages = HUB_PAGES.filter(([k]) => canOpenPage(k));

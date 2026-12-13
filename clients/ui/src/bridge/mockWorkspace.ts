@@ -1,13 +1,11 @@
 // 浏览器模拟桥的工作区与日志处理器（文件树、Git、进程树、宿主机浏览器实况）。
 
 import type {
-  BgTaskInfo,
   CdpTargetInfo,
   Command,
   Event,
   FileEntry,
   FileSearchMatch,
-  GitCommitDetail,
   GitCommitInfo,
   Reply,
   Session,
@@ -17,7 +15,6 @@ import { mockError } from "./mockHub";
 
 interface MockWorkspaceDeps {
   find: (id: string) => Session | undefined;
-  push: (sid: string | null, event: Event) => void;
   pushEphemeral: (sid: string | null, event: Event) => void;
 }
 
@@ -36,7 +33,7 @@ const SAMPLE_COMMITS: GitCommitInfo[] = [
     short_sha: "a1b2c3d",
     parents: ["99887766554433221100ffeeddccbbaa99887766"],
     author: "MeshAgent Dev",
-    timestamp: Date.now() - 1800_000,
+    timestamp: Date.now() - 1_800_000,
     message: "feat: 工作区与多端协同增强",
     refs: ["HEAD -> main"],
   },
@@ -51,6 +48,19 @@ const SAMPLE_COMMITS: GitCommitInfo[] = [
   },
 ];
 
+const CLI_CMD: Record<string, string> = {
+  cursor: "agent acp",
+  codex: "codex app-server",
+  agy: "agy acp",
+};
+
+const mkTab = (id: string, title: string, url: string, port = 9222): CdpTargetInfo => ({
+  id,
+  title,
+  url,
+  ws_url: `ws://127.0.0.1:${port}/devtools/page/${id}`,
+});
+
 function encodeUtf8Base64(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let bin = "";
@@ -60,55 +70,47 @@ function encodeUtf8Base64(text: string): string {
 
 export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
   const procKilled = new Set<number>();
-  let mockTabs: CdpTargetInfo[] = [
-    {
-      id: "tab-1",
-      title: "MeshAgent Preview",
-      url: "https://github.com/wendadawen/MeshAgent",
-      ws_url: "ws://127.0.0.1:9222/devtools/page/tab-1",
-    },
-  ];
-  let tabSeq = 1;
   const bgStopped = new Set<string>();
   const tabOwners = new Map<string, string>();
+  let tabSeq = 1;
+  let mockTabs: CdpTargetInfo[] = [
+    mkTab("tab-1", "MeshAgent Preview", "https://github.com/wendadawen/MeshAgent"),
+  ];
+
   const resolveOwner = (sid: string | null | undefined): string | null => {
     if (!sid) return null;
     const sess = deps.find(sid);
     return sess?.parent_id ?? sess?.id ?? sid;
   };
-  const tabsForOwner = (owner: string | null): CdpTargetInfo[] =>
+  const tabsForOwner = (owner: string | null) =>
     owner ? mockTabs.filter((t) => tabOwners.get(t.id) === owner) : mockTabs;
 
   function listDir(rel: string): FileEntry[] {
-    const prefix = rel ? `${rel.replace(/^\/+|\/+$/g, "")}/` : "";
+    const prefix = rel ? `${rel}/` : "";
     const dirs = new Set<string>();
     const files: FileEntry[] = [];
     for (const [path, content] of Object.entries(SAMPLE_FILES)) {
       if (!path.startsWith(prefix)) continue;
       const rest = path.slice(prefix.length);
       const slash = rest.indexOf("/");
-      if (slash >= 0) {
-        dirs.add(rest.slice(0, slash));
-      } else {
-        files.push({ name: rest, path, is_dir: false, size: content.length });
-      }
+      if (slash >= 0) dirs.add(rest.slice(0, slash));
+      else files.push({ name: rest, path, is_dir: false, size: content.length });
     }
-    const dirEntries: FileEntry[] = [...dirs].sort().map((name) => ({
-      name,
-      path: `${prefix}${name}`,
-      is_dir: true,
-      size: 0,
-    }));
-    files.sort((a, b) => a.name.localeCompare(b.name));
-    return [...dirEntries, ...files];
+    return [
+      ...[...dirs]
+        .sort()
+        .map((name) => ({ name, path: `${prefix}${name}`, is_dir: true, size: 0 })),
+      ...files.sort((a, b) => a.name.localeCompare(b.name)),
+    ];
   }
 
   return function handle(command: Command): Reply | null {
     switch (command.type) {
-      case "workspace_list_files": {
-        const rel = (command.path ?? "").replace(/^\/+|\/+$/g, "");
-        return { type: "workspace_files", entries: listDir(rel) };
-      }
+      case "workspace_list_files":
+        return {
+          type: "workspace_files",
+          entries: listDir((command.path ?? "").replace(/^\/+|\/+$/g, "")),
+        };
       case "workspace_read_file": {
         const content = SAMPLE_FILES[command.path];
         if (content === undefined) throw mockError("not_found", command.path);
@@ -140,30 +142,21 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       }
       case "workspace_search_files": {
         const q = command.query.trim().toLowerCase();
-        const nameMatches: FileSearchMatch[] = [];
-        const contentMatches: FileSearchMatch[] = [];
+        const names: FileSearchMatch[] = [];
+        const lines: FileSearchMatch[] = [];
         for (const [path, content] of Object.entries(SAMPLE_FILES)) {
-          if (path.toLowerCase().includes(q)) {
-            nameMatches.push({ path, line: null, preview: null });
-          }
-          const lines = content.split("\n");
-          for (let i = 0; i < lines.length; i += 1) {
-            const line = lines[i] ?? "";
-            if (line.toLowerCase().includes(q)) {
-              contentMatches.push({ path, line: i + 1, preview: line });
-            }
-          }
+          if (path.toLowerCase().includes(q)) names.push({ path, line: null, preview: null });
+          content.split("\n").forEach((line, i) => {
+            if (line.toLowerCase().includes(q)) lines.push({ path, line: i + 1, preview: line });
+          });
         }
-        return { type: "workspace_search", matches: [...nameMatches, ...contentMatches] };
+        return { type: "workspace_search", matches: [...names, ...lines] };
       }
       case "workspace_git_graph": {
         const q = (command.search ?? "").trim().toLowerCase();
         const commits = q
-          ? SAMPLE_COMMITS.filter(
-              (c) =>
-                c.message.toLowerCase().includes(q) ||
-                c.short_sha.toLowerCase().includes(q) ||
-                c.author.toLowerCase().includes(q),
+          ? SAMPLE_COMMITS.filter((c) =>
+              `${c.message} ${c.short_sha} ${c.author}`.toLowerCase().includes(q),
             )
           : SAMPLE_COMMITS;
         return {
@@ -171,33 +164,24 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           current_branch: "main",
           dirty_files: [{ path: "crates/server/src/lib.rs", status: "M", staged: false }],
           branches: [
-            {
-              name: "main",
-              current: true,
-              remote: false,
-              ahead: 1,
-              behind: 0,
-            },
-            {
-              name: "origin/main",
-              current: false,
-              remote: true,
-              ahead: 0,
-              behind: 0,
-            },
+            { name: "main", current: true, remote: false, ahead: 1, behind: 0 },
+            { name: "origin/main", current: false, remote: true, ahead: 0, behind: 0 },
           ],
           commits,
         };
       }
-      case "workspace_git_diff":
+      case "workspace_git_diff": {
+        const file = command.path ?? "crates/server/src/lib.rs";
         return {
           type: "workspace_git_diff",
-          diff: `--- a/${command.path ?? "crates/server/src/lib.rs"}\n+++ b/${command.path ?? "crates/server/src/lib.rs"}\n@@ -1,2 +1,3 @@\n //! Hub 核心服务端入口。\n+println!("updated");\n`,
+          diff: `--- a/${file}\n+++ b/${file}\n@@ -1,2 +1,3 @@\n //! Hub 核心服务端入口。\n+println!("updated");\n`,
           truncated: false,
         };
+      }
       case "workspace_git_commit": {
         const commit = SAMPLE_COMMITS.find((c) => c.sha === command.sha) ?? SAMPLE_COMMITS[0]!;
-        const detail: GitCommitDetail = {
+        return {
+          type: "workspace_git_commit",
           sha: commit.sha,
           author: commit.author,
           timestamp: commit.timestamp,
@@ -206,23 +190,14 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           diff: "@@ -1,3 +1,5 @@\n //! Hub 核心服务端入口。\n+pub async fn start_server() {}\n",
           truncated: false,
         };
-        return { type: "workspace_git_commit", ...detail };
       }
       case "session_process_tree": {
         const provider = deps.find(command.session_id)?.provider;
-        const cli =
-          provider === "cursor"
-            ? "agent acp"
-            : provider === "codex"
-              ? "codex app-server"
-              : provider === "agy"
-                ? "agy acp"
-                : (provider ?? "agent");
         const base: SessionProcessEntry[] = [
           {
             pid: 4100,
             ppid: 1,
-            command: cli,
+            command: (provider && CLI_CMD[provider]) || provider || "agent",
             cpu_percent_tenths: 12,
             memory_bytes: 98 * 1024 * 1024,
             elapsed: "12:04",
@@ -248,21 +223,24 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return { type: "ok" };
       case "bg_task_list": {
         const now = Date.now();
-        const tasks: BgTaskInfo[] = [
-          {
-            id: "bg-demo01",
-            name: "监控发布流水线",
-            kind: "command",
-            command: "gh run watch --exit-status",
-            status: bgStopped.has(`${command.session_id}:bg-demo01`) ? "stopped" : "running",
-            pid: 5120,
-            exit_code: null,
-            started_at: now - 45_000,
-            finished_at: bgStopped.has(`${command.session_id}:bg-demo01`) ? now : null,
-            fire_at: null,
-          },
-        ];
-        return { type: "bg_tasks", tasks };
+        const stopped = bgStopped.has(`${command.session_id}:bg-demo01`);
+        return {
+          type: "bg_tasks",
+          tasks: [
+            {
+              id: "bg-demo01",
+              name: "监控发布流水线",
+              kind: "command",
+              command: "gh run watch --exit-status",
+              status: stopped ? "stopped" : "running",
+              pid: 5120,
+              exit_code: null,
+              started_at: now - 45_000,
+              finished_at: stopped ? now : null,
+              fire_at: null,
+            },
+          ],
+        };
       }
       case "bg_task_log":
         return {
@@ -287,42 +265,29 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         const owner = resolveOwner(command.session_id);
         let targets = tabsForOwner(owner);
         if (owner && targets.length === 0) {
-          const unowned = mockTabs.find((t) => !tabOwners.has(t.id));
-          if (unowned) {
-            tabOwners.set(unowned.id, owner);
-            targets = [unowned];
-          } else {
-            tabSeq += 1;
-            const created: CdpTargetInfo = {
-              id: `tab-${tabSeq}`,
-              title: "新标签页",
-              url: "about:blank",
-              ws_url: `ws://127.0.0.1:9222/devtools/page/tab-${tabSeq}`,
-            };
-            mockTabs = [...mockTabs, created];
-            tabOwners.set(created.id, owner);
-            targets = [created];
-          }
+          const tab =
+            mockTabs.find((t) => !tabOwners.has(t.id)) ??
+            (() => {
+              tabSeq += 1;
+              const created = mkTab(`tab-${tabSeq}`, "新标签页", "about:blank");
+              mockTabs = [...mockTabs, created];
+              return created;
+            })();
+          tabOwners.set(tab.id, owner);
+          targets = [tab];
         }
-        return {
-          type: "web_browser",
-          port: 9222,
-          targets,
-        };
+        return { type: "web_browser", port: 9222, targets };
       }
       case "web_cdp_targets":
-        return {
-          type: "web_cdp_targets",
-          targets: tabsForOwner(resolveOwner(command.session_id)),
-        };
+        return { type: "web_cdp_targets", targets: tabsForOwner(resolveOwner(command.session_id)) };
       case "web_cdp_new_tab": {
         tabSeq += 1;
-        const created: CdpTargetInfo = {
-          id: `tab-${tabSeq}`,
-          title: command.url || "新标签页",
-          url: command.url || "about:blank",
-          ws_url: `ws://127.0.0.1:${command.port}/devtools/page/tab-${tabSeq}`,
-        };
+        const created = mkTab(
+          `tab-${tabSeq}`,
+          command.url || "新标签页",
+          command.url || "about:blank",
+          command.port,
+        );
         mockTabs = [...mockTabs, created];
         const owner = resolveOwner(command.session_id);
         if (owner) {
@@ -346,10 +311,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
       case "web_cdp_navigate":
         return { type: "ok" };
       case "web_cdp_extract_selection":
-        return {
-          type: "web_cdp_text",
-          text: "MeshAgent Preview",
-        };
+        return { type: "web_cdp_text", text: "MeshAgent Preview" };
       default:
         return null;
     }

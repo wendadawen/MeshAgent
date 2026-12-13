@@ -12,7 +12,7 @@ import { Button, IconButton } from "../../components/controls";
 import { ensureLoaded, loadEarlier, markSessionRead, openNewChat } from "../../state/actions";
 import { registerBackHandler } from "../../state/back";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
-import { useActiveSession } from "../../state/selectors";
+import { useActiveSession, useTimeline } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
@@ -193,7 +193,7 @@ function ChatScroll(props: {
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
 }) {
-  const loaded = useMesh((s) => s.timelines[props.session.id]?.loaded === true);
+  const timeline = useTimeline(props.session.id);
   const narrowView = useMesh((s) => s.narrowView);
   const visible = !props.narrow || narrowView !== "list";
   const read = useCallback(() => {
@@ -222,10 +222,6 @@ function ChatScroll(props: {
     },
     [read],
   );
-  const firstSeq = useMesh((s) => s.timelines[props.session.id]?.firstSeq ?? null);
-  const lastChatSeq = useMesh((s) => s.timelines[props.session.id]?.lastChatSeq ?? 0);
-  const hasMore = useMesh((s) => s.timelines[props.session.id]?.hasMore ?? false);
-  const loadingMore = useMesh((s) => s.timelines[props.session.id]?.loadingMore ?? false);
   const notificationTarget = useMesh((s) =>
     s.notificationTarget &&
     s.notificationTarget.hubId === s.hubId &&
@@ -236,38 +232,32 @@ function ChatScroll(props: {
   const onLoadEarlier = useCallback(() => {
     void loadEarlier(props.session.id);
   }, [props.session.id]);
-  const { scroll, flow, dock, away, fresh, onScroll, jump, unstick, followIfSticky } =
-    useChatScroll(firstSeq, lastChatSeq, {
-      loaded,
-      hasMore,
-      loadingMore,
-      visible,
-      onLoadEarlier,
-      notificationTarget,
-      onNotificationTargetApplied: consumeNotificationTarget,
-    });
-
-  useEffect(() => {
-    if (!props.activeMatchKey || !flow.current) return;
-    const target = flow.current.querySelector(
-      `[data-entry-key="${CSS.escape(props.activeMatchKey)}"]`,
-    );
-    if (!target) return;
-    unstick();
-    target.scrollIntoView?.({ block: "center", behavior: "smooth" });
-  }, [props.activeMatchKey, flow, unstick]);
-
-  // 滚轮与触控开始必须挂 passive 监听，避免 React 非 passive Capture 阻塞浏览器合成器滚动。
-  useEffect(() => {
-    const el = scroll.current;
-    if (!el) return;
-    el.addEventListener("wheel", read, { passive: true, capture: true });
-    el.addEventListener("touchstart", read, { passive: true, capture: true });
-    return () => {
-      el.removeEventListener("wheel", read, true);
-      el.removeEventListener("touchstart", read, true);
-    };
-  }, [scroll, read]);
+  const {
+    scroll,
+    flow,
+    dock,
+    topSpacerRef,
+    bottomSpacerRef,
+    range,
+    away,
+    fresh,
+    onScroll,
+    jump,
+    followIfSticky,
+  } = useChatScroll({
+    entries: timeline.entries,
+    firstSeq: timeline.firstSeq,
+    lastSeq: timeline.lastSeq,
+    loaded: timeline.loaded,
+    hasMore: timeline.hasMore,
+    loadingMore: timeline.loadingMore,
+    visible,
+    activeMatchKey: props.activeMatchKey,
+    notificationTarget,
+    onLoadEarlier,
+    onNotificationTargetApplied: consumeNotificationTarget,
+    onUserInteract: read,
+  });
 
   return (
     <div
@@ -282,12 +272,14 @@ function ChatScroll(props: {
         <div className={styles.flow} ref={flow}>
           <Flow
             session={props.session}
-            scrollRef={scroll}
-            flowRef={flow}
+            entries={timeline.entries}
+            loaded={timeline.loaded}
+            loadingMore={timeline.loadingMore}
+            range={range}
+            topSpacerRef={topSpacerRef}
+            bottomSpacerRef={bottomSpacerRef}
             matchedKeys={props.matchedKeys}
             activeMatchKey={props.activeMatchKey}
-            notificationTarget={notificationTarget}
-            onUnstick={unstick}
           />
           {!props.session.parent_id ? <Collaboration session={props.session} /> : null}
         </div>

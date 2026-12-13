@@ -119,7 +119,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     });
     const { getByTitle } = render(<SessionList query="" narrow={false} />);
     expect(getByTitle("运行中任务").contains(getByTitle("执行中"))).toBe(true);
-    expect(getByTitle("已完成未读").contains(getByTitle("已完成（未读）"))).toBe(true);
+    expect(getByTitle("已完成未读").contains(getByTitle("已完成 · 未读"))).toBe(true);
   });
 
   it("出错会话侧栏红点仅在未读且未归档时亮起，已读后恢复空闲点", () => {
@@ -156,7 +156,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(archiveSpy).not.toHaveBeenCalled();
 
     const confirmBtn = Array.from(view.container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "确认(2)",
+      (b) => b.textContent?.trim() === "归档 2",
     );
     expect(confirmBtn).toBeDefined();
     if (confirmBtn) fireEvent.click(confirmBtn);

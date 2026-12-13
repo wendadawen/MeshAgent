@@ -1,12 +1,12 @@
 // Hub 全局协作授权展示组件：纯 props 驱动，分 Agent 勾选并支持撤销失效/未安装项。
 
-import { Icon, VendorMark } from "../../components/Icon";
+import { VendorMark } from "../../components/Icon";
 import { Button, Tag } from "../../components/controls";
 import type { ProviderInfo, ProviderKind } from "../../protocol";
-import { Card, EmptyRow, Group, Row } from "./parts";
-import styles from "./Delegation.module.css";
+import { Card, EmptyRow, Group, ModelCheckRow, Row } from "./parts";
+import styles from "./Settings.module.css";
 
-export interface DelegationProps {
+interface DelegationProps {
   providers: readonly ProviderInfo[];
   vendorNames: Readonly<Record<ProviderKind, string>>;
   delegatedModels: Readonly<Partial<Record<ProviderKind, string[]>>>;
@@ -78,7 +78,7 @@ export function Delegation(props: DelegationProps) {
           <>
             <Row
               label={selectedCount === 0 ? "默认全部禁止" : `已授权 ${selectedCount} 个模型`}
-              hint="仅主动勾选的模型允许主 Agent 在协作时调度，与“模型显示”独立。"
+              hint="仅勾选模型可参与协作调度，与“模型显示”独立。"
             />
             {staleItems.map((item) => (
               <Row
@@ -115,26 +115,16 @@ export function Delegation(props: DelegationProps) {
                       <span>{vendorLabel}</span>
                       {selected.length > 0 ? <Tag accent>已选 {selected.length}</Tag> : null}
                     </div>
-                    <div className={styles.list}>
-                      {provider.models.map((m) => {
-                        const on = selected.includes(m.id);
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            role="checkbox"
-                            aria-checked={on}
-                            disabled={!editable}
-                            className={on ? styles.item : `${styles.item} ${styles.itemOff}`}
-                            onClick={() => props.onToggle(provider.kind, m.id)}
-                          >
-                            <span className={on ? `${styles.box} ${styles.boxOn}` : styles.box}>
-                              {on ? <Icon name="check" size={12} /> : null}
-                            </span>
-                            <span className={styles.name}>{m.label}</span>
-                          </button>
-                        );
-                      })}
+                    <div className={styles.vendorList}>
+                      {provider.models.map((m) => (
+                        <ModelCheckRow
+                          key={m.id}
+                          label={m.label}
+                          checked={selected.includes(m.id)}
+                          disabled={!editable}
+                          onToggle={() => props.onToggle(provider.kind, m.id)}
+                        />
+                      ))}
                     </div>
                   </div>
                 );

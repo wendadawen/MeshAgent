@@ -5,7 +5,7 @@ use std::hash::Hash;
 
 use mesh_protocol::{CollabChild, Event, Session, SessionStatus};
 
-use super::{NotificationPayload, NotifyKind, NotifyPrefs, NotifyTarget};
+use super::{NotificationPayload, NotifyPrefs, NotifyTarget, NotifyTargetKind};
 
 const MAX_SESSION_CACHE: usize = 512;
 const MAX_DEDUP_KEYS: usize = 512;
@@ -317,46 +317,45 @@ impl HubNotifyState {
         });
     }
 
+    fn record_catchup_request(
+        &mut self,
+        session_id: Option<&str>,
+        raw_id: &str,
+        is_question: bool,
+        deferred: bool,
+    ) {
+        let id = raw_id.trim();
+        if id.is_empty()
+            || self.is_request_resolved(session_id, id)
+            || self.is_request_notified(session_id, id)
+        {
+            return;
+        }
+        self.catchup_pending.insert(
+            (session_id.map(str::to_owned), id.to_owned()),
+            PendingCatchup {
+                is_question,
+                deferred,
+            },
+        );
+    }
+
     pub(super) fn track_catchup_event(&mut self, session_id: Option<&str>, event: &Event) {
         let sid = session_id.map(str::to_owned);
         match event {
             Event::ApprovalRequested { request } => {
-                let id = request.id.trim();
-                if !id.is_empty()
-                    && !self.is_request_resolved(session_id, id)
-                    && !self.is_request_notified(session_id, id)
-                {
-                    self.catchup_pending.insert(
-                        (sid, id.to_owned()),
-                        PendingCatchup {
-                            is_question: false,
-                            deferred: false,
-                        },
-                    );
-                }
+                self.record_catchup_request(session_id, &request.id, false, false);
             }
             Event::ApprovalResolved { approval_id, .. } => {
                 self.mark_request_resolved(session_id, approval_id);
             }
             Event::QuestionRequested { request } => {
                 let id = request.id.trim();
-                if !id.is_empty() {
-                    let key = (sid, id.to_owned());
-                    if request.deferred {
-                        self.catchup_deferred.insert(key.clone());
-                    }
-                    if !request.awaiting_parent
-                        && !self.is_request_resolved(session_id, id)
-                        && !self.is_request_notified(session_id, id)
-                    {
-                        self.catchup_pending.insert(
-                            key,
-                            PendingCatchup {
-                                is_question: true,
-                                deferred: request.deferred,
-                            },
-                        );
-                    }
+                if !id.is_empty() && request.deferred {
+                    self.catchup_deferred.insert((sid, id.to_owned()));
+                }
+                if !request.awaiting_parent {
+                    self.record_catchup_request(session_id, id, true, request.deferred);
                 }
             }
             Event::QuestionResolved { question_id, .. } => {
@@ -364,20 +363,9 @@ impl HubNotifyState {
             }
             Event::RequestEscalated { request_id } => {
                 let id = request_id.trim();
-                if !id.is_empty()
-                    && !self.is_request_resolved(session_id, id)
-                    && !self.is_request_notified(session_id, id)
-                {
-                    let key = (sid, id.to_owned());
-                    let deferred = self.catchup_deferred.contains(&key);
-                    self.catchup_pending.insert(
-                        key,
-                        PendingCatchup {
-                            is_question: true,
-                            deferred,
-                        },
-                    );
-                }
+                let deferred =
+                    !id.is_empty() && self.catchup_deferred.contains(&(sid, id.to_owned()));
+                self.record_catchup_request(session_id, id, true, deferred);
             }
             Event::TurnFinished {
                 turn_id,
@@ -423,16 +411,16 @@ impl HubNotifyState {
         let target = if unresolved == 1 {
             let ((sid, req_id), item) = pending.iter().next()?;
             let kind = if item.is_question {
-                NotifyKind::Question
+                NotifyTargetKind::Question
             } else {
-                NotifyKind::Approval
+                NotifyTargetKind::Approval
             };
             NotifyTarget::new(hub_id, sid.as_deref(), kind, None, Some(req_id))
         } else {
             let kind = if pending.values().all(|item| item.is_question) {
-                NotifyKind::Question
+                NotifyTargetKind::Question
             } else {
-                NotifyKind::Approval
+                NotifyTargetKind::Approval
             };
             NotifyTarget::hub_summary(hub_id, kind)
         };
@@ -449,6 +437,22 @@ impl HubNotifyState {
             body,
             target,
         })
+    }
+
+    fn payload(
+        &self,
+        hub_id: &str,
+        session_id: Option<&str>,
+        kind: NotifyTargetKind,
+        body: String,
+        turn_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> NotificationPayload {
+        NotificationPayload {
+            title: self.title_for(session_id),
+            body,
+            target: NotifyTarget::new(hub_id, session_id, kind, turn_id, request_id),
+        }
     }
 
     pub(super) fn handle_live_event(
@@ -494,7 +498,10 @@ impl HubNotifyState {
                     if self.has_pending_followup(session_id) {
                         return None;
                     }
-                    (NotifyKind::Done, prefs.done.then(|| "已完成".to_owned())?)
+                    (
+                        NotifyTargetKind::Done,
+                        prefs.done.then(|| "已完成".to_owned())?,
+                    )
                 } else {
                     if !prefs.failed {
                         return None;
@@ -507,13 +514,9 @@ impl HubNotifyState {
                         Some(msg) => format!("出错：{msg}"),
                         None => "执行出错".to_owned(),
                     };
-                    (NotifyKind::Failed, text)
+                    (NotifyTargetKind::Failed, text)
                 };
-                Some(NotificationPayload {
-                    title: self.title_for(session_id),
-                    body,
-                    target: NotifyTarget::new(hub_id, session_id, kind, Some(turn_id), None),
-                })
+                Some(self.payload(hub_id, session_id, kind, body, Some(turn_id), None))
             }
             Event::ApprovalRequested { request } => {
                 if !self.claim_human_request(prefs, session_id, &request.id) {
@@ -525,17 +528,14 @@ impl HubNotifyState {
                 } else {
                     format!("等待审批：{tool}")
                 };
-                Some(NotificationPayload {
-                    title: self.title_for(session_id),
+                Some(self.payload(
+                    hub_id,
+                    session_id,
+                    NotifyTargetKind::Approval,
                     body,
-                    target: NotifyTarget::new(
-                        hub_id,
-                        session_id,
-                        NotifyKind::Approval,
-                        None,
-                        Some(&request.id),
-                    ),
-                })
+                    None,
+                    Some(&request.id),
+                ))
             }
             Event::QuestionRequested { request } => {
                 if request.awaiting_parent
@@ -543,33 +543,27 @@ impl HubNotifyState {
                 {
                     return None;
                 }
-                Some(NotificationPayload {
-                    title: self.title_for(session_id),
-                    body: "等待回答".to_owned(),
-                    target: NotifyTarget::new(
-                        hub_id,
-                        session_id,
-                        NotifyKind::Question,
-                        None,
-                        Some(&request.id),
-                    ),
-                })
+                Some(self.payload(
+                    hub_id,
+                    session_id,
+                    NotifyTargetKind::Question,
+                    "等待回答".to_owned(),
+                    None,
+                    Some(&request.id),
+                ))
             }
             Event::RequestEscalated { request_id } => {
                 if !self.claim_human_request(prefs, session_id, request_id) {
                     return None;
                 }
-                Some(NotificationPayload {
-                    title: self.title_for(session_id),
-                    body: "子会话提问已上报，需人工回答".to_owned(),
-                    target: NotifyTarget::new(
-                        hub_id,
-                        session_id,
-                        NotifyKind::Question,
-                        None,
-                        Some(request_id),
-                    ),
-                })
+                Some(self.payload(
+                    hub_id,
+                    session_id,
+                    NotifyTargetKind::Question,
+                    "子会话提问已上报，需人工回答".to_owned(),
+                    None,
+                    Some(request_id),
+                ))
             }
             _ => None,
         }

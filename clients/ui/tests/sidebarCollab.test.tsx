@@ -97,15 +97,14 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(view.container.querySelector('button[title*="子会话"]')).toBeNull();
   });
 
-  it("搜索能通过原主会话找到旧归档与活跃协作记录，且不提供子级独立归档或恢复菜单", async () => {
+  it("搜索能通过原主会话找到协作记录，且不提供子级独立归档或恢复菜单", async () => {
     const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
     const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
     const activeParent = makeSession({ id: "p1", title: "登录重构" });
-    const legacyArchivedKid = makeSession({
+    const activeKid = makeSession({
       id: "c1",
       parent_id: "p1",
       title: "排查超时日志",
-      archived: true,
     });
     const archivedParent = makeSession({ id: "p2", title: "旧支付改造", archived: true });
     const archivedKid = makeSession({
@@ -114,11 +113,11 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       title: "核对账单差异",
       archived: true,
     });
-    useMesh.setState({ sessions: [activeParent, legacyArchivedKid, archivedParent, archivedKid] });
+    useMesh.setState({ sessions: [activeParent, activeKid, archivedParent, archivedKid] });
 
     const view1 = render(<SessionList query="超时日志" narrow={false} />);
     expect(view1.container.textContent).toContain("登录重构");
-    expect(view1.container.textContent).toContain("含旧归档协作：排查超时日志");
+    expect(view1.container.textContent).toContain("含协作：排查超时日志");
     expect(view1.container.querySelector('[title="排查超时日志"]')).toBeNull();
     fireEvent.click(view1.getByText("登录重构"));
     expect(selectSpy).toHaveBeenCalledWith("p1");
@@ -133,8 +132,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     await waitFor(() => expect(archiveSpy).toHaveBeenCalledWith("p2", false));
   });
 
-  it("已归档抽屉按原主会话展示归档项与旧归档协作入口，绝不列出子会话独立恢复", async () => {
-    const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
+  it("已归档抽屉仅展示已归档主会话，不重复塞入未归档主会话，也不列出子会话独立恢复", async () => {
     const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
     const activeParent = makeSession({ id: "p-live", title: "活跃主会话" });
     const legacyKid = makeSession({
@@ -161,17 +159,11 @@ describe("侧栏主会话视图与父归档整体确认", () => {
 
     expect(view.container.textContent).toContain("已归档主会话");
     expect(view.container.textContent).toContain("含 1 条归档协作");
-    expect(view.container.textContent).toContain("原主会话 · 含 1 条旧归档协作");
+    expect(view.container.textContent).not.toContain("原主会话 · 含");
     expect(view.container.textContent).not.toContain("旧版子协作");
     expect(view.container.textContent).not.toContain("随主归档子协作");
-
-    // 点击旧归档协作的原主会话入口，直接打开原主会话，且无子级恢复/归档按钮
-    const legacyJump = view.getByText("原主会话 · 含 1 条旧归档协作");
-    const legacyRow = legacyJump.closest('[title="活跃主会话"]');
-    expect(legacyRow?.querySelector('button[title="恢复"]')).toBeNull();
-    expect(legacyRow?.querySelector('button[title="归档"]')).toBeNull();
-    fireEvent.click(legacyJump);
-    expect(selectSpy).toHaveBeenCalledWith("p-live");
+    // 未归档主会话仅在主列表出现一次，绝不重复进入已归档抽屉
+    expect(view.getAllByTitle("活跃主会话")).toHaveLength(1);
 
     // 恢复按钮仅作用于已归档主会话
     const archRow = view.getByTitle("已归档主会话");
@@ -276,7 +268,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     if (archBtn) fireEvent.click(archBtn);
 
     await waitFor(() => expect(document.body.textContent).toContain("1 个进行中的附属协作"));
-    expect(document.body.textContent).toContain("协作记录将随主会话一并归档");
+    expect(document.body.textContent).toContain("协作记录随主会话归档");
     expect(archiveSpy).not.toHaveBeenCalled();
 
     const cancelBtn = Array.from(document.body.querySelectorAll("button")).find(
@@ -351,7 +343,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     const failArch = view.getByTitle("探测失败会话").querySelector('button[title="归档"]');
     if (failArch) fireEvent.click(failArch);
     await waitFor(() =>
-      expect(document.body.textContent).toContain("未能核实后台命令或定时唤醒状态"),
+      expect(document.body.textContent).toContain("后台任务状态未核实"),
     );
     expect(archiveSpy).not.toHaveBeenCalled();
   });
@@ -367,7 +359,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(groupArch).not.toBeNull();
     if (groupArch) fireEvent.click(groupArch);
     const armBtn = Array.from(view.container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "确认(2)",
+      (b) => b.textContent?.trim() === "归档 2",
     );
     expect(armBtn).toBeDefined();
     if (armBtn) fireEvent.click(armBtn);

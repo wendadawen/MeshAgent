@@ -1,24 +1,13 @@
 // 统一链接路由：普通网页与直接下载经安全校验后交由本机系统浏览器打开；本地文件直达「文件」标签页。
 
 import { isOnThisMachine, openExternalUrl } from "./connection";
+import { parseSafeHttpUrl } from "./format";
 import { toast, useMesh } from "./store";
 import { copyText, openWorkspaceFile } from "./ui";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const DANGEROUS_SCHEME_RE = /^(javascript|vbscript|data|blob):/i;
 const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
-
-function parseSafeHttpUrl(raw: string): URL | null {
-  const clean = raw.trim();
-  if (!clean || CONTROL_CHAR_RE.test(clean)) return null;
-  try {
-    const u = new URL(clean);
-    const bad = !/^https?:$/.test(u.protocol) || u.username || u.password;
-    return bad || !u.hostname.replace(/\.$/, "").trim() ? null : u;
-  } catch {
-    return null;
-  }
-}
 
 function safeDecode(raw: string): string {
   try {
@@ -55,31 +44,6 @@ export function canOpenDownloadOnClient(raw: string): boolean {
   if (!hubLocalHost(url.hostname)) return true;
   const state = useMesh.getState();
   return isOnThisMachine(state.hubs.find((hub) => hub.hubId === state.hubId));
-}
-
-/** 安装包、压缩包等直接下载地址由当前设备的系统浏览器处理。 */
-export function directDownloadUrl(raw: string, currentPageUrl?: string): string | null {
-  const url = parseSafeHttpUrl(raw);
-  if (!url || !canOpenDownloadOnClient(url.href)) return null;
-  try {
-    // 已打开的同源页面可能依赖 Hub 浏览器的登录态，继续在当前浏览器下载。
-    if (currentPageUrl && new URL(currentPageUrl).origin === url.origin) {
-      return null;
-    }
-    const path = safeDecode(url.pathname).toLowerCase();
-    if (
-      /\.(?:dmg|pkg|apk|ipa|exe|msi|msix|appimage|deb|rpm|iso|zip|7z|rar|tar|tgz|gz|bz2|xz|zst|docx|xlsx|pptx)$/.test(
-        path,
-      ) ||
-      (url.hostname === "github.com" &&
-        /^\/[^/]+\/[^/]+\/releases\/(?:latest\/)?download\//.test(path))
-    ) {
-      return url.href;
-    }
-  } catch {
-    // 非 HTTP(S) 地址继续按原有链接规则处理。
-  }
-  return null;
 }
 
 /** 规范化相对路径（解析 `.` 与 `..`）；若向上越出工作区根目录则返回 null。 */
@@ -203,7 +167,7 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
       toast("该链接属于 Hub 主机本地地址，无法在当前设备打开", "alert", "", "error");
       return;
     }
-    openExternalUrl(directDownloadUrl(url.href) ?? url.href);
+    openExternalUrl(url.href);
     return;
   }
 

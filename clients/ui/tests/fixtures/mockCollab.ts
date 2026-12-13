@@ -1,29 +1,15 @@
-// 显式协作模拟场景（?scenario=collaboration）：最小 4 项 8 轮夹具与协作控制契约。
+// 协作模拟测试夹具：提供 4 项 8 轮主子协作数据与回放/归档/停止全部契约模拟。
 
-import type {
-  CollabChild,
-  CollabTurn,
-  Command,
-  Event,
-  EventEnvelope,
-  Reply,
-  Session,
-} from "../protocol";
-import { makeSession } from "./mockData";
-import { mockError } from "./mockHub";
+import type { ClientBridge } from "../../src/bridge/interface";
+import { createMockBridge, type MockBridgeContext, type MockBridgeExtension } from "../../src/bridge/mock";
+import { makeSession } from "../../src/bridge/mockData";
+import { mockError } from "../../src/bridge/mockHub";
+import type { CollabChild, CollabTurn, Command, Event, Reply, Session } from "../../src/protocol";
 
 export type MockScenario = "default" | "collaboration";
 export const COLLAB_PARENT_ID = "s-collab";
 
-export interface MockCollabDeps {
-  sessions: Session[];
-  history: EventEnvelope[];
-  push: (sid: string | null, event: Event) => number;
-  patch: (id: string, partial: Partial<Session>) => void;
-  stop: (id: string) => boolean;
-}
-
-export function resolveMockScenario(explicit?: MockScenario): MockScenario {
+function resolveScenario(explicit?: MockScenario): MockScenario {
   if (explicit) return explicit;
   const q = typeof globalThis.location === "object" ? globalThis.location.search : "";
   return new URLSearchParams(q).get("scenario") === "collaboration" ? "collaboration" : "default";
@@ -51,18 +37,18 @@ const SEEDS = [
   ["归档压测", "codex", "gpt-5.6-mini", "running", "running", false, "正在复核断连与归档边界..."],
 ] as const;
 
-export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
+export function createMockCollab(ctx: MockBridgeContext, scenario: MockScenario): MockBridgeExtension {
   const turns: CollabTurn[] = [];
-  const find = (id: string) => deps.sessions.find((s) => s.id === id);
+  const find = (id: string) => ctx.sessions.find((s) => s.id === id);
   const need = (id: string) => {
     const s = find(id);
     if (!s) throw mockError("not_found");
     return s;
   };
   const lastSeq = (sid: string) =>
-    deps.history.reduce((m, e) => (e.session_id === sid ? Math.max(m, e.seq) : m), 0);
+    ctx.history.reduce((m, e) => (e.session_id === sid ? Math.max(m, e.seq) : m), 0);
   const emit = (t: CollabTurn) =>
-    deps.push(t.parent_id, { type: "collab_turn_updated", turn: strip(t) });
+    ctx.push(t.parent_id, { type: "collab_turn_updated", turn: strip(t) });
 
   function addTurn(
     s: Session,
@@ -73,15 +59,12 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
     text: string,
     ts: number,
   ) {
-    const start_seq = deps.push(s.id, { type: "turn_started", turn_id: tid, kind: "chat" });
-    const mid = deps.push(s.id, { type: "text_delta", text });
+    const start_seq = ctx.push(s.id, { type: "turn_started", turn_id: tid, kind: "chat" });
+    const mid = ctx.push(s.id, { type: "text_delta", text });
     const end =
       st === "running"
         ? null
-        : deps.push(
-            s.id,
-            fin(tid, s, st === "done", false, st === "error" ? "焦点回归校验失败" : undefined),
-          );
+        : ctx.push(s.id, fin(tid, s, st === "done", false, st === "error" ? "焦点回归校验失败" : undefined));
     turns.push({
       turn_id: tid,
       parent_id: COLLAB_PARENT_ID,
@@ -109,11 +92,11 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
       context_used: 48_600,
       updated_at: ago(1),
     });
-    deps.sessions.unshift(p);
-    deps.push(p.id, { type: "user_message", text: "并行检查四块联调项，完成后汇总。", images: [] });
-    deps.push(p.id, { type: "turn_started", turn_id: "cp-1", kind: "chat" });
-    deps.push(p.id, { type: "text_delta", text: "已分派 4 项协作任务，正在汇总结果。" });
-    deps.push(p.id, fin("cp-1", p, true));
+    ctx.sessions.unshift(p);
+    ctx.push(p.id, { type: "user_message", text: "并行检查四块联调项，完成后汇总。", images: [] });
+    ctx.push(p.id, { type: "turn_started", turn_id: "cp-1", kind: "chat" });
+    ctx.push(p.id, { type: "text_delta", text: "已分派 4 项协作任务，正在汇总结果。" });
+    ctx.push(p.id, fin("cp-1", p, true));
     SEEDS.forEach(([title, provider, model, status, r2, handled, text], i) => {
       const ts = ago(12 - i);
       const c = makeSession({
@@ -126,7 +109,7 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
         unread: false,
         updated_at: ago(2 + i),
       });
-      deps.sessions.push(c);
+      ctx.sessions.push(c);
       addTurn(c, `ct-${i + 1}-1`, 1, "done", ts + 5_000, `${title}基线正常。`, ts);
       addTurn(c, `ct-${i + 1}-2`, 2, r2, handled ? ts + 15_000 : null, text, ts + 10_000);
     });
@@ -152,26 +135,24 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
   }
 
   function stopOne(s: Session, pid: string | null): boolean {
-    const hadRun = deps.stop(s.id);
+    const hadRun = ctx.stop(s.id);
     if (!hadRun && !isBusy(s)) return false;
     if (!hadRun) {
-      const open =
-        pid && turns.find((t) => t.parent_id === pid && t.child_id === s.id && t.end_seq === null);
-      if (open) closeTurns(pid, s.id, deps.push(s.id, fin(open.turn_id, s, false, true)));
-      deps.patch(s.id, { status: "idle", unread: false });
+      const open = pid && turns.find((t) => t.parent_id === pid && t.child_id === s.id && t.end_seq === null);
+      if (open) closeTurns(pid, s.id, ctx.push(s.id, fin(open.turn_id, s, false, true)));
+      ctx.patch(s.id, { status: "idle", unread: false });
     }
     return true;
   }
 
-  function listChildren(pid: string): CollabChild[] {
+  function listCollab(pid: string): CollabChild[] {
     const ids = new Set([
-      ...deps.sessions.filter((s) => s.parent_id === pid).map((s) => s.id),
+      ...ctx.sessions.filter((s) => s.parent_id === pid).map((s) => s.id),
       ...turns.filter((t) => t.parent_id === pid).map((t) => t.child_id),
     ]);
     return [...ids].flatMap((cid) => {
       const c = find(cid);
       if (!c || c.parent_id !== pid) return [];
-      const list = turns.filter((t) => t.parent_id === pid && t.child_id === cid).map(strip);
       return [
         {
           child_id: cid,
@@ -180,7 +161,7 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
           model: c.model,
           archived: c.archived,
           status: c.status,
-          turns: list,
+          turns: turns.filter((t) => t.parent_id === pid && t.child_id === cid).map(strip),
         },
       ];
     });
@@ -191,31 +172,22 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
       case "get_collab_turn_events": {
         if (need(cmd.parent_id).parent_id !== null)
           throw mockError("invalid_input", "目标会话不是顶层主会话");
-        const child = need(cmd.child_id);
-        if (child.parent_id !== cmd.parent_id) throw mockError("not_found");
+        if (need(cmd.child_id).parent_id !== cmd.parent_id) throw mockError("not_found");
         const turn = turns.find(
-          (t) =>
-            t.parent_id === cmd.parent_id &&
-            t.child_id === cmd.child_id &&
-            t.turn_id === cmd.turn_id,
+          (t) => t.parent_id === cmd.parent_id && t.child_id === cmd.child_id && t.turn_id === cmd.turn_id,
         );
         if (!turn) throw mockError("not_found");
         const min = Math.max(turn.start_seq ?? 0, cmd.after_seq != null ? cmd.after_seq + 1 : 0);
-        if (turn.end_seq !== null && min > turn.end_seq) {
+        if (turn.end_seq !== null && min > turn.end_seq)
           return { type: "collab_turn_events", events: [], has_more: false };
-        }
-        const evs = deps.history.filter(
+        const evs = ctx.history.filter(
           (e) =>
             e.session_id === cmd.child_id &&
             e.seq >= min &&
             (turn.end_seq === null || e.seq <= turn.end_seq),
         );
         const limit = Math.min(499, Math.max(1, cmd.limit ?? 200));
-        return {
-          type: "collab_turn_events",
-          events: evs.slice(0, limit),
-          has_more: evs.length > limit,
-        };
+        return { type: "collab_turn_events", events: evs.slice(0, limit), has_more: evs.length > limit };
       }
       case "interrupt_session":
       case "interrupt_session_all": {
@@ -223,7 +195,7 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
         if (s.archived) throw mockError("session_archived");
         let n = stopOne(s, s.parent_id) ? 1 : 0;
         if (cmd.type === "interrupt_session_all" && !s.parent_id) {
-          for (const c of deps.sessions)
+          for (const c of ctx.sessions)
             if (c.parent_id === s.id && !c.archived && stopOne(c, s.id)) n += 1;
         }
         if (n === 0) throw mockError("session_idle");
@@ -239,12 +211,9 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
             unread: false,
             ...(cmd.archived ? { pinned_at: null } : {}),
           };
-          for (const t of [
-            s,
-            ...deps.sessions.filter((c) => c.parent_id === s.id && c.archived !== cmd.archived),
-          ]) {
+          for (const t of [s, ...ctx.sessions.filter((c) => c.parent_id === s.id && c.archived !== cmd.archived)]) {
             if (cmd.archived) stopOne(t, t.parent_id);
-            deps.patch(t.id, p);
+            ctx.patch(t.id, p);
           }
           if (cmd.archived) closeTurns(s.id);
         }
@@ -255,5 +224,9 @@ export function createMockCollab(deps: MockCollabDeps, scenario: MockScenario) {
     }
   }
 
-  return { listChildren, answer };
+  return { listCollab, answer };
+}
+
+export function createCollabMockBridge(scenario?: MockScenario): ClientBridge {
+  return createMockBridge((ctx) => createMockCollab(ctx, resolveScenario(scenario)));
 }

@@ -1,4 +1,4 @@
-// 「Hub」设置：Hub 服务、Link 配对与授权、网络与中继。
+// 「Hub」设置：Hub 服务、Link 管理、网络与中继。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
@@ -13,17 +13,17 @@ import {
   Tag,
   TextInput,
 } from "../../components/controls";
-import { isComposing } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
 import * as conn from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { homePath, relAgo } from "../../state/format";
+import { relAgo } from "../../state/format";
 import { readServerLog } from "../../state/workspace";
 import * as hubActions from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useModalBack, useNow } from "../hooks";
+import { FilterInput, filterLogLines, formatBytes } from "../workspace/FilterInput";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
@@ -51,10 +51,8 @@ export function HubServicePage() {
   const busy = useMesh((s) => s.localHubBusy);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
-  const hasLink = useMesh((s) => s.currentLink !== null);
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
   const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
-  const canEdit = online && hasLink;
   const server = connection.state === "connected" ? connection.server : null;
   const isLocal = conn.isOnThisMachine(current);
   const canLocalStart = conn.capabilities().canStartLocalHub;
@@ -67,10 +65,10 @@ export function HubServicePage() {
 
   useEffect(() => {
     disarmStop();
-  }, [hubId, canEdit, disarmStop]);
+  }, [hubId, online, disarmStop]);
   const copyPath = (p: string | undefined, notice: string) => (
     <Button size="xs" disabled={!p} onClick={() => p && copyText(p, notice)}>
-      复制
+      复制路径
     </Button>
   );
   return (
@@ -83,9 +81,9 @@ export function HubServicePage() {
               <EditableText
                 value={hubName}
                 onCommit={(name) => void hubActions.updateHubSettings({ name })}
-                disabled={!canEdit}
-                title={canEdit ? "点击改名" : undefined}
-                className={canEdit ? `${styles.hubName} ${styles.editable}` : styles.hubName}
+                disabled={!online}
+                title={online ? "点击改名" : undefined}
+                className={online ? `${styles.hubName} ${styles.editable}` : styles.hubName}
                 inputClassName={styles.hubNameInput}
               />
             </b>
@@ -102,7 +100,7 @@ export function HubServicePage() {
               </small>
             ) : null}
           </div>
-          {localOutdated || canEdit || canStartHere ? (
+          {localOutdated || online || canStartHere ? (
             <div className={styles.linkActs}>
               {localOutdated ? (
                 <Button
@@ -115,7 +113,7 @@ export function HubServicePage() {
                   {busy ? "重启中…" : "重启换新"}
                 </Button>
               ) : null}
-              {canEdit ? (
+              {online ? (
                 <Button
                   variant="danger"
                   size="sm"
@@ -146,18 +144,15 @@ export function HubServicePage() {
         <Row label="地址">
           <Value>{current?.lanUrls[0]?.replace(/^wss?:\/\/|\/ws$/g, "") ?? "—"}</Value>
         </Row>
-        <Row
-          label="空闲休眠"
-          hint="会话闲置超过该时长，就关闭它在后台的 CLI 进程以节省资源；下次发消息时自动重启并接上原对话。"
-        >
+        <Row label="空闲休眠" hint="超时自动休眠后台进程，下次发消息时恢复。">
           <Select
             value={String(idleMinutes ?? "")}
-            disabled={!canEdit || idleMinutes === null}
+            disabled={!online || idleMinutes === null}
             groups={[{ options: idleOptions(idleMinutes) }]}
             onChange={(v) => void hubActions.updateHubSettings({ idleMinutes: Number(v) })}
           />
         </Row>
-        <Row label="数据目录" sub={server?.data_dir ? homePath(server.data_dir) : "—"} mono>
+        <Row label="数据目录">
           {canOpenLocal && server?.data_dir ? (
             <Button size="xs" onClick={() => conn.openLocalPath(server.data_dir)}>
               打开
@@ -166,8 +161,8 @@ export function HubServicePage() {
             copyPath(server?.data_dir, "已复制数据目录路径")
           )}
         </Row>
-        <Row label="日志" sub={server?.log_path ? homePath(server.log_path) : "—"} mono>
-          {canEdit ? (
+        <Row label="日志">
+          {online ? (
             <Button size="xs" onClick={() => setLogOpen(true)}>
               查看
             </Button>
@@ -176,7 +171,7 @@ export function HubServicePage() {
           )}
         </Row>
       </Card>
-      <ProcessCard online={canEdit} />
+      <ProcessCard online={online} />
       {logOpen ? (
         <ServerLogModal
           logPath={server?.log_path ?? null}
@@ -222,25 +217,7 @@ function ServerLogModal(props: {
     void load();
   }, [load]);
 
-  const filterResult = useMemo(() => {
-    const tokens = filter.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0 || !content) {
-      return { active: false, text: content, matched: 0, total: 0 };
-    }
-    const lines = content.split("\n");
-    const kept = lines.filter((line) => {
-      const lower = line.toLowerCase();
-      return tokens.every((tok) => lower.includes(tok));
-    });
-    return { active: true, text: kept.join("\n"), matched: kept.length, total: lines.length };
-  }, [content, filter]);
-
-  const sizeText =
-    sizeBytes >= 1024 * 1024
-      ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`
-      : sizeBytes >= 1024
-        ? `${(sizeBytes / 1024).toFixed(1)} KB`
-        : `${sizeBytes} B`;
+  const filterResult = useMemo(() => filterLogLines(content, filter), [content, filter]);
 
   const displayContent =
     loading && !content
@@ -255,7 +232,7 @@ function ServerLogModal(props: {
     <Dialog title="Hub 服务日志" onClose={props.onClose}>
       <div className={styles.logBar}>
         <span className={styles.logMeta}>
-          {sizeText}
+          {formatBytes(sizeBytes)}
           {truncated ? " · 仅显示末尾 500 行" : ""}
           {filterResult.active ? ` · 匹配 ${filterResult.matched} / ${filterResult.total} 行` : ""}
         </span>
@@ -277,33 +254,14 @@ function ServerLogModal(props: {
           ) : null}
         </div>
       </div>
-      <div className={styles.logFilter}>
-        <Icon name="search" size={13} />
-        <input
-          type="text"
-          value={filter}
-          placeholder="筛选日志（多关键词用空格分隔）…"
-          aria-label="筛选 Hub 服务日志"
-          onChange={(e) => setFilter(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape" && !isComposing(e) && filter) {
-              e.preventDefault();
-              e.stopPropagation();
-              setFilter("");
-            }
-          }}
-        />
-        {filter ? (
-          <button
-            type="button"
-            className={styles.logFilterClear}
-            aria-label="清空筛选"
-            onClick={() => setFilter("")}
-          >
-            <Icon name="x" size={12} />
-          </button>
-        ) : null}
-      </div>
+      <FilterInput
+        className={styles.logFilter}
+        value={filter}
+        placeholder="筛选日志（多关键词用空格分隔）…"
+        ariaLabel="筛选 Hub 服务日志"
+        clearLabel="清空筛选"
+        onChange={setFilter}
+      />
       <pre ref={preRef} className={styles.logPre}>
         {displayContent}
       </pre>
@@ -315,7 +273,7 @@ export function LinksPage() {
   const hubId = useMesh((s) => s.hubId);
   const links = useMesh((s) => s.links);
   const currentLink = useMesh((s) => s.currentLink);
-  const canEdit = useMesh((s) => s.connection.state === "connected") && currentLink !== null;
+  const online = useMesh((s) => s.connection.state === "connected");
   const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const { armed, trigger, disarm } = useConfirmAction();
@@ -330,10 +288,10 @@ export function LinksPage() {
     setPair(null);
     setBusyKey(null);
     disarm();
-  }, [hubId, canEdit, disarm]);
+  }, [hubId, online, disarm]);
 
   const run = async <T,>(key: string, task: () => Promise<T>, onDone?: (res: T) => void) => {
-    if (busyKey || !canEdit) return;
+    if (busyKey || !online) return;
     const epoch = conn.currentHubEpoch();
     setBusyKey(key);
     try {
@@ -375,18 +333,16 @@ export function LinksPage() {
           </div>
         ) : (
           <Row label="添加新 Link">
-            <div className={styles.linkActs}>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={!canEdit || busy}
-                onClick={() =>
-                  void run("pair", hubActions.createPairingCode, (res) => res && setPair(res))
-                }
-              >
-                {busyKey === "pair" ? "生成中…" : "生成配对码"}
-              </Button>
-            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!online || busy}
+              onClick={() =>
+                void run("pair", hubActions.createPairingCode, (res) => res && setPair(res))
+              }
+            >
+              {busyKey === "pair" ? "生成中…" : "生成配对码"}
+            </Button>
           </Row>
         )}
       </Card>
@@ -412,16 +368,14 @@ export function LinksPage() {
               sub={sub}
             >
               {!currentLink || isSelf ? null : (
-                <div className={styles.linkActs}>
-                  <Button
-                    size="xs"
-                    variant={revoking ? "danger" : undefined}
-                    disabled={!canEdit || busy}
-                    onClick={() => act(rk, () => hubActions.revokeLink(d.id))}
-                  >
-                    {busyKey === rk ? "踢出中…" : revoking ? "确认踢出" : "踢下线"}
-                  </Button>
-                </div>
+                <Button
+                  size="xs"
+                  variant={revoking ? "danger" : undefined}
+                  disabled={!online || busy}
+                  onClick={() => act(rk, () => hubActions.revokeLink(d.id))}
+                >
+                  {busyKey === rk ? "踢出中…" : revoking ? "确认踢出" : "踢下线"}
+                </Button>
               )}
             </Row>
           );
@@ -434,9 +388,7 @@ export function LinksPage() {
 export function NetworkPage() {
   const { current, online, meta } = useHubStatus();
   const relayUrl = useMesh((s) => s.relayUrl);
-  const hasLink = useMesh((s) => s.currentLink !== null);
-  const canEditHub = online && hasLink;
-  const savedRelay = canEditHub ? (relayUrl ?? "") : (current?.relayUrl ?? "");
+  const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
   const [draftRelay, setDraftRelay] = useState(savedRelay);
 
   useEffect(() => {
@@ -449,11 +401,7 @@ export function NetworkPage() {
     <>
       <Group title="连接" />
       <Card>
-        <Row
-          label="连接方式"
-          sub={meta}
-          hint="自动优先直连，无法直连时使用中继。手动指定后，断线也只重试该方式。"
-        >
+        <Row label="连接方式" sub={meta} hint="自动优先局域网直连，不通时走中继。">
           {current ? (
             <Segmented
               value={current.networkMode}
@@ -468,20 +416,20 @@ export function NetworkPage() {
           )}
         </Row>
         {current?.networkMode === "relay_only" && !current.relayUrl ? (
-          <Row label="未配置中继地址" sub="请切回自动，或直接填写中继地址后保存。" />
+          <Row label="未配置中继地址" sub="切回自动或填写中继地址后保存。" />
         ) : null}
         {current ? (
           <>
             <Row
               label="中继地址"
               hint={
-                canEditHub
-                  ? "填写自建 WSS 中继地址（支持 ?token=口令；保存后口令只写不回显），留空保存则关闭远程中继。"
-                  : "当前离线，仅更新本机连接用的中继地址并立即重连，不会修改 Hub 配置。"
+                online
+                  ? "自建 WSS 中继地址，支持 ?token= 口令；留空关闭。"
+                  : "离线时仅修改本机连接地址并重连。"
               }
             >
               <Value tone={savedRelay ? undefined : "off"}>
-                {savedRelay ? (canEditHub ? "已启用" : "仅本机") : "未配置"}
+                {savedRelay ? (online ? "已启用" : "仅本机") : "未配置"}
               </Value>
             </Row>
             <div className={styles.row}>
@@ -497,7 +445,7 @@ export function NetworkPage() {
                 disabled={!dirty}
                 onClick={() => {
                   const next = draftRelay.trim();
-                  if (canEditHub) void hubActions.updateHubSettings({ relayUrl: next });
+                  if (online) void hubActions.updateHubSettings({ relayUrl: next });
                   else void hubActions.setHubNetwork({ relayUrl: next });
                 }}
               >

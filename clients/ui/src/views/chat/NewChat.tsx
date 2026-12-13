@@ -22,7 +22,6 @@ export function NewChat(props: {
   const providers = useMesh((s) => s.providers);
   const enabled = useMesh((s) => s.enabledModels);
   const modelPrefs = useMesh((s) => s.modelPrefs);
-  const hasLink = useMesh((s) => s.currentLink !== null);
   const [last] = useState(() => {
     const prefs = usePrefs.getState();
     const hub = useMesh.getState().hubId;
@@ -44,7 +43,7 @@ export function NewChat(props: {
   const choice = resolved?.choice ?? null;
   const model = resolved?.model;
   const picking = !noDir && (!dir || browse);
-  const mode = hasLink ? (permission ?? last.permission) : "ask";
+  const mode = permission ?? last.permission;
   return (
     <section className={styles.screen}>
       <header className={styles.header}>

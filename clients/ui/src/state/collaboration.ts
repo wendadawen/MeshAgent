@@ -1,8 +1,8 @@
 // 对话内协作状态与按轮只读回放：复用 useMesh，以 collab_turn_updated 单调升级，按 Hub+父子+轮次隔离。
 
 import type { CollabChild, CollabTurn, EventEnvelope, Session } from "../protocol";
-import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { errorText, reportError, toError, unexpected } from "./errors";
+import { currentHubEpoch, invoke, isHubEpoch } from "./rpc";
 import { isStatusBusy } from "./selectors";
 import { useMesh } from "./store";
 
@@ -243,7 +243,7 @@ export function patchCollabOnSessionUpdated(
   };
 }
 
-export function isAttachedCollabChild(
+export function isCollabChild(
   sessions: readonly Session[],
   collabs: Record<string, CollabChild[]>,
   sessionId: string,
@@ -256,19 +256,13 @@ export function isAttachedCollabChild(
 
 export function summarizeCollab(children: readonly CollabChild[]) {
   const counts = { waiting: 0, running: 0, error: 0, interrupted: 0, done: 0 };
-  let totalRounds = 0;
-  let hasAttached = false;
   for (const c of children) {
-    totalRounds += c.turns.length;
-    if (!c.archived) hasAttached = true;
     counts[childState(c)] += 1;
   }
   return {
     ...counts,
     total: children.length,
-    totalRounds,
-    hasAttached,
-    hasBusyAttached: counts.running + counts.waiting > 0,
+    hasBusy: counts.running + counts.waiting > 0,
   };
 }
 
@@ -284,9 +278,7 @@ export function isCollabAllSettledAndHandled(children: readonly CollabChild[]): 
 }
 
 export function canInterruptAll(session: Session, children: readonly CollabChild[]): boolean {
-  if (session.archived || session.parent_id) return false;
-  const s = summarizeCollab(children);
-  return s.hasAttached && s.hasBusyAttached;
+  return !session.archived && !session.parent_id && summarizeCollab(children).hasBusy;
 }
 
 /** 仅在重连或脏状态时有限补取一次协作快照（limit=1），绝不覆盖草稿或时间线。 */

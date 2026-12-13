@@ -86,8 +86,6 @@ export interface QuestionPart {
   kind: "question";
   id: string;
   ts: number;
-  prompt: string;
-  options: QuestionOption[];
   items: QuestionItem[];
   deferred: boolean;
   answer: string | null;
@@ -115,11 +113,9 @@ export interface StreamSample {
 /** 回合首输出锚点与流式块计数（支持跨页合并，缺数据时留空）。 */
 export interface TurnTimingData {
   firstOutputAt: number | null;
-  firstOutputKind: "think" | "text" | null;
   firstEstTokens: number;
   preBlocked: boolean;
   streamChunks: number;
-  totalEstTokens: number;
 }
 
 /** 会话上下文用量变化采样点（直接复用协议定义，前后端零重复）。 */
@@ -171,8 +167,6 @@ export interface TurnEntry {
 export interface SwitchNoteMeta {
   provider: ProviderKind;
   model: string;
-  hasContext: boolean;
-  resumed: boolean;
 }
 
 export type Entry =
@@ -188,12 +182,8 @@ export interface Timeline {
   /** 当前时间线已加载的最早事件序号（作为向前翻页游标）。 */
   firstSeq: number | null;
   lastSeq: number;
-  /** 「新消息」提示游标，原生子代理快照只推进去重游标 lastSeq。 */
-  lastChatSeq: number;
   /** 是否已向 Hub 拉取过初始历史。 */
   loaded: boolean;
-  /** 本时间线是否已触达清屏边界（触达后不再向前翻页）。 */
-  cleared: boolean;
   /** 服务端是否还有更早的历史事件可向前加载。 */
   hasMore: boolean;
   /** 是否正在向前翻页加载更早消息。 */

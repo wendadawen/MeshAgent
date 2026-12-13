@@ -147,7 +147,6 @@ function InboxPopover(props: { items: PendingItem[]; onOpen: (sessionId: string)
   return (
     <Popover placement="below-start" className={ibxStyles.ibx}>
       <MenuTitle>待处理 · {list.length}</MenuTitle>
-      {list.length === 0 ? <div className={ibxStyles.ibxEmpty}>没有待处理</div> : null}
       {list.map((item) => {
         const s = sessions.find((x) => x.id === item.sessionId);
         const parent = s?.parent_id ? sessions.find((x) => x.id === s.parent_id) : null;

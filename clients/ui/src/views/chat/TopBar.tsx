@@ -6,15 +6,7 @@ import { Icon } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { rename } from "../../state/actions";
-import {
-  formatResetIn,
-  limit,
-  sessionDir,
-  tailPath,
-  titleOf,
-  tokens,
-  VENDOR_NAME,
-} from "../../state/format";
+import { formatResetIn, limit, tailPath, titleOf, tokens, VENDOR_NAME } from "../../state/format";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
@@ -51,10 +43,6 @@ export function TopBar(props: {
   const closeInfo = useCallback(() => setInfoOpen(false), []);
   useDismiss(infoRef, infoOpen, closeInfo);
   const now = useNow(60_000);
-  const dataDir = useMesh((s) =>
-    s.connection.state === "connected" ? s.connection.server.data_dir : null,
-  );
-  const dir = sessionDir(session, dataDir);
   const ctx = contextText(session);
   const pct = contextPercent(session);
   const quota = resolveSessionQuota(quotas, session.provider, session.model);
@@ -94,14 +82,16 @@ export function TopBar(props: {
           className={styles.title}
           inputClassName={styles.titleInput}
         />
-        <button
-          type="button"
-          className={styles.path}
-          title={dir}
-          onClick={() => copyText(dir, "已复制路径")}
-        >
-          {tailPath(dir, 3)}
-        </button>
+        {session.cwd ? (
+          <button
+            type="button"
+            className={styles.path}
+            title={session.cwd}
+            onClick={() => copyText(session.cwd!, "已复制路径")}
+          >
+            {tailPath(session.cwd, 3)}
+          </button>
+        ) : null}
       </div>
 
       <div className={styles.anchor} ref={infoRef}>
@@ -132,7 +122,7 @@ export function TopBar(props: {
 
       {props.onToggleSearch ? (
         <IconButton
-          title="搜索当前会话 (⌘F)"
+          title="搜索当前会话"
           active={Boolean(props.searchOpen)}
           onClick={props.onToggleSearch}
         >

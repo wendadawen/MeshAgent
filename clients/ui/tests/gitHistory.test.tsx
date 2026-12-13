@@ -31,7 +31,6 @@ it("列表以单行标题为主，分支经过其他提交时不断线，点击�
   vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
     branch: "main",
     branches: [],
-    dirty_count: 0,
     dirty_files: [],
     commits: history,
   });

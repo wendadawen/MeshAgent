@@ -70,7 +70,7 @@ export async function ensureLoaded(sessionId: string) {
     const timeline = {
       ...folded,
       loaded: true,
-      hasMore: folded.cleared ? false : detail.has_more,
+      hasMore: detail.has_more,
       loadingMore: false,
     };
     useMesh.setState((s) => {
@@ -107,7 +107,7 @@ export async function ensureLoaded(sessionId: string) {
   }
 }
 
-/** 按当前最早事件序号向前翻页加载更早消息（防并发重复请求、清屏边界死循环与切 Hub 串台）。 */
+/** 按当前最早事件序号向前翻页加载更早消息（防并发重复请求与切 Hub 串台）。 */
 export async function loadEarlier(sessionId: string) {
   const epoch = currentHubEpoch();
   const state = useMesh.getState();
@@ -116,7 +116,6 @@ export async function loadEarlier(sessionId: string) {
     !state.hubId ||
     !current ||
     !current.hasMore ||
-    current.cleared ||
     current.loadingMore ||
     current.firstSeq === null
   ) {

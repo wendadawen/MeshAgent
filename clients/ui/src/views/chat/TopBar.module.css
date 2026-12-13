@@ -219,7 +219,7 @@
 
 @media (max-width: 959px) {
   .top {
-    padding-inline: var(--radius-sm);
+    padding-inline: var(--space-2);
     gap: 0;
   }
   .top > button,
@@ -230,7 +230,7 @@
   }
   .ctx {
     background: transparent;
-    padding-inline: var(--radius-sm);
+    padding-inline: var(--space-2);
     font-size: var(--fs-sm);
   }
   .title {

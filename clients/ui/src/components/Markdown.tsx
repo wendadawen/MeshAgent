@@ -7,7 +7,6 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -19,9 +18,9 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Icon } from "./Icon";
-import { MermaidBlock } from "./MermaidBlock";
+import { MermaidBlock, useCopyFeedback } from "./MermaidBlock";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
-import { normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
+import { matchFenceOpen, normalizeMathDelimiters, remarkSafeMath } from "./remarkSafeMath";
 import styles from "./Markdown.module.css";
 
 interface HastNode {
@@ -56,9 +55,7 @@ function langOf(node: HastNode | undefined): string {
 
 function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   const { streaming, onCopy } = useContext(MarkdownCtx);
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef(0);
-  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+  const { copied, copy } = useCopyFeedback(onCopy);
 
   const lang = langOf(props.node);
 
@@ -67,22 +64,8 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
     return <MermaidBlock code={raw} streaming={streaming} onCopy={onCopy} />;
   }
 
-  const copy = () => {
-    // 仅在点击复制时遍历 AST 提取代码原文，避免每次渲染重复遍历高亮节点。
-    const raw = textOf(props.node).replace(/\n$/, "");
-    const task = onCopy
-      ? onCopy(raw)
-      : navigator.clipboard?.writeText(raw).then(
-          () => true,
-          () => false,
-        );
-    void task?.then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
-    });
-  };
+  // 仅在点击复制时遍历 AST 提取代码原文，避免每次渲染重复遍历高亮节点。
+  const onClickCopy = () => copy(textOf(props.node).replace(/\n$/, ""));
   return (
     <div className={styles.cb}>
       <div className={styles.cbHead}>
@@ -90,7 +73,7 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
         <button
           type="button"
           className={copied ? `${styles.cbCopy} ${styles.cbDone}` : styles.cbCopy}
-          onClick={copy}
+          onClick={onClickCopy}
         >
           <Icon name={copied ? "check" : "copy"} size={13} />
           {copied ? "已复制" : "复制"}
@@ -265,16 +248,11 @@ function splitStreamingBlocks(source: string): string[] {
       if (fenceCloseRe.test(line)) fenceCloseRe = null;
       continue;
     }
-    const fenceOpen = line.match(/^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})/);
-    if (fenceOpen && fenceOpen[1]) {
-      const marker = fenceOpen[1];
-      const rest = line.slice(fenceOpen[0].length);
-      if (marker[0] === "~" || !rest.includes("`")) {
-        const ch = marker[0] ?? "`";
-        fenceCloseRe = new RegExp(`^[ \\t]*(?:>[ \\t]?)*[ \\t]*${ch}{${marker.length},}[ \\t]*$`);
-        buf.push(line);
-        continue;
-      }
+    const closeRe = matchFenceOpen(line);
+    if (closeRe) {
+      fenceCloseRe = closeRe;
+      buf.push(line);
+      continue;
     }
     if (/^[ \t]*\$\$[ \t]*$/.test(line)) {
       inMathBlock = !inMathBlock;

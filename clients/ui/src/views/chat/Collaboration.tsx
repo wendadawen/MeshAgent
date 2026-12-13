@@ -368,9 +368,13 @@ const ReadOnlyPart = memo(function ReadOnlyPart({
     : part.answer !== null
       ? `已回答：${part.answer}`
       : "待回答";
+  const prompt = part.items
+    .map((it) => it.prompt.trim())
+    .filter(Boolean)
+    .join(" / ");
   return (
     <div className={styles.note}>
-      提问 · {part.prompt} · {label}
+      提问 · {prompt} · {label}
     </div>
   );
 });

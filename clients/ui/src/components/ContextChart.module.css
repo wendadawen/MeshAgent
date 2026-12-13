@@ -135,8 +135,3 @@
   color: var(--color-warn);
   font-weight: 500;
 }
-
-.footHint {
-  margin-left: auto;
-  color: var(--color-text-4);
-}

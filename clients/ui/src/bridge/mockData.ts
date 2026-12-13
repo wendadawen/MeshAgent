@@ -1,9 +1,82 @@
-// 浏览器模拟桥的初始数据：四家厂商、示例会话与历史事件（含 Cursor 代码引用格式等真实内容）。
+// 浏览器模拟桥的初始数据：四家厂商、示例会话与历史事件。
 
-import type { DirEntryInfo, Event, ProviderInfo, Session } from "../protocol";
+import type {
+  DirEntryInfo,
+  Event,
+  ModelInfo,
+  ProviderInfo,
+  QuestionItem,
+  Session,
+} from "../protocol";
+
+type TurnUsage = NonNullable<Extract<Event, { type: "turn_finished" }>["usage"]>;
 
 export const HOME = "/Users/me";
 export const PROJECT = `${HOME}/code/MeshAgent`;
+
+export const DEMO_USAGE: TurnUsage = {
+  input_tokens: 3200,
+  output_tokens: 420,
+  total_tokens: 3620,
+  cache_read_tokens: 2400,
+  cache_creation_tokens: 0,
+};
+
+export const DEMO_QUESTION_ITEMS: QuestionItem[] = [
+  {
+    id: "q-0",
+    prompt: "要继续修改文件吗？",
+    options: [
+      { id: "a", label: "继续修改" },
+      { id: "b", label: "先不改" },
+    ],
+    multi_select: false,
+  },
+];
+
+export const DEMO_REPLY_OK =
+  "## 结论\n\n目录结构清晰，入口在 `crates/server`：\n\n```12:15:crates/server/src/lib.rs\npub fn start() {}\n```\n\n- 共 4 个包\n- **没有**循环依赖";
+
+export function turnDoneEvent(
+  turnId: string,
+  s: Session | undefined,
+  opts: {
+    ok: boolean;
+    interrupted: boolean;
+    durationMs: number;
+    model: string | null;
+    usage: TurnUsage | null;
+  },
+): Event {
+  return {
+    type: "turn_finished",
+    turn_id: turnId,
+    ok: opts.ok,
+    interrupted: opts.interrupted,
+    error: null,
+    duration_ms: opts.durationMs,
+    wait_ms: 0,
+    model: opts.model,
+    provider: s?.provider ?? null,
+    usage: opts.usage,
+  };
+}
+
+const STD_EFFORTS = ["low", "medium", "high", "xhigh"];
+
+const mkModel = (id: string, label: string, extra?: Partial<ModelInfo>): ModelInfo => ({
+  id,
+  label,
+  efforts: [],
+  default_effort: null,
+  supports_fast: false,
+  supports_thinking: false,
+  default_thinking: false,
+  supports_image: true,
+  context_tiers: [],
+  default_context_tier: null,
+  ...extra,
+});
 
 export const PROVIDERS: ProviderInfo[] = [
   {
@@ -17,30 +90,14 @@ export const PROVIDERS: ProviderInfo[] = [
     default_model: "grok-4.7",
     auto_compact: { mode: "cloud_managed" },
     models: [
-      {
-        id: "grok-4.7",
-        label: "Grok 4.7",
-        efforts: ["low", "medium", "high", "xhigh"],
+      mkModel("grok-4.7", "Grok 4.7", {
+        efforts: STD_EFFORTS,
         default_effort: "medium",
         supports_fast: true,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
         context_tiers: ["256k"],
         default_context_tier: "256k",
-      },
-      {
-        id: "composer-2.5",
-        label: "Composer 2.5",
-        efforts: [],
-        default_effort: null,
-        supports_fast: true,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
-        context_tiers: [],
-        default_context_tier: null,
-      },
+      }),
+      mkModel("composer-2.5", "Composer 2.5", { supports_fast: true }),
     ],
   },
   {
@@ -54,18 +111,7 @@ export const PROVIDERS: ProviderInfo[] = [
     default_model: "gemini-4-neon",
     auto_compact: { mode: "fixed_default", default_label: "~512K" },
     models: [
-      {
-        id: "gemini-4-neon",
-        label: "Gemini 4 Neon",
-        efforts: ["low", "medium", "high", "xhigh"],
-        default_effort: "high",
-        supports_fast: false,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
-        context_tiers: [],
-        default_context_tier: null,
-      },
+      mkModel("gemini-4-neon", "Gemini 4 Neon", { efforts: STD_EFFORTS, default_effort: "high" }),
     ],
   },
   {
@@ -84,30 +130,12 @@ export const PROVIDERS: ProviderInfo[] = [
       presets: ["off", "900000"],
     },
     models: [
-      {
-        id: "gpt-5.6-sol",
-        label: "GPT-5.6 Sol",
-        efforts: ["low", "medium", "high", "xhigh"],
-        default_effort: "medium",
-        supports_fast: false,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
-        context_tiers: [],
-        default_context_tier: null,
-      },
-      {
-        id: "gpt-5.6-mini",
-        label: "GPT-5.6 Mini",
+      mkModel("gpt-5.6-sol", "GPT-5.6 Sol", { efforts: STD_EFFORTS, default_effort: "medium" }),
+      mkModel("gpt-5.6-mini", "GPT-5.6 Mini", {
         efforts: ["minimal", "low", "medium", "high"],
         default_effort: "medium",
-        supports_fast: false,
-        supports_thinking: false,
-        default_thinking: false,
         supports_image: false,
-        context_tiers: [],
-        default_context_tier: null,
-      },
+      }),
     ],
   },
   {
@@ -126,18 +154,12 @@ export const PROVIDERS: ProviderInfo[] = [
       presets: ["off", "85%", "95%"],
     },
     models: [
-      {
-        id: "sonnet",
-        label: "Sonnet",
-        efforts: ["low", "medium", "high", "xhigh", "max"],
+      mkModel("sonnet", "Sonnet", {
+        efforts: [...STD_EFFORTS, "max"],
         default_effort: "high",
-        supports_fast: false,
-        supports_thinking: false,
-        default_thinking: false,
-        supports_image: true,
         context_tiers: ["200k", "1m"],
         default_context_tier: "200k",
-      },
+      }),
     ],
   },
 ];
@@ -222,28 +244,15 @@ export function initialSessions(): Session[] {
       provider: "codex",
       model: "gpt-5.6-mini",
       archived: true,
-      status: "idle",
       updated_at: ago(20_000),
     }),
   ];
 }
 
-const CITATION_REPLY = [
-  "配置文件在这里：",
-  "",
-  "```1:7:/Users/me/.cursor/cli-config.json",
-  "{",
-  '  "permissions": { "allow": ["Shell(ls)"] }',
-  "}",
-  "```",
-  "",
-  "## ",
-  "",
-  "- `permissions.allow` 控制无需确认的命令",
-  "- 改完后**重启会话**生效",
-].join("\n");
+const CITATION_REPLY =
+  '配置文件在这里：\n\n```1:7:/Users/me/.cursor/cli-config.json\n{\n  "permissions": { "allow": ["Shell(ls)"] }\n}\n```\n\n- `permissions.allow` 控制无需确认的命令\n- 改完后**重启会话**生效';
 
-/** 每个会话的历史事件（时间戳在回放时按顺序生成）。 */
+/** 每个会话的示例历史事件。 */
 export function seedEvents(): { sessionId: string; event: Event }[] {
   const out: { sessionId: string; event: Event }[] = [];
   const add = (sessionId: string, events: Event[]) =>
@@ -266,31 +275,37 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       cache_creation_tokens: 900,
     },
   });
+  const tool = (id: string, name: string, input: string, ok: boolean, output: string): Event[] => [
+    { type: "tool_started", call_id: id, name, input_summary: input },
+    { type: "tool_finished", call_id: id, ok, output_summary: output },
+  ];
+
   add("s-cursor", [
     { type: "user_message", text: "cli 的权限配置在哪里？", images: [] },
     { type: "turn_started", turn_id: "c1", kind: "chat" },
     { type: "thinking_delta", text: "先读取 Cursor CLI 的配置文件，确认权限字段的位置。" },
-    {
-      type: "tool_started",
-      call_id: "c1-read",
-      name: "read",
-      input_summary: "Read /Users/me/.cursor/cli-config.json",
-    },
-    {
-      type: "tool_finished",
-      call_id: "c1-read",
-      ok: true,
-      output_summary: '{\n  "permissions": { "allow": ["Shell(ls)"] }\n}',
-    },
+    ...tool(
+      "c1-read",
+      "read",
+      "Read /Users/me/.cursor/cli-config.json",
+      true,
+      '{\n  "permissions": { "allow": ["Shell(ls)"] }\n}',
+    ),
     { type: "text_delta", text: CITATION_REPLY },
     done("c1", 12_400, "grok-4.7 · medium"),
   ]);
+
   const appr: Event[] = [
     { type: "user_message", text: "连续发起 3 次权限审批", images: [] },
     { type: "turn_started", turn_id: "x1", kind: "chat" },
   ];
-  ["uname -m", "sw_vers -productVersion", "date +%Y-%m-%d"].forEach((cmd, i) => {
+  [
+    ["uname -m", "arm64"],
+    ["sw_vers -productVersion", "27.0"],
+    ["date +%Y-%m-%d", "2026-12-05"],
+  ].forEach(([cmd, res], i) => {
     const id = `ap${i}`;
+    const summary = `/bin/zsh -lc '${cmd}'`;
     appr.push(
       {
         type: "approval_requested",
@@ -298,45 +313,29 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
           id,
           session_id: "s-codex",
           tool_name: "shell",
-          summary: `/bin/zsh -lc '${cmd}'`,
+          summary,
           detail: `第 ${i + 1} 次审批`,
           created_at: 0,
         },
       },
       { type: "approval_resolved", approval_id: id, decision: "allow" },
-      {
-        type: "tool_started",
-        call_id: `x1-${i}`,
-        name: "shell",
-        input_summary: `/bin/zsh -lc '${cmd}'`,
-      },
-      {
-        type: "tool_finished",
-        call_id: `x1-${i}`,
-        ok: true,
-        output_summary: ["arm64", "27.0", "2026-12-05"][i] ?? "",
-      },
+      ...tool(`x1-${i}`, "shell", summary, true, res ?? ""),
       { type: "text_delta", text: `第 ${i + 1} 次审批通过。\n\n` },
     );
   });
   appr.push(done("x1", 37_700, "gpt-5.6-sol · medium"));
   add("s-codex", appr);
+
   add("s-claude", [
     { type: "user_message", text: "把 storage 的 schema 迁移到 v7。", images: [] },
     { type: "turn_started", turn_id: "e1", kind: "chat" },
-    {
-      type: "tool_started",
-      call_id: "e1-sh",
-      name: "Bash",
-      input_summary: "cargo run -p mesh-server -- migrate --to 7",
-    },
-    {
-      type: "tool_finished",
-      call_id: "e1-sh",
-      ok: false,
-      output_summary:
-        "error: migration 0007_threads.sql failed\n  duplicate column name: thread_id",
-    },
+    ...tool(
+      "e1-sh",
+      "Bash",
+      "cargo run -p mesh-server -- migrate --to 7",
+      false,
+      "error: migration 0007_threads.sql failed\n  duplicate column name: thread_id",
+    ),
     { type: "text_delta", text: "迁移失败：`thread_id` 列已存在，需要先把迁移改为幂等写法。" },
     {
       type: "turn_finished",
@@ -351,14 +350,16 @@ export function seedEvents(): { sessionId: string; event: Event }[] {
       usage: null,
     },
   ]);
+
   add("s-loose", [
     { type: "user_message", text: "什么时候必须显式写生命周期标注？", images: [] },
     { type: "turn_started", turn_id: "l1", kind: "chat" },
     {
       type: "text_delta",
-      text: "当函数返回引用、且编译器无法推断它借用自哪个参数时，必须显式标注：\n\n```rust\nfn longest<'a>(a: &'a str, b: &'a str) -> &'a str {\n    // 返回值与两个参数活得一样久\n    if a.len() > b.len() { a } else { b }\n}\n```",
+      text: "当函数返回引用、且编译器无法推断它借用自哪个参数时，必须显式标注：\n\n```rust\nfn longest<'a>(a: &'a str, b: &'a str) -> &'a str {\n    if a.len() > b.len() { a } else { b }\n}\n```",
     },
     done("l1", 6_300, "gemini-4-neon · high"),
   ]);
+
   return out;
 }

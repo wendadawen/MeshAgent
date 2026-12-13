@@ -10,7 +10,7 @@ import type {
 import type { CollabChild, EventEnvelope } from "../protocol";
 import {
   applyCollabTurnUpdated,
-  isAttachedCollabChild,
+  isCollabChild,
   patchCollabOnSessionUpdated,
   type CollabTurnEventsState,
 } from "./collaboration";
@@ -40,14 +40,8 @@ import type {
   ToastTone,
 } from "./types";
 
-export interface MeshState {
-  /** 本 Link 保存的 Hub（按添加顺序）。 */
-  hubs: HubEntry[];
-  /** 当前所选 Hub；还没有任何 Hub 时为 null。 */
-  hubId: string | null;
-  connection: HubConnectionState;
-  /** 当前 Hub 的名称（连上后以 Hub 设置为准，断线后仍保留）。 */
-  hubName: string;
+/** 归属单台 Hub 的全部会话与控制面状态切片（切 Hub 时由 createEmptyHubState 原子清零）。 */
+export interface HubScopedState {
   /** Hub 空闲休眠分钟数（0 表示不休眠），连上并拉取设置前为 null。 */
   idleMinutes: number | null;
   /** Hub 上各厂商自定义启用的模型 ID 表（未包含某厂商键表示该厂商全部启用）。 */
@@ -64,9 +58,6 @@ export interface MeshState {
   relayUrl: string | null;
   /** 各厂商本机登录态、官方剩余额度与本地统计。 */
   quotas: ProviderQuota[];
-  /** 同机 Hub 状态（只有能在本机启动 Hub 的平台才有意义）。 */
-  localHub: LocalHubStatus;
-  localHubBusy: boolean;
   /** 本 Link 在当前 Hub 上的身份。 */
   currentLink: LinkInfo | null;
   providers: ProviderInfo[];
@@ -75,10 +66,6 @@ export interface MeshState {
   processes: SessionProcessInfo[];
   sessions: Session[];
   activeId: string | null;
-  newChat: NewChatDraft | null;
-  mode: "chat" | "settings";
-  settingsPage: string | null;
-  narrowView: NarrowView;
   queues: Record<string, QueuedMessage[]>;
   runStartedAt: Record<string, number>;
   /** 只为打开过的会话维护时间线。 */
@@ -89,9 +76,6 @@ export interface MeshState {
   collabDirty: Record<string, true>;
   /** 按 Hub + 父子 + 轮次归属缓存的只读协作过程事件。 */
   collabTurnEvents: Record<string, CollabTurnEventsState>;
-  drafts: Record<string, Draft>;
-  /** 仅存内存、按 Hub 隔离的本地草稿缓存（切离主机的草稿及当前主机暂离的新建草稿元信息）。 */
-  hubDrafts: Record<string, HubDraftCache>;
   panels: Record<string, PanelState>;
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
@@ -105,6 +89,27 @@ export interface MeshState {
   } | null;
   /** 待对话视图消费的一次性通知定位目标（消费、切会话、切 Hub 或用户主动操作后清空）。 */
   notificationTarget: ActiveNotificationTarget | null;
+  lastSeq: number;
+}
+
+export interface MeshState extends HubScopedState {
+  /** 本 Link 保存的 Hub（按添加顺序）。 */
+  hubs: HubEntry[];
+  /** 当前所选 Hub；还没有任何 Hub 时为 null。 */
+  hubId: string | null;
+  connection: HubConnectionState;
+  /** 当前 Hub 的名称（连上后以 Hub 设置为准，断线后仍保留）。 */
+  hubName: string;
+  /** 同机 Hub 状态（只有能在本机启动 Hub 的平台才有意义）。 */
+  localHub: LocalHubStatus;
+  localHubBusy: boolean;
+  newChat: NewChatDraft | null;
+  mode: "chat" | "settings";
+  settingsPage: string | null;
+  narrowView: NarrowView;
+  drafts: Record<string, Draft>;
+  /** 仅存内存、按 Hub 隔离的本地草稿缓存（切离主机的草稿及当前主机暂离的新建草稿元信息）。 */
+  hubDrafts: Record<string, HubDraftCache>;
   dialog: Dialog | null;
   lightbox: string | null;
   /** 每次递增都让输入框获得焦点。 */
@@ -112,55 +117,69 @@ export interface MeshState {
   /** 每次审批/提问/上报/解决事件递增，驱动全局「待处理」实时刷新。 */
   pendingVersion: number;
   toasts: Toast[];
-  lastSeq: number;
 }
 
 export type Dialog = { kind: "addHub"; scan?: boolean };
 
-export const useMesh = create<MeshState>()(() => ({
-  hubs: [],
-  hubId: null,
-  connection: { state: "disconnected", reason: null },
-  hubName: "Hub",
-  idleMinutes: null,
-  enabledModels: {},
-  delegatedModels: {},
-  autoCompact: {},
-  browserMcpEnabled: true,
-  modelPrefs: EMPTY_MODEL_PREFS,
-  relayUrl: null,
-  quotas: [],
-  localHub: { supported: false, running: false, pairingCode: null },
-  localHubBusy: false,
-  currentLink: null,
-  providers: [],
-  links: [],
-  externalMcps: [],
-  processes: [],
-  sessions: [],
-  activeId: null,
-  newChat: null,
-  mode: "chat",
-  settingsPage: null,
-  narrowView: "list",
-  queues: {},
-  runStartedAt: {},
+/** 断线重建或漏帧时需清空的实时流与时间线瞬态切片。 */
+export const EMPTY_LIVE_STATE: Pick<
+  HubScopedState,
+  "timelines" | "collabs" | "collabDirty" | "collabTurnEvents" | "queues" | "runStartedAt"
+> = {
   timelines: {},
   collabs: {},
   collabDirty: {},
   collabTurnEvents: {},
+  queues: {},
+  runStartedAt: {},
+};
+
+/** 构造空 Hub 作用域状态，确保初始化与切换 Hub 原子重置全部归属字段、绝不漏清串台。 */
+export function createEmptyHubState(): HubScopedState {
+  return {
+    ...EMPTY_LIVE_STATE,
+    idleMinutes: null,
+    enabledModels: {},
+    delegatedModels: {},
+    autoCompact: {},
+    browserMcpEnabled: true,
+    modelPrefs: EMPTY_MODEL_PREFS,
+    relayUrl: null,
+    quotas: [],
+    currentLink: null,
+    providers: [],
+    links: [],
+    externalMcps: [],
+    processes: [],
+    sessions: [],
+    activeId: null,
+    panels: {},
+    composerInsert: null,
+    fileOpenRequest: null,
+    notificationTarget: null,
+    lastSeq: 0,
+  };
+}
+
+export const useMesh = create<MeshState>()(() => ({
+  ...createEmptyHubState(),
+  hubs: [],
+  hubId: null,
+  connection: { state: "disconnected", reason: null },
+  hubName: "Hub",
+  localHub: { supported: false, running: false, pairingCode: null },
+  localHubBusy: false,
+  newChat: null,
+  mode: "chat",
+  settingsPage: null,
+  narrowView: "list",
   drafts: {},
   hubDrafts: {},
-  panels: {},
-  composerInsert: null,
-  fileOpenRequest: null,
-  notificationTarget: null,
   dialog: null,
   lightbox: null,
   focusTick: 0,
   pendingVersion: 0,
   toasts: [],
-  lastSeq: 0,
 }));
 
 const TOAST_MS = 2000;
@@ -378,7 +397,7 @@ export function ingest(batch: EventEnvelope[]): Alert[] {
         pendingVersion += 1;
         if (
           !ev.interrupted &&
-          !isAttachedCollabChild(sessions, collabs, sid) &&
+          !isCollabChild(sessions, collabs, sid) &&
           (!ev.ok || !hasPendingParentWork(sessions, queues, sid))
         ) {
           pushAlert(sid, ev.ok ? "done" : "failed", ev.error, { turnId: ev.turn_id });

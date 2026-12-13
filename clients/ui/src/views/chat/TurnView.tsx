@@ -230,8 +230,6 @@ const PartView = memo(function PartView(props: {
     case "question":
       return (
         <QuestionCard
-          prompt={part.prompt}
-          options={part.options}
           items={part.items}
           answer={part.answer}
           by={part.by}

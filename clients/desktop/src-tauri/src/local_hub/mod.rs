@@ -68,10 +68,15 @@ impl LocalHub {
             };
         };
         let running = proc::is_ready(&dir).await;
+        let pairing_code = if running {
+            proc::read_pairing_code(&dir).await
+        } else {
+            None
+        };
         LocalHubStatus {
             supported: true,
             running,
-            pairing_code: running.then(|| proc::read_pairing_code(&dir)).flatten(),
+            pairing_code,
         }
     }
 
@@ -82,7 +87,9 @@ impl LocalHub {
         if proc::is_ready(&dir).await {
             return Ok(());
         }
-        std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建数据目录: {err}"))?;
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|err| format!("无法创建数据目录: {err}"))?;
 
         // 若上次拉起的 Hub 正在收尾退出（如刚收到 StopHub），先等待其彻底退出；超时仍未就绪则强制终止再重启。
         if !self.need_spawn()? {
@@ -110,7 +117,7 @@ impl LocalHub {
             if proc::is_ready(&dir).await {
                 return Ok(());
             }
-            let _ = std::fs::remove_file(dir.join("server.json"));
+            let _ = tokio::fs::remove_file(dir.join("server.json")).await;
             let binary = match &self.options.server_bin {
                 Some(path) => path.clone(),
                 None => proc::locate_server()?,

@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
-import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { memorySize, titleOf } from "../../state/format";
 import { useTaskOwnerIds } from "../../state/selectors";
@@ -18,6 +17,7 @@ import {
   stopBgTask,
 } from "../../state/workspace";
 import { useConfirmAction, useNow } from "../hooks";
+import { FilterInput, filterLogLines } from "./FilterInput";
 import {
   bgTimingText,
   cpuText,
@@ -66,7 +66,6 @@ export function TasksTab(props: { session: Session }) {
 /** 主会话只汇总直接子会话。所有后续日志与取消仍发往任务的原始会话。 */
 function TasksPane(props: { session: Session; connected: boolean }) {
   const { session, connected } = props;
-  const hasLink = useMesh((s) => s.currentLink !== null);
   const owners = useTaskOwnerIds(session.id);
   const sessions = useMesh((s) => s.sessions);
   const [bgTasks, setBgTasks] = useState<Task[]>([]);
@@ -293,18 +292,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
 
   const logText = logState?.text ?? "";
   const logFilter = logState?.filter ?? "";
-  const filteredLog = useMemo(() => {
-    const tokens = logFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0 || !logText) {
-      return { active: false, text: logText, matched: 0, total: 0 };
-    }
-    const lines = logText.split("\n");
-    const kept = lines.filter((line) => {
-      const lower = line.toLowerCase();
-      return tokens.every((tok) => lower.includes(tok));
-    });
-    return { active: true, text: kept.join("\n"), matched: kept.length, total: lines.length };
-  }, [logText, logFilter]);
+  const filteredLog = useMemo(() => filterLogLines(logText, logFilter), [logText, logFilter]);
 
   const hiddenInternalCount = useMemo(
     () => list.filter((p) => isInternalInfraProcess(p.command)).length,
@@ -378,7 +366,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                             {isOpen ? "收起" : "日志"}
                           </button>
                         ) : null}
-                        {isRunning && hasLink ? (
+                        {isRunning ? (
                           <button
                             type="button"
                             className={
@@ -437,36 +425,17 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                             刷新
                           </Button>
                         </div>
-                        <div className={styles.logFilter}>
-                          <Icon name="search" size={12} />
-                          <input
-                            type="text"
-                            value={logFilter}
-                            placeholder="筛选日志…"
-                            aria-label="筛选后台任务日志"
-                            onChange={(e) => setLogFilter(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Escape" && !isComposing(e) && logFilter) {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                setLogFilter("");
-                              }
-                            }}
-                          />
-                          {logFilter ? (
-                            <button
-                              type="button"
-                              className={styles.logFilterClear}
-                              aria-label="清空筛选"
-                              onClick={() => setLogFilter("")}
-                            >
-                              <Icon name="x" size={11} />
-                            </button>
-                          ) : null}
-                        </div>
+                        <FilterInput
+                          variant="compact"
+                          value={logFilter}
+                          placeholder="筛选日志…"
+                          ariaLabel="筛选后台任务日志"
+                          clearLabel="清空筛选"
+                          onChange={setLogFilter}
+                        />
                         <pre className={styles.logPre}>
                           {!logText
-                            ? "（暂无输出）"
+                            ? "暂无输出"
                             : filteredLog.active && filteredLog.matched === 0
                               ? "（无匹配日志行）"
                               : filteredLog.text}
@@ -535,7 +504,7 @@ function TasksPane(props: { session: Session; connected: boolean }) {
                             {cpuText(p.cpu_percent_tenths)} · {memorySize(p.memory_bytes)}
                           </span>
                         </button>
-                        {!p.is_root && hasLink ? (
+                        {!p.is_root ? (
                           <button
                             type="button"
                             className={

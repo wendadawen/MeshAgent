@@ -22,9 +22,7 @@ export const EMPTY_TIMELINE: Timeline = {
   open: null,
   firstSeq: null,
   lastSeq: 0,
-  lastChatSeq: 0,
   loaded: false,
-  cleared: false,
   hasMore: false,
   loadingMore: false,
   lastUser: null,
@@ -100,7 +98,6 @@ export function prependOlderEvents(
     foldedOlder.firstSeq !== null && current.firstSeq !== null
       ? Math.min(foldedOlder.firstSeq, current.firstSeq)
       : (foldedOlder.firstSeq ?? current.firstSeq);
-  const cleared = current.cleared || foldedOlder.cleared;
   const contextHistory = current.statsAuthoritative
     ? current.contextHistory
     : mergeContextHistory(foldedOlder.contextHistory, current.contextHistory);
@@ -118,8 +115,7 @@ export function prependOlderEvents(
     entries: [...olderEntries, ...currentEntries],
     open: current.open !== null ? current.open + openOffset : null,
     firstSeq: nextFirstSeq,
-    cleared,
-    hasMore: cleared ? false : hasMore,
+    hasMore,
     loadingMore: false,
     contextHistory,
     contextPeak: current.statsAuthoritative
@@ -142,7 +138,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
     ...tl,
     firstSeq,
     lastSeq: env.seq,
-    lastChatSeq: env.seq,
   };
   switch (ev.type) {
     case "user_message": {
@@ -331,9 +326,7 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
       return finishTurn(t, env, ev);
     case "agent_switched": {
       const c = closeOpen(t);
-      const hasContext = c.entries.some((e) => e.kind === "user" || e.kind === "turn");
       const target = `${VENDOR_NAME[ev.to_provider]} · ${ev.to_model}`;
-      const suffix = ev.resumed ? "（待恢复原线程）" : hasContext ? "（待续接对话）" : "";
       const nextHistory =
         env.seq > c.statsSeq
           ? pushContextPoint(c.contextHistory, {
@@ -350,12 +343,10 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
           kind: "note",
           key: `sw${env.seq}`,
           ts: env.ts,
-          text: `已切换至 ${target}${suffix}`,
+          text: `已切换至 ${target}`,
           switched: {
             provider: ev.to_provider,
             model: ev.to_model,
-            hasContext,
-            resumed: ev.resumed ?? false,
           },
         }),
         context: null,
@@ -434,7 +425,7 @@ function withOpenStream(
 ): Timeline {
   return withOpenTurn(t, env, (turn) => {
     const { visibleDelta, hasNonWhitespace } = extractStreamDelta(turn.parts, kind, text);
-    const stream = recordStreamTiming(turn, env.ts, kind, visibleDelta, hasNonWhitespace);
+    const stream = recordStreamTiming(turn, env.ts, visibleDelta, hasNonWhitespace);
     return { ...turn, parts: appendText(turn.parts, kind, text, env.seq), ...stream };
   });
 }
@@ -516,7 +507,7 @@ function finishTurn(
   if (!turn || t.open === null) {
     const base = { ...t, ...nextStats };
     // 历史页恰好落在 turn_finished 边界时，保留无起点残片等待向上翻页缝合。
-    if (!t.loaded && !t.cleared && t.entries.length === 0 && t.turnCount === 0) {
+    if (!t.loaded && t.entries.length === 0 && t.turnCount === 0) {
       return push(base, {
         ...newTurn(t, env, false),
         turnId: ev.turn_id,

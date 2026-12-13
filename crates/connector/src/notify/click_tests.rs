@@ -1,0 +1,478 @@
+use mesh_protocol::{ApprovalDecision, DecisionActor, Event};
+use serde_json::json;
+
+use super::tests::{approval, env, finish as make_finish, question as make_question};
+use super::{NotificationRelay, NotifyEngine, NotifyTarget, NotifyTargetKind};
+
+fn tgt(
+    hub: &str,
+    sid: Option<&str>,
+    kind: NotifyTargetKind,
+    turn: Option<&str>,
+    req: Option<&str>,
+) -> NotifyTarget {
+    NotifyTarget {
+        hub_id: hub.into(),
+        session_id: sid.map(str::to_owned),
+        kind,
+        turn_id: turn.map(str::to_owned),
+        request_id: req.map(str::to_owned),
+    }
+}
+
+fn finish(turn_id: &str, ok: bool, detail: Option<&str>) -> Event {
+    make_finish(turn_id, ok, false, detail)
+}
+
+fn question(id: &str, sid: &str, deferred: bool) -> Event {
+    make_question(id, sid, false, deferred)
+}
+
+#[test]
+fn target_sanitization_unifies_length_whitespace_control_and_kind_rules()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 统一安全规则：拒绝空串、控制字符（含尾部换行）、中间空白与超长（>256 字节）。
+    assert!(
+        NotifyTarget::new("   ", Some("s1"), NotifyTargetKind::Done, Some("t1"), None).is_none()
+    );
+    assert!(
+        NotifyTarget::new("h1\n", Some("s1"), NotifyTargetKind::Done, Some("t1"), None).is_none()
+    );
+    assert!(
+        NotifyTarget::new(
+            "bad id",
+            Some("s1"),
+            NotifyTargetKind::Done,
+            Some("t1"),
+            None
+        )
+        .is_none()
+    );
+    let oversized = "a".repeat(257);
+    assert!(NotifyTarget::new(&oversized, None, NotifyTargetKind::Done, None, None).is_none());
+    assert!(
+        NotifyTarget::new(&"a".repeat(256), None, NotifyTargetKind::Done, None, None).is_some()
+    );
+
+    // 校验 kind 与 sessionId/turnId/requestId 一致性并剥离脏字段。
+    assert_eq!(
+        NotifyTarget::new(
+            " hub-1 ",
+            Some("sess-1"),
+            NotifyTargetKind::Done,
+            Some("turn-1"),
+            Some("req-wrong"),
+        ),
+        Some(tgt(
+            "hub-1",
+            Some("sess-1"),
+            NotifyTargetKind::Done,
+            Some("turn-1"),
+            None,
+        ))
+    );
+    assert_eq!(
+        NotifyTarget::new(
+            "hub-1",
+            None,
+            NotifyTargetKind::Done,
+            Some("turn-orphan"),
+            None,
+        ),
+        Some(tgt("hub-1", None, NotifyTargetKind::Done, None, None))
+    );
+    assert_eq!(
+        NotifyTarget::new(
+            "hub-1",
+            Some("sess-1"),
+            NotifyTargetKind::Approval,
+            Some("turn-wrong"),
+            Some("req-1"),
+        ),
+        Some(tgt(
+            "hub-1",
+            Some("sess-1"),
+            NotifyTargetKind::Approval,
+            None,
+            Some("req-1"),
+        ))
+    );
+
+    // extra JSON 序列化与反序列化白名单校验（剥离非法 ID 与多余敏感键）。
+    let approval = tgt(
+        "hub-1",
+        Some("sess-2"),
+        NotifyTargetKind::Approval,
+        None,
+        Some("req-9"),
+    );
+    assert_eq!(
+        approval.into_extra_value(),
+        Some(
+            json!({ "hubId": "hub-1", "sessionId": "sess-2", "kind": "approval", "requestId": "req-9" })
+        )
+    );
+    for (k, s) in [
+        (NotifyTargetKind::Done, "done"),
+        (NotifyTargetKind::Failed, "failed"),
+        (NotifyTargetKind::Approval, "approval"),
+        (NotifyTargetKind::Question, "question"),
+    ] {
+        assert_eq!(serde_json::to_value(k)?, json!(s));
+    }
+    let dirty = json!({
+        "hubId": " hub-1 ",
+        "sessionId": "sess-1",
+        "kind": "question",
+        "requestId": "req-3",
+        "turnId": "bad id",
+        "body": "drop",
+        "token": "drop"
+    });
+    assert_eq!(
+        NotifyTarget::from_extra_value(&dirty),
+        Some(tgt(
+            "hub-1",
+            Some("sess-1"),
+            NotifyTargetKind::Question,
+            None,
+            Some("req-3"),
+        ))
+    );
+    Ok(())
+}
+
+#[test]
+fn relay_separates_pending_and_emit_and_recovers_after_emit_failure() {
+    let relay = NotificationRelay::default();
+    let (t1, t2, t3, t4) = (
+        tgt(
+            "hub-a",
+            Some("s1"),
+            NotifyTargetKind::Done,
+            Some("t1"),
+            None,
+        ),
+        tgt(
+            "hub-a",
+            Some("s2"),
+            NotifyTargetKind::Failed,
+            Some("t2"),
+            None,
+        ),
+        tgt(
+            "hub-b",
+            Some("s3"),
+            NotifyTargetKind::Approval,
+            None,
+            Some("r3"),
+        ),
+        tgt(
+            "hub-c",
+            Some("s4"),
+            NotifyTargetKind::Question,
+            None,
+            Some("q4"),
+        ),
+    );
+
+    assert_eq!(relay.route(t1, true), None);
+    assert_eq!(relay.route(t2.clone(), true), None);
+    assert_eq!(relay.take_pending(), Some(t2));
+    assert_eq!(relay.take_pending(), None);
+
+    assert_eq!(relay.route(t3.clone(), true), Some(t3.clone()));
+    assert_eq!(relay.take_pending(), None);
+
+    // 单次 emit 失败仅暂存，不锁死 ready；后续点击直接送达并清空旧残留。
+    relay.stash_failed_emit(t3);
+    assert_eq!(relay.route(t4.clone(), true), Some(t4));
+    assert_eq!(relay.take_pending(), None);
+
+    let rebuilt = tgt(
+        "hub-r",
+        Some("sr"),
+        NotifyTargetKind::Done,
+        Some("tr"),
+        None,
+    );
+    assert_eq!(relay.route(rebuilt.clone(), false), None);
+    assert_eq!(relay.take_pending(), Some(rebuilt));
+
+    relay.mark_not_ready();
+    let after = tgt("hub-d", None, NotifyTargetKind::Failed, None, None);
+    assert_eq!(relay.route(after.clone(), true), None);
+    relay.clear_hub("hub-other");
+    assert_eq!(relay.take_pending(), Some(after));
+
+    relay.mark_not_ready();
+    let removed = tgt(
+        "hub-gone",
+        Some("sg"),
+        NotifyTargetKind::Done,
+        Some("tg"),
+        None,
+    );
+    assert_eq!(relay.route(removed, true), None);
+    relay.clear_hub("hub-gone");
+    assert_eq!(relay.take_pending(), None);
+}
+
+#[test]
+fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
+    let n = NotifyEngine::new();
+    let cases = [
+        (
+            env(1, Some("s1"), finish("t1", true, None)),
+            vec![
+                ("hubId", "h1"),
+                ("sessionId", "s1"),
+                ("kind", "done"),
+                ("turnId", "t1"),
+            ],
+        ),
+        (
+            env(
+                2,
+                Some("s1"),
+                finish("t2", false, Some("读取 /private/secret_token 失败")),
+            ),
+            vec![
+                ("hubId", "h1"),
+                ("sessionId", "s1"),
+                ("kind", "failed"),
+                ("turnId", "t2"),
+            ],
+        ),
+        (
+            env(
+                3,
+                Some("s1"),
+                approval("ap1", "s1", "Bash", Some("Bearer sk-secret")),
+            ),
+            vec![
+                ("hubId", "h1"),
+                ("sessionId", "s1"),
+                ("kind", "approval"),
+                ("requestId", "ap1"),
+            ],
+        ),
+        (
+            env(4, Some("s1"), question("q1", "s1", false)),
+            vec![
+                ("hubId", "h1"),
+                ("sessionId", "s1"),
+                ("kind", "question"),
+                ("requestId", "q1"),
+            ],
+        ),
+        (
+            env(
+                5,
+                Some("c1"),
+                Event::RequestEscalated {
+                    request_id: "q2".into(),
+                },
+            ),
+            vec![
+                ("hubId", "h1"),
+                ("sessionId", "c1"),
+                ("kind", "question"),
+                ("requestId", "q2"),
+            ],
+        ),
+    ];
+    for (envelope, expected_extra) in cases {
+        let out = n.process_envelope("h1", &envelope);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].target.as_ref().map(NotifyTarget::extra_entries),
+            Some(expected_extra)
+        );
+    }
+}
+
+#[test]
+fn unknown_session_empty_turn_and_multi_catchup_never_fabricate_ids() {
+    let n = NotifyEngine::new();
+    let unknown = n.process_envelope("h1", &env(1, None, finish("t-orphan", true, None)));
+    assert_eq!(
+        unknown[0].target,
+        Some(tgt("h1", None, NotifyTargetKind::Done, None, None))
+    );
+
+    let blank = n.process_envelope("h1", &env(2, Some("s1"), finish("   ", true, None)));
+    assert_eq!(
+        blank[0].target,
+        Some(tgt("h1", Some("s1"), NotifyTargetKind::Done, None, None))
+    );
+
+    n.on_connected("h1", 10);
+    assert!(
+        n.process_envelope("h1", &env(5, Some("s1"), question("q-only", "s1", true)))
+            .is_empty()
+    );
+    let single = n.process_envelope("h1", &env(10, Some("s1"), Event::BgTasksChanged));
+    assert_eq!(
+        single[0].target,
+        Some(tgt(
+            "h1",
+            Some("s1"),
+            NotifyTargetKind::Question,
+            None,
+            Some("q-only")
+        ))
+    );
+
+    n.on_connected("h2", 20);
+    assert!(
+        n.process_envelope(
+            "h2",
+            &env(12, Some("s1"), approval("a1", "s1", "Bash", None))
+        )
+        .is_empty()
+    );
+    assert!(
+        n.process_envelope("h2", &env(13, Some("s2"), question("q2", "s2", false)))
+            .is_empty()
+    );
+    let multi = n.drain_catchups();
+    assert_eq!(multi.len(), 1);
+    assert_eq!(
+        multi[0].target,
+        Some(tgt("h2", None, NotifyTargetKind::Approval, None, None))
+    );
+}
+
+#[test]
+fn click_resolution_trusts_only_sent_table_and_degrades_resolved_cross_host_and_cold_kill() {
+    let n = NotifyEngine::new();
+    assert!(n.take_pending().is_none());
+
+    let ap = n.process_envelope(
+        "h1",
+        &env(1, Some("s1"), approval("ap1", "s1", "Bash", None)),
+    );
+    let Some(ap_target) = ap[0].target.clone() else {
+        assert!(ap[0].target.is_some());
+        return;
+    };
+    let ap_id = Some(n.register_sent_target(ap_target));
+
+    // 非 tap 动作一律忽略且不误消费已登记 ID，绝不自动批准或执行。
+    assert!(n.resolve_click("dismiss", ap_id, |_| true).is_none());
+    assert!(n.resolve_click("approve", ap_id, |_| true).is_none());
+
+    // 审批已解决后点击：去掉 requestId 退化至该会话，且已消费 ID 不可重复注入。
+    let resolved = Event::ApprovalResolved {
+        approval_id: "ap1".into(),
+        decision: ApprovalDecision::Allow,
+    };
+    assert!(
+        n.process_envelope("h1", &env(2, Some("s1"), resolved))
+            .is_empty()
+    );
+    assert_eq!(
+        n.resolve_click("tap", ap_id, |hub| hub == "h1"),
+        Some(tgt(
+            "h1",
+            Some("s1"),
+            NotifyTargetKind::Approval,
+            None,
+            None
+        ))
+    );
+    assert!(n.resolve_click("tap", ap_id, |_| true).is_none());
+
+    // 未知/伪造 ID 或冷杀重启后发送表为空：如实返回 None 退化回首页，不能引导到任意 Hub。
+    assert!(n.resolve_click("tap", Some(99_999), |_| true).is_none());
+    assert!(n.resolve_click("tap", None, |_| true).is_none());
+
+    // 跨 Hub：仅按发送表真实 hubId 放行已配对 Hub；已移除 Hub 忽略。
+    let cross = tgt("h2", Some("s9"), NotifyTargetKind::Done, Some("t9"), None);
+    let cross_ok_id = Some(n.register_sent_target(cross.clone()));
+    assert_eq!(
+        n.resolve_click("tap", cross_ok_id, |hub| hub == "h2"),
+        Some(cross.clone())
+    );
+    let cross_removed_id = Some(n.register_sent_target(cross));
+    assert!(
+        n.resolve_click("tap", cross_removed_id, |hub| hub == "h1")
+            .is_none()
+    );
+}
+
+#[test]
+fn pending_and_live_dispatch_are_mutually_exclusive_and_emit_failure_never_stalls() {
+    let n = NotifyEngine::new();
+
+    // 1. 前端未就绪：点击仅写入 pending（不返回实时 emit），多次点击仅保留最新一条。
+    let first_id = Some(n.register_sent_target(tgt(
+        "h1",
+        Some("s1"),
+        NotifyTargetKind::Done,
+        Some("t1"),
+        None,
+    )));
+    let second_id = Some(n.register_sent_target(tgt(
+        "h1",
+        Some("s2"),
+        NotifyTargetKind::Question,
+        None,
+        Some("q9"),
+    )));
+    assert!(n.resolve_click("tap", first_id, |_| true).is_none());
+    assert!(n.resolve_click("tap", second_id, |_| true).is_none());
+
+    // 暂存期间提问被解决，认领时自动剥离 requestId，且消费一次即清空。
+    let q_resolved = Event::QuestionResolved {
+        question_id: "q9".into(),
+        answer: "done".into(),
+        resolved_by: DecisionActor::Human,
+    };
+    assert!(
+        n.process_envelope("h1", &env(1, Some("s2"), q_resolved))
+            .is_empty()
+    );
+    assert_eq!(
+        n.take_pending(),
+        Some(tgt(
+            "h1",
+            Some("s2"),
+            NotifyTargetKind::Question,
+            None,
+            None
+        ))
+    );
+    assert!(n.take_pending().is_none());
+
+    // 2. 前端已就绪：点击仅走实时返回，不写入 pending。
+    let warm = tgt("h1", Some("s3"), NotifyTargetKind::Done, Some("t3"), None);
+    let warm_id = Some(n.register_sent_target(warm.clone()));
+    assert_eq!(
+        n.resolve_click("tap", warm_id, |_| true),
+        Some(warm.clone())
+    );
+    assert!(n.take_pending().is_none());
+
+    // 3. 实时 emit 失败回存兜底，但不卡住后续实时点击，且后续点击会覆盖旧兜底防止双重消费。
+    n.stash_failed_emit(warm);
+    let next = tgt("h1", Some("s4"), NotifyTargetKind::Done, Some("t4"), None);
+    let next_id = Some(n.register_sent_target(next.clone()));
+    assert_eq!(n.resolve_click("tap", next_id, |_| true), Some(next));
+    assert!(n.take_pending().is_none());
+
+    // 4. WebView 重载回到未就绪态时，emit 失败回存可在重载后认领；移除 Hub 同步清空映射与暂存。
+    let failed = tgt("h2", Some("s1"), NotifyTargetKind::Done, Some("t1"), None);
+    n.stash_failed_emit(failed.clone());
+    n.mark_not_ready();
+    assert_eq!(n.take_pending(), Some(failed.clone()));
+
+    n.mark_not_ready();
+    let h2_pending_id = Some(n.register_sent_target(failed.clone()));
+    let h2_sent_id = Some(n.register_sent_target(failed));
+    assert!(n.resolve_click("tap", h2_pending_id, |_| true).is_none());
+    n.clear_hub("h2");
+    assert!(n.take_pending().is_none());
+    assert!(n.resolve_click("tap", h2_sent_id, |_| true).is_none());
+}

@@ -100,56 +100,6 @@
   }
 }
 
-.atts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  max-height: 156px;
-  padding: 10px 12px 0;
-  overflow-y: auto;
-}
-
-.att {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 220px;
-  height: 44px;
-  padding: 0 10px 0 4px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
-}
-
-.attThumb {
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 7px;
-  object-fit: cover;
-}
-
-.attName {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.attRemove {
-  position: absolute;
-  top: -6px;
-  right: -6px;
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--color-text);
-  color: var(--color-bg);
-}
-
 /* 自动增高：隐藏的镜像元素撑开高度，输入框与它重叠在同一网格格子里。 */
 .grow {
   display: grid;
@@ -188,7 +138,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--radius-sm);
+  gap: var(--space-2);
   min-width: 0;
   padding: 6px 8px 8px;
 }
@@ -207,7 +157,7 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: var(--radius-sm);
+  gap: var(--space-2);
   max-width: 100%;
   margin-inline-start: auto;
 }
@@ -269,7 +219,7 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  gap: var(--radius-sm);
+  gap: var(--space-2);
   min-inline-size: 32px;
   min-block-size: 32px;
   border-radius: var(--radius-lg);
@@ -505,8 +455,8 @@
 .agents {
   display: flex;
   overflow-x: auto;
-  padding-inline: var(--radius-sm);
-  gap: var(--radius-sm);
+  padding-inline: var(--space-2);
+  gap: var(--space-2);
   border-bottom: 1px solid var(--color-line);
 }
 
@@ -514,7 +464,7 @@
   flex: none;
   min-height: 36px;
   font-weight: 500;
-  padding-inline: var(--radius-sm);
+  padding-inline: var(--space-2);
   color: var(--color-text-2);
   font-size: var(--fs-ui);
   white-space: nowrap;

@@ -1,8 +1,8 @@
 // 工作区「网页」视图：地址栏导航、实时画布接管与会话/Hub/断线严格隔离。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { Button, IconButton } from "../../components/controls";
 import { capabilities } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
@@ -19,12 +19,10 @@ import {
 } from "../../state/workspace";
 import { WebAddressForm } from "./WebAddressForm";
 import { WebKeyboardBar } from "./WebKeyboardBar";
-import { WebPreviewNotice } from "./WebPreviewNotice";
 import { WebStage } from "./WebStage";
 import {
   clearTimerList,
   computeWebViewport,
-  createWebTab,
   dataUrlForFrame,
   emptyAttachMeta,
   isBlankBrowserUrl,
@@ -33,13 +31,11 @@ import {
   observeElementResize,
   scheduleScopedTimer,
   viewportKey,
-  webStatusCopy,
   type WebAttachMeta,
   type WebScopeGuard,
 } from "./webViewport";
 import styles from "./WebTab.module.css";
 
-const IDLE_BOOT = { loading: false, error: null as string | null };
 const EMPTY_FRAME = { src: null as string | null, width: 1280, height: 800 };
 
 function isHubOnline(hubId: string | null): boolean {
@@ -48,24 +44,16 @@ function isHubOnline(hubId: string | null): boolean {
   return s.hubId === hubId && s.connection.state === "connected";
 }
 
-export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
-  const { session } = props;
+export function WebTab(props: { session: Session; tab: PanelTabItem }) {
+  const { session, tab } = props;
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const panelTabs = useMesh((s) => s.panels[session.id]?.tabs);
-  const panelActiveTabId = useMesh((s) => s.panels[session.id]?.tab);
-
-  const storeTab = useMemo(
-    () => panelTabs?.find((t) => t.id === panelActiveTabId) ?? panelTabs?.[0],
-    [panelTabs, panelActiveTabId],
-  );
-  const activeTab = props.tab ?? storeTab;
-  const target = activeTab?.cdpTarget ?? null;
-  const port = activeTab?.cdpPort ?? null;
+  const target = tab.cdpTarget ?? null;
+  const port = tab.cdpPort ?? null;
   const rootOwnerId = session.parent_id ?? session.id;
   const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
 
-  const [boot, setBoot] = useState(IDLE_BOOT);
+  const [error, setError] = useState<string | null>(null);
   const [frame, setFrame] = useState(EMPTY_FRAME);
   const [urlInput, setUrlInput] = useState("");
   const [showKeyboard, setShowKeyboard] = useState(false);
@@ -123,7 +111,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     urlEditingRef.current = false;
     void detachCurrent();
     if (!lifeRef.current.mounted) return;
-    setBoot(IDLE_BOOT);
+    setError(null);
     setFrame(EMPTY_FRAME);
     setUrlInput("");
     setTextInput("");
@@ -191,7 +179,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         waitingFrame: tabId,
         lastSyncedUrl: nextTarget.url,
       };
-      setBoot((b) => (b.error ? { ...b, error: null } : b));
+      setError((prev) => (prev ? null : prev));
       if (!urlEditingRef.current) {
         setUrlInput(isBlankBrowserUrl(nextTarget.url) ? "" : nextTarget.url);
       }
@@ -221,7 +209,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           () => {
             if (metaRef.current.waitingFrame === tabId && attachedTabRef.current === tabId) {
               void detachCurrent();
-              setBoot({ loading: false, error: "当前网页暂未返回画面，请重试连接" });
+              setError("当前网页暂未返回画面，请重试连接");
             }
           },
           12000,
@@ -240,7 +228,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         if (metaRef.current.pendingTabId === tabId) metaRef.current.pendingTabId = null;
         if (attachedTabRef.current === tabId) attachedTabRef.current = null;
         if (scope.isCurrent() && lifeRef.current.attachSeq === seq) {
-          setBoot({ loading: false, error: errorLine(err) });
+          setError(errorLine(err));
           if (toError(err).code === "browser_connection") void refreshTargets();
         }
         return null;
@@ -312,7 +300,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         lifeRef.current.attachSeq += 1;
         attachedTabRef.current = null;
         metaRef.current.pendingTabId = null;
-        setBoot({ loading: false, error: event.detail });
+        setError(event.detail);
         return;
       }
       setFrame((prev) => ({
@@ -338,29 +326,12 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
 
   const goToUrl = async () => {
     const scope = captureScope();
-    if (!scope) return;
+    const curTarget = liveRef.current.target;
+    if (!scope || !curTarget) return;
     const url = normalizeWebUrl(urlInput);
     if (!url) return;
     setUrlInput(url);
     try {
-      const curTarget = liveRef.current.target;
-      if (!curTarget) {
-        setBoot({ loading: true, error: null });
-        const info = await ensureWebBrowser(scope.sessionId);
-        if (!scope.isCurrent()) return;
-        liveRef.current.port = info.port;
-        if (info.targets.length > 0) {
-          const first = info.targets[0]!;
-          pendingNavRef.current = { targetId: first.id, url };
-          syncWebTabs(scope.sessionId, info.port, info.targets, first.id);
-        } else {
-          const created = await createWebTab(info.port, scope.sessionId, url);
-          if (!scope.isCurrent()) return;
-          syncWebTabs(scope.sessionId, info.port, [created], created.id);
-        }
-        setBoot(IDLE_BOOT);
-        return;
-      }
       const id = attachedTabRef.current;
       if (id) {
         await navigateCdp(id, { kind: "goto", url });
@@ -372,10 +343,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       pendingNavRef.current = { targetId: curTarget.id, url };
       if (!metaRef.current.pendingTabId) void connectTarget(curTarget);
     } catch (err) {
-      if (scope.isCurrent()) {
-        setBoot((b) => (b.loading ? { ...b, loading: false } : b));
-        reportError(err);
-      }
+      if (scope.isCurrent()) reportError(err);
     }
   };
 
@@ -394,7 +362,11 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     }
   };
 
-  const status = webStatusCopy(connected, Boolean(target));
+  const emptyText = !connected
+    ? "连接已断开，重连后恢复页面"
+    : target
+      ? "等待画面…"
+      : "输入网址后按回车打开页面";
   const stageScopeKey = `${hubId ?? ""}:${session.id}:${target?.id ?? ""}:${connected ? "1" : "0"}`;
   const frameSize = { width: frame.width, height: frame.height };
 
@@ -412,7 +384,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         />
         <IconButton
           title="刷新"
-          disabled={!connected || !target || boot.loading}
+          disabled={!connected || !target}
           onClick={() => void reloadCurrentPage()}
         >
           <Icon name="refresh" size={14} />
@@ -436,14 +408,22 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
           frameSrc={frame.src}
           frameSize={frameSize}
           scopeKey={stageScopeKey}
-          emptyText={status.emptyText}
+          emptyText={emptyText}
         />
-        <WebPreviewNotice
-          error={connected ? boot.error : null}
-          onRetry={() => {
-            if (target) void connectTarget(target);
-          }}
-        />
+        {connected && error ? (
+          <div className={`${styles.errorWrap} ${styles.stageError}`} role="alert">
+            <div className={styles.errorText}>{error}</div>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                if (target) void connectTarget(target);
+              }}
+            >
+              重试连接
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       {!hasHardwareKeyboard && connected && showKeyboard ? (

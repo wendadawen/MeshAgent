@@ -31,13 +31,21 @@ beforeEach(() => {
     providers: PROVIDERS.map((p) => (p.kind === "codex" ? codexWithPercent : p)),
     enabledModels: {},
     autoCompact: {},
-    connection: { state: "connected", hubId: "h1", hubName: "测试 Hub", mode: "lan" },
-    currentLink: {
-      id: "link-1",
-      name: "Mac",
-      paired_at: 0,
-      last_seen_at: 0,
+    connection: {
+      state: "connected",
+      server: {
+        node_id: "h1",
+        name: "测试 Hub",
+        version: "0.5.31",
+        platform: "macos",
+        data_dir: "/tmp",
+        log_path: "/tmp/hub.log",
+      },
+      latestSeq: 1,
+      latencyMs: 5,
+      via: "lan",
     },
+    currentLink: null,
   });
 });
 
@@ -51,9 +59,9 @@ describe("自动压缩百分比设置", () => {
     useMesh.setState({ autoCompact: { codex: "900000" } });
     render(<AgentDetail kind="codex" onBack={() => {}} />);
 
-    expect(screen.queryByText(/窗口未知时暂用原生默认/)).toBeNull();
+    expect(screen.queryByText(/按当前模型上下文窗口换算为 token 阈值/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
-    expect(screen.getByText(/窗口未知时暂用原生默认/)).toBeTruthy();
+    expect(screen.getByText(/按当前模型上下文窗口换算为 token 阈值/)).toBeTruthy();
 
     const input = screen.getByPlaceholderText("如 off / 85% / 900K") as HTMLInputElement;
     expect(input.value).toBe("900000");
@@ -77,7 +85,7 @@ describe("自动压缩百分比设置", () => {
 
   it("Claude 原生透传百分比，Cursor 与 Agy 不提供虚假输入框或开关", async () => {
     const { rerender } = render(<AgentDetail kind="claude" onBack={() => {}} />);
-    expect(screen.queryByText(/窗口未知时暂用原生默认/)).toBeNull();
+    expect(screen.queryByText(/按当前模型上下文窗口换算为 token 阈值/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "85%" }));
     await waitFor(() =>
       expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("claude", "85%"),

@@ -22,14 +22,8 @@ import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
-import {
-  base64ToBytes,
-  EXT_LANG,
-  fileExt,
-  fileName,
-  formatBytes,
-  parseDelimited,
-} from "./filePreviewHelpers";
+import { formatBytes } from "./FilterInput";
+import { base64ToBytes, EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 

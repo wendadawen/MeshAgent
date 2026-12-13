@@ -156,7 +156,7 @@
   }
 
   .dock {
-    padding: 0 var(--radius-lg) var(--radius-lg);
+    padding: 0 var(--space-4) var(--space-4);
   }
 
   .jump {
