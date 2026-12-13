@@ -60,6 +60,14 @@ dev:
 # 启动桌面端开发窗口
 	npm --prefix clients/desktop run dev
 
+# 没有配置开发者证书时也签封整个应用包；临时签名只保证包内完整性，不代表 Apple 公证。
+ifeq ($(shell uname -s),Darwin)
+build release: export APPLE_SIGNING_IDENTITY ?= -
+# 无人值守打包不让 Finder 排列图标，避免等待桌面 AppleEvent 超时。
+release: export CI ?= true
+VERIFY_APP = codesign --verify --deep --strict "$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
+endif
+
 # 本地打包独立的 .app 应用（内嵌后台）-> target/release/bundle/macos/MeshAgent.app
 build:
 # --release 开启编译优化，生成正式版 target/release/mesh-server
@@ -70,6 +78,7 @@ build:
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
 # --bundles app 只打 .app；--config 把后台程序一并打进应用里
 	npm --prefix clients/desktop run build -- --bundles app --config '{"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'
+	$(VERIFY_APP)
 	@echo ""
 	@echo "打包完成：$(TARGET_DIR)/release/bundle/macos/MeshAgent.app"
 
@@ -80,13 +89,14 @@ release:
 	mkdir -p "$(TARGET_DIR)/bundle-bin"
 	cp "$(TARGET_DIR)/release/mesh-server" "$(BUNDLE_BIN)-$(HOST)"
 # 仅认 Tauri 标准环境变量 TAURI_SIGNING_PRIVATE_KEY（可填密钥内容或文件路径）
-	@if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
+	@set -e; if [ -n "$$TAURI_SIGNING_PRIVATE_KEY" ]; then \
 		TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" npm --prefix clients/desktop run build -- --ci --config '{"bundle":{"createUpdaterArtifacts":true,"externalBin":["$(BUNDLE_BIN)"]}}'; \
 		node "$(ROOT_DIR)/scripts/make-update-manifest.mjs" "$(RELEASE_BASE_URL)" "$(TARGET_DIR)/release/bundle/latest.json" "$(UPDATER_ARCH)=$(TARGET_DIR)/release/bundle/macos/MeshAgent.app.tar.gz"; \
 	else \
-		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次打未签名安装包"; \
+		echo "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，本次不生成自动更新签名"; \
 		npm --prefix clients/desktop run build -- --config '{"bundle":{"externalBin":["$(BUNDLE_BIN)"]}}'; \
 	fi
+	$(VERIFY_APP)
 	@echo ""
 	@echo "发版产物目录：$(TARGET_DIR)/release/bundle/"
 
