@@ -166,10 +166,15 @@ mod tests {
                 .is_err()
         );
 
-        let (after_update, _) = service
-            .update(Some("新名称".into()), Some(20), None, None, None, None)
+        let after_update = service
+            .update(super::super::SettingsPatch {
+                name: Some("新名称".into()),
+                idle_minutes: Some(20),
+                ..Default::default()
+            })
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| err.to_string())?
+            .settings;
         let expected = ModelPrefs {
             last_provider: Some(ProviderKind::Codex),
             by_provider: BTreeMap::from([

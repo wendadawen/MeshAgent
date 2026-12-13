@@ -1,18 +1,83 @@
 //! 驱动重复结束与总控重放是两个不同的入口；分别验证历史与主会话唤醒。
 
-use mesh_protocol::{CollabTurnStatus, Event, PermissionMode, TurnKind};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use mesh_protocol::{CollabTurnStatus, Event, PermissionMode, ProviderKind, TurnKind};
+use mesh_providers::{MockDriver, ProviderRegistry};
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
-use super::lag_reconcile::make_lag_harness;
-use super::{create_parent, spawn_mock_child, wait_session_ev};
-use crate::storage::Store;
+use super::question_lifecycle::{ScriptedDriver, err};
+use super::{TeamCoordinator, create_parent, spawn_mock_child, wait_session_ev};
+use crate::sessions::SessionManager;
+use crate::storage::{SqliteStore, Store};
 use crate::team::events::on_turn_finished;
+
+type ManualHarness = (
+    Arc<SqliteStore>,
+    Arc<SessionManager>,
+    Arc<TeamCoordinator>,
+    Arc<Notify>,
+    PathBuf,
+    PathBuf,
+);
+
+async fn make_manual_harness() -> Result<ManualHarness, String> {
+    let base = std::env::temp_dir().join(format!("mesh-team-replay-{}", Uuid::new_v4()));
+    let (data_dir, work_dir) = (base.join("data"), base.join("work"));
+    tokio::fs::create_dir_all(&data_dir).await.map_err(err)?;
+    tokio::fs::create_dir_all(&work_dir).await.map_err(err)?;
+
+    let store = Arc::new(SqliteStore::open_in_memory().await.map_err(err)?);
+    let release = Arc::new(Notify::new());
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(ScriptedDriver {
+        inner: MockDriver::new(),
+        release: Arc::clone(&release),
+    }));
+    let sessions = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(providers),
+        data_dir.clone(),
+    ));
+    let encoded = serde_json::to_string(&BTreeMap::from([(
+        ProviderKind::Mock,
+        vec!["mock-fast".to_owned()],
+    )]))
+    .map_err(err)?;
+    store
+        .set_meta("delegated_models", &encoded)
+        .await
+        .map_err(err)?;
+    let coord = Arc::new(TeamCoordinator {
+        sessions: Arc::clone(&sessions),
+        data_dir,
+        rpc_addr: "127.0.0.1:0".parse().map_err(err)?,
+        tokens: std::sync::Mutex::new(super::super::SessionTokenBook::default()),
+        delegation_enabled: Arc::new(AtomicBool::new(true)),
+        delegation_refresh: Mutex::new(true),
+        escalation_timeout: Duration::from_secs(30),
+        notified_questions: Mutex::new(HashSet::new()),
+        shutdown: Arc::new(Notify::new()),
+    });
+    sessions
+        .set_extra_mcp_provider(coord.extra_mcp_provider())
+        .await;
+    sessions
+        .set_auto_approve_tool(coord.auto_approve_tool_checker())
+        .await;
+    Ok((store, sessions, coord, release, work_dir, base))
+}
 
 #[tokio::test]
 async fn duplicate_and_late_completions_only_publish_and_wake_once()
 -> Result<(), Box<dyn std::error::Error>> {
     // 这里不启动自动消费，手动将同一完成回调交给总控，能明确等待所有重放都处理完毕。
-    let (store, sessions, coord, release, _, _, _, work, base) = make_lag_harness(32).await?;
+    let (store, sessions, coord, release, work, base) = make_manual_harness().await?;
     let parent = create_parent(&sessions, &work, "主会话", PermissionMode::Auto)
         .await?
         .id;

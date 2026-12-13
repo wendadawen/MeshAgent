@@ -88,12 +88,12 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
 
     // 1. 两个根会话各拿专属标签；root-b 后建会成为前台，把 root-a 推入后台
     let info_a = web
-        .ensure_browser(Some("root-a"))
+        .ensure_browser("root-a")
         .await
         .map_err(|e| e.to_string())?;
     let tab_a = info_a.targets.first().ok_or("root-a 缺少初始标签")?.clone();
     let info_b = web
-        .ensure_browser(Some("root-b"))
+        .ensure_browser("root-b")
         .await
         .map_err(|e| e.to_string())?;
     let tab_b = info_b.targets.first().ok_or("root-b 缺少初始标签")?.clone();
@@ -353,11 +353,11 @@ async fn real_chrome_background_click_scroll_and_playwright_proxy_isolation() ->
     assert!(saw_change, "Agent 新开页后必须实时广播 WebTargetsChanged");
 
     let a_tabs = web
-        .cdp_targets(port, Some("root-a"))
+        .cdp_targets(port, "root-a")
         .await
         .map_err(|e| e.to_string())?;
     let b_tabs = web
-        .cdp_targets(port, Some("root-b"))
+        .cdp_targets(port, "root-b")
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(a_tabs.len(), 2, "root-a 应有 2 个标签: {a_tabs:?}");

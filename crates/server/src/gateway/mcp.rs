@@ -2,6 +2,8 @@
 
 use mesh_protocol::{ErrorCode, ErrorPayload, ExternalMcpServer};
 
+use crate::workspace::BG_MCP_NAME;
+
 /// 禁止外部 MCP 通过环境变量向宿主机子进程注入动态链接器或进程劫持变量。
 const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "LD_PRELOAD",
@@ -11,8 +13,9 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "DYLD_LIBRARY_PATH",
     "DYLD_FRAMEWORK_PATH",
     "DYLD_FORCE_FLAT_NAMESPACE",
-    "MESHAGENT_TEAM_TOKEN",
 ];
+
+const RESERVED_MCP_PREFIXES: &[&str] = &["mesh_team", BG_MCP_NAME];
 
 /// 规范化并严格校验外部 MCP 配置，防止与内置总控名称碰撞或向驱动注入非法参数。
 pub(crate) fn validate_and_normalize_mcp(
@@ -33,11 +36,16 @@ pub(crate) fn validate_and_normalize_mcp(
         ));
     }
     let lower = name.to_ascii_lowercase();
-    if lower == "mesh_team" || lower.starts_with("mesh_team_") || lower.starts_with("mesh_team-") {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "mesh_team 为内置总控 MCP 保留名称前缀，请更换其它名称",
-        ));
+    for reserved in RESERVED_MCP_PREFIXES {
+        if lower == *reserved
+            || lower.starts_with(&format!("{reserved}_"))
+            || lower.starts_with(&format!("{reserved}-"))
+        {
+            return Err(ErrorPayload::new(
+                ErrorCode::InvalidInput,
+                format!("{reserved} 为内置 MCP 保留名称前缀，请更换其它名称"),
+            ));
+        }
     }
     if command.contains('\0') || command.contains('\n') || command.contains('\r') {
         return Err(ErrorPayload::new(
@@ -109,4 +117,39 @@ fn is_valid_env_key(key: &str) -> bool {
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(name: &str) -> ExternalMcpServer {
+        ExternalMcpServer {
+            name: name.to_owned(),
+            command: "npx".to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_team_and_bg_mcp_names() {
+        for bad in [
+            "mesh_team",
+            "MESH_TEAM",
+            "mesh_team_extra",
+            "mesh_team-v2",
+            "mesh_bg",
+            "MESH_BG",
+            "mesh_bg_runner",
+            "mesh_bg-2",
+        ] {
+            assert!(
+                validate_and_normalize_mcp(server(bad)).is_err(),
+                "{bad} 必须被保留名规则拒绝"
+            );
+        }
+        assert!(validate_and_normalize_mcp(server("my_mcp")).is_ok());
+        assert!(validate_and_normalize_mcp(server("browser")).is_ok());
+    }
 }

@@ -330,7 +330,7 @@ impl WebPreviewManager {
         // 归档或手动关闭可能已在首连失败期间移除归属，避免继续拉取清单、广播变更或触发恢复。
         self.verify_attach_owner(owner_id, port, &target_id).await?;
         // Chrome 的页面调试连接可能在载入或恢复时暂时拒绝，先从当前会话的真实页面清单重新确认目标。
-        let live = match self.cdp_targets(port, Some(owner_id)).await {
+        let live = match self.cdp_targets(port, owner_id).await {
             Ok(targets) => targets,
             Err(_) => {
                 self.recover_unhealthy_browser(owner_id, port, &target_id)
@@ -525,22 +525,11 @@ impl WebPreviewManager {
         let nav = match action {
             WebCdpNavAction::Goto { url } => CdpNav::Goto(validate_cdp_navigate_url(&url)?),
             WebCdpNavAction::Reload => CdpNav::Reload,
-            WebCdpNavAction::Back | WebCdpNavAction::Forward => {
-                return Err(WorkspaceError::InvalidPath(
-                    "不支持浏览器前进或后退导航".into(),
-                ));
-            }
         };
         self.cdp_ctrl(tab_id)
             .await?
             .try_send(CdpControl::Navigate(nav))
             .map_err(|_| WorkspaceError::Io("CDP 导航队列繁忙或已断开".into()))
-    }
-
-    /// 兼容轻壳：仅供 `gateway/workspace.rs` 尚未移除的不可达分支编译通过，待 Wave 2B 移除调用方后删除。
-    pub async fn detach_for_session(&self, session_id: &str) {
-        let mut map = self.cdp_tabs.lock().await;
-        detach_matching(&mut map, |h| h.session_id == session_id);
     }
 }
 

@@ -1,9 +1,9 @@
 //! 会话引擎共享依赖：存储、厂商注册表、数据目录与事件广播。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mesh_protocol::{Event, EventEnvelope, ExternalMcpServer, ProviderKind, Session};
 use mesh_providers::ProviderRegistry;
@@ -12,8 +12,9 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use crate::sessions::SessionError;
 use crate::storage::{Store, StoreError};
 
-/// 会话级动态额外 MCP 提供器（由装配层注入，用于给顶层主会话挂载协作总控 MCP，避免 `sessions` 反向依赖 `team`）。
-pub type ExtraMcpProvider = Arc<dyn Fn(&Session) -> Vec<ExternalMcpServer> + Send + Sync>;
+/// 会话级动态额外 MCP 提供器（由装配层注入，直接接收已解析的工作目录与内置浏览器开关，避免重复推导路径或反向依赖上层）。
+pub type ExtraMcpProvider =
+    Arc<dyn Fn(&Session, &Path, bool) -> Vec<ExternalMcpServer> + Send + Sync>;
 
 /// 内置免审工具校验器（由装配层注入，严格限定顶层主会话与精确工具名白名单，避免 `sessions` 硬编码 `team` 标识）。
 pub type ToolAutoApproveChecker = Arc<dyn Fn(&Session, &str) -> bool + Send + Sync>;
@@ -35,7 +36,9 @@ pub(super) struct Engine {
     pub auto_compact: Arc<RwLock<BTreeMap<ProviderKind, String>>>,
     /// 全局派工授权清单缓存（由网关设置层经 `set_delegated_models` 注入；未注入时回退读取存储）。
     pub delegated_models: Arc<RwLock<Option<DelegatedModelsMap>>>,
-    /// 可选的会话级额外 MCP 提供器（如父会话内置总控 MCP）。
+    /// 是否默认挂载内置隔离浏览器 MCP（由网关设置层同步）。
+    pub browser_mcp_enabled: Arc<AtomicBool>,
+    /// 可选的会话级额外 MCP 提供器（如父会话内置总控、后台任务与隔离浏览器 MCP）。
     pub extra_mcps: Arc<RwLock<Option<ExtraMcpProvider>>>,
     /// 可选的内置工具免审校验器（由 `team` 在装配层注入）。
     pub auto_approve_tool: Arc<RwLock<Option<ToolAutoApproveChecker>>>,
@@ -65,7 +68,11 @@ impl Engine {
     }
 
     pub(super) fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn browser_mcp_enabled(&self) -> bool {
+        self.browser_mcp_enabled.load(Ordering::Relaxed)
     }
 
     pub(super) async fn resolved_auto_compact_for(

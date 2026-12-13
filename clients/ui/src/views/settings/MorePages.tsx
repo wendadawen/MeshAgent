@@ -3,7 +3,12 @@
 import { useEffect, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, Select, Switch, TextInput } from "../../components/controls";
-import { deleteExternalMcp, loadExternalMcps, saveExternalMcp } from "../../state/hubActions";
+import {
+  deleteExternalMcp,
+  loadExternalMcps,
+  saveExternalMcp,
+  updateHubSettings,
+} from "../../state/hubActions";
 import { useMesh } from "../../state/store";
 import type { ExternalMcpServer } from "../../state/types";
 import {
@@ -104,6 +109,8 @@ export function McpPage() {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const hasLink = useMesh((s) => s.currentLink !== null);
+  const idleMinutes = useMesh((s) => s.idleMinutes);
+  const browserMcpEnabled = useMesh((s) => s.browserMcpEnabled);
   const servers = useMesh((s) => s.externalMcps);
   const [editingName, setEditingName] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -173,9 +180,11 @@ export function McpPage() {
       return;
     }
     const lower = cleanName.toLowerCase();
-    if (lower === "mesh_team" || lower.startsWith("mesh_team_") || lower.startsWith("mesh_team-")) {
-      setFormError("mesh_team 为内置总控 MCP 保留名称前缀，请更换其它名称");
-      return;
+    for (const prefix of ["mesh_team", "mesh_bg"] as const) {
+      if (lower === prefix || lower.startsWith(`${prefix}_`) || lower.startsWith(`${prefix}-`)) {
+        setFormError(`${prefix} 为内置 MCP 保留名称前缀，请更换其它名称`);
+        return;
+      }
     }
     const parsedArgs = parseShellArgs(argsText);
     if (parsedArgs.error) {
@@ -209,6 +218,20 @@ export function McpPage() {
 
   return (
     <>
+      <Group title="内置浏览器" />
+      <Card>
+        <Row
+          label="内置隔离浏览器 MCP"
+          sub="默认向会话挂载按根会话隔离的 browser MCP，网页操作在右侧「网页」面板实时可见"
+        >
+          <Switch
+            on={browserMcpEnabled}
+            disabled={idleMinutes === null}
+            onChange={(next) => void updateHubSettings({ browserMcpEnabled: next })}
+          />
+        </Row>
+      </Card>
+
       <Group title="已配置" />
       <Card>
         {servers.length === 0 ? (

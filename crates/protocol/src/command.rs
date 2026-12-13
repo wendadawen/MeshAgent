@@ -65,6 +65,10 @@ pub enum Command {
         #[serde(default)]
         #[ts(optional)]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
+        /// 开关内置隔离浏览器 MCP（省略保持不变）。
+        #[serde(default)]
+        #[ts(optional)]
+        browser_mcp_enabled: Option<bool>,
     },
     /// 生成一次性 Link 配对码，配对后各端平等（拒绝旧版带 `level` 参数的请求以防越权发码）。
     #[serde(deserialize_with = "reject_extra_fields")]
@@ -261,22 +265,14 @@ pub enum Command {
     /// 读取 Hub 服务日志尾部内容（桌面端与手机端通用排障）。
     ReadServerLog { tail_lines: Option<u32> },
     /// 确保 Hub 宿主机真实浏览器已就绪（按根会话隔离标签页列表，同时共享登录态）。
-    WebBrowserEnsure {
-        #[serde(default)]
-        session_id: Option<String>,
-    },
-    /// 列出 Hub 本机 CDP 调试端口上归属指定根会话的浏览器标签页（空则返回全部）。
-    WebCdpTargets {
-        port: u16,
-        #[serde(default)]
-        session_id: Option<String>,
-    },
+    WebBrowserEnsure { session_id: String },
+    /// 列出 Hub 本机 CDP 调试端口上归属指定根会话的浏览器标签页。
+    WebCdpTargets { port: u16, session_id: String },
     /// 在 Hub 宿主机浏览器中新建标签页并归属至指定根会话（网址为空则打开空白页）。
     WebCdpNewTab {
         port: u16,
         url: Option<String>,
-        #[serde(default)]
-        session_id: Option<String>,
+        session_id: String,
     },
     /// 关闭 Hub 宿主机浏览器中的指定标签页。
     WebCdpCloseTab { port: u16, target_id: String },
@@ -313,7 +309,7 @@ pub enum Command {
         tab_id: String,
         input: WebCdpInputEvent,
     },
-    /// 控制已附着的 CDP 页面导航（跳转/后退/前进/刷新）。
+    /// 控制已附着的 CDP 页面导航（跳转或刷新）。
     WebCdpNavigate {
         tab_id: String,
         action: WebCdpNavAction,

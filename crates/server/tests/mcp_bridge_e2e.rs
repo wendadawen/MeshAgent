@@ -344,6 +344,10 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
     assert!(status.success());
 
     coord.shutdown();
+    assert!(
+        !std::path::Path::new(token_path).exists(),
+        "停机后 runtime/team-*.token 凭据文件必须被回收"
+    );
     let _ = tokio::fs::remove_dir_all(&data_dir).await;
     Ok(())
 }

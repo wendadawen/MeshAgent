@@ -15,7 +15,7 @@ use super::{
 async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> TestResult {
     let h = setup().await?;
     h.manager
-        .set_extra_mcp_provider(Arc::new(|_| Vec::new()))
+        .set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
         .await;
     set_delegated(
         &h.store,
@@ -62,13 +62,17 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
 
     assert_eq!(
         h.manager
-            .pending_child_question_ids(&parent_id, &child_id)
-            .await,
+            .list_collab_pending_questions(Some(&parent_id))
+            .await
+            .into_iter()
+            .filter(|q| q.child_id == child_id)
+            .map(|q| q.request_id)
+            .collect::<Vec<_>>(),
         ["q-def"]
     );
     assert!(
         h.manager
-            .pending_child_question_ids("other", &child_id)
+            .list_collab_pending_questions(Some("other"))
             .await
             .is_empty()
     );

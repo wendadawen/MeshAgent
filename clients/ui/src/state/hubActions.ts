@@ -121,13 +121,14 @@ function normalizeDelegatedModels(
   return out;
 }
 
-/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、全局派工授权、自动压缩策略或 WSS 中继地址（只传要改的字段）。 */
+/** 修改 Hub 名称、空闲休眠时长、自定义启用模型、全局派工授权、自动压缩策略、内置浏览器开关或 WSS 中继地址（只传要改的字段）。 */
 export async function updateHubSettings(patch: {
   name?: string;
   idleMinutes?: number;
   enabledModels?: Partial<Record<ProviderKind, string[]>>;
   delegatedModels?: Partial<Record<ProviderKind, string[]>>;
   autoCompact?: Partial<Record<ProviderKind, string>>;
+  browserMcpEnabled?: boolean;
   relayUrl?: string;
 }): Promise<boolean> {
   if (!useMesh.getState().currentLink) return false;
@@ -145,6 +146,9 @@ export async function updateHubSettings(patch: {
         : {}),
       relay_url: patch.relayUrl ?? null,
       ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
+      ...(patch.browserMcpEnabled !== undefined
+        ? { browser_mcp_enabled: patch.browserMcpEnabled }
+        : {}),
     });
     if (reply.type === "hub_settings") {
       if (patch.relayUrl !== undefined && targetHubId) {

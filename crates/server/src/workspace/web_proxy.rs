@@ -149,7 +149,7 @@ async fn handle_http(proxy: Arc<WebCdpProxy>, mut stream: TcpStream) {
         None => (404, json!({"error": "not found"})),
         Some((token, rest)) => match proxy.resolve_token(token) {
             None => (403, json!({"error": "forbidden"})),
-            Some(owner_id) => match proxy.web.ensure_browser(Some(&owner_id)).await {
+            Some(owner_id) => match proxy.web.ensure_browser(&owner_id).await {
                 Err(e) => (502, json!({"error": e.to_string()})),
                 Ok(info) if rest.trim_end_matches('/') == "json/version" => {
                     match proxy.web.browser_version_json(info.port).await {
@@ -186,7 +186,7 @@ async fn handle_ws(proxy: Arc<WebCdpProxy>, stream: TcpStream) {
     );
     if let Ok(client_ws) = accept.await
         && let Some(owner_id) = split_token_path(&path).and_then(|(t, _)| proxy.resolve_token(t))
-        && let Ok(info) = proxy.web.ensure_browser(Some(&owner_id)).await
+        && let Ok(info) = proxy.web.ensure_browser(&owner_id).await
         && let Ok(ver) = proxy.web.browser_version_json(info.port).await
         && let Some(real_ws) = fstr(Some(&ver), "webSocketDebuggerUrl")
         && let Ok((up_ws, _)) =

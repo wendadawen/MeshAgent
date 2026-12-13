@@ -483,7 +483,7 @@ fn load_or_create_keypair(key_path: &Path) -> Result<NoiseKeypair, ServerError> 
     }
 }
 
-/// 以仅本机用户可读写的权限原子落盘首次配对码文件。
+/// 安静清理首次配对码文件（不存在时视为成功）。
 fn remove_quietly(path: &Path) {
     if let Err(err) = std::fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound

@@ -132,7 +132,8 @@ async fn question_manager(
         ..FakeDriver::new(ProviderKind::Mock)
     }));
     let m = Arc::new(SessionManager::new(store.clone(), Arc::new(reg), data_dir));
-    m.set_extra_mcp_provider(Arc::new(|_| Vec::new())).await;
+    m.set_extra_mcp_provider(Arc::new(|_, _, _| Vec::new()))
+        .await;
     Ok((m, store, root, work_dir))
 }
 

@@ -1,7 +1,8 @@
 //! 对话内协作网关分发：顶层最新页协作快照、停止全部与按轮只读事件分页。
 
-use mesh_protocol::{ErrorPayload, Reply, RpcResult};
+use mesh_protocol::{Reply, RpcResult};
 
+use super::{fail, ok};
 use crate::gateway::AppState;
 
 const DEFAULT_COLLAB_TURN_EVENTS_LIMIT: u32 = 200;
@@ -79,12 +80,4 @@ pub(super) async fn get_turn_events(
         events.truncate(page_limit as usize);
     }
     ok(Reply::CollabTurnEvents { events, has_more })
-}
-
-fn ok(reply: Reply) -> RpcResult {
-    RpcResult::Ok(Box::new(reply))
-}
-
-fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
-    RpcResult::Err(error.into())
 }

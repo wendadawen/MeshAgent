@@ -1,13 +1,14 @@
 //! 内置总控 MCP 工具业务执行分派（Schema 与白名单见 `schema.rs`）。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use mesh_protocol::{CollabTurnStatus, ModelInfo, ProviderKind, Session};
+use mesh_protocol::{CollabTurnStatus, ProviderKind, Session};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::sessions::{CreateChildParams, SessionError};
-use crate::team::TeamCoordinator;
+use crate::sessions::{CreateChildParams, SessionError, normalize_model_options};
+use crate::team::{TeamCoordinator, compact_inline};
 
 const DEFAULT_TITLE_CHARS: usize = 24;
 
@@ -90,23 +91,29 @@ async fn handle_list_children(
     if allowed.is_empty() && children.is_empty() {
         return Err("未开启全局协作派工授权，禁止调度子会话".into());
     }
-    let question_book = coord.questions.lock().await;
+    let mut questions_by_child: HashMap<String, Vec<Value>> = HashMap::new();
+    for q in coord
+        .sessions
+        .list_collab_pending_questions(Some(&parent.id))
+        .await
+    {
+        questions_by_child
+            .entry(q.child_id)
+            .or_default()
+            .push(json!({
+                "request_id": q.request_id,
+                "prompt": q.prompt,
+            }));
+    }
     let items: Vec<Value> = children
         .into_iter()
         .map(|child| {
             let pending_questions: Vec<Value> = if child.archived {
                 Vec::new()
             } else {
-                question_book
-                    .list_for_parent_child(&parent.id, &child.child_id)
-                    .into_iter()
-                    .map(|(req_id, prompt)| {
-                        json!({
-                            "request_id": req_id,
-                            "prompt": prompt,
-                        })
-                    })
-                    .collect()
+                questions_by_child
+                    .remove(&child.child_id)
+                    .unwrap_or_default()
             };
             let unhandled_count = child
                 .turns
@@ -189,7 +196,7 @@ async fn handle_spawn_child(
         None => parent.cwd.clone(),
     };
 
-    let (effort, fast, thinking, context_tier) = normalize_spawn_options(
+    let (effort, fast, thinking, context_tier) = normalize_model_options(
         &model_info,
         optional_str(args, "effort").map(str::to_owned),
         args.get("fast").and_then(Value::as_bool).unwrap_or(false),
@@ -197,6 +204,7 @@ async fn handle_spawn_child(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         optional_str(args, "context_tier").map(str::to_owned),
+        true,
     );
     let title = optional_str(args, "title")
         .map(str::to_owned)
@@ -287,15 +295,15 @@ async fn handle_read_child(
     }
 
     let pending_questions: Vec<Value> = coord
-        .questions
-        .lock()
+        .sessions
+        .list_collab_pending_questions(Some(&parent.id))
         .await
-        .list_for_parent_child(&parent.id, child_id)
         .into_iter()
-        .map(|(req_id, prompt)| {
+        .filter(|q| q.child_id == child_id)
+        .map(|q| {
             json!({
-                "request_id": req_id,
-                "prompt": prompt,
+                "request_id": q.request_id,
+                "prompt": q.prompt,
             })
         })
         .collect();
@@ -338,8 +346,6 @@ async fn handle_decide_request(
     let child_id = required_str(args, "child_id")?;
     let request_id = required_str(args, "request_id")?.to_owned();
     let action = required_str(args, "action")?;
-    // 严格在控制层子锁内复核归属并执行成功后再清理超时升级记录，避免越权操作或误删他人的上报定时器。
-    let pending = coord.questions.lock().await.find(child_id, &request_id);
     let reply = match action {
         "answer" => {
             let answer = required_str(args, "answer")?;
@@ -358,21 +364,13 @@ async fn handle_decide_request(
                 .map_err(|err| err.to_string())?;
             json!({ "status": "escalated", "request_id": request_id, "changed": escalated })
         }
-        "allow" | "deny" => {
-            return Err(
-                "父会话无权审批子会话工具权限，仅可回答普通提问（answer）或上报给人（escalate）"
-                    .into(),
-            );
-        }
         other => {
             return Err(format!(
-                "不支持的 action: {other}，仅支持 answer 或 escalate"
+                "不支持的 action: {other}，父会话仅可回答普通提问（answer）或上报给人（escalate），无权审批工具权限"
             ));
         }
     };
-    if let Some(epoch) = pending {
-        coord.questions.lock().await.remove(epoch);
-    }
+    coord.remove_notified_question(child_id, &request_id).await;
     Ok(reply)
 }
 
@@ -385,49 +383,8 @@ fn map_dispatch_error(err: SessionError) -> String {
     }
 }
 
-fn normalize_spawn_options(
-    info: &ModelInfo,
-    effort: Option<String>,
-    fast: bool,
-    thinking: bool,
-    context_tier: Option<String>,
-) -> (Option<String>, bool, bool, Option<String>) {
-    let norm_effort = if info.efforts.is_empty() {
-        None
-    } else if let Some(eff) = effort.filter(|e| info.efforts.iter().any(|x| x == e)) {
-        Some(eff)
-    } else {
-        info.default_effort.clone()
-    };
-    let norm_fast = if info.supports_fast { fast } else { false };
-    let norm_thinking = if info.supports_thinking {
-        thinking
-    } else {
-        false
-    };
-    let norm_tier = if info.context_tiers.is_empty() {
-        None
-    } else if let Some(tier) = context_tier
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| info.context_tiers.iter().any(|x| x.eq_ignore_ascii_case(t)))
-    {
-        Some(tier)
-    } else {
-        info.default_context_tier.clone()
-    };
-    (norm_effort, norm_fast, norm_thinking, norm_tier)
-}
-
 fn default_child_title(task: &str) -> String {
-    let single_line: String = task.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = String::new();
-    for (idx, ch) in single_line.chars().enumerate() {
-        if idx >= DEFAULT_TITLE_CHARS {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
+    let out = compact_inline(task, DEFAULT_TITLE_CHARS);
     if out.is_empty() {
         "协作任务".into()
     } else {

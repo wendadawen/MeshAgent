@@ -275,6 +275,7 @@ function clearHubState(prevHubId: string | null, nextHubId: string | null, dropH
     enabledModels: {},
     delegatedModels: {},
     autoCompact: {},
+    browserMcpEnabled: true,
     modelPrefs: EMPTY_MODEL_PREFS,
     relayUrl: null,
     quotas: [],

@@ -1,7 +1,7 @@
 //! 统一会话引擎：生命周期、排队插话、审批、打断与事件广播。
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -61,6 +61,7 @@ impl SessionManager {
             shutting_down: Arc::new(AtomicBool::new(false)),
             auto_compact: Arc::new(RwLock::new(BTreeMap::new())),
             delegated_models: Arc::new(RwLock::new(None)),
+            browser_mcp_enabled: Arc::new(AtomicBool::new(true)),
             extra_mcps: Arc::new(RwLock::new(None)),
             auto_approve_tool: Arc::new(RwLock::new(None)),
             data_dir,
@@ -103,6 +104,19 @@ impl SessionManager {
         *self.engine.delegated_models.write().await = Some(clean_delegated_models(map));
     }
 
+    /// 同步是否默认挂载内置隔离浏览器 MCP（由网关设置层调用）。
+    pub fn set_browser_mcp_enabled(&self, enabled: bool) {
+        self.engine
+            .browser_mcp_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// 解析并确保指定会话的工作区根目录存在（无项目会话与子会话共享主会话沙箱目录，全仓唯一真源）。
+    pub async fn session_working_dir(&self, session_id: &str) -> Result<PathBuf, SessionError> {
+        let session = self.get_session(session_id).await?;
+        self.engine.resolve_working_dir(&session).await
+    }
+
     /// 优雅关闭全部活跃会话的常驻子进程（先立停机屏障封锁新启动，再带上限超时回收全部已有子进程）。
     pub async fn shutdown_all(&self) {
         self.engine.shutting_down.store(true, Ordering::SeqCst);
@@ -131,15 +145,6 @@ impl SessionManager {
     pub async fn publish_global(&self, event: Event) -> Result<(), SessionError> {
         engine::publish(&self.engine, None, event).await?;
         Ok(())
-    }
-
-    /// 兼容占位：交接原文归档已移除，待 Wave 2B 移除 `gateway/workspace_files.rs` 调用点后一并删除。
-    pub(crate) async fn handoff_archive(
-        &self,
-        _session_id: &str,
-        _requested: &Path,
-    ) -> Result<Option<PathBuf>, SessionError> {
-        Ok(None)
     }
 
     pub async fn list_sessions(

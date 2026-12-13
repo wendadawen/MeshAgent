@@ -1,16 +1,13 @@
 //! 对话内协作总控内置 MCP 服务。
 //!
-//! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions` 抽象接口。
-//! 协作派工仅认 Hub 全局独立授权（`delegated_models`），不再维护会话编组、并发槽、排队、看门狗或自动 Git 管理。
+//! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions` 与 `workspace` 公共底座。
+//! 协作派工仅认 Hub 全局独立授权（`delegated_models`），待决子提问以 `sessions` 内存活跃态为唯一真源。
 
 mod events;
-pub(crate) mod mcp_bridge;
-mod questions;
-mod rpc;
 mod schema;
 mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,15 +20,26 @@ use uuid::Uuid;
 
 use crate::ServerError;
 use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
+use crate::workspace::loopback_mcp::{
+    BridgeRequest, BridgeResponse, StdioBridgeConfig, constant_time_token_eq, run_stdio_mcp_bridge,
+    serve_loopback_rpc,
+};
+use crate::workspace::private_fs::{
+    ensure_runtime_subdir, remove_verified_file, write_private_atomic,
+};
 
 /// 内置总控 MCP 保留名称（禁止外部 MCP 冲突）。
 pub const TEAM_MCP_NAME: &str = "mesh_team";
 /// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const TITLE_PREVIEW_CHARS: usize = 32;
+const TEAM_MCP_INSTRUCTIONS: &str = "MeshAgent multi-model delegation tools. Prefer mesh_team_* over built-in subagents for parallel, independent, or multi-model subtasks so the user can monitor, approve, and stop child sessions in the UI. Call mesh_team_list_models first, spawn via mesh_team_spawn_child, and collect results with mesh_team_read_child.";
 
-fn compact_inline(text: &str, max_chars: usize) -> String {
+pub(super) type QuestionKey = (String, String, i64);
+
+pub(super) fn compact_inline(text: &str, max_chars: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = flat.chars().take(max_chars).collect();
     if flat.chars().count() > max_chars {
@@ -61,10 +69,8 @@ pub struct TeamCoordinator {
     /// 串行化全局派工授权刷新，并记录会话侧最近已同步的 MCP 入口模式（`true` = `mesh_team`）。
     delegation_refresh: Mutex<bool>,
     escalation_timeout: Duration,
-    questions: Mutex<questions::QuestionBook>,
-    /// 串行化事件滞后对账，并折叠连续滞后期间的重复调度。
-    reconcile_lock: Mutex<()>,
-    reconcile_pending: AtomicBool,
+    /// 仅记录已成功唤醒或正在尝试唤醒父会话的提问键，防止父轮次结束后重复唤醒同一待决提问。
+    notified_questions: Mutex<HashSet<QuestionKey>>,
     shutdown: Arc<Notify>,
 }
 
@@ -108,16 +114,35 @@ impl TeamCoordinator {
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
             delegation_refresh: Mutex::new(initial_enabled),
             escalation_timeout,
-            questions: Mutex::new(questions::QuestionBook::default()),
-            reconcile_lock: Mutex::new(()),
-            reconcile_pending: AtomicBool::new(false),
+            notified_questions: Mutex::new(HashSet::new()),
             shutdown: Arc::new(Notify::new()),
         });
 
         let rpc_coord = Arc::clone(&coord);
         let rpc_stop = Arc::clone(&coord.shutdown);
         tokio::spawn(async move {
-            rpc::serve_loopback(listener, rpc_coord, rpc_stop).await;
+            let handler = {
+                let c = Arc::clone(&rpc_coord);
+                Arc::new(move |req: BridgeRequest| {
+                    let c = Arc::clone(&c);
+                    async move {
+                        match c.resolve_parent_by_token(&req.token) {
+                            Some(parent_id) => {
+                                match c.call_tool(&parent_id, &req.tool, &req.arguments).await {
+                                    Ok(text) => BridgeResponse { ok: true, text },
+                                    Err(text) => BridgeResponse { ok: false, text },
+                                }
+                            }
+                            None => BridgeResponse {
+                                ok: false,
+                                text: "总控鉴权失败或会话令牌已失效".into(),
+                            },
+                        }
+                    }
+                })
+            };
+            serve_loopback_rpc(listener, rpc_stop, RPC_TIMEOUT, handler).await;
+            rpc_coord.cleanup_all_tokens();
         });
 
         let ev_coord = Arc::clone(&coord);
@@ -141,10 +166,12 @@ impl TeamCoordinator {
         Ok(coord)
     }
 
-    /// 返回给 `SessionManager` 注入的会话级内置 MCP 提供器。
+    /// 返回给 `SessionManager` 注入的会话级内置 MCP 提供器（供独立单测与集成测试复用）。
     pub fn extra_mcp_provider(self: &Arc<Self>) -> ExtraMcpProvider {
         let coord = Arc::clone(self);
-        Arc::new(move |session: &Session| coord.mcp_for_session(session))
+        Arc::new(move |session: &Session, _cwd: &Path, _browser: bool| {
+            coord.mcp_for_session(session)
+        })
     }
 
     /// 返回给 `SessionManager` 注入的内置总控工具免审校验器（精确白名单，零跨层硬编码）。
@@ -189,14 +216,11 @@ impl TeamCoordinator {
 
     /// 在持有令牌簿锁期间原子更新授权标志；关闭全局授权时吊销全部已签发总控令牌。
     fn apply_delegation_flag(&self, enabled: bool) {
-        let Ok(mut book) = self.tokens.lock() else {
-            self.delegation_enabled.store(enabled, Ordering::SeqCst);
-            return;
-        };
+        let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         self.delegation_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             for (_, token) in book.by_parent.drain() {
-                let _ = std::fs::remove_file(token.file);
+                let _ = remove_verified_file(&token.file);
             }
         }
     }
@@ -229,22 +253,31 @@ impl TeamCoordinator {
         }]
     }
 
-    /// 为指定顶层父会话签发或复用独立令牌，并持久化至 `0o600` 私有文件。
+    /// 为指定顶层父会话签发或复用独立令牌，并原子落盘至 `<data_dir>/runtime/`（`0o600`）。
     fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
         let mut book = self.tokens.lock().ok()?;
         if !self.delegation_enabled.load(Ordering::SeqCst) {
             return None;
         }
+        let runtime_dir = ensure_runtime_subdir(&self.data_dir, None).ok()?;
         if let Some(token) = book.by_parent.get(parent_id)
-            && write_private_token(&token.file, &token.value).is_ok()
+            && write_private_atomic(&token.file, token.value.as_bytes()).is_ok()
         {
             return Some(token.file.clone());
         }
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let path = token_file_path(&self.data_dir, parent_id);
-        if write_private_token(&path, &token).is_err() {
-            return None;
-        }
+        let safe_id: String = parent_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = runtime_dir.join(format!("team-{safe_id}.token"));
+        write_private_atomic(&path, token.as_bytes()).ok()?;
         book.by_parent.insert(
             parent_id.to_owned(),
             SessionToken {
@@ -255,27 +288,19 @@ impl TeamCoordinator {
         Some(path)
     }
 
-    /// 按恒定时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id` 或越权调用。
-    pub(super) fn resolve_parent_by_token(&self, candidate: &str) -> Option<String> {
+    /// 按常量时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id` 或越权调用。
+    fn resolve_parent_by_token(&self, candidate: &str) -> Option<String> {
         if candidate.is_empty() || !self.delegation_enabled.load(Ordering::SeqCst) {
             return None;
         }
         let book = self.tokens.lock().ok()?;
         let mut matched: Option<String> = None;
         for (parent_id, token) in &book.by_parent {
-            if ct_eq(token.value.as_bytes(), candidate.as_bytes()) {
+            if constant_time_token_eq(&token.value, candidate) {
                 matched = Some(parent_id.clone());
             }
         }
         matched
-    }
-
-    /// 返回当前已签发令牌的父会话 ID 快照（供滞后对账清理已归档会话令牌）。
-    pub(super) fn token_parent_ids(&self) -> Vec<String> {
-        self.tokens
-            .lock()
-            .map(|book| book.by_parent.keys().cloned().collect())
-            .unwrap_or_default()
     }
 
     /// 父会话归档时立即吊销其独立令牌并删除磁盘凭据文件。
@@ -283,8 +308,30 @@ impl TeamCoordinator {
         if let Ok(mut book) = self.tokens.lock()
             && let Some(token) = book.by_parent.remove(parent_id)
         {
-            let _ = std::fs::remove_file(token.file);
+            let _ = remove_verified_file(&token.file);
         }
+    }
+
+    /// 停机或析构时回收全部由本实例签发的私有令牌文件。
+    pub fn cleanup_all_tokens(&self) {
+        let mut book = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, token) in book.by_parent.drain() {
+            let _ = remove_verified_file(&token.file);
+        }
+    }
+
+    pub(super) async fn clear_notified_for_child(&self, child_id: &str) {
+        self.notified_questions
+            .lock()
+            .await
+            .retain(|(cid, _, _)| cid != child_id);
+    }
+
+    pub(super) async fn remove_notified_question(&self, child_id: &str, request_id: &str) {
+        self.notified_questions
+            .lock()
+            .await
+            .retain(|(cid, rid, _)| cid != child_id || rid != request_id);
     }
 
     /// 供内部测试或总控桥接直接调用工具入口。
@@ -297,11 +344,6 @@ impl TeamCoordinator {
         tools::call_tool(self, parent_id, tool, args).await
     }
 
-    /// 本机环回总控 RPC 地址（供测试与诊断读取）。
-    pub fn rpc_addr(&self) -> SocketAddr {
-        self.rpc_addr
-    }
-
     /// 返回可用于统一停机的通知句柄。
     pub fn shutdown_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.shutdown)
@@ -310,54 +352,30 @@ impl TeamCoordinator {
     /// 停止总控后台监听并清理运行时令牌文件。
     pub fn shutdown(&self) {
         self.shutdown.notify_waiters();
-        if let Ok(mut book) = self.tokens.lock() {
-            for (_, token) in book.by_parent.drain() {
-                let _ = std::fs::remove_file(token.file);
-            }
-        }
+        self.cleanup_all_tokens();
     }
 }
 
-fn token_file_path(data_dir: &Path, parent_id: &str) -> PathBuf {
-    data_dir
-        .join("runtime")
-        .join(format!("team-{parent_id}.token"))
+impl Drop for TeamCoordinator {
+    fn drop(&mut self) {
+        self.cleanup_all_tokens();
+    }
 }
 
-fn write_private_token(path: &Path, token: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(token.as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+/// 运行 `mesh-server mcp-bridge` 标准 stdio MCP 桥接循环，直到父 Agent 关闭 stdin。
+pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
+    run_stdio_mcp_bridge(
+        addr,
+        token,
+        StdioBridgeConfig {
+            server_name: TEAM_MCP_NAME,
+            instructions: TEAM_MCP_INSTRUCTIONS,
+            tools: schema::tool_definitions(),
+            timeout: RPC_TIMEOUT,
+            service_label: "总控",
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

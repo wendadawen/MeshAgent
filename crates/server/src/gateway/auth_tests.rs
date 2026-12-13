@@ -143,6 +143,7 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
         delegated_models: Some(std::collections::BTreeMap::new()),
         relay_url: None,
         auto_compact: None,
+        browser_mcp_enabled: None,
     };
     for caller in [&a, &b] {
         for cmd in [
@@ -207,7 +208,7 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
             tail_lines: Some(200),
         },
         Command::WebBrowserEnsure {
-            session_id: Some("s1".into()),
+            session_id: "s1".into(),
         },
         Command::WebCdpAttach {
             session_id: "s1".into(),

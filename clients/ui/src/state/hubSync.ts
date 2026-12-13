@@ -77,6 +77,7 @@ export function applyHubSettingsReply(
     enabledModels: reply.enabled_models,
     delegatedModels: reply.delegated_models ?? {},
     autoCompact: reply.auto_compact ?? {},
+    browserMcpEnabled: reply.browser_mcp_enabled ?? true,
     modelPrefs: applyPrefs ? normalizeModelPrefs(reply.model_prefs) : s.modelPrefs,
     relayUrl: reply.relay_url ?? null,
   }));

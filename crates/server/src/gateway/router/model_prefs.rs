@@ -52,9 +52,8 @@ mod tests {
     use mesh_providers::{MockDriver, ProviderRegistry};
 
     use super::*;
-    use crate::sessions::CreateSessionParams;
+    use crate::sessions::{CreateChildParams, CreateSessionParams};
     use crate::storage::{SqliteStore, Store};
-    use crate::team::TeamCoordinator;
 
     fn has_settings_invalidation(
         rx: &mut tokio::sync::broadcast::Receiver<mesh_protocol::EventEnvelope>,
@@ -148,27 +147,27 @@ mod tests {
         assert!(!has_settings_invalidation(&mut rx));
         assert_eq!(settings.get().await.model_prefs, expected);
 
-        // 3. Agent 自动派工（mesh_team_spawn_child 到不同模型 mock-pro）绝不覆盖人的偏好。
-        let team = TeamCoordinator::start(Arc::clone(&sessions), dir.clone())
+        // 3. 协作子会话创建与派发（绕过网关用户操作路径）绝不覆盖人的偏好。
+        let child = sessions
+            .create_child_session(CreateChildParams {
+                id: uuid::Uuid::new_v4().to_string(),
+                parent_id: parent.id.clone(),
+                title: "自动派工".into(),
+                provider: ProviderKind::Mock,
+                model: "mock-pro".into(),
+                effort: None,
+                fast: false,
+                thinking: false,
+                context_tier: None,
+                cwd: parent.cwd.clone(),
+                permission: parent.permission,
+            })
             .await
-            .map_err(|err| err.to_string())?;
-        let _ = team.refresh_delegation().await;
-        let spawned = team
-            .call_tool(
-                &parent.id,
-                "mesh_team_spawn_child",
-                &serde_json::json!({
-                    "provider": "mock",
-                    "model": "mock-pro",
-                    "title": "自动派工",
-                    "task": "ping"
-                }),
-            )
+            .map_err(|err| format!("创建协作子会话失败: {err}"))?;
+        sessions
+            .dispatch_collab_turn(&parent.id, &child.id, uuid::Uuid::new_v4(), "ping")
             .await
-            .map_err(|err| format!("自动派工失败: {err}"))?;
-        let parsed: serde_json::Value =
-            serde_json::from_str(&spawned).map_err(|err| err.to_string())?;
-        assert!(parsed.get("child_id").and_then(|v| v.as_str()).is_some());
+            .map_err(|err| format!("派发协作轮次失败: {err}"))?;
         assert_eq!(settings.get().await.model_prefs, expected);
         assert_eq!(
             SettingsService::load(store, "Hub".into())
@@ -180,7 +179,7 @@ mod tests {
             expected
         );
 
-        team.shutdown_handle().notify_waiters();
+        sessions.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

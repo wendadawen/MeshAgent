@@ -66,6 +66,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     delegated_models: {},
     relay_url: null,
     auto_compact: {},
+    browser_mcp_enabled: true,
     model_prefs: { by_provider: {} },
   };
   const entry = (): HubEntry => ({
@@ -115,6 +116,7 @@ export function createMockHub(onRunningChange: () => void): MockHub {
           relay_url:
             command.relay_url !== null ? command.relay_url.trim() || null : settings.relay_url,
           auto_compact: command.auto_compact ?? settings.auto_compact,
+          browser_mcp_enabled: command.browser_mcp_enabled ?? settings.browser_mcp_enabled,
           model_prefs: settings.model_prefs,
         };
         return { type: "hub_settings", ...settings };

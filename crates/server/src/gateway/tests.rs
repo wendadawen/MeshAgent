@@ -2,11 +2,17 @@
 
 use super::*;
 
-pub(super) struct TempDir(PathBuf);
+pub(super) struct TempDir {
+    path: PathBuf,
+    stop: Option<Arc<Notify>>,
+}
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(stop) = self.stop.take() {
+            stop.notify_waiters();
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -16,7 +22,6 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
     use mesh_providers::MockDriver;
 
     let data_dir = std::env::temp_dir().join(format!("mesh-gateway-{}", uuid::Uuid::new_v4()));
-    let dir = TempDir(data_dir.clone());
     let store: Arc<dyn Store> = Arc::new(
         SqliteStore::open_in_memory()
             .await
@@ -57,15 +62,21 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
         write_lock: Mutex::new(()),
         write_seq: AtomicU64::new(0),
     };
+    let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), data_dir.clone());
+    let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), data_dir.clone()).await?;
+    let dir = TempDir {
+        path: data_dir.clone(),
+        stop: Some(bg_mcp.shutdown_handle()),
+    };
     Ok((
         dir,
         Arc::new(AppState {
             sessions,
             fs: Arc::new(LocalFileSystem::with_data_dir(data_dir.clone())),
             git: Arc::new(LocalGitOps::with_data_dir(data_dir.clone())),
-            web_preview: WebPreviewManager::new(data_dir.clone(), ephemeral_tx.clone()),
-            managed_browser_mcp: Arc::new(AtomicBool::new(false)),
-            bg_tasks: BackgroundTaskManager::new(ephemeral_tx.clone(), data_dir),
+            web_preview: WebPreviewManager::new(data_dir, ephemeral_tx.clone()),
+            bg_tasks,
+            bg_mcp,
             ephemeral_tx,
             providers,
             auth,
@@ -96,5 +107,122 @@ fn discovery_cleanup_only_removes_owned_pid() -> Result<(), String> {
     remove_discovery_if_owned(&path, 999999);
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() -> Result<(), String>
+{
+    use std::collections::BTreeMap;
+
+    use crate::sessions::{CreateChildParams, CreateSessionParams};
+    use mesh_protocol::{Command, PermissionMode, ProviderKind, RpcResult};
+
+    let (dir, state) = test_app_state().await?;
+    let (code, _) = state
+        .auth
+        .create_pairing_code("TestHub", &[], None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (link, _) = state
+        .auth
+        .redeem_pairing_code("local", &code, "测试端")
+        .await
+        .map_err(|e| e.to_string())?;
+    let principal = auth::Principal { link_id: link.id };
+
+    // 1. UpdateHubSettings 同步 delegated_models 内存缓存与 browser_mcp_enabled 开关。
+    let updated = router::dispatch(
+        &state,
+        Some(&principal),
+        "local",
+        Command::UpdateHubSettings {
+            name: None,
+            idle_minutes: None,
+            enabled_models: None,
+            delegated_models: Some(BTreeMap::from([(
+                ProviderKind::Mock,
+                vec!["mock-fast".into()],
+            )])),
+            relay_url: None,
+            auto_compact: None,
+            browser_mcp_enabled: Some(false),
+        },
+    )
+    .await;
+    assert!(matches!(
+        updated,
+        RpcResult::Ok(ref r) if matches!(r.as_ref(), Reply::HubSettings(s) if !s.browser_mcp_enabled)
+    ));
+    let delegated = state
+        .sessions
+        .delegated_models()
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(delegated.contains_key(&ProviderKind::Mock));
+
+    // 2. 归档根会话时同步吊销父/子会话的 bg-tokens 私有凭据文件。
+    let parent = state
+        .sessions
+        .create_session(CreateSessionParams {
+            provider: ProviderKind::Mock,
+            model: Some("mock-fast".into()),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: None,
+            title: Some("归档清理父".into()),
+            permission: Some(PermissionMode::Auto),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let child = state
+        .sessions
+        .create_child_session(CreateChildParams {
+            id: uuid::Uuid::new_v4().to_string(),
+            parent_id: parent.id.clone(),
+            title: "归档清理子".into(),
+            provider: ProviderKind::Mock,
+            model: "mock-fast".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: None,
+            permission: PermissionMode::Auto,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let token_path = |sid: &str| -> Result<PathBuf, String> {
+        let server = state
+            .bg_mcp
+            .mcp_for_session(sid, dir.path.clone())
+            .ok_or("签发 bg_mcp 令牌失败")?;
+        let pair = server
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--token-file")
+            .ok_or("缺少 --token-file")?;
+        Ok(PathBuf::from(&pair[1]))
+    };
+    let parent_token = token_path(&parent.id)?;
+    let child_token = token_path(&child.id)?;
+    assert!(parent_token.exists() && child_token.exists());
+
+    let archived = router::dispatch(
+        &state,
+        Some(&principal),
+        "local",
+        Command::ArchiveSession {
+            session_id: parent.id.clone(),
+            archived: true,
+        },
+    )
+    .await;
+    assert!(matches!(archived, RpcResult::Ok(_)));
+    assert!(!parent_token.exists(), "归档后父会话 bg 令牌文件必须被回收");
+    assert!(!child_token.exists(), "归档后子会话 bg 令牌文件必须被回收");
     Ok(())
 }

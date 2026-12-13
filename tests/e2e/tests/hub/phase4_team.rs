@@ -93,6 +93,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 )])),
                 delegated_models: None,
                 auto_compact: None,
+                browser_mcp_enabled: None,
             },
         )
         .await
@@ -132,6 +133,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                     vec!["mock-fast".into()],
                 )])),
                 auto_compact: None,
+                browser_mcp_enabled: None,
             },
         ],
     )
@@ -267,6 +269,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                     vec!["mock-fast".into()],
                 )])),
                 auto_compact: None,
+                browser_mcp_enabled: None,
             },
         )
         .await
@@ -334,6 +337,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 enabled_models: None,
                 delegated_models: Some(BTreeMap::new()),
                 auto_compact: None,
+                browser_mcp_enabled: None,
             },
         )
         .await

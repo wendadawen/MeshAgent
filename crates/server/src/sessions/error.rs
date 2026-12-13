@@ -18,8 +18,6 @@ pub enum SessionError {
     Provider(String),
     #[error("存储读写失败: {0}")]
     Storage(String),
-    #[error("子会话工作区归档失败: {0}")]
-    Workspace(String),
     #[error("参数无效: {0}")]
     InvalidInput(String),
 }

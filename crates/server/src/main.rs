@@ -8,7 +8,7 @@ use mesh_server::{DriverSet, ServerConfig, logging, start_server};
 async fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.first().map(String::as_str) == Some("mcp-bridge") {
-        if let Err(err) = run_mcp_bridge_cli(&raw_args[1..]).await {
+        if let Err(err) = run_loopback_bridge_cli(&raw_args[1..], "总控", true).await {
             eprintln!("mesh-server mcp-bridge 失败: {err}");
             std::process::exit(1);
         }
@@ -22,7 +22,7 @@ async fn main() {
         return;
     }
     if raw_args.first().map(String::as_str) == Some("bg-mcp") {
-        if let Err(err) = run_bg_mcp_cli(&raw_args[1..]).await {
+        if let Err(err) = run_loopback_bridge_cli(&raw_args[1..], "后台任务", false).await {
             eprintln!("mesh-server bg-mcp 失败: {err}");
             std::process::exit(1);
         }
@@ -73,7 +73,7 @@ async fn main() {
             );
             tokio::select! {
                 _ = wait_shutdown_signal() => tracing::info!("收到退出信号"),
-                _ = handle.stop_requested() => tracing::info!("管理员 Link 请求停止 Hub"),
+                _ = handle.stop_requested() => tracing::info!("已配对 Link 请求停止 Hub"),
             }
             tracing::info!("正在优雅关闭后台服务与活跃会话进程");
             handle.shutdown_async().await;
@@ -161,7 +161,7 @@ async fn wait_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
+async fn run_loopback_bridge_cli(raw: &[String], label: &str, is_team: bool) -> Result<(), String> {
     let mut addr = String::new();
     let mut token_file = String::new();
     let mut idx = 0;
@@ -178,27 +178,27 @@ async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
             _ => idx += 1,
         }
     }
-    let token = if !token_file.is_empty() {
-        tokio::fs::read_to_string(&token_file)
-            .await
-            .map_err(|err| format!("读取总控令牌文件失败: {err}"))?
-            .trim()
-            .to_owned()
-    } else {
-        std::env::var("MESHAGENT_TEAM_TOKEN")
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    };
-    if addr.is_empty() || token.is_empty() {
-        return Err("缺少 --addr 参数或 --token-file / MESHAGENT_TEAM_TOKEN 凭据".into());
+    if addr.is_empty() || token_file.is_empty() {
+        return Err("缺少 --addr 或 --token-file 凭据".into());
     }
-    mesh_server::run_mcp_bridge(&addr, &token).await
+    let token = tokio::fs::read_to_string(&token_file)
+        .await
+        .map_err(|err| format!("读取{label}令牌文件失败: {err}"))?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err(format!("{label}令牌文件内容为空"));
+    }
+    if is_team {
+        mesh_server::run_mcp_bridge(&addr, &token).await
+    } else {
+        mesh_server::run_bg_mcp(&addr, &token).await
+    }
 }
 
 async fn run_browser_mcp_cli(raw: &[String]) -> Result<(), String> {
     let mut data_dir = default_data_dir();
-    let mut cdp_endpoint: Option<String> = None;
+    let mut cdp_endpoint = String::new();
     let mut idx = 0;
     while idx < raw.len() {
         match raw[idx].as_str() {
@@ -207,43 +207,14 @@ async fn run_browser_mcp_cli(raw: &[String]) -> Result<(), String> {
                 idx += 2;
             }
             "--cdp-endpoint" if idx + 1 < raw.len() => {
-                cdp_endpoint = Some(raw[idx + 1].clone());
+                cdp_endpoint = raw[idx + 1].clone();
                 idx += 2;
             }
             _ => idx += 1,
         }
     }
-    mesh_server::run_browser_mcp(&data_dir, cdp_endpoint.as_deref()).await
-}
-
-async fn run_bg_mcp_cli(raw: &[String]) -> Result<(), String> {
-    let mut addr = String::new();
-    let mut token_file = String::new();
-    let mut idx = 0;
-    while idx < raw.len() {
-        match raw[idx].as_str() {
-            "--addr" if idx + 1 < raw.len() => {
-                addr = raw[idx + 1].clone();
-                idx += 2;
-            }
-            "--token-file" if idx + 1 < raw.len() => {
-                token_file = raw[idx + 1].clone();
-                idx += 2;
-            }
-            _ => idx += 1,
-        }
+    if cdp_endpoint.trim().is_empty() {
+        return Err("缺少必填参数 --cdp-endpoint".into());
     }
-    let token = if !token_file.is_empty() {
-        tokio::fs::read_to_string(&token_file)
-            .await
-            .map_err(|err| format!("读取后台任务令牌文件失败: {err}"))?
-            .trim()
-            .to_owned()
-    } else {
-        String::new()
-    };
-    if addr.is_empty() || token.is_empty() {
-        return Err("缺少 --addr 或 --token-file 凭据".into());
-    }
-    mesh_server::run_bg_mcp(&addr, &token).await
+    mesh_server::run_browser_mcp(&data_dir, &cdp_endpoint).await
 }

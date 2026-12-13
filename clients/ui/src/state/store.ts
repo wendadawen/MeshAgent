@@ -56,6 +56,8 @@ export interface MeshState {
   delegatedModels: Partial<Record<ProviderKind, string[]>>;
   /** Hub 上各厂商自定义的自动压缩策略（未包含某厂商键表示沿用 CLI 默认值）。 */
   autoCompact: Partial<Record<ProviderKind, string>>;
+  /** 是否默认挂载内置隔离浏览器 MCP（由 Hub 设置同步，默认开启）。 */
+  browserMcpEnabled: boolean;
   /** 当前 Hub 按 Agent 隔离的跨端模型偏好（随 Hub 切换清空，由 Hub 设置同步）。 */
   modelPrefs: ModelPrefs;
   /** Hub 配置的远程 WSS 中继地址（未配置为 null）。 */
@@ -124,6 +126,7 @@ export const useMesh = create<MeshState>()(() => ({
   enabledModels: {},
   delegatedModels: {},
   autoCompact: {},
+  browserMcpEnabled: true,
   modelPrefs: EMPTY_MODEL_PREFS,
   relayUrl: null,
   quotas: [],

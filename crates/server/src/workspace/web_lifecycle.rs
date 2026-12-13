@@ -36,19 +36,17 @@ impl Drop for BrowserMonitor {
     }
 }
 
-fn require_owner_id(owner_id: Option<&str>) -> Result<&str, WorkspaceError> {
-    owner_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| WorkspaceError::InvalidPath("缺少网页标签归属会话".into()))
+fn require_owner_id(owner_id: &str) -> Result<&str, WorkspaceError> {
+    let trimmed = owner_id.trim();
+    if trimmed.is_empty() {
+        return Err(WorkspaceError::InvalidPath("缺少网页标签归属会话".into()));
+    }
+    Ok(trimmed)
 }
 
 impl WebPreviewManager {
     /// 按需启动或复用 Hub 独占托管的隔离浏览器，并返回当前会话已拥有的标签清单（为 0 时直接返回空列表，不自动打开空白页）。
-    pub async fn ensure_browser(
-        &self,
-        owner_id: Option<&str>,
-    ) -> Result<WebBrowserInfo, WorkspaceError> {
+    pub async fn ensure_browser(&self, owner_id: &str) -> Result<WebBrowserInfo, WorkspaceError> {
         let owner_id = require_owner_id(owner_id)?;
         let mut guard = self.browser.lock().await;
         let port = if let Some(browser) = guard.as_mut()
@@ -136,7 +134,7 @@ impl WebPreviewManager {
         &self,
         port: u16,
         url: Option<&str>,
-        owner_id: Option<&str>,
+        owner_id: &str,
     ) -> Result<CdpTargetInfo, WorkspaceError> {
         let owner_id = require_owner_id(owner_id)?;
         let _guard = self.browser.lock().await;
@@ -169,7 +167,7 @@ impl WebPreviewManager {
     pub async fn cdp_targets(
         &self,
         port: u16,
-        owner_id: Option<&str>,
+        owner_id: &str,
     ) -> Result<Vec<CdpTargetInfo>, WorkspaceError> {
         let owner_id = require_owner_id(owner_id)?;
         let _guard = self.browser.lock().await;

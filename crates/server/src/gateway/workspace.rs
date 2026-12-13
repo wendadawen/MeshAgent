@@ -5,53 +5,35 @@ use std::path::PathBuf;
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
 
 use crate::gateway::AppState;
+use crate::gateway::router::{fail, ok};
 use crate::workspace::proc_tree;
 
 #[path = "workspace_files.rs"]
 mod files;
 use files::{read_workspace_file_chunk, read_workspace_file_scoped};
 
-fn ok(reply: Reply) -> RpcResult {
-    RpcResult::Ok(Box::new(reply))
-}
-
-fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
-    RpcResult::Err(error.into())
-}
-
-/// 解析指定会话的工作区根目录（无项目会话与子会话共享对应主沙箱目录）。
+/// 解析指定会话的工作区根目录（无项目会话与子会话共享主会话沙箱目录，复用会话层唯一真源）。
 async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf, ErrorPayload> {
-    let session = state
+    state
         .sessions
-        .get_session(session_id)
+        .session_working_dir(session_id)
         .await
-        .map_err(ErrorPayload::from)?;
-    if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Ok(PathBuf::from(cwd));
-    }
-    let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
-    let dir = PathBuf::from(&state.meta.data_dir)
-        .join("sessions")
-        .join(owner_id)
-        .join("workspace");
-    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
-        return Err(ErrorPayload::new(
-            ErrorCode::Workspace,
-            format!("创建会话工作区目录失败: {err}"),
-        ));
-    }
-    Ok(dir)
+        .map_err(ErrorPayload::from)
 }
 
-/// 解析会话对应的根会话归属 ID（父会话及其子会话共享同一标签归属）。
+/// 解析会话对应的根会话归属 ID（父会话及其子会话共享同一标签归属，拒绝空会话或已归档会话）。
 async fn session_owner_id(
     state: &AppState,
-    session_id: Option<&str>,
+    session_id: &str,
     require_active: bool,
-) -> Result<Option<String>, ErrorPayload> {
-    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
+) -> Result<String, ErrorPayload> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            "缺少网页标签归属会话",
+        ));
+    }
     let session = state
         .sessions
         .get_session(sid)
@@ -60,17 +42,20 @@ async fn session_owner_id(
     if require_active && session.archived {
         return Err(ErrorCode::SessionArchived.into());
     }
-    Ok(Some(session.parent_id.unwrap_or(session.id)))
+    Ok(session.parent_id.unwrap_or(session.id))
 }
 
-/// 统一释放指定会话关联的CDP 投屏与托管后台任务资源；仅根会话归档时一并关闭共享浏览器标签页。
-pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str, is_root: bool) {
-    if is_root {
-        state.web_preview.close_tabs_for_owner(session_id).await;
-    } else {
-        state.web_preview.detach_for_session(session_id).await;
-    }
+/// 根会话归档时统一释放其及直属子会话关联的共享浏览器标签、托管后台任务与 `bg-tokens` 凭据。
+pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str) {
+    state.web_preview.close_tabs_for_owner(session_id).await;
     state.bg_tasks.stop_for_session(session_id).await;
+    state.bg_mcp.revoke_session(session_id);
+    if let Ok(children) = state.store.list_child_sessions(session_id, true).await {
+        for child in children {
+            state.bg_tasks.stop_for_session(&child.id).await;
+            state.bg_mcp.revoke_session(&child.id);
+        }
+    }
 }
 
 /// 分发全部工作区指令。
@@ -232,21 +217,21 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WebBrowserEnsure { session_id } => {
-            let owner = match session_owner_id(state, session_id.as_deref(), true).await {
+            let owner = match session_owner_id(state, &session_id, true).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
-            match state.web_preview.ensure_browser(owner.as_deref()).await {
+            match state.web_preview.ensure_browser(&owner).await {
                 Ok(info) => ok(Reply::WebBrowser(info)),
                 Err(err) => fail(err),
             }
         }
         Command::WebCdpTargets { port, session_id } => {
-            let owner = match session_owner_id(state, session_id.as_deref(), true).await {
+            let owner = match session_owner_id(state, &session_id, true).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
-            match state.web_preview.cdp_targets(port, owner.as_deref()).await {
+            match state.web_preview.cdp_targets(port, &owner).await {
                 Ok(targets) => ok(Reply::WebCdpTargets { targets }),
                 Err(err) => fail(err),
             }
@@ -256,13 +241,13 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             url,
             session_id,
         } => {
-            let owner = match session_owner_id(state, session_id.as_deref(), true).await {
+            let owner = match session_owner_id(state, &session_id, true).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
             match state
                 .web_preview
-                .cdp_new_tab(port, url.as_deref(), owner.as_deref())
+                .cdp_new_tab(port, url.as_deref(), &owner)
                 .await
             {
                 Ok(target) => ok(Reply::WebCdpTarget(target)),
@@ -284,9 +269,8 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             device_scale_factor,
             mobile,
         } => {
-            let owner = match session_owner_id(state, Some(&session_id), true).await {
-                Ok(Some(o)) => o,
-                Ok(None) => session_id.clone(),
+            let owner = match session_owner_id(state, &session_id, true).await {
+                Ok(o) => o,
                 Err(err) => return fail(err),
             };
             let viewport = crate::workspace::CdpViewport::from_request(

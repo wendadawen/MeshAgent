@@ -13,7 +13,7 @@ use tokio::process::Command;
 /// 启动默认共享浏览器 MCP 透明桥接进程（stdin/stdout 对接 Agent CLI，下游对接 `@playwright/mcp`）。
 ///
 /// 强制要求传入 Hub 签发的回环 `--cdp-endpoint` 代理地址，拒绝无代理端口探测与非本机地址。
-pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Result<(), String> {
+pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), String> {
     let endpoint = validate_cdp_endpoint(cdp_endpoint)?;
     let enriched_path = mesh_execution::tool_search_path().unwrap_or_default();
     let npx = find_npx_binary(&enriched_path)
@@ -85,11 +85,11 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Res
     Ok(())
 }
 
-fn validate_cdp_endpoint(cdp_endpoint: Option<&str>) -> Result<&str, String> {
-    let endpoint = cdp_endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少 Hub 签发的 --cdp-endpoint 回环代理地址".to_owned())?;
+fn validate_cdp_endpoint(cdp_endpoint: &str) -> Result<&str, String> {
+    let endpoint = cdp_endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("缺少 Hub 签发的 --cdp-endpoint 回环代理地址".to_owned());
+    }
     if !endpoint.starts_with("http://127.0.0.1:") && !endpoint.starts_with("http://localhost:") {
         return Err(format!("安全策略拒绝非本机回环 CDP 代理地址: {endpoint}"));
     }
@@ -119,11 +119,11 @@ mod tests {
 
     #[test]
     fn requires_loopback_cdp_endpoint() {
-        assert!(validate_cdp_endpoint(None).is_err());
-        assert!(validate_cdp_endpoint(Some("   ")).is_err());
-        assert!(validate_cdp_endpoint(Some("http://192.168.1.2:9222/tok")).is_err());
+        assert!(validate_cdp_endpoint("").is_err());
+        assert!(validate_cdp_endpoint("   ").is_err());
+        assert!(validate_cdp_endpoint("http://192.168.1.2:9222/tok").is_err());
         assert_eq!(
-            validate_cdp_endpoint(Some("http://127.0.0.1:41234/tok")).ok(),
+            validate_cdp_endpoint("http://127.0.0.1:41234/tok").ok(),
             Some("http://127.0.0.1:41234/tok")
         );
     }

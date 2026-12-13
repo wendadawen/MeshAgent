@@ -81,6 +81,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
             delegated_models: None,
             relay_url: Some(relay_with_token),
             auto_compact: None,
+            browser_mcp_enabled: None,
         },
     )
     .await?;
@@ -403,6 +404,7 @@ async fn update_settings(
         delegated_models,
         relay_url: None,
         auto_compact: None,
+        browser_mcp_enabled: None,
     };
     match rpc(pool, hub_id, cmd).await? {
         Reply::HubSettings(s) => Ok(s),
@@ -463,6 +465,7 @@ async fn delegated_models_settings_isolation_permissions_and_persistence() -> Re
                 )])),
                 relay_url: None,
                 auto_compact: None,
+                browser_mcp_enabled: None,
             },
         ],
     )

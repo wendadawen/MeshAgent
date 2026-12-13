@@ -407,17 +407,14 @@ mod tests {
         assert!(!dir.join("browser-profile").exists());
         mgr.attach_managed_for_test(browser).await;
 
-        let info = mgr
-            .ensure_browser(Some("s1"))
-            .await
-            .expect("ensure_browser");
+        let info = mgr.ensure_browser("s1").await.expect("ensure_browser");
         assert_eq!(info.port, isolated_port);
         assert!(!dir.join("browser-profile").exists());
 
         let first = match info.targets.first().cloned() {
             Some(target) => target,
             None => mgr
-                .cdp_new_tab(isolated_port, None, Some("s1"))
+                .cdp_new_tab(isolated_port, None, "s1")
                 .await
                 .expect("first tab"),
         };
@@ -456,12 +453,12 @@ mod tests {
         assert!(frame.0 > 100 && frame.1 > 0 && frame.2 > 0);
 
         let created = mgr
-            .cdp_new_tab(isolated_port, None, Some("s1"))
+            .cdp_new_tab(isolated_port, None, "s1")
             .await
             .expect("new tab");
         assert!(created.ws_url.starts_with(&ws_prefix));
         let targets_after_create = mgr
-            .cdp_targets(isolated_port, Some("s1"))
+            .cdp_targets(isolated_port, "s1")
             .await
             .expect("targets after create");
         assert!(targets_after_create.iter().any(|t| t.id == created.id));
@@ -469,7 +466,7 @@ mod tests {
             .await
             .expect("close tab");
         let targets_after_close = mgr
-            .cdp_targets(isolated_port, Some("s1"))
+            .cdp_targets(isolated_port, "s1")
             .await
             .expect("targets after close");
         assert!(!targets_after_close.iter().any(|t| t.id == created.id));

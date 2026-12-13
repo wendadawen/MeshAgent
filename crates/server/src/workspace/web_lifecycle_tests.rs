@@ -143,7 +143,7 @@ async fn closing_last_tab_keeps_targets_empty_until_explicit_new_tab() -> Result
 
         // 只有显式调用 cdp_new_tab 才新建空白页。
         let created = manager
-            .cdp_new_tab(port, None, Some("root-a"))
+            .cdp_new_tab(port, None, "root-a")
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(created.id, "t-new-1");
@@ -171,19 +171,19 @@ async fn rejects_missing_session_owner_for_browser_operations() {
     let (tx, _) = broadcast::channel(8);
     let manager = WebPreviewManager::new(dir.clone(), tx);
     assert!(matches!(
-        manager.ensure_browser(None).await,
+        manager.ensure_browser("").await,
         Err(WorkspaceError::InvalidPath(_))
     ));
     assert!(matches!(
-        manager.ensure_browser(Some("  ")).await,
+        manager.ensure_browser("  ").await,
         Err(WorkspaceError::InvalidPath(_))
     ));
     assert!(matches!(
-        manager.cdp_targets(9222, None).await,
+        manager.cdp_targets(9222, "").await,
         Err(WorkspaceError::InvalidPath(_))
     ));
     assert!(matches!(
-        manager.cdp_new_tab(9222, None, None).await,
+        manager.cdp_new_tab(9222, None, "").await,
         Err(WorkspaceError::InvalidPath(_))
     ));
     let _ = std::fs::remove_dir_all(dir);

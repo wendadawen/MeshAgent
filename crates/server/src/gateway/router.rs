@@ -48,14 +48,18 @@ pub(crate) async fn dispatch(
             delegated_models,
             relay_url,
             auto_compact,
+            browser_mcp_enabled,
         } => match settings::apply(
             state,
-            name,
-            idle_minutes,
-            enabled_models,
-            delegated_models,
-            relay_url,
-            auto_compact,
+            settings::SettingsPatch {
+                name,
+                idle_minutes,
+                enabled_models,
+                delegated_models,
+                relay_url,
+                auto_compact,
+                browser_mcp_enabled,
+            },
         )
         .await
         {
@@ -348,12 +352,7 @@ pub(crate) async fn dispatch(
         } => match state.sessions.archive_session(&session_id, archived).await {
             Ok(session) => {
                 if archived {
-                    workspace::cleanup_session_resources(
-                        state,
-                        &session_id,
-                        session.parent_id.is_none(),
-                    )
-                    .await;
+                    workspace::cleanup_session_resources(state, &session_id).await;
                 }
                 ok(Reply::Session(Box::new(session)))
             }
@@ -404,12 +403,6 @@ pub(crate) async fn dispatch(
             if let Err(error) = state.store.save_external_mcp(&normalized).await {
                 return fail(error);
             }
-            if normalized.name.eq_ignore_ascii_case("browser") {
-                let managed = normalized.args.first().map(String::as_str) == Some("browser-mcp");
-                state
-                    .managed_browser_mcp
-                    .store(managed, std::sync::atomic::Ordering::Relaxed);
-            }
             state.sessions.mark_all_mcp_dirty().await;
             notify_hub(state, HubScope::Mcps).await;
             match state.store.list_external_mcps().await {
@@ -428,11 +421,6 @@ pub(crate) async fn dispatch(
                     ));
                 }
                 Err(error) => return fail(error),
-            }
-            if trimmed.eq_ignore_ascii_case("browser") {
-                state
-                    .managed_browser_mcp
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
             }
             state.sessions.mark_all_mcp_dirty().await;
             notify_hub(state, HubScope::Mcps).await;
@@ -467,11 +455,11 @@ fn ack(result: Result<(), crate::sessions::SessionError>) -> RpcResult {
     result.map_or_else(fail, |()| ok(Reply::Ok))
 }
 
-fn ok(reply: Reply) -> RpcResult {
+pub(crate) fn ok(reply: Reply) -> RpcResult {
     RpcResult::Ok(Box::new(reply))
 }
 
-fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
+pub(crate) fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
     RpcResult::Err(error.into())
 }
 

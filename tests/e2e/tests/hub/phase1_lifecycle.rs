@@ -248,7 +248,7 @@ async fn verify_daily(
         hub_id,
         Command::WebCdpTargets {
             port: 0,
-            session_id: Some(session_id.into()),
+            session_id: session_id.into(),
         },
         ErrorCode::SessionArchived,
     )

@@ -162,10 +162,10 @@ async fn cdp_targets_and_activate_isolate_unknown_and_concurrent_sessions() {
             tabs.register("t-b", "root-b", Some("https://b.test"));
         }
 
-        let a_targets = manager.cdp_targets(port, Some("root-a")).await.unwrap();
+        let a_targets = manager.cdp_targets(port, "root-a").await.unwrap();
         assert_eq!(a_targets.len(), 1);
         assert_eq!(a_targets[0].id, "t-a");
-        let b_targets = manager.cdp_targets(port, Some("root-b")).await.unwrap();
+        let b_targets = manager.cdp_targets(port, "root-b").await.unwrap();
         assert_eq!(b_targets.len(), 1);
         assert_eq!(b_targets[0].id, "t-b");
 
@@ -173,10 +173,7 @@ async fn cdp_targets_and_activate_isolate_unknown_and_concurrent_sessions() {
         let c_targets = manager.activate_browser(port, "root-c").await.unwrap();
         assert!(c_targets.is_empty());
         assert_eq!(manager.tab_owners.lock().await.owner_of("t-blank"), None);
-        let created_target = manager
-            .cdp_new_tab(port, None, Some("root-c"))
-            .await
-            .unwrap();
+        let created_target = manager.cdp_new_tab(port, None, "root-c").await.unwrap();
         assert_eq!(created_target.id, "t-c");
         assert_eq!(manager.tab_owners.lock().await.owner_of("t-blank"), None);
 

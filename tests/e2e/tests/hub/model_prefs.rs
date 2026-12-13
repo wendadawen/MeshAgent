@@ -318,6 +318,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             )])),
             relay_url: None,
             auto_compact: None,
+            browser_mcp_enabled: None,
         },
     )
     .await?;

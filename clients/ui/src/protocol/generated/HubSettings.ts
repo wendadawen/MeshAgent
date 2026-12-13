@@ -31,6 +31,10 @@ relay_url: string | null,
  */
 auto_compact: { [key in ProviderKind]?: string }, 
 /**
+ * 是否默认向会话挂载内置隔离浏览器 MCP（按根会话隔离标签页，默认开启）。
+ */
+browser_mcp_enabled: boolean, 
+/**
  * 按 Agent 记住的用户最近显式提交模型偏好（跨端同步，不含权限、目录、密钥或草稿）。
  */
 model_prefs?: ModelPrefs, };

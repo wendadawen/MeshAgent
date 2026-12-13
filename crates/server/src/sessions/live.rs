@@ -348,7 +348,7 @@ impl LiveSession {
                 .await
                 .map_err(|err| SessionError::Storage(err.to_string()))?;
             if let Some(provider) = engine.extra_mcps.read().await.as_ref() {
-                let extra = provider(&session);
+                let extra = provider(&session, &cwd, engine.browser_mcp_enabled());
                 if !extra.is_empty() {
                     let reserved: std::collections::HashSet<String> = extra
                         .iter()

@@ -190,8 +190,6 @@ pub enum WebCdpInputEvent {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WebCdpNavAction {
     Goto { url: String },
-    Back,
-    Forward,
     Reload,
 }
 

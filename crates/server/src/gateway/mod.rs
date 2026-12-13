@@ -12,7 +12,7 @@ pub(crate) mod workspace;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{EventEnvelope, Reply, ServerInfo};
@@ -26,7 +26,7 @@ use crate::gateway::auth::AuthService;
 use crate::gateway::settings::SettingsService;
 use crate::sessions::SessionManager;
 use crate::storage::Store;
-use crate::workspace::{BackgroundTaskManager, FileSystem, GitOps, WebPreviewManager};
+use crate::workspace::{BackgroundTaskManager, BgMcpServer, FileSystem, GitOps, WebPreviewManager};
 use crate::{ServerError, ServerHandle};
 
 /// 网关启动配置。
@@ -35,6 +35,23 @@ pub struct GatewayConfig {
     pub bind_addr: String,
     pub data_dir: PathBuf,
     pub node_name: String,
+}
+
+/// 网关运行期共享依赖（由装配入口一次性注入，收口多裸参并统一停机广播与清理钩子）。
+pub struct GatewayDeps {
+    pub store: Arc<dyn Store>,
+    pub fs: Arc<dyn FileSystem>,
+    pub git: Arc<dyn GitOps>,
+    pub providers: Arc<ProviderRegistry>,
+    pub sessions: Arc<SessionManager>,
+    pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
+    pub web_preview: WebPreviewManager,
+    pub bg_tasks: Arc<BackgroundTaskManager>,
+    pub bg_mcp: Arc<BgMcpServer>,
+    /// 停机时需一并广播关闭的后台组件通知句柄（总控、后台任务、CDP 代理等）。
+    pub shutdown_notifiers: Vec<Arc<Notify>>,
+    /// 停机时需同步执行的本地清理钩子（如回收 `team-*.token` 与 `bg-tokens` 凭据）。
+    pub on_shutdown: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 /// 写指令有界幂等缓存（5 分钟窗口 / 最多 256 条），防止弱网重传导致重复建会话或重复发消息。
@@ -89,8 +106,8 @@ pub(crate) struct AppState {
     pub fs: Arc<dyn FileSystem>,
     pub git: Arc<dyn GitOps>,
     pub web_preview: WebPreviewManager,
-    pub managed_browser_mcp: Arc<AtomicBool>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
+    pub bg_mcp: Arc<BgMcpServer>,
     pub ephemeral_tx: broadcast::Sender<EventEnvelope>,
     pub providers: Arc<ProviderRegistry>,
     pub auth: Arc<AuthService>,
@@ -99,7 +116,7 @@ pub(crate) struct AppState {
     pub discovery: Discovery,
     pub meta: ServerMeta,
     pub listen_addr: String,
-    /// 管理员 Link 发出「停止 Hub」时通知进程入口走优雅停机。
+    /// 已配对 Link 发出「停止 Hub」时通知进程入口走优雅停机。
     pub stop_request: Arc<Notify>,
     /// 预握手读 Hello 并发上限（独立于未认证配对槽，防止配对占满锁死合法 Link 登录）。
     pub pre_hello_conns: Arc<Semaphore>,
@@ -182,24 +199,25 @@ pub(crate) fn remove_discovery_if_owned(path: &Path, pid: u32) {
 }
 
 /// 绑定监听、原子写入服务发现文件，并在后台同时接受局域网与动态 WSS 中继连接。
-#[allow(clippy::too_many_arguments)]
-pub async fn serve(
-    config: GatewayConfig,
-    store: Arc<dyn Store>,
-    fs: Arc<dyn FileSystem>,
-    git: Arc<dyn GitOps>,
-    providers: Arc<ProviderRegistry>,
-    sessions: Arc<SessionManager>,
-    ephemeral_tx: broadcast::Sender<EventEnvelope>,
-    web_preview: WebPreviewManager,
-    managed_browser_mcp: Arc<AtomicBool>,
-    bg_tasks: Arc<BackgroundTaskManager>,
-) -> Result<ServerHandle, ServerError> {
+pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHandle, ServerError> {
     let GatewayConfig {
         bind_addr,
         data_dir,
         node_name,
     } = config;
+    let GatewayDeps {
+        store,
+        fs,
+        git,
+        providers,
+        sessions,
+        ephemeral_tx,
+        web_preview,
+        bg_tasks,
+        bg_mcp,
+        shutdown_notifiers,
+        on_shutdown,
+    } = deps;
     let auth = AuthService::open(Arc::clone(&store), &data_dir).await?;
     let keypair = auth.keypair().clone();
     let pub_key = auth.pub_key_base64();
@@ -281,6 +299,10 @@ pub async fn serve(
     sessions
         .set_auto_compact(current.auto_compact.clone())
         .await;
+    sessions
+        .set_delegated_models(current.delegated_models.clone())
+        .await;
+    sessions.set_browser_mcp_enabled(current.browser_mcp_enabled);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (done_tx, done_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -290,8 +312,8 @@ pub async fn serve(
         fs,
         git,
         web_preview,
-        managed_browser_mcp,
         bg_tasks,
+        bg_mcp,
         ephemeral_tx,
         providers,
         auth: Arc::new(auth),
@@ -336,9 +358,8 @@ pub async fn serve(
         pub_key,
         info,
         stop_request,
-        team_stop: None,
-        bg_stop: None,
-        web_proxy_stop: None,
+        shutdown_notifiers,
+        on_shutdown,
         shutdown_tx: Some(shutdown_tx),
         done_rx: Some(done_rx),
         discovery_path: Some(handle_discovery),
