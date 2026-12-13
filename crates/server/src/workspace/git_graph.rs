@@ -1,11 +1,11 @@
 //! 工作区只读 Git 视图查询：本地与远程分支、未提交文件与 diff、按分支/关键词筛选的拓扑提交图、单次提交详情。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mesh_protocol::{GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile};
 
 use crate::workspace::external_files;
-use crate::workspace::git::run_git_stdout as run_git;
+use crate::workspace::git::{resolve_repo_root, run_git_stdout as run_git};
 use crate::workspace::git_diff_filter::{filter_sensitive_diff, is_repo_path_sensitive};
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
@@ -52,17 +52,7 @@ fn validate_rel_path(path: &str) -> Result<&str, WorkspaceError> {
             "无效的文件路径: {path}"
         )));
     }
-    Ok(trimmed)
-}
-
-async fn resolve_repo_root(dir: &Path) -> PathBuf {
-    run_git(dir, &["rev-parse", "--show-toplevel"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.to_path_buf())
+    Ok(path)
 }
 
 fn truncate_diff(raw: String) -> (String, bool) {
@@ -92,23 +82,33 @@ fn parse_track_counts(track: &str) -> (u32, u32) {
     (ahead, behind)
 }
 
-fn parse_status_files(status_out: &str) -> Vec<GitStatusFile> {
+pub(super) fn parse_status_files_z(
+    status_out: &str,
+    repo_root: &Path,
+    data_dir: &Path,
+) -> Vec<GitStatusFile> {
     let mut files = Vec::new();
-    for line in status_out.lines() {
-        if line.len() < 4 {
+    let mut entries = status_out.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
             continue;
         }
-        let bytes = line.as_bytes();
+        let bytes = entry.as_bytes();
         let x = bytes[0] as char;
         let y = bytes[1] as char;
-        let raw_path = line[3..].trim();
-        let path = raw_path
-            .rsplit_once(" -> ")
-            .map(|(_, dst)| dst)
-            .unwrap_or(raw_path)
-            .trim_matches('"')
-            .to_owned();
-        if path.is_empty() {
+        if bytes[2] != b' ' {
+            continue;
+        }
+        let path = entry[3..].to_owned();
+        let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            entries.next()
+        } else {
+            None
+        };
+        if path.is_empty()
+            || is_repo_path_sensitive(repo_root, data_dir, &path)
+            || orig_path.is_some_and(|orig| is_repo_path_sensitive(repo_root, data_dir, orig))
+        {
             continue;
         }
         if x == '?' && y == '?' {
@@ -146,17 +146,16 @@ pub(super) async fn load_git_graph(
     search: Option<&str>,
 ) -> Result<GitGraphData, WorkspaceError> {
     let max_n = limit.clamp(1, MAX_COMMITS_LIMIT).to_string();
-    let repo_root = resolve_repo_root(dir).await;
+    let Some(repo_root) = resolve_repo_root(dir).await? else {
+        return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
+    };
 
-    let status_out = run_git(dir, &["status", "--porcelain", "-uall"]).await?;
-    let dirty_files: Vec<GitStatusFile> = parse_status_files(&status_out)
-        .into_iter()
-        .filter(|item| !is_repo_path_sensitive(&repo_root, data_dir, &item.path))
-        .collect();
+    let status_out = run_git(&repo_root, &["status", "--porcelain", "-z", "-uall"]).await?;
+    let dirty_files = parse_status_files_z(&status_out, &repo_root, data_dir);
     let dirty_count = dirty_files.len() as u32;
 
     let branch_out = run_git(
-        dir,
+        &repo_root,
         &[
             "branch",
             "-a",
@@ -220,7 +219,7 @@ pub(super) async fn load_git_graph(
     args.push("--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e".into());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let log_out = match run_git(dir, &arg_refs).await {
+    let log_out = match run_git(&repo_root, &arg_refs).await {
         Ok(out) => out,
         Err(WorkspaceError::Git(msg))
             if msg.contains("does not have any commits yet")
@@ -245,7 +244,7 @@ pub(super) async fn load_git_graph(
         && q.len() <= 40
         && q.chars().all(|c| c.is_ascii_hexdigit())
         && let Ok(single) = run_git(
-            dir,
+            &repo_root,
             &[
                 "show",
                 "-s",
@@ -321,23 +320,30 @@ pub(super) async fn load_git_diff(
     path: Option<&str>,
     staged: bool,
 ) -> Result<(String, bool), WorkspaceError> {
-    let clean_path = match path.map(str::trim).filter(|s| !s.is_empty()) {
+    let clean_path = match path.filter(|s| !s.is_empty()) {
         Some(p) => Some(validate_rel_path(p)?),
         None => None,
     };
-    let repo_root = resolve_repo_root(dir).await;
+    let repo_root = resolve_repo_root(dir).await?;
+    let check_base = repo_root.as_deref().unwrap_or(dir);
     if let Some(p) = clean_path {
-        for base in [dir, repo_root.as_path()] {
-            let joined = base.join(p);
-            let check_path = tokio::fs::canonicalize(&joined).await.unwrap_or(joined);
-            if external_files::is_sensitive_path(&check_path, data_dir) {
-                return Err(WorkspaceError::InvalidPath(
-                    "禁止查看受保护的敏感凭据文件差异".into(),
-                ));
-            }
+        let joined = check_base.join(p);
+        let check_path = tokio::fs::canonicalize(&joined).await.unwrap_or(joined);
+        if external_files::is_sensitive_path(&check_path, data_dir) {
+            return Err(WorkspaceError::FileAccessDenied(
+                "禁止查看受保护的敏感凭据文件差异".into(),
+            ));
         }
     }
-    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
+    let Some(repo_root) = repo_root else {
+        return Ok((String::new(), false));
+    };
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
     if staged {
         args.push("--cached");
     }
@@ -345,27 +351,39 @@ pub(super) async fn load_git_diff(
         args.push("--");
         args.push(p);
     }
-    let raw = run_git(dir, &args).await.unwrap_or_default();
+    let raw = run_git(&repo_root, &args).await?;
     if !raw.trim().is_empty() {
         return Ok(truncate_diff(filter_sensitive_diff(
             &repo_root, data_dir, raw,
         )));
     }
     // 仅在合法 Git 仓库内对未跟踪常规非敏感文本文件生成新增预览（严格校验软链接逃逸、敏感黑名单与读取上限）。
-    if !staged
-        && let Some(p) = clean_path
-        && run_git(dir, &["rev-parse", "--is-inside-work-tree"])
-            .await
-            .is_ok()
-    {
-        let full = dir.join(p);
+    if !staged && let Some(p) = clean_path {
+        // 空 diff 也可能表示文件未变化，不能直接把完整内容当成新增预览。
+        let untracked = run_git(
+            &repo_root,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                p,
+            ],
+        )
+        .await?;
+        if untracked.strip_suffix('\0') != Some(p) {
+            return Ok((String::new(), false));
+        }
+        let full = repo_root.join(p);
         if let Ok(meta) = tokio::fs::symlink_metadata(&full).await
             && meta.file_type().is_file()
-            && let (Ok(canon_dir), Ok(canon_full)) = (
-                tokio::fs::canonicalize(dir).await,
+            && let (Ok(canon_root), Ok(canon_full)) = (
+                tokio::fs::canonicalize(&repo_root).await,
                 tokio::fs::canonicalize(&full).await,
             )
-            && canon_full.starts_with(&canon_dir)
+            && canon_full.starts_with(&canon_root)
             && !external_files::is_sensitive_path(&canon_full, data_dir)
             && let Ok(file) = tokio::fs::File::open(&canon_full).await
         {
@@ -405,7 +423,14 @@ pub(super) async fn load_git_commit_detail(
     sha: &str,
 ) -> Result<GitCommitDetail, WorkspaceError> {
     let sha = validate_sha(sha)?;
-    let meta_out = run_git(dir, &["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha]).await?;
+    let Some(repo_root) = resolve_repo_root(dir).await? else {
+        return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
+    };
+    let meta_out = run_git(
+        &repo_root,
+        &["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha],
+    )
+    .await?;
     let fields: Vec<&str> = meta_out.splitn(4, '\x1f').collect();
     if fields.len() < 4 {
         return Err(WorkspaceError::Git("解析提交元信息失败".into()));
@@ -415,7 +440,7 @@ pub(super) async fn load_git_commit_detail(
     let timestamp = fields[2].trim().parse::<i64>().unwrap_or(0) * 1000;
     let message = fields[3].trim().to_owned();
 
-    let status_out = run_git(dir, &["show", "--name-status", "--format=", sha])
+    let status_out = run_git(&repo_root, &["show", "--name-status", "--format=", sha])
         .await
         .unwrap_or_default();
     let mut status_map = std::collections::HashMap::new();
@@ -431,8 +456,7 @@ pub(super) async fn load_git_commit_detail(
         }
     }
 
-    let repo_root = resolve_repo_root(dir).await;
-    let numstat_out = run_git(dir, &["show", "--numstat", "--format=", sha])
+    let numstat_out = run_git(&repo_root, &["show", "--numstat", "--format=", sha])
         .await
         .unwrap_or_default();
     let mut files = Vec::new();
@@ -460,7 +484,7 @@ pub(super) async fn load_git_commit_detail(
     }
 
     let raw_diff = run_git(
-        dir,
+        &repo_root,
         &[
             "show",
             "--format=",

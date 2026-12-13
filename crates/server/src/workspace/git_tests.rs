@@ -114,3 +114,50 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
     let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
+
+#[test]
+fn parse_repo_root_output_handles_worktree_and_non_worktree() {
+    assert_eq!(
+        parse_repo_root_output("true\n/tmp/中文 仓库\n"),
+        Some(PathBuf::from("/tmp/中文 仓库"))
+    );
+    assert_eq!(
+        parse_repo_root_output("true\r\nC:/work/repo\r\n"),
+        Some(PathBuf::from("C:/work/repo"))
+    );
+    assert_eq!(parse_repo_root_output("false\n/tmp/repo\n"), None);
+    assert_eq!(parse_repo_root_output("true\n\n"), None);
+    assert_eq!(parse_repo_root_output(""), None);
+}
+
+#[test]
+fn parse_status_files_z_preserves_unicode_spaces_renames_and_filters_sensitive() {
+    let repo = Path::new("/tmp/mesh-repo");
+    let data = Path::new("/tmp/mesh-data");
+    let raw = concat!(
+        " M README.md\0",
+        " M 子目录 app/README.md\0",
+        "RM 子目录 app/新 名字.txt\0",
+        "旧 名字.txt\0",
+        " M 子目录 app/a -> b.txt\0",
+        "R  safe.txt\0",
+        ".env\0",
+        "?? 子目录 app/未跟踪 笔记.txt\0",
+        "?? 子目录 app/.env\0",
+    );
+    let parsed = git_graph::parse_status_files_z(raw, repo, data);
+    assert_eq!(
+        parsed
+            .iter()
+            .map(|f| (f.path.as_str(), f.status.as_str(), f.staged))
+            .collect::<Vec<_>>(),
+        vec![
+            ("README.md", "M", false),
+            ("子目录 app/README.md", "M", false),
+            ("子目录 app/新 名字.txt", "R", true),
+            ("子目录 app/新 名字.txt", "M", false),
+            ("子目录 app/a -> b.txt", "M", false),
+            ("子目录 app/未跟踪 笔记.txt", "?", false),
+        ]
+    );
+}

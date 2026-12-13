@@ -1,0 +1,381 @@
+//! 通过真实 Hub RPC 与临时合成 Git 仓库，验证仓库子目录项目的只读 Git 状态、同名/中文/空格路径差异一致性与敏感路径拦截。
+
+use std::path::Path;
+use std::process::Command as StdCommand;
+
+use crate::common::*;
+use mesh_connector::{ConnectorError, HubConnector};
+use mesh_protocol::{Command, ErrorCode, GitStatusFile, Reply};
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = StdCommand::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(key);
+    }
+    let output = cmd
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|err| format!("执行 git {} 失败: {err}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn write_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建目录失败: {err}"))?;
+    }
+    std::fs::write(path, content).map_err(|err| format!("写入文件失败: {err}"))
+}
+
+fn find_status<'a>(
+    files: &'a [GitStatusFile],
+    path: &str,
+    staged: bool,
+) -> Result<&'a GitStatusFile, String> {
+    files
+        .iter()
+        .find(|item| item.path == path && item.staged == staged)
+        .ok_or_else(|| format!("未找到期望状态项 path={path:?} staged={staged}，实际: {files:?}"))
+}
+
+#[tokio::test]
+async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), String> {
+    let tmp = TempDir::create()?;
+    let hub_dir = tmp.path().join("hub");
+    let repo_root = tmp.path().join("中文 仓库");
+    let subdir_rel = "子目录 app";
+    let project_dir = repo_root.join(subdir_rel);
+    std::fs::create_dir_all(&project_dir).map_err(|err| err.to_string())?;
+
+    run_git(&repo_root, &["init"])?;
+    write_file(&repo_root.join("README.md"), "root-v1\n")?;
+    write_file(&repo_root.join("stable.txt"), "unchanged\n")?;
+    write_file(&repo_root.join("alias.txt.md"), "root-v1\n")?;
+    write_file(&project_dir.join("README.md"), "sub-v1\n")?;
+    write_file(
+        &project_dir.join(subdir_rel).join("README.md"),
+        "nested-v1\n",
+    )?;
+    write_file(&repo_root.join("中文 说明.txt"), "root-staged-v1\n")?;
+    write_file(&project_dir.join("中文 说明.txt"), "sub-staged-v1\n")?;
+    write_file(&repo_root.join("旧 名字.txt"), "renamed-body\n")?;
+    write_file(&repo_root.join(".env"), "ROOT_SECRET=old\n")?;
+    run_git(&repo_root, &["add", "-A"])?;
+    run_git(
+        &repo_root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "初始提交",
+        ],
+    )?;
+
+    // 1. 同名已跟踪未暂存修改（仓库根、子目录、与子目录同前缀的更深层目录）
+    write_file(&repo_root.join("README.md"), "root-v2\n")?;
+    write_file(&repo_root.join("alias.txt.md"), "root-alias-v2\n")?;
+    write_file(&repo_root.join("  leading.txt"), "leading-name\n")?;
+    write_file(&project_dir.join("README.md"), "sub-v2\n")?;
+    write_file(
+        &project_dir.join(subdir_rel).join("README.md"),
+        "nested-v2\n",
+    )?;
+
+    // 2. 同名含中文与空格的已暂存修改
+    write_file(&repo_root.join("中文 说明.txt"), "root-staged-v2\n")?;
+    write_file(&project_dir.join("中文 说明.txt"), "sub-staged-v2\n")?;
+    run_git(
+        &repo_root,
+        &["add", "中文 说明.txt", "子目录 app/中文 说明.txt"],
+    )?;
+
+    // 3. 含中文与空格的已暂存重命名
+    run_git(&repo_root, &["mv", "旧 名字.txt", "子目录 app/新 名字.txt"])?;
+
+    // 4. 同名含中文与空格的未跟踪文件（仓库根与子目录），以及文件名含 ` -> ` 的场景
+    write_file(&repo_root.join("未跟踪 笔记.txt"), "root-untracked\n")?;
+    write_file(&project_dir.join("未跟踪 笔记.txt"), "sub-untracked\n")?;
+    write_file(&project_dir.join("a -> b.txt"), "arrow-untracked\n")?;
+
+    // 5. 敏感凭据文件与指向 Hub 数据目录的仓库根软链接（不得出现在状态列表或差异输出中）
+    write_file(&repo_root.join(".env"), "ROOT_SECRET=leaked\n")?;
+    write_file(&project_dir.join(".env"), "SUB_SECRET=leaked\n")?;
+    #[cfg(unix)]
+    {
+        let hub_secret = hub_dir.join("secrets").join("token.txt");
+        write_file(&hub_secret, "HUB_SECRET=leaked\n")?;
+        std::os::unix::fs::symlink(&hub_secret, project_dir.join("alias.txt.md"))
+            .map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(hub_secret, repo_root.join("alias.txt"))
+            .map_err(|err| format!("创建敏感软链接失败: {err}"))?;
+    }
+
+    let running = Running::boot(&hub_dir).await?;
+    let (pool, _events) = connect(
+        running.ws_url(),
+        running.pub_key(),
+        Some(running.token()),
+        "gitview",
+    )
+    .await?;
+    let sid = create_session(&pool, "gitview", &project_dir).await?;
+
+    let Reply::WorkspaceGitGraph {
+        dirty_count,
+        dirty_files,
+        commits,
+        ..
+    } = rpc(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitGraph {
+            session_id: sid.clone(),
+            limit: Some(20),
+            branch: None,
+            search: None,
+        },
+    )
+    .await?
+    else {
+        return Err("期望 WorkspaceGitGraph 响应".into());
+    };
+
+    assert_eq!(dirty_count as usize, dirty_files.len());
+    assert!(
+        dirty_files
+            .iter()
+            .all(|f| !f.path.ends_with(".env") && f.path != "alias.txt"),
+        "敏感文件或指向 Hub 数据目录的软链接不应出现在未提交列表: {dirty_files:?}"
+    );
+
+    let expectations: &[(&str, bool, &str, &str, &[&str])] = &[
+        (
+            "README.md",
+            false,
+            "M",
+            "+root-v2",
+            &["sub-v2", "nested-v2"],
+        ),
+        (
+            "子目录 app/README.md",
+            false,
+            "M",
+            "+sub-v2",
+            &["root-v2", "nested-v2"],
+        ),
+        (
+            "子目录 app/子目录 app/README.md",
+            false,
+            "M",
+            "+nested-v2",
+            &["root-v2", "sub-v2"],
+        ),
+        (
+            "中文 说明.txt",
+            true,
+            "M",
+            "+root-staged-v2",
+            &["sub-staged-v2"],
+        ),
+        (
+            "子目录 app/中文 说明.txt",
+            true,
+            "M",
+            "+sub-staged-v2",
+            &["root-staged-v2"],
+        ),
+        ("子目录 app/新 名字.txt", true, "R", "+renamed-body", &[]),
+        (
+            "未跟踪 笔记.txt",
+            false,
+            "?",
+            "+root-untracked",
+            &["sub-untracked"],
+        ),
+        (
+            "子目录 app/未跟踪 笔记.txt",
+            false,
+            "?",
+            "+sub-untracked",
+            &["root-untracked"],
+        ),
+        ("子目录 app/a -> b.txt", false, "?", "+arrow-untracked", &[]),
+        ("alias.txt.md", false, "M", "+root-alias-v2", &[]),
+        ("  leading.txt", false, "?", "+leading-name", &[]),
+    ];
+
+    for (path, staged, status, must_contain, must_not_contain) in expectations {
+        let entry = find_status(&dirty_files, path, *staged)?;
+        assert_eq!(entry.status, *status, "路径 {path} 状态不符");
+        let Reply::WorkspaceGitDiff { diff, .. } = rpc(
+            &pool,
+            "gitview",
+            Command::WorkspaceGitDiff {
+                session_id: sid.clone(),
+                path: Some(entry.path.clone()),
+                staged: entry.staged,
+            },
+        )
+        .await?
+        else {
+            return Err("期望 WorkspaceGitDiff 响应".into());
+        };
+        assert!(
+            diff.contains(must_contain),
+            "路径 {path} (staged={staged}) diff 缺少 {must_contain:?}，实际:\n{diff}"
+        );
+        for forbidden in *must_not_contain {
+            assert!(
+                !diff.contains(forbidden),
+                "路径 {path} (staged={staged}) diff 错读了 {forbidden:?}，实际:\n{diff}"
+            );
+        }
+    }
+
+    // 全部未提交差异不得泄露敏感文件，但应包含普通改动
+    let Reply::WorkspaceGitDiff { diff: all_diff, .. } = rpc(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitDiff {
+            session_id: sid.clone(),
+            path: None,
+            staged: false,
+        },
+    )
+    .await?
+    else {
+        return Err("期望全量 WorkspaceGitDiff 响应".into());
+    };
+    assert!(all_diff.contains("+root-v2") && all_diff.contains("+sub-v2"));
+    assert!(!all_diff.contains("ROOT_SECRET") && !all_diff.contains("SUB_SECRET"));
+
+    let clean = rpc(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitDiff {
+            session_id: sid.clone(),
+            path: Some("stable.txt".into()),
+            staged: false,
+        },
+    )
+    .await?;
+    assert!(
+        matches!(clean, Reply::WorkspaceGitDiff{diff,..} if diff.is_empty()),
+        "已跟踪且无改动的文件不能被当作新增文件"
+    );
+
+    // 单文件请求敏感路径（含仓库根软链接逃逸）必须被拒绝
+    let mut sensitive_paths = vec![".env", "子目录 app/.env"];
+    #[cfg(unix)]
+    sensitive_paths.push("alias.txt");
+    for sensitive in sensitive_paths {
+        let err = pool
+            .send_command(
+                "gitview",
+                Command::WorkspaceGitDiff {
+                    session_id: sid.clone(),
+                    path: Some(sensitive.into()),
+                    staged: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(ConnectorError::Remote(ref payload))
+                    if matches!(
+                        payload.code,
+                        ErrorCode::FileAccessDenied
+                    )
+            ),
+            "敏感路径 {sensitive} 必须被拒绝，实际: {err:?}"
+        );
+    }
+
+    // 提交详情在子目录会话下也应正确列出含中文与空格的文件并过滤敏感文件
+    let head = commits.first().ok_or("缺少初始提交")?;
+    let Reply::WorkspaceGitCommit(detail) = rpc(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitCommit {
+            session_id: sid,
+            sha: head.sha.clone(),
+        },
+    )
+    .await?
+    else {
+        return Err("期望 WorkspaceGitCommit 响应".into());
+    };
+    assert!(
+        detail
+            .files
+            .iter()
+            .any(|f| f.path == "子目录 app/中文 说明.txt")
+    );
+    assert!(detail.files.iter().all(|f| !f.path.ends_with(".env")));
+    assert!(!detail.diff.contains("ROOT_SECRET"));
+
+    // 非 Git 目录保持原契约：git_graph 报 Workspace 错误，git_diff 返回空差异
+    let non_git_dir = tmp.path().join("非仓库 目录");
+    write_file(&non_git_dir.join("note.txt"), "plain\n")?;
+    let non_git_sid = create_session(&pool, "gitview", &non_git_dir).await?;
+    let non_git_graph = pool
+        .send_command(
+            "gitview",
+            Command::WorkspaceGitGraph {
+                session_id: non_git_sid.clone(),
+                limit: Some(20),
+                branch: None,
+                search: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            non_git_graph,
+            Err(ConnectorError::Remote(ref payload)) if payload.code == ErrorCode::Workspace
+        ),
+        "非 Git 目录应返回 Workspace 错误，实际: {non_git_graph:?}"
+    );
+    let Reply::WorkspaceGitDiff {
+        diff: non_git_diff,
+        truncated,
+    } = rpc(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitDiff {
+            session_id: non_git_sid,
+            path: Some("note.txt".into()),
+            staged: false,
+        },
+    )
+    .await?
+    else {
+        return Err("期望非 Git 目录 WorkspaceGitDiff 响应".into());
+    };
+    assert!(non_git_diff.is_empty() && !truncated);
+
+    Ok(())
+}

@@ -45,19 +45,7 @@ impl LocalGitOps {
 #[async_trait]
 impl GitOps for LocalGitOps {
     async fn repo_root(&self, dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
-        if !dir.is_dir() {
-            return Ok(None);
-        }
-        let inside = run_git(dir, &["rev-parse", "--is-inside-work-tree"]).await?;
-        if !inside.ok || inside.stdout.trim() != "true" {
-            return Ok(None);
-        }
-        let out = run_git(dir, &["rev-parse", "--show-toplevel"]).await?;
-        if !out.ok {
-            return Ok(None);
-        }
-        let trimmed = out.stdout.trim();
-        Ok((!trimmed.is_empty()).then(|| PathBuf::from(trimmed)))
+        resolve_repo_root(dir).await
     }
 
     async fn git_graph(
@@ -105,6 +93,29 @@ impl GitOut {
         }
         self.stdout.trim().to_owned()
     }
+}
+
+pub(super) fn parse_repo_root_output(stdout: &str) -> Option<PathBuf> {
+    let mut lines = stdout.lines();
+    let inside = lines.next().map(str::trim)?;
+    let root = lines.next()?.trim_end_matches('\r');
+    (inside == "true" && !root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// 统一探测目录所在 Git 工作区根目录（单次 `rev-parse`，非工作树返回 `Ok(None)`）。
+pub(super) async fn resolve_repo_root(dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let out = run_git(
+        dir,
+        &["rev-parse", "--is-inside-work-tree", "--show-toplevel"],
+    )
+    .await?;
+    if !out.ok {
+        return Ok(None);
+    }
+    Ok(parse_repo_root_output(&out.stdout))
 }
 
 pub(super) async fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {

@@ -1,11 +1,11 @@
 //! 工作区 RPC 分发：将文件浏览、Git 视图、进程树观测与宿主机浏览器实况路由至 `workspace` 底座。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
 
 use crate::gateway::AppState;
-use crate::workspace::{external_files, proc_tree};
+use crate::workspace::proc_tree;
 
 #[path = "workspace_files.rs"]
 mod files;
@@ -173,18 +173,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            if let Some(raw_p) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let rel = raw_p.trim_start_matches('/');
-                let data_dir = Path::new(&state.meta.data_dir);
-                let joined = root.join(rel);
-                let check = tokio::fs::canonicalize(&joined).await.unwrap_or(joined);
-                if external_files::is_sensitive_path(&check, data_dir) {
-                    return fail(ErrorPayload::new(
-                        ErrorCode::FileAccessDenied,
-                        "禁止查看受保护的敏感凭据文件差异",
-                    ));
-                }
-            }
             match state.git.git_diff(&root, path.as_deref(), staged).await {
                 Ok((diff, truncated)) => ok(Reply::WorkspaceGitDiff { diff, truncated }),
                 Err(err) => fail(err),
