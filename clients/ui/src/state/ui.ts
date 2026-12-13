@@ -1,12 +1,17 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
 import { writeNativeClipboard } from "./connection";
-import { EMPTY_DRAFT, prependHubDraft } from "./drafts";
+import { EMPTY_DRAFT, prependHubDraft, type NewChatDraft } from "./drafts";
 import { toast, useMesh, type Dialog } from "./store";
 import type { CdpTargetInfo, Draft, NarrowView, PanelState, PanelTab, PanelTabItem } from "./types";
 
 export function draftOf(sessionId: string): Draft {
   return useMesh.getState().drafts[sessionId] ?? EMPTY_DRAFT;
+}
+
+/** 只更新同一份新建草稿，切换后迟到的目录回包不应覆盖新页面。 */
+export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "key">>) {
+  useMesh.setState((s) => (s.newChat?.key === key ? { newChat: { ...s.newChat, ...patch } } : s));
 }
 
 export function setDraft(sessionId: string, draft: Draft) {

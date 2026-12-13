@@ -1,11 +1,14 @@
 // 仅存本 Link 内存的按 Hub 草稿暂存与新建草稿保护（不落盘、不上传、不跨 Hub 混用）。
 
-import type { Draft } from "./types";
+import type { AgentModelSelection } from "./modelPrefs";
+import type { Draft, PermissionMode } from "./types";
 
 export interface NewChatDraft {
   key: string;
   dir: string | null;
   noDir: boolean;
+  selected?: AgentModelSelection;
+  permission?: PermissionMode;
 }
 
 export interface HubDraftCache {
