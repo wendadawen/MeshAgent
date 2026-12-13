@@ -83,7 +83,7 @@ export async function setHubNetwork(patch: HubNetworkPatch) {
   try {
     await updateHubNetwork(hubId, patch);
     if (!isHubEpoch(epoch)) return;
-    if (patch.networkMode !== undefined) {
+    if (patch.networkMode !== undefined || patch.relayUrl !== undefined) {
       await connectHub(hubId);
     }
   } catch (err) {

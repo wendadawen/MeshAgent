@@ -192,10 +192,14 @@ export function createMockHub(onRunningChange: () => void): MockHub {
     updateHubNetwork: (hubId, patch) => {
       const target = saved.find((hub) => hub.hubId === hubId);
       if (!target) throw mockError("hub_not_found");
+      const cleanRelay =
+        patch.relayUrl !== undefined
+          ? patch.relayUrl.trim().split("?")[0]?.replace(/\/+$/, "") || null
+          : target.relayUrl;
       const next: HubEntry = {
         ...target,
         networkMode: patch.networkMode ?? target.networkMode,
-        relayUrl: patch.relayUrl !== undefined ? patch.relayUrl.trim() || null : target.relayUrl,
+        relayUrl: cleanRelay,
       };
       saved = saved.map((hub) => (hub.hubId === hubId ? next : hub));
       return next;

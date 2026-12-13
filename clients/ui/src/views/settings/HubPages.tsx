@@ -435,14 +435,15 @@ export function NetworkPage() {
   const { current, online, meta } = useHubStatus();
   const relayUrl = useMesh((s) => s.relayUrl);
   const hasLink = useMesh((s) => s.currentLink !== null);
-  const [draftRelay, setDraftRelay] = useState(relayUrl ?? "");
+  const canEditHub = online && hasLink;
+  const savedRelay = canEditHub ? (relayUrl ?? "") : (current?.relayUrl ?? "");
+  const [draftRelay, setDraftRelay] = useState(savedRelay);
 
   useEffect(() => {
-    setDraftRelay(relayUrl ?? "");
-  }, [relayUrl]);
+    setDraftRelay(savedRelay);
+  }, [savedRelay]);
 
-  const dirty = draftRelay.trim() !== (relayUrl ?? "");
-  const canEdit = online && hasLink;
+  const dirty = draftRelay.trim() !== savedRelay;
 
   return (
     <>
@@ -467,15 +468,21 @@ export function NetworkPage() {
           )}
         </Row>
         {current?.networkMode === "relay_only" && !current.relayUrl ? (
-          <Row label="未配置中继地址" sub="请切回自动，连上 Hub 后再配置中继。" />
+          <Row label="未配置中继地址" sub="请切回自动，或直接填写中继地址后保存。" />
         ) : null}
-        {canEdit ? (
+        {current ? (
           <>
             <Row
               label="中继地址"
-              hint="填写自建 WSS 中继地址（支持 ?token=口令；保存后口令只写不回显），留空保存则关闭远程中继。"
+              hint={
+                canEditHub
+                  ? "填写自建 WSS 中继地址（支持 ?token=口令；保存后口令只写不回显），留空保存则关闭远程中继。"
+                  : "当前离线，仅更新本机连接用的中继地址并立即重连，不会修改 Hub 配置。"
+              }
             >
-              <Value tone={relayUrl ? undefined : "off"}>{relayUrl ? "已启用" : "未配置"}</Value>
+              <Value tone={savedRelay ? undefined : "off"}>
+                {savedRelay ? (canEditHub ? "已启用" : "仅本机") : "未配置"}
+              </Value>
             </Row>
             <div className={styles.row}>
               <TextInput
@@ -488,7 +495,11 @@ export function NetworkPage() {
                 variant="primary"
                 size="sm"
                 disabled={!dirty}
-                onClick={() => void hubActions.updateHubSettings({ relayUrl: draftRelay.trim() })}
+                onClick={() => {
+                  const next = draftRelay.trim();
+                  if (canEditHub) void hubActions.updateHubSettings({ relayUrl: next });
+                  else void hubActions.setHubNetwork({ relayUrl: next });
+                }}
               >
                 保存
               </Button>
@@ -496,7 +507,7 @@ export function NetworkPage() {
           </>
         ) : (
           <Row label="中继地址">
-            <Value tone={relayUrl ? undefined : "off"}>{relayUrl || "未配置"}</Value>
+            <Value tone="off">未配置</Value>
           </Row>
         )}
       </Card>

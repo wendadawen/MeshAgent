@@ -26,6 +26,7 @@ jobs:
       # 安装桌面端（Tauri）在 Linux 上编译所需的系统图形库
       - name: 安装 Linux 桌面端编译依赖
         run: |
+          sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \

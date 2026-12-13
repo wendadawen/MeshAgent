@@ -32,3 +32,33 @@ it("仅中继无地址不会偷偷直连；断网时可在本机切回自动并�
     stop();
   }
 });
+
+it("离线时可在本机直接修改中继地址（剥离口令）并立即按新中继重连", async () => {
+  const bridge = createMockBridge();
+  const stop = startConnection(bridge);
+  try {
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    const hubId = useMesh.getState().hubId;
+    if (!hubId) throw new Error("缺少 hubId");
+    // 模拟电脑端已配置好中继，但手机本地尚未拿到地址时切到仅中继导致离线。
+    await bridge.invoke(hubId, {
+      type: "update_hub_settings",
+      name: null,
+      idle_minutes: null,
+      enabled_models: null,
+      relay_url: "wss://relay.example.com?token=secret",
+    });
+    render(<NetworkPage />);
+    fireEvent.click(screen.getByRole("radio", { name: "仅中继" }));
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("disconnected"));
+
+    const input = screen.getByPlaceholderText("wss://relay.example.com");
+    fireEvent.change(input, { target: { value: "wss://relay.example.com?token=secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    expect((await bridge.listHubs())[0]?.relayUrl).toBe("wss://relay.example.com");
+  } finally {
+    stop();
+  }
+});
