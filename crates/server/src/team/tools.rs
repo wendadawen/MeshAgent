@@ -100,22 +100,20 @@ async fn handle_list_children(
     if allowed.is_empty() && children.is_empty() {
         return Err("未开启全局协作派工授权，禁止调度子会话".into());
     }
-    let pending_map = coord.pending_questions.lock().await;
+    let question_book = coord.questions.lock().await;
     let items: Vec<Value> = children
         .into_iter()
         .map(|child| {
-            let pending_questions: Vec<Value> = if child.detached {
+            let pending_questions: Vec<Value> = if child.detached || child.archived {
                 Vec::new()
             } else {
-                pending_map
-                    .iter()
-                    .filter(|(_, item)| {
-                        item.parent_id == parent.id && item.child_id == child.child_id
-                    })
-                    .map(|(req_id, item)| {
+                question_book
+                    .list_for_parent_child(&parent.id, &child.child_id)
+                    .into_iter()
+                    .map(|(req_id, prompt)| {
                         json!({
                             "request_id": req_id,
-                            "prompt": item.prompt,
+                            "prompt": prompt,
                         })
                     })
                     .collect()
@@ -303,15 +301,15 @@ async fn handle_read_child(
         Vec::new()
     } else {
         coord
-            .pending_questions
+            .questions
             .lock()
             .await
-            .iter()
-            .filter(|(_, item)| item.parent_id == parent.id && item.child_id == child_id)
-            .map(|(req_id, item)| {
+            .list_for_parent_child(&parent.id, child_id)
+            .into_iter()
+            .map(|(req_id, prompt)| {
                 json!({
                     "request_id": req_id,
-                    "prompt": item.prompt,
+                    "prompt": prompt,
                 })
             })
             .collect()
@@ -357,6 +355,7 @@ async fn handle_decide_request(
     let request_id = required_str(args, "request_id")?.to_owned();
     let action = required_str(args, "action")?;
     // 严格在控制层子锁内复核归属并执行成功后再清理超时升级记录，避免越权操作或误删他人的上报定时器。
+    let pending = coord.questions.lock().await.find(child_id, &request_id);
     let reply = match action {
         "answer" => {
             let answer = required_str(args, "answer")?;
@@ -387,12 +386,8 @@ async fn handle_decide_request(
             ));
         }
     };
-    let mut pending = coord.pending_questions.lock().await;
-    if pending
-        .get(&request_id)
-        .is_some_and(|item| item.parent_id == parent.id && item.child_id == child_id)
-    {
-        pending.remove(&request_id);
+    if let Some(epoch) = pending {
+        coord.questions.lock().await.remove(epoch);
     }
     Ok(reply)
 }

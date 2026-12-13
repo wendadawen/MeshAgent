@@ -1,29 +1,24 @@
-//! 总控事件循环：全局授权刷新、按真实状态分批合并自动继续、普通提问受限唤醒与及时上报。
+//! 总控事件循环：全局授权刷新、按真实状态分批合并自动继续与滞后对账。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mesh_protocol::{CollabTurnStatus, Event, EventEnvelope, HubScope, Session, SessionStatus};
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::{Notify, broadcast};
 use tracing::{debug, warn};
 
 use crate::sessions::{PendingCollabTurn, SessionError};
-use crate::team::{PendingQuestion, TeamCoordinator};
+use crate::team::questions::{
+    escalate_matching_questions, on_child_question, try_wake_pending_question_for_parent,
+};
+use crate::team::{TITLE_PREVIEW_CHARS, TeamCoordinator, compact_inline};
 
 /// 严格低于 `sessions/collab/wake.rs` 的 `MAX_COLLAB_CONTINUE_PROMPT_CHARS`（16_000），杜绝因截断吞掉未交付轮次。
 const SAFE_CONTINUE_PROMPT_CHARS: usize = 15_500;
-const TITLE_PREVIEW_CHARS: usize = 32;
 const ERROR_PREVIEW_CHARS: usize = 80;
-
-type NotifiedSet = Arc<Mutex<HashSet<String>>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WakeOutcome {
-    Woken,
-    Deferred,
-    Closed,
-}
+/// 滞后发生后先非阻塞消费缓冲尾部事件的有界上限，避免对账抢先误杀尚未读出的新提问。
+const MAX_LAG_DRAIN: usize = 4096;
 
 /// 订阅全局事件流：轻量状态原地维护，重 I/O 异步派发防 `broadcast::Lagged` 漏核心事件。
 pub(super) async fn run_event_loop(
@@ -31,34 +26,66 @@ pub(super) async fn run_event_loop(
     mut rx: broadcast::Receiver<EventEnvelope>,
     shutdown: Arc<Notify>,
 ) {
-    let notified: NotifiedSet = Arc::new(Mutex::new(HashSet::new()));
     loop {
         let next = tokio::select! {
             _ = shutdown.notified() => break,
             ev = rx.recv() => ev,
         };
         match next {
-            Ok(env) => handle_event(&coord, &notified, env).await,
+            Ok(env) => handle_event(&coord, env).await,
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(skipped, "总控事件订阅出现滞后，已触发后台对账");
-                let (c, n) = (Arc::clone(&coord), Arc::clone(&notified));
-                tokio::spawn(async move { reconcile_after_lag(&c, &n).await });
+                if !drain_buffered_after_lag(&coord, &mut rx).await {
+                    break;
+                }
+                schedule_reconcile(&coord);
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
 
-async fn handle_event(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet, env: EventEnvelope) {
+/// 在滞后对账启动前先消费通道中已就绪的尾部事件，确保新到达或已终结的提问先同步落账。
+async fn drain_buffered_after_lag(
+    coord: &Arc<TeamCoordinator>,
+    rx: &mut broadcast::Receiver<EventEnvelope>,
+) -> bool {
+    for _ in 0..MAX_LAG_DRAIN {
+        match rx.try_recv() {
+            Ok(env) => handle_event(coord, env).await,
+            Err(broadcast::error::TryRecvError::Lagged(more)) => {
+                warn!(skipped = more, "总控事件补消费期间继续滞后，合并后续对账");
+            }
+            Err(broadcast::error::TryRecvError::Empty) => return true,
+            Err(broadcast::error::TryRecvError::Closed) => return false,
+        }
+    }
+    true
+}
+
+fn schedule_reconcile(coord: &Arc<TeamCoordinator>) {
+    if coord.reconcile_pending.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let c = Arc::clone(coord);
+    tokio::spawn(async move {
+        let _guard = c.reconcile_lock.lock().await;
+        while c.reconcile_pending.swap(false, Ordering::SeqCst) {
+            reconcile_after_lag(&c).await;
+        }
+    });
+}
+
+async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
     if let Event::HubInvalidated {
         scope: HubScope::Settings | HubScope::Providers,
     } = env.event
     {
-        let (c, n) = (Arc::clone(coord), Arc::clone(notified));
+        let c = Arc::clone(coord);
         tokio::spawn(async move {
             let enabled = c.refresh_delegation().await;
             if !enabled {
-                escalate_matching_questions(&c, &n, |_| true).await;
+                escalate_matching_questions(&c, |_| true).await;
             }
         });
         return;
@@ -70,44 +97,80 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet, env:
     match env.event {
         Event::TurnFinished {
             turn_id,
+            ok,
             interrupted,
             ..
         } => {
-            let (c, n) = (Arc::clone(coord), Arc::clone(notified));
+            // 与会话层 `finish_turn_state` 对齐：打断/失败清全部子提问，正常完成仅保留 `deferred` 提问。
+            coord
+                .questions
+                .lock()
+                .await
+                .clear_for_child(&sid, ok && !interrupted);
+            let c = Arc::clone(coord);
             tokio::spawn(async move {
                 if interrupted {
-                    on_turn_interrupted(&c, &n, &sid).await;
+                    on_turn_interrupted(&c, &sid).await;
                 } else {
-                    on_turn_finished(&c, &n, &sid, &turn_id).await;
+                    on_turn_finished(&c, &sid, &turn_id, ok).await;
                 }
             });
         }
         Event::QuestionRequested { request } if request.awaiting_parent => {
-            let (c, n) = (Arc::clone(coord), Arc::clone(notified));
-            tokio::spawn(async move {
-                on_child_question(&c, &n, &sid, request.id, request.prompt).await;
-            });
+            let epoch = coord.questions.lock().await.register_incoming(
+                &sid,
+                &request.id,
+                &request.prompt,
+                request.deferred,
+            );
+            if let Some(epoch) = epoch {
+                let c = Arc::clone(coord);
+                tokio::spawn(async move {
+                    on_child_question(&c, sid, epoch).await;
+                });
+            }
         }
         Event::QuestionResolved {
             question_id: id, ..
         }
         | Event::RequestEscalated { request_id: id, .. } => {
-            clear_question(coord, notified, &id).await;
+            coord.questions.lock().await.resolve(&sid, &id);
+        }
+        Event::AgentSwitched { .. } => {
+            coord.questions.lock().await.clear_for_child(&sid, false);
         }
         Event::SessionUpdated { session } => {
-            let (c, n) = (Arc::clone(coord), Arc::clone(notified));
-            tokio::spawn(async move { on_session_updated(&c, &n, *session).await });
+            handle_session_updated(coord, *session).await;
         }
         _ => {}
     }
 }
 
-async fn on_turn_finished(
-    coord: &Arc<TeamCoordinator>,
-    notified: &NotifiedSet,
-    session_id: &str,
-    turn_id: &str,
-) {
+async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
+    if s.parent_id.is_none() {
+        {
+            let mut book = coord.questions.lock().await;
+            book.clear_for_child(&s.id, false);
+            if s.archived {
+                let _ = book.take_matching(|q| q.parent_id.as_deref() == Some(s.id.as_str()));
+            }
+        }
+        if s.archived {
+            coord.revoke_session_token(&s.id);
+        } else if s.status == SessionStatus::Error {
+            let c = Arc::clone(coord);
+            let pid = s.id;
+            tokio::spawn(async move {
+                escalate_matching_questions(&c, |q| q.parent_id.as_deref() == Some(pid.as_str()))
+                    .await;
+            });
+        }
+    } else if s.archived || s.status == SessionStatus::Error {
+        coord.questions.lock().await.clear_for_child(&s.id, false);
+    }
+}
+
+async fn on_turn_finished(coord: &Arc<TeamCoordinator>, session_id: &str, turn_id: &str, ok: bool) {
     let Ok(session) = coord.sessions.get_session(session_id).await else {
         return;
     };
@@ -133,16 +196,17 @@ async fn on_turn_finished(
         }
         return;
     }
-    if !try_wake_pending_question_for_parent(coord, notified, session_id).await {
+    if !ok {
+        // 顶层父会话轮次失败时绝不唤醒父会话，直接将其下属待处理提问上报给人。
+        escalate_matching_questions(coord, |q| q.parent_id.as_deref() == Some(session_id)).await;
+        return;
+    }
+    if !try_wake_pending_question_for_parent(coord, session_id).await {
         try_continue_parent(coord, session_id).await;
     }
 }
 
-async fn on_turn_interrupted(
-    coord: &Arc<TeamCoordinator>,
-    notified: &NotifiedSet,
-    session_id: &str,
-) {
+async fn on_turn_interrupted(coord: &Arc<TeamCoordinator>, session_id: &str) {
     if coord
         .sessions
         .get_session(session_id)
@@ -150,7 +214,7 @@ async fn on_turn_interrupted(
         .is_ok_and(|s| s.parent_id.is_none())
     {
         // 停止顶层父会话会暂停自动继续，挂起中的子提问立即转人工，避免干等超时。
-        escalate_matching_questions(coord, notified, |q| q.parent_id == session_id).await;
+        escalate_matching_questions(coord, |q| q.parent_id.as_deref() == Some(session_id)).await;
     }
 }
 
@@ -167,273 +231,91 @@ async fn try_continue_parent(coord: &Arc<TeamCoordinator>, parent_id: &str) {
     }
 }
 
-async fn on_session_updated(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet, s: Session) {
-    if s.parent_id.is_none() {
-        let _ = take_questions(coord, notified, |q| q.child_id == s.id).await;
-        if s.archived {
-            coord.revoke_session_token(&s.id);
-            let _ = take_questions(coord, notified, |q| q.parent_id == s.id).await;
-        } else if s.status == SessionStatus::Error {
-            escalate_matching_questions(coord, notified, |q| q.parent_id == s.id).await;
-        }
-    } else if s.archived {
-        let _ = take_questions(coord, notified, |q| q.child_id == s.id).await;
-    }
-}
-
-async fn on_child_question(
-    coord: &Arc<TeamCoordinator>,
-    notified: &NotifiedSet,
-    child_id: &str,
-    request_id: String,
-    prompt: String,
-) {
-    let Ok(child) = coord.sessions.get_session(child_id).await else {
-        return;
-    };
-    if child.archived {
-        return;
-    }
-    let Some(parent_id) = child.parent_id.clone() else {
-        let _ = coord.sessions.escalate_request(child_id, &request_id).await;
-        return;
-    };
-    let parent_ok = coord.delegation_enabled.load(Ordering::SeqCst)
-        && coord
-            .sessions
-            .get_session(&parent_id)
-            .await
-            .is_ok_and(|p| !p.archived && p.status != SessionStatus::Error);
-    if !parent_ok {
-        let _ = coord.sessions.escalate_request(child_id, &request_id).await;
-        return;
-    }
-    if !notified.lock().await.insert(request_id.clone()) {
-        return;
-    }
-    let item = PendingQuestion {
-        child_id: child_id.to_owned(),
-        parent_id: parent_id.clone(),
-        prompt,
-    };
-    coord
-        .pending_questions
-        .lock()
-        .await
-        .insert(request_id.clone(), item.clone());
-
-    let outcome = dispatch_question_wake(coord, notified, &request_id, &item, &child.title).await;
-    if outcome == WakeOutcome::Closed {
-        return;
-    }
-    if !coord
-        .pending_questions
-        .lock()
-        .await
-        .contains_key(&request_id)
-    {
-        notified.lock().await.remove(&request_id);
-        return;
-    }
-    spawn_escalation_timer(
-        Arc::clone(coord),
-        Arc::clone(notified),
-        child_id.to_owned(),
-        request_id,
-    );
-    if outcome == WakeOutcome::Deferred
-        && coord
-            .sessions
-            .get_session(&parent_id)
-            .await
-            .is_ok_and(|p| p.status == SessionStatus::Idle)
-    {
-        let _ = try_wake_pending_question_for_parent(coord, notified, &parent_id).await;
-    }
-}
-
-async fn dispatch_question_wake(
-    coord: &Arc<TeamCoordinator>,
-    notified: &NotifiedSet,
-    request_id: &str,
-    item: &PendingQuestion,
-    child_title: &str,
-) -> WakeOutcome {
-    let title = compact_inline(child_title, TITLE_PREVIEW_CHARS);
-    let wake = format!(
-        "[协作提问待处理] 子会话「{title}」（child_id: {}）发起普通提问（request_id: {request_id}）：\n{}\n请调用 `mesh_team_decide_request` 回答（action=\"answer\"）或上报给人处理（action=\"escalate\"）；{} 秒内未处理将自动上报给人。",
-        item.child_id,
-        item.prompt,
-        coord.escalation_timeout.as_secs(),
-    );
-    match coord
-        .sessions
-        .try_collab_wake_for_question(&item.parent_id, &item.child_id, request_id, &wake)
-        .await
-    {
-        Ok(true) => WakeOutcome::Woken,
-        Ok(false) => {
-            clear_question(coord, notified, request_id).await;
-            WakeOutcome::Closed
-        }
-        Err(SessionError::Busy) => {
-            notified.lock().await.remove(request_id);
-            WakeOutcome::Deferred
-        }
-        Err(err) => {
-            debug!(parent_id = %item.parent_id, "路由子会话提问被拒或失败，立即上报给人: {err}");
-            clear_question(coord, notified, request_id).await;
-            let _ = coord
-                .sessions
-                .escalate_request(&item.child_id, request_id)
-                .await;
-            WakeOutcome::Closed
-        }
-    }
-}
-
-/// 当父会话正常回到空闲时，为尚未唤醒过的待处理子提问提供至多一次受限唤醒；
-/// 绝不循环重唤醒同一提问，也不写入 `system_queue` 或 `UserMessage`。
-async fn try_wake_pending_question_for_parent(
-    coord: &Arc<TeamCoordinator>,
-    notified: &NotifiedSet,
-    parent_id: &str,
-) -> bool {
-    let candidates: Vec<(String, PendingQuestion)> = {
-        let map = coord.pending_questions.lock().await;
-        let done = notified.lock().await;
-        map.iter()
-            .filter(|(id, q)| q.parent_id == parent_id && !done.contains(id.as_str()))
-            .map(|(id, q)| (id.clone(), q.clone()))
-            .collect()
-    };
-    for (req_id, item) in candidates {
-        if !coord.delegation_enabled.load(Ordering::SeqCst) {
-            escalate_matching_questions(coord, notified, |q| q.parent_id == parent_id).await;
-            return false;
-        }
-        if !notified.lock().await.insert(req_id.clone()) {
-            continue;
-        }
-        let title = coord
-            .sessions
-            .get_session(&item.child_id)
-            .await
-            .map(|s| s.title)
-            .unwrap_or_default();
-        match dispatch_question_wake(coord, notified, &req_id, &item, &title).await {
-            WakeOutcome::Woken => return true,
-            WakeOutcome::Deferred => return false,
-            WakeOutcome::Closed => {}
-        }
-    }
-    false
-}
-
-fn spawn_escalation_timer(
-    coord: Arc<TeamCoordinator>,
-    notified: NotifiedSet,
-    child_id: String,
-    request_id: String,
-) {
-    let stop = Arc::clone(&coord.shutdown);
-    let timeout = coord.escalation_timeout;
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = stop.notified() => return,
-            _ = tokio::time::sleep(timeout) => {}
-        }
-        let still = coord
-            .pending_questions
-            .lock()
-            .await
-            .remove(&request_id)
-            .is_some();
-        notified.lock().await.remove(&request_id);
-        if still {
-            let _ = coord
-                .sessions
-                .escalate_request(&child_id, &request_id)
-                .await;
-        }
-    });
-}
-
-async fn clear_question(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet, request_id: &str) {
-    coord.pending_questions.lock().await.remove(request_id);
-    notified.lock().await.remove(request_id);
-}
-
-async fn escalate_matching_questions<F>(
-    coord: &Arc<TeamCoordinator>,
-    notified: &NotifiedSet,
-    pred: F,
-) where
-    F: FnMut(&PendingQuestion) -> bool,
-{
-    for (child_id, req_id) in take_questions(coord, notified, pred).await {
-        let _ = coord.sessions.escalate_request(&child_id, &req_id).await;
-    }
-}
-
-async fn take_questions<F>(
-    coord: &Arc<TeamCoordinator>,
-    notified: &NotifiedSet,
-    mut pred: F,
-) -> Vec<(String, String)>
-where
-    F: FnMut(&PendingQuestion) -> bool,
-{
-    let targets: Vec<(String, String)> = {
-        let mut map = coord.pending_questions.lock().await;
-        let ids: Vec<String> = map
-            .iter()
-            .filter(|(_, item)| pred(item))
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.into_iter()
-            .filter_map(|id| map.remove(&id).map(|item| (item.child_id, id)))
-            .collect()
-    };
-    let mut done = notified.lock().await;
-    for (_, req_id) in &targets {
-        done.remove(req_id);
-    }
-    targets
-}
-
-/// 事件流滞后补偿对账：刷新授权、防待提问死锁，并为空闲顶层会话补跑未处理的协作自动继续。
-async fn reconcile_after_lag(coord: &Arc<TeamCoordinator>, notified: &NotifiedSet) {
+/// 事件流滞后补偿对账：刷新授权、全量核对并裁剪失效提问、防待提问死锁，再为空闲父会话有序补唤醒。
+async fn reconcile_after_lag(coord: &Arc<TeamCoordinator>) {
     let enabled = coord.refresh_delegation().await;
     if !enabled {
-        escalate_matching_questions(coord, notified, |_| true).await;
+        escalate_matching_questions(coord, |_| true).await;
     }
+    let cutoff_epoch = coord.questions.lock().await.current_epoch();
     let Ok(active) = coord.sessions.list_sessions(false, None).await else {
         return;
     };
-    let tracked: HashSet<String> = coord
-        .pending_questions
+    let mut active_parents: HashMap<String, SessionStatus> = HashMap::new();
+    let mut active_children: Vec<Session> = Vec::new();
+    for s in active {
+        if s.parent_id.is_none() {
+            active_parents.insert(s.id, s.status);
+        } else {
+            active_children.push(s);
+        }
+    }
+    for pid in coord.token_parent_ids() {
+        if !active_parents.contains_key(&pid)
+            && matches!(
+                coord.sessions.get_session(&pid).await,
+                Err(SessionError::NotFound(_)) | Ok(Session { archived: true, .. })
+            )
+        {
+            coord.revoke_session_token(&pid);
+        }
+    }
+
+    let mut live_awaiting = HashSet::new();
+    let mut paused = HashMap::new();
+    for child in active_children {
+        let Some(parent_id) = child.parent_id else {
+            continue;
+        };
+        let ids = coord
+            .sessions
+            .pending_child_question_ids(&parent_id, &child.id)
+            .await;
+        if ids.is_empty() {
+            continue;
+        }
+        let is_paused = match paused.get(&parent_id) {
+            Some(&value) => value,
+            None => {
+                let value = coord
+                    .sessions
+                    .collab_auto_continue_paused(&parent_id)
+                    .await
+                    .unwrap_or(true);
+                paused.insert(parent_id.clone(), value);
+                value
+            }
+        };
+        let parent_active = enabled
+            && !is_paused
+            && active_parents
+                .get(&parent_id)
+                .is_some_and(|s| *s != SessionStatus::Error);
+        for id in ids {
+            let known = coord.questions.lock().await.find(&child.id, &id);
+            if let Some(epoch) = known {
+                if parent_active || epoch >= cutoff_epoch {
+                    live_awaiting.insert(epoch);
+                    continue;
+                }
+                coord.questions.lock().await.remove(epoch);
+            }
+            let _ = coord.sessions.escalate_request(&child.id, &id).await;
+        }
+    }
+    coord
+        .questions
         .lock()
         .await
-        .keys()
-        .cloned()
-        .collect();
-    for s in active {
-        if s.parent_id.is_some() {
-            if s.status == SessionStatus::WaitingApproval
-                && let Ok(d) = coord
-                    .sessions
-                    .get_session_detail(&s.id, None, Some(1))
-                    .await
+        .prune_before(cutoff_epoch, &live_awaiting);
+
+    if enabled {
+        for (parent_id, status) in active_parents {
+            if status == SessionStatus::Idle
+                && !try_wake_pending_question_for_parent(coord, &parent_id).await
             {
-                for req in d.pending_questions {
-                    if req.awaiting_parent && (!enabled || !tracked.contains(&req.id)) {
-                        let _ = coord.sessions.escalate_request(&s.id, &req.id).await;
-                    }
-                }
+                try_continue_parent(coord, &parent_id).await;
             }
-        } else if enabled && s.status == SessionStatus::Idle {
-            try_continue_parent(coord, &s.id).await;
         }
     }
 }
@@ -563,13 +445,4 @@ fn batch_footer(remaining_turns: usize) -> String {
             "- 其余 {remaining_turns} 轮仍保持未处理，待本轮完成后继续投递（也可先调 `mesh_team_list_children` 查看）。\n"
         )
     }
-}
-
-fn compact_inline(text: &str, max_chars: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = flat.chars().take(max_chars).collect();
-    if flat.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
 }

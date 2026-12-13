@@ -5,6 +5,7 @@
 
 mod events;
 pub(crate) mod mcp_bridge;
+mod questions;
 mod rpc;
 mod schema;
 mod tools;
@@ -30,6 +31,17 @@ pub(super) const HISTORY_TOOL: &str = "mesh_history_read";
 /// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 
+const TITLE_PREVIEW_CHARS: usize = 32;
+
+fn compact_inline(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(max_chars).collect();
+    if flat.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
 /// 每个顶层父会话独立绑定的环回鉴权令牌簿（杜绝跨父会话越权与子会话冒充）。
 #[derive(Default)]
 struct SessionTokenBook {
@@ -42,14 +54,6 @@ struct SessionToken {
     history_only: bool,
 }
 
-/// 运行中等待父会话回答或升级的子会话普通提问条目。
-#[derive(Debug, Clone)]
-pub(super) struct PendingQuestion {
-    pub child_id: String,
-    pub parent_id: String,
-    pub prompt: String,
-}
-
 /// 对话内协作总控协调器。
 pub struct TeamCoordinator {
     sessions: Arc<SessionManager>,
@@ -60,7 +64,10 @@ pub struct TeamCoordinator {
     /// 串行化全局派工授权刷新，并记录会话侧最近已同步的 MCP 入口模式（`true` = `mesh_team`）。
     delegation_refresh: Mutex<bool>,
     escalation_timeout: Duration,
-    pending_questions: Arc<Mutex<HashMap<String, PendingQuestion>>>,
+    questions: Mutex<questions::QuestionBook>,
+    /// 串行化事件滞后对账，并折叠连续滞后期间的重复调度。
+    reconcile_lock: Mutex<()>,
+    reconcile_pending: AtomicBool,
     shutdown: Arc<Notify>,
 }
 
@@ -105,7 +112,9 @@ impl TeamCoordinator {
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
             delegation_refresh: Mutex::new(initial_enabled),
             escalation_timeout,
-            pending_questions: Arc::new(Mutex::new(HashMap::new())),
+            questions: Mutex::new(questions::QuestionBook::default()),
+            reconcile_lock: Mutex::new(()),
+            reconcile_pending: AtomicBool::new(false),
             shutdown: Arc::new(Notify::new()),
         });
 
@@ -267,6 +276,14 @@ impl TeamCoordinator {
             }
         }
         matched
+    }
+
+    /// 返回当前已签发令牌的父会话 ID 快照（供滞后对账清理已归档会话令牌）。
+    pub(super) fn token_parent_ids(&self) -> Vec<String> {
+        self.tokens
+            .lock()
+            .map(|book| book.by_parent.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// 父会话归档时立即吊销其独立令牌并删除磁盘凭据文件。
