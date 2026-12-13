@@ -390,14 +390,7 @@ pub async fn run_bg_mcp(addr: &str, token: &str) -> Result<(), String> {
                     .send(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "protocolVersion": "2024-11-05",
-                            "capabilities": { "tools": {} },
-                            "serverInfo": {
-                                "name": BG_MCP_NAME,
-                                "version": env!("CARGO_PKG_VERSION")
-                            }
-                        }
+                        "result": initialize_result()
                     }))
                     .await;
             }
@@ -489,6 +482,20 @@ async fn forward_call(addr: SocketAddr, token: &str, tool: &str, arguments: Valu
     }
 }
 
+const BG_MCP_INSTRUCTIONS: &str = "MeshAgent 后台任务与定时唤醒工具：执行耗时超过数秒的构建、测试、监听或长运行命令时优先使用 mesh_bg_run 交由 Hub 托管，避免阻塞前台对话；需要延迟检查时使用 mesh_bg_timer，禁止使用 shell sleep。托管任务与定时器会展示在工作区「任务」页，结束或到点后自动唤醒本会话。";
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": "2024-11-05",
+        "capabilities": { "tools": {} },
+        "serverInfo": {
+            "name": BG_MCP_NAME,
+            "version": env!("CARGO_PKG_VERSION")
+        },
+        "instructions": BG_MCP_INSTRUCTIONS
+    })
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -498,7 +505,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "要后台执行的 Shell 命令" },
-                    "name": { "type": "string", "description": "简短中文任务名（展示在「进程」标签页）" },
+                    "name": { "type": "string", "description": "简短中文任务名（展示在「任务」标签页）" },
                     "notify_on_finish": { "type": "boolean", "description": "结束时是否自动唤醒本会话（默认 true）" }
                 },
                 "required": ["command"]
@@ -550,7 +557,7 @@ fn tool_definitions() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_bg_tool;
+    use super::{initialize_result, is_safe_bg_tool, tool_definitions};
 
     #[test]
     fn safe_bg_tool_whitelist_never_auto_approves_shell_run() {
@@ -560,5 +567,16 @@ mod tests {
         assert!(is_safe_bg_tool("mesh_bg_stop"));
         assert!(!is_safe_bg_tool("mesh_bg_run"));
         assert!(!is_safe_bg_tool("mcp__mesh_bg__mesh_bg_run"));
+    }
+
+    #[test]
+    fn initialize_result_includes_standard_instructions() {
+        let res = initialize_result();
+        let inst = res["instructions"].as_str().unwrap_or("");
+        assert!(inst.contains("mesh_bg_run"));
+        assert!(inst.contains("mesh_bg_timer"));
+        let tools = tool_definitions().to_string();
+        assert!(tools.contains("「任务」标签页"));
+        assert!(!tools.contains("「进程」标签页"));
     }
 }

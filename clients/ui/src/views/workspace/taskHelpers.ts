@@ -3,7 +3,13 @@
 import type { BgTaskInfo, SessionProcessEntry } from "../../state/types";
 
 /** MeshAgent 内置基础设施进程特征，默认在进程树中收起。 */
-const INTERNAL_PROC_PATTERNS = ["mcp-bridge", "browser-mcp", "bg-mcp", "@playwright/mcp"] as const;
+const INTERNAL_PROC_PATTERNS = [
+  "mcp-bridge",
+  "browser-mcp",
+  "bg-mcp",
+  "@playwright/mcp",
+  "playwright-mcp",
+] as const;
 
 export function isInternalInfraProcess(command: string): boolean {
   const lower = command.toLowerCase();

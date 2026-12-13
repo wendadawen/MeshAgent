@@ -568,12 +568,12 @@ describe("核心页面与状态机运行时防回归", () => {
     const turn = tl.entries[0];
     expect(turn?.kind).toBe("turn");
     if (turn?.kind === "turn") {
-      // 整轮 7100ms 扣除 5200ms 工具执行耗时 => 1900ms 真实模型耗时，50 / 1.9s ≈ 26 tok/s
+      // 整轮 7100ms 扣除 5200ms 工具执行耗时与 200ms 首字等待 => 1700ms 解码耗时，50 / 1.7s ≈ 29 tok/s
       expect(turn.genMs).toBe(1000);
       const { container } = render(<TurnView sessionId="s1" turn={turn} isLast />);
       expect(container.textContent).toContain("已执行 2 项操作");
       expect(container.textContent).toContain("读取 ×1 · 终端 ×1");
-      expect(container.textContent).toContain("26 tok/s");
+      expect(container.textContent).toContain("29 tok/s");
       // 默认折叠，点击展开全部工具
       expect(container.textContent).not.toContain("a.ts");
       fireEvent.click(screen.getByRole("button", { name: /已执行 2 项操作/ }));

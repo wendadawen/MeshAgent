@@ -3,6 +3,7 @@
 import type { ApprovalRequest, QuestionRequest, TurnUsage } from "../protocol";
 import {
   EMPTY_TIMING,
+  calcTurnTiming,
   markPreBlocked,
   mergeRanges,
   mergeTurnTiming,
@@ -334,12 +335,46 @@ export function calcTurnLlmMs(turn: TurnEntry): number {
   return llmMs >= 300 ? llmMs : turn.durationMs;
 }
 
-/** 已完成回合生成速率：有驱动真实 `output_tokens` 时按模型耗时 `llmMs` 同口径计算，无 `usage` 时再退回流式估算。 */
+/**
+ * 已完成回合生成速率（TPS）：
+ * 1. 驱动完整上报逐次推理流式耗时（如 Claude `message_start -> message_stop`）时，
+ *    直接用各步纯解码输出与耗时求和，天然剔除每步首字等待与工具耗时；
+ * 2. 仅有整轮 `usage.output_tokens` 时，在扣除工具耗时后的模型耗时上，进一步扣除精确观测到的首步 TTFT；
+ * 3. 无 `usage` 时退回流式文本估算。
+ */
 export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated: boolean } | null {
+  const inferences = turn.usage?.inferences;
+  if (inferences && inferences.length > 0) {
+    let validOut = 0;
+    let validMs = 0;
+    let allTimed = true;
+    for (const inf of inferences) {
+      if (
+        typeof inf.stream_ms === "number" &&
+        Number.isFinite(inf.stream_ms) &&
+        inf.stream_ms > 0 &&
+        inf.output_tokens > 0
+      ) {
+        validOut += inf.output_tokens;
+        validMs += inf.stream_ms;
+      } else if (inf.output_tokens > 0) {
+        allTimed = false;
+      }
+    }
+    if (allTimed && validOut >= 2 && validMs >= 300) {
+      const rate = validOut / (validMs / 1000);
+      return rate > 0.2 ? { rate, estimated: false } : null;
+    }
+  }
   if (turn.usage && turn.usage.output_tokens > 0) {
-    const activeMs = calcTurnLlmMs(turn);
-    if (activeMs < 300) return null;
-    const rate = turn.usage.output_tokens / (activeMs / 1000);
+    const llmMs = calcTurnLlmMs(turn);
+    if (llmMs < 300) return null;
+    const { ttft } = calcTurnTiming(turn);
+    const decodeMs =
+      ttft.value !== null && !ttft.estimated && ttft.value > 0 && llmMs - ttft.value >= 300
+        ? llmMs - ttft.value
+        : llmMs;
+    const rate = turn.usage.output_tokens / (decodeMs / 1000);
     return rate > 0.2 ? { rate, estimated: false } : null;
   }
   if (turn.genEstTokens >= 4 && turn.genMs >= 400) {

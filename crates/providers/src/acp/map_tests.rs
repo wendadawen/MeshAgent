@@ -200,6 +200,29 @@ fn maps_acp_session_updates_and_permission_requests() {
             inferences: None,
         })
     );
+
+    // Agy ACP 返回 cachedReadTokens / cachedWriteTokens 且 inputTokens 仅计未命中缓存输入，需还原总输入口径。
+    let agy_usage = parse_prompt_usage(&json!({
+        "usage": {
+            "inputTokens": 17167,
+            "outputTokens": 217,
+            "cachedReadTokens": 12215,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 141,
+            "totalTokens": 29599
+        }
+    }));
+    assert_eq!(
+        agy_usage,
+        Some(TurnUsage {
+            input_tokens: 29382,
+            output_tokens: 217,
+            total_tokens: 29599,
+            cache_read_tokens: 12215,
+            cache_creation_tokens: 0,
+            inferences: None,
+        })
+    );
 }
 
 #[test]

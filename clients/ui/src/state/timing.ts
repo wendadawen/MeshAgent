@@ -150,24 +150,12 @@ export function mergeTurnTiming(
   };
 }
 
-function blockedBefore(parts: Part[], startTs: number, endTs: number) {
-  const ranges: TimeRange[] = [];
-  let hasBlock = false;
-  for (const p of parts) {
-    if (p.kind === "tool" && p.startedAt < endTs) {
-      hasBlock = true;
-      if (p.durationMs === null) return { blockedMs: 0, hasBlock: true, incomplete: true };
-      ranges.push([Math.max(startTs, p.startedAt), Math.min(endTs, p.startedAt + p.durationMs)]);
-    } else if ((p.kind === "approval" || p.kind === "question") && p.ts < endTs) {
-      hasBlock = true;
-      if (p.resolvedAt === null) return { blockedMs: 0, hasBlock: true, incomplete: true };
-      ranges.push([Math.max(startTs, p.ts), Math.min(endTs, p.resolvedAt)]);
-    } else if (p.kind === "steer" && p.ts < endTs) {
-      hasBlock = true;
-    }
-  }
-  const blockedMs = mergeRanges(ranges).reduce((acc, [a, b]) => acc + (b - a), 0);
-  return { blockedMs, hasBlock, incomplete: false };
+function hasBlockBefore(parts: Part[], endTs: number): boolean {
+  return parts.some(
+    (p) =>
+      (p.kind === "tool" && p.startedAt < endTs) ||
+      ((p.kind === "approval" || p.kind === "question" || p.kind === "steer") && p.ts < endTs),
+  );
 }
 
 function calcTtft(turn: TurnEntry): TurnTimingSummary["ttft"] {
@@ -188,21 +176,9 @@ function calcTtft(turn: TurnEntry): TurnTimingSummary["ttft"] {
     return { value: null, estimated: false, kind: timing.firstOutputKind, note: "时间戳异常" };
   }
 
-  const pre = blockedBefore(turn.parts, turn.ts, timing.firstOutputAt);
-  if (pre.incomplete) {
-    return { value: null, estimated: false, kind: timing.firstOutputKind, note: "前置等待未闭合" };
-  }
-  if (pre.hasBlock || timing.preBlocked) {
-    const estMs = rawMs - pre.blockedMs;
-    if (estMs < 0 || (!pre.hasBlock && timing.preBlocked)) {
-      return { value: null, estimated: false, kind: timing.firstOutputKind, note: "前置耗时不全" };
-    }
-    return {
-      value: estMs,
-      estimated: true,
-      kind: timing.firstOutputKind,
-      note: "已扣前置工具/等待，属估计",
-    };
+  // 首步先触发工具/审批/提问/插话时，后续可见文本已属后继推理轮次，首字延迟不可观测。
+  if (timing.preBlocked || hasBlockBefore(turn.parts, timing.firstOutputAt)) {
+    return { value: null, estimated: false, kind: timing.firstOutputKind, note: "首步先调工具" };
   }
 
   const singleFlushed =

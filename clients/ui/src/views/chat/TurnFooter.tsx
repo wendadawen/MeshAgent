@@ -5,7 +5,14 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
-import { compactDuration, describeModel, formatTokRate, fullTime, tick } from "../../state/format";
+import {
+  compactDuration,
+  describeModel,
+  formatTokRate,
+  fullTime,
+  relAgo,
+  tick,
+} from "../../state/format";
 import { useModels, useSession } from "../../state/selectors";
 import {
   assistantReplyText,
@@ -81,6 +88,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
   if (turn.finishedAt === null) return null;
 
   const fin = turn.finishedAt;
+  const ago = relAgo(fin, now);
   const dur = compactDuration(turn.durationMs);
   const modelText = turn.model ? describeModel(models, turn.model) : null;
   const text = turn.parts
@@ -99,7 +107,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
   ) : null;
 
   if (turn.state === "stopped") {
-    const summaryText = `已停止 · ${dur}`;
+    const summaryText = `${ago} · 已停止 · ${dur}`;
     return (
       <div className={styles.footWrap}>
         <div className={styles.foot}>
@@ -127,7 +135,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
     const continueTurn = disconnected && turn.parts.some((part) => part.kind !== "think");
     const resumeText = "继续处理上一个未完成的请求。请先核对已经执行的操作，再从中断处继续。";
     const hasPartialTiming = turn.timing?.firstOutputAt != null || turn.usage !== null;
-    const summaryText = `失败 · ${dur}`;
+    const summaryText = `${ago} · 失败 · ${dur}`;
     const errMsg = disconnected ? errorText(turn.error) : errorLine(turn.error);
     return (
       <div className={styles.footWrap}>
@@ -178,7 +186,7 @@ export function TurnFooter(props: { sessionId: string; turn: TurnEntry; isLast: 
   }
 
   const finRate = finishedTokRate(turn);
-  const summaryText = finRate ? `${dur} · ${finRate}` : dur;
+  const summaryText = finRate ? `${ago} · ${dur} · ${finRate}` : `${ago} · ${dur}`;
   return (
     <div className={styles.footWrap}>
       <div className={styles.foot}>

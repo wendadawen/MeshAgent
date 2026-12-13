@@ -90,6 +90,8 @@ describe("turn timing", () => {
     const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
     const btn = screen.getByRole("button", { name: /性能详情/ });
     expect(btn.textContent).toContain("4m14s");
+    // 展示距完成相对时间，但不出现「完成于」「用时」「TPOT」等啰嗦前缀
+    expect(btn.textContent).toMatch(/(刚刚|\d+\s*(分钟|小时|天)前|昨天)/);
     expect(container.textContent).not.toContain("完成于");
     expect(container.textContent).not.toContain("用时");
     expect(container.textContent).not.toContain("TPOT");
@@ -159,7 +161,7 @@ describe("turn timing", () => {
     });
   });
 
-  it("处理前置工具与重叠人工审批、未闭合工具", () => {
+  it("首步先调工具时 TTFT 不跨推理轮次强算，单步整轮 TPS 正确扣除首步 TTFT", () => {
     const turn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(2, 1500, { type: "tool_started", call_id: "c1", name: "bash", input_summary: "test" }),
@@ -186,8 +188,9 @@ describe("turn timing", () => {
       env(8, 33_700, finish({ duration_ms: 2700, wait_ms: 30_000, usage: usage(20_000, 7000) })),
     ]);
     const s = calcTurnTiming(turn);
-    expect(s.ttft).toMatchObject({ value: 1000, estimated: true });
-    expect(formatTtft(s.ttft)).toBe("~1.0s");
+    // 首步先调用工具时后续文本属第 2+ 轮推理，不得把多轮等待拼成虚假 TTFT
+    expect(s.ttft.value).toBeNull();
+    expect(formatTtft(s.ttft)).toBe("未知");
     // 既有工具函数向后兼容
     expect(formatTpot(s.tpot)).toMatch(/^~\d+ms\/tok$/);
 
@@ -198,6 +201,55 @@ describe("turn timing", () => {
       env(4, 2600, finish({ duration_ms: 1600 })),
     ]);
     expect(calcTurnTiming(unclosed).ttft.value).toBeNull();
+
+    // 单步无前置工具：2s 总耗时含 1s 首字等待，输出 100 tok => 纯解码 1s => 100 tok/s
+    const singleStep = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t3", kind: "chat" }),
+      env(2, 2000, { type: "text_delta", text: "首段回复" }),
+      env(3, 3000, { type: "text_delta", text: "尾段回复" }),
+      env(4, 3000, finish({ duration_ms: 2000, usage: usage(1000, 100) })),
+    ]);
+    expect(calcTurnTiming(singleStep).ttft).toMatchObject({ value: 1000, estimated: false });
+    const { container } = render(<TurnFooter sessionId="s1" turn={singleStep} isLast />);
+    expect(container.textContent).toContain("100 tok/s");
+
+    // 原生逐次推理完整含 stream_ms 时，整轮 TPS 直接汇总各步纯解码耗时（剔除所有步 prefill 与工具）
+    cleanup();
+    const claudeMulti = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t4", kind: "chat" }),
+      env(2, 4000, { type: "tool_started", call_id: "c4", name: "read", input_summary: "a.rs" }),
+      env(3, 6000, { type: "tool_finished", call_id: "c4", ok: true, output_summary: "ok" }),
+      env(4, 9000, { type: "text_delta", text: "完整回答内容" }),
+      env(
+        5,
+        11_000,
+        finish({
+          duration_ms: 10_000,
+          usage: usage(5000, 150, {
+            inferences: [
+              {
+                model: "claude-sonnet-4-5",
+                input_tokens: 2000,
+                output_tokens: 50,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                stream_ms: 1000,
+              },
+              {
+                model: "claude-sonnet-4-5",
+                input_tokens: 3000,
+                output_tokens: 100,
+                cache_read_tokens: 1500,
+                cache_creation_tokens: 0,
+                stream_ms: 2000,
+              },
+            ],
+          }),
+        }),
+      ),
+    ]);
+    const multiView = render(<TurnFooter sessionId="s1" turn={claudeMulti} isLast />);
+    expect(multiView.container.textContent).toContain("50 tok/s");
   });
 
   it("处理空输出、控制前缀与单块缓冲", () => {
@@ -395,7 +447,8 @@ describe("turn timing", () => {
     render(<TurnFooter sessionId="s1" turn={turn} isLast />);
     const btn = screen.getByRole("button", { name: /性能详情/ });
     expect(btn.textContent).toContain("1s");
-    expect(btn.textContent).toContain("250 tok/s");
+    // 第 4 步缺 stream_ms 时退回整轮口径：duration_ms(1200) - ttft(500) = 700ms，300 / 0.7s ≈ 429 tok/s
+    expect(btn.textContent).toContain("429 tok/s");
     expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
 
     fireEvent.click(btn);

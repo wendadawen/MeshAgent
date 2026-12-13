@@ -60,7 +60,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_list_children",
-            "description": "列出当前主会话的全部协作子会话记录（含每轮状态、未处理数、是否已脱离及待回答提问）",
+            "description": "列出当前主会话的全部协作子会话记录（含每轮状态、未处理数与待回答提问）",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": safe_annotations()
         },
@@ -99,7 +99,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_read_child",
-            "description": "按轮次读取协作子会话的有界结果快照（默认最新一轮，不读直聊与脱离后新内容）；读取终态轮次后自动确认已处理",
+            "description": "按轮次读取协作子会话的有界结果快照（默认最新一轮）；读取终态轮次后自动确认已处理",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id"],
@@ -113,7 +113,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_stop_child",
-            "description": "打断正在运行的直属子会话当前轮次（不归档，不影响已脱离会话）",
+            "description": "打断正在运行的直属子会话当前轮次（不归档）",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id"],

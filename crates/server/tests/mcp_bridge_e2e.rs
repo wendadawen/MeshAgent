@@ -199,6 +199,12 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
         .await?;
         let resp = read_json_line(&mut reader).await?;
         assert_eq!(resp["id"], id);
+        if method == "initialize" {
+            let inst = resp["result"]["instructions"]
+                .as_str()
+                .ok_or("initialize 缺少标准 instructions 字段")?;
+            assert!(inst.contains("mesh_team_"));
+        }
         if method == "tools/list" {
             let tools = resp["result"]["tools"]
                 .as_array()

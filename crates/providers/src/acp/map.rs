@@ -51,24 +51,44 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
     };
     let cache_read_tokens = pick(&[
         "cacheReadTokens",
+        "cachedReadTokens",
         "cache_read_tokens",
         "cachedInputTokens",
         "cache_read_input_tokens",
     ]);
     let cache_creation_tokens = pick(&[
         "cacheCreationTokens",
+        "cachedWriteTokens",
         "cache_creation_tokens",
         "cacheWriteTokens",
         "cache_creation_input_tokens",
     ]);
-    let input_tokens = pick(&["inputTokens", "input_tokens"])
-        .max(cache_read_tokens.saturating_add(cache_creation_tokens));
-    let output_tokens = pick(&["outputTokens", "output_tokens"]);
-    let total_tokens = usage
+    let raw_input = pick(&["inputTokens", "input_tokens"]);
+    let raw_output = pick(&["outputTokens", "output_tokens"]);
+    let output_tokens = if raw_output > 0 {
+        raw_output
+    } else {
+        pick(&["thoughtTokens", "thought_tokens"])
+    };
+    let explicit_total = usage
         .get("totalTokens")
         .or_else(|| usage.get("total_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+        .and_then(Value::as_u64);
+    let cached_total = cache_read_tokens.saturating_add(cache_creation_tokens);
+    // Agy 等 ACP 驱动将 `inputTokens` 上报为未命中缓存的纯增量输入（`raw_input + cached + output == total`），
+    // 需还原为协议约定的总输入口径（缓存字段作为 `input_tokens` 子集）；Cursor 等已含缓存口径则保持不变。
+    let input_tokens = if cached_total > 0
+        && explicit_total
+            == Some(
+                raw_input
+                    .saturating_add(cached_total)
+                    .saturating_add(output_tokens),
+            ) {
+        raw_input.saturating_add(cached_total)
+    } else {
+        raw_input.max(cached_total)
+    };
+    let total_tokens = explicit_total.unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
     if total_tokens == 0 && input_tokens == 0 && output_tokens == 0 {
         return None;
     }

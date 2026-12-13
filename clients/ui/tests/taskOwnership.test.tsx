@@ -453,7 +453,11 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
       makeProc(102, "/Applications/MeshAgent.app/Contents/MacOS/meshagent browser-mcp"),
       makeProc(103, "node /opt/bg-mcp/index.js"),
       makeProc(104, "npx @playwright/mcp --cdp-endpoint http://127.0.0.1:9222"),
-      makeProc(105, "vite --port 5173"),
+      makeProc(
+        105,
+        "node /Users/me/.npm/_npx/abc/node_modules/.bin/playwright-mcp --cdp-endpoint http://127.0.0.1:9222",
+      ),
+      makeProc(106, "vite --port 5173"),
     ]);
 
     const view = render(<TasksTab session={sessA} />);
@@ -463,10 +467,12 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.queryByText(/browser-mcp/)).toBeNull();
     expect(view.queryByText(/bg-mcp/)).toBeNull();
     expect(view.queryByText(/@playwright\/mcp/)).toBeNull();
+    expect(view.queryByText(/playwright-mcp/)).toBeNull();
 
-    fireEvent.click(view.getByText("显示内置进程（4）"));
+    fireEvent.click(view.getByText("显示内置进程（5）"));
     expect(view.getByText("meshagent mcp-bridge")).toBeTruthy();
     expect(view.getByText("meshagent browser-mcp")).toBeTruthy();
-    expect(view.getByText("隐藏内置进程（4）")).toBeTruthy();
+    expect(view.getByText("node playwright-mcp")).toBeTruthy();
+    expect(view.getByText("隐藏内置进程（5）")).toBeTruthy();
   });
 });

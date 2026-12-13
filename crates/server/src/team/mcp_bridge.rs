@@ -86,7 +86,8 @@ pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
                             "serverInfo": {
                                 "name": TEAM_MCP_NAME,
                                 "version": env!("CARGO_PKG_VERSION")
-                            }
+                            },
+                            "instructions": "MeshAgent 多模型协作子会话工具：需要并行拆分、独立调研或跨模型派工时，优先使用 mesh_team_* 派发和管理子会话，避免私自启动宿主 CLI 内置子代理，以便用户在 MeshAgent 界面统一查看进度、回答提问与停止控制。先调用 mesh_team_list_models 获取已授权模型，再用 mesh_team_spawn_child 派发，完成后用 mesh_team_read_child 读取结果。"
                         }
                     }))
                     .await;
