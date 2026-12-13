@@ -176,14 +176,41 @@ pub fn is_sensitive_dir(canon_dir: &Path, data_dir: &Path) -> bool {
     false
 }
 
+/// 会话目录内只展示工作文件，交接记录由会话接口单独提供。
+fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
+    let sessions = data.join("sessions");
+    if !path_starts_with_safe(path, &sessions) {
+        return false;
+    }
+    let subdir = path.components().nth(sessions.components().count() + 1);
+    !subdir.is_some_and(|part| {
+        ["workspace", "worktree"].iter().any(|allowed| {
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                part.as_os_str().eq_ignore_ascii_case(*allowed)
+            } else {
+                part.as_os_str() == *allowed
+            }
+        })
+    })
+}
+
 /// 硬安全黑名单：任何角色、无论相对路径还是绝对路径，绝不允许通过预览/搜索接口读取宿主机凭据/私钥/数据库。
 pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
     if !data_dir.as_os_str().is_empty() {
         let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-        for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
+        for sub in [
+            "secrets",
+            "bg-tokens",
+            "runtime",
+            "browser-profile",
+            "background-tasks",
+        ] {
             if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
                 return true;
             }
+        }
+        if is_sensitive_session_internal(canon_path, &canon_data) {
+            return true;
         }
         if path_starts_with_safe(canon_path, &canon_data)
             && let Some(name) = canon_path.file_name().and_then(|n| n.to_str())
@@ -192,6 +219,7 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
             if lower.ends_with(".db")
                 || lower.ends_with(".db-wal")
                 || lower.ends_with(".db-shm")
+                || lower.ends_with(".db-journal")
                 || lower.ends_with(".key")
                 || lower == "server.json"
                 || lower == "pairing.code"

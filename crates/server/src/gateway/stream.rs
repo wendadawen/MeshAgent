@@ -63,7 +63,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     // 先订阅撤销广播再做鉴权，消除建连握手期间的 TOCTOU 逃逸窗口。
     let mut revocations = Some(state.auth.subscribe_revocations());
     let mut unauth_permit = None;
-    let principal = if let Some(token) = hello.token.as_deref() {
+    let mut principal = if let Some(token) = hello.token.as_deref() {
         match state.auth.authenticate(&peer, token).await {
             Ok(principal) => {
                 channel.unlock_large_frames();
@@ -88,7 +88,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
 
     let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
     let mut ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
-    let (server_info, latest_seq, link) = if let Some(ref auth_principal) = principal {
+    let (server_info, latest_seq, link) = if let Some(auth_principal) = principal.as_mut() {
         let seq = match state.store.latest_seq().await {
             Ok(seq) => seq,
             Err(err) => {
@@ -96,7 +96,16 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
                 return;
             }
         };
-        let link = state.auth.link(&auth_principal.link_id).await.ok();
+        let link = match state.auth.link(&auth_principal.link_id).await {
+            Ok(info) => {
+                auth_principal.level = info.level;
+                Some(info)
+            }
+            Err(err) => {
+                reject(channel.as_ref(), err.into()).await;
+                return;
+            }
+        };
         (state.server_info().await, seq, link)
     } else {
         // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
@@ -443,7 +452,14 @@ async fn next_broadcast<T: Clone>(
 
 #[cfg(test)]
 mod tests {
-    use super::request_id;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use async_trait::async_trait;
+    use mesh_protocol::{ClientFrame, ErrorCode, Event, LinkLevel, PROTOCOL_VERSION, ServerFrame};
+    use mesh_transport::{Channel, TransportError};
+
+    use super::{handle_connection, request_id};
 
     #[test]
     fn extracts_id_only_from_request_frames() {
@@ -451,5 +467,113 @@ mod tests {
         assert_eq!(request_id(unknown), Some(7));
         assert_eq!(request_id(br#"{"frame":"heartbeat","ts":1}"#), None);
         assert_eq!(request_id(b"not json"), None);
+    }
+
+    struct MockChannel {
+        incoming: StdMutex<VecDeque<Vec<u8>>>,
+        sent: Arc<StdMutex<Vec<ServerFrame>>>,
+        on_unlock: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[async_trait]
+    impl Channel for MockChannel {
+        async fn send(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+            let frame: ServerFrame = serde_json::from_slice(&payload)
+                .map_err(|e| TransportError::Codec(e.to_string()))?;
+            if let Ok(mut guard) = self.sent.lock() {
+                guard.push(frame);
+            }
+            Ok(())
+        }
+
+        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            Ok(self.incoming.lock().ok().and_then(|mut q| q.pop_front()))
+        }
+
+        async fn close(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn peer_label(&self) -> String {
+            "127.0.0.1:41001".into()
+        }
+
+        fn unlock_large_frames(&self) {
+            if let Some(hook) = self.on_unlock.lock().ok().and_then(|mut g| g.take()) {
+                hook();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn link_revoked_between_authenticate_and_welcome_is_rejected_without_welcome()
+    -> Result<(), String> {
+        let (_dir, state) = crate::gateway::tests::test_app_state().await?;
+        let addrs = vec!["127.0.0.1:1".to_owned()];
+        let (c1, _) = state
+            .auth
+            .create_pairing_code(LinkLevel::Admin, "TestHub", &addrs, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (admin, _) = state
+            .auth
+            .redeem_pairing_code("127.0.0.1:41000", &c1, "主端")
+            .await
+            .map_err(|e| e.to_string())?;
+        let (c2, _) = state
+            .auth
+            .create_pairing_code(LinkLevel::Admin, "TestHub", &addrs, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (victim, victim_token) = state
+            .auth
+            .redeem_pairing_code("127.0.0.1:41001", &c2, "待撤销端")
+            .await
+            .map_err(|e| e.to_string())?;
+        state
+            .store
+            .append_event(None, Event::SessionCleared)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let hello = serde_json::to_vec(&ClientFrame::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: Some(victim_token),
+            since_seq: None,
+        })
+        .map_err(|e| e.to_string())?;
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let auth_for_hook = Arc::clone(&state.auth);
+        let admin_id = admin.id.clone();
+        let victim_id = victim.id.clone();
+        let rt = tokio::runtime::Handle::current();
+        let channel = MockChannel {
+            incoming: StdMutex::new(VecDeque::from([hello])),
+            sent: Arc::clone(&sent),
+            on_unlock: StdMutex::new(Some(Box::new(move || {
+                let _ = std::thread::spawn(move || {
+                    let _ = rt.block_on(auth_for_hook.revoke_link(&admin_id, &victim_id));
+                })
+                .join();
+            }))),
+        };
+
+        handle_connection(Box::new(channel), Arc::clone(&state)).await;
+
+        let frames = sent.lock().map_err(|_| "锁已损坏".to_owned())?.clone();
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, ServerFrame::Welcome { .. })),
+            "鉴权后至 Welcome 前被撤销的 Link 不得收到含 ServerInfo 与 latest_seq 的 Welcome 帧: {frames:?}"
+        );
+        assert!(
+            matches!(
+                frames.first(),
+                Some(ServerFrame::Rejected { error }) if error.code == ErrorCode::Unauthorized
+            ),
+            "被撤销的 Link 应直接收到 Unauthorized 拒绝帧，实际: {frames:?}"
+        );
+        Ok(())
     }
 }

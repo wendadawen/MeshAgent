@@ -498,22 +498,4 @@ async fn accept_loop(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discovery_cleanup_only_removes_owned_pid() -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!("mesh-disc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join("server.json");
-        std::fs::write(&path, r#"{"pid": 999999}"#).map_err(|e| e.to_string())?;
-        // 非本进程写入的 server.json 不能被误删。
-        remove_discovery_if_owned(&path, 123456);
-        assert!(path.exists());
-        // 属于本进程的 server.json 应立即删除。
-        remove_discovery_if_owned(&path, 999999);
-        assert!(!path.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-}
+mod tests;

@@ -20,6 +20,36 @@ fn sensitive_path_blocks_credentials_and_hub_internals() {
         &data_dir
     ));
     assert!(is_sensitive_path(
+        Path::new("/tmp/mesh-data/mesh.db-journal"),
+        &data_dir
+    ));
+    assert!(is_sensitive_path(
+        Path::new("/tmp/mesh-data/background-tasks/job.json"),
+        &data_dir
+    ));
+    // 会话私有交接归档与各厂商原生目录必须受硬黑名单保护，无项目工作目录内普通文件仍放行。
+    for blocked in [
+        "/tmp/mesh-data/sessions/other/handoff-raw.md",
+        "/tmp/mesh-data/sessions/other/.handoff-tmp.tmp",
+        "/tmp/mesh-data/sessions/other/claude/session.jsonl",
+        "/tmp/mesh-data/sessions/other/codex/rollout.jsonl",
+        "/tmp/mesh-data/sessions/other/cursor/store.db",
+        "/tmp/mesh-data/sessions/other/agy-home/state.json",
+    ] {
+        assert!(
+            is_sensitive_path(Path::new(blocked), &data_dir),
+            "应拦截会话内部路径: {blocked}"
+        );
+    }
+    assert!(!is_sensitive_path(
+        Path::new("/tmp/mesh-data/sessions/s1/workspace/report.md"),
+        &data_dir
+    ));
+    assert!(is_sensitive_path(
+        Path::new("/tmp/mesh-data/sessions/s1/workspace/.env"),
+        &data_dir
+    ));
+    assert!(is_sensitive_path(
         Path::new("/Users/me/project/.env"),
         &data_dir
     ));
