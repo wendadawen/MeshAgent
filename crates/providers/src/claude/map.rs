@@ -118,6 +118,10 @@ impl ClaudeTurnParser {
         }
     }
 
+    pub(crate) fn clear_session_id(&mut self) {
+        self.last_session_id = None;
+    }
+
     pub(crate) fn reset_turn(&mut self) {
         self.streamed_text = false;
         self.started_tools.clear();

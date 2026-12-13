@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use mesh_protocol::ProviderKind;
 
-use super::{Policy, physical, private_dir, valid_id};
+use super::{Policy, guard_native_path, physical, private_dir, valid_id};
 
 const CODEX: &[&str] = &[
     "auth.json",
@@ -56,7 +56,7 @@ const AGY: &[&str] = &[
 ];
 
 /// 不覆盖本地已落盘的记录。尤其不能跟随上轮工具放入私有目录的链接写入其他会话。
-fn link(source: &Path, dest: &Path) -> io::Result<bool> {
+pub(super) fn link(source: &Path, dest: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(dest) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             symlink(source, dest)?;
@@ -67,7 +67,7 @@ fn link(source: &Path, dest: &Path) -> io::Result<bool> {
     }
 }
 
-fn config(original: &Path, profile: &Path, names: &[&str]) -> io::Result<()> {
+pub(super) fn config(original: &Path, profile: &Path, names: &[&str]) -> io::Result<()> {
     for name in names {
         let source = original.join(name);
         if source.try_exists()? {
@@ -209,6 +209,7 @@ pub(super) fn configure(
         ),
     ] {
         let root = physical(&home.join(path))?;
+        guard_native_path(home, &root)?;
         let mut allowed: Vec<_> = names.iter().map(|n| root.join(n)).collect();
         if let Some((_, id)) = agent.filter(|(provider, _)| *provider == kind) {
             let profile = match kind {
@@ -277,12 +278,7 @@ pub(super) fn configure(
             let dir = root.join(name);
             let actual = physical(&dir)?;
             if actual != dir {
-                if home.starts_with(&actual) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "原生历史目录不能指向 HOME 或其上级",
-                    ));
-                }
+                guard_native_path(home, &actual)?;
                 // 兼容用户将已知原生历史目录移到其他卷后再软链回来；只映射同一条旧记录，绝不因 cwd 重叠跳过保护。
                 let mapped: Vec<_> = allowed
                     .iter()
@@ -296,7 +292,9 @@ pub(super) fn configure(
             }
         }
     }
-    policy.protect(&physical(&home.join(".gemini/history"))?, &[]);
+    let gemini_history = physical(&home.join(".gemini/history"))?;
+    guard_native_path(home, &gemini_history)?;
+    policy.protect(&gemini_history, &[]);
     for product in ["antigravity", "antigravity-ide"] {
         let root = home.join(".gemini").join(product);
         for path in [
@@ -308,7 +306,9 @@ pub(super) fn configure(
             "conversation_summaries.db-shm",
             "conversation_summaries.db-journal",
         ] {
-            policy.protect(&physical(&root.join(path))?, &[]);
+            let target = physical(&root.join(path))?;
+            guard_native_path(home, &target)?;
+            policy.protect(&target, &[]);
         }
     }
     Ok(env)

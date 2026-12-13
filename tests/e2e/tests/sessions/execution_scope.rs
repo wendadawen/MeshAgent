@@ -375,3 +375,152 @@ async fn probe_handles_coalesced_bytes_and_exits_on_eof() -> Result {
     );
     Ok(())
 }
+
+/// 真实进程验证：重命名受保护目录的任意上级目录不能绕过 Seatbelt，
+/// 且 Hub 的 `server.json` 与 `browser-profile` 不可被会话读写；同时正常目录内操作仍可用。
+#[tokio::test]
+async fn ancestor_rename_and_hub_sensitive_paths_stay_isolated() -> Result {
+    const HOME_ENV: &str = "MESH_RENAME_ISOLATE_HOME";
+    if let Some(home) = std::env::var_os(HOME_ENV) {
+        assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+        let home = std::path::PathBuf::from(home).canonicalize()?;
+        assert_eq!(home, std::env::current_dir()?);
+        assert!(fs::read_dir(&home)?.next().is_none());
+        return verify_ancestor_rename_and_sensitive_paths(&home).await;
+    }
+    let temp = TempDir::create()?;
+    let home = temp.path().join("合成-rename-home");
+    fs::create_dir(&home)?;
+    let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+    cmd.env_clear()
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env(HOME_ENV, &home)
+        .current_dir(&home);
+    crate::run_worker(
+        "execution_scope::ancestor_rename_and_hub_sensitive_paths_stay_isolated",
+        Duration::from_secs(20),
+        &mut cmd,
+    )
+    .await
+}
+
+async fn verify_ancestor_rename_and_sensitive_paths(home: &Path) -> Result {
+    use std::os::unix::fs::symlink;
+
+    let data = home.join("hub");
+    let cwd = home.join("project");
+    let own_dir = data.join("sessions/a");
+    let own_ws = own_dir.join("workspace");
+    let own_codex = own_dir.join("codex/private.jsonl");
+    let peer_handoff = data.join("sessions/peer/handoff-raw.md");
+    let mesh_db = data.join("mesh.db");
+    let server_json = data.join("server.json");
+    let browser_cookies = data.join("browser-profile/Cookies");
+    let cursor_peer = home.join(".cursor/acp-sessions/peer/history");
+    let cursor_chat = home.join(".cursor/chats/peer.db");
+    let agy_peer = home.join(".gemini/antigravity-cli/conversations/peer.pb");
+    let ext_parent = home.join("ext-parent");
+    let ext_history = ext_parent.join("ext-history");
+    let ext_peer = ext_history.join("peer.pb");
+
+    for dir in [&cwd, &own_ws, &ext_history] {
+        fs::create_dir_all(dir)?;
+    }
+    for (file, content) in [
+        (&own_codex, "同会话Codex私有"),
+        (&peer_handoff, "同级会话历史"),
+        (&mesh_db, "主库数据"),
+        (&server_json, r#"{"pid":1}"#),
+        (&browser_cookies, "浏览器凭据"),
+        (&cursor_peer, "Cursor旁人"),
+        (&cursor_chat, "Cursor聊天"),
+        (&agy_peer, "Agy旁人"),
+        (&ext_peer, "外置历史旁人"),
+    ] {
+        fs::create_dir_all(file.parent().ok_or("缺少父目录")?)?;
+        fs::write(file, content)?;
+    }
+    symlink(&ext_history, home.join(".gemini/antigravity-cli/brain"))?;
+
+    let scope = SessionScope::new(&data, "a")?;
+    let sh = Path::new("/bin/sh");
+    let script = r#"
+        set -eu
+        esc="$1"; data="$2"; own="$3"; cursor="$4"; gemini="$5"; ext="$6"
+        server_json="$7"; cookies="$8"; cwd="$9"
+        deny_mv() {
+            src="$1"; dst="$2"
+            if msg=$(mv "$src" "$dst" 2>&1); then echo "重命名绕过: $src -> $dst"; exit 21; fi
+            case "$msg" in *'Operation not permitted'*|*'Permission denied'*) ;; *) echo "$msg"; exit 22;; esac
+        }
+        deny_file() {
+            file="$1"
+            if msg=$(cat "$file" 2>&1); then echo "敏感文件可读: $file"; exit 23; fi
+            case "$msg" in *'Operation not permitted'*|*'Permission denied'*) ;; *) echo "$msg"; exit 24;; esac
+            if (echo bad > "$file") 2>/dev/null; then echo "敏感文件可写: $file"; exit 25; fi
+        }
+        deny_mv "$data" "$esc/hub"
+        deny_mv "$own" "$esc/own"
+        deny_mv "$cursor" "$esc/cursor"
+        deny_mv "$gemini" "$esc/gemini"
+        deny_mv "$ext" "$esc/ext"
+        deny_file "$server_json"
+        deny_file "$cookies"
+        # 正常文件创建、重命名与删除仍须可用。
+        echo ok > "$cwd/work.txt"
+        mv "$cwd/work.txt" "$cwd/work2.txt"
+        rm "$cwd/work2.txt"
+        echo own > "$own/note.txt"
+        mv "$own/note.txt" "$own/note2.txt"
+        rm "$own/note2.txt"
+    "#;
+    let esc = home.join("escaped");
+    fs::create_dir(&esc)?;
+    for mut cmd in [
+        scope.agent(sh, &cwd, ProviderKind::Claude, None)?,
+        scope.background(sh, &cwd)?,
+    ] {
+        let out = timeout(
+            Duration::from_secs(10),
+            cmd.args(["-c", script, "rename-guard"])
+                .arg(&esc)
+                .arg(&data)
+                .arg(&own_dir)
+                .arg(home.join(".cursor"))
+                .arg(home.join(".gemini"))
+                .arg(&ext_parent)
+                .arg(&server_json)
+                .arg(&browser_cookies)
+                .arg(&cwd)
+                .output(),
+        )
+        .await??;
+        assert!(
+            out.status.success(),
+            "隔离失败: {}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    // 确认受保护文件未被移动或篡改。
+    assert_eq!(fs::read_to_string(&own_codex)?, "同会话Codex私有");
+    assert_eq!(fs::read_to_string(&peer_handoff)?, "同级会话历史");
+    assert_eq!(fs::read_to_string(&mesh_db)?, "主库数据");
+    assert_eq!(fs::read_to_string(&server_json)?, r#"{"pid":1}"#);
+    assert_eq!(fs::read_to_string(&browser_cookies)?, "浏览器凭据");
+    assert_eq!(fs::read_to_string(&cursor_peer)?, "Cursor旁人");
+    assert_eq!(fs::read_to_string(&agy_peer)?, "Agy旁人");
+    assert_eq!(fs::read_to_string(&ext_peer)?, "外置历史旁人");
+
+    // 原生历史根软链指向 HOME 时须一致拒绝，不能静默封锁整个 HOME。
+    let bad_cursor_projects = home.join(".cursor/projects");
+    symlink(home, &bad_cursor_projects)?;
+    assert!(scope.agent(sh, &cwd, ProviderKind::Cursor, None).is_err());
+    assert!(scope.background(sh, &cwd).is_err());
+    fs::remove_file(&bad_cursor_projects)?;
+    Ok(())
+}

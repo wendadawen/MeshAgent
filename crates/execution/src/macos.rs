@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use mesh_protocol::ProviderKind;
@@ -19,6 +19,7 @@ mod native;
 struct Policy {
     paths: Vec<PathBuf>,
     rules: String,
+    pinned: BTreeSet<PathBuf>,
 }
 
 impl Policy {
@@ -28,6 +29,12 @@ impl Policy {
     }
 
     fn protect(&mut self, root: &Path, exceptions: &[&Path]) {
+        // 固定受保护根的全部上级目录，防止子进程重命名或交换上级目录使 subpath 规则失效。
+        for ancestor in root.ancestors().skip(1) {
+            if ancestor.parent().is_some() {
+                self.pinned.insert(ancestor.to_owned());
+            }
+        }
         let tree = format!("(subpath {})", self.parameter(root));
         let filter = if exceptions.is_empty() {
             tree
@@ -73,7 +80,13 @@ impl Policy {
         }
     }
 
-    fn command(self, bin: &Path) -> Command {
+    fn command(mut self, bin: &Path) -> Command {
+        let pinned = std::mem::take(&mut self.pinned);
+        for ancestor in pinned {
+            let literal = self.parameter(&ancestor);
+            self.rules
+                .push_str(&format!("(deny file-write-unlink (literal {literal}))\n"));
+        }
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         for (i, path) in self.paths.into_iter().enumerate() {
             let mut arg = OsString::from(format!("PATH{}=", i + 1));
@@ -85,6 +98,16 @@ impl Policy {
             .arg(bin);
         cmd
     }
+}
+
+fn guard_native_path(home: &Path, actual: &Path) -> io::Result<()> {
+    if home.starts_with(actual) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "原生历史目录不能指向 HOME 或其上级",
+        ));
+    }
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -124,6 +147,7 @@ fn private_dir(dir: &Path) -> io::Result<()> {
 fn cursor_profile(
     home: &Path,
     own: &Path,
+    acp_sessions: &Path,
     external_id: Option<&str>,
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
     let original = home.join(".cursor");
@@ -132,40 +156,28 @@ fn cursor_profile(
     let sessions = profile.join("acp-sessions");
     private_dir(&sessions)?;
     // 只复用显式配置，不复制账号凭据，不把全局历史库挂进工作区。
-    for name in [
-        "cli-config.json",
-        "acp-config.json",
-        "mcp.json",
-        "hooks.json",
-        "rules",
-        "skills",
-        "agents",
-        "plugins",
-    ] {
-        let source = original.join(name);
-        let dest = profile.join(name);
-        if source.try_exists()?
-            && fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
-            symlink(source, dest)?;
-        }
-    }
+    native::config(
+        &original,
+        &profile,
+        &[
+            "cli-config.json",
+            "acp-config.json",
+            "mcp.json",
+            "hooks.json",
+            "rules",
+            "skills",
+            "agents",
+            "plugins",
+        ],
+    )?;
     let mut permitted = None;
     if let Some(id) = external_id.filter(|id| valid_id(id)) {
-        let legacy = physical(&original.join("acp-sessions"))?.join(id);
+        let legacy = acp_sessions.join(id);
         let target = sessions.join(id);
-        if fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir()) {
-            match fs::symlink_metadata(&target) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    symlink(&legacy, &target)?;
-                    permitted = Some(legacy);
-                }
-                Ok(meta) if meta.is_symlink() && fs::read_link(&target)? == legacy => {
-                    permitted = Some(legacy)
-                }
-                Err(e) => return Err(e),
-                _ => {}
-            }
+        if fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir())
+            && native::link(&legacy, &target)?
+        {
+            permitted = Some(legacy);
         }
     }
     Ok((profile, permitted))
@@ -224,10 +236,12 @@ pub(super) fn command(
         "mesh.db-shm",
         "mesh.db-wal",
         "mesh.db-journal",
+        "server.json",
         "server.log",
         "server.log.1",
         "pairing.code",
         "secrets",
+        "browser-profile",
         "background-tasks",
     ] {
         policy.protect(&physical(&data.join(name))?, &[]);
@@ -249,16 +263,20 @@ pub(super) fn command(
             .collect();
         policy.protect(&default_data, &allow_data);
     }
+    let cursor_acp = physical(&home.join(".cursor/acp-sessions"))?;
+    guard_native_path(&home, &cursor_acp)?;
     let (cursor, legacy) = if let Some((ProviderKind::Cursor, id)) = agent {
-        let (profile, legacy) = cursor_profile(&home, &own, id)?;
+        let (profile, legacy) = cursor_profile(&home, &own, &cursor_acp, id)?;
         (Some(profile), legacy)
     } else {
         (None, None)
     };
     let allowed: Vec<_> = legacy.as_deref().into_iter().collect();
-    policy.protect(&physical(&home.join(".cursor/acp-sessions"))?, &allowed);
+    policy.protect(&cursor_acp, &allowed);
     for path in [".cursor/chats", ".cursor/projects"] {
-        policy.protect(&physical(&home.join(path))?, &[]);
+        let target = physical(&home.join(path))?;
+        guard_native_path(&home, &target)?;
+        policy.protect(&target, &[]);
     }
     let env = native::configure(&mut policy, &home, &own, agent)?;
     let mut cmd = policy.command(bin);
@@ -268,4 +286,44 @@ pub(super) fn command(
             .env("CURSOR_DATA_DIR", dir);
     }
     Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_pins_protected_ancestors_without_duplicates_or_root() {
+        let mut policy = Policy::default();
+        policy.protect(Path::new("/private/tmp/hub/sessions/a/codex"), &[]);
+        policy.protect(Path::new("/private/tmp/hub/mesh.db"), &[]);
+        let cmd = policy.command(Path::new("/bin/sh"));
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let profile = args
+            .windows(2)
+            .find(|w| w[0] == "-p")
+            .map(|w| w[1].as_str())
+            .unwrap_or("");
+        let unlink_rules: Vec<_> = profile
+            .lines()
+            .filter(|line| line.starts_with("(deny file-write-unlink "))
+            .collect();
+        // /private, /private/tmp, /private/tmp/hub, /private/tmp/hub/sessions, /private/tmp/hub/sessions/a
+        assert_eq!(unlink_rules.len(), 5, "上级目录固定规则应去重且不含 /");
+        assert!(!args.iter().any(|a| a.ends_with("=/")));
+    }
+
+    #[test]
+    fn native_root_guard_rejects_home_and_its_ancestors() {
+        let home = Path::new("/Users/tester");
+        assert!(guard_native_path(home, Path::new("/")).is_err());
+        assert!(guard_native_path(home, Path::new("/Users")).is_err());
+        assert!(guard_native_path(home, home).is_err());
+        assert!(guard_native_path(home, Path::new("/Users/tester/.cursor/chats")).is_ok());
+        assert!(guard_native_path(home, Path::new("/Volumes/ext/history")).is_ok());
+    }
 }

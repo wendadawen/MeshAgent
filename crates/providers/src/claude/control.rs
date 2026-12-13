@@ -1,7 +1,8 @@
 //! Claude Code 双向控制协议（`control_request` / `control_response`）与输入编码。
 
 use mesh_protocol::{
-    ApprovalDecision, ExternalMcpServer, PermissionMode, QuestionItem, QuestionOption,
+    ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, QuestionItem,
+    QuestionOption,
 };
 use serde_json::{Value, json};
 
@@ -237,6 +238,74 @@ pub(crate) fn encode_mcp_config(servers: &[ExternalMcpServer]) -> Option<String>
         );
     }
     serde_json::to_string(&json!({ "mcpServers": map })).ok()
+}
+
+pub(crate) fn build_claude_args(
+    resume_id: Option<&str>,
+    model: &str,
+    effort: Option<&str>,
+    permission: PermissionMode,
+    mcp_config_path: Option<&str>,
+    auto_compact_tokens: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format=stream-json".to_string(),
+        "--output-format=stream-json".to_string(),
+        "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
+        "--permission-prompts=host".to_string(),
+        // 本地 stream-json 宿主通过 stdio 接收 can_use_tool 回调。
+        "--permission-prompt-tool=stdio".to_string(),
+        "--allow-dangerously-skip-permissions".to_string(),
+        "--permission-mode".to_string(),
+        claude_permission_mode(permission).to_string(),
+        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余三家行为不一致。
+        "--settings".to_string(),
+        r#"{"sandbox":{"enabled":false}}"#.to_string(),
+    ];
+    if let Some(limit) = auto_compact_tokens.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--autocompact".to_string());
+        args.push(limit.to_string());
+    }
+    if let Some(id) = resume_id.filter(|id| !id.is_empty()) {
+        args.push("--resume".to_string());
+        args.push(id.to_string());
+    }
+    if !model.trim().is_empty() && model != "default" {
+        args.push("--model".to_string());
+        args.push(model.trim().to_string());
+    }
+    if let Some(eff) = effort.filter(|e| !e.trim().is_empty()) {
+        args.push("--effort".to_string());
+        args.push(eff.trim().to_string());
+    }
+    if let Some(mcp_path) = mcp_config_path.filter(|p| !p.is_empty()) {
+        args.push("--mcp-config".to_string());
+        args.push(mcp_path.to_string());
+    }
+    args
+}
+
+pub(crate) fn result_error(detail: String) -> ErrorPayload {
+    let lower = detail.to_ascii_lowercase();
+    let connection = lower.starts_with("api error:")
+        && [
+            "stream error",
+            "unexpected eof",
+            "connection closed",
+            "connection reset",
+            "proxy_error",
+            "network error",
+        ]
+        .iter()
+        .any(|reason| lower.contains(reason));
+    let code = if connection {
+        ErrorCode::AgentConnection
+    } else {
+        ErrorCode::TurnFailed
+    };
+    ErrorPayload::new(code, detail)
 }
 
 #[cfg(test)]
