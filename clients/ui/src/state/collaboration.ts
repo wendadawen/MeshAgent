@@ -286,7 +286,7 @@ export function isCollabAllSettledAndHandled(children: readonly CollabChild[]): 
 export function canInterruptAll(session: Session, children: readonly CollabChild[]): boolean {
   if (session.archived || session.parent_id) return false;
   const s = summarizeCollab(children);
-  return s.hasAttached && (isStatusBusy(session.status) || s.hasBusyAttached);
+  return s.hasAttached && s.hasBusyAttached;
 }
 
 /** 仅在重连或脏状态时有限补取一次协作快照（limit=1），绝不覆盖草稿或时间线。 */

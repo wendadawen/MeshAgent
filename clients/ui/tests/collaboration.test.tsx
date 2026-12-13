@@ -499,6 +499,25 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
     expect(screen.getByRole("region", { name: "协作会话" })).toBeTruthy();
 
+    // 全部子项已终态（即便主会话仍在运行且有未处理项展示卡片）时，不显示「停止全部」。
+    act(() => {
+      useMesh.setState((s) => ({
+        sessions: s.sessions.map((x) =>
+          x.id === COLLAB_PARENT_ID ? { ...x, status: "running" } : x,
+        ),
+        collabs: {
+          ...s.collabs,
+          [COLLAB_PARENT_ID]: (s.collabs[COLLAB_PARENT_ID] ?? []).map((child) => ({
+            ...child,
+            status: "idle",
+            turns: child.turns.map((turn) => ({ ...turn, status: "done" })),
+          })),
+        },
+      }));
+    });
+    expect(screen.getByRole("region", { name: "协作会话" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "停止全部" })).toBeNull();
+
     // 全部子项变为终态且所有轮次均有 handled_at 后，折叠态卡片自动隐藏。
     act(() => {
       useMesh.setState((s) => ({
