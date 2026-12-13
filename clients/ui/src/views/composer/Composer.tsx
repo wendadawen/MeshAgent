@@ -199,7 +199,12 @@ export function Composer(
     if (!wantsSend) return;
     e.preventDefault();
     const current = draftOf(sid);
-    if (current.text.trim().length > 0 || current.images.length > 0) void submit();
+    if (current.text.trim().length > 0 || current.images.length > 0) {
+      void submit();
+    } else if (!props.start && !archived && connected && queue.length > 0) {
+      // 输入框为空且已有排队消息时，再按发送键立即发送队首消息（忙态由 Hub 先打断再发）。
+      void sendQueuedNow(sid, queue[0]!);
+    }
   };
 
   const addImages = async (files: File[]) => {
@@ -307,7 +312,7 @@ export function Composer(
     <>
       <QueueBar
         queue={queue}
-        onSendNow={busy || !connected ? undefined : (q) => void sendQueuedNow(sid, q)}
+        onSendNow={!archived && connected ? (q) => void sendQueuedNow(sid, q) : undefined}
         onRemove={(item) => void recallQueued(item)}
       />
       <div
@@ -471,7 +476,7 @@ export function Composer(
             </button>
           </div>
           <div className={styles.actions}>
-            {busy && !archived ? (
+            {busy && !archived && !hasInput ? (
               <button
                 type="button"
                 className={styles.stop}
@@ -487,41 +492,22 @@ export function Composer(
                 }}
               >
                 <Icon name="stop" size={12} />
-                <span className={styles.actionName}>停止</span>
               </button>
-            ) : null}
-            {steer ? (
+            ) : (
               <button
                 type="button"
-                title="加入排队"
-                aria-label="加入排队"
-                className={styles.queueSend}
+                className={styles.send}
                 disabled={!canSend || sending}
+                title={primary}
+                aria-label={primary}
                 onClick={() => {
-                  void submit(false);
+                  void submit();
                   if (hasKeyboard) focusInput();
                 }}
               >
-                排队
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className={busy ? `${styles.send} ${styles.sendText}` : styles.send}
-              disabled={!canSend || sending}
-              title={primary}
-              aria-label={primary}
-              onClick={() => {
-                void submit();
-                if (hasKeyboard) focusInput();
-              }}
-            >
-              {busy ? (
-                <span className={styles.actionName}>{steer ? "插话" : "排队"}</span>
-              ) : (
                 <Icon name="up" size={16} />
-              )}
-            </button>
+              </button>
+            )}
           </div>
         </div>
       </div>

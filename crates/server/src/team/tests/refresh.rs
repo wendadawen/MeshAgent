@@ -167,16 +167,41 @@ async fn wait_question(
     }
 }
 
-async fn wait_escalated(
+async fn wait_escalated_and_detached(
     rx: &mut broadcast::Receiver<EventEnvelope>,
     cid: &str,
     qid: &str,
+    pid: &str,
 ) -> Result<(), String> {
-    wait_session_ev(rx, cid, |e| {
-        matches!(e, Event::RequestEscalated { request_id, is_question: true } if request_id == qid)
+    // 撤权与下线路径先卸载热驱动再上报提问，两个广播来自不同异步路径，严禁假定固定先后顺序。
+    let (mut escalated, mut detached) = (false, false);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(escalated && detached) {
+            let env = rx.recv().await.map_err(|_| "事件流关闭".to_owned())?;
+            if env.session_id.as_deref() == Some(cid)
+                && matches!(
+                    &env.event,
+                    Event::RequestEscalated {
+                        request_id,
+                        is_question: true
+                    } if request_id == qid
+                )
+            {
+                escalated = true;
+            }
+            if env.session_id.as_deref() == Some(pid)
+                && matches!(
+                    &env.event,
+                    Event::SessionUpdated { session } if !session.process_alive
+                )
+            {
+                detached = true;
+            }
+        }
+        Ok::<(), String>(())
     })
-    .await?;
-    Ok(())
+    .await
+    .map_err(|_| "等待总控事件超时".to_owned())?
 }
 
 fn read_token(coord: &TeamCoordinator, session: &Session) -> Result<String, String> {
@@ -337,8 +362,7 @@ async fn real_delegation_toggle_reloads_mcp_revokes_token_and_escalates_question
 
     write_delegated(&store, &[]).await?;
     publish(&sessions, HubScope::Settings).await?;
-    wait_escalated(&mut rx, &q_child, &q_id).await?;
-    wait_detached(&mut rx, &parent.id).await?;
+    wait_escalated_and_detached(&mut rx, &q_child, &q_id, &parent.id).await?;
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
     assert!(coord.resolve_parent_by_token(&team_token).is_none());
     assert!(
@@ -476,8 +500,7 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     driver.available.store(false, Ordering::SeqCst);
     let _ = providers.refresh_all().await;
     publish(&sessions, HubScope::Providers).await?;
-    wait_escalated(&mut rx, &p_child, &p_id).await?;
-    wait_detached(&mut rx, &parent.id).await?;
+    wait_escalated_and_detached(&mut rx, &p_child, &p_id, &parent.id).await?;
     assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
     let opens_down = driver.opens.load(Ordering::SeqCst);
     coord.sync_delegation_flag(true);
@@ -499,6 +522,42 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
     assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
 
+    coord.shutdown();
+    let _ = std::fs::remove_dir_all(base);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_does_not_block_on_slow_provider_probe_when_delegated_models_configured()
+-> Result<(), String> {
+    let base = std::env::temp_dir().join(format!("mesh-team-startup-{}", Uuid::new_v4()));
+    let data_dir = base.join("data");
+    tokio::fs::create_dir_all(&data_dir).await.map_err(err)?;
+    let store = Arc::new(SqliteStore::open_in_memory().await.map_err(err)?);
+    write_delegated(&store, &["mock-fast"]).await?;
+
+    let driver = Arc::new(ProbeMockDriver::new());
+    driver.armed.store(true, Ordering::SeqCst);
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::clone(&driver) as Arc<dyn SessionDriver>);
+    let sessions = Arc::new(SessionManager::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::new(registry),
+        data_dir.clone(),
+    ));
+
+    // 启动阶段绝不可同步阻塞等待外部 CLI 探测；慢驱动挂起期间 start 必须立即返回。
+    let coord = tokio::time::timeout(
+        Duration::from_millis(500),
+        TeamCoordinator::start_with_escalation_timeout(sessions, data_dir, Duration::from_secs(5)),
+    )
+    .await
+    .map_err(|_| "TeamCoordinator::start 被慢厂商探测阻塞".to_owned())?
+    .map_err(err)?;
+    tokio::time::timeout(Duration::from_secs(2), driver.entered.notified())
+        .await
+        .map_err(|_| "启动后未在后台异步校对厂商可用性".to_owned())?;
+    driver.release.notify_one();
     coord.shutdown();
     let _ = std::fs::remove_dir_all(base);
     Ok(())

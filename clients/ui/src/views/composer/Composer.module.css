@@ -283,13 +283,8 @@
   color: var(--color-on-accent);
 }
 
-.sendText {
-  padding-inline: var(--radius-lg);
-}
-
 .send:active:not(:disabled),
-.stop:active:not(:disabled),
-.queueSend:active:not(:disabled) {
+.stop:active:not(:disabled) {
   transform: scale(0.94);
 }
 
@@ -300,45 +295,8 @@
 }
 
 .stop {
-  padding-inline: var(--radius-lg);
   background: var(--color-text);
   color: var(--color-bg);
-}
-
-.actionName {
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.queueSend {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  min-inline-size: 0;
-  min-block-size: 32px;
-  padding-inline: 10px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-sm);
-  color: var(--color-text-2);
-  white-space: nowrap;
-  transition:
-    background 0.15s,
-    transform 0.1s;
-}
-
-.queueSend:disabled {
-  color: var(--color-text-4);
-  opacity: 0.6;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .queueSend:hover:not(:disabled) {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
 }
 
 .mpop {
@@ -520,29 +478,9 @@
     min-block-size: 34px;
   }
 
-  .send {
-    min-inline-size: 34px;
-  }
-
-  .sendText {
-    min-inline-size: 0;
-    padding-inline: 10px;
-  }
-
+  .send,
   .stop {
-    min-inline-size: 0;
-    gap: 4px;
-    padding-inline: 9px;
-  }
-
-  .queueSend {
-    min-inline-size: 0;
-    padding-inline: 8px;
-    font-size: var(--fs-xs);
-  }
-
-  .actionName {
-    font-size: var(--fs-xs);
+    min-inline-size: 34px;
   }
 
   .grip,

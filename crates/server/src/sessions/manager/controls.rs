@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use mesh_protocol::Session;
+use mesh_protocol::{Event, Session};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
-use crate::sessions::live::{LiveSession, is_busy, provider_err};
+use crate::sessions::live::{LiveSession, is_busy, provider_err, queue_snapshot};
 use crate::sessions::manager::SessionManager;
+use crate::sessions::turn::begin_chat_turn;
 
 /// `interrupt_session_all` 第一阶段（父锁内确认并确立暂停）的阶段结果。
 pub(super) struct PreparedInterruptAll {
@@ -16,6 +17,57 @@ pub(super) struct PreparedInterruptAll {
 }
 
 impl SessionManager {
+    /// 立即发送指定排队消息：空闲态直接拉起发送；忙态先打断当前轮次，收尾后立刻启动该消息（不放行其余搁置排队）。
+    pub async fn promote_queued_message(
+        &self,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<(bool, Option<String>), SessionError> {
+        let live = self.live_for(session_id).await?;
+        live.touch().await;
+        let _action = live.action.lock().await;
+        let (busy, is_top_level) = {
+            let state = live.inner.lock().await;
+            if state.session.archived {
+                return Err(SessionError::Archived);
+            }
+            if !state.queue.iter().any(|item| item.id == queue_id) {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            }
+            (
+                is_busy(state.session.status),
+                state.session.parent_id.is_none(),
+            )
+        };
+        if busy {
+            promote_busy_locked(&self.engine, &live, queue_id).await?;
+            return Ok((false, None));
+        }
+        // 空闲态先拉起驱动，成功后再出队发送，确保拉起失败时不丢排队消息。
+        live.ensure_driver(&self.engine).await?;
+        let (removed, sid, queue) = {
+            let mut state = live.inner.lock().await;
+            let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            };
+            let Some(item) = state.queue.remove(pos) else {
+                return Err(SessionError::NotFound(queue_id.to_owned()));
+            };
+            state.hold_queue = false;
+            (item, state.session.id.clone(), queue_snapshot(&state.queue))
+        };
+        engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
+        begin_chat_turn(
+            &self.engine,
+            &live,
+            &removed.text,
+            removed.images,
+            is_top_level,
+        )
+        .await?;
+        Ok((false, None))
+    }
+
     /// 仅打断当前会话的当前执行；顶层会话同步持久化暂停协作自动继续，直到用户主动继续。
     pub async fn interrupt_session(&self, session_id: &str) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
@@ -286,7 +338,19 @@ async fn interrupt_live_locked(
         true
     };
 
-    live.inner.lock().await.hold_queue = true;
+    let restored_queue = {
+        let mut state = live.inner.lock().await;
+        state.hold_queue = true;
+        if let Some(promoted) = state.promoted_next.take() {
+            state.queue.push_front(promoted);
+            Some(queue_snapshot(&state.queue))
+        } else {
+            None
+        }
+    };
+    if let Some(queue) = restored_queue {
+        let _ = engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await;
+    }
     if let Err(err) = driver.interrupt().await {
         let mut state = live.inner.lock().await;
         if state.turn_id == turn_id {
@@ -301,5 +365,45 @@ async fn interrupt_live_locked(
         }
         return Err(provider_err(err));
     }
+    Ok(())
+}
+
+/// 忙态提升指定排队消息：持有 `live.action` 时请求打断当前轮次并挂载 `promoted_next`，
+/// 待 `on_turn_finished` 收尾后立即以普通对话轮次启动，期间绝不丢失消息。
+async fn promote_busy_locked(
+    engine: &Engine,
+    live: &LiveSession,
+    queue_id: &str,
+) -> Result<(), SessionError> {
+    let (driver, turn_id, prev_hold_queue) = {
+        let mut state = live.inner.lock().await;
+        let Some(driver) = state.driver.clone() else {
+            return Err(SessionError::Provider("没有活跃的驱动会话".into()));
+        };
+        let prev_hold_queue = state.hold_queue;
+        state.hold_queue = true;
+        (driver, state.turn_id.clone(), prev_hold_queue)
+    };
+    if let Err(err) = driver.interrupt().await {
+        let mut state = live.inner.lock().await;
+        if state.turn_id == turn_id {
+            state.hold_queue = prev_hold_queue;
+        }
+        return Err(provider_err(err));
+    }
+    let (sid, queue) = {
+        let mut state = live.inner.lock().await;
+        let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
+            return Err(SessionError::NotFound(queue_id.to_owned()));
+        };
+        let Some(item) = state.queue.remove(pos) else {
+            return Err(SessionError::NotFound(queue_id.to_owned()));
+        };
+        if let Some(prev) = state.promoted_next.replace(item) {
+            state.queue.push_front(prev);
+        }
+        (state.session.id.clone(), queue_snapshot(&state.queue))
+    };
+    engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await?;
     Ok(())
 }

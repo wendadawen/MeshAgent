@@ -223,13 +223,15 @@ impl SessionManager {
         let (next, had_queue, interrupted) = {
             let mut state = live.inner.lock().await;
             let interrupted = state.finish_turn_state(false, true);
-            let had_queue = !state.queue.is_empty();
+            let had_queue = !state.queue.is_empty() || state.promoted_next.is_some();
             state.queue.clear();
             state.system_queue.clear();
+            state.promoted_next = None;
             state.pending.clear();
             state.pending_questions.clear();
             state.pending_handoff = None;
             state.in_flight_handoff = None;
+            state.turn_progressed = false;
             state.hold_queue = false;
             state.session.status = SessionStatus::Idle;
             state.session.process_alive = false;

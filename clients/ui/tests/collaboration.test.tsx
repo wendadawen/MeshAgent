@@ -284,7 +284,9 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     const sameChild: CollabChild = {
       ...firstChild,
       title: "B项",
-      turns: firstChild.turns.slice(0, 1).map((t) => ({ ...t, parent_id: "s-cursor" })),
+      turns: firstChild.turns
+        .slice(0, 1)
+        .map((t) => ({ ...t, parent_id: "s-cursor", handled_at: null })),
     };
     useMesh.setState((s) => ({ collabs: { ...s.collabs, "s-cursor": [sameChild] } }));
 
@@ -490,5 +492,30 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     });
     expect(useMesh.getState().drafts[COLLAB_PARENT_ID]?.text).toBe("正在编辑的草稿");
     expect(useMesh.getState().timelines[COLLAB_PARENT_ID]).toBe(timelineBefore);
+  });
+
+  it("活跃会话中全部子项完成且轮次均已处理时自动隐藏协作卡片，未处理则保持展示", async () => {
+    await bootCollab();
+    render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    expect(screen.getByRole("region", { name: "协作会话" })).toBeTruthy();
+
+    // 全部子项变为终态且所有轮次均有 handled_at 后，折叠态卡片自动隐藏。
+    act(() => {
+      useMesh.setState((s) => ({
+        collabs: {
+          ...s.collabs,
+          [COLLAB_PARENT_ID]: (s.collabs[COLLAB_PARENT_ID] ?? []).map((child) => ({
+            ...child,
+            status: "idle",
+            turns: child.turns.map((turn) => ({
+              ...turn,
+              status: "done",
+              handled_at: turn.handled_at ?? 9999,
+            })),
+          })),
+        },
+      }));
+    });
+    expect(screen.queryByRole("region", { name: "协作会话" })).toBeNull();
   });
 });

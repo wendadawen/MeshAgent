@@ -11,6 +11,7 @@ pub mod manager;
 mod orchestration;
 mod processes;
 mod pump;
+mod pump_decisions;
 mod records;
 mod telemetry;
 mod turn;

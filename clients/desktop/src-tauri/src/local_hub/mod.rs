@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-const READY_WAIT: Duration = Duration::from_secs(5);
+const READY_WAIT: Duration = Duration::from_secs(15);
 const POLL_STEP: Duration = Duration::from_millis(50);
 
 /// 同机 Hub 状态（`pairing_code` 仅在 Hub 还没有任何 Link 时存在）。
@@ -134,7 +134,7 @@ impl LocalHub {
             let _ = child.kill();
             let _ = child.wait();
         }
-        Err("同机 Hub 未在 5 秒内就绪".into())
+        Err(format!("同机 Hub 未在 {} 秒内就绪", READY_WAIT.as_secs()))
     }
 
     /// 停止由本桌面端拉起的托管 `mesh-server` 子进程（用于升级重启前避免遗留旧版本进程）。

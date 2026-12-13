@@ -382,57 +382,6 @@ impl SessionManager {
         Ok((false, None))
     }
 
-    /// 仅在空闲时立即发送指定排队消息。若点击后已进入下一轮，保留原队列，不打断新任务。
-    pub async fn promote_queued_message(
-        &self,
-        session_id: &str,
-        queue_id: &str,
-    ) -> Result<(bool, Option<String>), SessionError> {
-        let live = self.live_for(session_id).await?;
-        live.touch().await;
-        let _action = live.action.lock().await;
-        let is_top_level = {
-            let state = live.inner.lock().await;
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
-            if !state.queue.iter().any(|item| item.id == queue_id) {
-                return Err(SessionError::NotFound(queue_id.to_owned()));
-            }
-            if is_busy(state.session.status) {
-                return Err(SessionError::Busy);
-            }
-            state.session.parent_id.is_none()
-        };
-        // 空闲态先拉起驱动，成功后再出队发送，确保拉起失败时不丢排队消息。
-        live.ensure_driver(&self.engine).await?;
-        let (removed, sid, queue) = {
-            let mut state = live.inner.lock().await;
-            let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
-                return Err(SessionError::NotFound(queue_id.to_owned()));
-            };
-            let Some(item) = state.queue.remove(pos) else {
-                return Err(SessionError::NotFound(queue_id.to_owned()));
-            };
-            state.hold_queue = false;
-            (
-                item,
-                state.session.id.clone(),
-                live::queue_snapshot(&state.queue),
-            )
-        };
-        engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-        begin_chat_turn(
-            &self.engine,
-            &live,
-            &removed.text,
-            removed.images,
-            is_top_level,
-        )
-        .await?;
-        Ok((false, None))
-    }
-
     pub async fn cancel_queued_message(
         &self,
         session_id: &str,
@@ -523,6 +472,7 @@ pub(super) async fn sweep_idle(
             && !is_busy(state.session.status)
             && state.queue.is_empty()
             && state.system_queue.is_empty()
+            && state.promoted_next.is_none()
             && state.pending.is_empty()
             && state.pending_questions.is_empty()
             && state.pending_handoff.is_none()
@@ -542,6 +492,7 @@ pub(super) async fn sweep_idle(
                             && !is_busy(st.session.status)
                             && st.queue.is_empty()
                             && st.system_queue.is_empty()
+                            && st.promoted_next.is_none()
                             && st.pending.is_empty()
                             && st.pending_questions.is_empty()
                             && st.pending_handoff.is_none()

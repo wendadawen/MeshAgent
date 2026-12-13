@@ -503,12 +503,6 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
         queued.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(),
         ["later", "now"]
     );
-    assert!(
-        manager
-            .promote_queued_message(&session.id, &queued[1].id)
-            .await
-            .is_err()
-    );
     assert_eq!(interrupts.load(Ordering::SeqCst), 0);
     manager
         .respond_approval(&session.id, "ap-1", ApprovalDecision::Allow)

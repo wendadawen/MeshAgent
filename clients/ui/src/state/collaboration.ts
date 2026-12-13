@@ -272,6 +272,17 @@ export function summarizeCollab(children: readonly CollabChild[]) {
   };
 }
 
+export function isCollabAllSettledAndHandled(children: readonly CollabChild[]): boolean {
+  if (children.length === 0) return false;
+  return children.every(
+    (c) =>
+      !c.archived &&
+      !isStatusBusy(c.status) &&
+      c.turns.length > 0 &&
+      c.turns.every((t) => t.status !== "running" && t.handled_at !== null),
+  );
+}
+
 export function canInterruptAll(session: Session, children: readonly CollabChild[]): boolean {
   if (session.archived || session.parent_id) return false;
   const s = summarizeCollab(children);

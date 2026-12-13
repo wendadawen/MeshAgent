@@ -94,61 +94,94 @@ it("从会话信息手动压缩上下文，运行中或归档后禁用", async (
   expect(button.hasAttribute("disabled")).toBe(true);
 });
 
-it("忙时输入不挤掉停止按钮；停止针对原会话，保留文字，不夹带发送或打断下一条", async () => {
+it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输入后切为主提交钮；停止针对原会话", async () => {
   const running = { ...session, status: "running" as const };
   useMesh.setState({ sessions: [running], activeId: running.id });
   render(<Composer session={running} />);
   const input = screen.getByRole("textbox");
-  fireEvent.change(input, { target: { value: "还在写，先别发" } });
+
+  // 忙且输入为空：仅展示单个停止按钮，不出现多余的排队/插话按钮。
   const stop = screen.getByRole("button", { name: "停止当前执行" });
-  expect(screen.getByRole("button", { name: "加入排队" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "加入排队" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
+
+  // 停止始终针对原会话，且保留其他状态。
   useMesh.setState({ activeId: "s2" });
   fireEvent.click(stop);
   expect(connection.invoke).toHaveBeenCalledExactlyOnceWith({
     type: "interrupt_session",
     session_id: session.id,
   });
-  expect(useMesh.getState().drafts[session.id]?.text).toBe("还在写，先别发");
+
+  // 输入内容后切换为单个主动作按钮（无双按钮并排）。
+  fireEvent.change(input, { target: { value: "还在写，先别发" } });
+  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
+  expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "加入排队" })).toBeNull();
 });
 
-it("忙时空白回车不会提升队列里的消息或中断执行", () => {
-  const running = { ...session, status: "running" as const };
+it("忙时已有排队消息且输入为空：再按一次 Enter 或点击立即发送会触发 promote_queued_message", async () => {
+  const running = { ...session, provider: "agy" as const, status: "running" as const };
   useMesh.setState({
     sessions: [running],
-    queues: { s1: [{ id: "q", text: "稍后执行", images: [], queued_at: 0 }] },
+    queues: { s1: [{ id: "q1", text: "稍后执行", images: [], queued_at: 0 }] },
   });
   render(<Composer session={running} />);
+  expect(screen.getByTitle("立即发送")).toBeTruthy();
+
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
-  expect(connection.invoke).not.toHaveBeenCalled();
-  expect(screen.queryByTitle("立即发送")).toBeNull();
+  await waitFor(() =>
+    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith({
+      type: "promote_queued_message",
+      session_id: "s1",
+      queue_id: "q1",
+    }),
+  );
+
+  // 点击排队条上的立即发送按钮同样可用。
+  vi.mocked(connection.invoke).mockClear();
+  fireEvent.click(screen.getByTitle("立即发送"));
+  await waitFor(() =>
+    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith({
+      type: "promote_queued_message",
+      session_id: "s1",
+      queue_id: "q1",
+    }),
+  );
 });
 
-it.each([
-  ["插话", true],
-  ["加入排队", false],
-] as const)("支持原生插话时可独立选择%s，绝不先停止", async (action, steer) => {
-  const running = { ...session, status: "running" as const };
-  render(<Composer session={running} />);
+it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持原生插话的 Agent 单钮走加入排队", async () => {
+  const runningCodex = { ...session, provider: "codex" as const, status: "running" as const };
+  const view = render(<Composer session={runningCodex} />);
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "追加要求" } });
-  fireEvent.click(screen.getByRole("button", { name: action }));
+  fireEvent.click(screen.getByRole("button", { name: "插话" }));
   await waitFor(() =>
     expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ type: "send_message", session_id: session.id, steer }),
+      expect.objectContaining({ type: "send_message", session_id: session.id, steer: true }),
     ),
   );
-});
 
-it("没有原生插话或压缩能力的 Agent 只能排队，不能展示模拟能力", () => {
-  const running = { ...session, provider: "cursor" as const, status: "running" as const };
-  render(
+  vi.mocked(connection.invoke).mockClear();
+  const runningCursor = { ...session, provider: "cursor" as const, status: "running" as const };
+  view.rerender(
     <>
-      <Composer session={running} />
-      <SessionInfo session={running} />
+      <Composer session={runningCursor} />
+      <SessionInfo session={runningCursor} />
     </>,
   );
+  // 空输入显示单停止按钮；输入后显示单排队按钮，且不展示伪造的插话或压缩能力。
+  expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
   expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
-  expect(screen.getByRole("button", { name: "加入排队" })).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "下一条任务" } });
+  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
+  vi.mocked(connection.invoke).mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "加入排队" }));
+  await waitFor(() =>
+    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "send_message", session_id: session.id, steer: false }),
+    ),
+  );
 });
 
 it("Mac 中文输入法组词与上屏补发 keyCode 229 不误发，随后真实回车立即发送", async () => {
@@ -219,22 +252,21 @@ it("手机无硬件键盘时回车换行不误发，组词提交后点击发送�
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
   expect(input.getAttribute("enterKeyHint")).toBe("enter");
 
-  fireEvent.compositionStart(input);
-  input.value = "手机中文";
-  fireEvent.compositionEnd(input);
-  expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
-  expect(connection.invoke).not.toHaveBeenCalled();
-
   input.blur();
+  // 空输入时点击单停止按钮不强弹键盘；输入内容后点击单主按钮准确发出。
   fireEvent.click(screen.getByRole("button", { name: "停止当前执行" }));
   expect(connection.invoke).toHaveBeenCalledWith({
     type: "interrupt_session",
     session_id: running.id,
   });
   expect(document.activeElement).not.toBe(input);
-  expect(useMesh.getState().drafts[running.id]?.text).toBe("手机中文");
 
   vi.mocked(connection.invoke).mockClear();
+  fireEvent.compositionStart(input);
+  input.value = "手机中文";
+  fireEvent.compositionEnd(input);
+  expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
+  expect(connection.invoke).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "插话" }));
   await waitFor(() =>
     expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
@@ -243,14 +275,13 @@ it("手机无硬件键盘时回车换行不误发，组词提交后点击发送�
   );
 });
 
-it("Mac 停止保留草稿与输入框焦点，切换不串草稿，弹窗打开时不抢焦点", () => {
+it("Mac 停止不抢焦点且焦点回归输入框，切换不串草稿，弹窗打开时不抢焦点", () => {
   const running = { ...session, status: "running" as const };
   const other = makeSession({ id: "s2", title: "会话二", provider: "codex", model: "mock" });
   useMesh.setState({
     sessions: [running, other],
     activeId: running.id,
     drafts: {
-      [running.id]: { text: "还在写", images: [] },
       [other.id]: { text: "另一条", images: [] },
     },
   });
@@ -258,17 +289,16 @@ it("Mac 停止保留草稿与输入框焦点，切换不串草稿，弹窗打开
   const view = render(<Composer session={running} />);
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
   expect(document.activeElement).toBe(input);
-  expect(input.selectionStart).toBe(3);
 
-  // 点击停止时 mousedown 不抢走光标，键盘触发点击也能把焦点交回输入框
+  // 空输入时点击停止，mousedown 不抢走光标，键盘触发点击也能把焦点交回输入框。
   const stop = screen.getByRole("button", { name: "停止当前执行" });
   expect(fireEvent.mouseDown(stop)).toBe(false);
   stop.focus();
   fireEvent.click(stop);
   expect(document.activeElement).toBe(input);
-  expect(useMesh.getState().drafts[running.id]?.text).toBe("还在写");
 
-  // 切会话草稿保持独立
+  // 输入草稿并切会话，草稿保持独立。
+  fireEvent.change(input, { target: { value: "还在写" } });
   view.rerender(<Composer session={other} />);
   expect(input.value).toBe("另一条");
   expect(useMesh.getState().drafts[running.id]?.text).toBe("还在写");

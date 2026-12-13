@@ -13,6 +13,7 @@ import {
   collabTurnKey,
   EMPTY_COLLAB,
   EMPTY_TURN_EVENTS,
+  isCollabAllSettledAndHandled,
   loadCollabTurnEvents,
   refreshCollabIfDirty,
   summarizeCollab,
@@ -55,7 +56,13 @@ export function Collaboration({ session }: { session: Session }) {
   }, [connected, dirty, session.id, session.parent_id]);
 
   const stats = useMemo(() => summarizeCollab(children), [children]);
-  if (session.parent_id || children.length === 0) return null;
+  if (
+    session.parent_id ||
+    children.length === 0 ||
+    (!session.archived && !open && isCollabAllSettledAndHandled(children))
+  ) {
+    return null;
+  }
 
   return (
     <section className={styles.panel} aria-label="协作会话">

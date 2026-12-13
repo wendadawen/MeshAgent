@@ -94,12 +94,11 @@ impl TeamCoordinator {
         let rpc_addr = listener
             .local_addr()
             .map_err(|err| ServerError::Runtime(format!("读取总控环回端口失败: {err}")))?;
-        // 先订阅再读取初始授权，避免启动窗口内漏掉设置变更广播。
+        // 先订阅再读取本地已保存配置（零 CLI 探测），绝不因慢厂商探测阻塞 Hub 启动与端口就绪。
         let event_rx = sessions.subscribe();
         let initial_enabled = sessions
-            .delegated_models()
+            .has_configured_delegated_models()
             .await
-            .map(|m| !m.is_empty())
             .unwrap_or(false);
         let coord = Arc::new(Self {
             sessions,
@@ -126,6 +125,18 @@ impl TeamCoordinator {
         tokio::spawn(async move {
             events::run_event_loop(ev_coord, event_rx, ev_stop).await;
         });
+
+        // 已配置派工授权时，启动后异步校对各厂商真实可用性，避免阻塞监听就绪。
+        if initial_enabled {
+            let init_coord = Arc::clone(&coord);
+            let init_stop = Arc::clone(&coord.shutdown);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = init_stop.notified() => {}
+                    _ = init_coord.refresh_delegation() => {}
+                }
+            });
+        }
 
         Ok(coord)
     }

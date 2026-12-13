@@ -30,6 +30,8 @@ pub(super) struct LiveState {
     pub queue: VecDeque<QueuedMessage>,
     /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受手动打断 `hold_queue` 搁置。
     pub system_queue: VecDeque<String>,
+    /// 忙时提升待立刻发出的单条排队消息：当前轮次收尾后优先启动，不连带放行其余搁置排队。
+    pub promoted_next: Option<QueuedMessage>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
@@ -54,8 +56,10 @@ pub(super) struct LiveState {
     pub driver_started_at: Option<i64>,
     /// 中途切换 Agent 后尚未注入首轮的上下文交接文本。
     pub pending_handoff: Option<PendingHandoff>,
-    /// 本轮正在随首条消息发送的交接文本：仅在本轮 `TurnFinished { ok: true }` 后结清，失败/打断则回滚。
+    /// 本轮正在随首条消息发送的交接文本：仅在本轮 `TurnFinished { ok: true }` 或产生实际进展后手动打断时结清。
     pub in_flight_handoff: Option<PendingHandoff>,
+    /// 本轮是否已在原生线程产生实际输出或工具进展（用于区分已接收交接后的手动打断与未起步失败）。
+    pub turn_progressed: bool,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
     pub mcp_dirty: bool,
     /// 当前存活驱动启动时实际传入的自动压缩参数，用于窗口确认或切模型后重建驱动。
@@ -135,9 +139,12 @@ impl LiveState {
         } else {
             self.pending_questions.clear();
         }
+        let turn_progressed = std::mem::take(&mut self.turn_progressed);
         let mut reset_failed_handoff_driver = false;
         if let Some(handoff) = self.in_flight_handoff.take() {
-            if ok {
+            let keep_thread =
+                ok || (interrupted && self.session.external_id.is_some() && turn_progressed);
+            if keep_thread {
                 self.session.handoff_after_seq = None;
             } else {
                 let resumed = self.session.handoff_after_seq.is_some_and(|seq| seq > 0);
@@ -223,6 +230,7 @@ impl LiveSession {
                 driver: None,
                 queue: VecDeque::new(),
                 system_queue: VecDeque::new(),
+                promoted_next: None,
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
                 turn_id: None,
@@ -240,6 +248,7 @@ impl LiveSession {
                 driver_started_at: None,
                 pending_handoff: None,
                 in_flight_handoff: None,
+                turn_progressed: false,
                 mcp_dirty: false,
                 applied_auto_compact: None,
                 reset_context_on_finish: false,
@@ -491,99 +500,5 @@ pub(super) fn provider_err(err: ProviderError) -> SessionError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use mesh_protocol::PermissionMode;
-
-    fn sample_session() -> Session {
-        Session {
-            id: "s1".into(),
-            title: "测试".into(),
-            provider: ProviderKind::Mock,
-            model: "mock-fast".into(),
-            effort: None,
-            fast: false,
-            thinking: true,
-            context_tier: None,
-            agent_profiles: None,
-            handoff_after_seq: None,
-            permission: PermissionMode::Auto,
-            cwd: Some("/tmp".into()),
-            status: SessionStatus::Idle,
-            created_at: 1_000,
-            updated_at: 1_000,
-            archived: false,
-            unread: false,
-            pinned_at: None,
-            parent_id: None,
-            external_id: None,
-            context_used: None,
-            context_limit: 0,
-            process_alive: true,
-        }
-    }
-
-    #[test]
-    fn mark_active_and_idle_elapsed_cover_wall_clock_advance() {
-        let live = LiveSession::new(sample_session());
-        let mut state = live.inner.blocking_lock();
-        state.mark_active(10_000);
-        assert_eq!(state.last_active_at, 10_000);
-        // 模拟 macOS 休眠唤醒：单调时钟几乎未走，但墙钟已推进 20 分钟。
-        let after_sleep = 10_000 + 20 * 60 * 1_000;
-        assert!(state.idle_elapsed(after_sleep) >= Duration::from_secs(20 * 60));
-        // 若系统时间回调，不产生负值，仍按单调时钟保底。
-        assert!(state.idle_elapsed(5_000) < Duration::from_secs(5));
-    }
-
-    #[tokio::test]
-    async fn wake_while_busy_defers_auto_compact_rebuild_until_idle()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::sessions::SessionManager;
-        use crate::storage::{SqliteStore, Store};
-        use std::collections::BTreeMap;
-        let root = std::env::temp_dir().join(format!("mesh-live-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&root).await?;
-        let store = Arc::new(SqliteStore::open_in_memory().await?);
-        let mut s = sample_session();
-        s.cwd = None;
-        store.save_session(&s).await?;
-        let mut reg = mesh_providers::ProviderRegistry::new();
-        reg.register(Arc::new(mesh_providers::MockDriver::new()));
-        let manager = SessionManager::new(store, Arc::new(reg), root.clone());
-        manager.wake_session(&s.id).await?;
-        let live = manager.live_for(&s.id).await?;
-        let first = {
-            let mut st = live.inner.lock().await;
-            assert_eq!(st.driver_gen, 1);
-            assert_eq!(st.applied_auto_compact, None);
-            st.session.status = SessionStatus::Running;
-            st.driver.clone().ok_or("缺少已启动驱动")?
-        };
-        // 忙中压缩参数变化（如首轮上报窗口改变换算结果）：重复 wake 不得重建并中断当前驱动。
-        let cfg = BTreeMap::from([(ProviderKind::Mock, "85%".into())]);
-        manager.set_auto_compact(cfg).await;
-        manager.wake_session(&s.id).await?;
-        {
-            let mut st = live.inner.lock().await;
-            assert_eq!(st.driver_gen, 1);
-            assert_eq!(st.applied_auto_compact, None);
-            let cur = st.driver.as_ref().ok_or("驱动被意外卸载")?;
-            assert!(Arc::ptr_eq(&first, cur));
-            st.session.status = SessionStatus::Idle;
-        }
-        // 回到空闲后再次唤醒，延迟生效并重建为新压缩参数。
-        manager.wake_session(&s.id).await?;
-        let st = live.inner.lock().await;
-        assert_eq!(st.driver_gen, 3);
-        assert!(!Arc::ptr_eq(
-            &first,
-            st.driver.as_ref().ok_or("驱动未重建")?
-        ));
-        assert_eq!(st.applied_auto_compact.as_deref(), Some("85%"));
-        drop(st);
-        manager.shutdown_all().await;
-        let _ = tokio::fs::remove_dir_all(&root).await;
-        Ok(())
-    }
-}
+#[path = "live_tests.rs"]
+mod tests;

@@ -177,3 +177,26 @@ async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> Tes
     let _ = tokio::fs::remove_dir_all(&h.dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn promote_queued_while_busy_interrupts_and_runs_immediately() -> TestResult {
+    let h = harness().await?;
+    let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
+
+    start_blocked(m, &mut rx, &sid, false).await?;
+    let first_id = queue_user(m, &sid, "urgent-now", false).await?;
+    let _second_id = queue_user(m, &sid, "follow-up", false).await?;
+    assert_state(m, &sid, None, &["urgent-now", "follow-up"]).await?;
+
+    // 忙态立即发送队首消息：先打断当前阻塞轮次，收尾后立刻执行该消息，再顺序续跑后续排队。
+    m.promote_queued_message(&sid, &first_id).await?;
+    assert_eq!(
+        collect_turns(&mut rx, true, 2).await?,
+        [TurnKind::Chat, TurnKind::Chat]
+    );
+    assert_eq!(h.interrupts.load(Ordering::SeqCst), 1);
+    assert_eq!(*h.log.lock().await, ["block", "urgent-now", "follow-up"]);
+    assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
+    let _ = tokio::fs::remove_dir_all(&h.dir).await;
+    Ok(())
+}

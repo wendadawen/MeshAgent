@@ -5,6 +5,7 @@ mod read;
 mod wake;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use mesh_protocol::{
     CollabTurn, CollabTurnStatus, ErrorPayload, Event, EventEnvelope, ModelInfo, PermissionMode,
@@ -277,7 +278,13 @@ async fn finalize_collab_turn(
 }
 
 impl SessionManager {
+    /// 仅读取存储中是否配置了全局派工授权（零外部 CLI 探测，供 Hub 启动阶段即时初始化使用）。
+    pub async fn has_configured_delegated_models(&self) -> Result<bool, SessionError> {
+        Ok(!load_raw_delegated_models(&self.engine).await?.is_empty())
+    }
+
     /// 查询独立全局派工授权与当前可用厂商模型的交集（默认空 = 全拒绝，绝不继承 `enabled_models` 或旧 `roster`）。
+    /// 多厂商并发探测，避免串行等待叠加延迟。
     pub async fn delegated_models(
         &self,
     ) -> Result<BTreeMap<ProviderKind, Vec<ModelInfo>>, SessionError> {
@@ -285,9 +292,14 @@ impl SessionManager {
         if configured.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let mut allowed = BTreeMap::new();
+        let mut set = tokio::task::JoinSet::new();
         for (provider, ids) in configured {
-            let Some(info) = self.engine.providers.probe_one(provider).await else {
+            let providers = Arc::clone(&self.engine.providers);
+            set.spawn(async move { (provider, ids, providers.probe_one(provider).await) });
+        }
+        let mut allowed = BTreeMap::new();
+        while let Some(joined) = set.join_next().await {
+            let Ok((provider, ids, Some(info))) = joined else {
                 continue;
             };
             if !info.available {

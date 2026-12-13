@@ -33,6 +33,18 @@ pub(super) struct PendingHandoff {
     history_truncated: bool,
 }
 
+#[cfg(test)]
+impl PendingHandoff {
+    pub(super) fn stub_for_test() -> Self {
+        Self {
+            inline: "上下文交接".into(),
+            archive_path: None,
+            dialogue_preserved: true,
+            history_truncated: false,
+        }
+    }
+}
+
 struct LoadedHandoffEvents {
     events: Vec<EventEnvelope>,
     truncated: bool,

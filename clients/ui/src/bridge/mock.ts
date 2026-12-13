@@ -19,6 +19,7 @@ interface Run {
   turnId: string;
   stopped: boolean;
   resolve: ((answer: string | null) => void) | null;
+  promoted?: QueuedMessage;
 }
 
 export function createMockBridge(options?: { scenario?: MockScenario }): ClientBridge {
@@ -196,9 +197,11 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
       },
     });
     patch(sid, { status: "idle", context_used: used, unread: !run.stopped && !s?.parent_id });
-    const next = queues.get(sid)?.shift();
+    const next = run.promoted ?? (run.stopped ? undefined : queues.get(sid)?.shift());
     if (next) {
-      push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
+      if (!run.promoted) {
+        push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
+      }
       startTurn(sid, next.text, next.images);
     }
   }
@@ -335,14 +338,19 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
       case "send_message":
         return send(command.session_id, command.text, command.images, command.steer);
       case "promote_queued_message": {
-        if (runs.has(command.session_id)) throw mockError("session_busy");
         const list = queues.get(command.session_id) ?? [];
         const idx = list.findIndex((q) => q.id === command.queue_id);
         if (idx < 0) throw mockError("not_found");
         const [item] = list.splice(idx, 1);
+        if (!item) throw mockError("not_found");
         queues.set(command.session_id, list);
         push(command.session_id, { type: "queue_updated", queue: [...list] });
-        if (!item) throw mockError("not_found");
+        const run = runs.get(command.session_id);
+        if (run) {
+          run.promoted = item;
+          stop(command.session_id);
+          return { type: "message_accepted", queued: false, queue_id: null };
+        }
         return send(command.session_id, item.text, item.images, false);
       }
       case "cancel_queued_message": {

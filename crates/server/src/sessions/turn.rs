@@ -283,6 +283,7 @@ async fn reserve_turn(
             .to_string();
         state.dispatched = collab.is_some();
         state.turn_id = Some(turn_id.clone());
+        state.turn_progressed = false;
         state.turn_model_label = Some(format_model_label(&state.session));
         state.turn_provider = Some(state.session.provider);
         state.turn_started_at = Some(Instant::now());
@@ -527,6 +528,35 @@ pub(super) async fn enqueue(
     };
     engine::publish(engine, Some(&session_id), Event::QueueUpdated { queue }).await?;
     Ok(id)
+}
+
+/// 立即启动被提升的单条排队消息；若驱动拉起或启动失败则无损放回队首并广播队列。
+pub(super) async fn launch_promoted_message(
+    engine: &Engine,
+    live: &Arc<LiveSession>,
+    msg: QueuedMessage,
+    is_top_level: bool,
+) -> Result<(), SessionError> {
+    if let Err(err) = live.ensure_driver(engine).await {
+        restore_promoted_front(engine, live, msg).await;
+        return Err(err);
+    }
+    if let Err(err) =
+        begin_chat_turn(engine, live, &msg.text, msg.images.clone(), is_top_level).await
+    {
+        restore_promoted_front(engine, live, msg).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn restore_promoted_front(engine: &Engine, live: &LiveSession, msg: QueuedMessage) {
+    let (sid, queue) = {
+        let mut state = live.inner.lock().await;
+        state.queue.push_front(msg);
+        (state.session.id.clone(), queue_snapshot(&state.queue))
+    };
+    let _ = engine::publish(engine, Some(&sid), Event::QueueUpdated { queue }).await;
 }
 
 /// 拼装可读的模型参数标签（如 `grok-4.7 · 256k · medium · fast`），记录于回合页脚。

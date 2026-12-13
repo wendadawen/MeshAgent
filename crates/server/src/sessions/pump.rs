@@ -3,10 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{
-    ApprovalRequest, ContextResetKind, ErrorCode, ErrorPayload, Event, QuestionItem,
-    QuestionOption, QuestionRequest, SessionStatus, TurnUsage,
-};
+use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event, TurnUsage};
 use mesh_providers::DriverEvent;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -15,8 +12,9 @@ use crate::sessions::SessionError;
 use crate::sessions::collab::{CollabFinish, publish_turn_finished};
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::live::{LiveSession, is_busy, queue_snapshot};
+use crate::sessions::pump_decisions::{on_approval, on_question};
 use crate::sessions::telemetry::{context_boundary, on_context};
-use crate::sessions::turn::{begin_system_turn, begin_turn};
+use crate::sessions::turn::{begin_system_turn, begin_turn, launch_promoted_message};
 
 /// 流式文字/思考增量合并窗口（~50 FPS），兼顾低延迟流式感与低 SQLite 写放大。
 const DELTA_FLUSH_WINDOW: Duration = Duration::from_millis(20);
@@ -247,7 +245,21 @@ async fn handle_event(
 }
 
 async fn relay(engine: &Engine, live: &LiveSession, event: Event) -> Result<(), SessionError> {
-    let session_id = live.inner.lock().await.session.id.clone();
+    let session_id = {
+        let mut state = live.inner.lock().await;
+        if state.turn_id.is_some()
+            && matches!(
+                event,
+                Event::TextDelta { .. }
+                    | Event::ThinkingDelta { .. }
+                    | Event::ToolStarted { .. }
+                    | Event::ToolFinished { .. }
+            )
+        {
+            state.turn_progressed = true;
+        }
+        state.session.id.clone()
+    };
     engine::publish(engine, Some(&session_id), event).await?;
     Ok(())
 }
@@ -323,103 +335,6 @@ async fn on_session_reset(
     engine::publish_session(engine, &session).await
 }
 
-async fn on_approval(
-    engine: &Engine,
-    live: &LiveSession,
-    approval_id: String,
-    tool_name: String,
-    summary: String,
-    detail: Option<String>,
-) -> Result<(), SessionError> {
-    // 仅由装配层注入的精确白名单校验器决定是否免审放行内置总控工具，禁止子串模糊匹配与跨层硬编码。
-    let auto_allow = {
-        let checker = engine.auto_approve_tool.read().await.clone();
-        if let Some(check) = checker {
-            let session = live.inner.lock().await.session.clone();
-            check(&session, &tool_name)
-        } else {
-            false
-        }
-    };
-    if auto_allow {
-        let driver = live.inner.lock().await.driver.clone();
-        if let Some(driver) = driver {
-            let _ = driver
-                .respond_approval(&approval_id, mesh_protocol::ApprovalDecision::Allow)
-                .await;
-        }
-        return Ok(());
-    }
-    let (session, request) = {
-        let mut state = live.inner.lock().await;
-        let request = ApprovalRequest {
-            id: approval_id,
-            session_id: state.session.id.clone(),
-            tool_name,
-            summary,
-            detail,
-            created_at: now_ms(),
-        };
-        state.pending.push(request.clone());
-        state.mark_wait_start();
-        state.session.status = SessionStatus::WaitingApproval;
-        state.session.updated_at = now_ms();
-        (state.session.clone(), request)
-    };
-    engine::persist(engine, &session).await?;
-    let session_id = session.id.clone();
-    engine::publish(
-        engine,
-        Some(&session_id),
-        Event::ApprovalRequested { request },
-    )
-    .await?;
-    engine::publish_session(engine, &session).await
-}
-
-async fn on_question(
-    engine: &Engine,
-    live: &LiveSession,
-    question_id: String,
-    prompt: String,
-    options: Vec<QuestionOption>,
-    items: Vec<QuestionItem>,
-    deferred: bool,
-) -> Result<(), SessionError> {
-    let has_team_router = engine.extra_mcps.read().await.is_some();
-    let (session, request) = {
-        let mut state = live.inner.lock().await;
-        let awaiting_parent =
-            has_team_router && state.dispatched && state.session.parent_id.is_some();
-        let request = QuestionRequest {
-            id: question_id,
-            session_id: state.session.id.clone(),
-            prompt,
-            options,
-            items,
-            deferred,
-            awaiting_parent,
-            created_at: now_ms(),
-        };
-        state.pending_questions.push(request.clone());
-        if !deferred {
-            state.mark_wait_start();
-            state.session.status = SessionStatus::WaitingApproval;
-        }
-        state.session.updated_at = now_ms();
-        (state.session.clone(), request)
-    };
-    engine::persist(engine, &session).await?;
-    let session_id = session.id.clone();
-    engine::publish(
-        engine,
-        Some(&session_id),
-        Event::QuestionRequested { request },
-    )
-    .await?;
-    engine::publish_session(engine, &session).await
-}
-
 async fn on_turn_finished(
     engine: &Engine,
     live: &Arc<LiveSession>,
@@ -436,7 +351,16 @@ async fn on_turn_finished(
             ErrorCode::AgentConnection | ErrorCode::AgentExited
         )
     });
-    let (external_id, collab_parent, finished, had_handoff, drain_user, drain_system, detach) = {
+    let (
+        external_id,
+        collab_parent,
+        finished,
+        had_handoff,
+        promoted,
+        drain_user,
+        drain_system,
+        detach,
+    ) = {
         let mut state = live.inner.lock().await;
         let external_id = state.session.external_id.clone();
         let had_handoff = state.in_flight_handoff.is_some();
@@ -455,14 +379,20 @@ async fn on_turn_finished(
             finished.session.unread = false;
         }
         let detach = state.session.archived;
+        let promoted = (!detach)
+            .then(|| state.promoted_next.take())
+            .flatten()
+            .map(|msg| (msg, state.session.parent_id.is_none()));
         let hold_user = finished.hold_queue || interrupted;
-        let drain_user = !detach && !hold_user && !state.queue.is_empty();
-        let drain_system = !detach && !drain_user && !state.system_queue.is_empty();
+        let drain_user = !detach && promoted.is_none() && !hold_user && !state.queue.is_empty();
+        let drain_system =
+            !detach && promoted.is_none() && !drain_user && !state.system_queue.is_empty();
         (
             external_id,
             collab_parent,
             finished,
             had_handoff,
+            promoted,
             drain_user,
             drain_system,
             detach,
@@ -507,6 +437,9 @@ async fn on_turn_finished(
         live.detach_if_idle_locked(engine, None).await;
         return Ok(());
     }
+    if let Some((msg, is_top_level)) = promoted {
+        return launch_promoted_message(engine, live, msg, is_top_level).await;
+    }
     if drain_user {
         // 用户排队优先于系统续跑：先确保驱动就绪，再出队避免拉起失败丢失排队消息。
         live.ensure_driver(engine).await?;
@@ -534,7 +467,7 @@ async fn on_turn_finished(
 
 async fn on_driver_closed(
     engine: &Engine,
-    live: &LiveSession,
+    live: &Arc<LiveSession>,
     generation: u64,
 ) -> Result<(), SessionError> {
     let outcome = {
@@ -559,16 +492,20 @@ async fn on_driver_closed(
                 .flatten();
             state.preserve_turn_input();
             let finished = state.finish_turn_state(false, false);
+            let promoted = (!state.session.archived)
+                .then(|| state.promoted_next.take())
+                .flatten()
+                .map(|msg| (msg, state.session.parent_id.is_none()));
             (
                 state.session.clone(),
-                finished.map(|turn| (turn, collab_parent)),
+                finished.map(|turn| (turn, collab_parent, promoted)),
             )
         }
     };
     let (session, active_turn) = outcome;
     engine::persist(engine, &session).await?;
     engine::publish_session(engine, &session).await?;
-    let Some((finished, collab_parent)) = active_turn else {
+    let Some((finished, collab_parent, promoted)) = active_turn else {
         return Ok(());
     };
     publish_turn_finished(
@@ -582,5 +519,8 @@ async fn on_driver_closed(
         CollabFinish::async_turn(collab_parent.as_deref()),
     )
     .await?;
+    if let Some((msg, is_top_level)) = promoted {
+        launch_promoted_message(engine, live, msg, is_top_level).await?;
+    }
     Ok(())
 }
