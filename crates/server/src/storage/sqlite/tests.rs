@@ -1,5 +1,5 @@
 use super::*;
-use mesh_protocol::{LinkLevel, PermissionMode, ProviderKind, SessionStatus};
+use mesh_protocol::{PermissionMode, ProviderKind, SessionStatus};
 
 pub(super) fn sample_session(
     id: &str,
@@ -172,7 +172,6 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         info: LinkInfo {
             id: "link-1".into(),
             name: "Pixel".into(),
-            level: LinkLevel::Write,
             paired_at: 10,
             last_seen_at: 10,
         },
@@ -359,5 +358,34 @@ async fn event_queries_paginate_strictly_without_legacy_event_filters() -> Resul
             Err(StoreError::Codec(_))
         ));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restricted_rows_never_count_as_paired_or_get_promoted() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    for level in ["write", "unknown"] {
+        sqlx::query("INSERT INTO links (id, name, level, token_hash, paired_at, last_seen_at) VALUES (?1, '旧设备', ?1, ?1, 1, 1)")
+            .bind(level).execute(&store.pool).await.map_err(query_err)?;
+        assert!(store.find_link_by_token_hash(level).await?.is_none());
+        assert!(store.get_link(level).await?.is_none());
+        assert!(!store.rename_link(level, "重命名").await?);
+        assert!(!store.delete_link(level).await?);
+        assert!(
+            store
+                .save_link(&StoredLink {
+                    info: LinkInfo {
+                        id: level.into(),
+                        name: "新设备".into(),
+                        paired_at: 2,
+                        last_seen_at: 2
+                    },
+                    token_hash: "replacement".into(),
+                })
+                .await
+                .is_err()
+        );
+    }
+    assert!(store.list_links().await?.is_empty());
     Ok(())
 }

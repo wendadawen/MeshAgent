@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, ExternalMcpServer, LinkInfo, LinkLevel};
+use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, ExternalMcpServer, LinkInfo};
 use sqlx::sqlite::SqliteJournalMode;
 
 use super::codec::{SCHEMA, SCHEMA_VERSION, init_schema_with};
@@ -193,7 +193,6 @@ async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Res
             info: LinkInfo {
                 id: "link-v4".into(),
                 name: "Mac".into(),
-                level: LinkLevel::Admin,
                 paired_at: 10,
                 last_seen_at: 20,
             },

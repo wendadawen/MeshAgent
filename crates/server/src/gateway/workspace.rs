@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply, RpcResult};
 
-use crate::gateway::{AppState, auth_policy};
+use crate::gateway::AppState;
 use crate::workspace::{external_files, proc_tree};
 
 #[path = "workspace_files.rs"]
@@ -79,27 +79,19 @@ pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str
 }
 
 /// 分发全部工作区指令。
-pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command) -> RpcResult {
+pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
     match command {
         Command::ListDirs { path } => {
             let listing = match state.fs.list_dirs(path.as_deref()).await {
                 Ok(listing) => listing,
                 Err(error) => return fail(error),
             };
-            let allowed = if is_admin {
-                Ok(())
-            } else {
-                auth_policy::authorize_write_project(state, Path::new(&listing.current))
-            };
-            let selection_error = match allowed {
-                Err(error) => Some(error.detail),
-                Ok(()) => state
-                    .sessions
-                    .validate_project_dir(&listing.current)
-                    .await
-                    .err()
-                    .map(|error| ErrorPayload::from(error).detail),
-            };
+            let selection_error = state
+                .sessions
+                .validate_project_dir(&listing.current)
+                .await
+                .err()
+                .map(|error| ErrorPayload::from(error).detail);
             ok(Reply::Dirs {
                 current: listing.current,
                 parent: listing.parent,
@@ -118,7 +110,7 @@ pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command)
             }
         }
         Command::WorkspaceReadFile { session_id, path } => {
-            read_workspace_file_scoped(state, is_admin, &session_id, &path).await
+            read_workspace_file_scoped(state, &session_id, &path).await
         }
         Command::WorkspaceReadFileChunk {
             session_id,
@@ -126,15 +118,7 @@ pub(crate) async fn dispatch(state: &AppState, is_admin: bool, command: Command)
             offset,
             revision,
         } => {
-            read_workspace_file_chunk(
-                state,
-                is_admin,
-                &session_id,
-                &path,
-                offset,
-                revision.as_deref(),
-            )
-            .await
+            read_workspace_file_chunk(state, &session_id, &path, offset, revision.as_deref()).await
         }
         Command::WorkspaceSearchFiles {
             session_id,

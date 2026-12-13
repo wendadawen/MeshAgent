@@ -1,6 +1,6 @@
 //! SQLite 行映射、表结构与枚举编解码。
 
-use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session};
+use mesh_protocol::{Event, EventEnvelope, LinkInfo, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{Connection, Executor, FromRow, Sqlite, SqliteConnection};
@@ -113,7 +113,6 @@ pub(super) struct EventRow {
 pub(super) struct LinkRow {
     id: String,
     name: String,
-    level: String,
     token_hash: String,
     paired_at: i64,
     last_seen_at: i64,
@@ -243,19 +242,17 @@ impl EventRow {
     }
 }
 
-impl LinkRow {
-    pub(super) fn into_stored(self) -> Result<StoredLink, StoreError> {
-        let level: LinkLevel = parse_enum(&self.level)?;
-        Ok(StoredLink {
+impl From<LinkRow> for StoredLink {
+    fn from(row: LinkRow) -> Self {
+        Self {
             info: LinkInfo {
-                id: self.id,
-                name: self.name,
-                level,
-                paired_at: self.paired_at,
-                last_seen_at: self.last_seen_at,
+                id: row.id,
+                name: row.name,
+                paired_at: row.paired_at,
+                last_seen_at: row.last_seen_at,
             },
-            token_hash: self.token_hash,
-        })
+            token_hash: row.token_hash,
+        }
     }
 }
 

@@ -4,14 +4,12 @@ mod collab;
 mod model_prefs;
 
 use mesh_protocol::{
-    Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, LinkLevel, PermissionMode,
-    Reply, RpcResult,
+    Command, ErrorCode, ErrorPayload, Event, HubScope, HubSettings, Reply, RpcResult,
 };
 use mesh_transport::sanitize_relay_url_for_pairing;
 
 use crate::gateway::AppState;
-use crate::gateway::auth::{self, Principal};
-use crate::gateway::auth_policy;
+use crate::gateway::auth::Principal;
 use crate::gateway::mcp::validate_and_normalize_mcp;
 use crate::gateway::settings;
 use crate::gateway::stream::DEFAULT_CATCHUP_LIMIT;
@@ -26,32 +24,17 @@ pub(crate) async fn dispatch(
     command: Command,
 ) -> RpcResult {
     let current_link = if let Some(principal) = principal {
-        // 每次指令均以存储层权威权限为准，确保降级/撤销在已有长连接上立刻生效。
+        // 不信任握手时的快照，已撤销连接上的后续指令必须失败。
         let info = match state.auth.link(&principal.link_id).await {
             Ok(info) => info,
             Err(err) => return fail(err),
         };
-        let fresh = Principal {
-            link_id: info.id.clone(),
-            level: info.level,
-        };
-        if let Err(payload) = auth::authorize(&fresh, &command) {
-            return RpcResult::Err(payload);
-        }
-        if fresh.level < LinkLevel::Admin
-            && let Err(payload) = auth_policy::authorize_write_target(state, &command).await
-        {
-            return RpcResult::Err(payload);
-        }
         Some(info)
     } else if !matches!(command, Command::RedeemPairingCode { .. }) {
         return fail(ErrorCode::Unauthorized);
     } else {
         None
     };
-    let is_admin = current_link
-        .as_ref()
-        .is_some_and(|info| info.level == LinkLevel::Admin);
     let link_id = current_link.as_ref().map_or("", |info| info.id.as_str());
     match command {
         Command::Ping => ok(Reply::Pong {
@@ -59,8 +42,8 @@ pub(crate) async fn dispatch(
         }),
         Command::ServerInfo => ok(Reply::ServerInfo(state.server_info().await)),
         Command::GetHubSettings => {
-            // 中继注册口令（?token=...）严格只写不回显，防止管理员设备失窃或被撤销后仍持有私有中继口令。
-            let settings = sanitize_settings_for_write(state.settings.get().await);
+            // 中继注册口令（?token=...）严格只写不回显，防止设备失窃或被撤销后仍持有私有中继口令。
+            let settings = public_settings(state.settings.get().await);
             ok(Reply::HubSettings(settings))
         }
         Command::UpdateHubSettings {
@@ -83,21 +66,16 @@ pub(crate) async fn dispatch(
         {
             Ok(settings) => {
                 notify_hub(state, HubScope::Settings).await;
-                ok(Reply::HubSettings(sanitize_settings_for_write(settings)))
+                ok(Reply::HubSettings(public_settings(settings)))
             }
             Err(error) => fail(error),
         },
-        Command::CreatePairingCode { level } => {
+        Command::CreatePairingCode => {
             let current = state.settings.get().await;
             let lan_addrs = state.lan_addrs();
             match state
                 .auth
-                .create_pairing_code(
-                    level,
-                    &current.name,
-                    &lan_addrs,
-                    current.relay_url.as_deref(),
-                )
+                .create_pairing_code(&current.name, &lan_addrs, current.relay_url.as_deref())
                 .await
             {
                 Ok((code, expires_at)) => ok(Reply::PairingCode { code, expires_at }),
@@ -151,16 +129,6 @@ pub(crate) async fn dispatch(
                 Err(error) => fail(error),
             }
         }
-        Command::UpdateLinkLevel {
-            link_id: target,
-            level,
-        } => match state.auth.update_link_level(&target, level).await {
-            Ok(info) => {
-                notify_hub(state, HubScope::Links).await;
-                ok(Reply::Link(info))
-            }
-            Err(error) => fail(error),
-        },
         Command::ListProviders { force_refresh } => {
             let providers = if force_refresh {
                 let (list, changed) = state.providers.refresh_all().await;
@@ -225,12 +193,6 @@ pub(crate) async fn dispatch(
             {
                 return ok(cached);
             }
-            // 非管理员的 Auto 已被 auth::authorize 拒绝，此处仅确保未显式指定时默认 Ask。
-            let permission = if is_admin {
-                permission
-            } else {
-                Some(PermissionMode::Ask)
-            };
             match state
                 .sessions
                 .create_session(CreateSessionParams {
@@ -537,7 +499,7 @@ pub(crate) async fn dispatch(
                 Err(err) => fail(ErrorPayload::new(ErrorCode::Workspace, err.to_string())),
             }
         }
-        other => workspace::dispatch(state, is_admin, other).await,
+        other => workspace::dispatch(state, other).await,
     }
 }
 
@@ -563,8 +525,8 @@ async fn notify_hub(state: &AppState, scope: HubScope) {
     }
 }
 
-/// 非管理员 Link 读取设置时剥离中继查询口令，防止窃取 Hub 机密凭据。
-fn sanitize_settings_for_write(mut settings: HubSettings) -> HubSettings {
+/// 所有 Link 读取设置时均剥离中继查询口令。
+fn public_settings(mut settings: HubSettings) -> HubSettings {
     settings.relay_url = settings
         .relay_url
         .as_deref()

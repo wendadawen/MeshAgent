@@ -4,17 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{
-    ClientFrame, ErrorCode, ErrorPayload, Event, EventEnvelope, LinkLevel, PROTOCOL_VERSION,
-    RpcResult, ServerFrame, ServerInfo,
+    ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, RpcResult, ServerFrame,
+    ServerInfo,
 };
 use mesh_transport::Channel;
 use serde::Deserialize;
 use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::gateway::AppState;
-use crate::gateway::auth::{LinkChange, Principal};
+use crate::gateway::auth::Principal;
 use crate::gateway::router;
-use crate::gateway::stream_sync::{catch_up_step, handle_link_change, reject, send_frame};
+use crate::gateway::stream_sync::{catch_up_step, reject, send_frame, wait_revoked};
 
 /// 每次断线重连默认最大一次性补齐事件条数。
 pub const DEFAULT_CATCHUP_LIMIT: u32 = 2000;
@@ -61,9 +61,9 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     }
 
     // 先订阅撤销广播再做鉴权，消除建连握手期间的 TOCTOU 逃逸窗口。
-    let mut revocations = Some(state.auth.subscribe_revocations());
+    let revocations = state.auth.subscribe_revocations();
     let mut unauth_permit = None;
-    let mut principal = if let Some(token) = hello.token.as_deref() {
+    let principal = if let Some(token) = hello.token.as_deref() {
         match state.auth.authenticate(&peer, token).await {
             Ok(principal) => {
                 channel.unlock_large_frames();
@@ -82,13 +82,12 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
             return;
         };
         unauth_permit = Some(permit);
-        revocations = None;
         None
     };
 
     let mut events = principal.as_ref().map(|_| state.sessions.subscribe());
     let mut ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
-    let (server_info, latest_seq, link) = if let Some(auth_principal) = principal.as_mut() {
+    let (server_info, latest_seq, link) = if let Some(auth_principal) = principal.as_ref() {
         let seq = match state.store.latest_seq().await {
             Ok(seq) => seq,
             Err(err) => {
@@ -97,10 +96,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
             }
         };
         let link = match state.auth.link(&auth_principal.link_id).await {
-            Ok(info) => {
-                auth_principal.level = info.level;
-                Some(info)
-            }
+            Ok(info) => Some(info),
             Err(err) => {
                 reject(channel.as_ref(), err.into()).await;
                 return;
@@ -133,7 +129,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         return;
     }
 
-    let (mut cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut shutdown_rx = state.shutdown_rx.clone();
     let (last_sent, catchup_until) = match (principal.is_some(), hello.since_seq) {
         (true, Some(since)) if since < latest_seq => (since, Some(latest_seq)),
@@ -146,10 +142,9 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
         principal,
         &mut events,
         &mut ephemeral,
-        &mut revocations,
+        revocations,
         &mut shutdown_rx,
-        &mut cancel_tx,
-        &mut cancel_rx,
+        &cancel_rx,
         last_sent,
         catchup_until,
     )
@@ -203,16 +198,18 @@ async fn run_loop(
     channel: &Arc<dyn Channel>,
     peer: &str,
     state: &Arc<AppState>,
-    mut principal: Option<Principal>,
+    principal: Option<Principal>,
     events: &mut Option<broadcast::Receiver<EventEnvelope>>,
     ephemeral: &mut Option<broadcast::Receiver<EventEnvelope>>,
-    revocations: &mut Option<broadcast::Receiver<LinkChange>>,
+    revocations: broadcast::Receiver<String>,
     shutdown_rx: &mut watch::Receiver<bool>,
-    cancel_tx: &mut watch::Sender<bool>,
-    cancel_rx: &mut watch::Receiver<bool>,
+    cancel_rx: &watch::Receiver<bool>,
     mut last_sent: u64,
     mut catchup_until: Option<u64>,
 ) {
+    // 补齐和实时阶段轮询同一个撤销监听器，避免切换阶段丢失滞后后的重新核验。
+    let revoked = wait_revoked(&state.auth, principal.as_ref(), revocations);
+    tokio::pin!(revoked);
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
     let unauth_deadline = principal
         .is_none()
@@ -230,11 +227,9 @@ async fn run_loop(
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => break,
-            revoked = next_broadcast(revocations) => {
-                if handle_link_change(channel.as_ref(), state, &mut principal, revoked, revocations, cancel_tx, cancel_rx).await {
-                    let _ = cancel_tx.send(true);
-                    break;
-                }
+            _ = &mut revoked => {
+                reject(channel.as_ref(), ErrorCode::Unauthorized.into()).await;
+                break;
             }
             _ = wait_unauth_deadline(unauth_deadline) => {
                 let _ = send_frame(
@@ -310,11 +305,8 @@ async fn run_loop(
                     channel.as_ref(),
                     state,
                     last_sent,
-                    &mut principal,
-                    revocations,
+                    revoked.as_mut(),
                     shutdown_rx,
-                    cancel_tx,
-                    cancel_rx,
                 )
                 .await;
                 if !alive {
@@ -352,17 +344,6 @@ async fn run_loop(
             live_frame = next_broadcast(ephemeral), if !catching_up => {
                 match live_frame {
                     Some(Ok(envelope)) => {
-                        let is_admin = principal.as_ref().is_some_and(|p| p.level == LinkLevel::Admin);
-                        let admin_only = matches!(
-                            envelope.event,
-                            Event::WebScreencastFrame { .. }
-                                | Event::WebDownloadRequested { .. }
-                                | Event::WebPreviewFailed { .. }
-                                | Event::WebTargetsChanged { .. }
-                        );
-                        if admin_only && !is_admin {
-                            continue;
-                        }
                         if !send_frame(channel.as_ref(), &ServerFrame::Event { envelope }).await {
                             break;
                         }
@@ -456,7 +437,7 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
 
     use async_trait::async_trait;
-    use mesh_protocol::{ClientFrame, ErrorCode, Event, LinkLevel, PROTOCOL_VERSION, ServerFrame};
+    use mesh_protocol::{ClientFrame, ErrorCode, Event, PROTOCOL_VERSION, ServerFrame};
     use mesh_transport::{Channel, TransportError};
 
     use super::{handle_connection, request_id};
@@ -512,7 +493,7 @@ mod tests {
         let addrs = vec!["127.0.0.1:1".to_owned()];
         let (c1, _) = state
             .auth
-            .create_pairing_code(LinkLevel::Admin, "TestHub", &addrs, None)
+            .create_pairing_code("TestHub", &addrs, None)
             .await
             .map_err(|e| e.to_string())?;
         let (admin, _) = state
@@ -522,7 +503,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let (c2, _) = state
             .auth
-            .create_pairing_code(LinkLevel::Admin, "TestHub", &addrs, None)
+            .create_pairing_code("TestHub", &addrs, None)
             .await
             .map_err(|e| e.to_string())?;
         let (victim, victim_token) = state

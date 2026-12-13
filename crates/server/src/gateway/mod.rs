@@ -1,7 +1,6 @@
 //! 客户端网络入口层：承接传输连接、鉴权配对、指令分发与实时事件推送。
 
 pub mod auth;
-mod auth_policy;
 mod errors;
 mod mcp;
 pub mod router;

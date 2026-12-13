@@ -1,4 +1,4 @@
-//! 一次性配对码（含首次配对码）、Link 凭证签发与分级鉴权。所有 Link 一律平等，没有本机特权身份。
+//! 一次性配对码（含首次配对码）、Link 凭证签发与配对校验。所有 Link 一律平等，没有本机特权身份。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{LinkInfo, LinkLevel, PairingPayload};
+use mesh_protocol::{LinkInfo, PairingPayload};
 use mesh_transport::{NoiseKeypair, sanitize_relay_url_for_pairing};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -33,14 +33,6 @@ const NOISE_KEY_REL_PATH: &str = "secrets/noise.key";
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub link_id: String,
-    pub level: LinkLevel,
-}
-
-/// Link 权限或存活状态变更广播（用于实时切断被撤销或被降级连接）。
-#[derive(Debug, Clone)]
-pub enum LinkChange {
-    Revoked(String),
-    LevelChanged { link_id: String, level: LinkLevel },
 }
 
 /// 配对与鉴权错误。
@@ -56,14 +48,10 @@ pub enum AuthError {
     RateLimited,
     #[error("{0}")]
     Invalid(String),
-    #[error("未找到指定 Link: {0}")]
-    NotFound(String),
     #[error("凭证无效或已被撤销")]
     Unauthorized,
     #[error("不能踢掉当前正在使用的 Link")]
     SelfRevoke,
-    #[error("最后一个管理员 Link 不能被踢下线")]
-    LastAdmin,
     #[error("{0}")]
     Storage(String),
 }
@@ -89,7 +77,7 @@ pub struct AuthService {
     auth_failures: Mutex<HashMap<String, VecDeque<Instant>>>,
     valid_token_hashes: RwLock<HashSet<String>>,
     write_lock: Mutex<()>,
-    revoked_tx: broadcast::Sender<LinkChange>,
+    revoked_tx: broadcast::Sender<String>,
 }
 
 impl AuthService {
@@ -132,7 +120,7 @@ impl AuthService {
         self.keypair.public_base64()
     }
 
-    /// Hub 还没有任何 Link 时生成不过期的管理员配对码写入首次配对码文件；已有 Link 则清掉残留文件。
+    /// Hub 还没有任何 Link 时生成不过期的首次配对码写入首次配对码文件；已有 Link 则清掉残留文件。
     pub async fn issue_first_code(
         &self,
         hub_name: &str,
@@ -147,7 +135,7 @@ impl AuthService {
             .issue(hub_name, lan_addrs, relay_url, i64::MAX)
             .await
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
-        write_private(&self.first_code_path, &code)?;
+        write_private_atomic(&self.first_code_path, code.as_bytes()).map_err(store_err)?;
         tracing::info!(
             path = %self.first_code_path.display(),
             "Hub 还没有任何 Link，已生成首次配对码"
@@ -155,19 +143,13 @@ impl AuthService {
         Ok(())
     }
 
-    /// 生成 10 分钟有效、最多 16 个待用的一次性平等配对码；显式请求旧版低权限码时拒绝。
+    /// 生成 10 分钟有效、最多 16 个待用的一次性配对码。
     pub async fn create_pairing_code(
         &self,
-        level: LinkLevel,
         hub_name: &str,
         lan_addrs: &[String],
         relay_url: Option<&str>,
     ) -> Result<(String, i64), AuthError> {
-        if level != LinkLevel::Admin {
-            return Err(AuthError::Invalid(
-                "新配对设备一律平等，不支持创建低权限配对码，请升级客户端后重试".into(),
-            ));
-        }
         let expires_at = now_secs() + PAIRING_TTL_SECS;
         let code = self
             .issue(hub_name, lan_addrs, relay_url, expires_at)
@@ -266,7 +248,6 @@ impl AuthService {
         let info = LinkInfo {
             id: Uuid::new_v4().to_string(),
             name: link_name,
-            level: LinkLevel::Admin,
             paired_at: seen,
             last_seen_at: seen,
         };
@@ -317,7 +298,6 @@ impl AuthService {
             self.store.touch_link(&link.info.id, now_ms()).await?;
             return Ok(Principal {
                 link_id: link.info.id,
-                level: link.info.level,
             });
         }
         if in_cache {
@@ -380,37 +360,7 @@ impl AuthService {
         self.link(link_id).await
     }
 
-    /// 单向批准旧版读写 Link 升级为平等管理级；禁止降级为读写权限。
-    pub async fn update_link_level(
-        &self,
-        link_id: &str,
-        level: LinkLevel,
-    ) -> Result<LinkInfo, AuthError> {
-        if level != LinkLevel::Admin {
-            return Err(AuthError::Invalid(
-                "个人设备一律平等，不支持降级为读写权限；如需取消授权请撤销该 Link".into(),
-            ));
-        }
-        let _guard = self.write_lock.lock().await;
-        let links = self.list_links().await?;
-        let Some(target) = links.iter().find(|link| link.id == link_id) else {
-            return Err(AuthError::NotFound(link_id.to_owned()));
-        };
-        if target.level == LinkLevel::Admin {
-            return Ok(target.clone());
-        }
-        self.store
-            .update_link_level(link_id, LinkLevel::Admin)
-            .await?;
-        let updated = self.link(link_id).await?;
-        let _ = self.revoked_tx.send(LinkChange::LevelChanged {
-            link_id: updated.id.clone(),
-            level: updated.level,
-        });
-        Ok(updated)
-    }
-
-    /// 撤销 Link 凭证；禁止撤销当前自身 Link 或最后一个管理员，避免误锁死 Hub。
+    /// 互撤时串行复核调用方。调用方仍有效且不能撤销自己，故至少保留一台设备。
     pub async fn revoke_link(
         &self,
         caller_link_id: &str,
@@ -420,37 +370,20 @@ impl AuthService {
             return Err(AuthError::SelfRevoke);
         }
         let _guard = self.write_lock.lock().await;
-        let links = self.list_links().await?;
-        if !links.iter().any(|link| link.id == caller_link_id) {
-            return Err(AuthError::Unauthorized);
-        }
-        let Some(target) = links.iter().find(|link| link.id == link_id) else {
-            return Ok(false);
-        };
-        let admins = links
-            .iter()
-            .filter(|link| link.level == LinkLevel::Admin)
-            .count();
-        if target.level == LinkLevel::Admin && admins <= 1 {
-            return Err(AuthError::LastAdmin);
-        }
+        self.link(caller_link_id).await?;
         let removed = self.store.delete_link(link_id).await?;
         if removed {
             self.valid_token_hashes.write().await.clear();
-            let _ = self
-                .revoked_tx
-                .send(LinkChange::Revoked(link_id.to_owned()));
+            let _ = self.revoked_tx.send(link_id.to_owned());
         }
         Ok(removed)
     }
 
-    /// 订阅 Link 撤销与权限变更通知，使在线连接即时同步生效。
-    pub fn subscribe_revocations(&self) -> broadcast::Receiver<LinkChange> {
+    /// 订阅被撤销的 Link ID。
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
         self.revoked_tx.subscribe()
     }
 }
-
-pub use crate::gateway::auth_policy::authorize;
 
 fn valid_name(name: &str) -> Result<String, AuthError> {
     let name = name.trim();
@@ -533,10 +466,6 @@ fn load_or_create_keypair(key_path: &Path) -> Result<NoiseKeypair, ServerError> 
 }
 
 /// 以仅本机用户可读写的权限原子落盘首次配对码文件。
-fn write_private(path: &Path, contents: &str) -> Result<(), ServerError> {
-    write_private_atomic(path, contents.as_bytes()).map_err(store_err)
-}
-
 fn remove_quietly(path: &Path) {
     if let Err(err) = std::fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound

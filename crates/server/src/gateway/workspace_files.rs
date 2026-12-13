@@ -34,7 +34,6 @@ fn sensitive() -> ErrorPayload {
 
 async fn resolve_file(
     state: &AppState,
-    is_admin: bool,
     session_id: &str,
     path: &str,
 ) -> Result<ScopedFile, ErrorPayload> {
@@ -97,7 +96,7 @@ async fn resolve_file(
             if !absolute
                 || requested.starts_with(&root)
                 || external_files::is_agent_artifact_path(&requested)
-                || (is_admin && session_mentions_file(state, session_id, &requested, raw).await)
+                || session_mentions_file(state, session_id, &requested, raw).await
             {
                 return Err(ErrorPayload::new(
                     ErrorCode::PathNotFound,
@@ -126,8 +125,8 @@ async fn resolve_file(
     if external_files::is_agent_artifact_path(&canon) {
         return Ok(ScopedFile::new(canon, None));
     }
-    // 仅平等管理级 Link 可凭本会话 Agent 提及定位项目外文件；旧版读写 Link 不得直读项目外文件。
-    if is_admin && session_mentions_file(state, session_id, &canon, raw).await {
+    // 项目外文件仍须由本会话的 Agent 提及。
+    if session_mentions_file(state, session_id, &canon, raw).await {
         return Ok(ScopedFile::new(canon, None));
     }
     Err(denied())
@@ -135,11 +134,10 @@ async fn resolve_file(
 
 pub(super) async fn read_workspace_file_scoped(
     state: &AppState,
-    is_admin: bool,
     session_id: &str,
     path: &str,
 ) -> RpcResult {
-    let scoped = match resolve_file(state, is_admin, session_id, path).await {
+    let scoped = match resolve_file(state, session_id, path).await {
         Ok(file) => file,
         Err(err) => return fail(err),
     };
@@ -154,13 +152,12 @@ pub(super) async fn read_workspace_file_scoped(
 
 pub(super) async fn read_workspace_file_chunk(
     state: &AppState,
-    is_admin: bool,
     session_id: &str,
     path: &str,
     offset: u64,
     revision: Option<&str>,
 ) -> RpcResult {
-    let scoped = match resolve_file(state, is_admin, session_id, path).await {
+    let scoped = match resolve_file(state, session_id, path).await {
         Ok(file) => file,
         Err(err) => return fail(err),
     };
