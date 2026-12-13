@@ -9,7 +9,7 @@ use mesh_protocol::{
     CollabTurn, Event, EventEnvelope, ExternalMcpServer, LinkInfo, LinkLevel, Session,
 };
 use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::storage::secrets::{ensure_private_dir, precreate_private_file, tighten_private_file};
 use crate::storage::traits::{Store, StoreError, StoredLink};
@@ -18,10 +18,9 @@ mod codec;
 mod collab;
 mod collab_lifecycle;
 mod links;
-mod telemetry_migration;
 
 use codec::{
-    EventRow, SCHEMA, SESSION_COLS, SessionRow, as_i64, as_u64, codec_err, like_pattern, query_err,
+    EventRow, SESSION_COLS, SessionRow, as_i64, as_u64, codec_err, like_pattern, query_err,
 };
 
 /// 基于 SQLite 的存储实现。
@@ -30,18 +29,21 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// 打开数据目录下的 `mesh.db`，强制收紧目录与数据库文件权限（`0o700`/`0o600`），开启 WAL 并幂等建表。
+    /// 打开数据目录下的 `mesh.db`，核验 v4 版本或对空库原子建表，成功后开启 WAL 并收紧文件权限（`0o700`/`0o600`）。
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
-        ensure_private_dir(data_dir)?;
         let db_path = data_dir.join("mesh.db");
-        precreate_private_file(&db_path)?;
+        let existed = db_path.exists();
+        if !existed {
+            ensure_private_dir(data_dir)?;
+            precreate_private_file(&db_path)?;
+        }
         let options = SqliteConnectOptions::new()
             .filename(&db_path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
+            .create_if_missing(false)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(5000));
         let store = Self::connect(options, false).await?;
+        ensure_private_dir(data_dir)?;
         tighten_private_file(&db_path)?;
         tighten_private_file(&data_dir.join("mesh.db-wal"))?;
         tighten_private_file(&data_dir.join("mesh.db-shm"))?;
@@ -64,17 +66,37 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        for stmt in SCHEMA {
-            sqlx::query(stmt)
-                .execute(&pool)
+        if let Err(err) = Self::prepare_pool(&pool, memory).await {
+            pool.close().await;
+            return Err(err);
+        }
+        Ok(Self { pool })
+    }
+
+    async fn prepare_pool(pool: &SqlitePool, memory: bool) -> Result<(), StoreError> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+        codec::init_or_verify_schema(&mut conn).await?;
+        if !memory {
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut *conn)
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                let applied: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|err| StoreError::Init(err.to_string()))?;
+                if !applied.eq_ignore_ascii_case("wal") {
+                    return Err(StoreError::Init(format!(
+                        "无法启用 SQLite WAL 日志模式（当前为 {applied}）"
+                    )));
+                }
+            }
         }
-        // 幂等补齐新增列并迁移旧版已归档协作记录，平滑兼容旧版 mesh.db。
-        codec::migrate_legacy_sessions(&pool).await?;
-        telemetry_migration::run(&pool).await?;
-        collab_lifecycle::migrate_legacy_archived(&pool).await?;
-        Ok(Self { pool })
+        Ok(())
     }
 }
 
@@ -226,7 +248,7 @@ impl Store for SqliteStore {
             .map_err(query_err)?;
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT id FROM sessions \
-             WHERE status IN ('running', 'waiting_approval', 'waiting_question', 'queued')",
+             WHERE status IN ('running', 'waiting_approval')",
         )
         .fetch_all(&mut *tx)
         .await
@@ -237,7 +259,7 @@ impl Store for SqliteStore {
                     external_id = CASE WHEN handoff_after_seq IS NULL THEN external_id ELSE NULL END, \
                     context_used = CASE WHEN handoff_after_seq IS NULL THEN context_used ELSE NULL END, \
                     handoff_after_seq = CASE WHEN handoff_after_seq IS NULL THEN NULL ELSE 0 END \
-                 WHERE status IN ('running', 'waiting_approval', 'waiting_question', 'queued')",
+                 WHERE status IN ('running', 'waiting_approval')",
             )
             .bind(now)
             .execute(&mut *tx)
@@ -315,10 +337,9 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let since = as_i64(since_seq, "since_seq")?;
-        // 在 LIMIT 前排除已退役的 child_archive_failed 旧行，原行仍保留在库中。
         let rows: Vec<EventRow> = sqlx::query_as(
             "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE seq > ? AND event_type <> 'child_archive_failed' ORDER BY seq ASC LIMIT ?",
+             WHERE seq > ? ORDER BY seq ASC LIMIT ?",
         )
         .bind(since)
         .bind(i64::from(limit))
@@ -338,7 +359,7 @@ impl Store for SqliteStore {
             Some(cursor) => sqlx::query_as(
                 "SELECT seq, ts, session_id, payload_json FROM ( \
                     SELECT seq, ts, session_id, payload_json FROM events \
-                    WHERE session_id = ? AND seq < ? AND event_type <> 'child_archive_failed' \
+                    WHERE session_id = ? AND seq < ? \
                     ORDER BY seq DESC LIMIT ? \
                  ) ORDER BY seq ASC",
             )
@@ -351,7 +372,7 @@ impl Store for SqliteStore {
             None => sqlx::query_as(
                 "SELECT seq, ts, session_id, payload_json FROM ( \
                     SELECT seq, ts, session_id, payload_json FROM events \
-                    WHERE session_id = ? AND event_type <> 'child_archive_failed' \
+                    WHERE session_id = ? \
                     ORDER BY seq DESC LIMIT ? \
                  ) ORDER BY seq ASC",
             )
@@ -427,13 +448,10 @@ impl Store for SqliteStore {
     }
 
     async fn latest_seq(&self) -> Result<u64, StoreError> {
-        let row: (i64,) = sqlx::query_as(
-            "SELECT COALESCE(MAX(seq), 0) FROM events \
-             WHERE event_type <> 'child_archive_failed'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(query_err)?;
+        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(query_err)?;
         as_u64(row.0, "seq")
     }
 
@@ -527,52 +545,6 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod collab_tests;
 #[cfg(test)]
-mod tests;
-
+mod schema_tests;
 #[cfg(test)]
-mod legacy_grants_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn legacy_workspace_file_grants_table_is_ignored_and_preserved() -> Result<(), StoreError>
-    {
-        let fresh = SqliteStore::open_in_memory().await?;
-        let created: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'workspace_file_grants'",
-        )
-        .fetch_one(&fresh.pool)
-        .await
-        .map_err(query_err)?;
-        assert_eq!(created, 0);
-
-        let dir = std::env::temp_dir().join(format!("meshagent-grants-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|err| StoreError::Init(err.to_string()))?;
-        let opts = SqliteConnectOptions::new()
-            .filename(dir.join("mesh.db"))
-            .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .map_err(|err| StoreError::Init(err.to_string()))?;
-        for sql in [
-            "CREATE TABLE workspace_file_grants (session_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (session_id, path))",
-            "INSERT INTO workspace_file_grants (session_id, path) VALUES ('s1', '/tmp/fixture.txt')",
-        ] {
-            sqlx::query(sql).execute(&pool).await.map_err(query_err)?;
-        }
-        pool.close().await;
-
-        let reopened = SqliteStore::open(&dir).await?;
-        let left: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workspace_file_grants WHERE session_id = 's1' AND path = '/tmp/fixture.txt'",
-        )
-        .fetch_one(&reopened.pool)
-        .await
-        .map_err(query_err)?;
-        assert_eq!(left, 1);
-        drop(reopened);
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-}
+mod tests;

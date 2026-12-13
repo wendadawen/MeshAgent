@@ -3,14 +3,25 @@
 use mesh_protocol::{Event, EventEnvelope, LinkInfo, LinkLevel, Session};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sqlx::{Executor, FromRow, Sqlite, SqlitePool};
+use sqlx::{Connection, Executor, FromRow, Sqlite, SqliteConnection};
 
 use crate::storage::traits::{StoreError, StoredLink};
 
+pub(super) const SCHEMA_VERSION: i64 = 4;
+
+const REQUIRED_TABLES: &[&str] = &[
+    "meta",
+    "sessions",
+    "collab_turns",
+    "events",
+    "links",
+    "external_mcps",
+];
+
 pub(super) const SCHEMA: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS meta (\
+    "CREATE TABLE meta (\
         key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS sessions (\
+    "CREATE TABLE sessions (\
         id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, \
         model TEXT NOT NULL, cwd TEXT NOT NULL, permission TEXT NOT NULL, \
         status TEXT NOT NULL, external_id TEXT, parent_id TEXT, \
@@ -20,28 +31,28 @@ pub(super) const SCHEMA: &[&str] = &[
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
         context_tier TEXT, agent_profiles_json TEXT, handoff_after_seq INTEGER, \
         auto_continue_paused INTEGER NOT NULL DEFAULT 0)",
-    "CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent_id)",
-    "CREATE TABLE IF NOT EXISTS collab_turns (\
+    "CREATE INDEX idx_sessions_parent_id ON sessions(parent_id)",
+    "CREATE TABLE collab_turns (\
         turn_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, \
         round INTEGER NOT NULL, status TEXT NOT NULL, start_seq INTEGER, end_seq INTEGER, \
         error TEXT, handled_at INTEGER, created_at INTEGER NOT NULL, finished_at INTEGER)",
-    "CREATE INDEX IF NOT EXISTS idx_collab_turns_parent \
+    "CREATE INDEX idx_collab_turns_parent \
         ON collab_turns(parent_id, created_at, round, turn_id)",
-    "CREATE INDEX IF NOT EXISTS idx_collab_turns_parent_child \
+    "CREATE INDEX idx_collab_turns_parent_child \
         ON collab_turns(parent_id, child_id, created_at, round, turn_id)",
-    "CREATE INDEX IF NOT EXISTS idx_collab_turns_running \
+    "CREATE INDEX idx_collab_turns_running \
         ON collab_turns(status) WHERE status = 'running'",
-    "CREATE TABLE IF NOT EXISTS events (\
+    "CREATE TABLE events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
         session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq)",
-    "CREATE INDEX IF NOT EXISTS idx_events_session_type_seq ON events(session_id, event_type, seq)",
-    "CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(event_type, ts)",
-    "CREATE TABLE IF NOT EXISTS links (\
+    "CREATE INDEX idx_events_session_seq ON events(session_id, seq)",
+    "CREATE INDEX idx_events_session_type_seq ON events(session_id, event_type, seq)",
+    "CREATE INDEX idx_events_type_ts ON events(event_type, ts)",
+    "CREATE TABLE links (\
         id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
         last_seen_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS external_mcps (\
+    "CREATE TABLE external_mcps (\
         name TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
 ];
 
@@ -248,56 +259,90 @@ impl LinkRow {
     }
 }
 
-pub(super) async fn migrate_legacy_sessions(pool: &SqlitePool) -> Result<(), StoreError> {
-    let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
-        sqlx::query_as("PRAGMA table_info(sessions)")
-            .fetch_all(pool)
-            .await
-            .map_err(|err| StoreError::Init(err.to_string()))?;
-    for (name, ddl) in [
-        ("pinned_at", "INTEGER"),
-        ("unread", "INTEGER NOT NULL DEFAULT 0"),
-        ("context_tier", "TEXT"),
-        ("agent_profiles_json", "TEXT"),
-        ("auto_continue_paused", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        if !cols.iter().any(|col| col.1 == name) {
-            sqlx::query(&format!("ALTER TABLE sessions ADD COLUMN {name} {ddl}"))
-                .execute(pool)
+enum SchemaState {
+    ReadyV4,
+    Empty,
+}
+
+async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, StoreError> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| StoreError::Init(err.to_string()))?;
+    if version == SCHEMA_VERSION {
+        let existing: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(|err| StoreError::Init(err.to_string()))?;
+        let missing: Vec<&str> = REQUIRED_TABLES
+            .iter()
+            .copied()
+            .filter(|name| !existing.iter().any(|row| row == name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(StoreError::Init(format!(
+                "数据库版本为 v{SCHEMA_VERSION} 但缺少必要表（{}），禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）",
+                missing.join(", ")
+            )));
         }
+        return Ok(SchemaState::ReadyV4);
     }
-    if !cols.iter().any(|col| col.1 == "handoff_after_seq") {
-        let mut tx = pool
-            .begin_with("BEGIN IMMEDIATE")
+    if version != 0 {
+        return Err(StoreError::Init(format!(
+            "不支持的数据库版本 user_version = {version}（仅支持 v{SCHEMA_VERSION}），禁止自动迁移或覆写；请更新程序或更换全新的数据目录（--data-dir / MESHAGENT_HOME）"
+        )));
+    }
+    let object_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| StoreError::Init(err.to_string()))?;
+    if object_count > 0 {
+        return Err(StoreError::Init(format!(
+            "检测到非空且无版本号的旧版数据库（user_version = 0），v{SCHEMA_VERSION} 不再自动迁移或覆写旧数据；请更换全新的数据目录（--data-dir / MESHAGENT_HOME）后重试"
+        )));
+    }
+    Ok(SchemaState::Empty)
+}
+
+/// 校验同代 v4 库或对空库执行单事务原子建表并标记 `PRAGMA user_version = 4`。
+pub(super) async fn init_or_verify_schema(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+    init_schema_with(conn, SCHEMA).await
+}
+
+pub(super) async fn init_schema_with(
+    conn: &mut SqliteConnection,
+    stmts: &[&str],
+) -> Result<(), StoreError> {
+    // 先只读检查，拒绝旧库或未知版本时不开启写事务、不改写原文件。
+    if matches!(inspect_schema(conn).await?, SchemaState::ReadyV4) {
+        return Ok(());
+    }
+
+    // 空库在单次 BEGIN IMMEDIATE 事务内二次核对、建表并写入 user_version = 4。
+    let mut tx = conn
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|err| StoreError::Init(err.to_string()))?;
+    if matches!(inspect_schema(&mut tx).await?, SchemaState::ReadyV4) {
+        tx.commit()
             .await
-            .map_err(query_err)?;
-        sqlx::query("ALTER TABLE sessions ADD COLUMN handoff_after_seq INTEGER")
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+        return Ok(());
+    }
+    for stmt in stmts {
+        sqlx::query(stmt)
             .execute(&mut *tx)
             .await
-            .map_err(query_err)?;
-        sqlx::query(
-            "UPDATE sessions AS s SET handoff_after_seq = 0 WHERE (
-                SELECT e.event_type FROM events e WHERE e.session_id = s.id
-                AND (e.event_type IN ('agent_switched', 'session_cleared')
-                    OR (e.event_type = 'turn_finished' AND json_extract(e.payload_json, '$.ok')))
-                ORDER BY e.seq DESC LIMIT 1
-             ) = 'agent_switched'",
-        )
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+    }
+    sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
         .execute(&mut *tx)
         .await
-        .map_err(query_err)?;
-        tx.commit().await.map_err(query_err)?;
-    }
-    if cols.iter().any(|col| col.1 == "side_of") {
-        let _ = sqlx::query("DROP INDEX IF EXISTS idx_sessions_active_side_of")
-            .execute(pool)
-            .await;
-        let _ = sqlx::query("UPDATE sessions SET archived = 1 WHERE side_of IS NOT NULL")
-            .execute(pool)
-            .await;
-    }
+        .map_err(|err| StoreError::Init(err.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|err| StoreError::Init(err.to_string()))?;
     Ok(())
 }
 

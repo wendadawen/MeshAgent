@@ -11,7 +11,7 @@ use thiserror::Error;
 /// 存储层统一错误。
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("数据库连接或迁移失败: {0}")]
+    #[error("数据库打开或初始化失败: {0}")]
     Init(String),
     #[error("数据读写失败: {0}")]
     Query(String),
@@ -60,7 +60,7 @@ pub trait Store: Send + Sync {
     ) -> Result<Vec<Session>, StoreError>;
     /// 启动时一次性重置上次异常退出遗留的忙碌状态会话与运行中协作轮次（保留未处理终态与暂停标记），并返回被重置的会话 ID 列表以便闭合未结回合。
     async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError>;
-    /// 按父会话查询直属子会话（复用 `idx_sessions_parent_id`，不扫描全库；`include_archived = true` 含旧版已归档记录）。
+    /// 按父会话查询直属子会话（复用 `idx_sessions_parent_id`，不扫描全库；`include_archived = true` 含已归档记录）。
     async fn list_child_sessions(
         &self,
         parent_id: &str,
@@ -92,9 +92,8 @@ pub trait Store: Send + Sync {
         turn_ids: &[String],
         now: i64,
     ) -> Result<u64, StoreError>;
-    /// 原子脱离未归档子会话并截断旧可读范围：闭合运行中轮次为 `Interrupted` 且 `end_seq = cutoff_seq`，
-    /// 将该子会话未处理轮次标为已处理（不覆盖既有 `handled_at`），无轮次旧版子会话补记一条 `end_seq = cutoff_seq` 的已处理快照，
-    /// 并清空 `sessions.parent_id` 返回脱离后的独立 `Session`。
+    /// 原子脱离子会话并将协作标记为已处理，保留已有回执和截止序号。
+    /// 进行中轮次转为中断，未起步的截止为 0。没有派工轮次时不生成快照。
     async fn detach_collab_child(
         &self,
         parent_id: &str,

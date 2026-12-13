@@ -440,11 +440,10 @@ async fn collab_turn_updated_never_enters_chat_handoff_history_or_rewake() -> Te
 }
 
 #[tokio::test]
-async fn legacy_snapshot_blocks_agent_read_allows_human_replay_and_keeps_unstarted_running()
--> TestResult {
-    let (mut ctx, c_hist) = LiveCtx::new("旧历史子").await?;
+async fn startless_turns_have_no_replay_and_detach_never_fabricates_history() -> TestResult {
+    let (mut ctx, c_hist) = LiveCtx::new("缺起点子").await?;
 
-    // 1. start_seq=None 的旧历史快照（含人工直聊与错误）：Agent 不可读正文或错误，真人按截止序号回看且不越界。
+    // 1. 仅有终点不能证明归属，直聊正文和错误不属于这一轮。
     ctx.send_direct(&c_hist, "LEGACY_DIRECT_SECRET").await?;
     let cutoff_hist = ctx.send_direct(&c_hist, "[FAIL]").await?;
     let legacy_tid = format!("legacy-history:{c_hist}");
@@ -461,21 +460,18 @@ async fn legacy_snapshot_blocks_agent_read_allows_human_replay_and_keeps_unstart
     for tid in [Some(legacy_tid.as_str()), None] {
         ctx.assert_read_invalid(&c_hist, tid).await;
     }
-    ctx.assert_replay(
-        &c_hist,
-        &legacy_tid,
-        cutoff_hist,
-        "LEGACY_DIRECT_SECRET",
-        "AFTER_CUTOFF_SECRET",
-    )
-    .await?;
+    assert!(
+        ctx.turn_events(&c_hist, &legacy_tid, None)
+            .await?
+            .is_empty()
+    );
     assert!(
         ctx.turn_events(&c_hist, &legacy_tid, Some(cutoff_hist))
             .await?
             .is_empty()
     );
 
-    // 2. 同一子会话后续发起真实派工（含 start_seq）：正常轮次不受影响，旧快照仍拒绝 Agent 读取。
+    // 2. 同一子会话后续发起真实派工（含 start_seq）：正常轮次不受影响，缺起点的轮次仍不可读。
     let t_real = ctx.dispatch(&c_hist, "REAL_DISPATCH_BODY", Done).await?;
     let latest_read = ctx.read_turn(&c_hist, None).await?;
     assert_eq!(
@@ -483,32 +479,45 @@ async fn legacy_snapshot_blocks_agent_read_allows_human_replay_and_keeps_unstart
         (t_real.as_str(), "out:REAL_DISPATCH_BODY")
     );
     ctx.assert_read_invalid(&c_hist, Some(&legacy_tid)).await;
+    assert!(
+        ctx.turn_events(&c_hist, &legacy_tid, None)
+            .await?
+            .is_empty()
+    );
     ctx.assert_replay(
         &c_hist,
-        &legacy_tid,
-        cutoff_hist,
-        "LEGACY_DIRECT_SECRET",
+        &t_real,
+        ctx.seq().await?,
         "REAL_DISPATCH_BODY",
+        "LEGACY_DIRECT_SECRET",
     )
     .await?;
 
-    // 3. 无真实轮次的旧子脱离快照：Agent 拒读，真人仅回看脱离前，不漏脱离后内容。
-    let c_det = ctx.add_child("旧脱离子").await?;
-    let cutoff_det = ctx.send_direct(&c_det, "LEGACY_BEFORE_DETACH").await?;
+    // 3. 仅直聊过的子会话脱离时不生成协作轮次，直聊仍归该会话。
+    let c_det = ctx.add_child("仅直聊子").await?;
+    ctx.send_direct(&c_det, "BEFORE_DETACH").await?;
     ctx.h.manager.detach_session(&c_det).await?;
-    ctx.send_direct(&c_det, "POST_DETACH_LEGACY_SECRET").await?;
-    ctx.assert_read_invalid(&c_det, None).await;
-    ctx.assert_replay(
-        &c_det,
-        &format!("legacy-detach:{c_det}"),
-        cutoff_det,
-        "LEGACY_BEFORE_DETACH",
-        "POST_DETACH_LEGACY_SECRET",
-    )
-    .await?;
+    ctx.send_direct(&c_det, "AFTER_DETACH").await?;
+    assert!(matches!(
+        ctx.read_turn(&c_det, None).await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(
+        ctx.children()
+            .await?
+            .iter()
+            .all(|child| child.child_id != c_det)
+    );
+    let own = ctx
+        .h
+        .manager
+        .get_session_detail(&c_det, None, Some(100))
+        .await?;
+    let transcript = render_full_transcript(&own.events);
+    assert!(transcript.contains("BEFORE_DETACH") && transcript.contains("AFTER_DETACH"));
 
-    // 4. 空起点空终点与 0 截止旧快照：Agent 拒读，真人回看为空，绝不泄漏后来追加内容。
-    let c_empty = ctx.add_child("空旧子").await?;
+    // 4. 空起点空终点与 0 截止轮次：Agent 拒读，真人回看为空，绝不泄漏后来追加内容。
+    let c_empty = ctx.add_child("空轮次子").await?;
     for (tid, round, end) in [
         ("legacy-empty-none", 1, None),
         ("legacy-empty-zero", 2, Some(0)),

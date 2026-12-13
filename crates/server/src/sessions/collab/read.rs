@@ -81,7 +81,7 @@ impl SessionManager {
         Ok(turns.into_iter().map(strip_collab_turn_payload).collect())
     }
 
-    /// 只读构建主会话协作视图（合并直属子会话与 `collab_turns`，含已脱离与旧版已归档记录，绝不消费 `handled_at`）。
+    /// 只读构建主会话协作视图（合并直属子会话与 `collab_turns`，含已脱离与已归档记录，绝不消费 `handled_at`）。
     pub async fn list_collab_children(
         &self,
         parent_id: &str,
@@ -167,7 +167,7 @@ impl SessionManager {
     }
 
     /// 只读获取某轮（或该子会话最新协作轮）的有界正文快照；严格限定 `[start_seq, end_seq]`，
-    /// 拒绝无真实派工起点的旧历史快照，不读直聊与脱离后新内容，绝不消费 `handled_at`。
+    /// 拒绝无真实派工起点的记录，不读直聊与脱离后新内容，绝不消费 `handled_at`。
     pub async fn read_collab_turn(
         &self,
         parent_id: &str,
@@ -189,7 +189,7 @@ impl SessionManager {
                 });
             }
             return Err(SessionError::InvalidInput(
-                "旧协作历史快照缺少派工起点，仅供用户查看，不可由 Agent 读取".into(),
+                "协作轮次缺少派工起点，无法读取正文".into(),
             ));
         }
         let char_limit = max_chars
@@ -212,7 +212,7 @@ impl SessionManager {
         })
     }
 
-    /// 只读分页读取某协作轮次的原始事件区间（供真人 Link 展开查看过程与旧历史截止前回看；
+    /// 只读分页读取某协作轮次的原始事件区间（供 Link 按轮回看；
     /// 严格截断至 `[start_seq, end_seq]`，绝不消费 `handled_at`）。
     pub async fn list_collab_turn_events(
         &self,
@@ -225,25 +225,18 @@ impl SessionManager {
         let (turn, detached) = self
             .resolve_owned_turn(parent_id, child_id, Some(turn_id))
             .await?;
-        if !can_read_turn_events(&turn, detached) {
+        let Some(start) = readable_start(&turn, detached) else {
             return Ok(Vec::new());
-        }
-        let effective_start = match (turn.start_seq, after_seq) {
-            (Some(start), Some(after)) => Some(start.max(after.saturating_add(1))),
-            (Some(start), None) => Some(start),
-            (None, Some(after)) => Some(after.saturating_add(1)),
-            (None, None) => None,
         };
-        if let (Some(start), Some(end)) = (effective_start, turn.end_seq)
-            && start > end
-        {
+        let effective_start = start.max(after_seq.unwrap_or(0).saturating_add(1));
+        if turn.end_seq.is_some_and(|end| effective_start > end) {
             return Ok(Vec::new());
         }
         let page_limit = limit.clamp(1, MAX_COLLAB_TURN_EVENTS_LIMIT);
         let raw = self
             .engine
             .store
-            .list_session_events_range(child_id, effective_start, turn.end_seq, page_limit)
+            .list_session_events_range(child_id, Some(effective_start), turn.end_seq, page_limit)
             .await
             .map_err(engine::map_store)?;
         if turn.end_seq.is_some() {
@@ -297,12 +290,9 @@ impl SessionManager {
         detached: bool,
         char_limit: usize,
     ) -> Result<(String, bool, Option<String>), SessionError> {
-        let Some(start_seq) = turn.start_seq.filter(|&seq| seq > 0) else {
+        let Some(start_seq) = readable_start(turn, detached) else {
             return Ok((String::new(), false, None));
         };
-        if !can_read_turn_events(turn, detached) {
-            return Ok((String::new(), false, None));
-        }
         let mut cursor = Some(start_seq);
         let mut buf = TailTextBuf::new(char_limit);
         let mut stream_error: Option<String> = None;
@@ -461,16 +451,12 @@ fn is_unstarted_running_turn(turn: &CollabTurn, detached: bool) -> bool {
         && turn.end_seq.is_none()
 }
 
-fn can_read_turn_events(turn: &CollabTurn, detached: bool) -> bool {
-    if turn.end_seq == Some(0) {
-        return false;
-    }
-    if detached {
-        return turn.end_seq.is_some();
-    }
-    if turn.status == CollabTurnStatus::Running {
-        turn.start_seq.is_some_and(|seq| seq > 0)
-    } else {
-        turn.end_seq.is_some()
+/// 已结束或已脱离的轮次还必须有明确截止；不能用第一条直聊替代缺失的起点。
+fn readable_start(turn: &CollabTurn, detached: bool) -> Option<u64> {
+    let start = turn.start_seq.filter(|&seq| seq > 0)?;
+    match turn.end_seq {
+        Some(end) if end >= start => Some(start),
+        None if !detached && turn.status == CollabTurnStatus::Running => Some(start),
+        _ => None,
     }
 }
