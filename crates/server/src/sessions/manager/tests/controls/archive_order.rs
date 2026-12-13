@@ -60,8 +60,15 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
     let other_parent = m
         .create_session(mock_params(cwd.clone(), None, None))
         .await?;
-    let child_keep = spawn_child(&m, &parent.id, "级联子", cwd.clone()).await?;
-    let child_detach = spawn_child(&m, &parent.id, "中途独立子", cwd).await?;
+    spawn_child(&m, &parent.id, "协作 A", cwd.clone()).await?;
+    spawn_child(&m, &parent.id, "协作 B", cwd).await?;
+    // 同毫秒创建时顺序由 ID 决定。锁住实际级联首项，才能保证第二项在脱离前尚未被处理。
+    let children = h.store.list_child_sessions(&parent.id, false).await?;
+    let [first, second] = children.as_slice() else {
+        return Err("应有两个直属协作会话".into());
+    };
+    let child_keep = first.id.clone();
+    let child_detach = second.id.clone();
 
     start_blocked(&m, &mut rx, &parent.id).await?;
     start_blocked(&m, &mut rx, &child_detach).await?;
@@ -126,6 +133,8 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
 
     // 2) 反向交错：已归档主会话先恢复、中途并发再次归档，最终主和直属子必须统一落回已归档。
     assert!(m.archive_session(&parent.id, true).await?.archived);
+    // 不消费上一阶段已结束的恢复事件。
+    let mut rx = m.subscribe();
     let keep_live = m.live_for(&child_keep).await?;
     let keep_gate = keep_live.action.lock().await;
 
