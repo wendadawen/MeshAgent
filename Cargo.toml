@@ -24,7 +24,9 @@ exclude = [
 [workspace.package]
 version = "0.6.5"
 edition = "2024"
-license = "Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/wendadawen/MeshAgent"
+homepage = "https://github.com/wendadawen/MeshAgent"
 rust-version = "1.88"
 
 # 全仓库禁止使用 unsafe 代码

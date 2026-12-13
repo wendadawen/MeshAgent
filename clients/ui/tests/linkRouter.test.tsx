@@ -162,14 +162,14 @@ describe("linkRouter", () => {
     render(
       <Markdown
         text={
-          "代码在 [interface.py](file:///Users/me/code/demo-app/src/core/router.py#L999-L1020)，" +
+          "代码在 [router.py](file:///Users/me/code/demo-app/src/core/router.py#L999-L1020)，" +
           "危险 [xss](javascript:alert(1))。"
         }
         onOpenLink={(url) => handleMarkdownLink("s1", url)}
       />,
     );
 
-    const fileLink = screen.getByText("interface.py");
+    const fileLink = screen.getByText("router.py");
     expect(fileLink.getAttribute("href")).toBe(
       "file:///Users/me/code/demo-app/src/core/router.py#L999-L1020",
     );
@@ -189,34 +189,28 @@ describe("linkRouter", () => {
   it("项目内绝对路径与中文 URL 编码链接直达文件预览并解析行号", () => {
     handleMarkdownLink(
       "s1",
-      "/Users/me/code/demo-app/docs/%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E.html",
+      "/Users/me/code/demo-app/notes/%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E.html",
     );
     expect(useMesh.getState().fileOpenRequest).toMatchObject({
       sessionId: "s1",
-      path: "docs/设计说明.html",
+      path: "notes/设计说明.html",
       line: undefined,
     });
     expect(useMesh.getState().panels.s1?.tab).toBe("files");
   });
 
   it("Markdown 相对路径解析阻断工作区逃逸，同时允许项目外报告与相对插图直达文件预览", () => {
-    expect(normalizeRelativePath(["docs", ".", "sub", "..", "a.html"])).toBe("docs/a.html");
-    expect(resolveRelativeWorkspacePath("../README.md", "docs/guide.md")).toBe("README.md");
-    expect(resolveRelativeWorkspacePath("../../etc/passwd", "docs/guide.md")).toBeNull();
+    expect(normalizeRelativePath(["notes", ".", "sub", "..", "a.html"])).toBe("notes/a.html");
+    expect(resolveRelativeWorkspacePath("../README.md", "notes/guide.md")).toBe("README.md");
+    expect(resolveRelativeWorkspacePath("../../etc/passwd", "notes/guide.md")).toBeNull();
     expect(
-      resolveRelativeWorkspacePath(
-        "./chart.png",
-        "/Users/me/.gemini/antigravity-cli/brain/c1/report.md",
-      ),
-    ).toBe("/Users/me/.gemini/antigravity-cli/brain/c1/chart.png");
+      resolveRelativeWorkspacePath("./chart.png", "/Users/me/reports/c1/report.md"),
+    ).toBe("/Users/me/reports/c1/chart.png");
 
-    handleMarkdownLink(
-      "s1",
-      "file:///Users/me/.gemini/antigravity-cli/brain/c1/summary_report.md",
-    );
+    handleMarkdownLink("s1", "file:///Users/me/reports/c1/summary_report.md");
     expect(useMesh.getState().fileOpenRequest).toMatchObject({
       sessionId: "s1",
-      path: "/Users/me/.gemini/antigravity-cli/brain/c1/summary_report.md",
+      path: "/Users/me/reports/c1/summary_report.md",
     });
     expect(useMesh.getState().panels.s1?.tab).toBe("files");
 

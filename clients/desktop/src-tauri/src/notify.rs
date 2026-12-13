@@ -15,7 +15,7 @@ pub const EXTRA_TARGET_KEY: &str = "meshTarget";
 const TAP_ACTION_ID: &str = "tap";
 const MAX_ID_LEN: usize = 256;
 
-/// 通知定位类型（与 `docs/DESIGN.md` §6.4 一致，全小写序列化）。
+/// 通知定位类型（全小写序列化，与前后端事件契约一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotifyTargetKind {
