@@ -303,7 +303,7 @@ mod tests {
                     "queries": ["rust tokio channel select"]
                 },
                 "results": [
-                    { "title": "Rust Tokio Select", "url": "https://example.com/mla" }
+                    { "title": "Rust Tokio Select", "url": "https://example.com/select" }
                 ]
             }
         }));

@@ -1,7 +1,6 @@
 # GitHub Actions 正式发版配置
-# 默认行为：推送 v* 标签（例如 v0.2.0）时，云端自动打包并上传到 GitHub Releases。
-# 快速开发兼容：如果本机已提前用 scripts/publish-mac.sh 打包并上传了 Mac 更新包，
-#              云端会自动跳过 Mac 排队，不重复构建（后续 Android 任务仍在 Linux 上正常构建）。
+# 默认行为：推送 v* 标签（例如 v0.6.5）时，云端自动打包并上传到 GitHub Releases。
+# 如需跳过已有产物，工作流会自动检测 Release 中是否已包含对应平台包。
 #
 # 仓库 Secrets 需配置：
 #   - TAURI_SIGNING_PRIVATE_KEY：自动更新签名私钥
