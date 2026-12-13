@@ -1,4 +1,4 @@
-// 对话顶栏：返回 / 展开侧栏、可改名标题、路径、上下文胶囊（会话信息弹层）与工作区开关。
+// 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文与额度入口胶囊、搜索与工作区开关。
 
 import { useCallback, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
@@ -19,7 +19,7 @@ import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
 import { useDismiss, useNow } from "../hooks";
-import { QuotaPopover, resolveSessionQuota } from "./QuotaPopover";
+import { resolveSessionQuota } from "./QuotaPopover";
 import { SessionInfo } from "./SessionInfo";
 import styles from "./TopBar.module.css";
 
@@ -45,36 +45,35 @@ export function TopBar(props: {
 }) {
   const { session } = props;
   const [infoOpen, setInfoOpen] = useState(false);
-  const [quotaOpen, setQuotaOpen] = useState(false);
   const infoRef = useRef<HTMLDivElement>(null);
-  const quotaRef = useRef<HTMLDivElement>(null);
   const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
   const quotas = useMesh((s) => s.quotas);
   const closeInfo = useCallback(() => setInfoOpen(false), []);
-  const closeQuota = useCallback(() => setQuotaOpen(false), []);
   useDismiss(infoRef, infoOpen, closeInfo);
-  useDismiss(quotaRef, quotaOpen, closeQuota);
   const now = useNow(60_000);
   const dataDir = useMesh((s) =>
     s.connection.state === "connected" ? s.connection.server.data_dir : null,
   );
   const dir = sessionDir(session, dataDir);
+  const ctx = contextText(session);
   const pct = contextPercent(session);
   const quota = resolveSessionQuota(quotas, session.provider, session.model);
-  const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : "";
+  const quotaReset = quota ? formatResetIn(quota.resetsAt, now) : null;
   const quotaDepletedWithAlt = Boolean(quota && quota.remaining === 0 && quota.hasOtherAvailable);
-  const quotaTitle = quota
+  const quotaDotTone =
+    quota && quota.remaining <= 5
+      ? styles.quotaDotErr
+      : quota && quota.remaining <= 20
+        ? styles.quotaDotWarn
+        : null;
+  const quotaNote = quota
     ? quotaDepletedWithAlt
-      ? `${VENDOR_NAME[session.provider]} · ${quota.label} 已用尽（其他模型或厂商仍有可用额度，点击查看）`
-      : `${VENDOR_NAME[session.provider]} · ${quota.label} 剩余 ${quota.remaining}%${quotaReset ? `（${quotaReset}）` : ""}`
-    : `${VENDOR_NAME[session.provider]} 实时额度（点击查看全部厂商）`;
-  const quotaTone = quota
-    ? quota.remaining <= 5
-      ? styles.quotaZero
-      : quota.remaining <= 20
-        ? styles.quotaLow
-        : ""
+      ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽 · 其他可用`
+      : quota.remaining === 0
+        ? `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 已用尽${quotaReset ? ` · ${quotaReset}` : ""}`
+        : `${VENDOR_NAME[session.provider]} · ${quota.shortTag} 剩余 ${quota.remaining}%${quotaReset ? ` · ${quotaReset}` : ""}`
     : "";
+  const ctxTitle = quotaNote ? `上下文 ${ctx} · ${quotaNote}` : `上下文 ${ctx}`;
 
   return (
     <header className={styles.top}>
@@ -105,77 +104,32 @@ export function TopBar(props: {
         </button>
       </div>
 
-      <div className={styles.anchor} ref={quotaRef}>
-        <button
-          type="button"
-          className={[styles.ctx, quotaTone, quotaOpen ? styles.ctxOn : ""]
-            .filter(Boolean)
-            .join(" ")}
-          title={quotaTitle}
-          onClick={() => {
-            setInfoOpen(false);
-            setQuotaOpen((v) => !v);
-          }}
-        >
-          {quota ? (
-            <>
-              <span className={styles.ctxBar}>
-                <ProgressBar
-                  percent={quota.remaining}
-                  variant="thin"
-                  tone="remaining"
-                  warnAt={20}
-                />
-              </span>
-              <span className={styles.quotaText}>
-                <span className={styles.quotaLabel}>
-                  {quotaDepletedWithAlt ? "当前" : quota.shortTag}
-                </span>
-                <span>{quota.remaining}%</span>
-              </span>
-            </>
-          ) : (
-            <>
-              <Icon name="chart" size={13} />
-              <span className={styles.quotaLabel}>额度</span>
-            </>
-          )}
-        </button>
-        {quotaOpen ? (
-          <Popover placement="below-end">
-            <QuotaPopover
-              currentProvider={session.provider}
-              currentModel={session.model}
-              onClose={closeQuota}
-            />
-          </Popover>
-        ) : null}
-      </div>
-
       <div className={styles.anchor} ref={infoRef}>
         <button
           type="button"
           className={infoOpen ? `${styles.ctx} ${styles.ctxOn}` : styles.ctx}
-          title="会话信息"
-          aria-label={`会话信息，上下文 ${contextText(session)}`}
-          onClick={() => {
-            setQuotaOpen(false);
-            setInfoOpen((v) => !v);
-          }}
+          title={ctxTitle}
+          aria-label={`会话与额度，${ctxTitle}`}
+          aria-expanded={infoOpen}
+          onClick={() => setInfoOpen((v) => !v)}
         >
           {pct === null ? null : (
             <span className={styles.ctxBar}>
               <ProgressBar percent={pct} variant="thin" warnAt={70} />
             </span>
           )}
-          {props.narrow && pct !== null ? `${Math.round(pct)}%` : contextText(session)}
+          <span>{props.narrow && pct !== null ? `${Math.round(pct)}%` : ctx}</span>
+          {quotaDotTone ? (
+            <span className={`${styles.quotaDot} ${quotaDotTone}`} aria-hidden="true" />
+          ) : null}
         </button>
         {infoOpen ? (
           <Popover placement="below-end" className={styles.info}>
-            <SessionInfo session={session} />
+            <SessionInfo session={session} onClose={closeInfo} />
           </Popover>
         ) : null}
       </div>
+
       {props.onToggleSearch ? (
         <IconButton
           title="搜索当前会话 (⌘F)"

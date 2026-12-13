@@ -233,7 +233,9 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     fireEvent.click(within(collab).getByRole("button", { name: /归档压测/ }));
     fireEvent.click(within(collab).getByRole("button", { name: /第 1 轮/ }));
     await waitFor(() => expect(within(collab).getByText("归档压测基线正常。")).toBeTruthy());
-    expect(within(collab).getByText(/只读快照/)).toBeTruthy();
+    expect(within(collab).getByText("只读快照")).toBeTruthy();
+    expect(collab.textContent).not.toContain("脱离后不再更新");
+    expect(collab.textContent).not.toContain("历史协作记录（无分轮明细）");
   });
 
   it("单独继续转为独立会话并选中，不重发命令；普通停止不连带，停止全部覆盖父空闲子仍忙", async () => {

@@ -1,4 +1,4 @@
-// 对话顶栏「实时额度」原地弹层：按当前模型精准匹配所属额度池，点击不离页即可对比全部厂商。
+// 官方额度区块：内嵌于会话信息弹层，当前厂商置顶，其余已登录厂商紧凑展示。
 
 import { useEffect, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
@@ -119,14 +119,14 @@ function pctTone(rem: number): string | undefined {
 }
 
 function fallbackSummary(q: ProviderQuota): string {
-  if (!q.logged_in) return "本机 CLI 未登录";
-  return q.provider === "claude" ? "发送一轮对话后自动捕获限额" : "暂无官方百分比额度";
+  if (!q.logged_in) return "未登录";
+  return q.provider === "claude" ? "对话后获取" : "暂无官方数据";
 }
 
 export function QuotaPopover(props: {
   currentProvider: ProviderKind;
   currentModel: string;
-  onClose: () => void;
+  onClose?: () => void;
 }) {
   const quotas = useMesh((s) => s.quotas);
   const online = useMesh((s) => s.connection.state === "connected");
@@ -149,24 +149,23 @@ export function QuotaPopover(props: {
   }, [online]);
 
   const raw = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
-  // 当前会话使用的厂商置顶显示，方便余光与横向对比。
-  const list = [...raw].sort((a, b) =>
+  // 优先展示当前会话厂商与其余已登录厂商；全部未登录时回退原始列表。
+  const visible = raw.filter((q) => q.provider === props.currentProvider || q.logged_in);
+  const list = [...(visible.length > 0 ? visible : raw)].sort((a, b) =>
     a.provider === props.currentProvider ? -1 : b.provider === props.currentProvider ? 1 : 0,
   );
 
   return (
-    <div className={styles.wrap}>
+    <section className={styles.wrap} aria-label="官方额度">
       <div className={styles.head}>
-        <span className={styles.headTitle}>实时额度</span>
+        <span className={styles.headTitle}>官方额度</span>
         <Button size="xs" disabled={!online || loading} onClick={() => void reload()}>
           <Icon name="refresh" size={12} spin={loading} />
           {loading ? "刷新中…" : "刷新"}
         </Button>
       </div>
       {list.length === 0 ? (
-        <div className={styles.empty}>
-          {loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}
-        </div>
+        <div className={styles.empty}>{loading ? "读取中…" : "暂无额度数据"}</div>
       ) : (
         <div className={styles.list}>
           {list.map((q) => {
@@ -229,13 +228,13 @@ export function QuotaPopover(props: {
         type="button"
         className={styles.foot}
         onClick={() => {
-          props.onClose();
+          props.onClose?.();
           openSettings("usage");
         }}
       >
         <span>查看官方额度</span>
         <Icon name="chevR" size={13} />
       </button>
-    </div>
+    </section>
   );
 }

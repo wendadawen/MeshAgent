@@ -16,9 +16,9 @@ import styles from "./Flow.module.css";
 
 const DIVIDER_GAP = 30 * 60_000;
 const SUGGESTIONS = [
-  "梳理一下这个项目的目录结构与模块职责",
-  "跑一遍测试，告诉我哪些用例失败",
-  "找出最近改动里潜在的回归风险",
+  "梳理项目目录结构与模块职责",
+  "运行测试并定位失败用例",
+  "检查最近改动的回归风险",
   "为核心模块补充单元测试",
 ];
 
@@ -42,7 +42,7 @@ export function Flow(props: {
         <div className={styles.moreWrap}>
           <span className={styles.moreHint}>
             <Icon name="spin" size={12} spin />
-            正在加载更早消息…
+            加载更早消息…
           </span>
         </div>
       ) : null}
@@ -100,13 +100,8 @@ const EntryView = memo(function EntryView(props: {
 function NoteRow(props: { sessionId: string; text: string; switched?: SwitchNoteMeta }) {
   const models = useModels(props.switched?.provider);
   const archive = props.switched?.handoffPath;
-  const suffix = props.switched?.resumed
-    ? "（待恢复原线程）"
-    : !archive && props.switched?.hasContext
-      ? "（待续接对话）"
-      : "";
   const label = props.switched
-    ? `已切换至 ${VENDOR_NAME[props.switched.provider]} · ${modelLabel(models, props.switched.model, null, false)}${suffix}`
+    ? `已切换至 ${VENDOR_NAME[props.switched.provider]} · ${modelLabel(models, props.switched.model, null, false)}`
     : props.text;
   return (
     <div className={styles.note}>

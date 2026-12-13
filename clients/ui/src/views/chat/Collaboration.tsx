@@ -90,7 +90,7 @@ export function Collaboration({ session }: { session: Session }) {
             size="xs"
             className={styles.btn}
             disabled={!connected || busyStop}
-            title="同时停止主会话与全部仍附着的协作会话"
+            title="停止全部协作"
             onClick={() => {
               setBusyStop(true);
               void interruptAll(session.id).finally(() => setBusyStop(false));
@@ -182,9 +182,7 @@ function ChildRow(props: {
 
       {props.open ? (
         child.turns.length === 0 ? (
-          <div className={styles.note}>
-            {child.archived ? "历史协作记录（无分轮明细）" : "暂无分轮记录"}
-          </div>
+          <div className={styles.note}>暂无分轮记录</div>
         ) : (
           <ol className={styles.rounds} aria-label={`${child.title || "协作"}轮次列表`}>
             {child.turns.map((turn) => {
@@ -268,11 +266,9 @@ function TurnRow(props: {
 
       {props.open ? (
         <div className={styles.body} data-collab-turn={turn.turn_id} data-readonly="true">
-          {props.snapshot ? (
-            <div className={styles.note}>只读快照{child.detached ? "（脱离后不再更新）" : ""}</div>
-          ) : null}
+          {props.snapshot ? <div className={styles.note}>只读快照</div> : null}
           {state?.loading && events.length === 0 ? (
-            <div className={styles.note}>正在加载本轮过程…</div>
+            <div className={styles.note}>加载中…</div>
           ) : state?.error ? (
             <div className={styles.row}>
               <span className={styles.error}>加载失败：{state.error}</span>
@@ -291,7 +287,7 @@ function TurnRow(props: {
             ))
           ) : (
             <div className={styles.note}>
-              {preview || (state?.loaded ? "本轮暂无过程明细" : "连接后可查看完整过程")}
+              {preview || (state?.loaded ? "暂无明细" : "连接后查看")}
             </div>
           )}
           {state?.hasMore ? (
@@ -368,7 +364,7 @@ function ReadOnlyPart({ parentId, part }: { parentId: string; part: Part }) {
           : "待审批";
     return (
       <div className={styles.note}>
-        工具审批：{part.tool || part.command}（{label}）
+        审批 · {part.tool || part.command} · {label}
       </div>
     );
   }
@@ -379,7 +375,7 @@ function ReadOnlyPart({ parentId, part }: { parentId: string; part: Part }) {
       : "待回答";
   return (
     <div className={styles.note}>
-      提问：{part.prompt}（{label}）
+      提问 · {part.prompt} · {label}
     </div>
   );
 }

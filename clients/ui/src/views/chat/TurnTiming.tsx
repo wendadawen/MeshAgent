@@ -1,109 +1,184 @@
-// 单轮耗时摘要与就近折叠口径：展示 TTFT、TPOT、既有 TPS 及原生上报的逐次推理明细。
+// 单轮性能触发器与极简详情面板：展示模型、完成时间、TTFT、TPS、令牌与原生逐次推理表。
 
-import { useState } from "react";
 import { Icon } from "../../components/Icon";
-import { formatTokRate, tokens } from "../../state/format";
+import { clock, compactDuration, formatTokRate, fullTime, tokens } from "../../state/format";
 import { calcFinishedTokRate } from "../../state/timelineHelpers";
 import {
   MAX_TURN_INFERENCES,
   calcTurnInferences,
   calcTurnTiming,
-  formatInferenceInput,
   formatStreamMs,
-  formatTpot,
   formatTtft,
+  type InferenceStepMetrics,
 } from "../../state/timing";
 import type { TurnEntry } from "../../state/types";
 import styles from "./TurnTiming.module.css";
 
-export function TurnTiming(props: { turn: TurnEntry }) {
-  const { turn } = props;
-  const [open, setOpen] = useState(false);
-  const { ttft, tpot } = calcTurnTiming(turn);
-  const ttftText = formatTtft(ttft);
-  const tpotText = formatTpot(tpot);
-  const rate = calcFinishedTokRate(turn);
-  const tpsText = rate ? formatTokRate(rate.rate, rate.estimated) : "未知";
-  const inferences = open ? calcTurnInferences(turn) : null;
+function cacheSummary(read: number, write: number): string | null {
+  if (read > 0 && write > 0) return `读 ${tokens(read)} · 写 ${tokens(write)}`;
+  if (read > 0) return tokens(read);
+  if (write > 0) return `写 ${tokens(write)}`;
+  return null;
+}
+
+function stepCacheMeta(step: InferenceStepMetrics): string | null {
+  const read = step.cacheReadTokens;
+  const write = step.cacheCreationTokens;
+  if (read > 0 && write > 0) return `缓 ${tokens(read)} · 写 ${tokens(write)}`;
+  if (read > 0) return `缓 ${tokens(read)}`;
+  if (write > 0) return `写 ${tokens(write)}`;
+  return null;
+}
+
+export function TurnTimingTrigger(props: {
+  summary: string;
+  open: boolean;
+  tone?: "default" | "error";
+  title?: string;
+  onToggle: () => void;
+}) {
+  const cls = [
+    styles.trigger,
+    props.open ? styles.triggerOpen : "",
+    props.tone === "error" ? styles.triggerErr : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
-    <>
-      <button
-        type="button"
-        className={`${styles.trigger} ${open ? styles.triggerOpen : ""}`}
-        aria-expanded={open}
-        aria-label={`性能明细：TTFT ${ttftText}，TPOT ${tpotText}`}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span>
-          TTFT {ttftText} · TPOT {tpotText}
-        </span>
-        <Icon name={open ? "chevD" : "chevR"} size={11} />
-      </button>
-      {open && inferences ? (
-        <div className={styles.detail} role="region" aria-label="本轮性能详情">
-          <div>
-            TTFT <span className={styles.val}>{ttftText}</span>（{ttft.note}）· TPOT{" "}
-            <span className={styles.val}>{tpotText}</span>（{tpot.note}）· TPS{" "}
-            <span className={styles.val}>{tpsText}</span>
+    <button
+      type="button"
+      className={cls}
+      title={props.title}
+      aria-expanded={props.open}
+      aria-label={`性能详情：${props.summary}`}
+      onClick={props.onToggle}
+    >
+      {props.tone === "error" ? <Icon name="alert" size={12} /> : null}
+      <span className={styles.triggerText}>{props.summary}</span>
+      <Icon name={props.open ? "chevD" : "chevR"} size={11} className={styles.triggerChev} />
+    </button>
+  );
+}
+
+export function TurnTiming(props: { turn: TurnEntry; modelLabel?: string | null }) {
+  const { turn } = props;
+  const { ttft } = calcTurnTiming(turn);
+  const ttftText = ttft.value !== null ? formatTtft(ttft) : "—";
+  const rate = calcFinishedTokRate(turn);
+  const tpsText = rate ? formatTokRate(rate.rate, rate.estimated) : "—";
+  const inferences = calcTurnInferences(turn);
+  const usage = turn.usage;
+  const cacheText = usage
+    ? cacheSummary(usage.cache_read_tokens, usage.cache_creation_tokens)
+    : null;
+  const modelDisplay = props.modelLabel || turn.model;
+
+  return (
+    <div className={styles.detail} role="region" aria-label="本轮性能详情">
+      <dl className={styles.metrics}>
+        {modelDisplay ? (
+          <div className={styles.metric}>
+            <dt>模型</dt>
+            <dd title={turn.model ?? undefined}>{modelDisplay}</dd>
           </div>
-          {inferences.steps.length > 0 ? (
-            <>
-              <div className={styles.stepsHead}>
-                <span>逐次推理（{inferences.steps.length} 步）</span>
-                {inferences.capped ? (
-                  <span className={styles.cap}>仅展示前 {MAX_TURN_INFERENCES} 步</span>
-                ) : null}
+        ) : null}
+        {turn.finishedAt !== null ? (
+          <div className={styles.metric}>
+            <dt>完成于</dt>
+            <dd title={fullTime(turn.finishedAt)}>{clock(turn.finishedAt)}</dd>
+          </div>
+        ) : null}
+        <div className={styles.metric}>
+          <dt>TTFT</dt>
+          <dd>{ttftText}</dd>
+        </div>
+        <div className={styles.metric}>
+          <dt>TPS</dt>
+          <dd>{tpsText}</dd>
+        </div>
+        {turn.waitMs > 1000 ? (
+          <div className={styles.metric}>
+            <dt>等待</dt>
+            <dd>{compactDuration(turn.waitMs)}</dd>
+          </div>
+        ) : null}
+        {usage ? (
+          <>
+            <div className={styles.metric}>
+              <dt>输入</dt>
+              <dd>{tokens(usage.input_tokens)}</dd>
+            </div>
+            <div className={styles.metric}>
+              <dt>输出</dt>
+              <dd>{tokens(usage.output_tokens)}</dd>
+            </div>
+            {cacheText ? (
+              <div className={styles.metric}>
+                <dt>缓存</dt>
+                <dd>{cacheText}</dd>
               </div>
-              <ol className={styles.steps} aria-label="逐次推理明细">
+            ) : null}
+          </>
+        ) : null}
+      </dl>
+
+      {inferences.steps.length > 0 ? (
+        <div className={styles.stepsSection}>
+          <div className={styles.stepsHead}>
+            <span>逐次推理 · {inferences.steps.length}</span>
+            {inferences.capped ? (
+              <span className={styles.cap}>前 {MAX_TURN_INFERENCES} 步</span>
+            ) : null}
+          </div>
+          <div className={styles.tableWrap}>
+            <table className={styles.table} aria-label="逐次推理明细">
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col">模型</th>
+                  <th scope="col" className={styles.num}>
+                    输入
+                  </th>
+                  <th scope="col" className={styles.num}>
+                    输出
+                  </th>
+                  <th scope="col" className={styles.num}>
+                    流式耗时
+                  </th>
+                  <th scope="col" className={styles.num}>
+                    TPS
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
                 {inferences.steps.map((step) => {
-                  const stepTpot = formatTpot(step.tpot);
-                  const stepTps = step.tps !== null ? formatTokRate(step.tps, true) : "未知";
-                  const speedTitle =
-                    step.tpot.value !== null ? "流式观测估算，非服务端实测" : step.tpot.note;
+                  const cacheMeta = stepCacheMeta(step);
                   return (
-                    <li key={step.index} className={styles.step}>
-                      <div className={styles.stepTop}>
-                        <span className={styles.stepIdx}>#{step.index}</span>
-                        <span className={styles.stepModel} title={step.model ?? undefined}>
-                          {step.model ?? "未知模型"}
-                        </span>
-                      </div>
-                      <div className={styles.stepMeta}>
-                        <span title="原生实测输入（缓存含于输入，不重复累加）">
-                          输入 <span className={styles.val}>{formatInferenceInput(step)}</span>
-                        </span>
-                        <span title="原生实测输出">
-                          输出 <span className={styles.val}>{tokens(step.outputTokens)}</span>
-                        </span>
-                        <span title={step.streamMs !== null ? "驱动观测流式耗时" : "缺少流式耗时"}>
-                          用时 <span className={styles.val}>{formatStreamMs(step.streamMs)}</span>
-                        </span>
-                        <span title={speedTitle}>
-                          TPOT <span className={styles.val}>{stepTpot}</span>
-                        </span>
-                        <span title={speedTitle}>
-                          TPS <span className={styles.val}>{stepTps}</span>
-                        </span>
-                      </div>
-                    </li>
+                    <tr key={step.index}>
+                      <td className={styles.stepIdx}>{step.index}</td>
+                      <td className={styles.stepModel} title={step.model ?? undefined}>
+                        {step.model ?? "—"}
+                      </td>
+                      <td className={styles.num} title={cacheMeta ?? undefined}>
+                        <span>{tokens(step.inputTokens)}</span>
+                        {cacheMeta ? <span className={styles.cellSub}>{cacheMeta}</span> : null}
+                      </td>
+                      <td className={styles.num}>{tokens(step.outputTokens)}</td>
+                      <td className={styles.num}>
+                        {step.streamMs !== null ? formatStreamMs(step.streamMs) : "—"}
+                      </td>
+                      <td className={styles.num}>
+                        {step.tps !== null ? formatTokRate(step.tps, true) : "—"}
+                      </td>
+                    </tr>
                   );
                 })}
-              </ol>
-              <div
-                className={styles.scope}
-                title="令牌为原生实测（缓存含于输入），未闭合步与原生子代理不计入，逐次之和可能小于整轮汇总；速度在流式耗时≥300ms且输出≥2 tok时按观测估算，非服务端实测。"
-              >
-                单次 TTFT 未上报，速度为估算，仅含完整推理。
-              </div>
-            </>
-          ) : (
-            <div className={styles.scope}>
-              事件流观测口径，非服务端实测；未上报逐次推理边界，不按思考切换或工具间隔拆分独立请求。
-            </div>
-          )}
+              </tbody>
+            </table>
+          </div>
         </div>
       ) : null}
-    </>
+    </div>
   );
 }

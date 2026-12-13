@@ -57,6 +57,18 @@ export function duration(ms: number): string {
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
 }
 
+/** 极简紧凑耗时：「850ms / 12s / 4m14s / 1h02m」 */
+export function compactDuration(ms: number): string {
+  const totalMs = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+  if (totalMs < 1000) return `${totalMs}ms`;
+  const s = Math.round(totalMs / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${pad2(s % 60)}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h${pad2(m % 60)}m`;
+}
+
 /** 格式化常驻 CLI 进程的闲置时长与距自动休眠倒计时，供会话信息弹层与后台进程卡片共用。 */
 export function idleCountdownText(
   status: SessionStatus,

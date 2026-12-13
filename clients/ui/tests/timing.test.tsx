@@ -1,8 +1,9 @@
-// 对话性能 TTFT / TPOT 核心口径与 TurnFooter 折叠交互测试。
+// 对话性能 TTFT / TPS 核心口径与极简单行 TurnFooter / 展开详情交互测试。
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Event, EventEnvelope, TurnInference, TurnUsage } from "../src/protocol";
+import { compactDuration } from "../src/state/format";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { addUsage } from "../src/state/timelineHelpers";
 import {
@@ -57,7 +58,15 @@ function foldTurn(events: EventEnvelope[]): TurnEntry {
 afterEach(cleanup);
 
 describe("turn timing", () => {
-  it("区分首正文/首思考观测、上报推算 TPOT、既有 TPS 与折叠口径展示", () => {
+  it("compactDuration 输出极简紧凑时长格式", () => {
+    expect(compactDuration(0)).toBe("0ms");
+    expect(compactDuration(850)).toBe("850ms");
+    expect(compactDuration(12_000)).toBe("12s");
+    expect(compactDuration(254_000)).toBe("4m14s");
+    expect(compactDuration(3_720_000)).toBe("1h02m");
+  });
+
+  it("极简单行底栏无啰嗦长句、无 TPOT，展开详情仅呈干净数据项且无 AI 解释声明", () => {
     const chunk = "abcdefghij".repeat(4);
     const turn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
@@ -65,28 +74,78 @@ describe("turn timing", () => {
       env(3, 2100, { type: "text_delta", text: chunk }),
       env(4, 2600, { type: "text_delta", text: chunk }),
       env(5, 3100, { type: "text_delta", text: chunk }),
-      env(6, 3200, finish({ duration_ms: 2200, usage: usage(12_000, 40) })),
+      env(
+        6,
+        3200,
+        finish({
+          duration_ms: 254_000,
+          usage: usage(12_000, 40, { cache_read_tokens: 8_000, cache_creation_tokens: 500 }),
+        }),
+      ),
     ]);
 
     const s = calcTurnTiming(turn);
     expect(s.ttft).toEqual({ value: 600, estimated: false, kind: "text", note: "首正文观测" });
-    expect(s.tpot.estimated).toBe(false);
-    expect(s.tpot.value).toBeCloseTo(50, 1);
 
     const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
-    const btn = screen.getByRole("button", { name: /性能明细/ });
-    expect(btn.textContent).toContain("TTFT 600ms · TPOT 50ms/tok");
-    expect(container.textContent).toContain("18 tok/s");
+    const btn = screen.getByRole("button", { name: /性能详情/ });
+    expect(btn.textContent).toContain("4m14s");
+    expect(container.textContent).not.toContain("完成于");
+    expect(container.textContent).not.toContain("用时");
+    expect(container.textContent).not.toContain("TPOT");
     expect(screen.queryByRole("region", { name: "本轮性能详情" })).toBeNull();
 
     fireEvent.click(btn);
     const region = screen.getByRole("region", { name: "本轮性能详情" });
-    expect(region.textContent).toContain("首正文观测");
-    expect(region.textContent).toContain("流式区间与上报输出推算");
-    expect(region.textContent).toContain("非服务端实测");
+    expect(region.textContent).toContain("模型");
+    expect(region.textContent).toContain("claude-4");
+    expect(region.textContent).toContain("完成于");
+    expect(region.textContent).toContain("TTFT");
+    expect(region.textContent).toContain("600ms");
+    expect(region.textContent).toContain("TPS");
+    expect(region.textContent).toContain("12.0k");
+    expect(region.textContent).toContain("40");
+    expect(region.textContent).toContain("读 8.0k · 写 500");
+    expect(region.textContent).not.toContain("TPOT");
+    expect(region.textContent).not.toContain("首正文观测");
+    expect(region.textContent).not.toContain("流式区间");
+    expect(region.textContent).not.toContain("事件流观测口径");
+    expect(region.textContent).not.toContain("非服务端实测");
     expect(region.textContent).not.toContain("$");
 
-    // 思考切换正文不拆分独立请求，TTFT 明确标首思考观测
+    // 已停止与失败态展示极简摘要，无啰嗦文案
+    cleanup();
+    const stopped = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t-stop", kind: "chat" }),
+      env(
+        2,
+        13_000,
+        finish({ turn_id: "t-stop", ok: false, interrupted: true, duration_ms: 12_000 }),
+      ),
+    ]);
+    const stopView = render(<TurnFooter sessionId="s1" turn={stopped} isLast />);
+    expect(stopView.container.textContent).toContain("已停止 · 12s");
+    expect(stopView.container.textContent).not.toContain("用时");
+
+    cleanup();
+    const failed = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t-err", kind: "chat" }),
+      env(
+        2,
+        13_000,
+        finish({
+          turn_id: "t-err",
+          ok: false,
+          error: { code: "unknown", detail: "boom" },
+          duration_ms: 12_000,
+        }),
+      ),
+    ]);
+    const errView = render(<TurnFooter sessionId="s1" turn={failed} isLast />);
+    expect(errView.container.textContent).toContain("失败 · 12s");
+    expect(errView.container.textContent).not.toContain("用时");
+
+    // 思考切换正文不拆分独立请求，TTFT 仍按首思考计算
     const thinkTurn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
       env(2, 1350, { type: "thinking_delta", text: "先分析问题并规划步骤" }),
@@ -97,11 +156,10 @@ describe("turn timing", () => {
       value: 350,
       estimated: false,
       kind: "think",
-      note: "首思考观测",
     });
   });
 
-  it("处理前置工具与重叠人工审批、未闭合工具，且 TPOT 不被工具参数污染", () => {
+  it("处理前置工具与重叠人工审批、未闭合工具", () => {
     const turn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(2, 1500, { type: "tool_started", call_id: "c1", name: "bash", input_summary: "test" }),
@@ -130,8 +188,7 @@ describe("turn timing", () => {
     const s = calcTurnTiming(turn);
     expect(s.ttft).toMatchObject({ value: 1000, estimated: true });
     expect(formatTtft(s.ttft)).toBe("~1.0s");
-    expect(s.tpot.estimated).toBe(true);
-    expect(s.tpot.value).toBeGreaterThan(20);
+    // 既有工具函数向后兼容
     expect(formatTpot(s.tpot)).toMatch(/^~\d+ms\/tok$/);
 
     const unclosed = foldTurn([
@@ -143,7 +200,7 @@ describe("turn timing", () => {
     expect(calcTurnTiming(unclosed).ttft.value).toBeNull();
   });
 
-  it("处理空输出、控制前缀、单块缓冲与隐藏推理 token 偏差", () => {
+  it("处理空输出、控制前缀与单块缓冲", () => {
     const empty = calcTurnTiming(
       foldTurn([
         env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
@@ -152,7 +209,6 @@ describe("turn timing", () => {
       ]),
     );
     expect(empty.ttft.value).toBeNull();
-    expect(empty.tpot.value).toBeNull();
 
     const ctrl = calcTurnTiming(
       foldTurn([
@@ -174,20 +230,9 @@ describe("turn timing", () => {
       ]),
     );
     expect(single.ttft.estimated).toBe(true);
-    expect(single.tpot.value).toBeNull();
-
-    const hidden = calcTurnTiming(
-      foldTurn([
-        env(1, 1000, { type: "turn_started", turn_id: "t4", kind: "chat" }),
-        env(2, 6000, { type: "text_delta", text: "ok" }),
-        env(3, 6400, { type: "text_delta", text: "!" }),
-        env(4, 6500, finish({ duration_ms: 5500, usage: usage(100, 1500) })),
-      ]),
-    );
-    expect(hidden.tpot.value).toBeNull();
   });
 
-  it("处理缺起点断线补回、重复回放、任意切页缝合与进行中/已打断展示", () => {
+  it("处理缺起点断线补回、重复回放、任意切页缝合与进行中 TTFT 展示", () => {
     const partial = calcTurnTiming(
       foldTurn([
         env(10, 5000, { type: "text_delta", text: "补回前半段内容" }),
@@ -196,7 +241,6 @@ describe("turn timing", () => {
       ]),
     );
     expect(partial.ttft.value).toBeNull();
-    expect(partial.tpot.estimated).toBe(true);
 
     const events: EventEnvelope[] = [
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
@@ -293,7 +337,7 @@ describe("turn timing", () => {
     expect(turns[1]?.usage?.inferences).toHaveLength(1);
   });
 
-  it("展开区按原生上报展示逐次推理，区分实测、估算与未知且缓存不重复累加", () => {
+  it("展开区以紧凑表格展示逐次推理（无 TPOT、无废话、缓存不重复累加）", () => {
     const steps: TurnInference[] = [
       {
         model: "claude-sonnet-4-5-20250929",
@@ -326,7 +370,6 @@ describe("turn timing", () => {
         cache_creation_tokens: 0,
       },
     ];
-    // 整轮总用量故意大于逐次之和（如含原生子代理），验证不篡改轮级汇总
     const turn = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(2, 1500, { type: "text_delta", text: "abcdefghij".repeat(4) }),
@@ -343,58 +386,43 @@ describe("turn timing", () => {
 
     const summary = calcTurnInferences(turn);
     expect(summary.capped).toBe(false);
-    expect(summary.steps[0]?.tpot).toEqual({
-      value: 50,
-      estimated: true,
-      note: "流式观测估算",
-    });
     expect(summary.steps[0]?.tps).toBeCloseTo(20, 4);
     expect(formatInferenceInput(summary.steps[0]!)).toBe("10.0k（含缓存读 6.0k · 写 1.5k）");
-    expect(formatInferenceInput(summary.steps[3]!)).toBe("800（含缓存 200）");
-    expect(summary.steps[1]?.tpot.value).toBeNull();
-    expect(summary.steps[2]?.tpot.value).toBeNull();
+    expect(summary.steps[1]?.tps).toBeNull();
+    expect(summary.steps[2]?.tps).toBeNull();
     expect(summary.steps[3]?.streamMs).toBeNull();
-    expect(summary.steps[3]?.tpot.value).toBeNull();
 
-    const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
-    const btn = screen.getByRole("button", { name: /性能明细/ });
-    // 默认保持单轮概要，不提前展开逐次推理，且轮级汇总保持整轮值
-    expect(btn.textContent).toContain("TTFT 500ms");
-    expect(container.textContent).toContain("25.0k 输入（含 8.0k 缓存）· 300 输出");
-    expect(screen.queryByRole("list", { name: "逐次推理明细" })).toBeNull();
+    render(<TurnFooter sessionId="s1" turn={turn} isLast />);
+    const btn = screen.getByRole("button", { name: /性能详情/ });
+    expect(btn.textContent).toContain("1s");
+    expect(btn.textContent).toContain("250 tok/s");
+    expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
 
     fireEvent.click(btn);
     const region = screen.getByRole("region", { name: "本轮性能详情" });
-    const items = within(screen.getByRole("list", { name: "逐次推理明细" })).getAllByRole(
-      "listitem",
-    );
-    expect(items).toHaveLength(4);
-    expect(items[0]?.textContent).toContain("claude-sonnet-4-5-20250929");
-    expect(items[0]?.textContent).toContain("输入 10.0k（含缓存读 6.0k · 写 1.5k）");
-    expect(items[0]?.textContent).not.toContain("17.5k");
-    expect(items[0]?.textContent).toContain("输出 21");
-    expect(items[0]?.textContent).toContain("用时 1.0s");
-    expect(items[0]?.textContent).toContain("TPOT ~50ms/tok");
-    expect(items[0]?.textContent).toContain("TPS ~20 tok/s");
-    expect(items[0]?.textContent).not.toContain("TTFT");
-    expect(within(items[0]!).getByText(/TPOT/).getAttribute("title")).toContain("非服务端实测");
+    const table = screen.getByRole("table", { name: "逐次推理明细" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows).toHaveLength(4);
+    expect(table.textContent).not.toContain("TPOT");
+    expect(rows[0]?.textContent).toContain("claude-sonnet-4-5-20250929");
+    expect(rows[0]?.textContent).toContain("10.0k");
+    expect(rows[0]?.textContent).toContain("缓 6.0k · 写 1.5k");
+    expect(rows[0]?.textContent).not.toContain("17.5k");
+    expect(rows[0]?.textContent).toContain("21");
+    expect(rows[0]?.textContent).toContain("1.0s");
+    expect(rows[0]?.textContent).toContain("~20 tok/s");
 
-    expect(items[1]?.textContent).toContain("未知模型");
-    expect(items[1]?.textContent).toContain("TPOT 未知");
-    expect(items[1]?.textContent).toContain("TPS 未知");
-
-    expect(items[2]?.textContent).toContain(steps[2]!.model!);
-    expect(items[2]?.textContent).toContain("9876.54M");
-    expect(items[2]?.textContent).toContain("TPOT 未知");
-
-    expect(items[3]?.textContent).toContain("输入 800（含缓存 200）");
-    expect(items[3]?.textContent).toContain("用时 未知");
-    expect(items[3]?.textContent).toContain("TPOT 未知");
-    expect(region.textContent).toContain("单次 TTFT 未上报，速度为估算，仅含完整推理。");
+    expect(rows[1]?.textContent).toContain("—");
+    expect(rows[2]?.textContent).toContain(steps[2]!.model!);
+    expect(rows[2]?.textContent).toContain("9876.54M");
+    expect(rows[3]?.textContent).toContain("800");
+    expect(rows[3]?.textContent).toContain("缓 200");
+    expect(region.textContent).not.toContain("单次 TTFT");
+    expect(region.textContent).not.toContain("非服务端实测");
     expect(region.textContent).not.toContain("$");
   });
 
-  it("无原生边界不凭工具间隔造步，达 64 步上限仅声明展示前 64 步", () => {
+  it("无原生推理边界时不渲染推理区块也不写解释句；达 64 步上限仅标「前 64 步」", () => {
     const noBoundary = foldTurn([
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
       env(2, 1200, { type: "tool_started", call_id: "c1", name: "read", input_summary: "a.ts" }),
@@ -403,11 +431,12 @@ describe("turn timing", () => {
       env(5, 2200, finish({ duration_ms: 1200, usage: usage(1200, 40, { inferences: [] }) })),
     ]);
     render(<TurnFooter sessionId="s1" turn={noBoundary} isLast />);
-    fireEvent.click(screen.getByRole("button", { name: /性能明细/ }));
-    expect(screen.queryByRole("list", { name: "逐次推理明细" })).toBeNull();
-    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain(
-      "未上报逐次推理边界",
-    );
+    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
+    expect(screen.queryByRole("table", { name: "逐次推理明细" })).toBeNull();
+    const region = screen.getByRole("region", { name: "本轮性能详情" });
+    expect(region.textContent).not.toContain("事件流观测口径");
+    expect(region.textContent).not.toContain("未上报逐次推理边界");
+    expect(region.textContent).not.toContain("TPOT");
 
     cleanup();
     const many: TurnInference[] = Array.from({ length: MAX_TURN_INFERENCES + 2 }, (_, i) => ({
@@ -423,12 +452,12 @@ describe("turn timing", () => {
       env(2, 2000, finish({ duration_ms: 1000, usage: usage(9000, 640, { inferences: many }) })),
     ]);
     render(<TurnFooter sessionId="s1" turn={cappedTurn} isLast />);
-    fireEvent.click(screen.getByRole("button", { name: /性能明细/ }));
+    fireEvent.click(screen.getByRole("button", { name: /性能详情/ }));
     expect(
-      within(screen.getByRole("list", { name: "逐次推理明细" })).getAllByRole("listitem"),
+      within(screen.getByRole("table", { name: "逐次推理明细" }))
+        .getAllByRole("row")
+        .slice(1),
     ).toHaveLength(MAX_TURN_INFERENCES);
-    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain(
-      "仅展示前 64 步",
-    );
+    expect(screen.getByRole("region", { name: "本轮性能详情" }).textContent).toContain("前 64 步");
   });
 });

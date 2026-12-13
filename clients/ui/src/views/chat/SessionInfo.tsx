@@ -1,4 +1,4 @@
-// 会话信息弹层：用量、运行参数与子会话来源。
+// 会话信息弹层：分为「上下文与会话」与「官方额度」两大区块，信息紧凑克制。
 
 import { useEffect, useState, type ReactNode } from "react";
 import { ContextChart } from "../../components/ContextChart";
@@ -7,8 +7,8 @@ import { Button, ProgressBar, StatusDot } from "../../components/controls";
 import { MenuSep } from "../../components/overlays";
 import { compact, selectSession } from "../../state/actions";
 import {
+  compactDuration,
   fullTime,
-  idleCountdownText,
   memorySize,
   modelLabel,
   modelParams,
@@ -25,6 +25,7 @@ import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
+import { QuotaPopover } from "./QuotaPopover";
 import { contextPercent, contextText } from "./TopBar";
 import styles from "./TopBar.module.css";
 
@@ -37,7 +38,7 @@ function Row(props: { label: string; children: ReactNode; title?: string }) {
   );
 }
 
-export function SessionInfo(props: { session: Session }) {
+export function SessionInfo(props: { session: Session; onClose?: () => void }) {
   const { session } = props;
   const models = useModels(session.provider);
   const canCompact = useMesh(
@@ -74,13 +75,27 @@ export function SessionInfo(props: { session: Session }) {
   const idleText = () => {
     if (busy) return "运行中";
     if (!proc) return "—";
-    return idleCountdownText(session.status, proc.last_active_at, now, idleMinutes, "paren");
+    const idleMs = Math.max(0, now - proc.last_active_at);
+    const elapsed = compactDuration(idleMs);
+    if (!idleMinutes || idleMinutes <= 0) return elapsed;
+    const remainMs = Math.max(0, idleMinutes * 60_000 - idleMs);
+    return remainMs === 0
+      ? `${elapsed} · 即将休眠`
+      : `${elapsed} · ${compactDuration(remainMs)} 后休眠`;
   };
+
   const hasUsage = timeline.hasUsage;
   const totalIn = timeline.totalUsage.input_tokens;
   const totalOut = timeline.totalUsage.output_tokens;
   const totalCacheRead = timeline.totalUsage.cache_read_tokens;
   const totalCacheWrite = timeline.totalUsage.cache_creation_tokens;
+  const cacheSummary = [
+    totalCacheRead > 0 ? `命中 ${tokens(totalCacheRead)}` : null,
+    totalCacheWrite > 0 ? `写入 ${tokens(totalCacheWrite)}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   const dataDir = useMesh((s) =>
     s.connection.state === "connected" ? s.connection.server.data_dir : null,
   );
@@ -89,109 +104,109 @@ export function SessionInfo(props: { session: Session }) {
 
   return (
     <>
-      <div className={styles.uh}>
-        用量
-        {canCompact ? (
-          <Button
-            size="xs"
-            disabled={!online || session.archived || busy || compacting}
-            onClick={async () => {
-              setCompacting(true);
-              try {
-                await compact(session.id);
-              } finally {
-                setCompacting(false);
-              }
-            }}
-          >
-            压缩上下文
-          </Button>
-        ) : null}
-      </div>
-      <Row label="上下文">{contextText(session)}</Row>
-      {pct === null ? null : (
-        <div className={styles.meter}>
-          <ProgressBar percent={pct} variant="meter" warnAt={75} />
+      <section aria-label="上下文与会话">
+        <div className={styles.uh}>
+          <span>上下文与会话</span>
+          {canCompact ? (
+            <Button
+              size="xs"
+              disabled={!online || session.archived || busy || compacting}
+              onClick={async () => {
+                setCompacting(true);
+                try {
+                  await compact(session.id);
+                } finally {
+                  setCompacting(false);
+                }
+              }}
+            >
+              压缩上下文
+            </Button>
+          ) : null}
         </div>
-      )}
-      {timeline.contextHistory.length > 0 ? (
-        <ContextChart
-          points={timeline.contextHistory}
-          peak={timeline.contextPeak}
-          compactions={timeline.contextCompactions}
-        />
-      ) : null}
-      <Row label="tokens">
-        {hasUsage
-          ? totalCacheRead > 0
-            ? `${tokens(totalIn)} 输入（含 ${tokens(totalCacheRead)} 缓存）· ${tokens(totalOut)} 输出`
-            : `${tokens(totalIn)} 输入 · ${tokens(totalOut)} 输出`
-          : "—"}
-      </Row>
-      {hasUsage && totalCacheWrite > 0 ? (
-        <Row label="缓存写入">{tokens(totalCacheWrite)}</Row>
-      ) : null}
-      <Row label="回合" title={fullTime(session.created_at)}>
-        {timeline.turnCount} 轮 · 创建于 {relAgo(session.created_at, now)}
-      </Row>
-      <MenuSep />
-      <div className={styles.uh}>运行</div>
-      <div className={styles.ur}>
-        <span>后台进程</span>
-        <span className={styles.procAct}>
-          <StatusDot tone={alive ? (busy ? "running" : "online") : "offline"} />
-          <span>{alive ? (busy ? "运行中" : "常驻中") : "已休眠"}</span>
-          <Button
-            size="xs"
-            disabled={!online || procBusy || (alive && busy)}
-            title={alive && busy ? "会话运行中，请先打断后再休眠" : undefined}
-            onClick={() => void toggleProcess()}
-          >
-            {procBusy ? (alive ? "休眠中…" : "启动中…") : alive ? "休眠" : "启动"}
-          </Button>
-        </span>
-      </div>
-      {alive && proc ? (
-        <>
-          <Row label="PID / 内存">
+        <Row label="上下文">{contextText(session)}</Row>
+        {pct === null ? null : (
+          <div className={styles.meter}>
+            <ProgressBar percent={pct} variant="meter" warnAt={75} />
+          </div>
+        )}
+        {timeline.contextHistory.length > 0 ? (
+          <ContextChart
+            points={timeline.contextHistory}
+            peak={timeline.contextPeak}
+            compactions={timeline.contextCompactions}
+          />
+        ) : null}
+        {hasUsage ? (
+          <Row label="用量">
             <span className={styles.mono}>
-              {proc.pid !== null ? `PID ${proc.pid}` : "—"} · {memorySize(proc.memory_bytes)}
+              {tokens(totalIn)} 输入 · {tokens(totalOut)} 输出
             </span>
           </Row>
-          <Row label="闲置">{idleText()}</Row>
-        </>
-      ) : null}
-      <Row label="Agent">{VENDOR_NAME[session.provider]}</Row>
-      <Row
-        label="模型"
-        title={modelParams(
-          session.model,
-          session.effort,
-          session.fast,
-          session.thinking,
-          session.context_tier,
-        )}
-      >
-        {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
-      </Row>
-      <div className={styles.ur}>
-        <span>目录</span>
-        <button
-          type="button"
-          className={styles.upath}
-          title={dir}
-          onClick={() => copyText(dir, "已复制路径")}
+        ) : null}
+        {hasUsage && cacheSummary ? (
+          <Row label="缓存">
+            <span className={styles.mono}>{cacheSummary}</span>
+          </Row>
+        ) : null}
+        <Row label="回合" title={fullTime(session.created_at)}>
+          {timeline.turnCount} 轮 · {relAgo(session.created_at, now)}
+        </Row>
+        <div className={styles.ur}>
+          <span>进程</span>
+          <span className={styles.procAct}>
+            <StatusDot tone={alive ? (busy ? "running" : "online") : "offline"} />
+            <span>{alive ? (busy ? "运行中" : "常驻") : "已休眠"}</span>
+            <Button
+              size="xs"
+              disabled={!online || procBusy || (alive && busy)}
+              title={alive && busy ? "运行中无法休眠" : undefined}
+              onClick={() => void toggleProcess()}
+            >
+              {procBusy ? (alive ? "休眠中…" : "启动中…") : alive ? "休眠" : "启动"}
+            </Button>
+          </span>
+        </div>
+        {alive && proc ? (
+          <>
+            <Row label="资源">
+              <span className={styles.mono}>
+                {proc.pid !== null ? `PID ${proc.pid}` : "—"} · {memorySize(proc.memory_bytes)}
+              </span>
+            </Row>
+            <Row label="闲置">
+              <span className={styles.mono}>{idleText()}</span>
+            </Row>
+          </>
+        ) : null}
+        <Row
+          label="模型"
+          title={modelParams(
+            session.model,
+            session.effort,
+            session.fast,
+            session.thinking,
+            session.context_tier,
+          )}
         >
-          <span>{tailPath(dir)}</span>
-          <Icon name="copy" size={12} />
-        </button>
-      </div>
-      {session.parent_id ? (
-        <>
-          <MenuSep />
-          <div className={styles.uh}>来源</div>
+          {VENDOR_NAME[session.provider]} ·{" "}
+          {modelLabel(models, session.model, session.effort, session.fast, session.thinking)}
+        </Row>
+        <div className={styles.ur}>
+          <span>目录</span>
+          <button
+            type="button"
+            className={styles.upath}
+            title={dir}
+            onClick={() => copyText(dir, "已复制路径")}
+          >
+            <span>{tailPath(dir)}</span>
+            <Icon name="copy" size={12} />
+          </button>
+        </div>
+        {session.parent_id ? (
           <div className={styles.ur}>
-            <span>父会话</span>
+            <span>来源</span>
             {parent ? (
               <button
                 type="button"
@@ -202,11 +217,17 @@ export function SessionInfo(props: { session: Session }) {
                 <Icon name="chevR" size={12} />
               </button>
             ) : (
-              <span>{session.parent_id.slice(0, 8)}</span>
+              <span className={styles.mono}>{session.parent_id.slice(0, 8)}</span>
             )}
           </div>
-        </>
-      ) : null}
+        ) : null}
+      </section>
+      <MenuSep />
+      <QuotaPopover
+        currentProvider={session.provider}
+        currentModel={session.model}
+        onClose={props.onClose}
+      />
     </>
   );
 }

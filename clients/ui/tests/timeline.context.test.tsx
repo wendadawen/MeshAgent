@@ -1,10 +1,11 @@
 // 时间线跨页缝合、上下文长度变化序列与曲线图组件测试。
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ContextChart } from "../src/components/ContextChart";
 import { ToolCard } from "../src/components/ToolCard";
-import type { Event, EventEnvelope } from "../src/protocol";
+import type { Event, EventEnvelope, Session } from "../src/protocol";
+import { useMesh } from "../src/state/store";
 import {
   EMPTY_TIMELINE,
   foldEvents,
@@ -14,6 +15,7 @@ import {
 import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/state/timelineHelpers";
 import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
+import { TopBar } from "../src/views/chat/TopBar";
 
 function env(seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000): EventEnvelope {
   return { seq, ts, session_id: "s1", event };
@@ -416,5 +418,103 @@ describe("timeline contextHistory & cross-page stitching", () => {
       expect(timing.ttft).toMatchObject({ value: 600, estimated: false });
       expect(timing.tpot.estimated).toBe(true);
     }
+  });
+
+  it("TopBar 合并额度与上下文为单一入口胶囊，展开统一呈现「上下文与会话」与「官方额度」", () => {
+    const mkSession = (over: Partial<Session>): Session => ({
+      id: "s-top",
+      title: "开发中",
+      provider: "agy",
+      model: "gemini-4-neon",
+      cwd: "/Users/me/proj",
+      status: "idle",
+      permission: "ask",
+      effort: null,
+      fast: false,
+      thinking: false,
+      context_tier: null,
+      context_used: 126_500,
+      context_limit: 1_000_000,
+      parent_id: null,
+      created_at: Date.now() - 60_000,
+      updated_at: Date.now(),
+      archived: false,
+      process_alive: false,
+      ...over,
+    });
+    const future = Date.now() + 2 * 3_600_000;
+    const mkBucket = (label: string, remaining_percent: number) => ({
+      label,
+      source: "official" as const,
+      remaining_percent,
+      resets_at: future,
+      detail: null,
+    });
+    const geminiSession = mkSession({});
+    const claudeOnAgy = mkSession({ id: "s-claude", model: "claude-opus-5-5" });
+    useMesh.setState({
+      sessions: [geminiSession, claudeOnAgy],
+      activeId: geminiSession.id,
+      mode: "chat",
+      quotas: [
+        {
+          provider: "codex",
+          logged_in: true,
+          plan_label: "Plus",
+          buckets: [mkBucket("5 小时", 78), mkBucket("7 天", 36)],
+          updated_at: Date.now(),
+        },
+        {
+          provider: "claude",
+          logged_in: false,
+          plan_label: null,
+          buckets: [],
+          updated_at: Date.now(),
+        },
+        {
+          provider: "agy",
+          logged_in: true,
+          plan_label: "Antigravity",
+          buckets: [mkBucket("Gemini · 5 小时", 84), mkBucket("Claude / GPT · 5 小时", 0)],
+          updated_at: Date.now(),
+        },
+      ],
+    });
+
+    const view = render(
+      <TopBar session={geminiSession} narrow={false} collapsed={false} onExpand={() => {}} />,
+    );
+    // 顶栏不再出现独立的额度胶囊文字
+    expect(view.container.textContent).not.toContain("Gemini84%");
+    expect(view.container.textContent).not.toContain("额度");
+    const entryBtn = screen.getByRole("button", { name: /会话与额度/ });
+    expect(entryBtn.textContent).toContain("126.5k / 1M");
+
+    // 点击单一入口展开弹层，包含「上下文与会话」与「官方额度」两区
+    fireEvent.click(entryBtn);
+    const ctxSection = screen.getByRole("region", { name: "上下文与会话" });
+    expect(ctxSection.textContent).toContain("126.5k / 1M");
+    const quotaSection = screen.getByRole("region", { name: "官方额度" });
+    expect(quotaSection.textContent).toContain("Antigravity");
+    expect(quotaSection.textContent).toContain("剩余 84%");
+    expect(quotaSection.textContent).toContain("Codex");
+    expect(quotaSection.textContent).toContain("剩余 36%");
+    // 未登录的非当前厂商不挤占弹层空间
+    expect(quotaSection.textContent).not.toContain("Claude Code");
+
+    fireEvent.click(within(quotaSection).getByRole("button", { name: "查看官方额度" }));
+    expect(useMesh.getState().mode).toBe("settings");
+    expect(useMesh.getState().settingsPage).toBe("usage");
+    view.unmount();
+
+    // 当前模型额度用尽但其他可用时：仍保持单一胶囊，用提示与警示点标识
+    const depletedView = render(
+      <TopBar session={claudeOnAgy} narrow={false} collapsed={false} onExpand={() => {}} />,
+    );
+    const depletedBtn = screen.getByRole("button", { name: /会话与额度/ });
+    expect(depletedBtn.getAttribute("title")).toContain("已用尽 · 其他可用");
+    expect(depletedBtn.textContent).toContain("126.5k / 1M");
+    expect(depletedView.container.textContent).not.toContain("当前0%");
+    depletedView.unmount();
   });
 });
