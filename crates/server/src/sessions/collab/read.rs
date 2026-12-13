@@ -28,6 +28,12 @@ pub struct CollabTurnOutput {
     pub error: Option<String>,
 }
 
+enum TurnBoundary {
+    Continue,
+    Finished,
+    NextTurn,
+}
+
 struct TailTextBuf {
     limit: usize,
     chars: VecDeque<char>,
@@ -100,14 +106,11 @@ impl SessionManager {
         let mut by_child: HashMap<String, Vec<CollabTurn>> = HashMap::new();
         let mut order = Vec::with_capacity(attached.len());
         let mut attached_map: HashMap<String, Session> = HashMap::with_capacity(attached.len());
-        let live_refs: Vec<(String, Option<_>)> = {
+        let live_refs: Vec<_> = {
             let lives = self.lives.lock().await;
-            attached
-                .iter()
-                .map(|c| (c.id.clone(), lives.get(&c.id).cloned()))
-                .collect()
+            attached.iter().map(|c| lives.get(&c.id).cloned()).collect()
         };
-        for (mut child, (_, live)) in attached.into_iter().zip(live_refs) {
+        for (mut child, live) in attached.into_iter().zip(live_refs) {
             if let Some(live) = live {
                 child = live.inner.lock().await.session.clone();
             }
@@ -155,14 +158,6 @@ impl SessionManager {
             .resolve_owned_turn(parent_id, child_id, turn_id)
             .await?;
         if turn.start_seq.is_none_or(|seq| seq == 0) {
-            if is_unstarted_running_turn(&turn) {
-                return Ok(CollabTurnOutput {
-                    turn: strip_collab_turn_payload(turn),
-                    text: String::new(),
-                    truncated: false,
-                    error: None,
-                });
-            }
             return Err(SessionError::InvalidInput(
                 "协作轮次缺少派工起点，无法读取正文".into(),
             ));
@@ -217,13 +212,13 @@ impl SessionManager {
         }
         let mut bounded = Vec::with_capacity(raw.len());
         for env in raw {
-            match &env.event {
-                Event::TurnStarted { turn_id: tid, .. } if tid != &turn.turn_id => break,
-                Event::TurnFinished { turn_id: tid, .. } if tid == &turn.turn_id => {
+            match classify_turn_event(&env.event, &turn.turn_id) {
+                TurnBoundary::NextTurn => break,
+                TurnBoundary::Finished => {
                     bounded.push(env);
                     break;
                 }
-                _ => bounded.push(env),
+                TurnBoundary::Continue => bounded.push(env),
             }
         }
         Ok(bounded)
@@ -236,29 +231,16 @@ impl SessionManager {
         turn_id: Option<&str>,
     ) -> Result<CollabTurn, SessionError> {
         self.ensure_top_level_parent(parent_id).await?;
-        let turns = self
+        let found = self
             .engine
             .store
-            .list_collab_turns(parent_id, Some(child_id), false)
+            .get_collab_turn(parent_id, child_id, turn_id)
             .await
             .map_err(engine::map_store)?;
-        let turn = match turn_id {
-            Some(tid) => turns
-                .into_iter()
-                .find(|t| t.turn_id == tid)
-                .ok_or_else(|| SessionError::NotFound(format!("协作轮次不存在: {tid}"))),
-            None => turns
-                .into_iter()
-                .last()
-                .ok_or_else(|| SessionError::NotFound(format!("子会话无协作轮次: {child_id}"))),
-        }?;
-        let child = self.get_session(child_id).await?;
-        if child.parent_id.as_deref() != Some(parent_id) {
-            return Err(SessionError::NotFound(format!(
-                "协作子会话不存在: {child_id}"
-            )));
-        }
-        Ok(turn)
+        found.ok_or_else(|| match turn_id {
+            Some(tid) => SessionError::NotFound(format!("协作轮次不存在: {tid}")),
+            None => SessionError::NotFound(format!("子会话无协作轮次: {child_id}")),
+        })
     }
 
     async fn extract_bounded_turn_text(
@@ -294,18 +276,16 @@ impl SessionManager {
             let page_len = page.len();
             let last_seq = page.last().map(|e| e.seq);
             for env in page {
-                match env.event {
-                    Event::TurnStarted { turn_id: tid, .. } if tid != turn.turn_id => {
+                match classify_turn_event(&env.event, &turn.turn_id) {
+                    TurnBoundary::NextTurn => {
                         finished = true;
                         break;
                     }
-                    Event::TextDelta { text } => buf.push_str(&text),
-                    Event::TurnFinished {
-                        turn_id: tid,
-                        error,
-                        ..
-                    } if tid == turn.turn_id => {
-                        if let Some(err) = error {
+                    TurnBoundary::Finished => {
+                        if let Event::TurnFinished {
+                            error: Some(err), ..
+                        } = env.event
+                        {
                             let detail = truncate_chars(&err.detail, MAX_COLLAB_ERROR_CHARS);
                             if !detail.is_empty() {
                                 stream_error = Some(detail);
@@ -314,7 +294,11 @@ impl SessionManager {
                         finished = true;
                         break;
                     }
-                    _ => {}
+                    TurnBoundary::Continue => {
+                        if let Event::TextDelta { text } = env.event {
+                            buf.push_str(&text);
+                        }
+                    }
                 }
             }
             if finished || page_len < COLLAB_EVENT_PAGE_LIMIT as usize {
@@ -337,8 +321,12 @@ impl SessionManager {
     }
 }
 
-fn is_unstarted_running_turn(turn: &CollabTurn) -> bool {
-    turn.status == CollabTurnStatus::Running && turn.start_seq.is_none() && turn.end_seq.is_none()
+fn classify_turn_event(event: &Event, turn_id: &str) -> TurnBoundary {
+    match event {
+        Event::TurnStarted { turn_id: tid, .. } if tid != turn_id => TurnBoundary::NextTurn,
+        Event::TurnFinished { turn_id: tid, .. } if tid == turn_id => TurnBoundary::Finished,
+        _ => TurnBoundary::Continue,
+    }
 }
 
 /// 已结束轮次必须有明确截止；不能用第一条直聊替代缺失的起点。

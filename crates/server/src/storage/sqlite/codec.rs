@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{Connection, Executor, FromRow, Sqlite, SqliteConnection};
 
-use crate::storage::traits::{StoreError, StoredLink};
+use crate::storage::traits::{AgentProfile, StoreError, StoredLink};
 
 pub(super) const SCHEMA_VERSION: i64 = 4;
 
@@ -29,7 +29,7 @@ pub(super) const SCHEMA: &[&str] = &[
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
-        context_tier TEXT, agent_profiles_json TEXT, handoff_after_seq INTEGER, \
+        context_tier TEXT, agent_profiles_json TEXT, \
         auto_continue_paused INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX idx_sessions_parent_id ON sessions(parent_id)",
     "CREATE TABLE collab_turns (\
@@ -47,9 +47,8 @@ pub(super) const SCHEMA: &[&str] = &[
         session_id TEXT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)",
     "CREATE INDEX idx_events_session_seq ON events(session_id, seq)",
     "CREATE INDEX idx_events_session_type_seq ON events(session_id, event_type, seq)",
-    "CREATE INDEX idx_events_type_ts ON events(event_type, ts)",
     "CREATE TABLE links (\
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
         last_seen_at INTEGER NOT NULL)",
     "CREATE TABLE external_mcps (\
@@ -124,8 +123,8 @@ pub(super) fn codec_err(err: serde_json::Error) -> StoreError {
     StoreError::Codec(err.to_string())
 }
 
-pub(super) fn event_type_name(event: &Event) -> &'static str {
-    match event {
+pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
+    Some(match event {
         Event::HubInvalidated { .. } => "hub_invalidated",
         Event::SessionUpdated { .. } => "session_updated",
         Event::CollabTurnUpdated { .. } => "collab_turn_updated",
@@ -145,11 +144,11 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::AgentSwitched { .. } => "agent_switched",
         Event::ContextUpdated { .. } => "context_updated",
         Event::TurnFinished { .. } => "turn_finished",
-        Event::WebScreencastFrame { .. } => "web_screencast_frame",
-        Event::WebPreviewFailed { .. } => "web_preview_failed",
-        Event::WebTargetsChanged { .. } => "web_targets_changed",
-        Event::BgTasksChanged => "bg_tasks_changed",
-    }
+        Event::WebScreencastFrame { .. }
+        | Event::WebPreviewFailed { .. }
+        | Event::WebTargetsChanged { .. }
+        | Event::BgTasksChanged => return None,
+    })
 }
 
 pub(super) fn enum_token<T: Serialize>(value: &T) -> Result<String, StoreError> {
@@ -193,7 +192,7 @@ pub(super) fn like_pattern(query: &str) -> String {
 impl SessionRow {
     pub(super) fn into_session(self) -> Result<Session, StoreError> {
         let cwd = (!self.cwd.trim().is_empty()).then_some(self.cwd);
-        let profiles: Vec<crate::storage::traits::AgentCheckpoint> = self
+        let profiles: Vec<AgentProfile> = self
             .agent_profiles_json
             .as_deref()
             .map(serde_json::from_str)
@@ -405,6 +404,7 @@ pub(super) async fn init_schema_with(
 ) -> Result<(), StoreError> {
     // 先只读检查，拒绝旧库或未知版本时不开启写事务、不改写原文件。
     if matches!(inspect_schema(conn).await?, SchemaState::ReadyV4) {
+        cleanup_legacy_v4_artifacts(conn).await?;
         return Ok(());
     }
 
@@ -417,6 +417,7 @@ pub(super) async fn init_schema_with(
         tx.commit()
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
+        cleanup_legacy_v4_artifacts(conn).await?;
         return Ok(());
     }
     for stmt in stmts {
@@ -480,17 +481,10 @@ pub(super) async fn write_event<'a>(
     session_id: Option<&'a str>,
     event: Event,
 ) -> Result<EventEnvelope, StoreError> {
-    if matches!(
-        event,
-        Event::WebScreencastFrame { .. }
-            | Event::WebPreviewFailed { .. }
-            | Event::WebTargetsChanged { .. }
-            | Event::BgTasksChanged
-    ) {
+    let Some(event_type) = event_type_name(&event) else {
         return Err(StoreError::Codec("瞬态工作区事件禁止写入持久事件流".into()));
-    }
+    };
     let ts = chrono::Utc::now().timestamp_millis();
-    let event_type = event_type_name(&event);
     let stored = super::attachments::externalize_for_storage(attachments_dir, &event)?;
     let payload = serde_json::to_string(stored.as_ref().unwrap_or(&event)).map_err(codec_err)?;
     let result = sqlx::query(
@@ -510,4 +504,34 @@ pub(super) async fn write_event<'a>(
         session_id: session_id.map(str::to_owned),
         event,
     })
+}
+
+/// 同代 v4 存量库平滑瘦身（保持 `user_version = 4` 不变、零数据清空）：
+/// - 安全移除已废弃的高写放大索引 `idx_events_type_ts`；
+/// - 若 `links` 表仍残留已退役的 `level` 列则原地删列，避免新写入触发 `NOT NULL` 约束失败。
+async fn cleanup_legacy_v4_artifacts(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+    let has_dead_idx: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_type_ts'",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|err| StoreError::Init(err.to_string()))?;
+    if has_dead_idx.is_some() {
+        sqlx::query("DROP INDEX IF EXISTS idx_events_type_ts")
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+    }
+    let link_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(links)")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+    if link_cols.iter().any(|col| col.1 == "level") {
+        sqlx::query("ALTER TABLE links DROP COLUMN level")
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| StoreError::Init(err.to_string()))?;
+    }
+    Ok(())
 }

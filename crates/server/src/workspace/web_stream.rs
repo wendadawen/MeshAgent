@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent, WebCdpNavAction};
+use mesh_protocol::{Event, EventEnvelope, WebCdpInputEvent};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -34,9 +34,14 @@ pub(super) enum CdpLoopExit {
     FrameUnavailable,
 }
 
+pub(super) enum CdpNav {
+    Goto(String),
+    Reload,
+}
+
 pub(super) enum CdpControl {
     Input(WebCdpInputEvent),
-    Navigate(WebCdpNavAction),
+    Navigate(CdpNav),
     Resize(CdpViewport),
     ExtractSelection {
         reply: oneshot::Sender<Result<String, WorkspaceError>>,
@@ -121,7 +126,6 @@ where
     }
 
     let mut cur_url = String::new();
-    let mut cur_title = String::new();
 
     loop {
         let refine_sleep = async {
@@ -267,18 +271,8 @@ where
                             return CdpLoopExit::Disconnected;
                         }
                         let (method, params) = match act {
-                            WebCdpNavAction::Goto { url } => {
-                                ("Page.navigate", json!({ "url": url }))
-                            }
-                            WebCdpNavAction::Reload => ("Page.reload", json!({})),
-                            WebCdpNavAction::Back => (
-                                "Runtime.evaluate",
-                                json!({ "expression": "history.back()" }),
-                            ),
-                            WebCdpNavAction::Forward => (
-                                "Runtime.evaluate",
-                                json!({ "expression": "history.forward()" }),
-                            ),
+                            CdpNav::Goto(url) => ("Page.navigate", json!({ "url": url })),
+                            CdpNav::Reload => ("Page.reload", json!({})),
                         };
                         let msg = send_cmd(next_id, method, params);
                         next_id += 1;
@@ -368,7 +362,7 @@ where
                                 event: Event::WebScreencastFrame {
                                     tab_id: tab_id.clone(),
                                     target_url: cur_url.clone(),
-                                    title: cur_title.clone(),
+                                    title: String::new(),
                                     image_base64: data.to_owned(),
                                     width: vp.width,
                                     height: vp.height,
@@ -443,9 +437,6 @@ where
                             .pointer("/metadata/deviceHeight")
                             .and_then(Value::as_u64)
                             .unwrap_or(vp.height as u64) as u32;
-                        if cur_title.is_empty() {
-                            cur_title = cur_url.clone();
-                        }
                         ever_emitted_frame = true;
                         last_frame_at = Some(tokio::time::Instant::now());
                         consecutive_shot_errors = 0;
@@ -456,7 +447,7 @@ where
                             event: Event::WebScreencastFrame {
                                 tab_id: tab_id.clone(),
                                 target_url: cur_url.clone(),
-                                title: cur_title.clone(),
+                                title: String::new(),
                                 image_base64: data.to_owned(),
                                 width,
                                 height,

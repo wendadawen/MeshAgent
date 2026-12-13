@@ -95,8 +95,13 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
     let child_a = spawn_child(&m, &parent_a.id, "A子", cwd.clone()).await?;
     let child_b = spawn_child(&m, &parent_b.id, "B子", cwd).await?;
 
+    m.set_delegated_models(std::collections::BTreeMap::from([(
+        ProviderKind::Mock,
+        vec!["fake-model".into()],
+    )]))
+    .await;
     for (pid, cid) in [(&parent_a.id, &child_a), (&parent_b.id, &child_b)] {
-        m.dispatch_child_turn(pid, cid, Uuid::new_v4(), "ask")
+        m.dispatch_collab_turn(pid, cid, Uuid::new_v4(), "ask")
             .await?;
         wait_ev(
             &mut rx,

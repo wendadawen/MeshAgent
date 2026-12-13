@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::claude::find_claude_bin;
 use crate::process::run_short;
+use crate::quota::{normalize_epoch_ms, quota_bucket, used_to_remaining};
 use crate::traits::ProviderQuotaSnapshot;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,7 +59,7 @@ pub(super) async fn probe_claude_quota(cache: &ClaudeQuotaCache) -> ProviderQuot
     let Ok(bin) = find_claude_bin() else {
         return ProviderQuotaSnapshot::default();
     };
-    let auth_probe = run_short(&bin, &["auth", "status", "--json"], None, STATUS_TIMEOUT).await;
+    let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
     let (logged_in, plan_label, clear_on_logout) = match auth_probe {
         Ok(out) if out.success => {
             let (ok, plan) = parse_auth_status(&out.stdout);
@@ -147,24 +148,13 @@ fn parse_window(label: &str, win: &Value) -> Option<QuotaBucket> {
         let util = win.get("utilization").and_then(Value::as_f64)?;
         if util <= 1.0 { util * 100.0 } else { util }
     };
-    let remaining_percent = Some((100.0 - used_pct).round().clamp(0.0, 100.0) as u8);
+    let remaining_percent = Some(used_to_remaining(used_pct));
     let resets_at = win
         .get("resets_at")
         .or_else(|| win.get("resetsAt"))
         .and_then(Value::as_i64)
-        .map(|ts| {
-            if ts > 0 && ts < 10_000_000_000 {
-                ts.saturating_mul(1000)
-            } else {
-                ts
-            }
-        });
-    Some(QuotaBucket {
-        label: label.to_owned(),
-        remaining_percent,
-        resets_at,
-        detail: None,
-    })
+        .map(normalize_epoch_ms);
+    Some(quota_bucket(label, remaining_percent, resets_at, None))
 }
 
 #[cfg(test)]

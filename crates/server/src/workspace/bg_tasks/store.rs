@@ -5,19 +5,20 @@
 //! - 每步先核实真实目录与普通文件（拒绝软链，绝不对软链执行 `chmod` 或删除）；
 //! - 写前与读时共用同一大小上限，通过同目录唯一临时文件原子替换，磁盘 I/O 卸载到 `spawn_blocking`。
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use mesh_protocol::{BgTaskKind, BgTaskStatus};
 use serde::{Deserialize, Serialize};
 
+use crate::workspace::private_fs::{
+    ensure_runtime_subdir, remove_verified_file, write_private_atomic,
+};
+
 pub(super) const SNAPSHOT_VERSION: u32 = 1;
 pub(super) const MAX_PERSISTED_LOG_BYTES: usize = 64 * 1024;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct SessionSnapshot {
@@ -135,30 +136,8 @@ impl SnapshotStore {
                 ),
             ));
         }
-        self.ensure_protected_dirs()?;
-        if let Ok(meta) = fs::symlink_metadata(&target)
-            && (meta.file_type().is_symlink() || !meta.is_file())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "快照目标为符号链接或非普通文件",
-            ));
-        }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self
-            .root_dir()
-            .join(format!(".{session_id}.{}.{seq}.tmp", std::process::id()));
-        let write_res = (|| -> io::Result<()> {
-            let mut file = open_private_new(&tmp_path)?;
-            file.write_all(&payload)?;
-            file.flush()?;
-            // 仅允许原子 rename 替换；失败时绝不删除原 target 重试，保住旧快照。
-            fs::rename(&tmp_path, &target)
-        })();
-        if write_res.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_res
+        ensure_runtime_subdir(&self.data_dir, Some("bg-tasks"))?;
+        write_private_atomic(&target, &payload)
     }
 
     fn list_session_files_sync(&self) -> Vec<(String, PathBuf)> {
@@ -233,13 +212,6 @@ impl SnapshotStore {
         Some(snapshot)
     }
 
-    fn ensure_protected_dirs(&self) -> io::Result<()> {
-        ensure_real_dir(&self.data_dir, false)?;
-        ensure_real_dir(&self.runtime_dir(), true)?;
-        ensure_real_dir(&self.root_dir(), true)?;
-        Ok(())
-    }
-
     /// 核实 `runtime/` 与 `runtime/bg-tasks/` 若已存在则均为真实目录（绝不穿越软链）。
     fn verify_existing_protected_dirs(&self) -> io::Result<bool> {
         for dir in [self.runtime_dir(), self.root_dir()] {
@@ -265,96 +237,8 @@ impl SnapshotStore {
         if path.parent() != Some(self.root_dir().as_path()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "快照路径越界"));
         }
-        match fs::symlink_metadata(path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => fs::remove_file(path),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "拒绝删除符号链接或非普通文件",
-            )),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        }
+        remove_verified_file(path)
     }
-}
-
-/// 仅对已核实非软链的真实目录建目录/收敛权限，新建时原子指定 `0o700`。
-fn ensure_real_dir(dir: &Path, private: bool) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
-            if private {
-                restrict_verified_dir_mode(dir)?;
-            }
-            Ok(())
-        }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("路径为符号链接或非目录: {}", dir.display()),
-        )),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => create_dir_atomic(dir, private),
-        Err(err) => Err(err),
-    }
-}
-
-fn create_dir_atomic(dir: &Path, private: bool) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    match builder.create(dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(dir)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("路径为符号链接或非目录: {}", dir.display()),
-                ));
-            }
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(unix)]
-fn restrict_verified_dir_mode(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "拒绝修改符号链接或非目录权限",
-        ));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn restrict_verified_dir_mode(_dir: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_private_new(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_private_new(path: &Path) -> io::Result<fs::File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 async fn run_blocking<T, F>(op: F) -> io::Result<T>

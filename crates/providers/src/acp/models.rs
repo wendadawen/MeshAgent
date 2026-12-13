@@ -1,4 +1,4 @@
-//! ACP 模型清单解析与映射：支持扁平后缀变体、括号参数重写与服务端白名单精确回退。
+//! ACP 模型清单解析与映射：支持扁平后缀变体与参数化模型族匹配。
 
 use serde_json::Value;
 
@@ -37,7 +37,7 @@ pub(crate) fn parse_available_models(result: &Value) -> Vec<AcpModel> {
     models
 }
 
-/// 将「模型族 + 推理强度 + 快速档 + 思考模式 + 上下文窗口档位」映射到 ACP `availableModels` 中的真实 `modelId`。
+/// 将「模型族 + 推理强度 + 快速档 + 思考模式 + 上下文窗口档位」映射到 ACP 服务端声明的真实 `modelId`。
 pub(crate) fn default_resolve_model(
     requested: &str,
     effort: Option<&str>,
@@ -46,36 +46,8 @@ pub(crate) fn default_resolve_model(
     context_tier: Option<&str>,
     available: &[AcpModel],
 ) -> Option<String> {
-    let effort_lower = normalize_effort(effort);
-    let tier_lower = normalize_effort(context_tier);
-    let found = find_matching_available(
-        requested,
-        effort_lower.as_deref(),
-        fast,
-        thinking,
-        tier_lower.as_deref(),
-        available,
-    )?;
-    Some(rewrite_bracket_params(
-        &found.id,
-        effort_lower.as_deref(),
-        fast,
-        thinking,
-        tier_lower.as_deref(),
-    ))
-}
-
-/// 返回 ACP 服务端原样声明的匹配模型 ID（不重写括号参数，供服务端白名单校验时回退）。
-pub(crate) fn find_exact_available_model(
-    requested: &str,
-    effort: Option<&str>,
-    fast: bool,
-    thinking: bool,
-    context_tier: Option<&str>,
-    available: &[AcpModel],
-) -> Option<String> {
-    let effort_lower = normalize_effort(effort);
-    let tier_lower = normalize_effort(context_tier);
+    let effort_lower = normalize_token(effort);
+    let tier_lower = normalize_token(context_tier);
     find_matching_available(
         requested,
         effort_lower.as_deref(),
@@ -84,10 +56,10 @@ pub(crate) fn find_exact_available_model(
         tier_lower.as_deref(),
         available,
     )
-    .map(|m| m.id.clone())
+    .map(|found| found.id.clone())
 }
 
-/// 从参数化模型 ID 中提取 `context=...` 上下文窗口档位（如 `"256k"` / `"300k"` / `"1m"`）。
+/// 从探测返回的括号参数化模型 ID 中提取 `context=...` 上下文窗口档位（如 `"256k"` / `"300k"` / `"1m"`）。
 pub(crate) fn extract_context_tier(model_id: &str) -> Option<String> {
     let open = model_id.find('[')?;
     let close_rel = model_id[open + 1..].find(']')?;
@@ -106,9 +78,18 @@ pub(crate) fn extract_context_tier(model_id: &str) -> Option<String> {
     None
 }
 
-fn normalize_effort(effort: Option<&str>) -> Option<String> {
-    effort
-        .map(str::trim)
+/// 提取模型 ID 去除 `[...]` 后的规范化主干名（小写）。
+pub(crate) fn model_stem(model_id: &str) -> String {
+    model_id
+        .split('[')
+        .next()
+        .unwrap_or(model_id)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn normalize_token(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
         .filter(|e| !e.is_empty())
         .map(str::to_ascii_lowercase)
 }
@@ -194,80 +175,6 @@ fn find_matching_available<'a>(
     })
 }
 
-/// 按用户指定的 `effort`/`fast`/`thinking`/`context_tier` 重写参数化模型 ID 中的 `[k=v,...]` 片段。
-fn rewrite_bracket_params(
-    template: &str,
-    effort: Option<&str>,
-    fast: bool,
-    thinking: bool,
-    context_tier: Option<&str>,
-) -> String {
-    let Some(open) = template.find('[') else {
-        return template.to_owned();
-    };
-    let Some(close_rel) = template[open + 1..].find(']') else {
-        return template.to_owned();
-    };
-    let close = open + 1 + close_rel;
-    let inner = &template[open + 1..close];
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_effort = false;
-    let mut has_fast = false;
-    let mut has_thinking = false;
-    for raw in inner.split(',') {
-        let item = raw.trim();
-        if item.is_empty() {
-            continue;
-        }
-        if let Some((k, _)) = item.split_once('=') {
-            let key = k.trim();
-            if key == "reasoning_effort" || key == "effort" || key == "reasoning" {
-                has_effort = true;
-                if let Some(eff) = effort {
-                    parts.push(format!("{key}={eff}"));
-                } else {
-                    parts.push(item.to_owned());
-                }
-                continue;
-            }
-            if key == "fast" {
-                has_fast = true;
-                parts.push(format!("fast={fast}"));
-                continue;
-            }
-            if key == "thinking" {
-                has_thinking = true;
-                parts.push(format!("thinking={thinking}"));
-                continue;
-            }
-            if key == "context" {
-                if let Some(tier) = context_tier {
-                    parts.push(format!("context={tier}"));
-                } else {
-                    parts.push(item.to_owned());
-                }
-                continue;
-            }
-        }
-        parts.push(item.to_owned());
-    }
-    if !has_effort && let Some(eff) = effort {
-        parts.push(format!("reasoning_effort={eff}"));
-    }
-    if !has_fast && fast {
-        parts.push("fast=true".into());
-    }
-    if !has_thinking && thinking {
-        parts.push("thinking=true".into());
-    }
-    format!(
-        "{}[{}]{}",
-        &template[..open],
-        parts.join(","),
-        &template[close + 1..]
-    )
-}
-
 fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<AcpModel> {
     items
         .into_iter()
@@ -288,15 +195,6 @@ fn collect_model_entries(items: Option<&Vec<Value>>, id_keys: &[&str]) -> Vec<Ac
             })
         })
         .collect()
-}
-
-fn model_stem(model_id: &str) -> String {
-    model_id
-        .split('[')
-        .next()
-        .unwrap_or(model_id)
-        .trim()
-        .to_ascii_lowercase()
 }
 
 fn strip_effort_suffix(name: &str) -> String {

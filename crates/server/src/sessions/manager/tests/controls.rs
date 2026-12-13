@@ -4,9 +4,10 @@ mod archive_order;
 mod boundary;
 mod stop_race;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use mesh_protocol::{CollabTurn, CollabTurnStatus, TurnKind};
+use mesh_protocol::TurnKind;
 use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
@@ -91,162 +92,30 @@ async fn start_blocked(
 
 async fn dispatch_collab_round(
     m: &SessionManager,
-    store: &SqliteStore,
     rx: &mut broadcast::Receiver<EventEnvelope>,
     pair: (&str, &str),
-    round: u32,
     text: &str,
     wait_finish: bool,
 ) -> TestResult {
     let (parent_id, child_id) = pair;
+    m.set_delegated_models(BTreeMap::from([(
+        ProviderKind::Mock,
+        vec!["fake-model".into()],
+    )]))
+    .await;
     let tid = Uuid::new_v4();
-    m.dispatch_child_turn(parent_id, child_id, tid, text)
+    m.dispatch_collab_turn(parent_id, child_id, tid, text)
         .await?;
-    let start = wait_ev(
+    wait_ev(
         rx,
         child_id,
         |e| matches!(e, Event::TurnStarted { turn_id, .. } if turn_id == &tid.to_string()),
     )
     .await?;
-    let (status, end_seq) = if wait_finish {
-        (
-            CollabTurnStatus::Done,
-            Some(wait_done(rx, child_id, false).await?.seq),
-        )
-    } else {
-        (CollabTurnStatus::Running, None)
-    };
-    store
-        .upsert_collab_turn(&CollabTurn {
-            turn_id: tid.to_string(),
-            parent_id: parent_id.to_owned(),
-            child_id: child_id.to_owned(),
-            round,
-            status,
-            start_seq: Some(start.seq),
-            end_seq,
-            summary: None,
-            error: None,
-            handled_at: None,
-            created_at: i64::from(round) * 100,
-            finished_at: end_seq.map(|_| i64::from(round) * 100 + 10),
-        })
-        .await?;
+    if wait_finish {
+        wait_done(rx, child_id, false).await?;
+    }
     Ok(())
-}
-
-/// 最小可门控提问驱动：`"ask"` 触发阻塞提问；可选打断门控用于确定性验证并发暂停/恢复顺序。
-struct QuestionDriver(Option<InterruptGate>);
-struct QuestionSession {
-    tx: mpsc::UnboundedSender<DriverEvent>,
-    gate: Option<InterruptGate>,
-}
-
-impl QuestionSession {
-    fn finish_text(&self, text: String, ok: bool, interrupted: bool) -> Result<(), ProviderError> {
-        if !text.is_empty() {
-            let _ = self.tx.send(DriverEvent::TextDelta { text });
-        }
-        let _ = self.tx.send(DriverEvent::TurnFinished {
-            ok,
-            interrupted,
-            error: None,
-            usage: None,
-        });
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl DriverSession for QuestionSession {
-    async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        let _ = self.tx.send(DriverEvent::ExternalId {
-            external_id: "ext-q".into(),
-        });
-        if input.text == "ask" {
-            let _ = self.tx.send(DriverEvent::QuestionRequested {
-                question_id: "q-1".into(),
-                items: vec![mesh_protocol::QuestionItem {
-                    id: "q1".into(),
-                    prompt: "请确认方案".into(),
-                    options: Vec::new(),
-                    multi_select: false,
-                }],
-                deferred: false,
-            });
-            return Ok(());
-        }
-        self.finish_text(format!("q-echo:{}", input.text), true, false)
-    }
-
-    async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<(), ProviderError> {
-        Ok(())
-    }
-
-    async fn respond_question(&self, _: &str, answer: &str) -> Result<(), ProviderError> {
-        self.finish_text(format!("answered:{answer}"), true, false)
-    }
-
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        if let Some((entered, release)) = &self.gate {
-            entered.notify_one();
-            release.notified().await;
-        }
-        self.finish_text(String::new(), false, true)
-    }
-
-    async fn set_model(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: bool,
-        _: bool,
-        _: Option<&str>,
-    ) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn set_permission(&self, _: PermissionMode) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn compact(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn stop(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl SessionDriver for QuestionDriver {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Mock
-    }
-
-    async fn probe(&self) -> ProviderInfo {
-        FakeDriver {
-            kind: ProviderKind::Mock,
-            opens: Arc::default(),
-            log: Arc::default(),
-            interrupts: Arc::default(),
-            approvals: Arc::default(),
-        }
-        .probe()
-        .await
-    }
-
-    async fn open(
-        &self,
-        _: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        Ok((
-            Box::new(QuestionSession {
-                tx,
-                gate: self.0.clone(),
-            }),
-            rx,
-        ))
-    }
 }
 
 async fn question_manager(
@@ -258,7 +127,10 @@ async fn question_manager(
     tokio::fs::create_dir_all(&work_dir).await?;
     let store = Arc::new(SqliteStore::open_in_memory().await?);
     let mut reg = ProviderRegistry::new();
-    reg.register(Arc::new(QuestionDriver(gate)));
+    reg.register(Arc::new(FakeDriver {
+        interrupt_gate: gate,
+        ..FakeDriver::new(ProviderKind::Mock)
+    }));
     let m = Arc::new(SessionManager::new(store.clone(), Arc::new(reg), data_dir));
     m.set_extra_mcp_provider(Arc::new(|_| Vec::new())).await;
     Ok((m, store, root, work_dir))
@@ -416,35 +288,9 @@ async fn archive_and_restore_cascade_attached_children_and_guard_ownership() -> 
     let child = spawn_child(m, &parent.id, "直属子", child_cwd).await?;
     let other = m.create_session(mock_params(cwd, None, None)).await?;
     start_blocked(m, &mut rx, &other.id).await?;
-
-    // 模拟非直属会话进入级联归档入口：锁内按归属核对跳过，不中断不归档不报失败。
-    m.archive_attached_child(&other.id, &parent.id).await?;
-    let other_still_live = m.get_session(&other.id).await?;
-    assert!(
-        !other_still_live.archived && other_still_live.status == SessionStatus::WaitingApproval
-    );
-
     start_blocked(m, &mut rx, &parent.id).await?;
-    dispatch_collab_round(
-        m,
-        &h.store,
-        &mut rx,
-        (&parent.id, &child),
-        1,
-        "done-round",
-        true,
-    )
-    .await?;
-    dispatch_collab_round(
-        m,
-        &h.store,
-        &mut rx,
-        (&parent.id, &child),
-        2,
-        "block",
-        false,
-    )
-    .await?;
+    dispatch_collab_round(m, &mut rx, (&parent.id, &child), "done-round", true).await?;
+    dispatch_collab_round(m, &mut rx, (&parent.id, &child), "block", false).await?;
 
     let archived = m.archive_session(&parent.id, true).await?;
     assert!(archived.archived && archived.status == SessionStatus::Idle);

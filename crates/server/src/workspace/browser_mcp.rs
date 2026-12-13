@@ -1,44 +1,20 @@
-//! `mesh-server browser-mcp` 轻量外部 MCP 代理：
+//! `mesh-server browser-mcp` 轻量外部 MCP 透传进程：
 //!
 //! - 不内置任何浏览器自动化引擎，完全透传给标准外部 `@playwright/mcp@latest`；
-//! - 会话未调用浏览器工具时不拉起 Chrome（零内存占用）；
-//! - Agent 首次发起 `tools/call` 时自动按需拉起/复用宿主机共享 Chrome（`~/.meshagent/v4/browser-profile`），
-//!   让 Agent 与桌面/手机「网页」标签始终操控同一持久化浏览器。
+//! - 强制使用 Hub 签发的会话隔离回环 `--cdp-endpoint`，由 Hub 独占拉起隔离 Chrome for Testing / Chromium 并按根会话隔离标签页。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-
-use crate::workspace::web_browser::{
-    discover_existing_cdp, ensure_detached_browser_on_port, pick_cdp_port,
-};
 
 /// 启动默认共享浏览器 MCP 透明桥接进程（stdin/stdout 对接 Agent CLI，下游对接 `@playwright/mcp`）。
 ///
-/// 若传入 Hub 签发的会话专属 `cdp_endpoint`（回环代理），则直接透传给 `@playwright/mcp`，
-/// 由代理按需确保 Chrome 就绪并按根会话隔离标签页；否则回退至旧版端口自动探测模式。
+/// 强制要求传入 Hub 签发的回环 `--cdp-endpoint` 代理地址，拒绝无代理端口探测与非本机地址。
 pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Result<(), String> {
-    let (endpoint, managed_local_port) = match cdp_endpoint.map(str::trim).filter(|s| !s.is_empty())
-    {
-        Some(custom) => {
-            if !custom.starts_with("http://127.0.0.1:") && !custom.starts_with("http://localhost:")
-            {
-                return Err(format!("安全策略拒绝非本机回环 CDP 代理地址: {custom}"));
-            }
-            (custom.to_owned(), None)
-        }
-        None => {
-            let port = match discover_existing_cdp().await {
-                Some((p, _)) => p,
-                None => pick_cdp_port().map_err(|err| err.to_string())?,
-            };
-            (format!("http://127.0.0.1:{port}"), Some(port))
-        }
-    };
+    let endpoint = validate_cdp_endpoint(cdp_endpoint)?;
     let enriched_path = mesh_execution::tool_search_path().unwrap_or_default();
     let npx = find_npx_binary(&enriched_path)
         .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
@@ -51,7 +27,7 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Res
         "-y",
         "@playwright/mcp@latest",
         "--cdp-endpoint",
-        &endpoint,
+        endpoint,
         "--output-dir",
         &output_dir_str,
     ])
@@ -79,25 +55,17 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Res
         let mut out = tokio::io::stdout();
         let mut buf = [0u8; 16 * 1024];
         while let Ok(n) = child_stdout.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            if out.write_all(&buf[..n]).await.is_err() || out.flush().await.is_err() {
+            if n == 0 || out.write_all(&buf[..n]).await.is_err() || out.flush().await.is_err() {
                 break;
             }
         }
     });
 
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = stdin_lines.next_line().await {
-        if let Some(port) = managed_local_port
-            && is_tools_call_line(&line)
-            && let Err(err) = ensure_detached_browser_on_port(data_dir, port).await
-        {
-            eprintln!("mesh-server browser-mcp 拉起宿主机 Chrome 失败: {err}");
-        }
-        if child_stdin.write_all(line.as_bytes()).await.is_err()
-            || child_stdin.write_all(b"\n").await.is_err()
+    let mut stdin = tokio::io::stdin();
+    let mut buf = [0u8; 16 * 1024];
+    while let Ok(n) = stdin.read(&mut buf).await {
+        if n == 0
+            || child_stdin.write_all(&buf[..n]).await.is_err()
             || child_stdin.flush().await.is_err()
         {
             break;
@@ -117,15 +85,15 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: Option<&str>) -> Res
     Ok(())
 }
 
-fn is_tools_call_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.contains("tools/call") {
-        return false;
+fn validate_cdp_endpoint(cdp_endpoint: Option<&str>) -> Result<&str, String> {
+    let endpoint = cdp_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少 Hub 签发的 --cdp-endpoint 回环代理地址".to_owned())?;
+    if !endpoint.starts_with("http://127.0.0.1:") && !endpoint.starts_with("http://localhost:") {
+        return Err(format!("安全策略拒绝非本机回环 CDP 代理地址: {endpoint}"));
     }
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_owned))
-        .is_some_and(|m| m == "tools/call")
+    Ok(endpoint)
 }
 
 fn find_npx_binary(enriched_path: &OsString) -> Option<PathBuf> {
@@ -150,18 +118,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_only_jsonrpc_tools_call_requests() {
-        assert!(is_tools_call_line(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_navigate"}}"#
-        ));
-        assert!(!is_tools_call_line(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#
-        ));
-        assert!(!is_tools_call_line(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
-        ));
-        assert!(!is_tools_call_line(
-            r#"{"jsonrpc":"2.0","id":4,"result":{"note":"mentions tools/call in text"}}"#
-        ));
+    fn requires_loopback_cdp_endpoint() {
+        assert!(validate_cdp_endpoint(None).is_err());
+        assert!(validate_cdp_endpoint(Some("   ")).is_err());
+        assert!(validate_cdp_endpoint(Some("http://192.168.1.2:9222/tok")).is_err());
+        assert_eq!(
+            validate_cdp_endpoint(Some("http://127.0.0.1:41234/tok")).ok(),
+            Some("http://127.0.0.1:41234/tok")
+        );
     }
 }

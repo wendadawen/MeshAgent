@@ -1,28 +1,30 @@
 //! Agent 厂商驱动与标准会话执行层。
 //!
 //! 内部四层清晰分离（单向无环）：
-//! - `process`：OS 子进程探测、敏感环境清理与回收；
+//! - `process` / `quota` / `question` / `session_kit`：OS 子进程探测、环境整理与公共会话原语；
 //! - `stdio`：双向 NDJSON 与 JSON-RPC 2.0 通道；
 //! - `acp`：标准 ACP 常驻会话引擎（Cursor / Antigravity 共用）；
 //! - `cursor` / `agy` / `codex` / `claude` / `mock`：各厂商薄适配实现。
 //!
-//! 上层仅依赖 `traits.rs` 中的冻结抽象接口。
+//! 上层仅依赖根部重导出接口与 `auto_compact`。
 
 pub(crate) mod acp;
-pub mod agy;
+mod agy;
 pub mod auto_compact;
-pub mod claude;
-pub mod codex;
-pub mod cursor;
-pub mod mock;
+mod claude;
+mod codex;
+mod cursor;
+mod mock;
 pub(crate) mod process;
 pub(crate) mod question;
-pub mod registry;
+pub(crate) mod quota;
+mod registry;
+pub(crate) mod session_kit;
 pub(crate) mod stdio;
-pub mod traits;
+pub(crate) mod traits;
 
 pub use agy::AgyDriver;
-pub use auto_compact::normalize_auto_compact;
+pub use auto_compact::{auto_compact_spec, normalize_auto_compact, resolve_launch_auto_compact};
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use cursor::CursorDriver;

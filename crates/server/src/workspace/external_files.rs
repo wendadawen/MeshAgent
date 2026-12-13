@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::workspace::file_content::is_preview_image_path;
 use crate::workspace::traits::WorkspaceError;
 
 /// 判断请求路径是否为宿主机绝对路径或 `~/` 主目录路径。
@@ -33,7 +34,7 @@ pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, WorkspaceError> {
     Ok(PathBuf::from(trimmed))
 }
 
-fn home_dir() -> Result<PathBuf, WorkspaceError> {
+pub(super) fn home_dir() -> Result<PathBuf, WorkspaceError> {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
@@ -116,27 +117,19 @@ fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
     }
     let subdir = path.components().nth(sessions.components().count() + 1);
     !subdir.is_some_and(|part| {
-        ["workspace", "worktree"].iter().any(|allowed| {
-            if cfg!(any(target_os = "macos", target_os = "windows")) {
-                part.as_os_str().eq_ignore_ascii_case(*allowed)
-            } else {
-                part.as_os_str() == *allowed
-            }
-        })
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            part.as_os_str().eq_ignore_ascii_case("workspace")
+        } else {
+            part.as_os_str() == "workspace"
+        }
     })
 }
 
-/// 硬安全黑名单：任何角色、无论相对路径还是绝对路径，绝不允许通过预览/搜索接口读取宿主机凭据/私钥/数据库。
+/// 硬安全黑名单：无论相对路径还是绝对路径，绝不允许通过预览或搜索接口读取宿主机凭据、私钥与数据库。
 pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
     if !data_dir.as_os_str().is_empty() {
         let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-        for sub in [
-            "secrets",
-            "bg-tokens",
-            "runtime",
-            "browser-profile",
-            "background-tasks",
-        ] {
+        for sub in ["secrets", "bg-tokens", "runtime", "browser-profile"] {
             if path_starts_with_safe(canon_path, &canon_data.join(sub)) {
                 return true;
             }
@@ -221,7 +214,7 @@ pub fn is_sensitive_path(canon_path: &Path, data_dir: &Path) -> bool {
         || lower.ends_with(".kdbx")
 }
 
-/// 已知 Agent 报告与计划产物目录白名单（跨角色直接可预览）。
+/// 已知 Agent 报告与计划产物目录白名单（无需引用直接可预览）。
 pub fn is_agent_artifact_path(canon_path: &Path) -> bool {
     let Ok(home) = home_dir().and_then(|path| {
         std::fs::canonicalize(path).map_err(|err| WorkspaceError::Io(err.to_string()))
@@ -294,18 +287,6 @@ fn cursor_canvas_artifact_in(
         _ => return None,
     }
     Some((target, source))
-}
-
-fn is_preview_image_ext(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico"
-    )
 }
 
 fn is_path_body_char(c: char) -> bool {
@@ -397,7 +378,7 @@ pub fn is_path_mentioned_in_texts(canon_path: &Path, raw_path: &str, texts: &[St
     {
         return true;
     }
-    if is_preview_image_ext(canon_path)
+    if is_preview_image_path(canon_path)
         && let Some(parent) = canon_path.parent()
     {
         let dir_prefixes = candidate_path_needles(parent, "")

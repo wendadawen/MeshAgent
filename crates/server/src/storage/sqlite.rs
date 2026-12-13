@@ -10,12 +10,11 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::storage::secrets::{ensure_private_dir, precreate_private_file, tighten_private_file};
-use crate::storage::traits::{SessionHandoff, Store, StoreError, StoredLink};
+use crate::storage::traits::{AgentProfile, Store, StoreError, StoredLink};
 
 mod attachments;
 mod codec;
 mod collab;
-mod collab_lifecycle;
 mod links;
 mod queries;
 
@@ -166,45 +165,22 @@ impl Store for SqliteStore {
         codec::write_session(&self.pool, session).await
     }
 
-    async fn get_session_handoff(&self, session_id: &str) -> Result<SessionHandoff, StoreError> {
-        queries::get_session_handoff(&self.pool, session_id).await
+    async fn get_agent_profiles(&self, session_id: &str) -> Result<Vec<AgentProfile>, StoreError> {
+        queries::get_agent_profiles(&self.pool, session_id).await
     }
 
-    async fn set_handoff_after_seq(
-        &self,
-        session_id: &str,
-        after_seq: Option<u64>,
-    ) -> Result<(), StoreError> {
-        queries::set_handoff_after_seq(&self.pool, session_id, after_seq).await
-    }
-
-    async fn save_session_handoff_events(
+    async fn save_session_switch_events(
         &self,
         session: &Session,
-        handoff: &SessionHandoff,
+        profiles: &[AgentProfile],
         events: Vec<Event>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        queries::save_session_handoff_events(
+        queries::save_session_switch_events(
             &self.pool,
             self.attachments_dir.as_deref(),
             session,
-            handoff,
+            profiles,
             events,
-        )
-        .await
-    }
-
-    async fn save_session_events(
-        &self,
-        session: &Session,
-        events: Vec<Event>,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        queries::save_session_events_and_resume(
-            &self.pool,
-            self.attachments_dir.as_deref(),
-            session,
-            events,
-            false,
         )
         .await
     }
@@ -312,10 +288,7 @@ impl Store for SqliteStore {
         .map_err(query_err)?;
         if !rows.is_empty() {
             sqlx::query(
-                "UPDATE sessions SET status = 'idle', updated_at = ?, \
-                    external_id = CASE WHEN handoff_after_seq IS NULL THEN external_id ELSE NULL END, \
-                    context_used = CASE WHEN handoff_after_seq IS NULL THEN context_used ELSE NULL END, \
-                    handoff_after_seq = CASE WHEN handoff_after_seq IS NULL THEN NULL ELSE 0 END \
+                "UPDATE sessions SET status = 'idle', updated_at = ? \
                  WHERE status IN ('running', 'waiting_approval')",
             )
             .bind(now)
@@ -323,7 +296,7 @@ impl Store for SqliteStore {
             .await
             .map_err(query_err)?;
         }
-        collab_lifecycle::close_running_turns_on_restart(&mut tx, now).await?;
+        collab::close_running_turns_on_restart(&mut tx, now).await?;
         tx.commit().await.map_err(query_err)?;
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
@@ -348,8 +321,30 @@ impl Store for SqliteStore {
         collab::set_auto_continue_paused(&self.pool, session_id, paused).await
     }
 
+    async fn try_pause_auto_continue(&self, session_id: &str) -> Result<bool, StoreError> {
+        collab::try_pause_auto_continue(&self.pool, session_id).await
+    }
+
     async fn upsert_collab_turn(&self, turn: &CollabTurn) -> Result<CollabTurn, StoreError> {
         collab::upsert_turn(&self.pool, turn).await
+    }
+
+    async fn get_collab_turn(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: Option<&str>,
+    ) -> Result<Option<CollabTurn>, StoreError> {
+        collab::get_turn(&self.pool, parent_id, child_id, turn_id).await
+    }
+
+    async fn next_collab_round(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<u32>, StoreError> {
+        collab::next_round(&self.pool, parent_id, child_id, turn_id).await
     }
 
     async fn list_collab_turns(
@@ -366,8 +361,16 @@ impl Store for SqliteStore {
         parent_id: &str,
         turn_ids: &[String],
         now: i64,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<Vec<CollabTurn>, StoreError> {
         collab::mark_turns_handled(&self.pool, parent_id, turn_ids, now).await
+    }
+
+    async fn close_and_handle_parent_collab_turns(
+        &self,
+        parent_id: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        collab::close_and_handle_parent_turns(&self.pool, parent_id, now).await
     }
 
     async fn append_event(
@@ -456,62 +459,6 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn history_receipt(
-        &self,
-        recipient: &str,
-        seq: u64,
-    ) -> Result<Option<EventEnvelope>, StoreError> {
-        let row: Option<EventRow> = sqlx::query_as(
-            "SELECT seq, ts, session_id, payload_json FROM events
-             WHERE session_id = ?1 AND seq = ?2 AND event_type = 'approval_resolved'
-             AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = ?1
-               AND seq > ?2 AND event_type = 'session_cleared')",
-        )
-        .bind(recipient)
-        .bind(as_i64(seq, "seq")?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(query_err)?;
-        let dir = self.attachments_dir.as_deref();
-        match row {
-            Some(r) => r.into_envelope(dir),
-            None => Ok(None),
-        }
-    }
-
-    async fn snapshot_dialogue(
-        &self,
-        session_id: &str,
-        cutoff: u64,
-        before: u64,
-        limit: u32,
-    ) -> Result<Vec<EventEnvelope>, StoreError> {
-        // UserMessage 也用于后台唤醒。其紧随的 TurnStarted 必须已在授权前落盘并且是聊天轮次。
-        // 用固定的 cutoff 计算清屏下界，不能用客户端传来的翻页游标绕过它。
-        let rows: Vec<EventRow> = sqlx::query_as(
-            r#"SELECT e.seq, e.ts, e.session_id, json_remove(e.payload_json, '$.images') AS payload_json
-            FROM events e WHERE e.session_id = ?1 AND e.seq < MIN(?2, ?3)
-            AND e.seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id = ?1
-                AND event_type = 'session_cleared' AND seq < ?2), 0)
-            AND (e.event_type IN ('text_delta', 'user_steered')
-              OR (e.event_type = 'question_resolved' AND json_extract(e.payload_json, '$.resolved_by') = 'human')
-              OR (e.event_type = 'user_message' AND (
-                SELECT CASE WHEN t.event_type='turn_started' THEN COALESCE(json_extract(t.payload_json, '$.kind'), 'chat') END FROM events t
-                WHERE t.session_id = ?1 AND t.seq > e.seq AND t.seq < ?2
-                AND t.event_type IN ('turn_started', 'user_message') ORDER BY t.seq LIMIT 1
-              ) = 'chat'))
-            ORDER BY e.seq DESC LIMIT ?4"#,
-        )
-        .bind(session_id)
-        .bind(as_i64(cutoff, "cutoff")?)
-        .bind(as_i64(before, "before")?)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(query_err)?;
-        decode_envelopes(rows, None)
-    }
-
     async fn latest_seq(&self) -> Result<u64, StoreError> {
         let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events")
             .fetch_one(&self.pool)
@@ -525,18 +472,6 @@ impl Store for SqliteStore {
         session_id: &str,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         queries::list_session_telemetry_events(&self.pool, session_id).await
-    }
-
-    async fn latest_checkpoint_seq(&self, session_id: &str) -> Result<Option<u64>, StoreError> {
-        queries::latest_checkpoint_seq(&self.pool, session_id).await
-    }
-
-    async fn has_handoff_events_after(
-        &self,
-        session_id: &str,
-        after_seq: u64,
-    ) -> Result<bool, StoreError> {
-        queries::has_handoff_events_after(&self.pool, session_id, after_seq).await
     }
 
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {

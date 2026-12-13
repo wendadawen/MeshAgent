@@ -220,7 +220,7 @@ async fn get_session_detail_paginates_on_turn_boundaries() -> TestResult {
 }
 
 #[tokio::test]
-async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_turn() -> TestResult {
+async fn switch_agent_is_idempotent_and_sends_direct_turns() -> TestResult {
     let Harness {
         manager, log, dir, ..
     } = harness().await?;
@@ -229,12 +229,12 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
     let session = manager
         .create_session(mock_params(
             cwd,
-            Some("切号回滚测试".into()),
+            Some("切号幂等测试".into()),
             Some(PermissionMode::Auto),
         ))
         .await?;
 
-    run_ok(&manager, &mut rx, &session.id, "原始需求：请实现交接保护").await?;
+    run_ok(&manager, &mut rx, &session.id, "原始需求：第一轮对话").await?;
 
     // 切到不同模型：写入一次 AgentSwitched，重复切换幂等短路
     let switch = || crate::sessions::SwitchAgentParams {
@@ -261,7 +261,7 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
         1
     );
 
-    // 切换后的首轮执行失败：即使驱动已回传 external_id，交接上下文仍必须回滚保留
+    // 切换后首轮失败与后续重发均直接投递用户输入，不注入交接上下文。
     manager
         .send_message(&session.id, "[FAIL] 首轮异常", Vec::new(), false)
         .await?;
@@ -269,18 +269,19 @@ async fn switch_agent_is_idempotent_and_preserves_handoff_across_failed_first_tu
         matches!(e, Event::TurnFinished { ok: false, .. })
     })
     .await?;
-
-    // 重试发送：必须仍然携带 [会话交接上下文] 与「原始需求」
     run_ok(&manager, &mut rx, &session.id, "重试继续").await?;
-
-    // 交接成功后的下一轮：不再重复附带交接上下文
     run_ok(&manager, &mut rx, &session.id, "后续正常对话").await?;
 
     let sent = log.lock().await.clone();
-    assert!(sent.len() >= 4);
-    assert!(sent[2].contains("[会话交接上下文]"));
-    assert!(sent[2].contains("原始需求：请实现交接保护"));
-    assert!(!sent[3].contains("[会话交接上下文]"));
+    assert_eq!(
+        sent,
+        vec![
+            "原始需求：第一轮对话",
+            "[FAIL] 首轮异常",
+            "重试继续",
+            "后续正常对话"
+        ]
+    );
 
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -351,9 +352,15 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
 #[tokio::test]
 async fn dispatch_is_bound_to_owner_and_never_enters_user_queue() -> TestResult {
     use crate::sessions::{CreateChildParams, SessionError};
+    use std::collections::BTreeMap;
     use uuid::Uuid;
     let h = harness().await?;
     let m = &h.manager;
+    m.set_delegated_models(BTreeMap::from([(
+        ProviderKind::Mock,
+        vec!["fake-model".into()],
+    )]))
+    .await;
     let parent = m.create_session(mock_params(None, None, None)).await?;
     let child = m
         .create_child_session(CreateChildParams {
@@ -361,7 +368,7 @@ async fn dispatch_is_bound_to_owner_and_never_enters_user_queue() -> TestResult 
             parent_id: parent.id.clone(),
             title: "任务".into(),
             provider: ProviderKind::Mock,
-            model: "mock-fast".into(),
+            model: "fake-model".into(),
             effort: None,
             fast: false,
             thinking: false,
@@ -372,12 +379,12 @@ async fn dispatch_is_bound_to_owner_and_never_enters_user_queue() -> TestResult 
         .await?;
     let id = Uuid::new_v4();
     assert!(
-        m.dispatch_child_turn("other", &child.id, id, "错误派发")
+        m.dispatch_collab_turn("other", &child.id, id, "错误派发")
             .await
             .is_err()
     );
     let mut rx = m.subscribe();
-    m.dispatch_child_turn(&parent.id, &child.id, id, "block")
+    m.dispatch_collab_turn(&parent.id, &child.id, id, "block")
         .await?;
     wait_event(
         &mut rx,
@@ -385,7 +392,7 @@ async fn dispatch_is_bound_to_owner_and_never_enters_user_queue() -> TestResult 
     )
     .await?;
     assert!(matches!(
-        m.dispatch_child_turn(&parent.id, &child.id, Uuid::new_v4(), "不得排入用户队列")
+        m.dispatch_collab_turn(&parent.id, &child.id, Uuid::new_v4(), "不得排入用户队列")
             .await,
         Err(SessionError::Busy)
     ));
@@ -416,97 +423,6 @@ async fn run_ok(m: &SessionManager, rx: &mut EventRx, sid: &str, text: &str) -> 
     wait_ok(rx).await
 }
 
-struct CompactProbe(ProviderKind, LaunchLog);
-struct CompactProbeSession(mpsc::UnboundedSender<DriverEvent>);
-
-#[async_trait]
-impl DriverSession for CompactProbeSession {
-    async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        let _ = self.0.send(DriverEvent::ExternalId {
-            external_id: "cx-1".into(),
-        });
-        if input.text == "win" {
-            let _ = self.0.send(DriverEvent::ContextWindow { limit: 258_400 });
-        } else if input.text == "hold" {
-            let _ = self.0.send(DriverEvent::ApprovalRequested {
-                approval_id: "ap-hold".into(),
-                tool_name: "shell".into(),
-                summary: "等待".into(),
-                detail: None,
-            });
-            return Ok(());
-        }
-        let _ = self.0.send(DriverEvent::TurnFinished {
-            ok: true,
-            interrupted: false,
-            error: None,
-            usage: None,
-        });
-        Ok(())
-    }
-    async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<(), ProviderError> {
-        let _ = self.0.send(DriverEvent::ContextWindow { limit: 400_000 });
-        let _ = self.0.send(DriverEvent::TurnFinished {
-            ok: true,
-            interrupted: false,
-            error: None,
-            usage: None,
-        });
-        Ok(())
-    }
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn set_model(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: bool,
-        _: bool,
-        _: Option<&str>,
-    ) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn set_permission(&self, _: PermissionMode) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn compact(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn stop(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl SessionDriver for CompactProbe {
-    fn kind(&self) -> ProviderKind {
-        self.0
-    }
-    async fn probe(&self) -> ProviderInfo {
-        ProviderInfo {
-            kind: self.0,
-            label: "Probe".into(),
-            protocol: "Mock".into(),
-            available: true,
-            version: None,
-            models: Vec::new(),
-            default_model: Some("m-a".into()),
-            native_steer: false,
-            native_compact: true,
-            auto_compact: mesh_providers::auto_compact::auto_compact_spec(self.0),
-        }
-    }
-    async fn open(
-        &self,
-        spec: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
-        self.1.lock().await.push((self.0, spec.auto_compact));
-        let (tx, rx) = mpsc::unbounded_channel();
-        Ok((Box::new(CompactProbeSession(tx)), rx))
-    }
-}
-
 #[tokio::test]
 async fn codex_auto_compact_percent_lifecycle() -> TestResult {
     use ProviderKind as P;
@@ -516,7 +432,10 @@ async fn codex_auto_compact_percent_lifecycle() -> TestResult {
     let launches = Arc::new(Mutex::new(Vec::new()));
     let mut reg = ProviderRegistry::new();
     for kind in [P::Codex, P::Claude] {
-        reg.register(Arc::new(CompactProbe(kind, Arc::clone(&launches))));
+        reg.register(Arc::new(FakeDriver {
+            auto_compacts: Some(Arc::clone(&launches)),
+            ..FakeDriver::new(kind)
+        }));
     }
     let m = SessionManager::new(
         Arc::new(SqliteStore::open_in_memory().await?),

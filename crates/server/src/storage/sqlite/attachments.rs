@@ -2,7 +2,6 @@
 //! 数据库内仅保留紧凑引用，兼顾读取旧库内联 base64 的完全向后兼容与一次性存量瘦身迁移。
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -12,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 use tracing::{info, warn};
 
-use crate::storage::secrets::ensure_private_dir;
+use crate::storage::secrets::{ensure_private_dir, write_private_atomic};
 use crate::storage::sqlite::codec::{codec_err, query_err};
 use crate::storage::traits::StoreError;
 
@@ -37,61 +36,47 @@ fn blob_path(attachments_dir: &Path, hex_digest: &str) -> Option<PathBuf> {
 fn store_blob(attachments_dir: &Path, raw: &[u8]) -> Result<String, StoreError> {
     let hex_digest = hex::encode(Sha256::digest(raw));
     let Some(path) = blob_path(attachments_dir, &hex_digest) else {
-        return Err(StoreError::Init("生成附件摘要路径失败".into()));
+        return Err(StoreError::Query("生成附件摘要路径失败".into()));
     };
     if path.is_file() {
         return Ok(format!("{BLOB_REF_PREFIX}{hex_digest}"));
     }
     ensure_private_dir(attachments_dir)?;
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(raw)?;
-        file.flush()?;
-        drop(file);
-        fs::rename(&tmp, &path)
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
+    if let Err(err) = write_private_atomic(&path, raw) {
         if path.is_file() {
             return Ok(format!("{BLOB_REF_PREFIX}{hex_digest}"));
         }
-        return Err(StoreError::Init(format!("写入附件文件失败: {err}")));
+        return Err(err);
     }
     Ok(format!("{BLOB_REF_PREFIX}{hex_digest}"))
 }
 
-fn has_inline_images(event: &Event) -> bool {
-    let needs = |imgs: &[ImageAttachment]| {
-        imgs.iter()
-            .any(|img| !img.data_base64.is_empty() && !img.data_base64.starts_with(BLOB_REF_PREFIX))
-    };
+fn event_has_image(event: &Event, pred: impl Fn(&ImageAttachment) -> bool) -> bool {
     match event {
-        Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => needs(images),
-        Event::QueueUpdated { queue } => queue.iter().any(|item| needs(&item.images)),
+        Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => {
+            images.iter().any(&pred)
+        }
+        Event::QueueUpdated { queue } => queue.iter().any(|item| item.images.iter().any(&pred)),
         _ => false,
     }
 }
 
-fn has_blob_refs(event: &Event) -> bool {
-    let has = |imgs: &[ImageAttachment]| {
-        imgs.iter()
-            .any(|img| img.data_base64.starts_with(BLOB_REF_PREFIX))
-    };
+fn visit_event_images_mut<E>(
+    event: &mut Event,
+    mut f: impl FnMut(&mut [ImageAttachment]) -> Result<bool, E>,
+) -> Result<bool, E> {
     match event {
-        Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => has(images),
-        Event::QueueUpdated { queue } => queue.iter().any(|item| has(&item.images)),
-        _ => false,
+        Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => f(images),
+        Event::QueueUpdated { queue } => {
+            let mut changed = false;
+            for item in queue {
+                if f(&mut item.images)? {
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -148,25 +133,13 @@ pub(super) fn externalize_for_storage(
     let Some(dir) = attachments_dir else {
         return Ok(None);
     };
-    if !has_inline_images(event) {
+    if !event_has_image(event, |img| {
+        !img.data_base64.is_empty() && !img.data_base64.starts_with(BLOB_REF_PREFIX)
+    }) {
         return Ok(None);
     }
     let mut cloned = event.clone();
-    let changed = match &mut cloned {
-        Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => {
-            externalize_slice(dir, images)?
-        }
-        Event::QueueUpdated { queue } => {
-            let mut any = false;
-            for item in queue {
-                if externalize_slice(dir, &mut item.images)? {
-                    any = true;
-                }
-            }
-            any
-        }
-        _ => false,
-    };
+    let changed = visit_event_images_mut(&mut cloned, |imgs| externalize_slice(dir, imgs))?;
     Ok(changed.then_some(cloned))
 }
 
@@ -175,20 +148,13 @@ pub(super) fn hydrate_event(attachments_dir: Option<&Path>, event: &mut Event) {
     let Some(dir) = attachments_dir else {
         return;
     };
-    if !has_blob_refs(event) {
+    if !event_has_image(event, |img| img.data_base64.starts_with(BLOB_REF_PREFIX)) {
         return;
     }
-    match event {
-        Event::UserMessage { images, .. } | Event::UserSteered { images, .. } => {
-            hydrate_slice(dir, images);
-        }
-        Event::QueueUpdated { queue } => {
-            for item in queue {
-                hydrate_slice(dir, &mut item.images);
-            }
-        }
-        _ => {}
-    }
+    let _ = visit_event_images_mut::<std::convert::Infallible>(event, |imgs| {
+        hydrate_slice(dir, imgs);
+        Ok(false)
+    });
 }
 
 /// 首次打开存量磁盘库时一次性将旧内联图片事件迁移为外置文件引用（复用初始化单连接，不额外占用连接池 FD）。

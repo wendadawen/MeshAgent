@@ -12,11 +12,14 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use crate::sessions::SessionError;
 use crate::storage::{Store, StoreError};
 
-/// 会话级动态额外 MCP 提供器（由装配层注入，用于给编组非空的父会话挂载总控 MCP，避免 `sessions` 反向依赖 `team`）。
+/// 会话级动态额外 MCP 提供器（由装配层注入，用于给顶层主会话挂载协作总控 MCP，避免 `sessions` 反向依赖 `team`）。
 pub type ExtraMcpProvider = Arc<dyn Fn(&Session) -> Vec<ExternalMcpServer> + Send + Sync>;
 
-/// 内置免审工具校验器（由装配层注入，严格限定顶层非空编组会话与精确工具名白名单，避免 `sessions` 硬编码 `team` 标识）。
+/// 内置免审工具校验器（由装配层注入，严格限定顶层主会话与精确工具名白名单，避免 `sessions` 硬编码 `team` 标识）。
 pub type ToolAutoApproveChecker = Arc<dyn Fn(&Session, &str) -> bool + Send + Sync>;
+
+/// 全局派工授权清单（厂商 -> 允许模型 ID 列表）。
+pub(super) type DelegatedModelsMap = BTreeMap<ProviderKind, Vec<String>>;
 
 /// 会话引擎在各子模块之间传递的只读依赖。
 #[derive(Clone)]
@@ -30,6 +33,8 @@ pub(super) struct Engine {
     pub shutting_down: Arc<AtomicBool>,
     /// 各厂商自动压缩策略（由网关设置层注入，避免会话层硬编码存储键）。
     pub auto_compact: Arc<RwLock<BTreeMap<ProviderKind, String>>>,
+    /// 全局派工授权清单缓存（由网关设置层经 `set_delegated_models` 注入；未注入时回退读取存储）。
+    pub delegated_models: Arc<RwLock<Option<DelegatedModelsMap>>>,
     /// 可选的会话级额外 MCP 提供器（如父会话内置总控 MCP）。
     pub extra_mcps: Arc<RwLock<Option<ExtraMcpProvider>>>,
     /// 可选的内置工具免审校验器（由 `team` 在装配层注入）。
@@ -58,22 +63,27 @@ impl Engine {
             .map_err(|err| SessionError::Storage(format!("创建无项目沙箱目录失败: {err}")))?;
         Ok(sandbox)
     }
+
     pub(super) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub(super) async fn resolved_auto_compact(&self, session: &Session) -> Option<String> {
-        let raw = self
-            .auto_compact
-            .read()
-            .await
-            .get(&session.provider)
-            .cloned();
+    pub(super) async fn resolved_auto_compact_for(
+        &self,
+        provider: ProviderKind,
+        context_limit: u64,
+    ) -> Option<String> {
+        let raw = self.auto_compact.read().await.get(&provider).cloned();
         mesh_providers::auto_compact::resolve_launch_auto_compact(
-            session.provider,
+            provider,
             raw.as_deref(),
-            session.context_limit,
+            context_limit,
         )
+    }
+
+    pub(super) async fn resolved_auto_compact(&self, session: &Session) -> Option<String> {
+        self.resolved_auto_compact_for(session.provider, session.context_limit)
+            .await
     }
 }
 
@@ -82,30 +92,20 @@ pub(super) fn now_ms() -> i64 {
 }
 
 pub(super) fn map_store(err: StoreError) -> SessionError {
-    match err {
-        StoreError::NotFound(message) => SessionError::NotFound(message),
-        other => SessionError::Storage(other.to_string()),
-    }
+    SessionError::Storage(err.to_string())
 }
 
 pub(super) async fn persist(engine: &Engine, session: &Session) -> Result<(), SessionError> {
     engine.store.save_session(session).await.map_err(map_store)
 }
 
-/// 持久化并广播单轮收尾后的会话快照，并按需同步 Hub 内部交接断点。
-pub(super) async fn persist_finished(
+/// 持久化并广播最新的会话快照。
+pub(super) async fn persist_and_publish(
     engine: &Engine,
-    finished: &crate::sessions::live::FinishedTurn,
+    session: &Session,
 ) -> Result<(), SessionError> {
-    persist(engine, &finished.session).await?;
-    if let Some(after_seq) = finished.handoff_after_seq_update {
-        engine
-            .store
-            .set_handoff_after_seq(&finished.session.id, after_seq)
-            .await
-            .map_err(map_store)?;
-    }
-    publish_session(engine, &finished.session).await
+    persist(engine, session).await?;
+    publish_session(engine, session).await
 }
 
 /// 落盘一条事件并按严格单调序号顺序广播给已连接的客户端。

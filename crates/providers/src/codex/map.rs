@@ -1,32 +1,19 @@
 //! Codex `app-server` 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可单测）。
 
-use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode, QuestionItem};
+use mesh_protocol::{ApprovalDecision, ModelInfo, PermissionMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::codex::tools::{map_tool_completed, map_tool_started};
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
-use crate::question::parse_structured_questions;
+use crate::question::{ParsedQuestionSet, parse_question_or_prompt, parse_structured_questions};
 use crate::traits::{DriverEvent, TurnInput};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ApprovalStyle {
-    ItemV2,
-    LegacyV1,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedCodexApproval {
-    pub style: ApprovalStyle,
     pub tool_name: String,
     pub summary: String,
     pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedCodexQuestion {
-    pub items: Vec<QuestionItem>,
-    pub question_keys: Vec<String>,
 }
 
 /// 与其余三家一致：不进 Codex 的 OS 沙箱，以本机用户权限运行，仅靠权限档位把关。
@@ -242,7 +229,6 @@ pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<Par
                 .and_then(Value::as_str)
                 .map(|s| truncate_chars(s, TOOL_PAYLOAD_GUARD_CHARS));
             Some(ParsedCodexApproval {
-                style: ApprovalStyle::ItemV2,
                 tool_name: "shell".into(),
                 summary: truncate_chars(cmd, TOOL_PAYLOAD_GUARD_CHARS),
                 detail,
@@ -259,60 +245,18 @@ pub(crate) fn parse_approval_request(method: &str, params: &Value) -> Option<Par
                 .map(|root| format!("修改文件 ({root})"))
                 .unwrap_or_else(|| "修改项目文件".into());
             Some(ParsedCodexApproval {
-                style: ApprovalStyle::ItemV2,
                 tool_name: "edit".into(),
                 summary: truncate_chars(&summary, TOOL_PAYLOAD_GUARD_CHARS),
                 detail,
             })
         }
-        "execCommandApproval" | "applyPatchApproval" => Some(ParsedCodexApproval {
-            style: ApprovalStyle::LegacyV1,
-            tool_name: if method == "execCommandApproval" {
-                "shell"
-            } else {
-                "edit"
-            }
-            .into(),
-            summary: truncate_chars(
-                params
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("确认操作"),
-                TOOL_PAYLOAD_GUARD_CHARS,
-            ),
-            detail: None,
-        }),
         _ => None,
     }
 }
 
 /// 解析 Codex `item/tool/requestUserInput` 提问请求（支持单题与多题数组）。
-pub(crate) fn parse_user_question(params: &Value) -> Option<ParsedCodexQuestion> {
-    if let Some(arr) = params.get("questions").and_then(Value::as_array)
-        && let Some(parsed) = parse_structured_questions(arr)
-    {
-        return Some(ParsedCodexQuestion {
-            items: parsed.items,
-            question_keys: parsed.keys,
-        });
-    }
-    let prompt = params
-        .get("prompt")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    if prompt.is_empty() {
-        return None;
-    }
-    Some(ParsedCodexQuestion {
-        items: vec![QuestionItem {
-            id: "q-0".into(),
-            prompt,
-            options: Vec::new(),
-            multi_select: false,
-        }],
-        question_keys: vec!["answer".to_owned()],
-    })
+pub(crate) fn parse_user_question(params: &Value) -> Option<ParsedQuestionSet> {
+    parse_question_or_prompt(params, Some("answer"))
 }
 
 /// 解析 Codex `item/completed` 中的 `agentMessage`（覆盖新版 `request_user_input_async` 与非流式正文回退）。
@@ -362,20 +306,15 @@ fn extract_agent_message_text(item: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-pub(crate) fn approval_reply(style: ApprovalStyle, decision: ApprovalDecision) -> Value {
-    match (style, decision) {
-        (ApprovalStyle::ItemV2, ApprovalDecision::Allow) => json!({ "decision": "accept" }),
-        (ApprovalStyle::ItemV2, ApprovalDecision::Deny) => json!({ "decision": "decline" }),
-        (ApprovalStyle::LegacyV1, ApprovalDecision::Allow) => json!({ "decision": "approved" }),
-        (ApprovalStyle::LegacyV1, ApprovalDecision::Deny) => json!({ "decision": "denied" }),
+pub(crate) fn approval_reply(decision: ApprovalDecision) -> Value {
+    match decision {
+        ApprovalDecision::Allow => json!({ "decision": "accept" }),
+        ApprovalDecision::Deny => json!({ "decision": "decline" }),
     }
 }
 
-pub(crate) fn approval_cancel_reply(style: ApprovalStyle) -> Value {
-    match style {
-        ApprovalStyle::ItemV2 => json!({ "decision": "cancel" }),
-        ApprovalStyle::LegacyV1 => json!({ "decision": "abort" }),
-    }
+pub(crate) fn approval_cancel_reply() -> Value {
+    json!({ "decision": "cancel" })
 }
 
 fn map_token_usage(params: &Value) -> Option<DriverEvent> {

@@ -116,11 +116,11 @@ async fn upsert_guards_identity_terminal_state_and_idempotency() -> Result<(), S
     assert_eq!(inserted.summary, None, "collab_turns 不应持久化原文/摘要");
 
     // 显式处理回执不得消费 Running 轮次。
-    assert_eq!(
+    assert!(
         store
             .mark_collab_turns_handled("p1", &["t1".into()], 150)
-            .await?,
-        0
+            .await?
+            .is_empty()
     );
 
     // 推进 Running：补齐 start_seq，保留原始 created_at。
@@ -162,12 +162,11 @@ async fn upsert_guards_identity_terminal_state_and_idempotency() -> Result<(), S
     assert_eq!(finished.finished_at, Some(200));
 
     // 确认处理时间后，重复写入相同终态幂等且绝不清空或覆盖 handled_at。
-    assert_eq!(
-        store
-            .mark_collab_turns_handled("p1", &["t1".into()], 300)
-            .await?,
-        1
-    );
+    let marked = store
+        .mark_collab_turns_handled("p1", &["t1".into()], 300)
+        .await?;
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0].handled_at, Some(300));
     let mut replay = done.clone();
     replay.handled_at = Some(999);
     let replayed = store.upsert_collab_turn(&replay).await?;
@@ -250,30 +249,51 @@ async fn list_and_mark_handled_enforce_parent_isolation_and_idempotency() -> Res
     );
 
     // 空列表无操作；跨父确认与重复 ID 仅确认 p1 自己的 t1，不触碰 p2。
-    assert_eq!(store.mark_collab_turns_handled("p1", &[], 500).await?, 0);
-    assert_eq!(
+    assert!(
         store
-            .mark_collab_turns_handled("p1", &["t1".into(), "t1".into(), "t4".into()], 500)
-            .await?,
-        1
+            .mark_collab_turns_handled("p1", &[], 500)
+            .await?
+            .is_empty()
     );
+    let first_mark = store
+        .mark_collab_turns_handled("p1", &["t1".into(), "t1".into(), "t4".into()], 500)
+        .await?;
+    assert_eq!(first_mark.len(), 1);
+    assert_eq!(first_mark[0].turn_id, "t1");
+    assert_eq!(first_mark[0].handled_at, Some(500));
     assert_eq!(
         store.list_collab_turns("p2", None, true).await?[0].handled_at,
         None
     );
 
     // 再次确认 t1 不覆盖原 handled_at=500，只新增确认 t2。
-    assert_eq!(
-        store
-            .mark_collab_turns_handled("p1", &["t1".into(), "t2".into()], 800)
-            .await?,
-        1
-    );
+    let second_mark = store
+        .mark_collab_turns_handled("p1", &["t1".into(), "t2".into()], 800)
+        .await?;
+    assert_eq!(second_mark.len(), 1);
+    assert_eq!(second_mark[0].turn_id, "t2");
+    assert_eq!(second_mark[0].handled_at, Some(800));
     let c1_turns = store.list_collab_turns("p1", Some("c1"), false).await?;
     assert_eq!(
         (c1_turns[0].handled_at, c1_turns[1].handled_at),
         (Some(500), Some(800))
     );
+    assert_eq!(
+        store
+            .get_collab_turn("p1", "c1", Some("t1"))
+            .await?
+            .map(|t| t.turn_id),
+        Some("t1".into())
+    );
+    assert_eq!(
+        store
+            .get_collab_turn("p1", "c1", None)
+            .await?
+            .map(|t| t.turn_id),
+        Some("t2".into())
+    );
+    assert_eq!(store.next_collab_round("p1", "c1", "t1").await?, None);
+    assert_eq!(store.next_collab_round("p1", "c1", "t-new").await?, Some(3));
     let unhandled = store.list_collab_turns("p1", None, true).await?;
     assert_eq!(unhandled.len(), 1);
     assert_eq!(unhandled[0].turn_id, "t3");
@@ -400,7 +420,7 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
             .iter()
             .find(|t| t.turn_id == id)
             .cloned()
-            .ok_or_else(|| StoreError::NotFound(id.into()))
+            .ok_or_else(|| StoreError::Query(format!("missing turn {id}")))
     };
     let t_done = find("t-done")?;
     assert_eq!((t_done.status, t_done.handled_at), (Done, None));

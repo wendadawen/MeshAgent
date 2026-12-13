@@ -6,6 +6,7 @@ use mesh_protocol::{ApprovalDecision, PermissionMode, QuestionOption, TurnUsage}
 use tokio::sync::oneshot;
 
 use super::{CONTEXT_LIMIT, Outcome, SLOW_TURN_BOUND, Shared, TURN_OVERHEAD, TurnCtrl};
+use crate::process::truncate_chars;
 use crate::traits::DriverEvent;
 
 pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome {
@@ -120,10 +121,9 @@ async fn approval_turn(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Outcome 
     let approval_id = format!("appr-{}", uuid::Uuid::new_v4());
     let summary = summarize(text);
     *shared.approval.lock().await = Some((approval_id.clone(), tx));
-    let tool_name = extract_approval_tool_name(text).unwrap_or_else(|| "shell".into());
     let requested = DriverEvent::ApprovalRequested {
         approval_id,
-        tool_name,
+        tool_name: "shell".into(),
         summary: summary.clone(),
         detail: Some(text.to_string()),
     };
@@ -189,7 +189,7 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
             return Outcome::Closed;
         }
     }
-    let summary = truncate(text, 80);
+    let summary = truncate_chars(text, 80);
     let tools = [
         DriverEvent::ToolStarted {
             call_id: "mock-echo".into(),
@@ -221,7 +221,7 @@ async fn normal_turn(shared: &Shared, text: &str) -> Outcome {
         shared,
         DriverEvent::ContextUpdated {
             used,
-            limit: Some(200_000),
+            limit: Some(CONTEXT_LIMIT),
         },
     ) {
         Outcome::Done(Some(usage))
@@ -270,16 +270,7 @@ fn text_parts(marker: &str, text: &str) -> Vec<String> {
 }
 
 fn summarize(text: &str) -> String {
-    format!("请求执行 shell：{}", truncate(text, 80))
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
+    format!("请求执行 shell：{}", truncate_chars(text, 80))
 }
 
 async fn wait_oneshot<T>(ctrl: &TurnCtrl, mut rx: oneshot::Receiver<T>) -> Option<T> {
@@ -316,12 +307,4 @@ async fn until_cancelled(ctrl: &TurnCtrl) {
         }
         notified.await;
     }
-}
-
-fn extract_approval_tool_name(text: &str) -> Option<String> {
-    let prefix = "[need_approval:";
-    let start = text.find(prefix)? + prefix.len();
-    let end = text[start..].find(']')?;
-    let name = text[start..start + end].trim();
-    (!name.is_empty()).then(|| name.to_owned())
 }

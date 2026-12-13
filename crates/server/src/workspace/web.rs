@@ -1,6 +1,6 @@
-//! 网页标签后端：Hub 宿主机真实 Chrome 浏览器实况（自动发现/按需拉起 + 多标签页 + CDP screencast 无锁共控）。
+//! 网页标签后端：Hub 独占托管的隔离 Chrome 浏览器实况（按需拉起 + 多标签页 + CDP screencast 无锁共控）。
 //!
-//! 严格安全边界：CDP 调试端口严格限定本机回环；零内置浏览器内核，直接复用宿主机 Chrome 与标准外部 MCP 协同。
+//! 严格安全边界：CDP 调试端口严格限定本机回环；零内置浏览器内核，由 Hub 独占拉起隔离 Chrome for Testing / Chromium 并按根会话隔离。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ use crate::workspace::web_cdp::CdpViewport;
 use crate::workspace::web_http::{
     HTTP_TIMEOUT, normalize_loopback_ws_url, validate_cdp_navigate_url, validate_target_id,
 };
-use crate::workspace::web_stream::{CdpControl, CdpLoopExit, run_cdp_loop};
+use crate::workspace::web_stream::{CdpControl, CdpLoopExit, CdpNav, run_cdp_loop};
 use crate::workspace::web_tabs::TabOwnership;
 
 const MAX_CDP_PER_SESSION: usize = 4;
@@ -32,11 +32,7 @@ type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "web_lifecycle.rs"]
 mod lifecycle;
-#[path = "web_monitor.rs"]
-mod monitor;
-use monitor::BrowserMonitor;
-#[path = "web_recovery.rs"]
-mod recovery;
+use lifecycle::BrowserMonitor;
 
 async fn connect_cdp_socket(url: &str) -> Result<CdpSocket, WorkspaceError> {
     let mut config = WebSocketConfig::default();
@@ -337,7 +333,7 @@ impl WebPreviewManager {
         let live = match self.cdp_targets(port, Some(owner_id)).await {
             Ok(targets) => targets,
             Err(_) => {
-                self.recover_unhealthy_headless_browser(owner_id, port, &target_id)
+                self.recover_unhealthy_browser(owner_id, port, &target_id)
                     .await;
                 return Err(first_error);
             }
@@ -359,7 +355,7 @@ impl WebPreviewManager {
         match connect_cdp_socket(&current_ws).await {
             Ok(socket) => Ok(socket),
             Err(err) => {
-                self.recover_unhealthy_headless_browser(owner_id, port, &target_id)
+                self.recover_unhealthy_browser(owner_id, port, &target_id)
                     .await;
                 Err(err)
             }
@@ -465,15 +461,19 @@ impl WebPreviewManager {
                         detail: detail.to_owned(),
                     },
                 });
-                if matches!(exit, CdpLoopExit::FrameUnavailable)
-                    || probe_cdp_port(port).await.is_none()
-                {
-                    mgr.recover_unhealthy_headless_browser(&oid, port, &target_id)
-                        .await;
+                if matches!(exit, CdpLoopExit::FrameUnavailable) || !probe_cdp_port(port).await {
+                    mgr.recover_unhealthy_browser(&oid, port, &target_id).await;
                 }
             }
         });
         Ok(())
+    }
+
+    async fn cdp_ctrl(&self, tab_id: &str) -> Result<mpsc::Sender<CdpControl>, WorkspaceError> {
+        let map = self.cdp_tabs.lock().await;
+        map.get(tab_id)
+            .map(|h| h.ctrl_tx.clone())
+            .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))
     }
 
     /// 动态调整已附着 CDP 页面的逻辑视口与缩放比（无需重新附着，静态页同步重绘）。
@@ -482,13 +482,9 @@ impl WebPreviewManager {
         tab_id: &str,
         viewport: CdpViewport,
     ) -> Result<(), WorkspaceError> {
-        let tx = {
-            let map = self.cdp_tabs.lock().await;
-            map.get(tab_id)
-                .map(|h| h.ctrl_tx.clone())
-                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
-        };
-        tx.try_send(CdpControl::Resize(viewport))
+        self.cdp_ctrl(tab_id)
+            .await?
+            .try_send(CdpControl::Resize(viewport))
             .map_err(|_| WorkspaceError::Io("CDP 视口队列繁忙或已断开".into()))
     }
 
@@ -503,30 +499,15 @@ impl WebPreviewManager {
         tab_id: &str,
         input: WebCdpInputEvent,
     ) -> Result<(), WorkspaceError> {
-        let (tx, owner_id) = {
-            let map = self.cdp_tabs.lock().await;
-            map.get(tab_id)
-                .map(|h| (h.ctrl_tx.clone(), h.owner_id.clone()))
-                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
-        };
-        if matches!(
-            input,
-            WebCdpInputEvent::Click { .. } | WebCdpInputEvent::MouseDown { .. }
-        ) {
-            self.tab_owners.lock().await.note_interaction(&owner_id);
-        }
-        tx.try_send(CdpControl::Input(input))
+        self.cdp_ctrl(tab_id)
+            .await?
+            .try_send(CdpControl::Input(input))
             .map_err(|_| WorkspaceError::Io("CDP 输入队列繁忙或已断开".into()))
     }
 
     /// 提取已附着 CDP 页面的当前选中文本（供快捷键复制与剪切）。
     pub async fn cdp_extract_selection(&self, tab_id: &str) -> Result<String, WorkspaceError> {
-        let tx = {
-            let map = self.cdp_tabs.lock().await;
-            map.get(tab_id)
-                .map(|h| h.ctrl_tx.clone())
-                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
-        };
+        let tx = self.cdp_ctrl(tab_id).await?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.try_send(CdpControl::ExtractSelection { reply: reply_tx })
             .map_err(|_| WorkspaceError::Io("CDP 指令队列繁忙或已断开".into()))?;
@@ -541,22 +522,22 @@ impl WebPreviewManager {
         tab_id: &str,
         action: WebCdpNavAction,
     ) -> Result<(), WorkspaceError> {
-        let action = match action {
-            WebCdpNavAction::Goto { url } => WebCdpNavAction::Goto {
-                url: validate_cdp_navigate_url(&url)?,
-            },
-            other => other,
+        let nav = match action {
+            WebCdpNavAction::Goto { url } => CdpNav::Goto(validate_cdp_navigate_url(&url)?),
+            WebCdpNavAction::Reload => CdpNav::Reload,
+            WebCdpNavAction::Back | WebCdpNavAction::Forward => {
+                return Err(WorkspaceError::InvalidPath(
+                    "不支持浏览器前进或后退导航".into(),
+                ));
+            }
         };
-        let tx = {
-            let map = self.cdp_tabs.lock().await;
-            map.get(tab_id)
-                .map(|h| h.ctrl_tx.clone())
-                .ok_or_else(|| WorkspaceError::InvalidPath(format!("CDP 标签未附着: {tab_id}")))?
-        };
-        tx.try_send(CdpControl::Navigate(action))
+        self.cdp_ctrl(tab_id)
+            .await?
+            .try_send(CdpControl::Navigate(nav))
             .map_err(|_| WorkspaceError::Io("CDP 导航队列繁忙或已断开".into()))
     }
 
+    /// 兼容轻壳：仅供 `gateway/workspace.rs` 尚未移除的不可达分支编译通过，待 Wave 2B 移除调用方后删除。
     pub async fn detach_for_session(&self, session_id: &str) {
         let mut map = self.cdp_tabs.lock().await;
         detach_matching(&mut map, |h| h.session_id == session_id);

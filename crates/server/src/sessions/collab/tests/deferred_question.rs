@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use mesh_protocol::{CollabTurnStatus, DecisionActor, Event, ProviderKind};
+use mesh_protocol::{CollabTurnStatus, Event, ProviderKind};
 use uuid::Uuid;
 
 use super::{
@@ -172,18 +172,32 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
         )
     })
     .await?;
+    // 权威只读查询在升级前可直接看到该待父处理提问；升级后不再出现在待父列表。
+    let before_esc = h
+        .manager
+        .list_collab_pending_questions(Some(&parent_id))
+        .await;
+    assert_eq!(before_esc.len(), 1);
+    assert_eq!(before_esc[0].child_id, child_id);
+    assert_eq!(before_esc[0].request_id, "q-def");
+    assert!(before_esc[0].deferred);
+    assert_eq!(
+        h.manager.list_collab_pending_questions(None).await,
+        before_esc
+    );
     assert!(
         h.manager
             .escalate_owned_child_request(&parent_id, &child_id, "q-def")
             .await?
     );
+    assert!(
+        h.manager
+            .list_collab_pending_questions(Some(&parent_id))
+            .await
+            .is_empty()
+    );
     h.manager
-        .respond_question_as(
-            &child_id,
-            "q-def",
-            "HUMAN_DIRECT_ANSWER",
-            DecisionActor::Human,
-        )
+        .respond_question(&child_id, "q-def", "HUMAN_DIRECT_ANSWER")
         .await?;
     wait_turn_finished(&mut rx, &child_id, None).await?;
     let turns = h

@@ -17,6 +17,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::process::{find_binary, probe_cli_version};
+use crate::session_kit::unavailable_provider_info;
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
@@ -66,20 +67,40 @@ fn find_codex_bin() -> Result<PathBuf, ProviderError> {
         .ok_or_else(|| ProviderError::Unavailable("未找到 Codex CLI (`codex`)".into()))
 }
 
+/// 统一执行一次短命 `codex app-server --stdio` 握手与查询（供模型探测与官方额度探测共用）。
+pub(super) async fn with_probe_rpc<T>(
+    bin: &Path,
+    timeout: Duration,
+    f: impl AsyncFnOnce(&JsonRpcClient) -> T,
+) -> Option<T> {
+    let cwd = std::env::temp_dir();
+    let args = ["app-server".to_string(), "--stdio".to_string()];
+    let (ch, rx) = NdjsonChannel::spawn(bin, &args, &cwd, &[]).ok()?;
+    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
+    drop(inbound);
+    let init = rpc
+        .call(
+            "initialize",
+            json!({
+                "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": {}
+            }),
+            Some(timeout),
+        )
+        .await;
+    let out = if init.is_ok() {
+        let _ = rpc.notify("initialized", json!({})).await;
+        Some(f(&rpc).await)
+    } else {
+        None
+    };
+    rpc.shutdown().await;
+    out
+}
+
 async fn probe_codex_cli() -> ProviderInfo {
     let Ok(bin) = find_codex_bin() else {
-        return ProviderInfo {
-            kind: ProviderKind::Codex,
-            label: "Codex CLI".into(),
-            protocol: "JSON-RPC".into(),
-            available: false,
-            version: None,
-            default_model: None,
-            models: Vec::new(),
-            native_steer: false,
-            native_compact: false,
-            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Codex),
-        };
+        return unavailable_provider_info(ProviderKind::Codex, "Codex CLI", "JSON-RPC");
     };
     let (version, models) = tokio::join!(
         probe_cli_version(&bin, PROBE_TIMEOUT),
@@ -101,32 +122,12 @@ async fn probe_codex_cli() -> ProviderInfo {
 }
 
 async fn probe_codex_models(bin: &Path) -> Vec<ModelInfo> {
-    let cwd = std::env::temp_dir();
-    let args = vec!["app-server".to_string(), "--stdio".to_string()];
-    let Ok((ch, rx)) = NdjsonChannel::spawn(bin, &args, &cwd, &[]) else {
-        return Vec::new();
-    };
-    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
-    drop(inbound);
-    let init = rpc
-        .call(
-            "initialize",
-            json!({
-                "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": {}
-            }),
-            Some(PROBE_TIMEOUT),
-        )
-        .await;
-    let models = if init.is_ok() {
-        let _ = rpc.notify("initialized", json!({})).await;
+    with_probe_rpc(bin, PROBE_TIMEOUT, async |rpc| {
         match rpc.call("model/list", json!({}), Some(PROBE_TIMEOUT)).await {
             Ok(res) => map::parse_model_list(&res),
             Err(_) => Vec::new(),
         }
-    } else {
-        Vec::new()
-    };
-    rpc.shutdown().await;
-    models
+    })
+    .await
+    .unwrap_or_default()
 }

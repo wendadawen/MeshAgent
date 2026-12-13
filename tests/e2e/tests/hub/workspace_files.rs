@@ -102,21 +102,19 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
     let archive_dir = tmp.path().join("hub").join("sessions").join(&sid);
     std::fs::create_dir_all(&archive_dir).map_err(|err| err.to_string())?;
     let archive = archive_dir.join("handoff-raw.md");
-    std::fs::write(&archive, "交接历史正文").map_err(|err| err.to_string())?;
+    std::fs::write(&archive, "受保护内部数据").map_err(|err| err.to_string())?;
     let archive = archive.to_string_lossy();
-    // 会话交接归档仅归属本会话，两端平等可读本会话、跨会话一律拒绝。
+    // 移除交接归档特权洞口后，Hub 内部会话目录一律受保护，任何会话与 Link 均不可读取。
     for (pool, hub) in [(&first, "first"), (&peer, "peer")] {
-        assert!(matches!(
-            rpc(pool, hub, preview(&sid, &archive)).await?,
-            Reply::WorkspaceFile(_)
-        ));
-        assert_denied(
-            pool,
-            hub,
-            preview(&other_sid, &archive),
-            ErrorCode::FileAccessDenied,
-        )
-        .await;
+        for target_sid in [&sid, &other_sid] {
+            assert_denied(
+                pool,
+                hub,
+                preview(target_sid, &archive),
+                ErrorCode::FileAccessDenied,
+            )
+            .await;
+        }
     }
     // 快检仍跨两片并验证短尾片；默认及完整验收保留超出预览上限的大文件。
     let size: usize = if std::env::var("MESH_E2E_QUICK_DOWNLOAD").as_deref() == Ok("1") {

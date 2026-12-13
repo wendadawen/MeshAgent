@@ -7,14 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mesh_protocol::{
-    ApprovalRequest, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus,
+    ApprovalRequest, ProviderKind, QuestionRequest, QueuedMessage, Session, SessionStatus, TurnKind,
 };
 use mesh_providers::{DriverSession, ProviderError, SessionLaunchSpec};
 use tokio::sync::Mutex;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::handoff::PendingHandoff;
 use crate::sessions::pump;
 
 /// 进程内正在托管的会话。
@@ -39,8 +38,8 @@ pub(super) struct LiveState {
     pub turn_id: Option<String>,
     /// 仅本轮由父会话派发。子会话本身不代表本轮消息的来源。
     pub dispatched: bool,
-    /// 本轮真实用户消息在 Hub 的序号。系统唤醒、手动压缩没有用户输入。
-    pub turn_input_seq: Option<u64>,
+    /// 本轮类型（仅 `TurnKind::Chat` 允许原生插话，系统唤醒与压缩回合不接受插话）。
+    pub turn_kind: Option<TurnKind>,
     /// 本轮启动时冻结的模型标签与厂商，避免运行中热切模型污染当前回合记账。
     pub turn_model_label: Option<String>,
     pub turn_provider: Option<ProviderKind>,
@@ -56,12 +55,6 @@ pub(super) struct LiveState {
     pub last_active_at: i64,
     /// 当前常驻子进程的启动时间戳（Unix 毫秒）。
     pub driver_started_at: Option<i64>,
-    /// 中途切换 Agent 后尚未注入首轮的上下文交接文本。
-    pub pending_handoff: Option<PendingHandoff>,
-    /// 本轮正在随首条消息发送的交接文本：仅在本轮 `TurnFinished { ok: true }` 或产生实际进展后手动打断时结清。
-    pub in_flight_handoff: Option<PendingHandoff>,
-    /// 本轮是否已在原生线程产生实际输出或工具进展（用于区分已接收交接后的手动打断与未起步失败）。
-    pub turn_progressed: bool,
     /// 本轮是否正处于冷启动后台预热阶段（尚未发往底层驱动），用于区分正常冷启动打断与驱动异常丢失。
     pub cold_launching: bool,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
@@ -70,9 +63,6 @@ pub(super) struct LiveState {
     pub applied_auto_compact: Option<String>,
     /// 本轮执行中发生切模型/切档位，收尾时清零 `context_limit`，防旧模型尾包污染新模型。
     pub reset_context_on_finish: bool,
-    /// Hub 内部维护的跨 Agent / 断线交接断点序号（与 `sessions.handoff_after_seq` 同步，不下发客户端）。
-    pub handoff_after_seq: Option<u64>,
-    handoff_dirty: bool,
 }
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
@@ -84,8 +74,6 @@ pub(super) struct FinishedTurn {
     pub duration_ms: u64,
     pub wait_ms: u64,
     pub hold_queue: bool,
-    pub reset_failed_handoff_driver: bool,
-    pub handoff_after_seq_update: Option<Option<u64>>,
 }
 
 impl LiveState {
@@ -122,54 +110,20 @@ impl LiveState {
         (total_ms.saturating_sub(wait_ms), wait_ms)
     }
 
-    /// 轮次未确认时保留最早断点，下次由本会话的事件重建输入，不根据原生 ID 猜测。
-    pub(super) fn preserve_turn_input(&mut self) {
-        if let Some(seq) = self.turn_input_seq
-            && self.handoff_after_seq.is_none()
-        {
-            self.handoff_after_seq = Some(seq.saturating_sub(1));
-            self.handoff_dirty = true;
-        }
-    }
-
-    fn set_handoff_after_seq(&mut self, next: Option<u64>) {
-        if self.handoff_after_seq != next {
-            self.handoff_after_seq = next;
-            self.handoff_dirty = true;
-        }
-    }
-
-    /// 统一收尾本轮状态：清空审批/提问与回合记账字段，按结果结清或回滚交接，并切换会话状态。
+    /// 统一收尾本轮状态：清空审批/提问与回合记账字段，并切换会话状态。
     pub(super) fn finish_turn_state(
         &mut self,
         ok: bool,
         interrupted: bool,
     ) -> Option<FinishedTurn> {
-        // 只有取得当前轮次的结束信号才可改变状态、结算耗时和发布结果。
         let turn_id = self.turn_id.take()?;
-        self.turn_input_seq = None;
+        self.turn_kind = None;
         self.pending.clear();
         if ok && !interrupted {
             // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）在回合正常结束后仍保留待答。
             self.pending_questions.retain(|q| q.deferred);
         } else {
             self.pending_questions.clear();
-        }
-        let turn_progressed = std::mem::take(&mut self.turn_progressed);
-        let mut reset_failed_handoff_driver = false;
-        if let Some(handoff) = self.in_flight_handoff.take() {
-            let keep_thread =
-                ok || (interrupted && self.session.external_id.is_some() && turn_progressed);
-            if keep_thread {
-                self.set_handoff_after_seq(None);
-            } else {
-                let resumed = self.handoff_after_seq.is_some_and(|seq| seq > 0);
-                self.pending_handoff = (!resumed).then_some(handoff);
-                self.set_handoff_after_seq(Some(0));
-                reset_failed_handoff_driver = self.session.external_id.is_some();
-                self.session.external_id = None;
-                self.session.context_used = None;
-            }
         }
         self.dispatched = false;
         self.cold_launching = false;
@@ -195,8 +149,6 @@ impl LiveState {
         let now = now_ms();
         self.session.updated_at = now;
         self.mark_active(now);
-        let handoff_after_seq_update =
-            std::mem::take(&mut self.handoff_dirty).then_some(self.handoff_after_seq);
         Some(FinishedTurn {
             session: self.session.clone(),
             turn_id,
@@ -205,9 +157,45 @@ impl LiveState {
             duration_ms,
             wait_ms,
             hold_queue,
-            reset_failed_handoff_driver,
-            handoff_after_seq_update,
         })
+    }
+
+    /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/提问、无活跃排队或系统队列）。
+    pub(super) fn can_detach_driver(&self) -> bool {
+        let active_queue = ((!self.queue.is_empty() && !self.hold_queue)
+            || !self.system_queue.is_empty())
+            && !self.session.archived;
+        !is_busy(self.session.status)
+            && !active_queue
+            && self.pending.is_empty()
+            && self.pending_questions.is_empty()
+    }
+
+    /// 活跃会话是否完全空闲且无任何挂起状态，可安全从内存 `lives` 索引驱逐。
+    pub(super) fn is_evictable(&self) -> bool {
+        self.driver.is_none()
+            && !is_busy(self.session.status)
+            && self.queue.is_empty()
+            && self.system_queue.is_empty()
+            && self.promoted_next.is_none()
+            && self.pending.is_empty()
+            && self.pending_questions.is_empty()
+    }
+
+    /// 按消息 ID 从用户排队中移除并返回该条目。
+    pub(super) fn take_queued(&mut self, queue_id: &str) -> Result<QueuedMessage, SessionError> {
+        let pos = self
+            .queue
+            .iter()
+            .position(|item| item.id == queue_id)
+            .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
+        self.queue
+            .remove(pos)
+            .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))
+    }
+
+    fn driver_matches_config(&self, auto_compact: &Option<String>) -> bool {
+        self.driver.is_some() && !self.mcp_dirty && &self.applied_auto_compact == auto_compact
     }
 
     /// 递增驱动代际并清理进程存活字段，返回被分离的驱动与需要对外广播的会话快照。
@@ -242,7 +230,7 @@ pub(super) fn is_busy(status: SessionStatus) -> bool {
 }
 
 impl LiveSession {
-    pub(super) fn new(session: Session, handoff_after_seq: Option<u64>) -> Self {
+    pub(super) fn new(session: Session) -> Self {
         let last_active_at = session.updated_at;
         Self {
             inner: Mutex::new(LiveState {
@@ -255,7 +243,7 @@ impl LiveSession {
                 pending_questions: Vec::new(),
                 turn_id: None,
                 dispatched: false,
-                turn_input_seq: None,
+                turn_kind: None,
                 turn_model_label: None,
                 turn_provider: None,
                 turn_started_at: None,
@@ -266,15 +254,10 @@ impl LiveSession {
                 last_activity: Instant::now(),
                 last_active_at,
                 driver_started_at: None,
-                pending_handoff: None,
-                in_flight_handoff: None,
-                turn_progressed: false,
                 cold_launching: false,
                 mcp_dirty: false,
                 applied_auto_compact: None,
                 reset_context_on_finish: false,
-                handoff_after_seq,
-                handoff_dirty: false,
             }),
             action: Mutex::new(()),
             driver_init: Mutex::new(()),
@@ -292,14 +275,8 @@ impl LiveSession {
         }
         let session = self.inner.lock().await.session.clone();
         let auto_compact = engine.resolved_auto_compact(&session).await;
-        {
-            let state = self.inner.lock().await;
-            if state.driver.is_some()
-                && !state.mcp_dirty
-                && state.applied_auto_compact == auto_compact
-            {
-                return Ok(false);
-            }
+        if self.inner.lock().await.driver_matches_config(&auto_compact) {
+            return Ok(false);
         }
         if engine.providers.get(session.provider).is_none() {
             return Err(SessionError::Provider(format!(
@@ -345,8 +322,7 @@ impl LiveSession {
                 let in_use = is_busy(state.session.status)
                     || !state.pending.is_empty()
                     || !state.pending_questions.is_empty();
-                if state.driver.is_some()
-                    && (in_use || (!state.mcp_dirty && state.applied_auto_compact == auto_compact))
+                if state.driver_matches_config(&auto_compact) || (state.driver.is_some() && in_use)
                 {
                     return Ok(());
                 }
@@ -409,7 +385,7 @@ impl LiveSession {
             };
             let driver: Arc<dyn DriverSession> = Arc::from(boxed);
             if session.external_id.is_some() {
-                // 先确认原生续聊是否成功，再决定首条消息应带完整历史还是仅带离开期间的增量。
+                // 先预热确认原生线程可恢复，并应用启动阶段事件（如底层 SessionReset）。
                 if let Err(err) = driver.warm_up().await {
                     stop_driver(driver).await;
                     return Err(provider_err(err));
@@ -491,15 +467,7 @@ impl LiveSession {
     ) -> bool {
         let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
-            let active_queue = ((!state.queue.is_empty() && !state.hold_queue)
-                || !state.system_queue.is_empty())
-                && !state.session.archived;
-            if state.driver.is_none()
-                || is_busy(state.session.status)
-                || active_queue
-                || !state.pending.is_empty()
-                || !state.pending_questions.is_empty()
-            {
+            if state.driver.is_none() || !state.can_detach_driver() {
                 return false;
             }
             if let Some(limit) = min_idle
@@ -538,13 +506,6 @@ impl LiveSession {
     /// 立即分离旧驱动并在后台异步终止子进程，避免切换 Agent 阻塞等待旧 CLI 退出。
     pub(super) async fn detach_driver_async(&self) -> Option<Session> {
         self.detach_driver(false).await
-    }
-
-    /// 强制停止驱动，并在进程存活标记发生变化时对外广播最新会话状态。
-    pub(super) async fn force_stop_and_emit(&self, engine: &Engine) {
-        if let Some(session) = self.force_stop().await {
-            let _ = engine::publish_session(engine, &session).await;
-        }
     }
 }
 

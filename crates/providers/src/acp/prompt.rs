@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::AcpAdapter;
-use super::map::map_session_update_with_state;
+use super::map::{is_hook_tool, map_session_update_with_state};
 use crate::question::{parse_numbered_question_text, parse_structured_questions};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::traits::DriverEvent;
@@ -63,11 +63,7 @@ impl ActivePrompt {
         let call_id = update.get("toolCallId").and_then(Value::as_str);
         match (update.get("sessionUpdate").and_then(Value::as_str), call_id) {
             (Some("tool_call"), Some(id)) => {
-                if update
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|k| k.starts_with("hook"))
-                {
+                if is_hook_tool(update) {
                     self.ignored_hooks.insert(id.to_owned());
                     return;
                 }

@@ -2,6 +2,7 @@
 
 use mesh_protocol::ModelInfo;
 
+use crate::acp::AcpModel;
 use crate::process::strip_noise;
 
 const EFFORTS_ORDER: &[&str] = &[
@@ -26,18 +27,23 @@ const EFFORT_SUFFIXES: &[&str] = &[
     "max",
 ];
 
-/// 解析 `agent models` 输出，聚合成模型族并把主力模型排在前面。
-pub(crate) fn parse_models_output(raw: &str) -> Vec<ModelInfo> {
+/// 单遍解析 `agent models` 输出，聚合成模型族并同步保留原始模型清单（已统一剥离列表符号）。
+pub(crate) fn parse_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
     struct FamilyAcc {
         info: ModelInfo,
         has_thinking: bool,
         has_non_thinking: bool,
     }
     let mut families: Vec<FamilyAcc> = Vec::new();
+    let mut raw_models: Vec<AcpModel> = Vec::new();
     for line in strip_noise(raw).lines() {
         let Some((id, label)) = split_model_line(line) else {
             continue;
         };
+        raw_models.push(AcpModel {
+            id: id.clone(),
+            name: label.clone(),
+        });
         let (family, effort, is_fast, is_thinking) = split_variant(&id);
         if let Some(existing) = families.iter_mut().find(|item| item.info.id == family) {
             if let Some(eff) = effort
@@ -88,7 +94,7 @@ pub(crate) fn parse_models_output(raw: &str) -> Vec<ModelInfo> {
         })
         .collect();
     out.sort_by_key(|model| model_priority(&model.id));
-    out
+    (out, raw_models)
 }
 
 /// 挑选默认模型族（优先 `grok-4.7`，再退回首项）。
@@ -228,7 +234,8 @@ mod tests {
                    grok-4.7-medium-fast - Grok 4.7 Medium Fast\n\
                    composer-2.5 - Composer 2.5\n\
                    grok-4.7-low - Grok 4.7 Low\n";
-        let models = parse_models_output(raw);
+        let (models, raw_models) = parse_models_output(raw);
+        assert_eq!(raw_models.len(), 4);
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "grok-4.7");
         assert_eq!(models[0].efforts, vec!["low", "medium", "high"]);
@@ -245,7 +252,7 @@ mod tests {
                    muse-spark-1.3-minimal - Muse Spark 1.3 1M Minimal\n\
                    claude-opus-5-5-xhigh-fast - Claude Opus 5.5 1M Extra High Fast\u{200b}\n\
                    claude-opus-5-5-max - Claude Opus 5.5 1M Max\n";
-        let models = parse_models_output(raw);
+        let (models, _) = parse_models_output(raw);
         assert_eq!(models.len(), 3);
 
         let gpt = models.iter().find(|m| m.id == "gpt-5.5").unwrap();
@@ -274,7 +281,7 @@ mod tests {
                    claude-4.6-opus-max-thinking - Claude Opus 4.6 1M Max Thinking\n\
                    claude-haiku-5-5-low - Claude Haiku 5.5 Low No Thinking\n\
                    claude-haiku-5-5-thinking-low - Claude Haiku 5.5 Low\n";
-        let models = parse_models_output(raw);
+        let (models, _) = parse_models_output(raw);
         assert_eq!(models.len(), 3);
 
         let opus5 = models.iter().find(|m| m.id == "claude-opus-5").unwrap();

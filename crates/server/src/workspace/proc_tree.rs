@@ -116,27 +116,24 @@ fn parse_ps_output(stdout: &str) -> Vec<RawProc> {
         if trimmed.is_empty() {
             continue;
         }
-        let mut parts = trimmed.splitn(6, char::is_whitespace);
-        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let rest1 =
-            trimmed[trimmed.find(char::is_whitespace).unwrap_or(trimmed.len())..].trim_start();
-        let fields = split_first_n(rest1, 5);
-        if fields.len() < 5 {
+        let fields = split_first_n(trimmed, 6);
+        if fields.len() < 6 {
             continue;
         }
-        let Ok(ppid) = fields[0].parse::<u32>() else {
+        let Ok(pid) = fields[0].parse::<u32>() else {
             continue;
         };
-        let cpu_tenths = fields[1]
+        let Ok(ppid) = fields[1].parse::<u32>() else {
+            continue;
+        };
+        let cpu_tenths = fields[2]
             .parse::<f64>()
             .ok()
             .map(|v| (v.max(0.0) * 10.0).round() as u32)
             .unwrap_or(0);
-        let rss_kib = fields[2].parse::<u64>().unwrap_or(0);
-        let elapsed = fields[3].to_owned();
-        let command = fields[4].to_owned();
+        let rss_kib = fields[3].parse::<u64>().unwrap_or(0);
+        let elapsed = fields[4].to_owned();
+        let command = fields[5].to_owned();
         out.push(RawProc {
             pid,
             ppid,

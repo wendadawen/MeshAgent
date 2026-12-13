@@ -1,6 +1,6 @@
 //! 工作区抽象接口（7 大交接点之一）。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use mesh_protocol::{
@@ -56,10 +56,7 @@ pub trait FileSystem: Send + Sync {
         rel_path: Option<&str>,
     ) -> Result<Vec<FileEntry>, WorkspaceError>;
 
-    /// 只读读取项目根目录内的指定文件（大文件自动截断，二进制文件安全标记）。
-    async fn read_file(&self, root: &Path, rel_path: &str) -> Result<FileContent, WorkspaceError>;
-
-    /// 预览已通过鉴权的规范化路径（与 `read_file` 共享大小限制与预览格式规则）。
+    /// 预览已通过鉴权的规范化路径（自动截断大文本，图片与 PDF 按预览上限返回）。
     async fn read_external_file(&self, abs_path: &Path) -> Result<FileContent, WorkspaceError>;
 
     /// 分片读取已鉴权的规范化文件，检查下载期间文件版本是否发生变化。
@@ -78,12 +75,9 @@ pub trait FileSystem: Send + Sync {
     ) -> Result<Vec<FileSearchMatch>, WorkspaceError>;
 }
 
-/// 本机 Git 只读查询抽象（仓库探测、分支与提交图、差异与提交详情，与对话内核解耦）。
+/// 本机 Git 只读查询抽象（分支与提交图、差异与提交详情，与对话内核解耦）。
 #[async_trait]
 pub trait GitOps: Send + Sync {
-    /// 判断目录是否位于 Git 仓库内；若是返回仓库根目录，否则返回 `None`。
-    async fn repo_root(&self, dir: &Path) -> Result<Option<PathBuf>, WorkspaceError>;
-
     /// 读取工作区所在 Git 仓库的分支列表（含远程）、未提交文件列表与拓扑提交图（支持按分支与关键词筛选）。
     async fn git_graph(
         &self,

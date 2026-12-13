@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mesh_protocol::{
-    DecisionActor, PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus,
-};
+use mesh_protocol::{PermissionMode, ProviderInfo, ProviderKind, Session, SessionStatus};
 use mesh_providers::ProviderRegistry;
 use uuid::Uuid;
 
@@ -52,10 +50,7 @@ impl SessionManager {
         Ok(())
     }
 
-    pub(super) async fn insert_session(
-        &self,
-        params: CreateParams,
-    ) -> Result<Session, SessionError> {
+    pub async fn create_session(&self, params: CreateParams) -> Result<Session, SessionError> {
         let cwd = params
             .cwd
             .as_deref()
@@ -104,8 +99,7 @@ impl SessionManager {
             created_at: now,
             updated_at: now,
         };
-        engine::persist(&self.engine, &session).await?;
-        engine::publish_session(&self.engine, &session).await?;
+        engine::persist_and_publish(&self.engine, &session).await?;
         Ok(session)
     }
 
@@ -118,25 +112,12 @@ impl SessionManager {
         }
         // 不跨 SQLite I/O 持有全局 lives 锁，避免单次慢查询阻塞所有会话。
         let stored = self.stored_session(session_id).await?;
-        let handoff = self
-            .engine
-            .store
-            .get_session_handoff(session_id)
-            .await
-            .map_err(engine::map_store)?;
         let mut lives = self.lives.lock().await;
         Ok(Arc::clone(
             lives
                 .entry(session_id.to_owned())
-                .or_insert_with(|| Arc::new(LiveSession::new(stored, handoff.handoff_after_seq))),
+                .or_insert_with(|| Arc::new(LiveSession::new(stored))),
         ))
-    }
-
-    pub(super) async fn load_session(&self, session_id: &str) -> Result<Session, SessionError> {
-        if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
-            return Ok(live.inner.lock().await.session.clone());
-        }
-        self.stored_session(session_id).await
     }
 
     pub(super) async fn stored_session(&self, session_id: &str) -> Result<Session, SessionError> {
@@ -148,32 +129,35 @@ impl SessionManager {
             .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))
     }
 
-    pub(super) async fn mutate<F>(
+    async fn try_mutate<F>(
         &self,
         session_id: &str,
+        touch_updated_at: bool,
         update: F,
     ) -> Result<Session, SessionError>
     where
-        F: FnOnce(&mut Session),
+        F: FnOnce(&mut Session) -> Result<(), SessionError>,
     {
         let live = self.lives.lock().await.get(session_id).cloned();
         let session = if let Some(live) = live {
             let _action = live.action.lock().await;
             let session = {
                 let mut state = live.inner.lock().await;
-                update(&mut state.session);
-                state.session.updated_at = now_ms();
+                update(&mut state.session)?;
+                if touch_updated_at {
+                    state.session.updated_at = now_ms();
+                }
                 state.session.clone()
             };
-            engine::persist(&self.engine, &session).await?;
-            engine::publish_session(&self.engine, &session).await?;
+            engine::persist_and_publish(&self.engine, &session).await?;
             session
         } else {
             let mut session = self.stored_session(session_id).await?;
-            update(&mut session);
-            session.updated_at = now_ms();
-            engine::persist(&self.engine, &session).await?;
-            engine::publish_session(&self.engine, &session).await?;
+            update(&mut session)?;
+            if touch_updated_at {
+                session.updated_at = now_ms();
+            }
+            engine::persist_and_publish(&self.engine, &session).await?;
             session
         };
         Ok(session)
@@ -187,18 +171,6 @@ impl SessionManager {
         let lives = self.lives.lock().await;
         let live = lives.get(session_id)?;
         live.inner.lock().await.driver.clone()
-    }
-}
-
-impl SessionManager {
-    pub async fn respond_question(
-        &self,
-        session_id: &str,
-        question_id: &str,
-        answer: &str,
-    ) -> Result<(), SessionError> {
-        self.respond_question_as(session_id, question_id, answer, DecisionActor::Human)
-            .await
     }
 
     pub async fn set_model(
@@ -265,22 +237,17 @@ impl SessionManager {
         };
         let tier_changed = current.context_tier != next_tier;
         let window_reset = model_changed || tier_changed;
-        let raw_auto_compact = self
+        let next_auto_compact = self
             .engine
-            .auto_compact
-            .read()
-            .await
-            .get(&current.provider)
-            .cloned();
-        let next_auto_compact = mesh_providers::auto_compact::resolve_launch_auto_compact(
-            current.provider,
-            raw_auto_compact.as_deref(),
-            if window_reset {
-                0
-            } else {
-                current.context_limit
-            },
-        );
+            .resolved_auto_compact_for(
+                current.provider,
+                if window_reset {
+                    0
+                } else {
+                    current.context_limit
+                },
+            )
+            .await;
         let detach_for_auto_compact = window_reset
             && !is_busy(current.status)
             && driver.is_some()
@@ -316,8 +283,7 @@ impl SessionManager {
             live.detach_if_idle_locked(&self.engine, None).await;
         }
         let updated = live.inner.lock().await.session.clone();
-        engine::persist(&self.engine, &updated).await?;
-        engine::publish_session(&self.engine, &updated).await?;
+        engine::persist_and_publish(&self.engine, &updated).await?;
         Ok(updated)
     }
 
@@ -341,8 +307,7 @@ impl SessionManager {
             state.session.updated_at = now_ms();
             state.session.clone()
         };
-        engine::persist(&self.engine, &updated).await?;
-        engine::publish_session(&self.engine, &updated).await?;
+        engine::persist_and_publish(&self.engine, &updated).await?;
         Ok(updated)
     }
 
@@ -356,8 +321,11 @@ impl SessionManager {
             return Err(SessionError::InvalidInput("标题不能为空".into()));
         }
         let title = title.to_owned();
-        self.mutate(session_id, move |session| session.title = title)
-            .await
+        self.try_mutate(session_id, true, move |session| {
+            session.title = title;
+            Ok(())
+        })
+        .await
     }
 
     /// 置顶或取消置顶顶层未归档会话；不修改 `updated_at`，保持相对活跃时间真实准确。
@@ -366,7 +334,7 @@ impl SessionManager {
         session_id: &str,
         pinned: bool,
     ) -> Result<Session, SessionError> {
-        let apply = |session: &mut Session| -> Result<(), SessionError> {
+        self.try_mutate(session_id, false, move |session| {
             if session.parent_id.is_some() {
                 return Err(SessionError::InvalidInput("子会话不支持置顶".into()));
             }
@@ -375,26 +343,8 @@ impl SessionManager {
             }
             session.pinned_at = pinned.then(|| session.pinned_at.unwrap_or_else(now_ms));
             Ok(())
-        };
-        let live = self.lives.lock().await.get(session_id).cloned();
-        let session = if let Some(live) = live {
-            let _action = live.action.lock().await;
-            let session = {
-                let mut state = live.inner.lock().await;
-                apply(&mut state.session)?;
-                state.session.clone()
-            };
-            engine::persist(&self.engine, &session).await?;
-            engine::publish_session(&self.engine, &session).await?;
-            session
-        } else {
-            let mut session = self.stored_session(session_id).await?;
-            apply(&mut session)?;
-            engine::persist(&self.engine, &session).await?;
-            engine::publish_session(&self.engine, &session).await?;
-            session
-        };
-        Ok(session)
+        })
+        .await
     }
 
     /// 将会话标记为已读（幂等，且不改 `updated_at`），跨端同步消除未读状态；无需占 `live.action` 避免与流式/启动争锁。
@@ -412,8 +362,7 @@ impl SessionManager {
             (session, changed)
         };
         if changed {
-            engine::persist(&self.engine, &session).await?;
-            engine::publish_session(&self.engine, &session).await?;
+            engine::persist_and_publish(&self.engine, &session).await?;
         }
         Ok(session)
     }
@@ -429,11 +378,6 @@ impl SessionManager {
             if is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
-            if state.pending_handoff.is_some() && state.session.external_id.is_none() {
-                return Err(SessionError::InvalidInput(
-                    "切换 Agent 后的首轮对话尚未发出，无需压缩上下文".into(),
-                ));
-            }
         }
         live.ensure_driver(&self.engine).await?;
         begin_compact(&self.engine, &live).await
@@ -441,8 +385,7 @@ impl SessionManager {
 
     /// 卸掉指定厂商当前处于空闲态的常驻驱动，使新修改的厂商级策略在下轮自动热重载生效。
     pub async fn reap_idle_provider(&self, provider: ProviderKind) -> usize {
-        let lives: Vec<std::sync::Arc<LiveSession>> =
-            self.lives.lock().await.values().cloned().collect();
+        let lives: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
         let mut count = 0;
         for live in lives {
             let matched = {
@@ -558,4 +501,20 @@ pub(super) fn normalize_model_params(
         None => cleaned_tier,
     };
     (norm_effort, norm_fast, norm_thinking, norm_tier)
+}
+
+/// 未命名会话首条消息发出时自动取消息开头作为标题（最多 18 字符）。
+pub(super) fn title_from_message(
+    text: &str,
+    images: &[mesh_protocol::ImageAttachment],
+) -> Option<String> {
+    const AUTO_TITLE_CHARS: usize = 18;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = if collapsed.is_empty() {
+        images.first().map(|img| img.name.trim().to_owned())?
+    } else {
+        collapsed
+    };
+    let title: String = source.chars().take(AUTO_TITLE_CHARS).collect();
+    (!title.is_empty()).then_some(title)
 }

@@ -70,7 +70,7 @@ async fn session_crud_search_and_archive() -> Result<(), StoreError> {
     assert_eq!(all.len(), 3);
     let loaded = store.get_session("s1").await?;
     let Some(loaded) = loaded else {
-        return Err(StoreError::NotFound("s1".into()));
+        return Err(StoreError::Query("missing s1".into()));
     };
     assert_eq!(loaded.provider, ProviderKind::Cursor);
     assert_eq!(loaded.permission, PermissionMode::Ask);
@@ -196,7 +196,7 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     assert!(!store.rename_link("missing", "x").await?);
     let found = store.find_link_by_token_hash("hash-1").await?;
     let Some(found) = found else {
-        return Err(StoreError::NotFound("hash-1".into()));
+        return Err(StoreError::Query("missing hash-1".into()));
     };
     assert_eq!(found.info.last_seen_at, 99);
     assert_eq!(found.info.name, "工作手机");
@@ -265,10 +265,9 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     let mut busy_child = sample_session("c-busy", "子会话", "/tmp/wt", 20, false);
     busy_child.parent_id = Some("s-parent".into());
     busy_child.status = SessionStatus::Running;
-    busy_child.external_id = Some("交接中的原生线程".into());
+    busy_child.external_id = Some("原生线程-1".into());
     busy_child.context_used = Some(15_000);
     reopened.save_session(&busy_child).await?;
-    reopened.set_handoff_after_seq("c-busy", Some(80)).await?;
     reopened
         .save_external_mcp(&ExternalMcpServer {
             name: "docs".into(),
@@ -285,18 +284,11 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
     let c_loaded = after_restart
         .get_session("c-busy")
         .await?
-        .ok_or_else(|| StoreError::NotFound("c-busy".into()))?;
+        .ok_or_else(|| StoreError::Query("missing c-busy".into()))?;
     assert_eq!(c_loaded.parent_id.as_deref(), Some("s-parent"));
     assert_eq!(c_loaded.status, SessionStatus::Idle);
-    assert_eq!(c_loaded.external_id, None);
-    assert_eq!(c_loaded.context_used, None);
-    assert_eq!(
-        after_restart
-            .get_session_handoff("c-busy")
-            .await?
-            .handoff_after_seq,
-        Some(0)
-    );
+    assert_eq!(c_loaded.external_id.as_deref(), Some("原生线程-1"));
+    assert_eq!(c_loaded.context_used, Some(15_000));
     assert_eq!(after_restart.list_external_mcps().await?.len(), 1);
     drop(after_restart);
     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -389,140 +381,62 @@ async fn event_queries_paginate_strictly_without_legacy_event_filters() -> Resul
 }
 
 #[tokio::test]
-async fn restricted_rows_never_count_as_paired_or_get_promoted() -> Result<(), StoreError> {
-    let store = SqliteStore::open_in_memory().await?;
-    for level in ["write", "unknown"] {
-        sqlx::query("INSERT INTO links (id, name, level, token_hash, paired_at, last_seen_at) VALUES (?1, '旧设备', ?1, ?1, 1, 1)")
-            .bind(level).execute(&store.pool).await.map_err(query_err)?;
-        assert!(store.find_link_by_token_hash(level).await?.is_none());
-        assert!(store.get_link(level).await?.is_none());
-        assert!(!store.rename_link(level, "重命名").await?);
-        assert!(!store.delete_link(level).await?);
-        assert!(
-            store
-                .save_link(&StoredLink {
-                    info: LinkInfo {
-                        id: level.into(),
-                        name: "新设备".into(),
-                        last_seen_at: 2,
-                    },
-                    token_hash: "replacement".into(),
-                    paired_at: 2,
-                })
-                .await
-                .is_err()
-        );
-    }
-    assert!(store.list_links().await?.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), StoreError> {
+async fn switch_profiles_legacy_event_compat_and_batched_resume_commit() -> Result<(), StoreError> {
     use mesh_protocol::{ContextResetKind, TurnKind};
 
     let store = SqliteStore::open_in_memory().await?;
-    let mut s = sample_session("s1", "索引查询测试", "/tmp", 10, false);
+    let mut s = sample_session("s1", "切换与兼容测试", "/tmp", 10, false);
     store.save_session(&s).await?;
+    assert!(store.get_agent_profiles("s1").await?.is_empty());
 
-    // 空会话：无断点、无可交接事件。
-    assert_eq!(store.latest_checkpoint_seq("s1").await?, None);
-    assert!(!store.has_handoff_events_after("s1", 0).await?);
-
-    // 写入一组非交接控制事件，仍不算存在可交接对话历史。
-    store
-        .append_event(
-            Some("s1"),
-            Event::SessionUpdated {
-                session: Box::new(s.clone()),
-            },
+    // 1. 原子落盘 Agent 线程档案与切换事件，并验证旧库含 `through_seq` 的 JSON 兼容解码。
+    let profile = AgentProfile {
+        provider: ProviderKind::Cursor,
+        model: "grok-4.7".into(),
+        effort: Some("medium".into()),
+        fast: false,
+        thinking: false,
+        context_tier: Some("256k".into()),
+        external_id: Some("ext-cursor-1".into()),
+    };
+    s.provider = ProviderKind::Claude;
+    s.model = "claude-sonnet".into();
+    let switch_evs = store
+        .save_session_switch_events(
+            &s,
+            std::slice::from_ref(&profile),
+            vec![Event::AgentSwitched {
+                to_provider: ProviderKind::Claude,
+                to_model: "claude-sonnet".into(),
+                resumed: Some(false),
+            }],
         )
         .await?;
-    assert!(!store.has_handoff_events_after("s1", 0).await?);
+    assert_eq!(switch_evs.len(), 1);
+    assert_eq!(store.get_agent_profiles("s1").await?, vec![profile]);
 
-    // 正常回合结束后：可查到交接事件与精确断点序号。
-    let u1 = store
-        .append_event(
-            Some("s1"),
-            Event::UserMessage {
-                text: "第一问".into(),
-                images: Vec::new(),
-            },
-        )
-        .await?;
-    let f1 = store
-        .append_event(
-            Some("s1"),
-            Event::TurnFinished {
-                turn_id: "t1".into(),
-                ok: true,
-                interrupted: false,
-                error: None,
-                duration_ms: 10,
-                wait_ms: 0,
-                model: None,
-                provider: None,
-                usage: None,
-            },
-        )
-        .await?;
-    assert!(store.has_handoff_events_after("s1", 0).await?);
-    assert!(!store.has_handoff_events_after("s1", u1.seq).await?);
-    assert_eq!(store.latest_checkpoint_seq("s1").await?, Some(f1.seq));
+    // 模拟旧库残留带 `through_seq` 字段的 agent_profiles_json，仍可无损解码。
+    sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = 's1'")
+        .bind(r#"[{"provider":"mock","model":"m1","external_id":"ext-old","through_seq":42}]"#)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    let legacy_profiles = store.get_agent_profiles("s1").await?;
+    assert_eq!(legacy_profiles.len(), 1);
+    assert_eq!(legacy_profiles[0].external_id.as_deref(), Some("ext-old"));
 
-    // 失败轮次不覆盖最近成功检查点；切换/Switch 重置后旧断点被阻断。
-    store
-        .append_event(
-            Some("s1"),
-            Event::TurnFinished {
-                turn_id: "t2".into(),
-                ok: false,
-                interrupted: false,
-                error: None,
-                duration_ms: 5,
-                wait_ms: 0,
-                model: None,
-                provider: None,
-                usage: None,
-            },
-        )
-        .await?;
-    assert_eq!(store.latest_checkpoint_seq("s1").await?, Some(f1.seq));
-
-    store
-        .append_event(
-            Some("s1"),
-            Event::ContextUpdated {
-                used: 0,
-                limit: 0,
-                measured: Some(false),
-                reset: Some(ContextResetKind::Switch),
-            },
-        )
-        .await?;
-    assert_eq!(store.latest_checkpoint_seq("s1").await?, None);
-
-    // 存量 v4 库中遗留的 session_cleared 行仍保持交接边界并在解码时优雅跳过。
-    sqlx::query(
-        "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (100, 's1', 'session_cleared', '{\"type\":\"session_cleared\"}')",
-    )
-    .execute(&store.pool)
-    .await
-    .map_err(query_err)?;
-    assert!(!store.has_handoff_events_after("s1", 0).await?);
-    let legacy_clear_read = store.list_session_events_before("s1", None, 20).await?;
-    assert!(!legacy_clear_read.is_empty());
-
-    // 存量 v4 库中旧版 context_updated(reset=clear) 与旧版单题 question_requested 均无损兼容解码。
+    // 2. 存量 v4 库中遗留的 session_cleared、context_updated(reset=clear) 与旧版单题 question_requested 均无损兼容解码。
     sqlx::query(
         "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES \
+         (100, 's1', 'session_cleared', '{\"type\":\"session_cleared\"}'), \
          (101, 's1', 'context_updated', '{\"type\":\"context_updated\",\"used\":0,\"limit\":0,\"measured\":false,\"reset\":\"clear\"}'), \
          (102, 's1', 'question_requested', '{\"type\":\"question_requested\",\"request\":{\"id\":\"q-old\",\"session_id\":\"s1\",\"prompt\":\"继续吗\",\"options\":[{\"id\":\"y\",\"label\":\"是\"}],\"created_at\":102}}')",
     )
     .execute(&store.pool)
     .await
     .map_err(query_err)?;
-    let decoded = store.list_session_events_before("s1", None, 5).await?;
+    let decoded = store.list_session_events_before("s1", None, 10).await?;
+    assert_eq!(decoded.len(), 3);
     assert!(decoded.iter().any(|env| matches!(
         &env.event,
         Event::ContextUpdated {
@@ -547,8 +461,9 @@ async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), St
         }
     )));
 
-    // 合批落盘：clear_auto_continue_paused=false 保留暂停标记；为 true 时同事务原子清除并落盘多事件。
-    assert!(store.set_auto_continue_paused("s1", true).await?);
+    // 3. 单语句原子暂停翻转与合批落盘：clear_auto_continue_paused=false 保留暂停，为 true 同事务清除。
+    assert!(store.try_pause_auto_continue("s1").await?);
+    assert!(!store.try_pause_auto_continue("s1").await?);
     s.status = SessionStatus::Running;
     let keep = store
         .save_session_events_and_resume(
@@ -585,6 +500,5 @@ async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), St
     assert_eq!(cleared.len(), 3);
     assert!(cleared[0].seq < cleared[1].seq && cleared[1].seq < cleared[2].seq);
     assert!(!store.is_auto_continue_paused("s1").await?);
-    assert!(store.has_handoff_events_after("s1", 0).await?);
     Ok(())
 }

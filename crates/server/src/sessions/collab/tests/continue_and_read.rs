@@ -1,4 +1,4 @@
-//! 有界只读与 `try_collab_continue` 串行合并续跑回归。
+//! 有界只读与 `try_collab_continue_batch` 串行合并续跑回归。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -12,8 +12,13 @@ use super::{
     TestResult, create_child, create_parent_and_child, set_delegated, setup, wait_event,
     wait_turn_finished,
 };
-use crate::sessions::SessionError;
+use crate::sessions::{PendingCollabTurn, SessionError};
 use crate::storage::Store;
+
+fn batch_prompt(tag: &str, items: &[PendingCollabTurn]) -> (String, Vec<String>) {
+    let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
+    (format!("{tag}-{}:{}", ids.len(), ids.join(",")), ids)
+}
 
 #[tokio::test]
 async fn delegation_defaults_deny_ignores_legacy_roster_and_enabled_models() -> TestResult {
@@ -222,7 +227,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     // 3. 忙态、搁置真人排队、暂停、待回答异步提问均不得触发续跑，且不消费 handled_at。
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "busy".into())
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("busy", items))
             .await?
             .is_empty()
     );
@@ -230,7 +235,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     wait_turn_finished(&mut rx, &parent_id, None).await?;
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "blocked-by-queue".into())
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("blocked-by-queue", items))
             .await?
             .is_empty()
     );
@@ -240,7 +245,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     assert!(h.store.set_auto_continue_paused(&parent_id, true).await?);
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "paused".into())
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("paused", items))
             .await?
             .is_empty()
     );
@@ -256,7 +261,10 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     );
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "blocked-by-question".into())
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt(
+                "blocked-by-question",
+                items
+            ))
             .await?
             .is_empty()
     );
@@ -275,7 +283,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     h.fail_send.store(true, Ordering::SeqCst);
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |items| format!("merge:{}", items.len()))
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("merge", items))
             .await
             .is_err()
     );
@@ -283,7 +291,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     h.fail_send.store(false, Ordering::SeqCst);
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "error-status".into())
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("error-status", items))
             .await?
             .is_empty()
     );
@@ -304,13 +312,13 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
         .count();
     let (r1, r2, r3, r4) = tokio::join!(
         h.manager
-            .try_collab_continue(&parent_id, |items| format!("merged-{}", items.len())),
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("merged", items)),
         h.manager
-            .try_collab_continue(&parent_id, |items| format!("merged-{}", items.len())),
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("merged", items)),
         h.manager
-            .try_collab_continue(&parent_id, |items| format!("merged-{}", items.len())),
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("merged", items)),
         h.manager
-            .try_collab_continue(&parent_id, |items| format!("merged-{}", items.len())),
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("merged", items)),
     );
     let results = [r1?, r2?, r3?, r4?];
     let winners: Vec<&Vec<_>> = results.iter().filter(|v| !v.is_empty()).collect();
@@ -358,17 +366,16 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
         "内部续跑提示不得出现在用户聊天正文中"
     );
     assert!(
-        detail_after
-            .events
-            .iter()
-            .any(|e| matches!(&e.event, Event::TextDelta { text } if text == "out:merged-6")),
+        detail_after.events.iter().any(
+            |e| matches!(&e.event, Event::TextDelta { text } if text.starts_with("out:merged-6:"))
+        ),
         "主 Agent 对协作继续的实际答复必须保留"
     );
 
     // 6. 全部已处理后绝不再唤醒；正常手动消息与独立系统提醒（定时器/后台任务）行为保持不变。
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "never-again".into())
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("never-again", items))
             .await?
             .is_empty()
     );
@@ -377,7 +384,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
             .lock()
             .await
             .iter()
-            .filter(|s| s.as_str() == "merged-6")
+            .filter(|s| s.starts_with("merged-6:"))
             .count(),
         1
     );
@@ -461,7 +468,7 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
     let sent_before = h.sent.lock().await.len();
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "must-not-wake".into())
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("must-not-wake", items))
             .await?
             .is_empty()
     );
@@ -481,7 +488,7 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
     set_delegated(&h.store, BTreeMap::new()).await?;
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| format!("revoked:{t9}"))
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("revoked", items))
             .await?
             .is_empty()
     );
@@ -508,7 +515,10 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
         .count();
     assert!(
         h.manager
-            .try_collab_continue(&parent_id, |_| "甲".repeat(20_000))
+            .try_collab_continue_batch(&parent_id, |items| {
+                let ids = items.iter().map(|i| i.turn.turn_id.clone()).collect();
+                ("甲".repeat(20_000), ids)
+            })
             .await?
             .is_empty(),
         "超长截断后无任何可见 turn_id 时不得空唤醒或消费轮次"
@@ -523,8 +533,9 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
 
     let consumed = h
         .manager
-        .try_collab_continue(&parent_id, |_| {
-            format!("t9={t9} {} t10={t10}", "甲".repeat(16_500))
+        .try_collab_continue_batch(&parent_id, |items| {
+            let ids = items.iter().map(|i| i.turn.turn_id.clone()).collect();
+            (format!("t9={t9} {} t10={t10}", "甲".repeat(16_500)), ids)
         })
         .await?;
     assert_eq!(consumed.len(), 1);

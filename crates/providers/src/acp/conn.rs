@@ -1,6 +1,5 @@
 //! ACP 常驻连接管理：握手初始化、会话加载/新建、模型同步与入站事件/审批分派。
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,16 +9,18 @@ use mesh_protocol::{ApprovalDecision, ExternalMcpServer, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
-use uuid::Uuid;
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
-    AcpModel, AcpSystemPromptMode, attach_session_system_prompt, cancelled_outcome,
-    detect_system_prompt_mode, find_exact_available_model, map_mcp_servers, parse_available_models,
-    parse_permission_request, permission_outcome,
+    AcpSystemPromptMode, attach_session_system_prompt, cancelled_outcome,
+    detect_system_prompt_mode, map_mcp_servers, parse_permission_request, permission_outcome,
 };
+use crate::acp::models::{AcpModel, default_resolve_model, parse_available_models};
 use crate::acp::prompt::ActivePrompt;
-use crate::process::{redact_mcp_secrets, utf8_path};
+use crate::process::utf8_path;
+use crate::session_kit::{
+    ConnSlot, LiveProcess, PendingMap, TurnFlags, log_process_exit, publish_external_id,
+};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
@@ -32,6 +33,7 @@ pub(super) struct PendingApproval {
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
     pub allow_option_id: Option<String>,
+    pub allow_is_always: bool,
     pub deny_option_id: Option<String>,
 }
 
@@ -45,6 +47,34 @@ pub(super) struct LiveConn {
     pub pending_runtime_prompt: Mutex<Option<String>>,
 }
 
+impl LiveProcess for LiveConn {
+    fn is_closed(&self) -> bool {
+        self.rpc.is_closed()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.rpc.pid()
+    }
+
+    async fn shutdown(&self) {
+        self.rpc.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+impl LiveConn {
+    pub(super) fn for_test(rpc: Arc<JsonRpcClient>, session_id: String) -> Self {
+        Self {
+            rpc,
+            session_id,
+            available_models: Vec::new(),
+            parameterized: false,
+            applied_model: Mutex::new(None),
+            pending_runtime_prompt: Mutex::new(None),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct DesiredModel {
     pub model: String,
@@ -54,8 +84,9 @@ pub(super) struct DesiredModel {
     pub context_tier: Option<String>,
 }
 
-pub(super) struct AcpState<A: AcpAdapter> {
-    pub adapter: Arc<A>,
+pub(super) struct AcpState {
+    pub adapter: Arc<dyn AcpAdapter>,
+    pub cached_models: Arc<Mutex<Vec<AcpModel>>>,
     pub cwd: PathBuf,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub system_prompt: Option<String>,
@@ -65,40 +96,33 @@ pub(super) struct AcpState<A: AcpAdapter> {
     /// 跨重连缓存上次从 `session/new` 获取的模型目录，供 `session/load` 未返回 `availableModels` 时兜底。
     pub known_models: Mutex<Vec<AcpModel>>,
     pub permission: Mutex<PermissionMode>,
-    pub conn: Mutex<Option<Arc<LiveConn>>>,
+    pub conn: ConnSlot<LiveConn>,
     /// 串行化初始化握手，绝不持 `conn` 锁跨越启动，确保 `stop()`/`interrupt()`/`process_status()` 即时响应。
     pub ready_gate: Mutex<()>,
-    pub approvals: Mutex<HashMap<String, PendingApproval>>,
-    pub turn_active: AtomicBool,
+    pub approvals: PendingMap<PendingApproval>,
+    pub flags: TurnFlags,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
-    pub cancelled: AtomicBool,
-    pub stopped: AtomicBool,
-    /// 记录本连接在 `Auto` 模式下是否曾回复过 `allow_always`；切回 `Ask` 时重启连接防永久放行残留。
+    /// 记录本连接是否曾向 ACP 回复过 `allow_always`；在 `Ask` 模式下需重启连接清除服务端永久放行缓存。
     pub used_allow_always: AtomicBool,
 }
 
-impl<A: AcpAdapter> AcpState<A> {
-    /// 若此前 Auto 模式下曾发过 `allow_always` 且当前已切回 `Ask` 并处于空闲态，重启底层连接清除永久放行缓存。
-    pub(super) async fn reset_if_ask_after_allow_always(&self) {
+impl AcpState {
+    /// 若当前处于 `Ask` 模式且本连接曾放行过 `allow_always`，立即关闭连接清除永久放行缓存。
+    /// 调用方须自行确保当前时机允许关闭连接（如 `set_permission` 在空闲态调用，或 `run_turn` 轮末 / `execute_turn` 轮首调用）。
+    pub(super) async fn reset_allow_always_conn(&self) {
         if *self.permission.lock().await == PermissionMode::Ask
-            && !self.turn_active.load(Ordering::SeqCst)
             && self.used_allow_always.swap(false, Ordering::SeqCst)
-            && let Some(live) = self.conn.lock().await.take()
         {
-            live.rpc.shutdown().await;
+            self.conn.shutdown().await;
         }
     }
 
     /// 确保常驻 ACP 子进程存活且会话已就绪；若意外退出则自动拉起并 `session/load` 恢复。
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveConn>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
-        if self.stopped.load(Ordering::SeqCst) {
-            return Err(ProviderError::Process("会话已停止".into()));
-        }
-        if let Some(existing) = self.conn.lock().await.as_ref()
-            && !existing.rpc.is_closed()
-        {
-            return Ok(Arc::clone(existing));
+        self.flags.ensure_running()?;
+        if let Some(existing) = self.conn.get_alive().await {
+            return Ok(existing);
         }
 
         let (bin, args) = self.adapter.launch_command()?;
@@ -163,7 +187,7 @@ impl<A: AcpAdapter> AcpState<A> {
             if !known.is_empty() {
                 known
             } else {
-                self.adapter.cached_models().await
+                self.cached_models.lock().await.clone()
             }
         };
         let pending_runtime_prompt = (prompt_mode == AcpSystemPromptMode::PromptFallback
@@ -184,29 +208,12 @@ impl<A: AcpAdapter> AcpState<A> {
         }
         // session/load 可回放历史。先消费完回放帧，再允许同一原生 ID 开始新一轮。
         rpc.flush_inbound().await?;
-        {
-            let mut guard = self.conn.lock().await;
-            if self.stopped.load(Ordering::SeqCst) {
-                drop(guard);
-                rpc.shutdown().await;
-                return Err(ProviderError::Process("会话已停止".into()));
-            }
-            *guard = Some(Arc::clone(&live));
-        }
+        self.conn.install(Arc::clone(&live), &self.flags).await?;
 
         if let Some(reason) = reset_reason {
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
-        let mut ext_guard = self.external_id.lock().await;
-        let changed = ext_guard.as_deref() != Some(session_id.as_str());
-        *ext_guard = Some(session_id.clone());
-        drop(ext_guard);
-        if changed {
-            let _ = self.events.send(DriverEvent::ExternalId {
-                external_id: session_id,
-            });
-        }
-
+        publish_external_id(&self.external_id, &self.events, session_id).await;
         let _ = self
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
@@ -219,30 +226,23 @@ impl<A: AcpAdapter> AcpState<A> {
         if applied.as_ref() == Some(&desired) {
             return Ok(());
         }
-        let requested = &desired.model;
-        let effort = &desired.effort;
-        let fast = desired.fast;
-        let thinking = desired.thinking;
-        let context_tier = &desired.context_tier;
-        let req_trimmed = requested.trim();
+        let req_trimmed = desired.model.trim();
         if req_trimmed.is_empty() || req_trimmed == "default" {
             return Ok(());
         }
-        let resolved = self
-            .adapter
-            .resolve_model(
-                req_trimmed,
-                effort.as_deref(),
-                fast,
-                thinking,
-                context_tier.as_deref(),
-                &live.available_models,
-            )
-            .or_else(|| {
-                live.available_models
-                    .is_empty()
-                    .then(|| req_trimmed.to_owned())
-            });
+        let resolved = default_resolve_model(
+            req_trimmed,
+            desired.effort.as_deref(),
+            desired.fast,
+            desired.thinking,
+            desired.context_tier.as_deref(),
+            &live.available_models,
+        )
+        .or_else(|| {
+            live.available_models
+                .is_empty()
+                .then(|| req_trimmed.to_owned())
+        });
         let Some(resolved) = resolved else {
             return Err(ProviderError::InvalidInput(format!(
                 "ACP 服务端未提供匹配的模型变体: {req_trimmed}"
@@ -252,67 +252,24 @@ impl<A: AcpAdapter> AcpState<A> {
         *applied = None;
         if live.parameterized {
             super::parameters::apply(live, &resolved, &desired).await?;
-            *applied = Some(desired);
-            return Ok(());
-        }
-        let set_res = live
-            .rpc
-            .call(
-                "session/set_model",
-                json!({ "sessionId": live.session_id, "modelId": resolved }),
-                Some(CONTROL_TIMEOUT),
-            )
-            .await;
-        if let Err(err) = set_res {
-            let in_whitelist = live
-                .available_models
-                .iter()
-                .any(|m| m.id.eq_ignore_ascii_case(&resolved));
-            let fallback = (!in_whitelist && !self.adapter.parameterized_picker())
-                .then(|| {
-                    find_exact_available_model(
-                        req_trimmed,
-                        effort.as_deref(),
-                        fast,
-                        thinking,
-                        context_tier.as_deref(),
-                        &live.available_models,
-                    )
-                })
-                .flatten()
-                .filter(|exact| !exact.eq_ignore_ascii_case(&resolved));
-            if let Some(exact) = fallback {
-                warn!(
-                    requested = %resolved,
-                    fallback = %exact,
-                    "ACP 服务端拒绝参数重写模型，回退服务端声明原值: {err}"
-                );
-                live.rpc
-                    .call(
-                        "session/set_model",
-                        json!({ "sessionId": live.session_id, "modelId": exact }),
-                        Some(CONTROL_TIMEOUT),
-                    )
-                    .await
-                    .map_err(|retry_err| {
-                        ProviderError::Process(format!("ACP 切换模型 `{exact}` 失败: {retry_err}"))
-                    })?;
-            } else {
-                return Err(ProviderError::Process(format!(
-                    "ACP 切换模型 `{resolved}` 失败: {err}"
-                )));
-            }
+        } else {
+            live.rpc
+                .call(
+                    "session/set_model",
+                    json!({ "sessionId": live.session_id, "modelId": resolved }),
+                    Some(CONTROL_TIMEOUT),
+                )
+                .await
+                .map_err(|err| {
+                    ProviderError::Process(format!("ACP 切换模型 `{resolved}` 失败: {err}"))
+                })?;
         }
         *applied = Some(desired);
         Ok(())
     }
 
     pub(super) async fn cancel_pending_approvals(&self) {
-        let entries: Vec<PendingApproval> = {
-            let mut map = self.approvals.lock().await;
-            map.drain().map(|(_, item)| item).collect()
-        };
-        for item in entries {
+        for item in self.approvals.drain().await {
             let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
         }
     }
@@ -364,15 +321,15 @@ async fn open_or_load_session(
     Ok((sid, res, reset_reason, true))
 }
 
-async fn pump_inbound<A: AcpAdapter>(
-    state: Arc<AcpState<A>>,
+pub(super) async fn pump_inbound(
+    state: Arc<AcpState>,
     rpc: Arc<JsonRpcClient>,
     mut rx: mpsc::Receiver<RpcInbound>,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } if method == "session/update" => {
-                if !state.cancelled.load(Ordering::SeqCst)
+                if !state.flags.is_cancelled()
                     && let Some(prompt) = state.active_prompt.lock().await.as_mut()
                     && prompt.owns(&rpc, &params)
                 {
@@ -382,7 +339,7 @@ async fn pump_inbound<A: AcpAdapter>(
             RpcInbound::Request { id, method, params }
                 if method == "session/request_permission" =>
             {
-                let cancelled = state.cancelled.load(Ordering::SeqCst);
+                let cancelled = state.flags.is_cancelled();
                 let owned = {
                     let mut guard = state.active_prompt.lock().await;
                     match guard.as_mut() {
@@ -411,25 +368,10 @@ async fn pump_inbound<A: AcpAdapter>(
                 let _ = ack.send(());
             }
             RpcInbound::Closed { stderr } => {
-                let is_current = {
-                    let mut guard = state.conn.lock().await;
-                    if guard
-                        .as_ref()
-                        .is_some_and(|cur| Arc::ptr_eq(&cur.rpc, &rpc))
-                    {
-                        *guard = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !is_current {
+                if !state.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, &rpc)).await {
                     break;
                 }
-                let stderr = redact_mcp_secrets(&stderr, &state.mcp_servers);
-                if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
-                    warn!("ACP 常驻进程退出，stderr: {stderr}");
-                }
+                log_process_exit("ACP", &stderr, &state.mcp_servers, state.flags.is_stopped());
                 state.cancel_pending_approvals().await;
                 let _ = state
                     .events
@@ -441,19 +383,19 @@ async fn pump_inbound<A: AcpAdapter>(
     }
 }
 
-async fn handle_permission<A: AcpAdapter>(
-    state: &AcpState<A>,
+async fn handle_permission(
+    state: &AcpState,
     rpc: &Arc<JsonRpcClient>,
     rpc_id: Value,
     params: &Value,
 ) {
-    if state.cancelled.load(Ordering::SeqCst) {
+    if state.flags.is_cancelled() {
         let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
         return;
     }
     let parsed = parse_permission_request(params);
     if *state.permission.lock().await == PermissionMode::Auto && parsed.allow_option_id.is_some() {
-        if state.cancelled.load(Ordering::SeqCst) {
+        if state.flags.is_cancelled() {
             let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
             return;
         }
@@ -468,24 +410,21 @@ async fn handle_permission<A: AcpAdapter>(
         let _ = rpc.reply_ok(rpc_id, outcome).await;
         return;
     }
-    let approval_id = Uuid::new_v4().to_string();
-    {
-        let mut approvals = state.approvals.lock().await;
-        if state.cancelled.load(Ordering::SeqCst) {
-            drop(approvals);
-            let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-            return;
-        }
-        approvals.insert(
-            approval_id.clone(),
-            PendingApproval {
-                rpc: Arc::clone(rpc),
-                rpc_id,
-                allow_option_id: parsed.allow_option_id,
-                deny_option_id: parsed.deny_option_id,
-            },
-        );
-    }
+    let pending = PendingApproval {
+        rpc: Arc::clone(rpc),
+        rpc_id: rpc_id.clone(),
+        allow_option_id: parsed.allow_option_id,
+        allow_is_always: parsed.allow_is_always,
+        deny_option_id: parsed.deny_option_id,
+    };
+    let Some(approval_id) = state
+        .approvals
+        .insert_if(|| !state.flags.is_cancelled(), pending)
+        .await
+    else {
+        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
+        return;
+    };
     let _ = state.events.send(DriverEvent::ApprovalRequested {
         approval_id,
         tool_name: parsed.tool_name,

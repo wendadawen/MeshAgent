@@ -1,13 +1,11 @@
 //! Claude Code 双向控制协议（`control_request` / `control_response`）与输入编码。
 
-use mesh_protocol::{
-    ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer, PermissionMode, QuestionItem,
-};
+use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer};
 use serde_json::{Value, json};
 
 use crate::claude::map::summarize_input;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
-use crate::question::{decode_answers_by_key, parse_structured_questions};
+use crate::question::{ParsedQuestionSet, decode_answers_by_key, parse_question_or_prompt};
 use crate::traits::TurnInput;
 
 /// 解析后的 Claude 反向工具审批请求（`control_request` / `can_use_tool`）。
@@ -24,15 +22,8 @@ pub(crate) struct ParsedClaudeApproval {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedClaudeQuestion {
     pub request_id: String,
-    pub items: Vec<QuestionItem>,
-    pub question_keys: Vec<String>,
+    pub parsed: ParsedQuestionSet,
     pub input: Value,
-}
-
-/// Claude CLI 以 `default` 模式运行，并经 stdio 把审批请求回调到宿主，
-/// 由 `handle_control_request` 在 `Auto` 模式下毫秒级放行普通工具、同时保留 `AskUserQuestion` 交互提问卡片。
-pub(crate) fn claude_permission_mode(_permission: PermissionMode) -> &'static str {
-    "default"
 }
 
 /// 构造 Claude `stream-json` 用户消息帧（支持纯文本或文本 + 图片块）。
@@ -82,33 +73,10 @@ pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion
         return None;
     }
     let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
-    if let Some(arr) = input.get("questions").and_then(Value::as_array)
-        && let Some(parsed) = parse_structured_questions(arr)
-    {
-        return Some(ParsedClaudeQuestion {
-            request_id,
-            items: parsed.items,
-            question_keys: parsed.keys,
-            input,
-        });
-    }
-    let prompt = input
-        .get("prompt")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    if prompt.is_empty() {
-        return None;
-    }
+    let parsed = parse_question_or_prompt(&input, None)?;
     Some(ParsedClaudeQuestion {
         request_id,
-        question_keys: vec![prompt.clone()],
-        items: vec![QuestionItem {
-            id: "q-0".into(),
-            prompt,
-            options: Vec::new(),
-            multi_select: false,
-        }],
+        parsed,
         input,
     })
 }
@@ -242,7 +210,6 @@ pub(crate) fn build_claude_args(
     resume_id: Option<&str>,
     model: &str,
     effort: Option<&str>,
-    permission: PermissionMode,
     mcp_config_path: Option<&str>,
     auto_compact_tokens: Option<&str>,
     system_prompt: Option<&str>,
@@ -254,11 +221,10 @@ pub(crate) fn build_claude_args(
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
         "--permission-prompts=host".to_string(),
-        // 本地 stream-json 宿主通过 stdio 接收 can_use_tool 回调。
+        // 本地 stream-json 宿主经 stdio 接收 `can_use_tool` 回调，`Auto` 模式下由宿主毫秒级放行普通工具并保留提问卡片。
         "--permission-prompt-tool=stdio".to_string(),
-        "--allow-dangerously-skip-permissions".to_string(),
         "--permission-mode".to_string(),
-        claude_permission_mode(permission).to_string(),
+        "default".to_string(),
         // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余三家行为不一致。
         "--settings".to_string(),
         r#"{"sandbox":{"enabled":false}}"#.to_string(),
@@ -349,8 +315,8 @@ mod tests {
             }
         });
         let parsed_q = parse_control_question(&q).expect("should parse question");
-        assert_eq!(parsed_q.items.len(), 1);
-        assert_eq!(parsed_q.items[0].prompt, "选择方案？");
-        assert_eq!(parsed_q.items[0].options.len(), 2);
+        assert_eq!(parsed_q.parsed.items.len(), 1);
+        assert_eq!(parsed_q.parsed.items[0].prompt, "选择方案？");
+        assert_eq!(parsed_q.parsed.items[0].options.len(), 2);
     }
 }

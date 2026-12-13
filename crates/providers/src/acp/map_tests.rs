@@ -1,4 +1,5 @@
 use super::*;
+use crate::acp::models::{AcpModel, default_resolve_model};
 
 #[test]
 fn resolves_family_plus_effort_to_acp_model_id() {
@@ -8,8 +9,12 @@ fn resolves_family_plus_effort_to_acp_model_id() {
             name: "Gemini 4 Neon (High)".into(),
         },
         AcpModel {
-            id: "grok-4.7[context=256k,reasoning_effort=high,fast=true]".into(),
-            name: "grok-4.7".into(),
+            id: "grok-4.7".into(),
+            name: "Grok 4.7".into(),
+        },
+        AcpModel {
+            id: "grok-4.6[effort=high,fast=true]".into(),
+            name: "grok-4.6".into(),
         },
     ];
     assert_eq!(
@@ -19,17 +24,19 @@ fn resolves_family_plus_effort_to_acp_model_id() {
     );
     assert_eq!(
         default_resolve_model("grok-4.7", Some("medium"), false, false, None, &models).as_deref(),
-        Some("grok-4.7[context=256k,reasoning_effort=medium,fast=false]")
+        Some("grok-4.7")
     );
     assert_eq!(
-        default_resolve_model("grok-4.7", Some("high"), true, false, Some("500k"), &models)
-            .as_deref(),
-        Some("grok-4.7[context=500k,reasoning_effort=high,fast=true]")
-    );
-    assert_eq!(
-        find_exact_available_model("grok-4.7", Some("medium"), false, false, None, &models)
-            .as_deref(),
-        Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]")
+        default_resolve_model(
+            "cursor-grok-4.6",
+            Some("medium"),
+            false,
+            false,
+            None,
+            &models
+        )
+        .as_deref(),
+        Some("grok-4.6[effort=high,fast=true]")
     );
     let multi_ctx = vec![
         AcpModel {
@@ -42,7 +49,7 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         },
     ];
     assert_eq!(
-        find_exact_available_model(
+        default_resolve_model(
             "grok-4.7",
             Some("high"),
             true,
@@ -52,40 +59,6 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         )
         .as_deref(),
         Some("grok-4.7[context=500k,reasoning_effort=high,fast=true]")
-    );
-    let cursor_models = vec![
-        AcpModel {
-            id: "grok-4.6[effort=high,fast=true]".into(),
-            name: "grok-4.6".into(),
-        },
-        AcpModel {
-            id: "gpt-6.2-sol[context=272k,reasoning=high,fast=false]".into(),
-            name: "gpt-6.2-sol".into(),
-        },
-    ];
-    assert_eq!(
-        find_exact_available_model(
-            "cursor-grok-4.6",
-            Some("medium"),
-            false,
-            false,
-            None,
-            &cursor_models
-        )
-        .as_deref(),
-        Some("grok-4.6[effort=high,fast=true]")
-    );
-    assert_eq!(
-        default_resolve_model(
-            "gpt-6.2-sol",
-            Some("medium"),
-            false,
-            false,
-            None,
-            &cursor_models
-        )
-        .as_deref(),
-        Some("gpt-6.2-sol[context=272k,reasoning=medium,fast=false]")
     );
     // 禁止反向包含跨型号错路由：缺失 neon 变体不得静默落到不含 neon 的模型
     let carbon = vec![AcpModel {

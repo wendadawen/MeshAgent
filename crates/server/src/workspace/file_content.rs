@@ -33,6 +33,10 @@ fn preview_mime_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+pub(super) fn is_preview_image_path(path: &Path) -> bool {
+    preview_mime_for_path(path).is_some_and(|mime| mime.starts_with("image/"))
+}
+
 fn text_read_limit_for_path(path: &Path) -> usize {
     if path
         .file_name()

@@ -68,7 +68,7 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
     })
     .await?;
 
-    // 第 2 轮在新模型/驱动上执行，Mock 驱动回显交接上下文，验证第一轮锚点已无损透传
+    // 第 2 轮直接在新模型/驱动上执行，验证无复杂上下文交接注入且新模型正常响应
     send_text(&pool, "e2e-p3", &sid, "第二轮继续", false).await?;
     let mut second_turn_text = String::new();
     wait_for_event(&mut events, EVENT_TIMEOUT, |env| {
@@ -82,8 +82,12 @@ async fn agent_switch_handoff_and_provider_quotas() -> Result<(), String> {
     })
     .await?;
     assert!(
-        second_turn_text.contains("第一轮上下文锚点XYZ"),
-        "切换后的新 Agent 未收到上下文交接内容，实际回复: {second_turn_text}"
+        second_turn_text.contains("[model=mock-pro]") && second_turn_text.contains("第二轮继续"),
+        "切换后的新 Agent 应直接在新模型上响应本轮消息，实际回复: {second_turn_text}"
+    );
+    assert!(
+        !second_turn_text.contains("第一轮上下文锚点XYZ"),
+        "移除复杂跨 Agent 交接后不应再注入历史转录正文，实际回复: {second_turn_text}"
     );
 
     let Reply::Quotas { quotas } = pool

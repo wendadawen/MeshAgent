@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, PermissionMode};
@@ -12,8 +11,10 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use super::*;
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::quota::ClaudeQuotaCache;
+use crate::claude::session::ClaudeSession;
+use crate::session_kit::{ConnSlot, PendingMap, TurnFlags};
 use crate::stdio::ndjson::NdjsonChannel;
-use crate::traits::DriverEvent;
+use crate::traits::{DriverEvent, DriverSession};
 
 fn test_state(
     permission: PermissionMode,
@@ -30,21 +31,21 @@ fn test_state(
         system_prompt: None,
         events,
         external_id: Mutex::new(ext.clone()),
-        model: Mutex::new("sonnet".into()),
-        context_tier: Mutex::new(None),
-        effort: Mutex::new(None),
-        applied_effort: Mutex::new(None),
+        model_state: Mutex::new(ClaudeModelState {
+            model: "sonnet".into(),
+            context_tier: None,
+            effort: None,
+            applied_effort: None,
+        }),
         permission: Mutex::new(permission),
-        channel: Mutex::new(None),
+        channel: ConnSlot::default(),
         ready_gate: Mutex::new(()),
-        approvals: Mutex::new(HashMap::new()),
-        questions: Mutex::new(HashMap::new()),
+        approvals: PendingMap::default(),
+        questions: PendingMap::default(),
         control_waiters: Mutex::new(HashMap::new()),
         parser: Mutex::new(ClaudeTurnParser::new(ext)),
         quota_cache: Arc::new(ClaudeQuotaCache::default()),
-        turn_active: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
-        stopped: AtomicBool::new(false),
+        flags: TurnFlags::default(),
     });
     (state, rx)
 }
@@ -72,34 +73,80 @@ fn activated_rx() -> oneshot::Receiver<()> {
     rx
 }
 
+async fn wait_pump(handle: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("等待泵退出超时")
+        .expect("泵异常");
+}
+
+fn duplex_channel(
+    buf: usize,
+) -> (
+    Arc<NdjsonChannel>,
+    mpsc::Receiver<Value>,
+    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
+    let (client, server) = tokio::io::duplex(buf);
+    let (cr, cw) = tokio::io::split(client);
+    let (sr, sw) = tokio::io::split(server);
+    let (ch, rx) = NdjsonChannel::from_streams(cw, cr);
+    (Arc::new(ch), rx, sr, sw)
+}
+
 #[test]
-fn routes_tool_permissions_to_stdio_in_both_modes() {
-    for mode in [PermissionMode::Auto, PermissionMode::Ask] {
-        let args = build_claude_args(None, "sonnet", None, mode, None, None, Some("mesh rule"));
-        assert!(args.iter().any(|arg| arg == "--permission-prompts=host"));
-        assert!(
-            args.iter()
-                .any(|arg| arg == "--permission-prompt-tool=stdio")
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--permission-mode", "default"])
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--append-system-prompt", "mesh rule"])
-        );
-    }
-    let plain = build_claude_args(
-        None,
-        "sonnet",
-        None,
-        PermissionMode::Auto,
-        None,
-        None,
-        Some("  "),
+fn routes_tool_permissions_to_stdio_without_deprecated_bypass_flag() {
+    let args = build_claude_args(None, "sonnet", None, None, None, Some("mesh rule"));
+    assert!(args.iter().any(|arg| arg == "--permission-prompts=host"));
+    assert!(
+        args.iter()
+            .any(|arg| arg == "--permission-prompt-tool=stdio")
     );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--permission-mode", "default"])
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg == "--allow-dangerously-skip-permissions")
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--append-system-prompt", "mesh rule"])
+    );
+    let plain = build_claude_args(None, "sonnet", None, None, None, Some("  "));
     assert!(!plain.iter().any(|arg| arg == "--append-system-prompt"));
+}
+
+#[tokio::test]
+async fn set_model_with_effort_change_during_active_turn_skips_control_frame() {
+    let (state, _events) = test_state(PermissionMode::Auto, None);
+    state.flags.set_active_for_test(true);
+
+    let (ch, _rx, sr, sw) = duplex_channel(4096);
+    state.channel.set(Arc::clone(&ch)).await;
+
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    // 运行中变更 effort：不得阻塞等待向即将重建的旧进程发 `set_model` 控制帧。
+    session
+        .set_model("opus", Some("max"), false, false, Some("1m"))
+        .await
+        .expect("set_model should succeed without control roundtrip");
+    let m = state.model_state.lock().await;
+    assert_eq!(m.model, "opus");
+    assert_eq!(m.effort.as_deref(), Some("max"));
+    assert_eq!(m.context_tier.as_deref(), Some("1m"));
+    drop(m);
+
+    ch.shutdown().await;
+    drop(sw);
+    let mut lines = BufReader::new(sr).lines();
+    assert!(
+        lines.next_line().await.expect("read").is_none(),
+        "运行中切 effort 不得向旧进程发送多余 set_model 控制帧"
+    );
 }
 
 #[test]
@@ -117,23 +164,14 @@ fn distinguishes_api_connection_loss_from_other_turn_errors() {
 #[tokio::test]
 async fn stale_channel_frames_cannot_corrupt_or_finish_active_turn() {
     let (state, mut events) = test_state(PermissionMode::Auto, Some("sid-cur"));
-    state.turn_active.store(true, Ordering::SeqCst);
+    state.flags.set_active_for_test(true);
 
-    let (old_client, old_server) = tokio::io::duplex(8192);
-    let (old_cr, old_cw) = tokio::io::split(old_client);
-    let (old_sr, mut old_sw) = tokio::io::split(old_server);
-    let (old_ch, old_rx) = NdjsonChannel::from_streams(old_cw, old_cr);
-    let old_ch = Arc::new(old_ch);
-
-    let (new_client, new_server) = tokio::io::duplex(8192);
-    let (new_cr, new_cw) = tokio::io::split(new_client);
-    let (new_sr, mut new_sw) = tokio::io::split(new_server);
+    let (old_ch, old_rx, old_sr, mut old_sw) = duplex_channel(8192);
+    let (new_ch, new_rx, new_sr, mut new_sw) = duplex_channel(8192);
     drop(new_sr);
-    let (new_ch, new_rx) = NdjsonChannel::from_streams(new_cw, new_cr);
-    let new_ch = Arc::new(new_ch);
 
     // 仅 new_ch 为当前活跃通道，old_ch 代表已替换的旧进程残余流。
-    *state.channel.lock().await = Some(Arc::clone(&new_ch));
+    state.channel.set(Arc::clone(&new_ch)).await;
 
     let old_pump = tokio::spawn(pump_claude(
         Arc::clone(&state),
@@ -188,13 +226,10 @@ async fn stale_channel_frames_cannot_corrupt_or_finish_active_turn() {
     old_sw.shutdown().await.expect("关闭旧通道写端");
     drop(old_sw);
     drop(old_lines);
-    tokio::time::timeout(Duration::from_secs(2), old_pump)
-        .await
-        .expect("等待旧泵退出超时")
-        .expect("旧泵异常");
+    wait_pump(old_pump).await;
 
     assert!(
-        state.turn_active.load(Ordering::SeqCst),
+        state.flags.is_active(),
         "旧通道的 result 不得提前结束当前新通道轮次"
     );
     assert_eq!(state.external_id.lock().await.as_deref(), Some("sid-cur"));
@@ -215,10 +250,7 @@ async fn stale_channel_frames_cannot_corrupt_or_finish_active_turn() {
     .await;
     new_sw.shutdown().await.expect("关闭新通道写端");
     drop(new_sw);
-    tokio::time::timeout(Duration::from_secs(2), new_pump)
-        .await
-        .expect("等待新泵退出超时")
-        .expect("新泵异常");
+    wait_pump(new_pump).await;
 
     let mut collected = Vec::new();
     while let Ok(ev) = events.try_recv() {
@@ -262,15 +294,11 @@ async fn stale_channel_frames_cannot_corrupt_or_finish_active_turn() {
 async fn cancelled_and_idle_turns_deny_control_requests_and_suppress_late_output() {
     // 1. Auto 模式下已打断：迟到的 can_use_tool 必须被拒绝且不得放出迟到正文或回退正文。
     let (state, mut events) = test_state(PermissionMode::Auto, None);
-    state.turn_active.store(true, Ordering::SeqCst);
-    state.cancelled.store(true, Ordering::SeqCst);
+    state.flags.set_active_for_test(true);
+    state.flags.set_cancelled_for_test(true);
 
-    let (client, server) = tokio::io::duplex(8192);
-    let (cr, cw) = tokio::io::split(client);
-    let (sr, mut sw) = tokio::io::split(server);
-    let (ch, rx) = NdjsonChannel::from_streams(cw, cr);
-    let ch = Arc::new(ch);
-    *state.channel.lock().await = Some(Arc::clone(&ch));
+    let (ch, rx, sr, mut sw) = duplex_channel(8192);
+    state.channel.set(Arc::clone(&ch)).await;
 
     let pump = tokio::spawn(pump_claude(
         Arc::clone(&state),
@@ -383,13 +411,10 @@ async fn cancelled_and_idle_turns_deny_control_requests_and_suppress_late_output
     sw.shutdown().await.expect("关闭测试写端");
     drop(sw);
     drop(lines);
-    tokio::time::timeout(Duration::from_secs(2), pump)
-        .await
-        .expect("等待泵退出超时")
-        .expect("泵异常");
+    wait_pump(pump).await;
 
-    assert!(state.approvals.lock().await.is_empty());
-    assert!(state.questions.lock().await.is_empty());
+    assert!(state.approvals.is_empty().await);
+    assert!(state.questions.is_empty().await);
     while let Ok(ev) = events.try_recv() {
         assert!(
             !matches!(
@@ -407,19 +432,10 @@ async fn cancelled_and_idle_turns_deny_control_requests_and_suppress_late_output
 async fn control_response_only_resolves_waiter_of_same_channel() {
     let (state, _events) = test_state(PermissionMode::Auto, None);
 
-    let (old_c, old_s) = tokio::io::duplex(4096);
-    let (old_cr, old_cw) = tokio::io::split(old_c);
-    let (old_sr, mut old_sw) = tokio::io::split(old_s);
+    let (old_ch, old_rx, old_sr, mut old_sw) = duplex_channel(4096);
     drop(old_sr);
-    let (old_ch, old_rx) = NdjsonChannel::from_streams(old_cw, old_cr);
-    let old_ch = Arc::new(old_ch);
-
-    let (new_c, new_s) = tokio::io::duplex(4096);
-    let (new_cr, new_cw) = tokio::io::split(new_c);
-    let (new_sr, mut new_sw) = tokio::io::split(new_s);
+    let (new_ch, new_rx, new_sr, mut new_sw) = duplex_channel(4096);
     drop(new_sr);
-    let (new_ch, new_rx) = NdjsonChannel::from_streams(new_cw, new_cr);
-    let new_ch = Arc::new(new_ch);
 
     let (tx, mut rx) = oneshot::channel();
     state
@@ -445,10 +461,7 @@ async fn control_response_only_resolves_waiter_of_same_channel() {
     .await;
     old_sw.shutdown().await.expect("关闭旧通道写端");
     drop(old_sw);
-    tokio::time::timeout(Duration::from_secs(2), old_pump)
-        .await
-        .expect("等待旧泵退出超时")
-        .expect("旧泵异常");
+    wait_pump(old_pump).await;
 
     assert!(
         rx.try_recv().is_err(),
@@ -478,24 +491,17 @@ async fn control_response_only_resolves_waiter_of_same_channel() {
     assert_eq!(resolved["subtype"], "success");
     new_sw.shutdown().await.expect("关闭新通道写端");
     drop(new_sw);
-    tokio::time::timeout(Duration::from_secs(2), new_pump)
-        .await
-        .expect("等待新泵退出超时")
-        .expect("新泵异常");
+    wait_pump(new_pump).await;
 }
 
 #[tokio::test]
 async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
     let (state, mut events) = test_state(PermissionMode::Auto, Some("sid-old"));
-    state.turn_active.store(true, Ordering::SeqCst);
+    state.flags.set_active_for_test(true);
 
     // 1. 失败的 --resume 通道在未激活前发出 init 与错误 result，不得清空 external_id 或提前结束轮次。
-    let (bad_c, bad_s) = tokio::io::duplex(4096);
-    let (bad_cr, bad_cw) = tokio::io::split(bad_c);
-    let (bad_sr, mut bad_sw) = tokio::io::split(bad_s);
+    let (bad_ch, bad_rx, bad_sr, mut bad_sw) = duplex_channel(4096);
     drop(bad_sr);
-    let (bad_ch, bad_rx) = NdjsonChannel::from_streams(bad_cw, bad_cr);
-    let bad_ch = Arc::new(bad_ch);
     let (bad_act_tx, bad_act_rx) = oneshot::channel();
     let bad_pump = tokio::spawn(pump_claude(
         Arc::clone(&state),
@@ -518,22 +524,15 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
     drop(bad_act_tx);
     bad_sw.shutdown().await.expect("关闭失败通道写端");
     drop(bad_sw);
-    tokio::time::timeout(Duration::from_secs(2), bad_pump)
-        .await
-        .expect("等待失败通道退出超时")
-        .expect("失败通道异常");
+    wait_pump(bad_pump).await;
 
-    assert!(state.turn_active.load(Ordering::SeqCst));
+    assert!(state.flags.is_active());
     assert_eq!(state.external_id.lock().await.as_deref(), Some("sid-old"));
     assert!(events.try_recv().is_err(), "未激活失败通道不得发出任何事件");
 
     // 2. 回退新建通道握手期间提前到达 system/init，安装后必须先发 SessionReset 再发新 ExternalId。
-    let (ok_c, ok_s) = tokio::io::duplex(4096);
-    let (ok_cr, ok_cw) = tokio::io::split(ok_c);
-    let (ok_sr, mut ok_sw) = tokio::io::split(ok_s);
+    let (ok_ch, ok_rx, ok_sr, mut ok_sw) = duplex_channel(4096);
     drop(ok_sr);
-    let (ok_ch, ok_rx) = NdjsonChannel::from_streams(ok_cw, ok_cr);
-    let ok_ch = Arc::new(ok_ch);
     let (ok_act_tx, ok_act_rx) = oneshot::channel();
     let ok_pump = tokio::spawn(pump_claude(
         Arc::clone(&state),
@@ -580,8 +579,5 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
 
     ok_sw.shutdown().await.expect("关闭新通道写端");
     drop(ok_sw);
-    tokio::time::timeout(Duration::from_secs(2), ok_pump)
-        .await
-        .expect("等待新通道退出超时")
-        .expect("新通道异常");
+    wait_pump(ok_pump).await;
 }

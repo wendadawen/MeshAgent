@@ -1,0 +1,37 @@
+//! 各厂商官方额度探测共用的百分比换算、时间戳归一与桶构造小工具。
+
+use mesh_protocol::QuotaBucket;
+
+/// 将已用百分比（0..=100）换算为整数剩余百分比。
+pub(crate) fn used_to_remaining(used_pct: f64) -> u8 {
+    (100.0 - used_pct).round().clamp(0.0, 100.0) as u8
+}
+
+/// 将剩余比例（0.0..=1.0）换算为整数剩余百分比。
+pub(crate) fn fraction_to_remaining(remaining_fraction: f64) -> u8 {
+    (remaining_fraction * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// 将 Unix 秒或毫秒时间戳统一归一为毫秒。
+pub(crate) fn normalize_epoch_ms(ts: i64) -> i64 {
+    if ts > 0 && ts < 10_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+/// 构造官方实时额度桶。
+pub(crate) fn quota_bucket(
+    label: impl Into<String>,
+    remaining_percent: Option<u8>,
+    resets_at: Option<i64>,
+    detail: Option<String>,
+) -> QuotaBucket {
+    QuotaBucket {
+        label: label.into(),
+        remaining_percent,
+        resets_at,
+        detail,
+    }
+}

@@ -468,29 +468,21 @@ impl ClaudeTurnParser {
     }
 }
 
+const CLAUDE_INPUT_KEYS: &[&str] = &[
+    "command",
+    "file_path",
+    "path",
+    "pattern",
+    "query",
+    "description",
+];
+
 pub(crate) fn summarize_input(input: &Value) -> String {
-    for key in [
-        "command",
-        "file_path",
-        "path",
-        "pattern",
-        "query",
-        "description",
-    ] {
-        if let Some(text) = input
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return truncate_chars(text, TOOL_PAYLOAD_GUARD_CHARS);
-        }
-    }
-    let raw = input.to_string();
-    if raw == "{}" || raw == "null" {
-        String::new()
+    let brief = crate::session_kit::brief_json_value(input, CLAUDE_INPUT_KEYS);
+    if brief.is_empty() {
+        brief
     } else {
-        truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS)
+        truncate_chars(&brief, TOOL_PAYLOAD_GUARD_CHARS)
     }
 }
 

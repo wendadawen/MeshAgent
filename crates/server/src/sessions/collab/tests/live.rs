@@ -16,7 +16,6 @@ use super::{
 };
 use crate::sessions::SessionError;
 use crate::sessions::collab::CollabTurnOutput;
-use crate::sessions::handoff_render::render_full_transcript;
 use crate::storage::Store;
 
 /// 共享主会话、测试夹具与事件订阅，减少多场景重复样板。
@@ -149,7 +148,10 @@ impl LiveCtx {
         let merged = self
             .h
             .manager
-            .try_collab_continue(&self.parent, |items| format!("merged-{}", items.len()))
+            .try_collab_continue_batch(&self.parent, |items| {
+                let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
+                (format!("merged-{}:{}", ids.len(), ids.join(",")), ids)
+            })
             .await?;
         assert_eq!(merged.len(), expected);
         let parent = &self.parent;
@@ -168,62 +170,13 @@ impl LiveCtx {
         assert!(
             self.h
                 .manager
-                .try_collab_continue(&self.parent, |_| "no-rewake".into())
+                .try_collab_continue_batch(&self.parent, |items| {
+                    let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
+                    (format!("no-rewake:{}", ids.join(",")), ids)
+                })
                 .await?
                 .is_empty()
         );
-        Ok(())
-    }
-
-    async fn seed_startless(
-        &self,
-        cid: &str,
-        tid: &str,
-        round: u32,
-        status: CollabTurnStatus,
-        end_seq: Option<u64>,
-        error: Option<&str>,
-    ) -> TestResult {
-        let terminal = status != Running;
-        self.h
-            .store
-            .upsert_collab_turn(&CollabTurn {
-                turn_id: tid.into(),
-                parent_id: self.parent.clone(),
-                child_id: cid.into(),
-                round,
-                status,
-                start_seq: None,
-                end_seq,
-                summary: None,
-                error: error.map(str::to_owned),
-                handled_at: terminal.then_some(100),
-                created_at: 50,
-                finished_at: terminal.then_some(100),
-            })
-            .await?;
-        Ok(())
-    }
-
-    async fn assert_read_invalid(&self, cid: &str, tid: Option<&str>) {
-        assert!(matches!(
-            self.read_turn(cid, tid).await,
-            Err(SessionError::InvalidInput(_))
-        ));
-    }
-
-    async fn assert_replay(
-        &self,
-        cid: &str,
-        tid: &str,
-        cutoff: u64,
-        has: &str,
-        lacks: &str,
-    ) -> TestResult {
-        let replay = self.turn_events(cid, tid, None).await?;
-        let json = serde_json::to_string(&replay)?;
-        assert!(!replay.is_empty() && replay.iter().all(|e| e.seq <= cutoff));
-        assert!(json.contains(has) && !json.contains(lacks));
         Ok(())
     }
 }
@@ -387,12 +340,12 @@ async fn catchup_restores_snapshot_keeps_legacy_and_blocks_post_detach_leak() ->
 }
 
 #[tokio::test]
-async fn collab_turn_updated_never_enters_chat_handoff_history_or_rewake() -> TestResult {
+async fn collab_turn_updated_never_enters_chat_user_messages_or_rewakes() -> TestResult {
     let (mut ctx, child_id) = LiveCtx::new("隔离验证子").await?;
     let parent_id = ctx.parent.clone();
 
     ctx.send_direct(&parent_id, "hello-parent").await?;
-    let tid = ctx.dispatch(&child_id, "child-work", Done).await?;
+    let _tid = ctx.dispatch(&child_id, "child-work", Done).await?;
     ctx.continue_once(1).await?;
 
     let detail = ctx
@@ -410,107 +363,5 @@ async fn collab_turn_updated_never_enters_chat_handoff_history_or_rewake() -> Te
         })
         .collect();
     assert_eq!(user_msgs, vec!["hello-parent"]);
-
-    let transcript = render_full_transcript(&detail.events);
-    assert!(transcript.contains("hello-parent"));
-    assert!(!transcript.contains(&tid) && !transcript.contains(&child_id));
-
-    let latest = ctx.seq().await?;
-    let dialogue = ctx
-        .h
-        .store
-        .snapshot_dialogue(&parent_id, latest, latest + 1, 200)
-        .await?;
-    assert!(
-        dialogue
-            .iter()
-            .all(|e| !matches!(e.event, Event::CollabTurnUpdated { .. }))
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn startless_turns_have_no_replay_and_detach_never_fabricates_history() -> TestResult {
-    let (mut ctx, c_hist) = LiveCtx::new("缺起点子").await?;
-
-    // 1. 仅有终点不能证明归属，直聊正文和错误不属于这一轮。
-    ctx.send_direct(&c_hist, "LEGACY_DIRECT_SECRET").await?;
-    let cutoff_hist = ctx.send_direct(&c_hist, "[FAIL]").await?;
-    let legacy_tid = format!("legacy-history:{c_hist}");
-    ctx.seed_startless(
-        &c_hist,
-        &legacy_tid,
-        1,
-        Error,
-        Some(cutoff_hist),
-        Some("LEGACY_STORED_ERR"),
-    )
-    .await?;
-    ctx.send_direct(&c_hist, "AFTER_CUTOFF_SECRET").await?;
-    for tid in [Some(legacy_tid.as_str()), None] {
-        ctx.assert_read_invalid(&c_hist, tid).await;
-    }
-    assert!(
-        ctx.turn_events(&c_hist, &legacy_tid, None)
-            .await?
-            .is_empty()
-    );
-    assert!(
-        ctx.turn_events(&c_hist, &legacy_tid, Some(cutoff_hist))
-            .await?
-            .is_empty()
-    );
-
-    // 2. 同一子会话后续发起真实派工（含 start_seq）：正常轮次不受影响，缺起点的轮次仍不可读。
-    let t_real = ctx.dispatch(&c_hist, "REAL_DISPATCH_BODY", Done).await?;
-    let latest_read = ctx.read_turn(&c_hist, None).await?;
-    assert_eq!(
-        (latest_read.turn.turn_id.as_str(), latest_read.text.as_str()),
-        (t_real.as_str(), "out:REAL_DISPATCH_BODY")
-    );
-    ctx.assert_read_invalid(&c_hist, Some(&legacy_tid)).await;
-    assert!(
-        ctx.turn_events(&c_hist, &legacy_tid, None)
-            .await?
-            .is_empty()
-    );
-    ctx.assert_replay(
-        &c_hist,
-        &t_real,
-        ctx.seq().await?,
-        "REAL_DISPATCH_BODY",
-        "LEGACY_DIRECT_SECRET",
-    )
-    .await?;
-
-    // 3. 空起点空终点与 0 截止轮次：Agent 拒读，真人回看为空，绝不泄漏后来追加内容。
-    let c_empty = ctx.add_child("空轮次子").await?;
-    for (tid, round, end) in [
-        ("legacy-empty-none", 1, None),
-        ("legacy-empty-zero", 2, Some(0)),
-    ] {
-        ctx.seed_startless(&c_empty, tid, round, Done, end, None)
-            .await?;
-    }
-    ctx.send_direct(&c_empty, "LATER_AFTER_EMPTY_SECRET")
-        .await?;
-    for tid in ["legacy-empty-none", "legacy-empty-zero"] {
-        ctx.assert_read_invalid(&c_empty, Some(tid)).await;
-        assert!(ctx.turn_events(&c_empty, tid, None).await?.is_empty());
-    }
-
-    // 4. 未启动的真实派工状态（Running + start_seq=None + end_seq=None）：保留状态且不泄漏先前直聊。
-    let c_wait = ctx.add_child("未启动子").await?;
-    ctx.send_direct(&c_wait, "PRE_DISPATCH_DIRECT").await?;
-    ctx.seed_startless(&c_wait, "unstarted-real-turn", 1, Running, None, None)
-        .await?;
-    let waiting = ctx.read_turn(&c_wait, Some("unstarted-real-turn")).await?;
-    assert_eq!(waiting.turn.status, Running);
-    assert!(waiting.text.is_empty() && !waiting.truncated && waiting.error.is_none());
-    assert!(
-        ctx.turn_events(&c_wait, "unstarted-real-turn", None)
-            .await?
-            .is_empty()
-    );
     Ok(())
 }

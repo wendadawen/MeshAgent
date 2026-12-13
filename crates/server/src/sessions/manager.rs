@@ -14,13 +14,14 @@ use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::sessions::SessionError;
+use crate::sessions::collab::clean_delegated_models;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::handoff::{self, SwitchAgentParams};
 use crate::sessions::live::{self, LiveSession, is_busy};
-use crate::sessions::records::CreateParams;
 use crate::sessions::telemetry;
-use crate::sessions::turn::{begin_chat_turn, enqueue};
+use crate::sessions::turn::{begin_chat_turn, enqueue, spawn_cold_chat_turn};
 use crate::storage::Store;
+
+pub use controls::SwitchAgentParams;
 
 /// 默认空闲休眠分钟数（回收后下次发消息按 `external_id` 自动恢复）。
 pub const DEFAULT_IDLE_MINUTES: u32 = 15;
@@ -59,6 +60,7 @@ impl SessionManager {
             publish_lock: Arc::new(Mutex::new(())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             auto_compact: Arc::new(RwLock::new(BTreeMap::new())),
+            delegated_models: Arc::new(RwLock::new(None)),
             extra_mcps: Arc::new(RwLock::new(None)),
             auto_approve_tool: Arc::new(RwLock::new(None)),
             data_dir,
@@ -96,6 +98,11 @@ impl SessionManager {
         *self.engine.auto_compact.write().await = map;
     }
 
+    /// 注入最新的全局派工授权清单（由网关设置层同步，避免协作热路径重复读库解析 JSON）。
+    pub async fn set_delegated_models(&self, map: BTreeMap<ProviderKind, Vec<String>>) {
+        *self.engine.delegated_models.write().await = Some(clean_delegated_models(map));
+    }
+
     /// 优雅关闭全部活跃会话的常驻子进程（先立停机屏障封锁新启动，再带上限超时回收全部已有子进程）。
     pub async fn shutdown_all(&self) {
         self.engine.shutting_down.store(true, Ordering::SeqCst);
@@ -126,39 +133,13 @@ impl SessionManager {
         Ok(())
     }
 
-    pub async fn create_session(&self, params: CreateParams) -> Result<Session, SessionError> {
-        self.insert_session(params).await
-    }
-
-    /// 会话中途无损切换执行 Agent（仅空闲/出错态允许）。
-    pub async fn switch_session_agent(
-        &self,
-        params: SwitchAgentParams,
-    ) -> Result<Session, SessionError> {
-        let live = self.live_for(&params.session_id).await?;
-        handoff::switch_agent(&self.engine, &live, params).await
-    }
-
-    /// 只解析当前会话自己的归档，防止外部链接通过同名文件或符号链接访问数据目录。
+    /// 兼容占位：交接原文归档已移除，待 Wave 2B 移除 `gateway/workspace_files.rs` 调用点后一并删除。
     pub(crate) async fn handoff_archive(
         &self,
-        session_id: &str,
-        requested: &Path,
+        _session_id: &str,
+        _requested: &Path,
     ) -> Result<Option<PathBuf>, SessionError> {
-        let root = &self.engine.data_dir;
-        if requested != handoff::archive_path(root, session_id) {
-            return Ok(None);
-        }
-        let file = tokio::fs::canonicalize(requested)
-            .await
-            .map_err(|_| SessionError::NotFound("交接归档不存在".into()))?;
-        let root = tokio::fs::canonicalize(root)
-            .await
-            .map_err(|_| SessionError::NotFound("交接归档不存在".into()))?;
-        if file != handoff::archive_path(&root, session_id) {
-            return Err(SessionError::InvalidInput("交接归档路径无效".into()));
-        }
-        Ok(Some(file))
+        Ok(None)
     }
 
     pub async fn list_sessions(
@@ -197,7 +178,7 @@ impl SessionManager {
                     state.pending_questions.clone(),
                 )
             } else {
-                let session = self.load_session(session_id).await?;
+                let session = self.stored_session(session_id).await?;
                 (session, Vec::new(), Vec::new(), Vec::new())
             };
         let page_limit = limit
@@ -362,28 +343,8 @@ impl SessionManager {
             return Ok((queue_id.is_some(), queue_id));
         }
         if live.prepare_cold_launch(&self.engine).await? {
-            let (turn_id, user_input_seq, db_ms) = crate::sessions::turn::reserve_cold_chat_turn(
-                &self.engine,
-                &live,
-                text,
-                images.clone(),
-                is_top_level,
-            )
-            .await?;
-            let engine = self.engine.clone();
-            let live_bg = Arc::clone(&live);
-            let owned_text = text.to_owned();
-            tokio::spawn(async move {
-                crate::sessions::handoff::complete_cold_chat_turn(
-                    engine,
-                    live_bg,
-                    turn_id,
-                    user_input_seq,
-                    owned_text,
-                    images,
-                )
-                .await;
-            });
+            let db_ms =
+                spawn_cold_chat_turn(&self.engine, &live, text, images, is_top_level).await?;
             tracing::debug!(
                 session_id,
                 cold = true,
@@ -401,7 +362,6 @@ impl SessionManager {
         tracing::debug!(
             session_id,
             lock_wait_ms,
-            handoff_ms = timing.handoff_ms,
             db_ms = timing.db_ms,
             send_turn_ms = timing.send_turn_ms,
             total_ms,
@@ -498,14 +458,7 @@ pub(super) async fn sweep_idle(
             reaped += 1;
         }
         if let Ok(state) = live.inner.try_lock()
-            && state.driver.is_none()
-            && !is_busy(state.session.status)
-            && state.queue.is_empty()
-            && state.system_queue.is_empty()
-            && state.promoted_next.is_none()
-            && state.pending.is_empty()
-            && state.pending_questions.is_empty()
-            && state.pending_handoff.is_none()
+            && state.is_evictable()
             && state.idle_elapsed(now_ms()) >= min_idle
         {
             evict_candidates.push(id);
@@ -517,16 +470,7 @@ pub(super) async fn sweep_idle(
             let can_evict = map.get(&id).is_some_and(|live| {
                 Arc::strong_count(live) == 1
                     && live.action.try_lock().is_ok()
-                    && live.inner.try_lock().is_ok_and(|st| {
-                        st.driver.is_none()
-                            && !is_busy(st.session.status)
-                            && st.queue.is_empty()
-                            && st.system_queue.is_empty()
-                            && st.promoted_next.is_none()
-                            && st.pending.is_empty()
-                            && st.pending_questions.is_empty()
-                            && st.pending_handoff.is_none()
-                    })
+                    && live.inner.try_lock().is_ok_and(|st| st.is_evictable())
             });
             if can_evict {
                 map.remove(&id);

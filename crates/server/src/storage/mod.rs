@@ -5,4 +5,4 @@ pub mod sqlite;
 pub mod traits;
 
 pub use sqlite::SqliteStore;
-pub use traits::{AgentCheckpoint, SessionHandoff, Store, StoreError, StoredLink};
+pub use traits::{AgentProfile, Store, StoreError, StoredLink};

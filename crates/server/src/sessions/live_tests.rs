@@ -1,12 +1,11 @@
-//! 活跃会话状态单元测试：休眠时钟推进、忙时延迟重建与交接首轮打断保留原生线程边界。
+//! 活跃会话状态单元测试：休眠时钟推进、驱逐与驱动空闲判定边界、忙时延迟重建。
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{PermissionMode, ProviderKind, Session, SessionStatus};
+use mesh_protocol::{PermissionMode, ProviderKind, QueuedMessage, Session, SessionStatus};
 
 use super::LiveSession;
-use crate::sessions::handoff::PendingHandoff;
 
 fn sample_session() -> Session {
     Session {
@@ -37,7 +36,7 @@ fn sample_session() -> Session {
 
 #[test]
 fn mark_active_and_idle_elapsed_cover_wall_clock_advance() {
-    let live = LiveSession::new(sample_session(), None);
+    let live = LiveSession::new(sample_session());
     let mut state = live.inner.blocking_lock();
     state.mark_active(10_000);
     assert_eq!(state.last_active_at, 10_000);
@@ -49,39 +48,24 @@ fn mark_active_and_idle_elapsed_cover_wall_clock_advance() {
 }
 
 #[test]
-fn handoff_interrupt_preserves_progressed_thread_and_rolls_back_early_interrupt() {
-    // 1. 交接首轮已建立原生线程并产出内容/工具进展后被用户手动停止：保留新线程，不触发二次线程切换。
-    let mut s = sample_session();
-    s.external_id = Some("new-ext-1".into());
-    s.status = SessionStatus::Running;
-    let live = LiveSession::new(s, Some(0));
+fn evictable_and_driver_detach_guards_respect_promoted_and_system_queues() {
+    let live = LiveSession::new(sample_session());
     let mut state = live.inner.blocking_lock();
-    state.turn_id = Some("t-1".into());
-    state.in_flight_handoff = Some(PendingHandoff::stub_for_test());
-    state.turn_progressed = true;
-    let fin = state
-        .finish_turn_state(false, true)
-        .unwrap_or_else(|| unreachable!("turn_id 已设置"));
-    assert!(!fin.reset_failed_handoff_driver);
-    assert_eq!(fin.handoff_after_seq_update, Some(None));
-    assert_eq!(state.session.external_id.as_deref(), Some("new-ext-1"));
-    assert!(state.handoff_after_seq.is_none());
-    assert!(state.pending_handoff.is_none());
+    assert!(state.is_evictable());
+    assert!(state.can_detach_driver());
 
-    // 2. 交接首轮尚未产生任何进展即被打断，或失败结束：回滚交接并重置驱动，确保历史不丢失。
-    state.session.status = SessionStatus::Running;
-    state.session.external_id = Some("new-ext-2".into());
-    state.handoff_after_seq = Some(0);
-    state.turn_id = Some("t-2".into());
-    state.in_flight_handoff = Some(PendingHandoff::stub_for_test());
-    state.turn_progressed = false;
-    let fin_early = state
-        .finish_turn_state(false, true)
-        .unwrap_or_else(|| unreachable!("turn_id 已设置"));
-    assert!(fin_early.reset_failed_handoff_driver);
-    assert!(state.session.external_id.is_none());
-    assert_eq!(state.handoff_after_seq, Some(0));
-    assert!(state.pending_handoff.is_some());
+    state.promoted_next = Some(QueuedMessage {
+        id: "q-1".into(),
+        text: "promoted".into(),
+        images: Vec::new(),
+        queued_at: 1_000,
+    });
+    assert!(!state.is_evictable());
+    state.promoted_next = None;
+
+    state.system_queue.push_back("wake".into());
+    assert!(!state.is_evictable());
+    assert!(!state.can_detach_driver());
 }
 
 #[tokio::test]

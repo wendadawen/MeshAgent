@@ -1,7 +1,7 @@
 //! 标准 ACP（Agent Client Protocol）常驻会话引擎。
 //!
 //! Cursor (`agent acp`)、Antigravity (`agy acp`) 等标准 ACP CLI 只需实现极薄的
-//! `AcpAdapter` 即可复用常驻热进程、流式推流、图片输入、交互审批、打断与断线自愈。
+//! `AcpAdapter` 即可复用非泛型常驻热进程、流式推流、图片输入、交互审批、打断与断线自愈。
 
 pub(crate) mod conn;
 pub(crate) mod map;
@@ -15,26 +15,25 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mesh_protocol::{ErrorCode, ProviderInfo, ProviderKind};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::traits::{
-    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
-    SessionLaunchSpec,
+    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionLaunchSpec,
 };
 
-pub(crate) use map::AcpModel;
+pub(crate) use models::AcpModel;
 
 /// 各 ACP 厂商只需实现的极薄差异适配接口。
 #[async_trait]
 pub(crate) trait AcpAdapter: Send + Sync + 'static {
     /// 厂商标识。
     fn kind(&self) -> ProviderKind;
-    /// 是否协商参数化模型选择，未提供分项配置回执的旧版 CLI 仍走原来的变体接口。
+    /// 是否协商参数化模型选择（Cursor 原生支持分项 `configOptions`）。
     fn parameterized_picker(&self) -> bool {
         false
     }
-    /// 探测本机 CLI 可用状态、版本号与可选模型族列表。
-    async fn probe(&self) -> ProviderInfo;
+    /// 探测本机 CLI 可用状态、版本号与可选模型族列表，同时返回原始 ACP 模型清单供冷恢复回退缓存。
+    async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>);
     /// 探测本机官方额度快照（默认空快照，各 ACP 厂商按需覆盖）。
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         ProviderQuotaSnapshot::default()
@@ -49,57 +48,98 @@ pub(crate) trait AcpAdapter: Send + Sync + 'static {
     fn native_compact(&self) -> bool {
         false
     }
-    /// 返回最近一次 CLI 探测缓存的原始模型变体清单，供 `session/load` 冷恢复未返 `availableModels` 时回退解析。
-    async fn cached_models(&self) -> Vec<AcpModel> {
-        Vec::new()
-    }
-    /// 将「模型族 + 推理强度 + 快速档 + 思考模式 + 上下文窗口档位」映射到 ACP 服务端声明的真实 `modelId`。
-    fn resolve_model(
-        &self,
-        requested: &str,
-        effort: Option<&str>,
-        fast: bool,
-        thinking: bool,
-        context_tier: Option<&str>,
-        available: &[AcpModel],
-    ) -> Option<String> {
-        map::default_resolve_model(requested, effort, fast, thinking, context_tier, available)
-    }
 }
 
-/// 基于任意 `AcpAdapter` 构造的通用 `SessionDriver`。
-pub(crate) struct AcpDriver<A: AcpAdapter> {
-    adapter: Arc<A>,
+/// 非泛型通用 ACP `SessionDriver`，统一托管原始模型缓存，避免多厂商重复单态化整套引擎。
+pub(crate) struct AcpDriver {
+    adapter: Arc<dyn AcpAdapter>,
+    raw_models: Arc<Mutex<Vec<AcpModel>>>,
 }
 
-impl<A: AcpAdapter> AcpDriver<A> {
-    pub(crate) fn from_adapter(adapter: A) -> Self {
+impl AcpDriver {
+    pub(crate) fn from_adapter(adapter: impl AcpAdapter) -> Self {
         Self {
             adapter: Arc::new(adapter),
+            raw_models: Arc::new(Mutex::new(Vec::new())),
         }
     }
-}
 
-#[async_trait]
-impl<A: AcpAdapter> SessionDriver for AcpDriver<A> {
-    fn kind(&self) -> ProviderKind {
+    pub(crate) fn kind(&self) -> ProviderKind {
         self.adapter.kind()
     }
 
-    async fn probe(&self) -> ProviderInfo {
-        self.adapter.probe().await
+    pub(crate) async fn probe(&self) -> ProviderInfo {
+        let (info, raw) = self.adapter.probe().await;
+        if !raw.is_empty() {
+            *self.raw_models.lock().await = raw;
+        }
+        info
     }
 
-    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
+    pub(crate) async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         self.adapter.probe_quota().await
     }
 
-    async fn open(
+    pub(crate) async fn open(
         &self,
         spec: SessionLaunchSpec,
     ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let _ = self.adapter.launch_command()?;
-        let (handle, rx) = session::AcpSession::open(Arc::clone(&self.adapter), spec)?;
+        let (handle, rx) = session::AcpSession::open(
+            Arc::clone(&self.adapter),
+            Arc::clone(&self.raw_models),
+            spec,
+        )?;
         Ok((Box::new(handle), rx))
     }
 }
+
+/// 为具体 ACP 厂商声明极薄对外驱动类型，避免在各厂商模块复制 `impl SessionDriver` 转发样板。
+macro_rules! define_acp_driver {
+    ($doc:literal, $name:ident, $adapter:expr) => {
+        #[doc = $doc]
+        pub struct $name(crate::acp::AcpDriver);
+
+        impl $name {
+            pub fn new() -> Self {
+                Self(crate::acp::AcpDriver::from_adapter($adapter))
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::traits::SessionDriver for $name {
+            fn kind(&self) -> mesh_protocol::ProviderKind {
+                self.0.kind()
+            }
+
+            async fn probe(&self) -> mesh_protocol::ProviderInfo {
+                self.0.probe().await
+            }
+
+            async fn probe_quota(&self) -> crate::traits::ProviderQuotaSnapshot {
+                self.0.probe_quota().await
+            }
+
+            async fn open(
+                &self,
+                spec: crate::traits::SessionLaunchSpec,
+            ) -> Result<
+                (
+                    Box<dyn crate::traits::DriverSession>,
+                    tokio::sync::mpsc::UnboundedReceiver<crate::traits::DriverEvent>,
+                ),
+                crate::traits::ProviderError,
+            > {
+                self.0.open(spec).await
+            }
+        }
+    };
+}
+
+pub(crate) use define_acp_driver;

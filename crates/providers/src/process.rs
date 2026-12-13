@@ -1,4 +1,4 @@
-//! OS 子进程基础设施：可执行文件探测、敏感环境变量清理、短命令执行与常驻子进程拉起。
+//! OS 子进程基础设施：可执行文件探测、运行期环境整理、短命令执行与常驻子进程拉起。
 
 use mesh_execution::agent_search_path;
 use std::path::{Path, PathBuf};
@@ -14,53 +14,8 @@ const CAPTURE_LIMIT: usize = 256 * 1024;
 /// 工具输入/输出原文入库护栏（64K 字符）：完整保留 CLI 原文输出，仅兜底极端异常。
 pub(crate) const TOOL_PAYLOAD_GUARD_CHARS: usize = 64 * 1024;
 
-/// 需要从宿主机继承环境中剔除的敏感或冲突变量（覆盖四家 CLI 及主流云厂商凭据/路由覆盖）。
-const STRIPPED_ENV_KEYS: &[&str] = &[
-    "CURSOR_API_KEY",
-    "CURSOR_AUTH_TOKEN",
-    "CURSOR_BASE_URL",
-    "OPENAI_API_KEY",
-    "OPENAI_ORG_ID",
-    "OPENAI_ORGANIZATION",
-    "OPENAI_PROJECT",
-    "OPENAI_API_BASE",
-    "CODEX_API_KEY",
-    "AZURE_OPENAI_API_KEY",
-    "AZURE_OPENAI_ENDPOINT",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_PROFILE",
-    "AWS_DEFAULT_PROFILE",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "GEMINI_API_KEY",
-    "GEMINI_API_BASE_URL",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-];
-
-/// 统一清理宿主机中转地址与配置目录覆盖，避免意外继承宿主机 shell 环境变量。
-const ISOLATED_BASE_KEYS: &[&str] = &[
-    "ANTHROPIC_BASE_URL",
-    "OPENAI_BASE_URL",
-    "CLAUDE_CONFIG_DIR",
-    "CODEX_HOME",
-    "CURSOR_CONFIG_DIR",
-    "CURSOR_DATA_DIR",
-    "AGY_CONFIG_DIR",
-    "GEMINI_CLI_HOME",
-];
+/// 需要清理的嵌套会话标记变量（避免子进程误判已处于嵌套 CLI 内）；账号、凭据与代理配置交由宿主机 CLI 自行管理。
+const STRIPPED_ENV_KEYS: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
 
 /// 禁止受管 CLI 子进程在后台静默自更新或发出非必要遥测流量（避免拖慢首字）。
 const QUIET_CLI_ENV: &[(&str, &str)] = &[
@@ -98,16 +53,10 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
     None
 }
 
-/// 清理宿主机敏感环境变量，补充 `~/.local/bin` 到 `PATH`，再注入额外环境变量。
+/// 清理嵌套标记变量，补充 `~/.local/bin` 到 `PATH`，注入静默开关与额外环境变量。
 pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)]) {
     for key in STRIPPED_ENV_KEYS {
         cmd.env_remove(key);
-    }
-    for key in ISOLATED_BASE_KEYS {
-        // 清理继承值，不覆盖由执行边界显式设置的独立目录。
-        if !cmd.as_std().get_envs().any(|(k, _)| k == *key) {
-            cmd.env_remove(key);
-        }
     }
     if let Some(path) = agent_search_path() {
         cmd.env("PATH", path);
@@ -122,7 +71,7 @@ pub(crate) fn configure_command(cmd: &mut Command, extra_env: &[(String, String)
 
 /// 探测 CLI 版本号（四家厂商共用）。
 pub(crate) async fn probe_cli_version(bin: &Path, time_limit: Duration) -> Option<String> {
-    match run_short(bin, &["--version"], None, time_limit).await {
+    match run_short(bin, &["--version"], time_limit).await {
         Ok(out) if out.success => first_non_empty_line(&out.stdout, 120)
             .or_else(|| first_non_empty_line(&out.stderr, 120)),
         _ => None,
@@ -133,17 +82,15 @@ pub(crate) async fn probe_cli_version(bin: &Path, time_limit: Duration) -> Optio
 pub(crate) async fn run_short(
     bin: &Path,
     args: &[&str],
-    cwd: Option<&Path>,
     time_limit: Duration,
 ) -> Result<CommandOutput, ProviderError> {
-    run_short_with_stdin(bin, args, cwd, None, time_limit).await
+    run_short_with_stdin(bin, args, None, time_limit).await
 }
 
 /// 执行带超时与可选有界 stdin 投喂的短命令（独立进程组、`kill_on_drop`、`CAPTURE_LIMIT` 上限）。
 pub(crate) async fn run_short_with_stdin(
     bin: &Path,
     args: &[&str],
-    cwd: Option<&Path>,
     stdin_payload: Option<&[u8]>,
     time_limit: Duration,
 ) -> Result<CommandOutput, ProviderError> {
@@ -161,9 +108,6 @@ pub(crate) async fn run_short_with_stdin(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
     configure_command(&mut cmd, &[]);
     let mut child = cmd
         .spawn()
@@ -209,26 +153,23 @@ pub(crate) async fn run_short_with_stdin(
 
 /// 启动带完整标准输入/输出/错误管道的常驻子进程（Unix 独立进程组，便于回收整棵孙进程树）。
 pub(crate) fn spawn_piped(
-    mut cmd: Command,
+    bin: &Path,
     args: &[String],
     cwd: &Path,
     extra_env: &[(String, String)],
 ) -> Result<Child, ProviderError> {
+    let mut cmd = mesh_execution::agent_command(bin, cwd);
     cmd.args(args)
-        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+        .stderr(Stdio::piped());
     configure_command(&mut cmd, extra_env);
     cmd.spawn()
-        .map_err(|err| ProviderError::Process(format!("启动 CLI 失败: {err}")))
+        .map_err(|err| ProviderError::Process(format!("启动 {} 失败: {err}", bin.display())))
 }
 
 /// 有界捕获异步字节流并在超限后继续排空到 sink，防止提前关闭管道向健康 CLI 触发 SIGPIPE。
-pub(crate) async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> String {
+async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> String {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -283,7 +224,7 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-pub(crate) fn first_non_empty_line(raw: &str, max_chars: usize) -> Option<String> {
+fn first_non_empty_line(raw: &str, max_chars: usize) -> Option<String> {
     let cleaned = strip_noise(raw);
     let line = cleaned
         .lines()
@@ -407,6 +348,40 @@ mod tests {
         assert_eq!(
             strip_noise("\u{feff}\u{1b}[32mhello\u{1b}[0m\u{200b}"),
             "hello"
+        );
+    }
+
+    #[test]
+    fn configure_command_only_strips_nesting_markers_and_preserves_host_auth() {
+        let mut cmd = Command::new("echo");
+        configure_command(&mut cmd, &[("CUSTOM_FLAG".into(), "1".into())]);
+        let envs: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.iter().any(|(k, v)| k == "CLAUDECODE" && v.is_none()));
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_ENTRYPOINT" && v.is_none())
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, _)| matches!(k.as_str(), "OPENAI_API_KEY" | "ANTHROPIC_BASE_URL"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "DO_NOT_TRACK" && v.as_deref() == Some("1"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "CUSTOM_FLAG" && v.as_deref() == Some("1"))
         );
     }
 }

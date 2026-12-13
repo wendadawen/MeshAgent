@@ -132,7 +132,7 @@ async fn wait_deadline(deadline: Option<Instant>) {
     }
 }
 
-/// 在持有 `live.action` 并核对 `driver_gen == generation` 下刷出流式增量，杜绝旧进程残留增量污染 `/clear` 或切换后的新会话。
+/// 在持有 `live.action` 并核对 `driver_gen == generation` 下刷出流式增量，杜绝旧进程残留增量污染切换后的新会话。
 async fn flush_batch(
     engine: &Engine,
     live: &LiveSession,
@@ -237,21 +237,7 @@ async fn handle_event(
 }
 
 async fn relay(engine: &Engine, live: &LiveSession, event: Event) -> Result<(), SessionError> {
-    let session_id = {
-        let mut state = live.inner.lock().await;
-        if state.turn_id.is_some()
-            && matches!(
-                event,
-                Event::TextDelta { .. }
-                    | Event::ThinkingDelta { .. }
-                    | Event::ToolStarted { .. }
-                    | Event::ToolFinished { .. }
-            )
-        {
-            state.turn_progressed = true;
-        }
-        state.session.id.clone()
-    };
+    let session_id = live.inner.lock().await.session.id.clone();
     engine::publish(engine, Some(&session_id), event).await?;
     Ok(())
 }
@@ -305,29 +291,21 @@ async fn apply_external_id(
     engine::publish_session(engine, &session).await
 }
 
-/// 底层 CLI 续聊失败并新建空白会话时，自动重建交接上下文供下一轮无损延续，杜绝静默失忆。
+/// 底层 CLI 续聊失败并重置原生线程时，清理失效线程标识并记录上下文切换边界。
 async fn on_session_reset(
     engine: &Engine,
     live: &LiveSession,
     reason: String,
 ) -> Result<(), SessionError> {
-    tracing::warn!(%reason, "底层会话已重建，自动生成交接上下文以防失忆");
+    tracing::warn!(%reason, "底层原生会话已重置，已清理失效线程标识");
     let session = {
         let mut state = live.inner.lock().await;
-        state.handoff_after_seq = Some(0);
-        state.pending_handoff = None;
-        state.in_flight_handoff = None;
         state.session.external_id = None;
         state.session.context_used = None;
         state.session.updated_at = now_ms();
         state.session.clone()
     };
     engine::persist(engine, &session).await?;
-    engine
-        .store
-        .set_handoff_after_seq(&session.id, Some(0))
-        .await
-        .map_err(engine::map_store)?;
     relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
     engine::publish_session(engine, &session).await
 }
@@ -342,29 +320,15 @@ async fn on_turn_finished(
 ) -> Result<(), SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
-    let connection_interrupted = error.as_ref().is_some_and(|err| {
-        matches!(
-            err.code,
-            ErrorCode::AgentConnection | ErrorCode::AgentExited
-        )
-    });
-    let (collab_parent, finished, had_handoff, promoted, drain_user, drain_system, detach) = {
+    let (collab_parent, finished, promoted, drain_user, drain_system, detach) = {
         let mut state = live.inner.lock().await;
-        let had_handoff = state.in_flight_handoff.is_some();
         let collab_parent = state
             .dispatched
             .then(|| state.session.parent_id.clone())
             .flatten();
-        if connection_interrupted {
-            state.preserve_turn_input();
-        }
-        let Some(mut finished) = state.finish_turn_state(ok, interrupted) else {
+        let Some(finished) = state.finish_turn_state(ok, interrupted) else {
             return Ok(());
         };
-        if state.session.parent_id.is_some() {
-            state.session.unread = false;
-            finished.session.unread = false;
-        }
         let detach = state.session.archived;
         let promoted = (!detach)
             .then(|| state.promoted_next.take())
@@ -377,7 +341,6 @@ async fn on_turn_finished(
         (
             collab_parent,
             finished,
-            had_handoff,
             promoted,
             drain_user,
             drain_system,
@@ -385,16 +348,7 @@ async fn on_turn_finished(
         )
     };
     let session_id = &finished.session.id;
-    let error = error.map(|mut err| {
-        if had_handoff && crate::sessions::handoff::is_context_overflow_error(&err.detail) {
-            err.detail = format!(
-                "完整转接上下文超出目标模型上限，建议先切回原 Agent，在「会话信息」中压缩上下文后再切换（原始报错：{}）",
-                err.detail
-            );
-        }
-        err
-    });
-    engine::persist_finished(engine, &finished).await?;
+    engine::persist_and_publish(engine, &finished.session).await?;
     publish_turn_finished(
         engine,
         &finished,
@@ -405,19 +359,6 @@ async fn on_turn_finished(
         CollabFinish::async_turn(collab_parent.as_deref()),
     )
     .await?;
-    if finished.reset_failed_handoff_driver {
-        relay(engine, live, context_boundary(ContextResetKind::Switch)).await?;
-        live.force_stop_and_emit(engine).await;
-        if connection_interrupted {
-            // 原生线程已丢弃，续接时带上断流前收到的正文和工具结果。
-            match crate::sessions::handoff::build_handoff_context(engine, session_id, 0, None).await
-            {
-                Ok(Some(handoff)) => live.inner.lock().await.pending_handoff = Some(handoff),
-                Ok(None) => {}
-                Err(err) => tracing::warn!(%err, "更新失败轮的交接记录失败"),
-            }
-        }
-    }
     if detach {
         live.detach_if_idle_locked(engine, None).await;
         return Ok(());
@@ -475,7 +416,6 @@ async fn on_driver_closed(
                 .dispatched
                 .then(|| state.session.parent_id.clone())
                 .flatten();
-            state.preserve_turn_input();
             let finished = state.finish_turn_state(false, false);
             let promoted = (!state.session.archived)
                 .then(|| state.promoted_next.take())
@@ -489,11 +429,9 @@ async fn on_driver_closed(
     };
     let (session, active_turn) = outcome;
     let Some((finished, collab_parent, promoted)) = active_turn else {
-        engine::persist(engine, &session).await?;
-        engine::publish_session(engine, &session).await?;
-        return Ok(());
+        return engine::persist_and_publish(engine, &session).await;
     };
-    engine::persist_finished(engine, &finished).await?;
+    engine::persist_and_publish(engine, &finished.session).await?;
     publish_turn_finished(
         engine,
         &finished,

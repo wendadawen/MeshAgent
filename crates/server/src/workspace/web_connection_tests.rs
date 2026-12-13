@@ -53,7 +53,7 @@ async fn attach_retries_http_500_using_current_owned_page() {
         manager.last_port.store(port, Ordering::Relaxed);
         {
             let mut tabs = manager.tab_owners.lock().await;
-            tabs.select_browser(&browser_url, true, &[]);
+            tabs.select_browser(&browser_url, &[]);
             tabs.register("target-a", "owner-a", None);
         }
         let endpoint = url.parse::<Uri>().unwrap();
@@ -66,7 +66,7 @@ async fn attach_retries_http_500_using_current_owned_page() {
 }
 
 #[tokio::test]
-async fn cdp_targets_and_unmanaged_activate_isolate_unknown_and_concurrent_sessions() {
+async fn cdp_targets_and_activate_isolate_unknown_and_concurrent_sessions() {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message;
@@ -157,10 +157,9 @@ async fn cdp_targets_and_unmanaged_activate_isolate_unknown_and_concurrent_sessi
         manager.last_port.store(port, Ordering::Relaxed);
         {
             let mut tabs = manager.tab_owners.lock().await;
-            tabs.select_browser(&browser_url, false, &[]);
+            tabs.select_browser(&browser_url, &[]);
             tabs.register("t-a", "root-a", Some("https://a.test"));
             tabs.register("t-b", "root-b", Some("https://b.test"));
-            tabs.note_interaction("root-a");
         }
 
         let a_targets = manager.cdp_targets(port, Some("root-a")).await.unwrap();
@@ -171,10 +170,7 @@ async fn cdp_targets_and_unmanaged_activate_isolate_unknown_and_concurrent_sessi
         assert_eq!(b_targets[0].id, "t-b");
 
         // 新会话接入时仅返回其名下已有标签（为 0 时保持为空，不抢占无归属空白页也不自动新建）；仅显式新建才打开自有标签。
-        let c_targets = manager
-            .activate_browser(port, false, Some("root-c"))
-            .await
-            .unwrap();
+        let c_targets = manager.activate_browser(port, "root-c").await.unwrap();
         assert!(c_targets.is_empty());
         assert_eq!(manager.tab_owners.lock().await.owner_of("t-blank"), None);
         let created_target = manager
@@ -260,7 +256,7 @@ async fn cdp_attach_verifies_ownership_and_allows_parent_view_and_reconnect() {
         manager.last_port.store(port, Ordering::Relaxed);
         {
             let mut tabs = manager.tab_owners.lock().await;
-            tabs.select_browser(&browser_url, true, &[]);
+            tabs.select_browser(&browser_url, &[]);
             tabs.register("t-a", "root-a", Some("https://a.test"));
             tabs.register("t-b", "root-b", Some("https://b.test"));
         }
@@ -428,7 +424,7 @@ async fn archive_detaches_child_stream_closes_tabs_and_silences_disconnect_callb
         manager.last_port.store(port, Ordering::Relaxed);
         {
             let mut tabs = manager.tab_owners.lock().await;
-            tabs.select_browser(&browser_url, true, &[]);
+            tabs.select_browser(&browser_url, &[]);
             tabs.register("t-a", "root-a", Some("https://a.test"));
             tabs.register("t-b", "root-b", Some("https://b.test"));
             tabs.register("t-d", "root-d", Some("https://d.test"));
@@ -445,8 +441,7 @@ async fn archive_detaches_child_stream_closes_tabs_and_silences_disconnect_callb
             assert_eq!(attached_rx.recv().await.as_deref(), Some(tid));
         }
 
-        // 模拟根会话归档清理路径：detach_for_session("root-a") + close_tabs_for_owner("root-a")。
-        manager.detach_for_session("root-a").await;
+        // 根会话归档清理路径：close_tabs_for_owner 一次断开父/子全部投屏流并关闭标签页。
         manager.close_tabs_for_owner("root-a").await;
         assert_eq!(closed_rx.recv().await.as_deref(), Some("t-a"));
         assert_eq!(ws_done_rx.recv().await.as_deref(), Some("t-a"));
@@ -552,7 +547,7 @@ async fn archive_racing_with_inflight_cdp_attach_rejects_commit_and_retry() {
         manager.last_port.store(port, Ordering::Relaxed);
         {
             let mut tabs = manager.tab_owners.lock().await;
-            tabs.select_browser(&browser_url, true, &[]);
+            tabs.select_browser(&browser_url, &[]);
             tabs.register("t-ok", "root-ok", Some("https://ok.test"));
             tabs.register("t-err", "root-err", Some("https://err.test"));
         }
@@ -566,7 +561,6 @@ async fn archive_racing_with_inflight_cdp_attach_rejects_commit_and_retry() {
             let mgr = manager.clone();
             let attach = tokio::spawn(async move { mgr.cdp_attach(owner, owner, tab, &ws, vp).await });
             assert_eq!(arrived_rx.recv().await.as_deref(), Some(tid));
-            manager.detach_for_session(owner).await;
             manager.close_tabs_for_owner(owner).await;
             release.notify_waiters();
             assert!(attach.await.unwrap().is_err());

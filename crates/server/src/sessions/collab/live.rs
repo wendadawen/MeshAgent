@@ -1,8 +1,6 @@
 //! 协作轮次实时增量事件发布：载荷剥离、持锁无重入广播与精确处理回执通知。
 
-use std::collections::HashSet;
-
-use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, EventEnvelope};
+use mesh_protocol::{CollabTurn, Event, EventEnvelope};
 use tokio::sync::MutexGuard;
 
 use crate::sessions::SessionError;
@@ -42,54 +40,21 @@ pub(in crate::sessions) async fn publish_collab_turn_locked(
     Ok(envelope)
 }
 
-/// 精确标记明确终态 `turn_ids` 为已处理，并仅为本次真正发生状态变更的持久化轮次发布增量通知。
+/// 精确标记明确终态 `turn_ids` 为已处理，并仅为本次由 `UPDATE ... RETURNING` 返回的变更轮次发布增量通知。
 pub(super) async fn mark_and_publish_handled(
     engine: &Engine,
     parent_id: &str,
     turn_ids: &[String],
     now: i64,
-) -> Result<(u64, Vec<CollabTurn>), SessionError> {
-    let targets: HashSet<&str> = turn_ids
-        .iter()
-        .map(String::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .collect();
-    if targets.is_empty() {
-        return Ok((0, Vec::new()));
+) -> Result<Vec<CollabTurn>, SessionError> {
+    if turn_ids.iter().all(|id| id.trim().is_empty()) {
+        return Ok(Vec::new());
     }
-    let already_handled: HashSet<String> = engine
-        .store
-        .list_collab_turns(parent_id, None, false)
-        .await
-        .map_err(engine::map_store)?
-        .into_iter()
-        .filter(|t| t.handled_at.is_some() && targets.contains(t.turn_id.as_str()))
-        .map(|t| t.turn_id)
-        .collect();
-
-    let updated = engine
+    let changed = engine
         .store
         .mark_collab_turns_handled(parent_id, turn_ids, now)
         .await
         .map_err(engine::map_store)?;
-    if updated == 0 {
-        return Ok((0, Vec::new()));
-    }
-
-    let changed: Vec<CollabTurn> = engine
-        .store
-        .list_collab_turns(parent_id, None, false)
-        .await
-        .map_err(engine::map_store)?
-        .into_iter()
-        .filter(|t| {
-            targets.contains(t.turn_id.as_str())
-                && !already_handled.contains(&t.turn_id)
-                && t.handled_at == Some(now)
-                && t.status != CollabTurnStatus::Running
-        })
-        .collect();
-
     if !changed.is_empty() {
         let guard = engine.publish_lock.lock().await;
         for turn in &changed {
@@ -103,5 +68,5 @@ pub(super) async fn mark_and_publish_handled(
             }
         }
     }
-    Ok((updated, changed))
+    Ok(changed)
 }

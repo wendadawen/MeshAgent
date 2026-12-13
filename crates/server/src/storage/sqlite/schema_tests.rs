@@ -328,3 +328,82 @@ async fn rejects_unversioned_legacy_and_unknown_version_dbs_without_modification
     assert_rejected_untouched(&corrupt_dir.0, "not-sqlite", payload, false).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn opening_existing_v4_db_cleans_dead_index_and_legacy_links_level_without_data_loss()
+-> Result<(), StoreError> {
+    let dir = TempDir::new("legacy-v4-compat")?;
+    let mut legacy_stmts: Vec<&str> = SCHEMA.to_vec();
+    // 模拟旧版 v4 库中的 `links.level TEXT NOT NULL` 与死索引 `idx_events_type_ts`。
+    legacy_stmts.retain(|s| !s.starts_with("CREATE TABLE links "));
+    legacy_stmts.push(
+        "CREATE TABLE links (\
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, level TEXT NOT NULL, \
+            token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \
+            last_seen_at INTEGER NOT NULL)",
+    );
+    legacy_stmts.push("CREATE INDEX idx_events_type_ts ON events(event_type, ts)");
+    legacy_stmts.push("PRAGMA user_version = 4");
+    legacy_stmts.push(
+        "INSERT INTO links (id, name, level, token_hash, paired_at, last_seen_at) \
+         VALUES ('old-link', '旧设备', 'admin', 'old-hash', 100, 200)",
+    );
+    legacy_stmts.push(
+        "INSERT INTO events (ts, session_id, event_type, payload_json) \
+         VALUES (100, 's1', 'session_cleared', '{\"type\":\"session_cleared\"}')",
+    );
+    let _ = seed_raw_db(&dir.0, false, &legacy_stmts).await?;
+
+    let store = SqliteStore::open(&dir.0).await?;
+    let ver: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&store.pool)
+        .await
+        .map_err(query_err)?;
+    assert_eq!(ver, SCHEMA_VERSION);
+
+    let dead_idx: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_type_ts'",
+    )
+    .fetch_one(&store.pool)
+    .await
+    .map_err(query_err)?;
+    assert_eq!(
+        dead_idx, 0,
+        "打开存量 v4 库必须安全移除死索引 idx_events_type_ts"
+    );
+
+    let link_cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
+        sqlx::query_as("PRAGMA table_info(links)")
+            .fetch_all(&store.pool)
+            .await
+            .map_err(query_err)?;
+    assert!(
+        !link_cols.iter().any(|c| c.1 == "level"),
+        "打开存量 v4 库必须清理废弃列 links.level，避免后续插入失败"
+    );
+
+    // 存量已配对设备保留完整，且可继续配对新设备；历史 session_cleared 行读取时优雅跳过。
+    assert_eq!(
+        store.get_link("old-link").await?.map(|l| l.name),
+        Some("旧设备".into())
+    );
+    store
+        .save_link(&StoredLink {
+            info: LinkInfo {
+                id: "new-link".into(),
+                name: "新设备".into(),
+                last_seen_at: 300,
+            },
+            token_hash: "new-hash".into(),
+            paired_at: 300,
+        })
+        .await?;
+    assert_eq!(store.list_links().await?.len(), 2);
+    assert!(
+        store
+            .list_session_events_before("s1", None, 10)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}

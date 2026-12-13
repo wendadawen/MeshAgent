@@ -92,8 +92,7 @@ impl NdjsonChannel {
         cwd: &Path,
         extra_env: &[(String, String)],
     ) -> Result<(Self, mpsc::Receiver<Value>), ProviderError> {
-        let cmd = mesh_execution::agent_command(bin, cwd);
-        let mut child = spawn_piped(cmd, args, cwd, extra_env)?;
+        let mut child = spawn_piped(bin, args, cwd, extra_env)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -375,7 +374,7 @@ enum LineRead {
     Eof,
 }
 
-/// 读取一行原始字节并施加字节上限；遇超长行丢弃该行直到换行符，保证不会 OOM 或终止读流。
+/// 读取一行原始字节并施加字节上限；遇超长行丢弃余下字节直至换行符并回报 `Oversized` 以便调用方断流防协议挂起。
 async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     out: &mut Vec<u8>,

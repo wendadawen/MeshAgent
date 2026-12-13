@@ -1,6 +1,6 @@
 //! Codex 常驻连接管理：握手、thread 新建/恢复与服务端通知/反向审批/提问分派。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,15 +10,17 @@ use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
-use uuid::Uuid;
 
 use crate::codex::map::{
-    ApprovalStyle, approval_cancel_reply, approval_policy, approval_reply, build_thread_params,
+    approval_cancel_reply, approval_policy, approval_reply, build_thread_params,
     is_valid_codex_server_key, is_valid_env_key, map_agent_message_completed, map_notification,
     parse_approval_request, parse_turn_completed, parse_user_question,
 };
 use crate::codex::usage::CodexUsageTracker;
-use crate::process::{redact_mcp_secrets, utf8_path};
+use crate::process::utf8_path;
+use crate::session_kit::{
+    ConnSlot, LiveProcess, PendingMap, TurnFlags, log_process_exit, publish_external_id,
+};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
@@ -29,7 +31,6 @@ const THREAD_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) struct PendingApproval {
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
-    pub style: ApprovalStyle,
 }
 
 pub(super) struct PendingQuestion {
@@ -43,6 +44,59 @@ pub(super) struct LiveCodex {
     pub thread_id: String,
 }
 
+impl LiveProcess for LiveCodex {
+    fn is_closed(&self) -> bool {
+        self.rpc.is_closed()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.rpc.pid()
+    }
+
+    async fn shutdown(&self) {
+        self.rpc.shutdown().await;
+    }
+}
+
+/// 单轮助手正文流式去重状态（归属 `CodexState`，随 `finish_turn` 统一复位，杜绝打断跨轮残留）。
+#[derive(Default)]
+pub(super) struct CodexTurnStream {
+    streamed_item_ids: HashSet<String>,
+    streamed_any_delta: bool,
+    saw_item_id: bool,
+}
+
+impl CodexTurnStream {
+    pub(super) fn reset(&mut self) {
+        self.streamed_item_ids.clear();
+        self.streamed_any_delta = false;
+        self.saw_item_id = false;
+    }
+
+    fn record_delta(&mut self, params: &Value) {
+        self.streamed_any_delta = true;
+        if let Some(item_id) = params
+            .get("itemId")
+            .or_else(|| params.get("item_id"))
+            .and_then(Value::as_str)
+        {
+            self.saw_item_id = true;
+            self.streamed_item_ids.insert(item_id.to_owned());
+        }
+    }
+
+    fn consume_completed(&mut self, params: &Value) -> bool {
+        let item_id = params
+            .get("item")
+            .and_then(|i| i.get("id"))
+            .and_then(Value::as_str);
+        match item_id {
+            Some(id) if self.saw_item_id => self.streamed_item_ids.remove(id),
+            _ => self.streamed_any_delta,
+        }
+    }
+}
+
 pub(super) struct CodexState {
     pub bin: PathBuf,
     pub cwd: PathBuf,
@@ -54,31 +108,26 @@ pub(super) struct CodexState {
     pub model: Mutex<String>,
     pub effort: Mutex<Option<String>>,
     pub permission: Mutex<PermissionMode>,
-    pub conn: Mutex<Option<Arc<LiveCodex>>>,
+    pub conn: ConnSlot<LiveCodex>,
     /// 串行化初始化握手，绝不持 `conn` 锁跨越 20-50 秒启动，确保 `stop()`/`process_status()` 即时响应。
     pub ready_gate: Mutex<()>,
-    pub approvals: Mutex<HashMap<String, PendingApproval>>,
-    pub questions: Mutex<HashMap<String, PendingQuestion>>,
+    pub approvals: PendingMap<PendingApproval>,
+    pub questions: PendingMap<PendingQuestion>,
     pub active_turn_id: Mutex<Option<String>>,
     pub start_gate: Mutex<()>,
     pub usage_tracker: Mutex<CodexUsageTracker>,
-    pub turn_active: AtomicBool,
-    /// 是否正在执行显式手动压缩（`/compact`），防止正常轮次中的自动压缩 `thread/compacted` 误截断对话。
+    pub turn_stream: Mutex<CodexTurnStream>,
+    pub flags: TurnFlags,
+    /// 是否正在执行显式手动压缩（`/compact`），用于捕获无 `turn.id` 回执的首条压缩事件。
     pub compacting: AtomicBool,
-    pub cancelled: AtomicBool,
-    pub stopped: AtomicBool,
 }
 
 impl CodexState {
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveCodex>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
-        if self.stopped.load(Ordering::SeqCst) {
-            return Err(ProviderError::Process("会话已停止".into()));
-        }
-        if let Some(existing) = self.conn.lock().await.as_ref()
-            && !existing.rpc.is_closed()
-        {
-            return Ok(Arc::clone(existing));
+        self.flags.ensure_running()?;
+        if let Some(existing) = self.conn.get_alive().await {
+            return Ok(existing);
         }
 
         let (args, extra_env) = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens);
@@ -133,30 +182,13 @@ impl CodexState {
             rpc: Arc::clone(&rpc),
             thread_id: thread_id.clone(),
         });
-        {
-            let mut guard = self.conn.lock().await;
-            if self.stopped.load(Ordering::SeqCst) {
-                drop(guard);
-                rpc.shutdown().await;
-                return Err(ProviderError::Process("会话已停止".into()));
-            }
-            *guard = Some(Arc::clone(&live));
-        }
+        self.conn.install(Arc::clone(&live), &self.flags).await?;
         self.usage_tracker.lock().await.reset_thread();
 
         if let Some(reason) = reset_reason {
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
-        let mut ext = self.external_id.lock().await;
-        let changed = ext.as_deref() != Some(thread_id.as_str());
-        *ext = Some(thread_id.clone());
-        drop(ext);
-        if changed {
-            let _ = self.events.send(DriverEvent::ExternalId {
-                external_id: thread_id,
-            });
-        }
-
+        publish_external_id(&self.external_id, &self.events, thread_id).await;
         let _ = self
             .events
             .send(DriverEvent::ProcessStateChanged { alive: true });
@@ -169,11 +201,12 @@ impl CodexState {
         interrupted: bool,
         error: Option<ErrorPayload>,
     ) {
-        if !self.turn_active.swap(false, Ordering::SeqCst) {
+        if !self.flags.finish_turn() {
             return;
         }
         self.compacting.store(false, Ordering::SeqCst);
         *self.active_turn_id.lock().await = None;
+        self.turn_stream.lock().await.reset();
         let usage = self.usage_tracker.lock().await.finish_turn();
         self.cancel_pending_requests().await;
         let _ = self.events.send(DriverEvent::TurnFinished {
@@ -185,21 +218,13 @@ impl CodexState {
     }
 
     pub(super) async fn cancel_pending_requests(&self) {
-        let items: Vec<PendingApproval> = {
-            let mut map = self.approvals.lock().await;
-            map.drain().map(|(_, item)| item).collect()
-        };
-        for item in items {
+        for item in self.approvals.drain().await {
             let _ = item
                 .rpc
-                .reply_ok(item.rpc_id, approval_cancel_reply(item.style))
+                .reply_ok(item.rpc_id, approval_cancel_reply())
                 .await;
         }
-        let qs: Vec<PendingQuestion> = {
-            let mut map = self.questions.lock().await;
-            map.drain().map(|(_, item)| item).collect()
-        };
-        for q in qs {
+        for q in self.questions.drain().await {
             let _ = q.rpc.reply_ok(q.rpc_id, json!({ "answers": {} })).await;
         }
     }
@@ -236,8 +261,8 @@ fn build_codex_launch(
         }
     }
     let mut extra_env: Vec<(String, String)> = Vec::new();
-    let mut extra_env_added: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_servers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut extra_env_added: HashSet<String> = HashSet::new();
+    let mut seen_servers: HashSet<String> = HashSet::new();
     for server in mcp_servers {
         let key = server.name.trim();
         let command = server.command.trim();
@@ -340,17 +365,13 @@ async fn pump_inbound(
     rpc: Arc<JsonRpcClient>,
     mut rx: mpsc::Receiver<RpcInbound>,
 ) {
-    let mut streamed_item_ids = std::collections::HashSet::<String>::new();
-    let mut streamed_any_delta = false;
-    let mut saw_item_id = false;
-    let mut saw_compaction_item = false;
     while let Some(msg) = rx.recv().await {
         match msg {
             RpcInbound::Notification { method, params } => {
                 if !super::routing::accept_parent_event(&state, &rpc, &method, &params).await {
                     continue;
                 }
-                if !state.turn_active.load(Ordering::SeqCst) {
+                if !state.flags.is_active() {
                     if method == "thread/tokenUsage/updated" {
                         state.usage_tracker.lock().await.observe_idle(&params);
                     }
@@ -360,61 +381,29 @@ async fn pump_inbound(
                     state.usage_tracker.lock().await.observe_turn(&params);
                 }
                 if method == "turn/completed" {
-                    streamed_item_ids.clear();
-                    streamed_any_delta = false;
-                    saw_item_id = false;
-                    saw_compaction_item = false;
                     let (ok, interrupted, err) = parse_turn_completed(&params);
-                    let cancelled = state.cancelled.load(Ordering::SeqCst) || interrupted;
+                    let cancelled = state.flags.is_cancelled() || interrupted;
                     let error = err
                         .filter(|_| !cancelled)
                         .map(|detail| ErrorPayload::new(ErrorCode::TurnFailed, detail));
                     state.finish_turn(ok && !cancelled, cancelled, error).await;
                     continue;
                 }
-                if method == "thread/compacted" {
-                    // 较早的 CLI 不提供 contextCompaction item。
-                    if !saw_compaction_item {
-                        let _ = state.events.send(DriverEvent::ContextCompacted);
-                    }
-                    if !saw_compaction_item && state.compacting.load(Ordering::SeqCst) {
-                        streamed_item_ids.clear();
-                        streamed_any_delta = false;
-                        saw_item_id = false;
-                        state.finish_turn(true, false, None).await;
-                    }
-                    continue;
-                }
                 if matches!(method.as_str(), "item/started" | "item/completed")
                     && params.pointer("/item/type").and_then(Value::as_str)
                         == Some("contextCompaction")
                 {
-                    saw_compaction_item = true;
                     if method == "item/completed" {
                         let _ = state.events.send(DriverEvent::ContextCompacted);
                     }
                     continue;
                 }
                 if method == "item/agentMessage/delta" {
-                    streamed_any_delta = true;
-                    if let Some(item_id) = params
-                        .get("itemId")
-                        .or_else(|| params.get("item_id"))
-                        .and_then(Value::as_str)
-                    {
-                        saw_item_id = true;
-                        streamed_item_ids.insert(item_id.to_owned());
-                    }
+                    state.turn_stream.lock().await.record_delta(&params);
                 }
                 if method == "item/completed" {
-                    let item_id = params
-                        .get("item")
-                        .and_then(|i| i.get("id"))
-                        .and_then(Value::as_str);
-                    let already_streamed = match item_id {
-                        Some(id) if saw_item_id => streamed_item_ids.remove(id),
-                        _ => streamed_any_delta,
-                    };
+                    let already_streamed =
+                        state.turn_stream.lock().await.consume_completed(&params);
                     for event in map_agent_message_completed(&params, already_streamed) {
                         let _ = state.events.send(event);
                     }
@@ -428,8 +417,7 @@ async fn pump_inbound(
                 }
             }
             RpcInbound::Request { id, method, params } => {
-                if state.turn_active.load(Ordering::SeqCst)
-                    && !state.cancelled.load(Ordering::SeqCst)
+                if state.flags.is_active_uncancelled()
                     && super::routing::owns(&state, &rpc, &method, &params).await
                 {
                     handle_server_request(&state, &rpc, id, &method, &params).await;
@@ -441,27 +429,17 @@ async fn pump_inbound(
                 let _ = ack.send(());
             }
             RpcInbound::Closed { stderr } => {
-                let is_current = {
-                    let mut guard = state.conn.lock().await;
-                    if guard
-                        .as_ref()
-                        .is_some_and(|cur| Arc::ptr_eq(&cur.rpc, &rpc))
-                    {
-                        *guard = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !is_current {
+                if !state.conn.clear_if(|cur| Arc::ptr_eq(&cur.rpc, &rpc)).await {
                     break;
                 }
-                let stderr = redact_mcp_secrets(&stderr, &state.mcp_servers);
-                if !stderr.is_empty() && !state.stopped.load(Ordering::SeqCst) {
-                    warn!("Codex 常驻进程退出，stderr: {stderr}");
-                }
-                if state.turn_active.load(Ordering::SeqCst) {
-                    let cancelled = state.cancelled.load(Ordering::SeqCst);
+                let stderr = log_process_exit(
+                    "Codex",
+                    &stderr,
+                    &state.mcp_servers,
+                    state.flags.is_stopped(),
+                );
+                if state.flags.is_active() {
+                    let cancelled = state.flags.is_cancelled();
                     let error =
                         (!cancelled).then(|| ErrorPayload::new(ErrorCode::AgentExited, stderr));
                     state.finish_turn(false, cancelled, error).await;
@@ -485,15 +463,14 @@ async fn handle_server_request(
     if method == "item/tool/requestUserInput"
         && let Some(q) = parse_user_question(params)
     {
-        let question_id = Uuid::new_v4().to_string();
-        state.questions.lock().await.insert(
-            question_id.clone(),
-            PendingQuestion {
+        let question_id = state
+            .questions
+            .insert_new(PendingQuestion {
                 rpc: Arc::clone(rpc),
                 rpc_id,
-                question_keys: q.question_keys,
-            },
-        );
+                question_keys: q.keys,
+            })
+            .await;
         let _ = state.events.send(DriverEvent::QuestionRequested {
             question_id,
             items: q.items,
@@ -509,22 +486,17 @@ async fn handle_server_request(
     };
     if *state.permission.lock().await == PermissionMode::Auto {
         let _ = rpc
-            .reply_ok(
-                rpc_id,
-                approval_reply(parsed.style, ApprovalDecision::Allow),
-            )
+            .reply_ok(rpc_id, approval_reply(ApprovalDecision::Allow))
             .await;
         return;
     }
-    let approval_id = Uuid::new_v4().to_string();
-    state.approvals.lock().await.insert(
-        approval_id.clone(),
-        PendingApproval {
+    let approval_id = state
+        .approvals
+        .insert_new(PendingApproval {
             rpc: Arc::clone(rpc),
             rpc_id,
-            style: parsed.style,
-        },
-    );
+        })
+        .await;
     let _ = state.events.send(DriverEvent::ApprovalRequested {
         approval_id,
         tool_name: parsed.tool_name,
@@ -566,5 +538,47 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("secret")));
         assert!(!args.iter().any(|a| a.contains("evil")));
         assert_eq!(extra_env, vec![("MESH_TOKEN".into(), "secret".into())]);
+    }
+
+    #[tokio::test]
+    async fn finish_turn_resets_turn_stream_dedup_state() {
+        let (events, _rx) = mpsc::unbounded_channel();
+        let state = CodexState {
+            bin: PathBuf::from("codex"),
+            cwd: std::env::temp_dir(),
+            mcp_servers: Vec::new(),
+            auto_compact_tokens: None,
+            system_prompt: None,
+            events,
+            external_id: Mutex::new(None),
+            model: Mutex::new("default".into()),
+            effort: Mutex::new(None),
+            permission: Mutex::new(PermissionMode::Auto),
+            conn: ConnSlot::default(),
+            ready_gate: Mutex::new(()),
+            approvals: PendingMap::default(),
+            questions: PendingMap::default(),
+            active_turn_id: Mutex::new(Some("t1".into())),
+            start_gate: Mutex::new(()),
+            usage_tracker: Mutex::new(CodexUsageTracker::default()),
+            turn_stream: Mutex::new(CodexTurnStream::default()),
+            flags: TurnFlags::default(),
+            compacting: AtomicBool::new(false),
+        };
+        state.flags.set_active_for_test(true);
+        state
+            .turn_stream
+            .lock()
+            .await
+            .record_delta(&json!({ "itemId": "m1", "delta": "hi" }));
+        // 模拟 interrupt 直接调 finish_turn（未收到 turn/completed）。
+        state.finish_turn(false, true, None).await;
+        // 下一轮非流式 item/completed 不得被上一轮残留状态误判为已流式输出。
+        let already = state
+            .turn_stream
+            .lock()
+            .await
+            .consume_completed(&json!({ "item": { "id": "m1" } }));
+        assert!(!already);
     }
 }

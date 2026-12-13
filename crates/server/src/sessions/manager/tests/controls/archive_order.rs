@@ -63,16 +63,7 @@ async fn concurrent_archive_and_restore_serialize_without_interleaving_or_global
     let child_keep = spawn_child(&m, &parent.id, "协作 A", cwd).await?;
 
     start_blocked(&m, &mut rx, &parent.id).await?;
-    dispatch_collab_round(
-        &m,
-        &h.store,
-        &mut rx,
-        (&parent.id, &child_keep),
-        1,
-        "block",
-        false,
-    )
-    .await?;
+    dispatch_collab_round(&m, &mut rx, (&parent.id, &child_keep), "block", false).await?;
 
     // 1) 归档先启动、恢复随后到达：在级联停子前挂住 child_keep.action，验证：
     //    - 无全局串行：无关主会话 other_parent 可立即完成归档；
@@ -174,26 +165,8 @@ async fn cascade_child_failure_continues_cleanup_returns_error_and_recovers_on_r
     start_blocked(m, &mut rx, &other.id).await?;
 
     start_blocked(m, &mut rx, &parent.id).await?;
-    dispatch_collab_round(
-        m,
-        &h.store,
-        &mut rx,
-        (&parent.id, &child_fail),
-        1,
-        "block",
-        false,
-    )
-    .await?;
-    dispatch_collab_round(
-        m,
-        &h.store,
-        &mut rx,
-        (&parent.id, &child_ok),
-        1,
-        "block",
-        false,
-    )
-    .await?;
+    dispatch_collab_round(m, &mut rx, (&parent.id, &child_fail), "block", false).await?;
+    dispatch_collab_round(m, &mut rx, (&parent.id, &child_ok), "block", false).await?;
 
     // 1) 归档时让 child_fail 触发真实 SQLite 编码落盘失败：
     //    不得伪报成功，但仍继续停机并归档 child_ok，且不碰已独立会话；故障未消前重试仍如实报错。

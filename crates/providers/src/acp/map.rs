@@ -4,12 +4,32 @@ use mesh_protocol::{ApprovalDecision, ExternalMcpServer, TurnUsage};
 use serde_json::{Value, json};
 
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
+use crate::session_kit::brief_json_value;
 use crate::traits::{DriverEvent, TurnInput};
 
-pub(crate) use crate::acp::models::{
-    AcpModel, default_resolve_model, extract_context_tier, find_exact_available_model,
-    parse_available_models,
-};
+const ACP_BRIEF_KEYS: &[&str] = &[
+    "stdout",
+    "output",
+    "command",
+    "query",
+    "pattern",
+    "url",
+    "file_path",
+    "filePath",
+    "path",
+    "content",
+    "message",
+    "stderr",
+    "error",
+];
+
+/// Cursor 把本机钩子执行（如 `hookAdditionalContexts`）也报成工具调用，并非模型行为，统一过滤。
+pub(super) fn is_hook_tool(update: &Value) -> bool {
+    update
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.starts_with("hook"))
+}
 
 /// 解析后的 ACP 工具权限审批请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,13 +337,16 @@ fn extract_tool_input_summary(update: &Value) -> Option<String> {
         .or_else(|| {
             update
                 .get("rawInput")
-                .map(brief_value)
+                .map(|v| brief_json_value(v, ACP_BRIEF_KEYS))
                 .filter(|s| !s.is_empty())
                 .map(|raw| truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS))
         })
 }
 
 fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
+    if is_hook_tool(update) {
+        return Vec::new();
+    }
     let call_id = update
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -334,10 +357,6 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("tool");
-    // Cursor 把本机钩子执行（如 hookAdditionalContexts）也报成工具调用，并非模型行为，不上报。
-    if kind.starts_with("hook") {
-        return Vec::new();
-    }
     let input_summary = extract_tool_input_summary(update).unwrap_or_default();
     vec![DriverEvent::ToolStarted {
         call_id,
@@ -347,12 +366,7 @@ fn map_tool_started(update: &Value) -> Vec<DriverEvent> {
 }
 
 fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEvent> {
-    let kind = update
-        .get("kind")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tool");
-    if kind.starts_with("hook") {
+    if is_hook_tool(update) {
         return Vec::new();
     }
     let ok = match update.get("status").and_then(Value::as_str).unwrap_or("") {
@@ -367,7 +381,7 @@ fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec<DriverEven
         .to_string();
     let output_summary = update
         .get("rawOutput")
-        .map(brief_value)
+        .map(|v| brief_json_value(v, ACP_BRIEF_KEYS))
         .filter(|s| !s.is_empty())
         .map(|raw| truncate_chars(&raw, TOOL_PAYLOAD_GUARD_CHARS))
         .or_else(|| {
@@ -428,43 +442,6 @@ fn extract_tool_content_text(obj: &Value) -> Option<String> {
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-fn brief_value(value: &Value) -> String {
-    if let Some(text) = value.as_str() {
-        let trimmed = text.trim();
-        return trimmed.to_string();
-    }
-    for key in [
-        "stdout",
-        "output",
-        "command",
-        "query",
-        "pattern",
-        "url",
-        "file_path",
-        "filePath",
-        "path",
-        "content",
-        "message",
-        "stderr",
-        "error",
-    ] {
-        if let Some(text) = value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return text.to_string();
-        }
-    }
-    let raw = value.to_string();
-    if raw == "null" || raw == "{}" || raw == "[]" {
-        String::new()
-    } else {
-        raw
-    }
 }
 
 fn pick_option_id(options: &[Value], preferred_kinds: &[&str]) -> Option<String> {

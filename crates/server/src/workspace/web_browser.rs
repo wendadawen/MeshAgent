@@ -1,4 +1,4 @@
-//! Hub 宿主机真实浏览器自动发现与按需拉起管理（复用本机 Chrome/Chromium/Edge，零内置浏览器内核）。
+//! Hub 独占托管的隔离浏览器生命周期管理（优先使用独立 Bundle ID 的 Chrome for Testing / Chromium，零外部 9222 探测）。
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -10,18 +10,18 @@ use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::workspace::private_fs::ensure_real_dir;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_http::{
-    HTTP_TIMEOUT, PROBE_TIMEOUT, loopback_http_request, normalize_loopback_ws_url,
-    percent_encode_query, validate_cdp_navigate_url, validate_target_id,
+    HTTP_TIMEOUT, PROBE_TIMEOUT, cdp_http_request, normalize_loopback_ws_url, percent_encode_query,
+    validate_cdp_navigate_url, validate_target_id,
 };
 
-const COMMON_CDP_PORTS: &[u16] = &[9222, 9223, 9224, 9229, 9333];
 const BROWSER_BOOT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// 由 Hub 唯一拉起并精确持有句柄的隔离无头浏览器进程。
 pub(super) struct ManagedBrowser {
     pub(super) port: u16,
-    pub(super) name: String,
     child: Child,
 }
 
@@ -50,32 +50,20 @@ impl ManagedBrowser {
 }
 
 pub(super) struct CdpBrowserProbe {
-    pub(super) name: String,
     pub(super) is_headless: bool,
     pub(super) browser_ws_url: Option<String>,
 }
 
-/// 探测指定回环端口的 CDP 版本元数据（区分无界面托管 Chrome 与用户自行打开的可见浏览器）。
+/// 探测指定回环端口的 CDP 版本元数据。
 pub(super) async fn probe_cdp_info(port: u16) -> Option<CdpBrowserProbe> {
-    let (status, _, bytes) = loopback_http_request(
-        "GET",
-        "127.0.0.1",
-        "127.0.0.1",
-        port,
-        "/json/version",
-        PROBE_TIMEOUT,
-    )
-    .await
-    .ok()?;
+    let (status, bytes) = cdp_http_request("GET", port, "/json/version", PROBE_TIMEOUT)
+        .await
+        .ok()?;
     if status >= 400 {
         return None;
     }
     let val: Value = serde_json::from_slice(&bytes).ok()?;
-    let name = val
-        .get("Browser")
-        .and_then(Value::as_str)
-        .unwrap_or("Chrome")
-        .to_owned();
+    let name = val.get("Browser").and_then(Value::as_str).unwrap_or("");
     let ua = val.get("User-Agent").and_then(Value::as_str).unwrap_or("");
     let is_headless = ua.contains("HeadlessChrome") || name.contains("HeadlessChrome");
     let browser_ws_url = val
@@ -83,19 +71,18 @@ pub(super) async fn probe_cdp_info(port: u16) -> Option<CdpBrowserProbe> {
         .and_then(Value::as_str)
         .map(str::to_owned);
     Some(CdpBrowserProbe {
-        name,
         is_headless,
         browser_ws_url,
     })
 }
 
-/// 探测指定回环端口是否存在活跃 CDP 浏览器，返回其浏览器标识（如 `Chrome/135.0`）。
-pub(super) async fn probe_cdp_port(port: u16) -> Option<String> {
-    probe_cdp_info(port).await.map(|p| p.name)
+/// 探测指定回环端口是否存在活跃 CDP 浏览器。
+pub(super) async fn probe_cdp_port(port: u16) -> bool {
+    probe_cdp_info(port).await.is_some()
 }
 
-/// 向已确认归属的 Chrome 请求正常退出。调用方需独立确认进程已退出。
-pub(super) async fn request_browser_close(port: u16) {
+/// 向已确认归属的无头 Chrome 发送优雅退出指令（调用方通过子进程句柄确认真实退出）。
+async fn request_browser_close(port: u16) {
     if let Some(info) = probe_cdp_info(port).await
         && info.is_headless
         && let Some(raw_ws) = info.browser_ws_url
@@ -113,143 +100,63 @@ pub(super) async fn request_browser_close(port: u16) {
     }
 }
 
-/// 并发探测常用回环调试端口，优先复用用户或外部浏览器 MCP 已经打开的 Chrome。
-pub(super) async fn discover_existing_cdp() -> Option<(u16, String)> {
-    for &port in COMMON_CDP_PORTS {
-        if let Some(name) = probe_cdp_port(port).await {
-            return Some((port, name));
-        }
-    }
-    None
-}
-
-/// 在 Hub 宿主机按需拉起持久化配置目录的 Chrome/Chromium/Edge（无界面后台运行，登录态落盘保留）。
+/// 在 Hub 宿主机按需拉起持久化配置目录的隔离 Chrome for Testing / Chromium（登录态落盘保留）。
 pub(super) async fn launch_managed_browser(
     data_dir: &Path,
 ) -> Result<ManagedBrowser, WorkspaceError> {
-    let bin = find_chrome_binary().ok_or_else(|| {
-        WorkspaceError::NotFound(
-            "未在 Hub 机器上找到 Chrome / Chromium / Edge，请安装 Chrome 后重试（或设置 MESHAGENT_CHROME_BIN）"
-                .into(),
-        )
-    })?;
+    ensure_real_dir(data_dir, false)
+        .map_err(|err| WorkspaceError::Io(format!("校验 Hub 数据目录失败: {err}")))?;
     let profile_dir = data_dir.join("browser-profile");
-    tokio::fs::create_dir_all(&profile_dir)
-        .await
+    ensure_real_dir(&profile_dir, true)
         .map_err(|err| WorkspaceError::Io(format!("创建浏览器配置目录失败: {err}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
-    }
-
-    let port = pick_cdp_port()?;
-    let mut child = spawn_chrome_on_port(&bin, &profile_dir, port, true)?;
-
-    let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(WorkspaceError::Io(format!(
-                "宿主机浏览器启动后立即退出（状态: {status}）"
-            )));
-        }
-        if let Some(name) = probe_cdp_port(port).await {
-            return Ok(ManagedBrowser { port, name, child });
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
-    }
-
-    let _ = child.start_kill();
-    Err(WorkspaceError::Io(format!(
-        "等待宿主机浏览器在端口 {port} 就绪超时"
-    )))
+    launch_browser_in_profile(&profile_dir).await
 }
 
-/// 供 `mesh-server browser-mcp` 按需确保宿主机共享 Chrome 在目标端口运行（独立托管不随单会话退出而杀掉）。
-pub(super) async fn ensure_detached_browser_on_port(
-    data_dir: &Path,
-    port: u16,
-) -> Result<(), WorkspaceError> {
-    if probe_cdp_port(port).await.is_some() {
-        return Ok(());
-    }
-    let bin = find_chrome_binary().ok_or_else(|| {
-        WorkspaceError::NotFound(
-            "未在 Hub 机器上找到 Chrome / Chromium / Edge，请安装 Chrome 后重试（或设置 MESHAGENT_CHROME_BIN）"
-                .into(),
-        )
-    })?;
-    let profile_dir = data_dir.join("browser-profile");
-    tokio::fs::create_dir_all(&profile_dir)
-        .await
-        .map_err(|err| WorkspaceError::Io(format!("创建浏览器配置目录失败: {err}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
-    }
-
-    let mut child = spawn_chrome_on_port(&bin, &profile_dir, port, false)?;
-    let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
-    while tokio::time::Instant::now() < deadline {
-        if probe_cdp_port(port).await.is_some() {
-            return Ok(());
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            // 并发会话同时触发拉起时，后启动实例会因 SingletonLock 退出；宽限探测若已有实例就绪则直接放行。
-            for _ in 0..8 {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                if probe_cdp_port(port).await.is_some() {
-                    return Ok(());
-                }
-            }
-            return Err(WorkspaceError::Io(format!(
-                "宿主机浏览器启动后立即退出（状态: {status}）"
-            )));
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
-    }
-    let _ = child.start_kill();
-    Err(WorkspaceError::Io(format!(
-        "等待宿主机浏览器在端口 {port} 就绪超时"
-    )))
-}
-
-/// 仅用于真机集成测试：在随机空闲端口拉起独立隔离 Chrome（绝不触碰用户正在运行的 9222 浏览器）。
+/// 仅用于真机集成测试：在独立临时配置目录与随机端口拉起隔离 Chrome。
 #[cfg(test)]
 pub(super) async fn launch_isolated_test_browser(
     data_dir: &Path,
 ) -> Result<ManagedBrowser, WorkspaceError> {
-    let bin =
-        find_chrome_binary().ok_or_else(|| WorkspaceError::NotFound("未找到 Chrome".into()))?;
     let profile_dir = data_dir.join("test-profile");
     tokio::fs::create_dir_all(&profile_dir)
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    let listener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| WorkspaceError::Io(err.to_string()))?
-        .port();
-    drop(listener);
-    let mut child = spawn_chrome_on_port(&bin, &profile_dir, port, true)?;
+    launch_browser_in_profile(&profile_dir).await
+}
+
+async fn launch_browser_in_profile(profile_dir: &Path) -> Result<ManagedBrowser, WorkspaceError> {
+    let bin = find_chrome_binary().ok_or_else(|| {
+        WorkspaceError::NotFound(
+            "未在 Hub 机器上找到 Chrome / Chromium / Edge，请安装 Chrome 后重试（或设置 MESHAGENT_CHROME_BIN）"
+                .into(),
+        )
+    })?;
+    let port = pick_ephemeral_port()?;
+    let mut child = spawn_chrome_on_port(&bin, profile_dir, port)?;
+
     let deadline = tokio::time::Instant::now() + BROWSER_BOOT_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
-        if let Some(name) = probe_cdp_port(port).await {
-            return Ok(ManagedBrowser { port, name, child });
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(WorkspaceError::Io(format!(
+                "宿主机浏览器启动后立即退出（状态: {status}）"
+            )));
+        }
+        if probe_cdp_port(port).await {
+            return Ok(ManagedBrowser { port, child });
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
+
     let _ = child.start_kill();
-    Err(WorkspaceError::Io("隔离测试 Chrome 启动超时".into()))
+    Err(WorkspaceError::Io(format!(
+        "等待宿主机浏览器在端口 {port} 就绪超时"
+    )))
 }
 
 fn spawn_chrome_on_port(
     bin: &Path,
     profile_dir: &Path,
     port: u16,
-    kill_on_drop: bool,
 ) -> Result<Child, WorkspaceError> {
     let mut cmd = Command::new(bin);
     cmd.args([
@@ -269,7 +176,7 @@ fn spawn_chrome_on_port(
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
-    .kill_on_drop(kill_on_drop);
+    .kill_on_drop(true);
     cmd.spawn()
         .map_err(|err| WorkspaceError::Io(format!("启动宿主机浏览器失败: {err}")))
 }
@@ -283,13 +190,9 @@ pub(super) async fn cdp_create_tab(port: u16, url: Option<&str>) -> Result<Value
         }
         None => "/json/new".to_owned(),
     };
-    let (status, _, bytes) =
-        loopback_http_request("PUT", "127.0.0.1", "127.0.0.1", port, &path, HTTP_TIMEOUT).await?;
+    let (status, bytes) = cdp_http_request("PUT", port, &path, HTTP_TIMEOUT).await?;
     let (status, bytes) = if status == 405 {
-        let (s2, _, b2) =
-            loopback_http_request("GET", "127.0.0.1", "127.0.0.1", port, &path, HTTP_TIMEOUT)
-                .await?;
-        (s2, b2)
+        cdp_http_request("GET", port, &path, HTTP_TIMEOUT).await?
     } else {
         (status, bytes)
     };
@@ -306,8 +209,7 @@ pub(super) async fn cdp_create_tab(port: u16, url: Option<&str>) -> Result<Value
 pub(super) async fn cdp_close_tab(port: u16, target_id: &str) -> Result<(), WorkspaceError> {
     let safe_id = validate_target_id(target_id)?;
     let path = format!("/json/close/{safe_id}");
-    let (status, _, _) =
-        loopback_http_request("GET", "127.0.0.1", "127.0.0.1", port, &path, HTTP_TIMEOUT).await?;
+    let (status, _) = cdp_http_request("GET", port, &path, HTTP_TIMEOUT).await?;
     if status >= 400 {
         return Err(WorkspaceError::Io(format!(
             "关闭浏览器标签页失败（HTTP {status}）"
@@ -316,10 +218,8 @@ pub(super) async fn cdp_close_tab(port: u16, target_id: &str) -> Result<(), Work
     Ok(())
 }
 
-pub(super) fn pick_cdp_port() -> Result<u16, WorkspaceError> {
-    if TcpListener::bind(("127.0.0.1", 9222)).is_ok() {
-        return Ok(9222);
-    }
+/// 始终分配随机隔离回环端口，彻底避免与宿主机用户手动打开的 9222 浏览器冲突。
+fn pick_ephemeral_port() -> Result<u16, WorkspaceError> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|err| WorkspaceError::Io(format!("分配本机调试端口失败: {err}")))?;
     listener
@@ -416,8 +316,8 @@ fn find_chrome_binary() -> Option<PathBuf> {
                 return Some(p);
             }
         }
-        if let Ok(home) = std::env::var("HOME")
-            && let Some(cached) = find_cached_macos_chromium(Path::new(&home))
+        if let Ok(home) = crate::workspace::external_files::home_dir()
+            && let Some(cached) = find_cached_macos_chromium(&home)
         {
             return Some(cached);
         }
@@ -499,7 +399,6 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(32);
         let mgr = WebPreviewManager::new(dir.clone(), tx);
 
-        let t0 = std::time::Instant::now();
         let browser = launch_isolated_test_browser(&dir)
             .await
             .expect("launch_isolated_test_browser");
@@ -514,14 +413,14 @@ mod tests {
             .expect("ensure_browser");
         assert_eq!(info.port, isolated_port);
         assert!(!dir.join("browser-profile").exists());
-        eprintln!(
-            "[smoke] ensure_browser OK in {:?}: port {}, {} target(s)",
-            t0.elapsed(),
-            info.port,
-            info.targets.len()
-        );
 
-        let first = info.targets.first().expect("at least one tab");
+        let first = match info.targets.first().cloned() {
+            Some(target) => target,
+            None => mgr
+                .cdp_new_tab(isolated_port, None, Some("s1"))
+                .await
+                .expect("first tab"),
+        };
         let ws_prefix = format!("ws://127.0.0.1:{isolated_port}/devtools/page/");
         assert!(first.ws_url.starts_with(&ws_prefix));
         let vp = crate::workspace::CdpViewport::from_request(1280, 800, Some(2), Some(false));
@@ -554,15 +453,7 @@ mod tests {
         })
         .await
         .expect("must receive first JPEG frame within 5s");
-        eprintln!(
-            "[smoke] received JPEG frame in {:?}: {} base64 bytes ({}x{})",
-            t0.elapsed(),
-            frame.0,
-            frame.1,
-            frame.2
-        );
-        assert!(frame.0 > 100);
-        assert!(frame.1 > 0 && frame.2 > 0);
+        assert!(frame.0 > 100 && frame.1 > 0 && frame.2 > 0);
 
         let created = mgr
             .cdp_new_tab(isolated_port, None, Some("s1"))
@@ -585,7 +476,7 @@ mod tests {
 
         mgr.shutdown_all().await;
         assert!(
-            probe_cdp_port(isolated_port).await.is_none(),
+            !probe_cdp_port(isolated_port).await,
             "隔离测试 Chrome 关闭后不应继续监听回环调试端口"
         );
         let _ = std::fs::remove_dir_all(&dir);

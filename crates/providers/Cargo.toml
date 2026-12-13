@@ -1,5 +1,5 @@
 # 助手驱动模块：对接各家编程助手（Cursor、Antigravity、Codex、Claude Code 及模拟驱动）。
-# 仅依赖协议模块。
+# 仅依赖协议与执行模块。
 
 [package]
 name = "mesh-providers"

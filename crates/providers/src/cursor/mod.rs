@@ -9,63 +9,31 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mesh_protocol::{ErrorCode, ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc};
 
-use crate::acp::map::{extract_context_tier, find_exact_available_model, parse_available_models};
-use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
-use crate::process::{find_binary, probe_cli_version, run_short, strip_noise, utf8_path};
+use crate::acp::models::{
+    AcpModel, default_resolve_model, extract_context_tier, model_stem, parse_available_models,
+};
+use crate::acp::{AcpAdapter, define_acp_driver};
+use crate::process::{find_binary, probe_cli_version, run_short, utf8_path};
+use crate::session_kit::unavailable_provider_info;
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::stdio::ndjson::NdjsonChannel;
-use crate::traits::{
-    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
-    SessionLaunchSpec,
-};
+use crate::traits::{ProviderError, ProviderQuotaSnapshot};
 
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const CANDIDATES: &[&str] = &["agent", "cursor-agent"];
 
-/// Cursor 厂商驱动（内部委托给标准 ACP 常驻引擎）。
-pub struct CursorDriver(AcpDriver<CursorAdapter>);
+define_acp_driver!(
+    "Cursor 厂商驱动（内部委托给标准 ACP 常驻引擎）。",
+    CursorDriver,
+    CursorAdapter
+);
 
-struct CursorAdapter {
-    raw_models: Mutex<Vec<AcpModel>>,
-}
+struct CursorAdapter;
 
-impl CursorDriver {
-    pub fn new() -> Self {
-        Self(AcpDriver::from_adapter(CursorAdapter {
-            raw_models: Mutex::new(Vec::new()),
-        }))
-    }
-}
-
-impl Default for CursorDriver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl SessionDriver for CursorDriver {
-    fn kind(&self) -> ProviderKind {
-        self.0.kind()
-    }
-
-    async fn probe(&self) -> ProviderInfo {
-        self.0.probe().await
-    }
-
-    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
-        self.0.probe_quota().await
-    }
-
-    async fn open(
-        &self,
-        spec: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
-        self.0.open(spec).await
-    }
+pub(super) fn find_cursor_bin() -> Option<PathBuf> {
+    find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES)
 }
 
 #[async_trait]
@@ -78,24 +46,16 @@ impl AcpAdapter for CursorAdapter {
         ProviderKind::Cursor
     }
 
-    async fn probe(&self) -> ProviderInfo {
-        let (info, raw) = probe_cursor_cli().await;
-        if !raw.is_empty() {
-            *self.raw_models.lock().await = raw;
-        }
-        info
+    async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
+        probe_cursor_cli().await
     }
 
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         quota::probe_cursor_quota().await
     }
 
-    async fn cached_models(&self) -> Vec<AcpModel> {
-        self.raw_models.lock().await.clone()
-    }
-
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
-        let bin = find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES)
+        let bin = find_cursor_bin()
             .ok_or_else(|| ProviderError::Unavailable("未找到 Cursor CLI (`agent`)".into()))?;
         // 不覆盖用户或组织为 Cursor 配置的沙箱策略。
         Ok((bin, vec!["acp".into()]))
@@ -117,33 +77,19 @@ impl AcpAdapter for CursorAdapter {
 }
 
 async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
-    let Some(bin) = find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES) else {
+    let Some(bin) = find_cursor_bin() else {
         return (
-            ProviderInfo {
-                kind: ProviderKind::Cursor,
-                label: "Cursor CLI".into(),
-                protocol: "ACP".into(),
-                available: false,
-                version: None,
-                default_model: None,
-                models: Vec::new(),
-                native_steer: false,
-                native_compact: false,
-                auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Cursor),
-            },
+            unavailable_provider_info(ProviderKind::Cursor, "Cursor CLI", "ACP"),
             Vec::new(),
         );
     };
     let (version, cli_out, acp_models) = tokio::join!(
         probe_cli_version(&bin, PROBE_CMD_TIMEOUT),
-        run_short(&bin, &["models"], None, PROBE_CMD_TIMEOUT),
+        run_short(&bin, &["models"], PROBE_CMD_TIMEOUT),
         probe_cursor_acp_models(&bin),
     );
     let (cli_models, cli_raw) = match cli_out {
-        Ok(out) if out.success => (
-            models::parse_models_output(&out.stdout),
-            parse_raw_cursor_models(&out.stdout),
-        ),
+        Ok(out) if out.success => models::parse_models_output(&out.stdout),
         _ => (Vec::new(), Vec::new()),
     };
     let (found_models, raw_models) = if acp_models.is_empty() {
@@ -169,6 +115,7 @@ async fn probe_cursor_cli() -> (ProviderInfo, Vec<AcpModel>) {
 }
 
 /// 探测 `agent acp` 真实暴露的 `availableModels`（避免把仅支持交互 CLI 的模型暴露给 ACP 会话导致切模型必败）。
+/// 注：探测阶段一次 `session/new` 需同步读取所有模型的默认 `context=` 档位，正式会话仍全程走原生 `parameterizedModelPicker`。
 async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
     let cwd = std::env::temp_dir();
     let Ok(cwd_text) = utf8_path(&cwd) else {
@@ -212,12 +159,18 @@ async fn probe_cursor_acp_models(bin: &Path) -> Vec<AcpModel> {
     result
 }
 
+fn matches_cursor_stem(model_id_lower: &str, stem: &str) -> bool {
+    model_id_lower == stem
+        || model_id_lower.strip_prefix("cursor-") == Some(stem)
+        || (model_id_lower == "auto" && stem.starts_with("auto"))
+}
+
 /// 以 `agent acp` 真实暴露的模型列表为权威边界过滤 `agent models`，补齐仅在 ACP 出现的新模型，并聚合各模型的 `context=` 上下文窗口档位。
 fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> Vec<ModelInfo> {
     let mut kept: Vec<ModelInfo> = cli_models
         .into_iter()
         .filter(|m| {
-            find_exact_available_model(
+            default_resolve_model(
                 &m.id,
                 m.default_effort.as_deref(),
                 false,
@@ -229,22 +182,13 @@ fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> 
         })
         .collect();
     for raw in acp_models {
-        let stem = raw
-            .id
-            .split('[')
-            .next()
-            .unwrap_or(&raw.id)
-            .trim()
-            .to_ascii_lowercase();
+        let stem = model_stem(&raw.id);
         if stem.is_empty() {
             continue;
         }
-        let already = kept.iter().any(|m| {
-            let id_low = m.id.to_ascii_lowercase();
-            id_low == stem
-                || id_low.strip_prefix("cursor-") == Some(stem.as_str())
-                || (id_low == "auto" && stem.starts_with("auto"))
-        });
+        let already = kept
+            .iter()
+            .any(|m| matches_cursor_stem(&m.id.to_ascii_lowercase(), &stem));
         if !already {
             kept.push(ModelInfo {
                 id: stem,
@@ -262,20 +206,10 @@ fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> 
     }
     for model in &mut kept {
         let id_low = model.id.to_ascii_lowercase();
-        let alias = id_low.strip_prefix("cursor-");
         let mut tiers: Vec<String> = Vec::new();
         for raw in acp_models {
-            let stem = raw
-                .id
-                .split('[')
-                .next()
-                .unwrap_or(&raw.id)
-                .trim()
-                .to_ascii_lowercase();
-            let matched = stem == id_low
-                || alias == Some(stem.as_str())
-                || (id_low == "auto" && stem.starts_with("auto"));
-            if matched
+            let stem = model_stem(&raw.id);
+            if matches_cursor_stem(&id_low, &stem)
                 && let Some(tier) = extract_context_tier(&raw.id)
                 && !tiers.iter().any(|t| t == &tier)
             {
@@ -290,30 +224,13 @@ fn reconcile_acp_models(cli_models: Vec<ModelInfo>, acp_models: &[AcpModel]) -> 
     kept
 }
 
-fn parse_raw_cursor_models(raw: &str) -> Vec<AcpModel> {
-    strip_noise(raw)
-        .lines()
-        .filter_map(|line| {
-            let (id, name) = line.split_once(" - ")?;
-            let id = id.trim();
-            if id.is_empty() || id.chars().any(char::is_whitespace) {
-                return None;
-            }
-            Some(AcpModel {
-                id: id.to_owned(),
-                name: name.trim().to_owned(),
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn reconcile_acp_models_strips_unsupported_cli_models_and_keeps_aliases() {
-        let cli = models::parse_models_output(
+        let (cli, _) = models::parse_models_output(
             "auto - Auto (default)\n\
              claude-opus-5-5-high - Claude Opus 5.5 1M High\n\
              grok-4.7-high - Grok 4.7 High\n\

@@ -7,60 +7,26 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::{ModelInfo, ProviderInfo, ProviderKind};
-use tokio::sync::{Mutex, mpsc};
 
-use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
+use crate::acp::{AcpAdapter, AcpModel, define_acp_driver};
 use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
-use crate::traits::{
-    DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
-    SessionLaunchSpec,
-};
+use crate::session_kit::unavailable_provider_info;
+use crate::traits::{ProviderError, ProviderQuotaSnapshot};
 
 const PROBE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const CANDIDATES: &[&str] = &["agy"];
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-/// Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。
-pub struct AgyDriver(AcpDriver<AgyAdapter>);
+define_acp_driver!(
+    "Antigravity 厂商驱动（内部委托给标准 ACP 常驻引擎）。",
+    AgyDriver,
+    AgyAdapter
+);
 
-struct AgyAdapter {
-    raw_models: Mutex<Vec<AcpModel>>,
-}
+struct AgyAdapter;
 
-impl AgyDriver {
-    pub fn new() -> Self {
-        Self(AcpDriver::from_adapter(AgyAdapter {
-            raw_models: Mutex::new(Vec::new()),
-        }))
-    }
-}
-
-impl Default for AgyDriver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl SessionDriver for AgyDriver {
-    fn kind(&self) -> ProviderKind {
-        self.0.kind()
-    }
-
-    async fn probe(&self) -> ProviderInfo {
-        self.0.probe().await
-    }
-
-    async fn probe_quota(&self) -> ProviderQuotaSnapshot {
-        self.0.probe_quota().await
-    }
-
-    async fn open(
-        &self,
-        spec: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
-        self.0.open(spec).await
-    }
+pub(super) fn find_agy_bin() -> Option<PathBuf> {
+    find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES)
 }
 
 #[async_trait]
@@ -69,24 +35,16 @@ impl AcpAdapter for AgyAdapter {
         ProviderKind::Agy
     }
 
-    async fn probe(&self) -> ProviderInfo {
-        let (info, raw) = probe_agy_cli().await;
-        if !raw.is_empty() {
-            *self.raw_models.lock().await = raw;
-        }
-        info
+    async fn probe(&self) -> (ProviderInfo, Vec<AcpModel>) {
+        probe_agy_cli().await
     }
 
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         quota::probe_agy_quota().await
     }
 
-    async fn cached_models(&self) -> Vec<AcpModel> {
-        self.raw_models.lock().await.clone()
-    }
-
     fn launch_command(&self) -> Result<(PathBuf, Vec<String>), ProviderError> {
-        let bin = find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES)
+        let bin = find_agy_bin()
             .ok_or_else(|| ProviderError::Unavailable("未找到 Antigravity CLI (`agy`)".into()))?;
         Ok((bin, vec!["acp".to_string()]))
     }
@@ -97,32 +55,18 @@ impl AcpAdapter for AgyAdapter {
 }
 
 async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
-    let Some(bin) = find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES) else {
+    let Some(bin) = find_agy_bin() else {
         return (
-            ProviderInfo {
-                kind: ProviderKind::Agy,
-                label: "Antigravity CLI".into(),
-                protocol: "ACP".into(),
-                available: false,
-                version: None,
-                default_model: None,
-                models: Vec::new(),
-                native_steer: false,
-                native_compact: false,
-                auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Agy),
-            },
+            unavailable_provider_info(ProviderKind::Agy, "Antigravity CLI", "ACP"),
             Vec::new(),
         );
     };
     let (version, models_res) = tokio::join!(
         probe_cli_version(&bin, PROBE_CMD_TIMEOUT),
-        run_short(&bin, &["models"], None, PROBE_CMD_TIMEOUT),
+        run_short(&bin, &["models"], PROBE_CMD_TIMEOUT),
     );
     let (models, raw_models) = match models_res {
-        Ok(out) if out.success => (
-            parse_agy_models(&out.stdout),
-            parse_raw_agy_models(&out.stdout),
-        ),
+        Ok(out) if out.success => parse_agy_models_output(&out.stdout),
         _ => (Vec::new(), Vec::new()),
     };
     let default_model = models.first().map(|m| m.id.clone());
@@ -143,30 +87,10 @@ async fn probe_agy_cli() -> (ProviderInfo, Vec<AcpModel>) {
     )
 }
 
-fn parse_raw_agy_models(raw: &str) -> Vec<AcpModel> {
-    strip_noise(raw)
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("Fetching") {
-                return None;
-            }
-            let (id, label) = trimmed.split_once('\t')?;
-            let id = id.trim();
-            if id.is_empty() || id.chars().any(char::is_whitespace) {
-                return None;
-            }
-            Some(AcpModel {
-                id: id.to_owned(),
-                name: label.trim().to_owned(),
-            })
-        })
-        .collect()
-}
-
-/// 将 `agy models` 的制表符输出聚合为模型族 + 推理强度列表。
-fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
+/// 单遍解析 `agy models` 制表符输出，同时生成聚合模型族与原始 ACP 模型清单。
+fn parse_agy_models_output(raw: &str) -> (Vec<ModelInfo>, Vec<AcpModel>) {
     let mut families: Vec<ModelInfo> = Vec::new();
+    let mut raw_models: Vec<AcpModel> = Vec::new();
     for line in strip_noise(raw).lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("Fetching") {
@@ -179,6 +103,11 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
         if id.is_empty() || id.chars().any(char::is_whitespace) {
             continue;
         }
+        let label = label.trim();
+        raw_models.push(AcpModel {
+            id: id.to_owned(),
+            name: label.to_owned(),
+        });
         let (family, effort) = split_effort(id);
         if let Some(existing) = families.iter_mut().find(|item| item.id == family) {
             if let Some(eff) = effort
@@ -188,10 +117,10 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
             }
             continue;
         }
-        let label = strip_paren_effort(label.trim(), effort.as_deref(), &family);
+        let clean_label = strip_paren_effort(label, effort.as_deref(), &family);
         families.push(ModelInfo {
             id: family,
-            label,
+            label: clean_label,
             efforts: effort.into_iter().collect(),
             default_effort: None,
             supports_fast: false,
@@ -212,7 +141,7 @@ fn parse_agy_models(raw: &str) -> Vec<ModelInfo> {
             model.efforts.first().cloned()
         };
     }
-    families
+    (families, raw_models)
 }
 
 fn split_effort(id: &str) -> (String, Option<String>) {
@@ -255,7 +184,8 @@ mod tests {
                    gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
                    gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
                    claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
-        let models = parse_agy_models(raw);
+        let (models, raw_models) = parse_agy_models_output(raw);
+        assert_eq!(raw_models.len(), 5);
         assert_eq!(models.len(), 4);
         assert_eq!(models[0].id, "gemini-4-neon");
         assert_eq!(models[0].label, "Gemini 4 Neon");

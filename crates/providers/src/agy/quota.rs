@@ -3,20 +3,20 @@
 use std::time::Duration;
 
 use chrono::DateTime;
-use mesh_protocol::QuotaBucket;
 use serde_json::Value;
 
-use crate::process::{find_binary, run_short};
+use crate::agy::find_agy_bin;
+use crate::process::run_short;
+use crate::quota::{fraction_to_remaining, quota_bucket};
 use crate::traits::ProviderQuotaSnapshot;
 
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
-const CANDIDATES: &[&str] = &["agy"];
 
 pub(super) async fn probe_agy_quota() -> ProviderQuotaSnapshot {
-    let Some(bin) = find_binary(Some("MESHAGENT_AGY_BIN"), CANDIDATES) else {
+    let Some(bin) = find_agy_bin() else {
         return ProviderQuotaSnapshot::default();
     };
-    let Ok(out) = run_short(&bin, &["usage", "--json"], None, QUOTA_TIMEOUT).await else {
+    let Ok(out) = run_short(&bin, &["usage", "--json"], QUOTA_TIMEOUT).await else {
         return ProviderQuotaSnapshot::default();
     };
     if !out.success {
@@ -59,7 +59,7 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
             } else {
                 item.get("remaining_fraction")
                     .and_then(Value::as_f64)
-                    .map(|f| (f * 100.0).round().clamp(0.0, 100.0) as u8)
+                    .map(fraction_to_remaining)
             };
             let resets_at = item
                 .get("reset_time")
@@ -67,12 +67,7 @@ pub(super) fn parse_agy_usage_json(raw: &str) -> Option<ProviderQuotaSnapshot> {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.timestamp_millis());
             let detail = disabled.then(|| "受周额度限制，暂不适用".to_owned());
-            buckets.push(QuotaBucket {
-                label,
-                remaining_percent,
-                resets_at,
-                detail,
-            });
+            buckets.push(quota_bucket(label, remaining_percent, resets_at, detail));
         }
     }
     Some(ProviderQuotaSnapshot {

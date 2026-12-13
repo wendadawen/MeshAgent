@@ -424,11 +424,24 @@ pub(super) async fn load_git_commit_detail(
     let Some(repo_root) = resolve_repo_root(dir).await? else {
         return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
     };
-    let meta_out = run_git(
-        &repo_root,
-        &["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha],
-    )
-    .await?;
+    let meta_args = ["show", "-s", "--format=%H%x1f%an%x1f%at%x1f%B", sha];
+    let status_args = ["show", "--name-status", "--format=", sha];
+    let numstat_args = ["show", "--numstat", "--format=", sha];
+    let diff_args = [
+        "show",
+        "--format=",
+        "--patch",
+        "--no-ext-diff",
+        "--no-textconv",
+        sha,
+    ];
+    let (meta_res, status_res, numstat_res, diff_res) = tokio::join!(
+        run_git(&repo_root, &meta_args),
+        run_git(&repo_root, &status_args),
+        run_git(&repo_root, &numstat_args),
+        run_git(&repo_root, &diff_args),
+    );
+    let meta_out = meta_res?;
     let fields: Vec<&str> = meta_out.splitn(4, '\x1f').collect();
     if fields.len() < 4 {
         return Err(WorkspaceError::Git("解析提交元信息失败".into()));
@@ -438,9 +451,7 @@ pub(super) async fn load_git_commit_detail(
     let timestamp = fields[2].trim().parse::<i64>().unwrap_or(0) * 1000;
     let message = fields[3].trim().to_owned();
 
-    let status_out = run_git(&repo_root, &["show", "--name-status", "--format=", sha])
-        .await
-        .unwrap_or_default();
+    let status_out = status_res.unwrap_or_default();
     let mut status_map = std::collections::HashMap::new();
     for line in status_out.lines() {
         let mut parts = line.split('\t');
@@ -454,9 +465,7 @@ pub(super) async fn load_git_commit_detail(
         }
     }
 
-    let numstat_out = run_git(&repo_root, &["show", "--numstat", "--format=", sha])
-        .await
-        .unwrap_or_default();
+    let numstat_out = numstat_res.unwrap_or_default();
     let mut files = Vec::new();
     for line in numstat_out.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
@@ -481,19 +490,7 @@ pub(super) async fn load_git_commit_detail(
         });
     }
 
-    let raw_diff = run_git(
-        &repo_root,
-        &[
-            "show",
-            "--format=",
-            "--patch",
-            "--no-ext-diff",
-            "--no-textconv",
-            sha,
-        ],
-    )
-    .await
-    .unwrap_or_default();
+    let raw_diff = diff_res.unwrap_or_default();
     let (diff, truncated) = truncate_diff(filter_sensitive_diff(&repo_root, data_dir, raw_diff));
 
     Ok(GitCommitDetail {

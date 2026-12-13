@@ -10,6 +10,38 @@ pub(crate) struct ParsedQuestionSet {
     pub keys: Vec<String>,
 }
 
+/// 先尝试解析 `questions` 结构化数组，无结构化题组时回退读取单题纯文本 `prompt`。
+///
+/// `fallback_key` 为 `Some(k)` 时纯文本题以 `k` 为回答键，否则以题干本身为回答键。
+pub(crate) fn parse_question_or_prompt(
+    obj: &Value,
+    fallback_key: Option<&str>,
+) -> Option<ParsedQuestionSet> {
+    if let Some(arr) = obj.get("questions").and_then(Value::as_array)
+        && let Some(parsed) = parse_structured_questions(arr)
+    {
+        return Some(parsed);
+    }
+    let prompt = obj
+        .get("prompt")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if prompt.is_empty() {
+        return None;
+    }
+    let key = fallback_key.map_or_else(|| prompt.clone(), str::to_owned);
+    Some(ParsedQuestionSet {
+        items: vec![QuestionItem {
+            id: "q-0".into(),
+            prompt,
+            options: Vec::new(),
+            multi_select: false,
+        }],
+        keys: vec![key],
+    })
+}
+
 /// 从结构化 `questions` JSON 数组解析单题或多题提问（兼容 Codex 同步/异步、Claude、Cursor/Agy）。
 pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<ParsedQuestionSet> {
     let mut items = Vec::new();
@@ -310,5 +342,11 @@ mod tests {
         assert!(!parsed.items[0].multi_select);
         assert!(parsed.items[1].multi_select);
         assert_eq!(parsed.items[1].options[1].label, "README");
+
+        let fallback = parse_question_or_prompt(&json!({ "prompt": "输入分支名" }), Some("answer"))
+            .expect("fallback prompt");
+        assert_eq!(fallback.items.len(), 1);
+        assert_eq!(fallback.items[0].prompt, "输入分支名");
+        assert_eq!(fallback.keys, vec!["answer"]);
     }
 }

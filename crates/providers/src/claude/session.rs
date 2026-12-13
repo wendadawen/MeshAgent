@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, PermissionMode};
@@ -11,12 +10,15 @@ use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
-use crate::claude::conn::ClaudeState;
+use crate::auto_compact::{ClaudeAutoCompact, parse_claude_launch_auto_compact};
+use crate::claude::conn::{ClaudeModelState, ClaudeState};
 use crate::claude::control::{
     build_control_request, build_permission_response, build_question_response, build_user_frame,
 };
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::quota::ClaudeQuotaCache;
+use crate::process::redact_mcp_secrets;
+use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -31,40 +33,20 @@ impl ClaudeSession {
         spec: SessionLaunchSpec,
         quota_cache: Arc<ClaudeQuotaCache>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
-        let external_id = spec
-            .external_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+        let external_id = trim_non_empty(spec.external_id.as_deref());
         let (events, rx) = mpsc::unbounded_channel();
-        if let Some(id) = &external_id {
-            let _ = events.send(DriverEvent::ExternalId {
-                external_id: id.clone(),
-            });
-        }
         let mut env = Vec::new();
         let mut auto_compact_tokens = None;
-        if let Some(policy) = spec
-            .auto_compact
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if policy.eq_ignore_ascii_case("off") {
-                env.push(("DISABLE_AUTO_COMPACT".into(), "1".into()));
-            } else if let Some(pct) = policy.strip_suffix('%') {
-                env.push(("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), pct.to_owned()));
-            } else {
-                auto_compact_tokens = Some(policy.to_owned());
+        match parse_claude_launch_auto_compact(spec.auto_compact.as_deref()) {
+            Some(ClaudeAutoCompact::Disable) => {
+                env.push(("DISABLE_AUTO_COMPACT".into(), "1".into()))
             }
+            Some(ClaudeAutoCompact::Percent(pct)) => {
+                env.push(("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), pct));
+            }
+            Some(ClaudeAutoCompact::Tokens(tokens)) => auto_compact_tokens = Some(tokens),
+            None => {}
         }
-        let system_prompt = spec
-            .system_prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
         let parser_ext_id = external_id.clone();
         let state = Arc::new(ClaudeState {
             bin,
@@ -72,24 +54,24 @@ impl ClaudeSession {
             env,
             mcp_servers: spec.mcp_servers,
             auto_compact_tokens,
-            system_prompt,
+            system_prompt: trim_non_empty(spec.system_prompt.as_deref()),
             events,
             external_id: Mutex::new(external_id),
-            model: Mutex::new(spec.model),
-            context_tier: Mutex::new(spec.context_tier),
-            effort: Mutex::new(spec.effort),
-            applied_effort: Mutex::new(None),
+            model_state: Mutex::new(ClaudeModelState {
+                model: spec.model,
+                context_tier: spec.context_tier,
+                effort: spec.effort,
+                applied_effort: None,
+            }),
             permission: Mutex::new(spec.permission),
-            channel: Mutex::new(None),
+            channel: ConnSlot::default(),
             ready_gate: Mutex::new(()),
-            approvals: Mutex::new(HashMap::new()),
-            questions: Mutex::new(HashMap::new()),
+            approvals: PendingMap::default(),
+            questions: PendingMap::default(),
             control_waiters: Mutex::new(HashMap::new()),
             parser: Mutex::new(ClaudeTurnParser::new(parser_ext_id)),
             quota_cache,
-            turn_active: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
+            flags: TurnFlags::default(),
         });
         // 与 ACP / Codex 对齐：后台静默预热常驻进程，降低首条消息等待耗时。
         let warm = Arc::clone(&state);
@@ -100,23 +82,17 @@ impl ClaudeSession {
         });
         Ok((Self { state }, rx))
     }
+
+    #[cfg(test)]
+    pub(super) fn from_state(state: Arc<ClaudeState>) -> Self {
+        Self { state }
+    }
 }
 
 #[async_trait]
 impl DriverSession for ClaudeSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        if self.state.stopped.load(Ordering::SeqCst) {
-            return Err(ProviderError::Process("会话已停止".into()));
-        }
-        if self
-            .state
-            .turn_active
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(ProviderError::Process("当前已有轮次在执行".into()));
-        }
-        self.state.cancelled.store(false, Ordering::SeqCst);
+        self.state.flags.try_begin_turn()?;
         self.state.parser.lock().await.reset_turn();
 
         let state = Arc::clone(&self.state);
@@ -124,26 +100,28 @@ impl DriverSession for ClaudeSession {
             let channel = match state.ensure_channel().await {
                 Ok(ch) => ch,
                 Err(err) => {
-                    if state.cancelled.load(Ordering::SeqCst) {
+                    if state.flags.is_cancelled() {
                         state.finish_turn(false, true, None, None).await;
                     } else {
-                        let error =
-                            ErrorPayload::new(ErrorCode::ProviderUnavailable, err.to_string());
+                        let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
+                        let error = ErrorPayload::new(ErrorCode::ProviderUnavailable, detail);
                         state.finish_turn(false, false, Some(error), None).await;
                     }
                     return;
                 }
             };
             channel.begin_turn().await;
-            if state.cancelled.load(Ordering::SeqCst) {
+            if state.flags.is_cancelled() {
                 state.finish_turn(false, true, None, None).await;
                 return;
             }
             let frame = build_user_frame(&input);
             if let Err(err) = channel.send(&frame).await {
-                let cancelled = state.cancelled.load(Ordering::SeqCst);
-                let error =
-                    (!cancelled).then(|| ErrorPayload::new(ErrorCode::TurnFailed, err.to_string()));
+                let cancelled = state.flags.is_cancelled();
+                let error = (!cancelled).then(|| {
+                    let detail = redact_mcp_secrets(&err.to_string(), &state.mcp_servers);
+                    ErrorPayload::new(ErrorCode::TurnFailed, detail)
+                });
                 state.finish_turn(false, cancelled, error, None).await;
             }
         });
@@ -155,23 +133,21 @@ impl DriverSession for ClaudeSession {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), ProviderError> {
-        let pending = self.state.approvals.lock().await.remove(approval_id);
-        let Some(pending) = pending else {
-            return Err(ProviderError::InvalidInput(format!(
-                "未找到待处理的审批请求: {approval_id}"
-            )));
-        };
+        let pending = self
+            .state
+            .approvals
+            .take(approval_id, "未找到待处理的审批请求")
+            .await?;
         let reply = build_permission_response(&pending.request_id, decision, &pending.input, false);
         pending.channel.send(&reply).await
     }
 
     async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
-        let pending = self.state.questions.lock().await.remove(question_id);
-        let Some(pending) = pending else {
-            return Err(ProviderError::InvalidInput(format!(
-                "未找到待回答的提问: {question_id}"
-            )));
-        };
+        let pending = self
+            .state
+            .questions
+            .take(question_id, "未找到待回答的提问")
+            .await?;
         let reply = build_question_response(
             &pending.request_id,
             &pending.input,
@@ -182,15 +158,11 @@ impl DriverSession for ClaudeSession {
     }
 
     async fn interrupt(&self) -> Result<(), ProviderError> {
-        if !self.state.turn_active.load(Ordering::SeqCst) {
+        if !self.state.flags.mark_cancelled() {
             return Ok(());
         }
-        self.state.cancelled.store(true, Ordering::SeqCst);
         self.state.cancel_pending_requests(true).await;
-        let ch = self.state.channel.lock().await.clone();
-        if let Some(ch) = ch
-            && !ch.is_closed()
-        {
+        if let Some(ch) = self.state.channel.get_alive().await {
             let frame = build_control_request(
                 &Uuid::new_v4().to_string(),
                 json!({ "subtype": "interrupt" }),
@@ -215,29 +187,36 @@ impl DriverSession for ClaudeSession {
         let next_effort = effort.map(str::to_string);
         let next_tier = context_tier.map(str::to_string);
         let wire_model = super::claude_wire_model(model, next_tier.as_deref());
-        let effort_changed = *self.state.effort.lock().await != next_effort;
-        if effort_changed && !self.state.turn_active.load(Ordering::SeqCst) {
-            *self.state.model.lock().await = model.to_string();
-            *self.state.context_tier.lock().await = next_tier;
-            *self.state.effort.lock().await = next_effort;
-            let old = self.state.channel.lock().await.take();
-            if let Some(ch) = old {
-                ch.shutdown().await;
+        let needs_restart = {
+            let mut m = self.state.model_state.lock().await;
+            let changed = m.effort != next_effort || m.applied_effort != next_effort;
+            if changed {
+                m.model = model.to_string();
+                m.context_tier = next_tier.clone();
+                m.effort = next_effort.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if needs_restart {
+            // `--effort` 只能随重启生效：空闲时立即关闭旧进程；运行中留待下一轮 `ensure_channel` 重启，不向将销毁进程发多余控制帧。
+            if !self.state.flags.is_active() {
+                self.state.channel.shutdown().await;
             }
             return Ok(());
         }
-        let ch = self.state.channel.lock().await.clone();
-        if let Some(ch) = ch
-            && !ch.is_closed()
+        if let Some(ch) = self.state.channel.get_alive().await
             && !wire_model.is_empty()
         {
             self.state
                 .send_control(&ch, json!({ "subtype": "set_model", "model": wire_model }))
                 .await?;
         }
-        *self.state.model.lock().await = model.to_string();
-        *self.state.context_tier.lock().await = next_tier;
-        *self.state.effort.lock().await = next_effort;
+        let mut m = self.state.model_state.lock().await;
+        m.model = model.to_string();
+        m.context_tier = next_tier;
+        m.effort = next_effort;
         Ok(())
     }
 
@@ -253,17 +232,7 @@ impl DriverSession for ClaudeSession {
     }
 
     async fn process_status(&self) -> DriverProcessStatus {
-        let guard = self.state.channel.lock().await;
-        match guard.as_ref() {
-            Some(ch) if !ch.is_closed() => DriverProcessStatus {
-                alive: true,
-                pid: ch.pid(),
-            },
-            _ => DriverProcessStatus {
-                alive: false,
-                pid: None,
-            },
-        }
+        self.state.channel.process_status().await
     }
 
     async fn warm_up(&self) -> Result<(), ProviderError> {
@@ -272,17 +241,10 @@ impl DriverSession for ClaudeSession {
     }
 
     async fn stop(&self) -> Result<(), ProviderError> {
-        self.state.stopped.store(true, Ordering::SeqCst);
-        self.state.cancelled.store(true, Ordering::SeqCst);
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            self.state.cancel_pending_requests(true),
-        )
-        .await;
-        let ch = self.state.channel.lock().await.take();
-        if let Some(ch) = ch {
-            ch.shutdown().await;
-        }
+        self.state.flags.mark_stopped();
+        let _ = tokio::time::timeout(STOP_DRAIN_TIMEOUT, self.state.cancel_pending_requests(true))
+            .await;
+        self.state.channel.shutdown().await;
         Ok(())
     }
 }

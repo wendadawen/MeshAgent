@@ -25,29 +25,19 @@ const STRIPPED_GIT_ENV: &[&str] = &[
 ];
 
 /// 基于本机 `git` CLI 的只读查询实现。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct LocalGitOps {
-    data_dir: Option<PathBuf>,
+    data_dir: PathBuf,
 }
 
 impl LocalGitOps {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
-        Self {
-            data_dir: Some(data_dir),
-        }
+        Self { data_dir }
     }
 }
 
 #[async_trait]
 impl GitOps for LocalGitOps {
-    async fn repo_root(&self, dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
-        resolve_repo_root(dir).await
-    }
-
     async fn git_graph(
         &self,
         dir: &Path,
@@ -55,8 +45,7 @@ impl GitOps for LocalGitOps {
         branch: Option<&str>,
         search: Option<&str>,
     ) -> Result<GitGraphData, WorkspaceError> {
-        let data_dir = self.data_dir.as_deref().unwrap_or(Path::new(""));
-        git_graph::load_git_graph(dir, data_dir, limit, branch, search).await
+        git_graph::load_git_graph(dir, &self.data_dir, limit, branch, search).await
     }
 
     async fn git_diff(
@@ -65,8 +54,7 @@ impl GitOps for LocalGitOps {
         path: Option<&str>,
         staged: bool,
     ) -> Result<(String, bool), WorkspaceError> {
-        let data_dir = self.data_dir.as_deref().unwrap_or(Path::new(""));
-        git_graph::load_git_diff(dir, data_dir, path, staged).await
+        git_graph::load_git_diff(dir, &self.data_dir, path, staged).await
     }
 
     async fn git_commit_detail(
@@ -74,8 +62,7 @@ impl GitOps for LocalGitOps {
         dir: &Path,
         sha: &str,
     ) -> Result<GitCommitDetail, WorkspaceError> {
-        let data_dir = self.data_dir.as_deref().unwrap_or(Path::new(""));
-        git_graph::load_git_commit_detail(dir, data_dir, sha).await
+        git_graph::load_git_commit_detail(dir, &self.data_dir, sha).await
     }
 }
 

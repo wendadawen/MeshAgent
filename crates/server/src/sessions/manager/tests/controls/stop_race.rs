@@ -18,9 +18,12 @@ async fn grant_mock_delegation(store: &SqliteStore) -> TestResult {
     Ok(())
 }
 
-fn format_continue_prompt(tag: &str, items: &[PendingCollabTurn]) -> String {
-    let ids: Vec<&str> = items.iter().map(|i| i.turn.turn_id.as_str()).collect();
-    format!("{tag}:{} turns={}", items.len(), ids.join(","))
+fn format_continue_prompt(tag: &str, items: &[PendingCollabTurn]) -> (String, Vec<String>) {
+    let ids: Vec<String> = items.iter().map(|i| i.turn.turn_id.clone()).collect();
+    (
+        format!("{tag}:{} turns={}", items.len(), ids.join(",")),
+        ids,
+    )
 }
 
 async fn start_dispatched_ask(
@@ -66,16 +69,16 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     m.respond_question(&child, "q-1", "子项已完成结果").await?;
     wait_done(&mut rx, &child, false).await?;
     let blocked = m
-        .try_collab_continue(&parent.id, |items| format_continue_prompt("merge", items))
+        .try_collab_continue_batch(&parent.id, |items| format_continue_prompt("merge", items))
         .await?;
     assert!(blocked.is_empty());
 
     // 阶段二：遍历子项发现均已空闲，仍返回 Ok 并保持暂停、不回滚、不误唤醒，结果完整可查。
-    m.finish_interrupt_all(&parent.id, prepared).await?;
+    m.finish_interrupt_all(prepared).await?;
     assert!(store.is_auto_continue_paused(&parent.id).await?);
     assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
     assert!(
-        m.try_collab_continue(&parent.id, |items| format_continue_prompt("late", items))
+        m.try_collab_continue_batch(&parent.id, |items| format_continue_prompt("late", items))
             .await?
             .is_empty()
     );
@@ -101,13 +104,13 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     wait_done(&mut rx, &parent.id, false).await?;
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
     let consumed = m
-        .try_collab_continue(&parent.id, |items| format_continue_prompt("resumed", items))
+        .try_collab_continue_batch(&parent.id, |items| format_continue_prompt("resumed", items))
         .await?;
     assert_eq!(consumed.len(), 1);
     assert_eq!(consumed[0].turn_id, tid.to_string());
     wait_done(&mut rx, &parent.id, false).await?;
     assert!(
-        m.try_collab_continue(&parent.id, |items| format_continue_prompt("again", items))
+        m.try_collab_continue_batch(&parent.id, |items| format_continue_prompt("again", items))
             .await?
             .is_empty()
     );
@@ -139,7 +142,7 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
 
     m.respond_question(&child, "q-1", "done-a").await?;
     wait_done(&mut rx, &child, false).await?;
-    m.finish_interrupt_all(&parent.id, prepared).await?;
+    m.finish_interrupt_all(prepared).await?;
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
 
     // 场景 B：阶段一置暂停后，用户先恢复再发起单会话停止，最后子项自然完成 -> 阶段二不覆盖后来的停止。
@@ -157,10 +160,10 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
 
     m.respond_question(&child, "q-1", "done-b").await?;
     wait_done(&mut rx, &child, false).await?;
-    m.finish_interrupt_all(&parent.id, prepared).await?;
+    m.finish_interrupt_all(prepared).await?;
     assert!(store.is_auto_continue_paused(&parent.id).await?);
     assert!(
-        m.try_collab_continue(&parent.id, |items| {
+        m.try_collab_continue_batch(&parent.id, |items| {
             format_continue_prompt("blocked", items)
         })
         .await?
@@ -190,7 +193,7 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
 
     m.respond_question(&child, "q-1", "done-c").await?;
     wait_done(&mut rx, &child, false).await?;
-    m.finish_interrupt_all(&parent.id, prepared).await?;
+    m.finish_interrupt_all(prepared).await?;
     assert!(!store.is_auto_continue_paused(&parent.id).await?);
 
     m.shutdown_all().await;

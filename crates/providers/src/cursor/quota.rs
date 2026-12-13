@@ -13,12 +13,13 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
+use crate::cursor::find_cursor_bin;
 use crate::process::{find_binary, run_short, run_short_with_stdin};
+use crate::quota::{quota_bucket, used_to_remaining};
 use crate::traits::ProviderQuotaSnapshot;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
 const HTTP_TIMEOUT_SECS: u64 = 5;
-const CANDIDATES: &[&str] = &["agent", "cursor-agent"];
 const USAGE_ENDPOINT: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
 
@@ -40,10 +41,10 @@ pub(super) async fn probe_cursor_quota() -> ProviderQuotaSnapshot {
 
 /// 第 1 层：官方 `agent about --format json`（获取登录态与套餐名）。
 async fn probe_agent_about() -> (bool, Option<String>) {
-    let Some(bin) = find_binary(Some("MESHAGENT_CURSOR_BIN"), CANDIDATES) else {
+    let Some(bin) = find_cursor_bin() else {
         return (false, None);
     };
-    let Ok(out) = run_short(&bin, &["about", "--format", "json"], None, CLI_TIMEOUT).await else {
+    let Ok(out) = run_short(&bin, &["about", "--format", "json"], CLI_TIMEOUT).await else {
         return (false, None);
     };
     if !out.success {
@@ -162,7 +163,6 @@ async fn fetch_cursor_period_usage(token: &str) -> Option<String> {
             "-",
             USAGE_ENDPOINT,
         ],
-        None,
         Some(cfg.as_bytes()),
         Duration::from_secs(HTTP_TIMEOUT_SECS + 2),
     )
@@ -200,7 +200,7 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
             _ => None,
         };
         if used_pct.is_some() || detail.is_some() {
-            buckets.push(make_official_bucket(
+            buckets.push(quota_bucket(
                 "本账期套餐",
                 used_pct.map(used_to_remaining),
                 resets_at,
@@ -210,7 +210,7 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
         if let Some(auto_used) = plan.get("autoPercentUsed").and_then(Value::as_f64)
             && auto_used > 0.0
         {
-            buckets.push(make_official_bucket(
+            buckets.push(quota_bucket(
                 "Auto 额度",
                 Some(used_to_remaining(auto_used)),
                 resets_at,
@@ -220,7 +220,7 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
         if let Some(api_used) = plan.get("apiPercentUsed").and_then(Value::as_f64)
             && api_used > 0.0
         {
-            buckets.push(make_official_bucket(
+            buckets.push(quota_bucket(
                 "API 额度",
                 Some(used_to_remaining(api_used)),
                 resets_at,
@@ -250,27 +250,9 @@ pub(super) fn parse_cursor_period_usage(raw: &str) -> Vec<QuotaBucket> {
                 Some(format!("已用 ${:.2}", (used.max(0) as f64) / 100.0)),
             ),
         };
-        buckets.push(make_official_bucket("按量上限", rem_pct, resets_at, detail));
+        buckets.push(quota_bucket("按量上限", rem_pct, resets_at, detail));
     }
     buckets
-}
-
-fn used_to_remaining(used_pct: f64) -> u8 {
-    (100.0 - used_pct).round().clamp(0.0, 100.0) as u8
-}
-
-fn make_official_bucket(
-    label: &str,
-    remaining_percent: Option<u8>,
-    resets_at: Option<i64>,
-    detail: Option<String>,
-) -> QuotaBucket {
-    QuotaBucket {
-        label: label.to_owned(),
-        remaining_percent,
-        resets_at,
-        detail,
-    }
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::claude::quota::ClaudeQuotaCache;
 use crate::process::{find_binary, probe_cli_version};
+use crate::session_kit::unavailable_provider_info;
 use crate::traits::{
     DriverEvent, DriverSession, ProviderError, ProviderQuotaSnapshot, SessionDriver,
     SessionLaunchSpec,
@@ -65,79 +66,42 @@ fn find_claude_bin() -> Result<PathBuf, ProviderError> {
         .ok_or_else(|| ProviderError::Unavailable("未找到 Claude Code CLI (`claude`)".into()))
 }
 
+fn claude_model(id: &str, label: &str, configurable: bool) -> ModelInfo {
+    ModelInfo {
+        id: id.into(),
+        label: label.into(),
+        efforts: if configurable {
+            ["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        },
+        default_effort: configurable.then(|| "high".into()),
+        supports_fast: false,
+        supports_thinking: false,
+        default_thinking: false,
+        supports_image: true,
+        context_tiers: if configurable {
+            vec!["200k".into(), "1m".into()]
+        } else {
+            Vec::new()
+        },
+        default_context_tier: configurable.then(|| "200k".into()),
+    }
+}
+
 async fn probe_claude_cli() -> ProviderInfo {
     let Ok(bin) = find_claude_bin() else {
-        return ProviderInfo {
-            kind: ProviderKind::Claude,
-            label: "Claude Code".into(),
-            protocol: "Stream".into(),
-            available: false,
-            version: None,
-            default_model: None,
-            models: Vec::new(),
-            native_steer: false,
-            native_compact: false,
-            auto_compact: crate::auto_compact::auto_compact_spec(ProviderKind::Claude),
-        };
+        return unavailable_provider_info(ProviderKind::Claude, "Claude Code", "Stream");
     };
     let version = probe_cli_version(&bin, PROBE_TIMEOUT).await;
-    let efforts = vec![
-        "low".into(),
-        "medium".into(),
-        "high".into(),
-        "xhigh".into(),
-        "max".into(),
-    ];
-    let claude_tiers = vec!["200k".into(), "1m".into()];
     let models = vec![
-        ModelInfo {
-            id: "sonnet".into(),
-            label: "Claude Sonnet".into(),
-            efforts: efforts.clone(),
-            default_effort: Some("high".into()),
-            supports_fast: false,
-            supports_thinking: false,
-            default_thinking: false,
-            supports_image: true,
-            context_tiers: claude_tiers.clone(),
-            default_context_tier: Some("200k".into()),
-        },
-        ModelInfo {
-            id: "opus".into(),
-            label: "Claude Opus".into(),
-            efforts: efforts.clone(),
-            default_effort: Some("high".into()),
-            supports_fast: false,
-            supports_thinking: false,
-            default_thinking: false,
-            supports_image: true,
-            context_tiers: claude_tiers.clone(),
-            default_context_tier: Some("200k".into()),
-        },
-        ModelInfo {
-            id: "fable".into(),
-            label: "Claude Fable".into(),
-            efforts,
-            default_effort: Some("high".into()),
-            supports_fast: false,
-            supports_thinking: false,
-            default_thinking: false,
-            supports_image: true,
-            context_tiers: claude_tiers,
-            default_context_tier: Some("200k".into()),
-        },
-        ModelInfo {
-            id: "haiku".into(),
-            label: "Claude Haiku".into(),
-            efforts: Vec::new(),
-            default_effort: None,
-            supports_fast: false,
-            supports_thinking: false,
-            default_thinking: false,
-            supports_image: true,
-            context_tiers: Vec::new(),
-            default_context_tier: None,
-        },
+        claude_model("sonnet", "Claude Sonnet", true),
+        claude_model("opus", "Claude Opus", true),
+        claude_model("fable", "Claude Fable", true),
+        claude_model("haiku", "Claude Haiku", false),
     ];
     ProviderInfo {
         kind: ProviderKind::Claude,

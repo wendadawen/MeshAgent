@@ -25,13 +25,7 @@ pub(super) async fn on_approval(
         }
     };
     if auto_allow {
-        let driver = {
-            let mut state = live.inner.lock().await;
-            if state.turn_id.is_some() {
-                state.turn_progressed = true;
-            }
-            state.driver.clone()
-        };
+        let driver = live.inner.lock().await.driver.clone();
         if let Some(driver) = driver {
             let _ = driver
                 .respond_approval(&approval_id, mesh_protocol::ApprovalDecision::Allow)
@@ -41,9 +35,6 @@ pub(super) async fn on_approval(
     }
     let (session, request) = {
         let mut state = live.inner.lock().await;
-        if state.turn_id.is_some() {
-            state.turn_progressed = true;
-        }
         let request = ApprovalRequest {
             id: approval_id,
             session_id: state.session.id.clone(),
@@ -79,9 +70,6 @@ pub(super) async fn on_question(
     let has_team_router = engine.extra_mcps.read().await.is_some();
     let (session, request) = {
         let mut state = live.inner.lock().await;
-        if state.turn_id.is_some() {
-            state.turn_progressed = true;
-        }
         let awaiting_parent =
             has_team_router && state.dispatched && state.session.parent_id.is_some();
         let request = QuestionRequest {

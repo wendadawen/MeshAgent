@@ -57,7 +57,7 @@ impl SessionManager {
         if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
             return Ok(live.inner.lock().await.session.clone());
         }
-        self.load_session(session_id).await
+        self.stored_session(session_id).await
     }
 
     /// 创建单层子会话（强制校验父会话存在、未归档且本身非子会话）。
@@ -65,15 +65,7 @@ impl SessionManager {
         &self,
         params: CreateChildParams,
     ) -> Result<Session, SessionError> {
-        let parent = self.get_session(&params.parent_id).await?;
-        if parent.archived {
-            return Err(SessionError::Archived);
-        }
-        if parent.parent_id.is_some() {
-            return Err(SessionError::InvalidInput(
-                "仅顶层主会话允许创建单层子会话".into(),
-            ));
-        }
+        self.ensure_active_top_parent(&params.parent_id).await?;
         let now = now_ms();
         let session = Session {
             id: params.id,
@@ -99,22 +91,8 @@ impl SessionManager {
             created_at: now,
             updated_at: now,
         };
-        engine::persist(&self.engine, &session).await?;
-        engine::publish_session(&self.engine, &session).await?;
+        engine::persist_and_publish(&self.engine, &session).await?;
         Ok(session)
-    }
-
-    /// 父派发与用户发送争用同一把锁。忙时不抢占，也不落入用户排队消息；并按准确 `turn_id` 持久化协作轮次。
-    pub async fn dispatch_child_turn(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        turn_id: Uuid,
-        text: &str,
-    ) -> Result<(), SessionError> {
-        self.dispatch_child_turn_inner(parent_id, child_id, turn_id, text, false)
-            .await?;
-        Ok(())
     }
 
     /// 由 Hub 自动向父会话发送系统唤醒消息（忙碌时写入专用系统队列保持 `TurnKind::System`，空闲时立即执行）。
@@ -153,7 +131,7 @@ impl SessionManager {
         Ok(false)
     }
 
-    /// 由用户直接响应待处理审批请求（工具审批仅允许人裁决，历史查阅仅允许拒绝）。
+    /// 由用户直接响应待处理审批请求（工具审批仅允许人裁决）。
     pub async fn respond_approval(
         &self,
         session_id: &str,
@@ -201,15 +179,14 @@ impl SessionManager {
         engine::publish_session(&self.engine, &session).await
     }
 
-    /// 按指定决策者（`Human` 或 `ParentSession`）回答待处理提问请求。
-    pub async fn respond_question_as(
+    /// 由用户直接回答待处理提问请求。
+    pub async fn respond_question(
         &self,
         session_id: &str,
         question_id: &str,
         answer: &str,
-        actor: DecisionActor,
     ) -> Result<(), SessionError> {
-        self.respond_question_inner(session_id, question_id, answer, actor, None)
+        self.respond_question_inner(session_id, question_id, answer, None)
             .await
     }
 
@@ -221,14 +198,8 @@ impl SessionManager {
         question_id: &str,
         answer: &str,
     ) -> Result<(), SessionError> {
-        self.respond_question_inner(
-            child_id,
-            question_id,
-            answer,
-            DecisionActor::ParentSession,
-            Some(parent_id),
-        )
-        .await
+        self.respond_question_inner(child_id, question_id, answer, Some(parent_id))
+            .await
     }
 
     async fn respond_question_inner(
@@ -236,13 +207,17 @@ impl SessionManager {
         session_id: &str,
         question_id: &str,
         answer: &str,
-        actor: DecisionActor,
         expected_parent: Option<&str>,
     ) -> Result<(), SessionError> {
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(SessionError::InvalidInput("回答不能为空".into()));
         }
+        let actor = if expected_parent.is_some() {
+            DecisionActor::ParentSession
+        } else {
+            DecisionActor::Human
+        };
         let live = if let Some(parent_id) = expected_parent {
             let Some(live) = self
                 .existing_owned_child_live(parent_id, session_id)
@@ -256,19 +231,12 @@ impl SessionManager {
         };
         live.touch().await;
         let _action = live.action.lock().await;
-        let (driver, is_deferred, collab_parent) = {
+        let (driver, is_deferred) = {
             let state = live.inner.lock().await;
             if let Some(parent_id) = expected_parent {
                 Self::check_owned_child(&state.session, parent_id)?;
-            } else {
-                if actor == DecisionActor::ParentSession && state.session.parent_id.is_none() {
-                    return Err(SessionError::InvalidInput(
-                        "该会话不是附属子会话，父会话无权代答".into(),
-                    ));
-                }
-                if state.session.archived {
-                    return Err(SessionError::Archived);
-                }
+            } else if state.session.archived {
+                return Err(SessionError::Archived);
             }
             let Some(item) = state
                 .pending_questions
@@ -277,28 +245,23 @@ impl SessionManager {
             else {
                 return Err(SessionError::NotFound(format!("提问不存在: {question_id}")));
             };
-            if actor == DecisionActor::ParentSession && !item.awaiting_parent {
+            if expected_parent.is_some() && !item.awaiting_parent {
                 return Err(SessionError::InvalidInput(
                     "该提问已升级给人处理，父会话无权再裁决".into(),
                 ));
             }
-            let collab_parent = match expected_parent {
-                Some(parent_id) => Some(parent_id.to_owned()),
-                None if actor == DecisionActor::ParentSession => state.session.parent_id.clone(),
-                None => None,
-            };
-            if item.deferred && collab_parent.is_some() && is_busy(state.session.status) {
+            if item.deferred && expected_parent.is_some() && is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
-            (state.driver.clone(), item.deferred, collab_parent)
+            (state.driver.clone(), item.deferred)
         };
-        if let Some(parent_id) = collab_parent.as_deref() {
+        if let Some(parent_id) = expected_parent {
             self.ensure_active_top_parent(parent_id).await?;
         }
         // 父代答异步提问（Codex / ACP）需以新协作轮次续跑；先确认轮号并确保驱动就绪，失败时不提前丢弃待回答提问。
-        let deferred_dispatch = if is_deferred && let Some(parent_id) = collab_parent {
+        let deferred_dispatch = if is_deferred && let Some(parent_id) = expected_parent {
             let dispatch = self
-                .next_collab_dispatch(&parent_id, session_id, Uuid::new_v4())
+                .next_collab_dispatch(parent_id, session_id, Uuid::new_v4())
                 .await?;
             live.ensure_driver(&self.engine).await?;
             Some(dispatch)
@@ -353,7 +316,7 @@ impl SessionManager {
         Ok(())
     }
 
-    /// 将子会话待父会话裁决的审批或提问升级上报给人（幂等：已处理或已上报返回 `Ok(false)`）。
+    /// 将子会话待父会话裁决的提问升级上报给人（幂等：已处理或已上报返回 `Ok(false)`）。
     pub async fn escalate_request(
         &self,
         session_id: &str,

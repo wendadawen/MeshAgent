@@ -105,20 +105,12 @@ impl SessionManager {
     /// 手动休眠单个会话的空闲后台 CLI 子进程（运行中、待审批或活跃排队时拒绝）。
     pub async fn sleep_session(&self, session_id: &str) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
-        {
-            let state = live.inner.lock().await;
-            let active_queue = !state.queue.is_empty() && !state.hold_queue;
-            if is_busy(state.session.status)
-                || active_queue
-                || !state.pending.is_empty()
-                || !state.pending_questions.is_empty()
-            {
-                return Err(SessionError::Busy);
-            }
+        let _action = live.action.lock().await;
+        if !live.inner.lock().await.can_detach_driver() {
+            return Err(SessionError::Busy);
         }
-        live.detach_if_idle(&self.engine, None).await;
-        let session = live.inner.lock().await.session.clone();
-        Ok(session)
+        live.detach_if_idle_locked(&self.engine, None).await;
+        Ok(live.inner.lock().await.session.clone())
     }
 }
 

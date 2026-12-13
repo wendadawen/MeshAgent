@@ -46,39 +46,36 @@ pub fn normalize_auto_compact(provider: ProviderKind, raw: &str) -> Result<Optio
             "Antigravity ACP 模式暂不支持自定义自动压缩阈值（上游 CLI 仅在交互式终端生效）".into(),
         ),
         ProviderKind::Mock => Ok(Some(trimmed.to_owned())),
-        ProviderKind::Claude => {
-            if trimmed.eq_ignore_ascii_case("off") {
-                return Ok(Some("off".into()));
-            }
-            if let Some(pct) = parse_percent(trimmed) {
-                return Ok(Some(format!("{pct}%")));
-            }
-            if let Some(tokens) = parse_token_count(trimmed, MIN_CLAUDE_AUTO_COMPACT_TOKENS) {
-                return Ok(Some(tokens.to_string()));
-            }
-            Err(
-                "Claude 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 100K 的 token 上限（如 800K）"
-                    .into(),
-            )
-        }
-        ProviderKind::Codex => {
-            if trimmed.eq_ignore_ascii_case("off") {
-                return Ok(Some("off".into()));
-            }
-            if let Some(pct) = parse_percent(trimmed) {
-                return Ok(Some(format!("{pct}%")));
-            }
-            if !trimmed.ends_with('%')
-                && let Some(tokens) = parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS)
-            {
-                return Ok(Some(tokens.to_string()));
-            }
-            Err(
-                "Codex 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 1K 的 token 上限（如 900K）"
-                    .into(),
-            )
-        }
+        ProviderKind::Claude => normalize_configurable(
+            trimmed,
+            MIN_CLAUDE_AUTO_COMPACT_TOKENS,
+            "Claude 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 100K 的 token 上限（如 800K）",
+        ),
+        ProviderKind::Codex => normalize_configurable(
+            trimmed,
+            MIN_AUTO_COMPACT_TOKENS,
+            "Codex 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 1K 的 token 上限（如 900K）",
+        ),
     }
+}
+
+fn normalize_configurable(
+    trimmed: &str,
+    min_tokens: u64,
+    err_msg: &str,
+) -> Result<Option<String>, String> {
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Ok(Some("off".into()));
+    }
+    if let Some(pct) = parse_percent(trimmed) {
+        return Ok(Some(format!("{pct}%")));
+    }
+    if !trimmed.ends_with('%')
+        && let Some(tokens) = parse_token_count(trimmed, min_tokens)
+    {
+        return Ok(Some(tokens.to_string()));
+    }
+    Err(err_msg.into())
 }
 
 /// 将厂商级自动压缩策略按当前会话已确认的上下文窗口解析为 `SessionLaunchSpec.auto_compact`。
@@ -108,6 +105,26 @@ pub fn resolve_launch_auto_compact(
             }
             parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS).map(|n| n.to_string())
         }
+    }
+}
+
+/// Claude 启动自动压缩策略解析结果（由 `auto_compact` 统一拆解，驱动不再二次解析字符串）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClaudeAutoCompact {
+    Disable,
+    Percent(String),
+    Tokens(String),
+}
+
+/// 将传给 Claude 驱动的启动策略解析为环境变量或 `--autocompact` 形态。
+pub(crate) fn parse_claude_launch_auto_compact(raw: Option<&str>) -> Option<ClaudeAutoCompact> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("off") {
+        Some(ClaudeAutoCompact::Disable)
+    } else if let Some(pct) = trimmed.strip_suffix('%') {
+        Some(ClaudeAutoCompact::Percent(pct.to_owned()))
+    } else {
+        Some(ClaudeAutoCompact::Tokens(trimmed.to_owned()))
     }
 }
 
@@ -276,5 +293,19 @@ mod tests {
         assert_eq!(parse_codex_launch_auto_compact(Some("900K")), Some(900_000));
         assert_eq!(parse_codex_launch_auto_compact(Some("85%")), None);
         assert_eq!(parse_codex_launch_auto_compact(Some("0")), None);
+
+        assert_eq!(parse_claude_launch_auto_compact(None), None);
+        assert_eq!(
+            parse_claude_launch_auto_compact(Some("OFF")),
+            Some(ClaudeAutoCompact::Disable)
+        );
+        assert_eq!(
+            parse_claude_launch_auto_compact(Some("85%")),
+            Some(ClaudeAutoCompact::Percent("85".into()))
+        );
+        assert_eq!(
+            parse_claude_launch_auto_compact(Some("800000")),
+            Some(ClaudeAutoCompact::Tokens("800000".into()))
+        );
     }
 }

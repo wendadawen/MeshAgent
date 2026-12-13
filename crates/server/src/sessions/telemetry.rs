@@ -63,7 +63,7 @@ pub(super) async fn on_context(
 }
 
 /// 累计实际观测与明确的边界事件。
-pub(crate) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
+pub(super) fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
     let mut stats = SessionStats {
         as_of_seq: page_last_seq,
         ..SessionStats::default()

@@ -43,14 +43,16 @@ async fn repo_root_detects_git_repo_and_rejects_non_repo() -> Result<(), Workspa
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
-    let ops = LocalGitOps::new();
     let canonical_root = tokio::fs::canonicalize(&root)
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
-    assert_eq!(ops.repo_root(&root).await?, Some(canonical_root.clone()));
-    assert_eq!(ops.repo_root(&nested).await?, Some(canonical_root));
-    assert_eq!(ops.repo_root(&non_git).await?, None);
-    assert_eq!(ops.repo_root(&non_git.join("missing")).await?, None);
+    assert_eq!(
+        resolve_repo_root(&root).await?,
+        Some(canonical_root.clone())
+    );
+    assert_eq!(resolve_repo_root(&nested).await?, Some(canonical_root));
+    assert_eq!(resolve_repo_root(&non_git).await?, None);
+    assert_eq!(resolve_repo_root(&non_git.join("missing")).await?, None);
 
     let _ = tokio::fs::remove_dir_all(&non_git).await;
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -86,7 +88,7 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> Result<(), Workspace
         .await
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
-    let ops = LocalGitOps::new();
+    let ops = LocalGitOps::with_data_dir(PathBuf::new());
     let graph = ops.git_graph(&root, 20, None, None).await?;
     assert!(!graph.branches.is_empty());
     assert_eq!(graph.dirty_files.len(), 1);

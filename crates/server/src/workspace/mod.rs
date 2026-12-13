@@ -10,6 +10,8 @@ pub mod files;
 pub mod git;
 mod git_diff_filter;
 pub mod git_graph;
+pub mod loopback_mcp;
+pub mod private_fs;
 pub mod proc_tree;
 pub mod traits;
 pub mod web;

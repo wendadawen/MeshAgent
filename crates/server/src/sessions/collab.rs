@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use mesh_protocol::{
     CollabTurn, CollabTurnStatus, ErrorPayload, Event, EventEnvelope, ModelInfo, PermissionMode,
-    ProviderKind, Session, TurnKind, TurnUsage,
+    ProviderKind, TurnKind, TurnUsage,
 };
 use uuid::Uuid;
 
@@ -22,8 +22,9 @@ use crate::storage::StoreError;
 
 pub(in crate::sessions) use live::publish_collab_turn_locked;
 pub use read::CollabTurnOutput;
+pub use wake::PendingCollabQuestion;
 
-const DELEGATED_MODELS_KEY: &str = "delegated_models";
+pub const DELEGATED_MODELS_KEY: &str = "delegated_models";
 pub(super) const MAX_COLLAB_ERROR_CHARS: usize = 512;
 
 /// 待合并续跑的有效未处理终态协作轮次（供调用方生成单次系统续跑提示词）。
@@ -58,7 +59,7 @@ impl<'a> CollabFinish<'a> {
 }
 
 /// 清洗全局派工授权表：去首尾空白、去重并丢弃空桶（缺省空表 = 全拒绝）。
-fn clean_delegated_models(
+pub fn clean_delegated_models(
     raw: BTreeMap<ProviderKind, Vec<String>>,
 ) -> BTreeMap<ProviderKind, Vec<String>> {
     raw.into_iter()
@@ -75,10 +76,13 @@ fn clean_delegated_models(
         .collect()
 }
 
-/// 读取独立全局派工授权配置（绝不回落 `enabled_models` 或旧版 `roster`，缺省或损坏均视为全拒绝）。
+/// 读取独立全局派工授权配置（优先使用内存注入缓存，未注入时回退读取存储；缺省或损坏均视为全拒绝）。
 async fn load_raw_delegated_models(
     engine: &Engine,
 ) -> Result<BTreeMap<ProviderKind, Vec<String>>, SessionError> {
+    if let Some(cached) = engine.delegated_models.read().await.as_ref() {
+        return Ok(cached.clone());
+    }
     let raw = engine
         .store
         .get_meta(DELEGATED_MODELS_KEY)
@@ -185,7 +189,7 @@ pub(super) async fn publish_turn_finished(
     Ok(envelope)
 }
 
-/// 按精确 `(parent_id, child_id, turn_id)` 将进行中协作轮次推进到终态；已终态、非派工轮或脱离冲突安全忽略。
+/// 按精确 `(parent_id, child_id, turn_id)` 将进行中协作轮次推进到终态；已终态或并发闭合冲突安全忽略。
 #[allow(clippy::too_many_arguments)]
 async fn finalize_collab_turn(
     engine: &Engine,
@@ -201,24 +205,15 @@ async fn finalize_collab_turn(
     if status == CollabTurnStatus::Running {
         return Ok(None);
     }
-    let turns = engine
+    let Some(existing) = engine
         .store
-        .list_collab_turns(parent_id, Some(child_id), false)
+        .get_collab_turn(parent_id, child_id, Some(turn_id))
         .await
-        .map_err(engine::map_store)?;
-    let Some(existing) = turns.into_iter().find(|t| t.turn_id == turn_id) else {
+        .map_err(engine::map_store)?
+    else {
         return Ok(None);
     };
     if existing.status != CollabTurnStatus::Running {
-        return Ok(None);
-    }
-    let child_attached = engine
-        .store
-        .get_session(child_id)
-        .await
-        .map_err(engine::map_store)?
-        .is_some_and(|c| c.parent_id.as_deref() == Some(parent_id));
-    if !child_attached {
         return Ok(None);
     }
     let parent_archived = engine
@@ -258,15 +253,7 @@ async fn finalize_collab_turn(
         ..existing
     };
     match engine.store.upsert_collab_turn(&updated).await {
-        Ok(saved)
-            if saved.status == updated.status
-                && saved.end_seq == updated.end_seq
-                && saved.finished_at == updated.finished_at
-                && saved.handled_at == updated.handled_at =>
-        {
-            Ok(Some(saved))
-        }
-        Ok(_) => Ok(None),
+        Ok(saved) => Ok(Some(saved)),
         Err(StoreError::Conflict(reason)) => {
             tracing::debug!(parent_id, child_id, turn_id, %reason, "协作轮次已被并发闭合，跳过覆盖");
             Ok(None)
@@ -276,12 +263,12 @@ async fn finalize_collab_turn(
 }
 
 impl SessionManager {
-    /// 仅读取存储中是否配置了全局派工授权（零外部 CLI 探测，供 Hub 启动阶段即时初始化使用）。
+    /// 仅读取存储或缓存中是否配置了全局派工授权（零外部 CLI 探测，供 Hub 启动阶段即时初始化使用）。
     pub async fn has_configured_delegated_models(&self) -> Result<bool, SessionError> {
         Ok(!load_raw_delegated_models(&self.engine).await?.is_empty())
     }
 
-    /// 查询独立全局派工授权与当前可用厂商模型的交集（默认空 = 全拒绝，绝不继承 `enabled_models` 或旧 `roster`）。
+    /// 查询独立全局派工授权与当前可用厂商模型的交集（默认空 = 全拒绝，绝不继承 `enabled_models`）。
     /// 多厂商并发探测，避免串行等待叠加延迟。
     pub async fn delegated_models(
         &self,
@@ -315,7 +302,7 @@ impl SessionManager {
     }
 
     /// 检查指定 `(provider, model)` 是否同时处于全局派工授权清单且当前厂商可用（默认拒绝）。
-    pub async fn is_model_delegated(
+    pub(super) async fn is_model_delegated(
         &self,
         provider: ProviderKind,
         model: &str,
@@ -345,19 +332,6 @@ impl SessionManager {
         turn_id: Uuid,
         text: &str,
     ) -> Result<CollabTurn, SessionError> {
-        self.dispatch_child_turn_inner(parent_id, child_id, turn_id, text, true)
-            .await
-    }
-
-    /// 内部统一父派工路径（供 `dispatch_child_turn` 与 `dispatch_collab_turn` 共用，绝不复制新引擎）。
-    pub(super) async fn dispatch_child_turn_inner(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        turn_id: Uuid,
-        text: &str,
-        require_delegation: bool,
-    ) -> Result<CollabTurn, SessionError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(SessionError::InvalidInput("派发内容不能为空".into()));
@@ -366,12 +340,7 @@ impl SessionManager {
         let _action = live.action.lock().await;
         let child_snapshot = {
             let state = live.inner.lock().await;
-            if state.session.parent_id.as_deref() != Some(parent_id) {
-                return Err(SessionError::InvalidInput("无权向该子会话派发".into()));
-            }
-            if state.session.archived {
-                return Err(SessionError::Archived);
-            }
+            Self::check_owned_child(&state.session, parent_id)?;
             if is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
@@ -382,33 +351,23 @@ impl SessionManager {
             }
             state.session.clone()
         };
-        let parent = self.get_session(parent_id).await?;
-        if parent.archived {
-            return Err(SessionError::Archived);
-        }
-        if parent.parent_id.is_some() {
+        let parent = self.ensure_active_top_parent(parent_id).await?;
+        if parent.permission != PermissionMode::Auto
+            && child_snapshot.permission == PermissionMode::Auto
+        {
             return Err(SessionError::InvalidInput(
-                "仅顶层主会话允许派发协作轮次".into(),
+                "Ask 模式父会话无权向 Auto 模式子会话派发指令".into(),
             ));
         }
-        if require_delegation {
-            if parent.permission != PermissionMode::Auto
-                && child_snapshot.permission == PermissionMode::Auto
-            {
-                return Err(SessionError::InvalidInput(
-                    "Ask 模式父会话无权向 Auto 模式子会话派发指令".into(),
-                ));
-            }
-            if !self
-                .is_model_delegated(child_snapshot.provider, &child_snapshot.model)
-                .await?
-            {
-                return Err(SessionError::InvalidInput(format!(
-                    "模型 {}:{} 未获全局派工授权或当前不可用",
-                    child_snapshot.provider.as_str(),
-                    child_snapshot.model
-                )));
-            }
+        if !self
+            .is_model_delegated(child_snapshot.provider, &child_snapshot.model)
+            .await?
+        {
+            return Err(SessionError::InvalidInput(format!(
+                "模型 {}:{} 未获全局派工授权或当前不可用",
+                child_snapshot.provider.as_str(),
+                child_snapshot.model
+            )));
         }
         let dispatch = self
             .next_collab_dispatch(parent_id, child_id, turn_id)
@@ -425,22 +384,16 @@ impl SessionManager {
         child_id: &str,
         turn_id: Uuid,
     ) -> Result<CollabDispatch, SessionError> {
-        let existing = self
+        let turn_id_str = turn_id.to_string();
+        let Some(round) = self
             .engine
             .store
-            .list_collab_turns(parent_id, Some(child_id), false)
+            .next_collab_round(parent_id, child_id, &turn_id_str)
             .await
-            .map_err(engine::map_store)?;
-        let turn_id_str = turn_id.to_string();
-        if existing.iter().any(|t| t.turn_id == turn_id_str) {
+            .map_err(engine::map_store)?
+        else {
             return Err(SessionError::InvalidInput("协作轮次 ID 已存在".into()));
-        }
-        let round = existing
-            .iter()
-            .map(|t| t.round)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        };
         Ok(CollabDispatch {
             parent_id: parent_id.to_owned(),
             turn_id,
@@ -456,20 +409,9 @@ impl SessionManager {
         turn_ids: &[String],
     ) -> Result<u64, SessionError> {
         self.ensure_top_level_parent(parent_id).await?;
-        let (updated, _) =
+        let changed =
             live::mark_and_publish_handled(&self.engine, parent_id, turn_ids, now_ms()).await?;
-        Ok(updated)
-    }
-
-    pub(super) async fn ensure_top_level_parent(
-        &self,
-        parent_id: &str,
-    ) -> Result<Session, SessionError> {
-        let parent = self.get_session(parent_id).await?;
-        if parent.parent_id.is_some() {
-            return Err(SessionError::InvalidInput("目标会话不是顶层主会话".into()));
-        }
-        Ok(parent)
+        Ok(changed.len() as u64)
     }
 }
 

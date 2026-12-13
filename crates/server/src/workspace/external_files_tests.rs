@@ -24,7 +24,11 @@ fn sensitive_path_blocks_credentials_and_hub_internals() {
         &data_dir
     ));
     assert!(is_sensitive_path(
-        Path::new("/tmp/mesh-data/background-tasks/job.json"),
+        Path::new("/tmp/mesh-data/runtime/bg-tasks/job.json"),
+        &data_dir
+    ));
+    assert!(is_sensitive_path(
+        Path::new("/tmp/mesh-data/runtime/bg-tokens/s1.token"),
         &data_dir
     ));
     // 会话私有交接归档与各厂商原生目录必须受硬黑名单保护，无项目工作目录内普通文件仍放行。

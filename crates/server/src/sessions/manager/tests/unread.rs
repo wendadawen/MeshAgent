@@ -131,7 +131,7 @@ async fn errored_top_level_session_marks_unread_and_clears_on_read_while_interru
         status: SessionStatus::Running,
         ..errored
     };
-    let live = LiveSession::new(archived, None);
+    let live = LiveSession::new(archived);
     {
         let mut st = live.inner.lock().await;
         st.turn_id = Some("t-arch".into());

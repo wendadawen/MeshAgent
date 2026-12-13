@@ -28,35 +28,15 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 
 /// 本机文件系统实现。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct LocalFileSystem {
-    data_dir: Option<PathBuf>,
+    data_dir: PathBuf,
 }
 
 impl LocalFileSystem {
-    pub fn new() -> Self {
-        Self { data_dir: None }
-    }
-
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
-        Self {
-            data_dir: Some(data_dir),
-        }
+        Self { data_dir }
     }
-}
-
-fn home_dir() -> Result<PathBuf, WorkspaceError> {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return Ok(PathBuf::from(home));
-    }
-    if let Ok(home) = std::env::var("USERPROFILE")
-        && !home.trim().is_empty()
-    {
-        return Ok(PathBuf::from(home));
-    }
-    Err(WorkspaceError::InvalidPath("无法确定用户主目录".into()))
 }
 
 fn display_path(path: &Path) -> String {
@@ -116,10 +96,10 @@ impl FileSystem for LocalFileSystem {
     async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
         let raw = match path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(value) if value == "~" || value.starts_with("~/") || value.starts_with("~\\") => {
-                crate::workspace::external_files::expand_tilde_path(value)?
+                external_files::expand_tilde_path(value)?
             }
             Some(value) => PathBuf::from(value),
-            None => home_dir()?,
+            None => external_files::home_dir()?,
         };
         let current = tokio::fs::canonicalize(&raw)
             .await
@@ -243,15 +223,6 @@ impl FileSystem for LocalFileSystem {
         Ok(entries)
     }
 
-    async fn read_file(&self, root: &Path, rel_path: &str) -> Result<FileContent, WorkspaceError> {
-        let (canon_root, target) = resolve_jailed_path(root, Some(rel_path)).await?;
-        let display_rel = target
-            .strip_prefix(&canon_root)
-            .map(to_slash_path)
-            .unwrap_or_else(|_| rel_path.to_owned());
-        read_file_content(&target, display_rel).await
-    }
-
     async fn read_external_file(&self, abs_path: &Path) -> Result<FileContent, WorkspaceError> {
         let shown = display_path(abs_path).replace('\\', "/");
         read_file_content(abs_path, shown).await
@@ -276,7 +247,7 @@ impl FileSystem for LocalFileSystem {
             return Ok(Vec::new());
         }
         let (canon_root, _) = resolve_jailed_path(root, None).await?;
-        let data_dir = self.data_dir.clone().unwrap_or_default();
+        let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || search_blocking(&canon_root, &data_dir, &needle))
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))
@@ -402,7 +373,7 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
 
-        let fs = LocalFileSystem::new();
+        let fs = LocalFileSystem::with_data_dir(PathBuf::new());
         let top = fs
             .list_files(&root, None)
             .await
@@ -411,17 +382,23 @@ mod tests {
         assert!(top.iter().any(|e| e.path == "bin.dat" && !e.is_dir));
 
         // 越界访问必须被拦截
-        assert!(fs.read_file(&root, "../etc/passwd").await.is_err());
+        assert!(fs.list_files(&root, Some("../etc")).await.is_err());
 
+        let main_rs = tokio::fs::canonicalize(root.join("src/main.rs"))
+            .await
+            .map_err(|e| e.to_string())?;
         let rs = fs
-            .read_file(&root, "src/main.rs")
+            .read_external_file(&main_rs)
             .await
             .map_err(|e| e.to_string())?;
         assert!(!rs.binary && !rs.truncated && rs.content.lines().count() == 3);
         assert!(rs.content.contains("hello_mesh"));
 
+        let bin_dat = tokio::fs::canonicalize(root.join("bin.dat"))
+            .await
+            .map_err(|e| e.to_string())?;
         let bin = fs
-            .read_file(&root, "bin.dat")
+            .read_external_file(&bin_dat)
             .await
             .map_err(|e| e.to_string())?;
         assert!(bin.binary);
@@ -445,8 +422,11 @@ mod tests {
         tokio::fs::write(root.join("paper.pdf"), b"%PDF-1.7\n")
             .await
             .map_err(|e| e.to_string())?;
+        let pdf_path = tokio::fs::canonicalize(root.join("paper.pdf"))
+            .await
+            .map_err(|e| e.to_string())?;
         let pdf = fs
-            .read_file(&root, "paper.pdf")
+            .read_external_file(&pdf_path)
             .await
             .map_err(|e| e.to_string())?;
         assert!(pdf.binary && !pdf.truncated);
@@ -512,7 +492,7 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
 
-        let fs = LocalFileSystem::new();
+        let fs = LocalFileSystem::with_data_dir(PathBuf::new());
         assert!(
             fs.search_files(&root, "   ")
                 .await

@@ -6,10 +6,9 @@ use std::time::Duration;
 use mesh_protocol::QuotaBucket;
 use serde_json::{Value, json};
 
-use crate::codex::find_codex_bin;
+use crate::codex::{find_codex_bin, with_probe_rpc};
 use crate::process::run_short;
-use crate::stdio::jsonrpc::JsonRpcClient;
-use crate::stdio::ndjson::NdjsonChannel;
+use crate::quota::{normalize_epoch_ms, quota_bucket, used_to_remaining};
 use crate::traits::ProviderQuotaSnapshot;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -19,7 +18,7 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
     let Ok(bin) = find_codex_bin() else {
         return ProviderQuotaSnapshot::default();
     };
-    let logged_in = match run_short(&bin, &["login", "status"], None, STATUS_TIMEOUT).await {
+    let logged_in = match run_short(&bin, &["login", "status"], STATUS_TIMEOUT).await {
         Ok(out) => {
             let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
             out.success && !combined.contains("not logged in")
@@ -27,41 +26,15 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
         Err(_) => false,
     };
     if !logged_in {
-        return ProviderQuotaSnapshot {
-            logged_in: false,
-            plan_label: None,
-            buckets: Vec::new(),
-        };
+        return ProviderQuotaSnapshot::default();
     }
 
-    let cwd = std::env::temp_dir();
-    let args = vec!["app-server".to_string(), "--stdio".to_string()];
-    let Ok((ch, rx)) = NdjsonChannel::spawn(&bin, &args, &cwd, &[]) else {
-        return ProviderQuotaSnapshot {
+    with_probe_rpc(&bin, RPC_TIMEOUT, async |rpc| {
+        let mut snap = ProviderQuotaSnapshot {
             logged_in: true,
             plan_label: None,
             buckets: Vec::new(),
         };
-    };
-    let (rpc, inbound) = JsonRpcClient::new(ch, rx);
-    drop(inbound);
-    let init = rpc
-        .call(
-            "initialize",
-            json!({
-                "clientInfo": { "name": "meshagent", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": {}
-            }),
-            Some(RPC_TIMEOUT),
-        )
-        .await;
-    let mut snap = ProviderQuotaSnapshot {
-        logged_in: true,
-        plan_label: None,
-        buckets: Vec::new(),
-    };
-    if init.is_ok() {
-        let _ = rpc.notify("initialized", json!({})).await;
         if let Ok(acct) = rpc
             .call(
                 "account/read",
@@ -82,9 +55,14 @@ pub(super) async fn probe_codex_quota() -> ProviderQuotaSnapshot {
             }
             snap.buckets = buckets;
         }
-    }
-    rpc.shutdown().await;
-    snap
+        snap
+    })
+    .await
+    .unwrap_or(ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: None,
+        buckets: Vec::new(),
+    })
 }
 
 pub(super) fn parse_codex_plan(acct: &Value) -> Option<String> {
@@ -120,17 +98,12 @@ pub(super) fn parse_codex_rate_limits(res: &Value) -> (Option<String>, Vec<Quota
         let remaining_percent = win
             .get("usedPercent")
             .and_then(Value::as_f64)
-            .map(|used| (100.0 - used).round().clamp(0.0, 100.0) as u8);
+            .map(used_to_remaining);
         let resets_at = win
             .get("resetsAt")
             .and_then(Value::as_i64)
             .map(normalize_epoch_ms);
-        buckets.push(QuotaBucket {
-            label,
-            remaining_percent,
-            resets_at,
-            detail: None,
-        });
+        buckets.push(quota_bucket(label, remaining_percent, resets_at, None));
     }
     (plan, buckets)
 }
@@ -154,14 +127,6 @@ fn format_window_mins(mins: u64) -> String {
         format!("{} 小时", mins / 60)
     } else {
         format!("{mins} 分钟")
-    }
-}
-
-fn normalize_epoch_ms(ts: i64) -> i64 {
-    if ts > 0 && ts < 10_000_000_000 {
-        ts.saturating_mul(1000)
-    } else {
-        ts
     }
 }
 
