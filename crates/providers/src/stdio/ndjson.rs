@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::debug;
 
 use crate::process::spawn_piped;
@@ -65,11 +65,14 @@ pub(crate) struct NdjsonChannel {
     turn: Mutex<Option<TurnProcesses>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     closed: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    write_timeout: Duration,
 }
 
 impl Drop for NdjsonChannel {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
         if let Ok(mut guard) = self.writer.try_lock() {
             *guard = None;
         }
@@ -124,6 +127,7 @@ impl NdjsonChannel {
             stdout,
             Some(stderr),
             Some(child),
+            WRITE_TIMEOUT,
         ))
     }
 
@@ -134,7 +138,13 @@ impl NdjsonChannel {
         W: AsyncWrite + Send + Unpin + 'static,
         R: AsyncRead + Send + Unpin + 'static,
     {
-        Self::from_parts(Box::new(writer), reader, None::<tokio::io::Empty>, None)
+        Self::from_parts(
+            Box::new(writer),
+            reader,
+            None::<tokio::io::Empty>,
+            None,
+            WRITE_TIMEOUT,
+        )
     }
 
     fn from_parts<R, E>(
@@ -142,6 +152,7 @@ impl NdjsonChannel {
         reader: R,
         stderr_pipe: Option<E>,
         child: Option<Child>,
+        write_timeout: Duration,
     ) -> (Self, mpsc::Receiver<Value>)
     where
         R: AsyncRead + Send + Unpin + 'static,
@@ -150,11 +161,13 @@ impl NdjsonChannel {
         let (tx, rx) = mpsc::channel(INBOUND_CHANNEL_CAP);
         let closed = Arc::new(AtomicBool::new(false));
         let stderr = Arc::new(Mutex::new(Vec::new()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         if let Some(err_pipe) = stderr_pipe {
             let stderr_buf = Arc::clone(&stderr);
+            let err_shutdown_rx = shutdown_tx.subscribe();
             tokio::spawn(async move {
-                collect_stderr(err_pipe, stderr_buf).await;
+                collect_stderr(err_pipe, stderr_buf, err_shutdown_rx).await;
             });
         }
 
@@ -166,12 +179,21 @@ impl NdjsonChannel {
             let mut buf_reader = BufReader::new(reader);
             let mut raw = Vec::new();
             let mut receiver_dropped = false;
+            let mut cancelled = false;
             loop {
                 raw.clear();
                 if raw.capacity() > SHRINK_BUF_THRESHOLD {
                     raw.shrink_to(SHRINK_BUF_THRESHOLD);
                 }
-                match read_bounded_line(&mut buf_reader, &mut raw, MAX_LINE_BYTES).await {
+                let read = tokio::select! {
+                    biased;
+                    _ = wait_closed(&mut shutdown_rx) => {
+                        cancelled = true;
+                        break;
+                    }
+                    res = read_bounded_line(&mut buf_reader, &mut raw, MAX_LINE_BYTES) => res,
+                };
+                match read {
                     Ok(LineRead::Eof) | Err(_) => break,
                     Ok(LineRead::Oversized) => {
                         tracing::warn!(
@@ -188,7 +210,15 @@ impl NdjsonChannel {
                 }
                 match serde_json::from_str::<Value>(trimmed) {
                     Ok(value) => {
-                        if tx.send(value).await.is_err() {
+                        let sent = tokio::select! {
+                            biased;
+                            _ = wait_closed(&mut shutdown_rx) => {
+                                cancelled = true;
+                                break;
+                            }
+                            res = tx.send(value) => res,
+                        };
+                        if sent.is_err() {
                             receiver_dropped = true;
                             break;
                         }
@@ -199,14 +229,17 @@ impl NdjsonChannel {
                 }
             }
             closed_reader.store(true, Ordering::SeqCst);
+            drop(buf_reader);
+            if cancelled {
+                // 主动关闭或写故障时先关闭 tx 送达完成信号，避免被子进程回收拖延未决请求失败。
+                drop(tx);
+            }
             // 消费端丢弃 rx 时绝不能把活着的 Child 拿走死等 wait()（会让 shutdown 扑空、子进程永久逃逸）。
-            let exited = if !receiver_dropped {
-                child_reaper.lock().await.take()
-            } else {
-                None
-            };
-            if let Some(mut exited) = exited {
-                mesh_execution::terminate(&mut exited).await;
+            if !receiver_dropped {
+                let mut guard = child_reaper.lock().await;
+                if let Some(mut exited) = guard.take() {
+                    mesh_execution::terminate(&mut exited).await;
+                }
             }
         });
 
@@ -217,6 +250,8 @@ impl NdjsonChannel {
             turn: Mutex::new(None),
             stderr,
             closed,
+            shutdown_tx,
+            write_timeout,
         };
         (channel, rx)
     }
@@ -247,33 +282,58 @@ impl NdjsonChannel {
 
     /// 发送一条 JSON 消息（单行序列化 + `\n` + flush，带写超时防卡死管道永久挂起）。
     pub(crate) async fn send(&self, value: &Value) -> Result<(), ProviderError> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.is_closed() {
             return Err(ProviderError::Process("底层子进程通道已关闭".into()));
         }
         let mut line = serde_json::to_string(value)
             .map_err(|err| ProviderError::Process(format!("序列化 JSON 消息失败: {err}")))?;
         line.push('\n');
-        let mut guard = tokio::time::timeout(WRITE_TIMEOUT, self.writer.lock())
-            .await
-            .map_err(|_| ProviderError::Process("等待子进程输入管道锁超时".into()))?;
+
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_closed(&mut shutdown_rx) => {
+                return Err(ProviderError::Process("底层子进程通道已关闭".into()));
+            }
+            locked = tokio::time::timeout(self.write_timeout, self.writer.lock()) => match locked {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.shutdown().await;
+                    return Err(ProviderError::Process("等待子进程输入管道锁超时".into()));
+                }
+            }
+        };
+        if self.is_closed() {
+            *guard = None;
+            return Err(ProviderError::Process("底层子进程通道已关闭".into()));
+        }
         let Some(writer) = guard.as_mut() else {
             return Err(ProviderError::Process("底层子进程输入管道已关闭".into()));
         };
-        let result = tokio::time::timeout(WRITE_TIMEOUT, async {
-            writer.write_all(line.as_bytes()).await?;
-            writer.flush().await
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                self.closed.store(true, Ordering::SeqCst);
-                Err(ProviderError::Process(format!("写入子进程失败: {err}")))
+
+        let result = tokio::select! {
+            biased;
+            _ = wait_closed(&mut shutdown_rx) => Err((false, "底层子进程通道已关闭".to_string())),
+            res = tokio::time::timeout(self.write_timeout, async {
+                writer.write_all(line.as_bytes()).await?;
+                writer.flush().await
+            }) => match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err((true, format!("写入子进程失败: {err}"))),
+                // 写超时可能留下半截残帧，立即熔断并清理连接，防止污染后续 JSON 行或遗漏完成信号。
+                Err(_) => Err((true, "写入子进程输入管道超时".to_string())),
             }
-            Err(_) => {
-                // 写超时可能留下半截残帧，立即熔断通道防止污染后续 JSON 行。
-                self.closed.store(true, Ordering::SeqCst);
-                Err(ProviderError::Process("写入子进程输入管道超时".into()))
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err((needs_shutdown, msg)) => {
+                // 先释放受损 writer 与互斥锁，再走统一 shutdown 避免与自身争锁。
+                *guard = None;
+                drop(guard);
+                if needs_shutdown {
+                    self.shutdown().await;
+                }
+                Err(ProviderError::Process(msg))
             }
         }
     }
@@ -297,18 +357,28 @@ impl NdjsonChannel {
         String::from_utf8_lossy(&guard).trim().to_string()
     }
 
-    /// 先强杀整棵子进程组（打破可能阻塞在满管道上的 send），再清理 writer，彻底消除与 send 的循环死锁。
+    /// 幂等关闭连接：先广播停止信号打断阻塞的读写任务，再回收子进程与写端。
     pub(crate) async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let child = self.child.lock().await.take();
-        if let Some(mut child) = child {
-            mesh_execution::terminate(&mut child).await;
+        let _ = self.shutdown_tx.send(true);
+        {
+            let mut guard = self.child.lock().await;
+            if let Some(mut child) = guard.take() {
+                mesh_execution::terminate(&mut child).await;
+            }
         }
         if let Ok(mut guard) = tokio::time::timeout(WRITER_CLOSE_TIMEOUT, self.writer.lock()).await
         {
             *guard = None;
         }
+        if let Ok(mut guard) = self.turn.try_lock() {
+            *guard = None;
+        }
     }
+}
+
+async fn wait_closed(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&closed| closed).await;
 }
 
 enum LineRead {
@@ -356,10 +426,19 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
     }
 }
 
-async fn collect_stderr<R: AsyncRead + Unpin>(mut reader: R, target: Arc<Mutex<Vec<u8>>>) {
+async fn collect_stderr<R: AsyncRead + Unpin>(
+    mut reader: R,
+    target: Arc<Mutex<Vec<u8>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let mut chunk = [0u8; 1024];
     loop {
-        match reader.read(&mut chunk).await {
+        let read = tokio::select! {
+            biased;
+            _ = wait_closed(&mut shutdown_rx) => break,
+            res = reader.read(&mut chunk) => res,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(read) => {
                 let mut guard = target.lock().await;
@@ -374,55 +453,5 @@ async fn collect_stderr<R: AsyncRead + Unpin>(mut reader: R, target: Arc<Mutex<V
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    use super::*;
-
-    #[test]
-    fn tool_samples_bound_bursts_and_total_per_turn() {
-        let mut samples = ToolSamples::default();
-        let start = Instant::now();
-        assert!(samples.take(start));
-        assert!(!samples.take(start + Duration::from_secs(2)));
-        for tick in 1..ToolSamples::LIMIT {
-            assert!(samples.take(start + Duration::from_secs(5 * u64::from(tick))));
-        }
-        assert!(!samples.take(start + Duration::from_secs(3600)));
-    }
-
-    #[tokio::test]
-    async fn roundtrips_ndjson_and_ignores_non_json_lines() {
-        let (client_io, server_io) = tokio::io::duplex(4096);
-        let (client_r, client_w) = tokio::io::split(client_io);
-        let (server_r, mut server_w) = tokio::io::split(server_io);
-
-        let (channel, mut rx) = NdjsonChannel::from_streams(client_w, client_r);
-        channel
-            .send(&json!({"hello": "world"}))
-            .await
-            .expect("send should succeed");
-
-        let mut server_lines = BufReader::new(server_r).lines();
-        let line = server_lines
-            .next_line()
-            .await
-            .expect("read line")
-            .expect("some line");
-        assert_eq!(
-            serde_json::from_str::<Value>(&line).expect("valid json"),
-            json!({"hello": "world"})
-        );
-
-        server_w
-            .write_all(b"plain noise\n{\"ok\":true}\n")
-            .await
-            .expect("write back");
-        server_w.flush().await.expect("flush");
-        assert_eq!(rx.recv().await, Some(json!({"ok": true})));
-
-        channel.shutdown().await;
-        assert!(channel.is_closed());
-    }
-}
+#[path = "ndjson_tests.rs"]
+mod tests;
