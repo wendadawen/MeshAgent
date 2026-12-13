@@ -17,7 +17,7 @@ export function toneOf(session: Session, unread: boolean): DotTone {
     case "waiting_approval":
       return "waiting";
     case "error":
-      return "error";
+      return unread && !session.archived ? "error" : "idle";
     default:
       if (unread && !session.archived) return "unread";
       return "idle";

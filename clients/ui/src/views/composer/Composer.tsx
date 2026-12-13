@@ -11,7 +11,7 @@ import {
 } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
-import { isComposing } from "../../components/keys";
+import { isComposing, isPostCompositionEnter } from "../../components/keys";
 import { cancelQueued, interrupt, send, sendQueuedNow, setPermission } from "../../state/actions";
 import {
   capabilities,
@@ -37,8 +37,16 @@ import { Attachments, QueueBar, readImage, resolveImageMime } from "./ComposerPa
 import { type AgentSelection, ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
 
-const MAX_IMAGES = 6;
+const MAX_IMAGES = 20;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+
+function imageByteSize(img: ImageAttachment): number {
+  const len = img.data_base64.length;
+  if (len === 0) return 0;
+  const pad = img.data_base64.endsWith("==") ? 2 : img.data_base64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - pad);
+}
 
 type FirstMessage = {
   choice: AgentSelection & { id: string; permission: PermissionMode };
@@ -49,7 +57,9 @@ type FirstMessage = {
 };
 
 export function Composer(
-  props: { session: Session; start?: never } | { start: FirstMessage; session?: never },
+  props:
+    | { session: Session; start?: never; onSent?: () => void }
+    | { start: FirstMessage; session?: never; onSent?: () => void },
 ) {
   const session = props.session ?? props.start.choice;
   const sid = session.id;
@@ -70,12 +80,24 @@ export function Composer(
   const [modelOpen, setModelOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  const lastSubmittedDraftRef = useRef<Draft | null>(null);
   const composingRef = useRef(false);
+  const composingEnterAtRef = useRef<number | null>(null);
+  const postCompEndAtRef = useRef<number | null>(null);
+  const postCompRafRef = useRef<number | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const modelRef = useRef<HTMLDivElement>(null);
   const closeModel = useCallback(() => setModelOpen(false), []);
   useDismiss(modelRef, modelOpen, closeModel);
+
+  const clearPostCompGuard = useCallback(() => {
+    postCompEndAtRef.current = null;
+    if (postCompRafRef.current !== null) {
+      window.cancelAnimationFrame(postCompRafRef.current);
+      postCompRafRef.current = null;
+    }
+  }, []);
 
   const busy = isBusy(props.session);
   const nativeSteer = useMesh(
@@ -98,7 +120,11 @@ export function Composer(
   useEffect(() => {
     setModelOpen(false);
     composingRef.current = false;
-  }, [sid]);
+    composingEnterAtRef.current = null;
+    lastSubmittedDraftRef.current = null;
+    clearPostCompGuard();
+    return clearPostCompGuard;
+  }, [sid, clearPostCompGuard]);
 
   useEffect(() => {
     if (!composerInsert || composerInsert.sessionId !== sid) return;
@@ -124,23 +150,48 @@ export function Composer(
     const liveInput = current.text.trim().length > 0 || current.images.length > 0;
     const canSubmit =
       !archived && connected && ready && liveInput && (imagesOk || current.images.length === 0);
-    if (!canSubmit || sendingRef.current) return;
-    sendingRef.current = true;
-    setSending(true);
-    try {
-      if (props.start) {
+    if (!canSubmit) return;
+    if (props.start) {
+      if (sendingRef.current) return;
+      sendingRef.current = true;
+      setSending(true);
+      try {
         await props.start.onSend(current);
-        return;
+      } finally {
+        sendingRef.current = false;
+        setSending(false);
       }
-      await send(sid, current.text, current.images, inline, current);
+      return;
+    }
+    // 仅拦同条草稿的重复连击；乐观清空后立即释放输入提交，允许连续输入下一句。
+    if (lastSubmittedDraftRef.current === current) return;
+    lastSubmittedDraftRef.current = current;
+    const pending = send(sid, current.text, current.images, inline, current);
+    props.onSent?.();
+    try {
+      await pending;
     } finally {
-      sendingRef.current = false;
-      setSending(false);
+      if (lastSubmittedDraftRef.current === current) lastSubmittedDraftRef.current = null;
     }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.defaultPrevented || composingRef.current || isComposing(e)) return;
+    if (e.defaultPrevented) return;
+    if (isComposing(e)) {
+      clearPostCompGuard();
+      if (e.key === "Enter") composingEnterAtRef.current = e.timeStamp;
+      return;
+    }
+    const postCompAt = postCompEndAtRef.current;
+    clearPostCompGuard();
+    if (isPostCompositionEnter(e, postCompAt)) return;
+    // macOS WKWebView 取消中文组词时可能漏发 compositionend，收到非组词键事件立即自愈。
+    if (composingRef.current) {
+      composingRef.current = false;
+      if (e.currentTarget.value !== draftOf(sid).text) {
+        update({ text: e.currentTarget.value });
+      }
+    }
     if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
     const wantsSend =
@@ -161,7 +212,7 @@ export function Composer(
     );
     const hasUnsupported = resolved.some((x) => x.info.kind === "unsupported");
     if (hasUnsupported) {
-      toast("暂不支持该图片格式（如 HEIC），请转换为 PNG/JPG/WebP/GIF", "alert");
+      toast("暂不支持该图片格式，仅支持 PNG/JPG/WebP/GIF", "alert");
     }
     if (supported.length === 0) return;
     if (!imagesOk) {
@@ -173,18 +224,49 @@ export function Composer(
       toast("单张图片不能超过 10 MB", "alert");
     }
     if (valid.length === 0) return;
-    const currentCount = draftOf(sid).images.length;
-    if (currentCount + valid.length > MAX_IMAGES) toast("一次最多 6 张图片", "alert");
-    const read = await Promise.all(
-      valid
-        .slice(0, Math.max(0, MAX_IMAGES - currentCount))
-        .map(({ file: f, info }) => readImage(f, info.mime)),
-    );
+    const existingImages = draftOf(sid).images;
+    const currentCount = existingImages.length;
+    if (currentCount + valid.length > MAX_IMAGES) {
+      toast(`一次最多 ${MAX_IMAGES} 张图片`, "alert");
+    }
+    const withinCount = valid.slice(0, Math.max(0, MAX_IMAGES - currentCount));
+    let usedBytes = existingImages.reduce((sum, img) => sum + imageByteSize(img), 0);
+    const accepted: typeof withinCount = [];
+    let totalExceeded = false;
+    for (const item of withinCount) {
+      if (usedBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
+        totalExceeded = true;
+        continue;
+      }
+      usedBytes += item.file.size;
+      accepted.push(item);
+    }
+    if (totalExceeded) {
+      toast("图片总大小不能超过 20 MB", "alert");
+    }
+    if (accepted.length === 0) return;
+    const read = await Promise.all(accepted.map(({ file: f, info }) => readImage(f, info.mime)));
     const added = read.filter((x): x is ImageAttachment => x !== null);
     if (added.length === 0 || !isHubEpoch(epoch) || useMesh.getState().hubId !== originHubId)
       return;
     const latest = draftOf(sid);
-    setDraft(sid, { ...latest, images: [...latest.images, ...added].slice(0, MAX_IMAGES) });
+    let latestBytes = latest.images.reduce((sum, img) => sum + imageByteSize(img), 0);
+    const merged = [...latest.images];
+    let latestOverflow = false;
+    for (const img of added) {
+      if (merged.length >= MAX_IMAGES) break;
+      const size = imageByteSize(img);
+      if (latestBytes + size > MAX_TOTAL_IMAGE_BYTES) {
+        latestOverflow = true;
+        continue;
+      }
+      latestBytes += size;
+      merged.push(img);
+    }
+    if (latestOverflow && !totalExceeded) {
+      toast("图片总大小不能超过 20 MB", "alert");
+    }
+    setDraft(sid, { ...latest, images: merged });
   };
 
   const onPaste = (e: ClipboardEvent) => {
@@ -259,16 +341,28 @@ export function Composer(
             enterKeyHint={hasKeyboard && sendKey === "enter" ? "send" : "enter"}
             value={draft.text}
             placeholder={
-              archived
-                ? "已归档会话（取消归档后可继续对话）"
-                : `发消息给 ${VENDOR_NAME[session.provider]}`
+              archived ? "已归档，恢复后可继续" : `发消息给 ${VENDOR_NAME[session.provider]}`
             }
             onChange={(e) => update({ text: e.target.value })}
             onCompositionStart={() => {
               composingRef.current = true;
+              composingEnterAtRef.current = null;
+              clearPostCompGuard();
             }}
             onCompositionEnd={(e) => {
               composingRef.current = false;
+              const enterAt = composingEnterAtRef.current;
+              composingEnterAtRef.current = null;
+              const enterHandledBeforeEnd =
+                enterAt !== null && e.timeStamp - enterAt >= 0 && e.timeStamp - enterAt <= 80;
+              if (!enterHandledBeforeEnd) {
+                clearPostCompGuard();
+                postCompEndAtRef.current = e.timeStamp;
+                postCompRafRef.current = window.requestAnimationFrame(() => {
+                  postCompEndAtRef.current = null;
+                  postCompRafRef.current = null;
+                });
+              }
               if (e.currentTarget.value !== draftOf(sid).text) {
                 update({ text: e.currentTarget.value });
               }

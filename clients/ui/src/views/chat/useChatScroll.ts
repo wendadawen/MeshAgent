@@ -10,7 +10,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type { NotifyKind } from "../../bridge/interface";
 
 const NEAR_BOTTOM = 90;
-const BOTTOM_EPSILON = 2;
+const BOTTOM_EPSILON = 20;
 const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
 const SHOW_JUMP = 400;
 const TOP_LOAD_THRESHOLD = 180;
@@ -100,6 +100,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   const lastClientH = useRef(0);
   const lastScrollH = useRef(0);
   const lastScrollTop = useRef(0);
+  const followRaf = useRef<number | null>(null);
   const suppressTopLoad = useRef(false);
   const pendingAnchor = useRef<PrependAnchor | null>(null);
   const prevFirstSeq = useRef<number | null>(firstSeq);
@@ -114,6 +115,7 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
   const pinBottom = (box: HTMLDivElement) => {
     jumping.current = false;
     box.scrollTop = Math.max(0, box.scrollHeight - box.clientHeight);
+    lastClientH.current = box.clientHeight;
     lastScrollTop.current = box.scrollTop;
     lastScrollH.current = box.scrollHeight;
   };
@@ -272,8 +274,8 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [firstSeq, topLoad?.hasMore, topLoad?.loadingMore, topLoad?.onLoadEarlier]);
 
-  // 仅当尾部事件序号真正增长且用户不在底部时，才提示「新消息」；清屏复位时收起胶囊。
-  useEffect(() => {
+  // 尾部事件增长时：仍在底部则立刻同步贴底跟随，在上方浏览历史则仅点亮「新消息」胶囊绝不拉回；清屏复位时收起胶囊。
+  useLayoutEffect(() => {
     const prev = prevLastSeq.current;
     prevLastSeq.current = lastSeq;
     if (lastSeq === 0) {
@@ -285,10 +287,17 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
       setFresh(false);
       return;
     }
-    if (prev > 0 && lastSeq > prev && !stick.current) {
-      setAway(true);
-      setFresh(true);
+    if (prev <= 0 || lastSeq <= prev) return;
+    if (stick.current) {
+      const el = scroll.current;
+      if (el && opened.current) {
+        if (touching.current) touchDeferredPin.current = true;
+        else pinBottom(el);
+      }
+      return;
     }
+    setAway(true);
+    setFresh(true);
   }, [lastSeq]);
 
   useEffect(() => {
@@ -390,6 +399,10 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
       el?.removeEventListener("scrollend", onScrollEnd);
       onContent?.disconnect();
       onViewport?.disconnect();
+      if (followRaf.current !== null) {
+        window.cancelAnimationFrame(followRaf.current);
+        followRaf.current = null;
+      }
     };
   }, []);
 
@@ -397,17 +410,29 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     const el = scroll.current;
     if (!el) return;
     const prevTop = lastScrollTop.current;
-    if (el.clientHeight !== lastClientH.current) {
-      const prevClientH = lastClientH.current;
+    const prevClientH = lastClientH.current;
+    const prevScrollH = lastScrollH.current;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (el.clientHeight !== prevClientH) {
       lastClientH.current = el.clientHeight;
-      // 仅在纯视口缩放（如软键盘弹出、调整窗口）且未向上滚动时保持贴底，不吞掉用户的向上滑动。
-      if (prevClientH > 0 && stick.current && !touching.current && el.scrollTop >= prevTop) {
+      const clampedByResize =
+        el.clientHeight > prevClientH &&
+        (dist <= BOTTOM_EPSILON ||
+          (prevScrollH > 0 &&
+            el.scrollTop >= Math.max(0, prevScrollH - el.clientHeight) - BOTTOM_EPSILON));
+      // 纯视口缩放（软键盘收放、发消息清空输入栏/图片托盘导致容器增高或调窗）且仍贴底时保持吸底，不吞掉用户主动上滑。
+      if (
+        prevClientH > 0 &&
+        stick.current &&
+        !touching.current &&
+        (el.scrollTop >= prevTop || clampedByResize)
+      ) {
         pinBottom(el);
         return;
       }
     }
     lastScrollTop.current = el.scrollTop;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    lastScrollH.current = el.scrollHeight;
     const movingUp = el.scrollTop < prevTop;
     if (jumping.current) {
       if (dist < NEAR_BOTTOM) {
@@ -453,6 +478,18 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     }
   };
 
+  const followIfSticky = useCallback(() => {
+    const el = scroll.current;
+    if (!el || !stick.current) return;
+    if (!touching.current) pinBottom(el);
+    if (followRaf.current !== null) window.cancelAnimationFrame(followRaf.current);
+    followRaf.current = window.requestAnimationFrame(() => {
+      followRaf.current = null;
+      const box = scroll.current;
+      if (box && stick.current && !touching.current) pinBottom(box);
+    });
+  }, []);
+
   const unstick = useCallback(() => {
     jumping.current = false;
     stick.current = false;
@@ -476,5 +513,5 @@ export function useChatScroll(firstSeq: number | null, lastSeq: number, topLoad?
     }
   };
 
-  return { scroll, flow, dock, away, fresh, onScroll, jump, unstick };
+  return { scroll, flow, dock, away, fresh, onScroll, jump, unstick, followIfSticky };
 }

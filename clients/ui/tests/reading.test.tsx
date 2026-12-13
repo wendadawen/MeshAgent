@@ -428,3 +428,77 @@ it("窄屏非对话页、自动滚动与系统修饰键不代人已读；当前�
   fireEvent.keyDown(box, { key: "PageUp" });
   expect(readCalls()).toEqual([[{ type: "mark_session_read", session_id: "s1" }]]);
 });
+
+it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上翻看历史时发消息与流式绝不拉回", () => {
+  FakeResizeObserver.instances = [];
+  vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+  const baseEvents: MeshEvent[] = [
+    { type: "user_message", text: "第一问", images: [] },
+    { type: "turn_started", turn_id: "t1", kind: "chat" },
+    { type: "text_delta", text: "第一答" },
+  ];
+  const makeTl = (extra: MeshEvent[] = []) => ({
+    ...foldEvents(
+      [...baseEvents, ...extra].map((event, i) => ({
+        event,
+        seq: i + 1,
+        session_id: session.id,
+        ts: 2000 + i,
+      })),
+    ),
+    loaded: true,
+  });
+  act(() => useMesh.setState({ timelines: { s1: makeTl() } }));
+  const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+  const box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
+  if (!box) throw new Error("缺少滚动区域");
+  const metrics = { scrollHeight: 1500, clientHeight: 420 };
+  setMetrics(box, metrics);
+  act(() => FakeResizeObserver.flush());
+  expect(box.scrollTop).toBe(1080);
+
+  // 贴底发送消息：清空较高输入栏/图片托盘使容器增高，浏览器钳制 scrollTop 向下回退（含 3px 缩放误差），仍保持吸底。
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "贴底追问" } });
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
+  metrics.clientHeight = 540;
+  box.scrollTop = 957;
+  fireEvent.scroll(box);
+  expect(box.scrollTop).toBe(960);
+
+  // 随后用户消息与流式输出到来，视图自动紧跟底部。
+  metrics.scrollHeight = 1680;
+  act(() =>
+    useMesh.setState({
+      timelines: {
+        s1: makeTl([
+          { type: "user_message", text: "贴底追问", images: [] },
+          { type: "text_delta", text: "流式回复中" },
+        ]),
+      },
+    }),
+  );
+  expect(box.scrollTop).toBe(1140);
+
+  // 上翻查看历史后，再次发消息与收到流式输出绝不把视角拉回底部。
+  box.scrollTop = 260;
+  fireEvent.scroll(box);
+  fireEvent.change(input, { target: { value: "看历史时追问" } });
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
+  metrics.scrollHeight = 1860;
+  act(() =>
+    useMesh.setState({
+      timelines: {
+        s1: makeTl([
+          { type: "user_message", text: "贴底追问", images: [] },
+          { type: "text_delta", text: "流式回复中" },
+          { type: "user_message", text: "看历史时追问", images: [] },
+          { type: "text_delta", text: "新的流式回复" },
+        ]),
+      },
+    }),
+  );
+  act(() => FakeResizeObserver.flush());
+  expect(box.scrollTop).toBe(260);
+  expect(screen.getByRole("button", { name: "查看新消息" })).toBeTruthy();
+});

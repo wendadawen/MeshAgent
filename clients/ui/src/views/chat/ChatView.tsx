@@ -56,11 +56,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
           </div>
         ) : null}
         <div className={styles.welcome}>
-          <p>
-            {props.narrow
-              ? "返回列表选择会话，或新建一个会话开始"
-              : "选择左侧的会话，或新建一个会话开始"}
-          </p>
+          <p>选择或新建会话</p>
           <Button variant="primary" onClick={() => openNewChat()}>
             <Icon name="compose" size={15} />
             新建会话
@@ -215,10 +211,8 @@ function ChatScroll(props: {
   const onLoadEarlier = useCallback(() => {
     void loadEarlier(props.session.id);
   }, [props.session.id]);
-  const { scroll, flow, dock, away, fresh, onScroll, jump, unstick } = useChatScroll(
-    firstSeq,
-    lastChatSeq,
-    {
+  const { scroll, flow, dock, away, fresh, onScroll, jump, unstick, followIfSticky } =
+    useChatScroll(firstSeq, lastChatSeq, {
       loaded,
       hasMore,
       loadingMore,
@@ -226,8 +220,7 @@ function ChatScroll(props: {
       onLoadEarlier,
       notificationTarget,
       onNotificationTargetApplied: consumeNotificationTarget,
-    },
-  );
+    });
 
   useEffect(() => {
     if (!props.activeMatchKey || !flow.current) return;
@@ -272,7 +265,7 @@ function ChatScroll(props: {
                 {fresh ? "新消息" : null}
               </button>
             ) : null}
-            <Composer session={props.session} />
+            <Composer session={props.session} onSent={followIfSticky} />
           </div>
         </div>
       </div>

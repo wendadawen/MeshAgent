@@ -37,7 +37,9 @@ function mergeDrafts(first: Draft, second: Draft | undefined, maxImages?: number
   const text =
     hasDraft(second) && first.text.trim() && second.text.trim()
       ? `${first.text}\n${second.text}`
-      : first.text || second?.text || "";
+      : first.text.trim()
+        ? first.text
+        : second?.text || first.text || "";
   return { text, images: maxImages ? images.slice(0, maxImages) : images };
 }
 
@@ -193,7 +195,7 @@ function patchTargetHub(
   return { hubDrafts: setHubCache(s.hubDrafts, targetHubId, { drafts: res.drafts, newChat }) };
 }
 
-/** 发送成功后仅按不可变草稿快照引用清理一次，重输同文案或跨主机同名会话绝不误清。 */
+/** 乐观发送前按不可变草稿快照引用精确清空一次，重输同文案或跨主机同名会话绝不误清。 */
 export function clearSentDraft(
   s: DraftSlice,
   targetHubId: string | null,
@@ -233,7 +235,7 @@ export function commitCreatedNewChatDraft(
   });
 }
 
-/** 将首发失败或排队撤回的内容前置还原到归属 Hub 的目标会话；已移除的 Hub 不再复活。 */
+/** 将发送失败或排队撤回的内容前置还原到归属 Hub 的目标会话；已移除的 Hub 不再复活。 */
 export function prependHubDraft(
   s: DraftSlice,
   targetHubId: string | null,

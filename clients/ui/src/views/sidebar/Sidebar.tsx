@@ -69,7 +69,7 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
           disabled={!online}
           onClick={() => openNewChat()}
         >
-          <Icon name="compose" size={15} />
+          <Icon name="compose" size={14} />
           新建会话
         </button>
         <label className={styles.search}>
@@ -147,9 +147,9 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
             title={
               canManageHost
                 ? aliveCount > 0
-                  ? `${aliveCount} 个后台进程常驻中，点击查看管理`
-                  : "当前没有常驻后台进程，点击管理"
-                : `${aliveCount} 个后台进程常驻中`
+                  ? `${aliveCount} 个后台进程，点击管理`
+                  : "管理后台进程"
+                : `${aliveCount} 个后台进程`
             }
             onClick={() => {
               if (canManageHost) openSettings("host");

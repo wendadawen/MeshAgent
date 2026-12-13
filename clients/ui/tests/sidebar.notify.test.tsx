@@ -14,6 +14,7 @@ import type { QueuedMessage, Session } from "../src/state/types";
 import { TopBar } from "../src/views/chat/TopBar";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { SessionList } from "../src/views/sidebar/SessionList";
+import { toneOf } from "../src/views/sidebar/SessionRow";
 
 function makeSession(overrides: Partial<Session> & { id: string; title: string }): Session {
   return {
@@ -119,6 +120,25 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     const { getByTitle } = render(<SessionList query="" narrow={false} />);
     expect(getByTitle("运行中任务").contains(getByTitle("执行中"))).toBe(true);
     expect(getByTitle("已完成未读").contains(getByTitle("已完成（未读）"))).toBe(true);
+  });
+
+  it("出错会话侧栏红点仅在未读且未归档时亮起，已读后恢复空闲点", () => {
+    const errUnread = makeSession({ id: "e1", title: "出错未读", status: "error", unread: true });
+    const errRead = makeSession({ id: "e2", title: "出错已读", status: "error", unread: false });
+    const errArch = makeSession({
+      id: "e3",
+      title: "出错归档",
+      status: "error",
+      unread: true,
+      archived: true,
+    });
+    expect(toneOf(errUnread, true)).toBe("error");
+    expect(toneOf(errRead, false)).toBe("idle");
+    expect(toneOf(errArch, true)).toBe("idle");
+    useMesh.setState({ sessions: [errUnread, errRead] });
+    const { getByTitle } = render(<SessionList query="" narrow={false} />);
+    expect(getByTitle("出错未读").contains(getByTitle("执行失败"))).toBe(true);
+    expect(getByTitle("出错已读").querySelector('[title="执行失败"]')).toBeNull();
   });
 
   it("项目分组归档需二次确认，仅归档该分组内未置顶会话且不误伤置顶会话", async () => {

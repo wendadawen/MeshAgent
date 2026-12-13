@@ -263,6 +263,15 @@ export async function send(
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   const hubGen = currentHubGen(targetHubId);
+  let cleared = false;
+  if (draftSnapshot && isHubGen(targetHubId, hubGen)) {
+    // 发出前立即乐观清空本次发送的草稿，避免等待 RPC 期间新输入与旧文本粘连。
+    useMesh.setState((s) => {
+      const patch = clearSentDraft(s, targetHubId, sessionId, draftSnapshot);
+      if ("drafts" in patch || "hubDrafts" in patch) cleared = true;
+      return patch;
+    });
+  }
   try {
     await mutate({
       type: "send_message",
@@ -272,11 +281,12 @@ export async function send(
       steer,
       idempotency_key: makeIdempotencyKey(),
     });
-    if (draftSnapshot && isHubGen(targetHubId, hubGen)) {
-      useMesh.setState((s) => clearSentDraft(s, targetHubId, sessionId, draftSnapshot));
-    }
     return true;
   } catch (err) {
+    if (cleared && draftSnapshot && isHubGen(targetHubId, hubGen)) {
+      // 发送失败时无损回填到归属 Hub 同周期当前草稿前部，绝不覆盖用户新敲的文字。
+      useMesh.setState((s) => prependHubDraft(s, targetHubId, sessionId, draftSnapshot));
+    }
     if (isHubEpoch(epoch)) reportError(err);
     return false;
   }

@@ -104,7 +104,9 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  max-height: 156px;
   padding: 10px 12px 0;
+  overflow-y: auto;
 }
 
 .att {
@@ -314,9 +316,9 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  min-inline-size: var(--touch-target);
+  min-inline-size: 0;
   min-block-size: 32px;
-  padding-inline: var(--radius-md);
+  padding-inline: 10px;
   border-radius: var(--radius-lg);
   background: var(--color-surface-sub);
   font-size: var(--fs-sm);
@@ -469,18 +471,78 @@
   }
 
   .qchip {
-    min-height: var(--touch-target);
+    min-height: 36px;
+    padding: 0 4px 0 10px;
   }
 
-  .qchip button,
-  .tools > button,
-  .actions > button {
-    min-inline-size: var(--touch-target);
-    min-block-size: var(--touch-target);
+  .qchip button {
+    width: 32px;
+    height: 32px;
+  }
+
+  .ctl {
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 4px 8px 6px;
+  }
+
+  .tools {
+    flex: 1 1 0;
+    gap: 2px;
+  }
+
+  .tools > button {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-md);
   }
 
   .chip {
-    min-block-size: var(--touch-target);
+    height: 34px;
+    min-height: 34px;
+    gap: 4px;
+    padding: 0 6px;
+  }
+
+  .perm {
+    width: 32px;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .actions {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+
+  .actions > button {
+    height: 34px;
+    min-block-size: 34px;
+  }
+
+  .send {
+    min-inline-size: 34px;
+  }
+
+  .sendText {
+    min-inline-size: 0;
+    padding-inline: 10px;
+  }
+
+  .stop {
+    min-inline-size: 0;
+    gap: 4px;
+    padding-inline: 9px;
+  }
+
+  .queueSend {
+    min-inline-size: 0;
+    padding-inline: 8px;
+    font-size: var(--fs-xs);
+  }
+
+  .actionName {
+    font-size: var(--fs-xs);
   }
 
   .grip,
@@ -490,14 +552,15 @@
 
   .grow::after,
   .grow > textarea {
-    min-height: calc(var(--lh-input) + 17px);
-    max-height: min(calc(var(--lh-input) * 6 + 17px), 30dvh);
+    min-height: calc(var(--lh-input) + 14px);
+    max-height: min(calc(var(--lh-input) * 6 + 14px), 30dvh);
+    padding: 11px 14px 4px;
     font-size: var(--fs-lg);
   }
 
   .mrow,
   .mopt {
-    min-height: var(--touch-target);
+    min-height: 38px;
   }
 }
 
@@ -511,7 +574,7 @@
 
 .agents button {
   flex: none;
-  min-height: var(--touch-target);
+  min-height: 36px;
   font-weight: 500;
   padding-inline: var(--radius-sm);
   color: var(--color-text-2);

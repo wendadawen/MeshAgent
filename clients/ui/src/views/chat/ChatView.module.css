@@ -161,8 +161,8 @@
 
   .jump {
     justify-content: center;
-    min-width: var(--touch-target);
-    height: var(--touch-target);
+    min-width: 34px;
+    height: 34px;
     padding: 0 12px;
     border-radius: var(--radius-full);
   }

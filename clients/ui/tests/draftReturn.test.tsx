@@ -424,4 +424,54 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("created-a"));
     expect(draftOf("same-id")).toEqual({ text: "", images: [] });
   });
+
+  it("发消息瞬间乐观清空不粘连新输入；失败无损前置回填，已删主机失败不复活", async () => {
+    const s1 = testSession("s1", "主会话", BASE_TS + 1_000);
+    let sendD = deferred<Reply>();
+    boot([
+      {
+        entry: makeHub("hub-a", "Hub A"),
+        sessions: [s1],
+        onInvoke: (cmd) => (cmd.type === "send_message" ? sendD.promise : undefined),
+      },
+    ]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+
+    // 1. 发出瞬间立即清空，等待期间新打的字在成功回包后原样保留、不粘连旧文本。
+    setDraft("s1", { text: "第一句", images: [IMG_A] });
+    const snap1 = draftOf("s1");
+    const p1 = send("s1", snap1.text, snap1.images, false, snap1);
+    expect(draftOf("s1")).toEqual({ text: "", images: [] });
+    setDraft("s1", { text: "等待期间新输入", images: [IMG_B] });
+    sendD.resolve({ type: "ok" });
+    expect(await p1).toBe(true);
+    expect(draftOf("s1")).toEqual({ text: "等待期间新输入", images: [IMG_B] });
+
+    // 2. RPC 失败时无损前置还原文字和图片，绝不覆盖用户新敲内容。
+    sendD = deferred<Reply>();
+    setDraft("s1", { text: "发送失败文本", images: [IMG_A] });
+    const snap2 = draftOf("s1");
+    const p2 = send("s1", snap2.text, snap2.images, false, snap2);
+    expect(draftOf("s1")).toEqual({ text: "", images: [] });
+    setDraft("s1", { text: "后续新敲文字", images: [IMG_B] });
+    sendD.reject(new Error("网络超时"));
+    expect(await p2).toBe(false);
+    expect(draftOf("s1")).toEqual({
+      text: "发送失败文本\n后续新敲文字",
+      images: [IMG_A, IMG_B],
+    });
+
+    // 3. 在途发送期间移除并重配 Hub：旧周期发送失败绝不污染新周期草稿。
+    sendD = deferred<Reply>();
+    setDraft("s1", { text: "旧周期失败草稿", images: [IMG_A] });
+    const snap3 = draftOf("s1");
+    const p3 = send("s1", snap3.text, snap3.images, false, snap3);
+    await removeHub("hub-a");
+    await pairHub("hub-a");
+    await connectHub("hub-a");
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+    sendD.reject(new Error("旧周期断线"));
+    expect(await p3).toBe(false);
+    expect(draftOf("s1")).toEqual({ text: "", images: [] });
+  });
 });

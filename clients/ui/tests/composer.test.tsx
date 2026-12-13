@@ -157,7 +157,7 @@ it("Mac 中文输入法组词与上屏补发 keyCode 229 不误发，随后真�
 
   fireEvent.compositionStart(input);
   fireEvent.change(input, { target: { value: "nihao" } });
-  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
   expect(connection.invoke).not.toHaveBeenCalled();
 
   input.value = "你好";
@@ -318,4 +318,92 @@ it("在途发送期间重输相同文案不被旧回包误清；异步读图切 
   await Promise.resolve();
   await Promise.resolve();
   expect(useMesh.getState().drafts[session.id]).toBeUndefined();
+});
+
+it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与同帧伴随 Enter 不误发且在途可连发", async () => {
+  render(<Composer session={session} />);
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+
+  // 1. compositionstart 后未触发 compositionend，直接按普通 Enter（isComposing: false, keyCode: 13）必须发送。
+  fireEvent.compositionStart(input);
+  fireEvent.change(input, { target: { value: "漏发结束也能发" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  expect(useMesh.getState().drafts[session.id]?.text).toBe("");
+  expect(connection.invoke).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "send_message", text: "漏发结束也能发" }),
+  );
+
+  // 2. 组合态 Enter 不发送，紧接着下一次普通 Enter 立即发送。
+  vi.mocked(connection.invoke).mockClear();
+  fireEvent.change(input, { target: { value: "组合态测试" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(connection.invoke).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ type: "send_message", text: "组合态测试" }),
+  );
+
+  // 3. compositionend 同帧伴随 Enter 不误发，下一按普通 Enter 立即发送。
+  vi.mocked(connection.invoke).mockClear();
+  fireEvent.compositionStart(input);
+  input.value = "同帧上屏";
+  fireEvent.compositionEnd(input);
+  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  expect(connection.invoke).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ type: "send_message", text: "同帧上屏" }),
+  );
+
+  // 4. 上一条 send_message RPC 仍在途时，乐观清空后继续输入并按 Enter 立即发出第二条。
+  vi.mocked(connection.invoke).mockClear();
+  let finishFirst: (reply: Reply) => void = () => undefined;
+  vi.mocked(connection.invoke).mockImplementationOnce(
+    () =>
+      new Promise<Reply>((resolve) => {
+        finishFirst = resolve;
+      }),
+  );
+  fireEvent.change(input, { target: { value: "第一句在途" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  expect(useMesh.getState().drafts[session.id]?.text).toBe("");
+  fireEvent.change(input, { target: { value: "紧接第二句" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  expect(connection.invoke).toHaveBeenCalledTimes(2);
+  expect(connection.invoke).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({ type: "send_message", text: "紧接第二句" }),
+  );
+  finishFirst({ type: "ok" });
+});
+
+it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时弹出中文提示", async () => {
+  vi.spyOn(ComposerParts, "readImage").mockImplementation(async (f, mime) => ({
+    name: f.name,
+    mime_type: mime || "image/png",
+    data_base64: "QUFB",
+  }));
+  useMesh.setState({ toasts: [] });
+  render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+
+  const smallFiles = Array.from(
+    { length: 21 },
+    (_, i) => new File(["x"], `img-${i}.png`, { type: "image/png" }),
+  );
+  fireEvent.paste(input, { clipboardData: { files: smallFiles } });
+  await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(20));
+  expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 20 张图片"))).toBe(true);
+
+  act(() => useMesh.setState({ drafts: {}, toasts: [] }));
+  const largeFiles = [0, 1, 2].map((i) => {
+    const f = new File(["x"], `big-${i}.png`, { type: "image/png" });
+    Object.defineProperty(f, "size", { value: 8 * 1024 * 1024 });
+    return f;
+  });
+  fireEvent.paste(input, { clipboardData: { files: largeFiles } });
+  await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(2));
+  expect(useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB"))).toBe(
+    true,
+  );
 });
