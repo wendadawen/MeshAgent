@@ -148,6 +148,10 @@ impl TabOwnership {
         self.snapshot.managed
     }
 
+    pub(super) fn browser_endpoint(&self) -> Option<&str> {
+        self.snapshot.browser.as_deref()
+    }
+
     pub(super) fn managed_endpoint(&self) -> Option<&str> {
         self.snapshot
             .browser

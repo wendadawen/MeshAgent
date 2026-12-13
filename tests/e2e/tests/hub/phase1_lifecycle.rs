@@ -246,6 +246,17 @@ async fn verify_daily(
         },
     )
     .await?;
+    // 已归档页面的延迟刷新应在访问浏览器前结束，不能重开会话资源。
+    pairing::assert_remote_code(
+        pool,
+        hub_id,
+        Command::WebCdpTargets {
+            port: 0,
+            session_id: Some(session_id.into()),
+        },
+        ErrorCode::SessionArchived,
+    )
+    .await?;
     let active = expect_sessions(
         rpc(
             pool,

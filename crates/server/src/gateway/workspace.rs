@@ -20,22 +20,12 @@ fn fail(error: impl Into<ErrorPayload>) -> RpcResult {
 }
 
 /// 解析指定会话的工作区根目录（无项目会话与子会话共享对应主沙箱目录）。
-async fn session_root_dir(
-    state: &AppState,
-    session_id: &str,
-    require_active: bool,
-) -> Result<PathBuf, ErrorPayload> {
+async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf, ErrorPayload> {
     let session = state
         .sessions
         .get_session(session_id)
         .await
         .map_err(ErrorPayload::from)?;
-    if require_active && session.archived {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "已归档会话不支持启动浏览器实况",
-        ));
-    }
     if let Some(cwd) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
         return Ok(PathBuf::from(cwd));
     }
@@ -57,6 +47,7 @@ async fn session_root_dir(
 async fn session_owner_id(
     state: &AppState,
     session_id: Option<&str>,
+    require_active: bool,
 ) -> Result<Option<String>, ErrorPayload> {
     let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -66,14 +57,18 @@ async fn session_owner_id(
         .get_session(sid)
         .await
         .map_err(ErrorPayload::from)?;
+    if require_active && session.archived {
+        return Err(ErrorCode::SessionArchived.into());
+    }
     Ok(Some(session.parent_id.unwrap_or(session.id)))
 }
 
 /// 统一释放指定会话关联的CDP 投屏与托管后台任务资源；仅根会话归档时一并关闭共享浏览器标签页。
 pub(crate) async fn cleanup_session_resources(state: &AppState, session_id: &str, is_root: bool) {
-    state.web_preview.detach_for_session(session_id).await;
     if is_root {
         state.web_preview.close_tabs_for_owner(session_id).await;
+    } else {
+        state.web_preview.detach_for_session(session_id).await;
     }
     state.bg_tasks.stop_for_session(session_id).await;
 }
@@ -100,7 +95,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             })
         }
         Command::WorkspaceListFiles { session_id, path } => {
-            let root = match session_root_dir(state, &session_id, false).await {
+            let root = match session_root_dir(state, &session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -125,7 +120,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             query,
             search_content,
         } => {
-            let root = match session_root_dir(state, &session_id, false).await {
+            let root = match session_root_dir(state, &session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -140,7 +135,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             branch,
             search,
         } => {
-            let root = match session_root_dir(state, &session_id, false).await {
+            let root = match session_root_dir(state, &session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -169,7 +164,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             path,
             staged,
         } => {
-            let root = match session_root_dir(state, &session_id, false).await {
+            let root = match session_root_dir(state, &session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -179,7 +174,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WorkspaceGitCommit { session_id, sha } => {
-            let root = match session_root_dir(state, &session_id, false).await {
+            let root = match session_root_dir(state, &session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
@@ -242,7 +237,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WebBrowserEnsure { session_id } => {
-            let owner = match session_owner_id(state, session_id.as_deref()).await {
+            let owner = match session_owner_id(state, session_id.as_deref(), true).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
@@ -252,7 +247,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             }
         }
         Command::WebCdpTargets { port, session_id } => {
-            let owner = match session_owner_id(state, session_id.as_deref()).await {
+            let owner = match session_owner_id(state, session_id.as_deref(), true).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
@@ -266,7 +261,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             url,
             session_id,
         } => {
-            let owner = match session_owner_id(state, session_id.as_deref()).await {
+            let owner = match session_owner_id(state, session_id.as_deref(), true).await {
                 Ok(o) => o,
                 Err(err) => return fail(err),
             };
@@ -294,10 +289,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             device_scale_factor,
             mobile,
         } => {
-            if let Err(err) = session_root_dir(state, &session_id, true).await {
-                return fail(err);
-            }
-            let owner = match session_owner_id(state, Some(&session_id)).await {
+            let owner = match session_owner_id(state, Some(&session_id), true).await {
                 Ok(Some(o)) => o,
                 Ok(None) => session_id.clone(),
                 Err(err) => return fail(err),
@@ -363,7 +355,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             Err(err) => fail(err),
         },
         Command::WebDownloadList { session_id } => {
-            let owner = match session_owner_id(state, Some(&session_id)).await {
+            let owner = match session_owner_id(state, Some(&session_id), false).await {
                 Ok(Some(owner)) => owner,
                 Ok(None) => return fail(ErrorCode::InvalidInput),
                 Err(err) => return fail(err),
@@ -378,7 +370,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             offset,
             revision,
         } => {
-            let owner = match session_owner_id(state, Some(&session_id)).await {
+            let owner = match session_owner_id(state, Some(&session_id), false).await {
                 Ok(Some(owner)) => owner,
                 Ok(None) => return fail(ErrorCode::InvalidInput),
                 Err(err) => return fail(err),
@@ -396,7 +388,7 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             session_id,
             download_id,
         } => {
-            let owner = match session_owner_id(state, Some(&session_id)).await {
+            let owner = match session_owner_id(state, Some(&session_id), false).await {
                 Ok(Some(owner)) => owner,
                 Ok(None) => return fail(ErrorCode::InvalidInput),
                 Err(err) => return fail(err),

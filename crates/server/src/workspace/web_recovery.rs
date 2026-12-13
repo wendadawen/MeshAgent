@@ -77,25 +77,21 @@ impl WebPreviewManager {
         port: u16,
         failed_target: &str,
     ) {
-        if self.last_port.load(Ordering::Relaxed) != port {
-            return;
-        }
-        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let prev = self.last_recover_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) < RECOVER_COOLDOWN_MS
-            || self
-                .last_recover_ms
-                .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
-                .is_err()
-        {
-            return;
-        }
+        // 浏览器锁串行化恢复与归档。确认仍是同一实例、同一归属后才占用冷却窗口。
         let mut guard = self.browser.lock().await;
         if self.last_port.load(Ordering::Relaxed) != port
             || guard.as_ref().is_some_and(|browser| browser.port != port)
+            || (!failed_target.is_empty()
+                && self.tab_owners.lock().await.owner_of(failed_target) != Some(owner_id))
         {
             return;
         }
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        if now_ms.saturating_sub(self.last_recover_ms.load(Ordering::Relaxed)) < RECOVER_COOLDOWN_MS
+        {
+            return;
+        }
+        self.last_recover_ms.store(now_ms, Ordering::Relaxed);
 
         if let Ok(targets) = self.raw_cdp_targets(port).await {
             // 先保存已提交的地址。关闭整个实例时 Chrome 会逐个销毁 target。
@@ -112,7 +108,6 @@ impl WebPreviewManager {
                 && self.tab_owners.lock().await.owner_of(&target.id) == Some(owner_id)
                 && page_renders(&target.ws_url, true).await
             {
-                drop(guard);
                 self.notify_targets_changed(owner_id, Some(target.id.clone()));
                 return;
             }
@@ -362,12 +357,21 @@ mod tests {
                     _ = complete_rx => {}
                 }
             });
+            let dir = std::env::temp_dir().join(format!("mesh-recovery-{}", uuid::Uuid::new_v4()));
             let (tx, _) = broadcast::channel(8);
-            let manager = WebPreviewManager::new(std::env::temp_dir().join(format!("mesh-recovery-{}",uuid::Uuid::new_v4())),tx);
+            let manager = WebPreviewManager::new(dir.clone(), tx);
             manager.last_port.store(port, Ordering::Relaxed);
-            manager.recover_unhealthy_headless_browser("owner",port,"failed").await;
+            manager
+                .tab_owners
+                .lock()
+                .await
+                .register("failed", "owner", Some("https://example.test/failed"));
+            manager
+                .recover_unhealthy_headless_browser("owner", port, "failed")
+                .await;
             complete_tx.send(()).unwrap();
             server.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
         }).await.unwrap();
     }
 
@@ -399,5 +403,68 @@ mod tests {
             profile,
             9222
         ));
+    }
+
+    #[tokio::test]
+    async fn archived_owner_callback_does_not_probe_or_recover_browser() {
+        use tokio::net::TcpListener;
+        use tokio::sync::{broadcast, oneshot};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (complete_tx, complete_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                tokio::select! {
+                    result = listener.accept() => {
+                        panic!("已归档标签的迟到恢复回调不应再探测或重启浏览器: {result:?}")
+                    }
+                    _ = complete_rx => {}
+                }
+            });
+            let dir = std::env::temp_dir()
+                .join(format!("mesh-recovery-archived-{}", uuid::Uuid::new_v4()));
+            let (tx, mut rx) = broadcast::channel(8);
+            let manager = WebPreviewManager::new(dir.clone(), tx);
+            let browser_url = format!("ws://127.0.0.1:{port}/devtools/browser/shared");
+            manager.last_port.store(port, Ordering::Relaxed);
+            {
+                let mut owners = manager.tab_owners.lock().await;
+                owners.select_browser(&browser_url, true, &[]);
+                owners.register("t-a", "root-a", Some("https://a.test"));
+            }
+
+            // 场景 1：归档已移除归属，迟到恢复回调必须直接退出且不消耗冷却窗口。
+            manager.tab_owners.lock().await.take_owner_tabs("root-a");
+            manager
+                .recover_unhealthy_headless_browser("root-a", port, "t-a")
+                .await;
+            assert_eq!(manager.last_recover_ms.load(Ordering::SeqCst), 0);
+            assert!(rx.try_recv().is_err());
+
+            // 场景 2：恢复回调等待 browser 锁期间，归档移除归属；
+            // 拿锁后必须先核对归属再决定是否恢复，绝不探测/重启或重建已归档标签。
+            manager
+                .tab_owners
+                .lock()
+                .await
+                .register("t-a", "root-a", Some("https://a.test"));
+            let guard = manager.browser.lock().await;
+            let recover = manager.recover_unhealthy_headless_browser("root-a", port, "t-a");
+            tokio::pin!(recover);
+            assert!(futures_util::poll!(&mut recover).is_pending());
+            manager.tab_owners.lock().await.take_owner_tabs("root-a");
+            drop(guard);
+            recover.await;
+
+            assert_eq!(manager.last_recover_ms.load(Ordering::SeqCst), 0);
+            assert_eq!(manager.tab_owners.lock().await.owner_of("t-a"), None);
+            assert!(rx.try_recv().is_err());
+
+            complete_tx.send(()).unwrap();
+            server.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await
+        .unwrap();
     }
 }

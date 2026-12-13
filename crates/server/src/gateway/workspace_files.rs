@@ -37,7 +37,7 @@ async fn resolve_file(
     session_id: &str,
     path: &str,
 ) -> Result<ScopedFile, ErrorPayload> {
-    let root = session_root_dir(state, session_id, false).await?;
+    let root = session_root_dir(state, session_id).await?;
     let data_dir = Path::new(&state.meta.data_dir);
     let raw = path.trim();
     if raw.is_empty() {
