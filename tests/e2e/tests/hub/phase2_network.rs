@@ -1,12 +1,17 @@
-//! 第 2 阶段端到端测试：Noise XX 端到端加密、WSS 中继自动回退、公钥钉扎与 Link 权限升降级。
+//! 第 2 阶段端到端测试：Noise XX 端到端加密、WSS 中继自动回退、公钥钉扎、平等 Link、并发互撤与补齐保护。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::{Running, TempDir, connect, legacy_link, server_config, wait_connected};
-use mesh_connector::{ConnectionState, ConnectionVia, ConnectorError, HubConnector, HubPool};
-use mesh_protocol::{Command, ErrorCode, LinkLevel, PairingPayload, ProviderKind, Reply};
+use crate::common::{
+    EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, server_config, wait_connected,
+    wait_for_event,
+};
+use mesh_connector::{ConnectionState, ConnectionVia, HubConnector, HubPool};
+use mesh_protocol::{
+    Command, ErrorCode, Event, HubSettings, PairingPayload, ProviderKind, Reply, ServerFrame,
+};
 use mesh_server::gateway::auth::FIRST_PAIRING_FILE;
 use mesh_server::start_server;
 use mesh_transport::{MeshTransport, NoiseKeypair, Transport};
@@ -15,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 #[tokio::test]
-async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), String> {
+async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
     // 1. 启动带口令校验的本地 WSS 盲转中继
     let relay_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -34,78 +39,69 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
         .await;
     });
 
-    // 2. 启动真实 Hub 并用首次配对码配对首个管理级 Link
+    // 2. 启动真实 Hub 并用首次配对码配对首个 Link
     let dir = TempDir::create()?;
     let handle = start_server(server_config(dir.path()))
         .await
         .map_err(|e| format!("启动 Hub 失败: {e}"))?;
+    let hub_ws_url = handle.ws_url.clone();
     let hub_node_id = handle.info.node_id.clone();
     let hub_pub_key = handle.pub_key.clone();
     let first_code = std::fs::read_to_string(dir.path().join(FIRST_PAIRING_FILE))
         .map_err(|e| format!("读取首次配对码失败: {e}"))?;
 
     let transport: Arc<dyn Transport> = Arc::new(MeshTransport::client());
-    let admin_pool = HubPool::new(Arc::clone(&transport));
-    let admin_cfg = admin_pool
+    let desktop_pool = HubPool::new(Arc::clone(&transport));
+    let desktop_cfg = desktop_pool
         .pair(&first_code, "桌面端")
         .await
         .map_err(|e| format!("首次配对失败: {e}"))?;
-    assert_eq!(admin_cfg.hub_pub_key.as_deref(), Some(hub_pub_key.as_str()));
+    assert_eq!(
+        desktop_cfg.hub_pub_key.as_deref(),
+        Some(hub_pub_key.as_str())
+    );
+    let desktop_token = desktop_cfg.token.clone().ok_or("首次配对未返回凭证")?;
 
-    let mut admin_events = admin_pool.subscribe();
-    admin_pool
-        .connect(admin_cfg.clone())
+    let mut desktop_events = desktop_pool.subscribe();
+    desktop_pool
+        .connect(desktop_cfg.clone())
         .await
         .map_err(|e| format!("连接 Hub 失败: {e}"))?;
-    wait_connected(&admin_pool, &hub_node_id, &mut admin_events).await?;
+    wait_connected(&desktop_pool, &hub_node_id, &mut desktop_events).await?;
 
     // 3. 动态配置 WSS 中继地址（含注册口令）并生成新 Link 配对码
     let relay_with_token = format!("ws://{relay_addr}?token=relay-secret");
-    let reply = admin_pool
-        .send_command(
-            &hub_node_id,
-            Command::UpdateHubSettings {
-                name: None,
-                idle_minutes: None,
-                enabled_models: None,
-                delegated_models: None,
-                relay_url: Some(relay_with_token),
-                auto_compact: None,
-            },
-        )
-        .await
-        .map_err(|e| format!("设置中继地址失败: {e}"))?;
+    let reply = rpc(
+        &desktop_pool,
+        &hub_node_id,
+        Command::UpdateHubSettings {
+            name: None,
+            idle_minutes: None,
+            enabled_models: None,
+            delegated_models: None,
+            relay_url: Some(relay_with_token),
+            auto_compact: None,
+        },
+    )
+    .await?;
     assert!(matches!(
         reply,
         Reply::HubSettings(ref s)
             if s.relay_url.as_deref() == Some(format!("ws://{relay_addr}").as_str())
     ));
 
-    // 旧低权限配对码请求必须被 InvalidInput 拒绝，不得静默换出平等 Admin 配对码。
-    let write_code_err = admin_pool
-        .send_command(
-            &hub_node_id,
-            Command::CreatePairingCode {
-                level: LinkLevel::Write,
-            },
-        )
-        .await
-        .expect_err("请求旧版 Write 配对码必须被拒绝");
-    assert!(
-        matches!(write_code_err, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
-    );
+    // 已退役的带 level 配对与改级指令在线路上必须被拒绝。
+    pairing::assert_retired_role_commands_rejected(
+        &hub_ws_url,
+        &hub_pub_key,
+        &desktop_token,
+        "any",
+    )
+    .await?;
 
     let Reply::PairingCode {
         code: mobile_code, ..
-    } = admin_pool
-        .send_command(
-            &hub_node_id,
-            Command::CreatePairingCode {
-                level: LinkLevel::Admin,
-            },
-        )
-        .await
-        .map_err(|e| format!("生成配对码失败: {e}"))?
+    } = rpc(&desktop_pool, &hub_node_id, Command::CreatePairingCode).await?
     else {
         return Err("生成配对码返回类型不符".into());
     };
@@ -140,6 +136,7 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
     })
     .await
     .map_err(|_| "经 WSS 中继配对超时".to_string())?;
+    let mobile_token = mobile_cfg.token.clone().ok_or("中继配对未返回凭证")?;
 
     let mut mobile_events = mobile_pool.subscribe();
     mobile_pool
@@ -155,55 +152,55 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
         })
     ));
 
-    let Reply::Link(mobile_info) = mobile_pool
-        .send_command(&hub_node_id, Command::CurrentLink)
-        .await
-        .map_err(|e| format!("查询手机 Link 失败: {e}"))?
+    let Reply::Link(mobile_info) = rpc(&mobile_pool, &hub_node_id, Command::CurrentLink).await?
     else {
         return Err("CurrentLink 返回类型不符".into());
     };
-    assert_eq!(mobile_info.level, LinkLevel::Admin);
+    assert_eq!(mobile_info.name, "测试手机");
 
     // 4.5 验证经 WSS 中继双向传输 > 64 KiB 大帧（覆盖 /hub 显式 unlock 放行与 RFC 6455 64 KiB 分片重组）
     let work_dir = TempDir::create()?;
-    let Reply::Session(session) = mobile_pool
-        .send_command(
-            &hub_node_id,
-            Command::CreateSession {
-                provider: ProviderKind::Mock,
-                model: None,
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
-                cwd: Some(work_dir.path().display().to_string()),
-                title: Some("relay-large-frame".into()),
-                permission: None,
-                idempotency_key: None,
-            },
-        )
-        .await
-        .map_err(|e| format!("经中继创建会话失败: {e}"))?
+    let Reply::Session(session) = rpc(
+        &mobile_pool,
+        &hub_node_id,
+        Command::CreateSession {
+            provider: ProviderKind::Mock,
+            model: None,
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: Some(work_dir.path().display().to_string()),
+            title: Some("relay-large-frame".into()),
+            permission: None,
+            idempotency_key: None,
+        },
+    )
+    .await?
     else {
         return Err("经中继创建会话返回类型不符".into());
     };
     let large_text = "R".repeat(96 * 1024);
-    let large_reply = mobile_pool
-        .send_command(
-            &hub_node_id,
-            Command::SendMessage {
-                session_id: session.id.clone(),
-                text: large_text,
-                images: Vec::new(),
-                steer: false,
-                idempotency_key: None,
-            },
-        )
-        .await
-        .map_err(|e| format!("经中继发送 96 KiB 大帧失败: {e}"))?;
+    let large_reply = rpc(
+        &mobile_pool,
+        &hub_node_id,
+        Command::SendMessage {
+            session_id: session.id.clone(),
+            text: large_text,
+            images: Vec::new(),
+            steer: false,
+            idempotency_key: None,
+        },
+    )
+    .await?;
     assert!(matches!(large_reply, Reply::MessageAccepted { .. }));
+    wait_for_event(&mut desktop_events, EVENT_TIMEOUT, |env| {
+        env.session_id.as_deref() == Some(session.id.as_str())
+            && matches!(env.event, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
 
-    // 5. 公钥钉扎防中间人校验：伪造期望公钥时连接必须被拒绝
+    // 5. 公钥钉扎防中间人校验：伪造期望公钥时连接必须被 HubKeyMismatch 拒绝
     let fake_key = NoiseKeypair::generate()
         .map_err(|e| e.to_string())?
         .public_base64();
@@ -212,159 +209,215 @@ async fn relay_fallback_noise_pinning_and_link_permissions() -> Result<(), Strin
     let mut bad_cfg = mobile_cfg.clone();
     bad_cfg.hub_pub_key = Some(fake_key);
     bad_pool.connect(bad_cfg).await.map_err(|e| e.to_string())?;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(mesh_connector::HubEvent::StateChanged {
-                state: ConnectionState::Disconnected { reason: Some(_) },
-                ..
-            }) = bad_events.recv().await
-            {
-                return;
-            }
-        }
-    })
-    .await
-    .map_err(|_| "错误公钥未被拒绝".to_string())?;
+    pairing::wait_disconnected_code(
+        &bad_pool,
+        &hub_node_id,
+        &mut bad_events,
+        ErrorCode::HubKeyMismatch,
+        true,
+    )
+    .await?;
+    let _ = bad_pool.disconnect(&hub_node_id).await;
 
-    // 6. 新端平等、禁止降级、旧 Write 重启不静默提权、显式批准升级即时生效与自撤/最后管理端保护
-    let Reply::Link(admin_info) = admin_pool
-        .send_command(&hub_node_id, Command::CurrentLink)
-        .await
-        .map_err(|e| e.to_string())?
+    // 6. 两端平等、不能自撤、并发互撤至少保留一端、落后补齐拒绝被撤销端且重启后保持生效
+    let Reply::Link(desktop_info) = rpc(&desktop_pool, &hub_node_id, Command::CurrentLink).await?
     else {
-        return Err("查询管理员 Link 失败".into());
+        return Err("查询桌面端 Link 失败".into());
     };
-    for target_id in [&admin_info.id, &mobile_info.id] {
-        let demote_err = admin_pool
-            .send_command(
-                &hub_node_id,
-                Command::UpdateLinkLevel {
-                    link_id: target_id.clone(),
-                    level: LinkLevel::Write,
-                },
-            )
-            .await
-            .expect_err("平等设备一律禁止降级为 Write");
-        assert!(
-            matches!(demote_err, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
-        );
-    }
-    let self_revoke = admin_pool
-        .send_command(
+    for (pool, info) in [(&desktop_pool, &desktop_info), (&mobile_pool, &mobile_info)] {
+        let Reply::Links { links } = rpc(pool, &hub_node_id, Command::ListLinks).await? else {
+            return Err("ListLinks 返回类型不符".into());
+        };
+        assert_eq!(links.len(), 2);
+        assert!(matches!(
+            rpc(pool, &hub_node_id, Command::CreatePairingCode).await?,
+            Reply::PairingCode { .. }
+        ));
+        pairing::assert_remote_code(
+            pool,
             &hub_node_id,
             Command::RevokeLink {
-                link_id: admin_info.id.clone(),
+                link_id: info.id.clone(),
             },
+            ErrorCode::InvalidInput,
         )
-        .await
-        .expect_err("禁止撤销当前正在使用的 Link");
-    assert!(
-        matches!(self_revoke, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
+        .await?;
+    }
+
+    // 并发互撤：服务端在写锁内复核调用方，必然恰好一端成功、一端失败，至少保留一台有效设备。
+    let (desktop_res, mobile_res) = tokio::join!(
+        desktop_pool.send_command(
+            &hub_node_id,
+            Command::RevokeLink {
+                link_id: mobile_info.id.clone(),
+            },
+        ),
+        mobile_pool.send_command(
+            &hub_node_id,
+            Command::RevokeLink {
+                link_id: desktop_info.id.clone(),
+            },
+        ),
     );
-    // 撤销新配对端后只剩单个管理员，在线连接立刻失效。
-    assert_eq!(
-        admin_pool
-            .send_command(
-                &hub_node_id,
-                Command::RevokeLink {
-                    link_id: mobile_info.id.clone(),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?,
-        Reply::Ok
-    );
+    let (survivor_pool, survivor_id, survivor_token, revoked_pool, revoked_events, revoked_token) =
+        match (desktop_res, mobile_res) {
+            (Ok(Reply::Ok), Err(_)) => (
+                &desktop_pool,
+                &desktop_info.id,
+                &desktop_token,
+                &mobile_pool,
+                &mut mobile_events,
+                &mobile_token,
+            ),
+            (Err(_), Ok(Reply::Ok)) => (
+                &mobile_pool,
+                &mobile_info.id,
+                &mobile_token,
+                &desktop_pool,
+                &mut desktop_events,
+                &desktop_token,
+            ),
+            other => return Err(format!("并发互撤应恰好一方成功、一方失败，实际: {other:?}")),
+        };
+
+    pairing::wait_disconnected_code(
+        revoked_pool,
+        &hub_node_id,
+        revoked_events,
+        ErrorCode::Unauthorized,
+        false,
+    )
+    .await?;
     assert!(
-        mobile_pool
+        revoked_pool
             .send_command(&hub_node_id, Command::ListLinks)
             .await
             .is_err()
     );
-    let _ = admin_pool.disconnect(&hub_node_id).await;
+    let Reply::Links { links } = rpc(survivor_pool, &hub_node_id, Command::ListLinks).await? else {
+        return Err("并发互撤后 ListLinks 返回类型不符".into());
+    };
+    assert_eq!(links.len(), 1);
+    assert_eq!(&links[0].id, survivor_id);
+    pairing::assert_remote_code(
+        survivor_pool,
+        &hub_node_id,
+        Command::RevokeLink {
+            link_id: survivor_id.clone(),
+        },
+        ErrorCode::InvalidInput,
+    )
+    .await?;
+
+    // 被撤销凭证带 since_seq 重连补齐必须直接拒绝且不泄露 Welcome/历史事件；有效端补齐完整。
+    let rejected_frames =
+        pairing::raw_hello_since_seq(&hub_ws_url, &hub_pub_key, Some(revoked_token), 0).await?;
+    assert!(
+        rejected_frames.len() == 1
+            && matches!(
+                rejected_frames.first(),
+                Some(ServerFrame::Rejected { error }) if error.code == ErrorCode::Unauthorized
+            ),
+        "被撤销端重连补齐应立即被 Unauthorized 拒绝且无泄露: {rejected_frames:?}"
+    );
+    let unpaired_frames = pairing::raw_hello_since_seq(&hub_ws_url, &hub_pub_key, None, 0).await?;
+    assert!(matches!(
+        unpaired_frames.as_slice(),
+        [ServerFrame::Welcome {
+            latest_seq: 0,
+            link: None,
+            ..
+        }]
+    ));
+    let catchup_frames =
+        pairing::raw_hello_since_seq(&hub_ws_url, &hub_pub_key, Some(survivor_token), 0).await?;
+    let Some(ServerFrame::Welcome { latest_seq, .. }) = catchup_frames.first() else {
+        return Err(format!("有效端重连补齐缺少 Welcome: {catchup_frames:?}"));
+    };
+    assert!(*latest_seq > 0);
+    let caught_events: Vec<_> = catchup_frames
+        .iter()
+        .filter_map(|f| match f {
+            ServerFrame::Event { envelope } => Some(envelope.seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(caught_events.last().copied(), Some(*latest_seq));
+
+    let survivor_token = survivor_token.clone();
+    let revoked_token = revoked_token.clone();
+    let survivor_id = survivor_id.clone();
+    let _ = desktop_pool.disconnect(&hub_node_id).await;
     let _ = mobile_pool.disconnect(&hub_node_id).await;
     handle.shutdown_async().await;
     relay_task.abort();
 
-    // 注入历史遗留 Write 凭证后重启 Hub：升级不得静默提权，仅管理员明确批准可单向升级。
-    let (legacy_info, legacy_token) =
-        legacy_link::seed_legacy_write_link(dir.path(), "旧版手机").await?;
-    let admin_token = admin_cfg.token.ok_or("缺少管理员凭证")?;
-    let mut restarted = Running::restart(dir.path(), admin_token).await?;
-    let (admin2, _) = connect(
+    // 重启 Hub 后撤销保持持久化：旧凭证不可登录，留存端可重新配对新平等设备。
+    let mut restarted = Running::restart(dir.path(), survivor_token).await?;
+    pairing::assert_connect_rejected(
+        restarted.ws_url(),
+        restarted.pub_key(),
+        &revoked_token,
+        ErrorCode::Unauthorized,
+    )
+    .await?;
+    let (survivor2, _) = connect(
         restarted.ws_url(),
         restarted.pub_key(),
         Some(restarted.token()),
-        "hub-admin2",
+        "hub-survivor",
     )
     .await?;
-    let (legacy_pool, _) = connect(
+    let (repaired_info, _, repaired_pool, _) = pairing::pair_link(
+        &survivor2,
+        "hub-survivor",
         restarted.ws_url(),
         restarted.pub_key(),
-        Some(&legacy_token),
-        "hub-legacy",
+        "hub-repaired",
+        "重新配对手机",
     )
     .await?;
-    let Reply::Link(checked_legacy) = legacy_pool
-        .send_command("hub-legacy", Command::CurrentLink)
-        .await
-        .map_err(|e| e.to_string())?
+    let Reply::Links { links } = rpc(&repaired_pool, "hub-repaired", Command::ListLinks).await?
     else {
-        return Err("CurrentLink 返回类型不符".into());
+        return Err("重新配对后 ListLinks 失败".into());
     };
-    assert_eq!(checked_legacy.level, LinkLevel::Write);
-    for cmd in [
-        Command::ListLinks,
-        Command::StopHub,
-        Command::UpdateLinkLevel {
-            link_id: legacy_info.id.clone(),
-            level: LinkLevel::Admin,
-        },
-    ] {
-        let denied = legacy_pool
-            .send_command("hub-legacy", cmd)
-            .await
-            .expect_err("旧版 Write 仍应被拒绝管理指令");
-        assert!(matches!(denied, ConnectorError::Remote(ref e) if e.code == ErrorCode::Forbidden));
-    }
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().any(|l| l.id == survivor_id));
+    assert!(links.iter().any(|l| l.id == repaired_info.id));
 
-    let Reply::Link(promoted) = admin2
-        .send_command(
-            "hub-admin2",
-            Command::UpdateLinkLevel {
-                link_id: legacy_info.id.clone(),
-                level: LinkLevel::Admin,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("提权返回类型不符".into());
-    };
-    assert_eq!(promoted.level, LinkLevel::Admin);
-    assert!(matches!(
-        legacy_pool
-            .send_command("hub-legacy", Command::ListLinks)
-            .await
-            .map_err(|e| e.to_string())?,
-        Reply::Links { .. }
-    ));
-    let demote_after = legacy_pool
-        .send_command(
-            "hub-legacy",
-            Command::UpdateLinkLevel {
-                link_id: admin_info.id.clone(),
-                level: LinkLevel::Write,
-            },
-        )
-        .await
-        .expect_err("升级后同样禁止降级原管理员");
-    assert!(
-        matches!(demote_after, ConnectorError::Remote(ref e) if e.code == ErrorCode::InvalidInput)
-    );
-    let _ = admin2.disconnect("hub-admin2").await;
-    let _ = legacy_pool.disconnect("hub-legacy").await;
+    let _ = survivor2.disconnect("hub-survivor").await;
+    let _ = repaired_pool.disconnect("hub-repaired").await;
     restarted.shutdown();
     Ok(())
+}
+
+async fn get_settings(pool: &HubPool, hub_id: &str) -> Result<HubSettings, String> {
+    match rpc(pool, hub_id, Command::GetHubSettings).await? {
+        Reply::HubSettings(s) => Ok(s),
+        other => Err(format!("GetHubSettings 返回类型不符: {other:?}")),
+    }
+}
+
+async fn update_settings(
+    pool: &HubPool,
+    hub_id: &str,
+    name: Option<&str>,
+    idle_minutes: Option<u32>,
+    enabled_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+    delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+) -> Result<HubSettings, String> {
+    let cmd = Command::UpdateHubSettings {
+        name: name.map(str::to_owned),
+        idle_minutes,
+        enabled_models,
+        delegated_models,
+        relay_url: None,
+        auto_compact: None,
+    };
+    match rpc(pool, hub_id, cmd).await? {
+        Reply::HubSettings(s) => Ok(s),
+        other => Err(format!("UpdateHubSettings 返回类型不符: {other:?}")),
+    }
 }
 
 #[tokio::test]
@@ -372,7 +425,7 @@ async fn delegated_models_settings_isolation_permissions_and_persistence() -> Re
     let dir = TempDir::create()?;
     let mut running = Running::boot(dir.path()).await?;
     let admin_token = running.token().to_owned();
-    let (admin_pool, _admin_events) = connect(
+    let (admin_pool, _) = connect(
         running.ws_url(),
         running.pub_key(),
         Some(&admin_token),
@@ -380,37 +433,23 @@ async fn delegated_models_settings_isolation_permissions_and_persistence() -> Re
     )
     .await?;
 
-    // 1. 全新 Hub 默认空授权，不静默放行任何模型。
-    let Reply::HubSettings(initial) = admin_pool
-        .send_command("hub", Command::GetHubSettings)
-        .await
-        .map_err(|e| format!("读取初始设置失败: {e}"))?
-    else {
-        return Err("GetHubSettings 返回类型不符".into());
-    };
-    assert!(initial.delegated_models.is_empty());
-
-    // 2. 更新 enabled_models 与名称（省略 delegated_models）不得静默授权。
-    let Reply::HubSettings(after_enabled) = admin_pool
-        .send_command(
-            "hub",
-            Command::UpdateHubSettings {
-                name: Some("协作主机".into()),
-                idle_minutes: None,
-                enabled_models: Some(BTreeMap::from([(
-                    ProviderKind::Claude,
-                    vec!["sonnet".into()],
-                )])),
-                delegated_models: None,
-                relay_url: None,
-                auto_compact: None,
-            },
-        )
-        .await
-        .map_err(|e| format!("更新启用模型失败: {e}"))?
-    else {
-        return Err("UpdateHubSettings 返回类型不符".into());
-    };
+    // 1. 全新 Hub 默认空授权，更新 enabled_models（省略 delegated_models）不得静默授权。
+    assert!(
+        get_settings(&admin_pool, "hub")
+            .await?
+            .delegated_models
+            .is_empty()
+    );
+    let enabled = BTreeMap::from([(ProviderKind::Claude, vec!["sonnet".into()])]);
+    let after_enabled = update_settings(
+        &admin_pool,
+        "hub",
+        Some("协作主机"),
+        None,
+        Some(enabled),
+        None,
+    )
+    .await?;
     assert_eq!(after_enabled.name, "协作主机");
     assert_eq!(
         after_enabled.enabled_models.get(&ProviderKind::Claude),
@@ -418,20 +457,12 @@ async fn delegated_models_settings_isolation_permissions_and_persistence() -> Re
     );
     assert!(after_enabled.delegated_models.is_empty());
 
-    // 3. 历史读写级 Link：允许读设置，但修改 delegated_models 必须被 Forbidden 拒绝。
-    let write_hub_id = "legacy-write-hub".to_owned();
-    let (_, _, write_pool, _write_events) = legacy_link::connect_legacy_write_link(
-        dir.path(),
+    // 2. 未配对连接一律被 Unauthorized 拒绝；第二台真实配对端平等管理 delegated_models。
+    pairing::assert_unpaired_unauthorized(
         running.ws_url(),
         running.pub_key(),
-        &write_hub_id,
-        "旧版读写设备",
-    )
-    .await?;
-
-    let forbidden = write_pool
-        .send_command(
-            &write_hub_id,
+        [
+            Command::GetHubSettings,
             Command::UpdateHubSettings {
                 name: None,
                 idle_minutes: None,
@@ -443,111 +474,89 @@ async fn delegated_models_settings_isolation_permissions_and_persistence() -> Re
                 relay_url: None,
                 auto_compact: None,
             },
-        )
-        .await
-        .expect_err("读写 Link 不得修改 delegated_models");
-    assert!(matches!(forbidden, ConnectorError::Remote(ref e) if e.code == ErrorCode::Forbidden));
+        ],
+    )
+    .await?;
 
-    // 4. 管理员显式授权并清洗空白/重复/空厂商桶，且不影响 enabled_models。
-    let Reply::HubSettings(granted) = admin_pool
-        .send_command(
-            "hub",
-            Command::UpdateHubSettings {
-                name: None,
-                idle_minutes: None,
-                enabled_models: None,
-                delegated_models: Some(BTreeMap::from([
-                    (
-                        ProviderKind::Codex,
-                        vec![" gpt-5.4 ".into(), "gpt-5.4".into(), "".into()],
-                    ),
-                    (ProviderKind::Cursor, vec!["  ".into()]),
-                ])),
-                relay_url: None,
-                auto_compact: None,
-            },
-        )
-        .await
-        .map_err(|e| format!("更新派工授权失败: {e}"))?
-    else {
-        return Err("UpdateHubSettings 返回类型不符".into());
-    };
+    let peer_hub = "paired-peer-hub";
+    let (peer_info, peer_token, peer_pool, mut peer_events) = pairing::pair_link(
+        &admin_pool,
+        "hub",
+        running.ws_url(),
+        running.pub_key(),
+        peer_hub,
+        "第二端设备",
+    )
+    .await?;
+
+    // 3. 第二台已配对端显式授权并清洗空白/重复/空厂商桶，且不影响 enabled_models。
+    let granted = update_settings(
+        &peer_pool,
+        peer_hub,
+        None,
+        None,
+        None,
+        Some(BTreeMap::from([
+            (
+                ProviderKind::Codex,
+                vec![" gpt-5.4 ".into(), "gpt-5.4".into(), "".into()],
+            ),
+            (ProviderKind::Cursor, vec!["  ".into()]),
+        ])),
+    )
+    .await?;
     let expected_delegated = BTreeMap::from([(ProviderKind::Codex, vec!["gpt-5.4".to_string()])]);
     assert_eq!(granted.delegated_models, expected_delegated);
     assert_eq!(granted.enabled_models, after_enabled.enabled_models);
+    assert_eq!(
+        get_settings(&admin_pool, "hub").await?.delegated_models,
+        expected_delegated
+    );
 
-    let Reply::HubSettings(write_seen) = write_pool
-        .send_command(&write_hub_id, Command::GetHubSettings)
-        .await
-        .map_err(|e| format!("读写 Link 读取设置失败: {e}"))?
-    else {
-        return Err("GetHubSettings 返回类型不符".into());
-    };
-    assert_eq!(write_seen.delegated_models, expected_delegated);
-
-    // 5. 更新其它设置（省略 delegated_models）不得重置既有派工授权。
-    let Reply::HubSettings(after_idle) = admin_pool
-        .send_command(
-            "hub",
-            Command::UpdateHubSettings {
-                name: None,
-                idle_minutes: Some(45),
-                enabled_models: None,
-                delegated_models: None,
-                relay_url: None,
-                auto_compact: None,
-            },
-        )
-        .await
-        .map_err(|e| format!("更新空闲时长失败: {e}"))?
-    else {
-        return Err("UpdateHubSettings 返回类型不符".into());
-    };
+    // 4. 更新其它设置不得重置既有授权；第二端禁止自撤，被撤销后即刻退出且无法重连。
+    let after_idle = update_settings(&admin_pool, "hub", None, Some(45), None, None).await?;
     assert_eq!(after_idle.idle_minutes, 45);
     assert_eq!(after_idle.delegated_models, expected_delegated);
 
-    // 6. 重启 Hub 后 delegated_models 与 enabled_models 均独立持久化。
-    let _ = write_pool.disconnect(&write_hub_id).await;
+    pairing::revoke_and_verify_kicked(
+        &admin_pool,
+        "hub",
+        &peer_info.id,
+        &peer_token,
+        &peer_pool,
+        peer_hub,
+        &mut peer_events,
+        running.ws_url(),
+        running.pub_key(),
+    )
+    .await?;
+
+    // 5. 重启 Hub 后 delegated_models、enabled_models 与撤销状态持久化；显式空集合可清空授权。
     let _ = admin_pool.disconnect("hub").await;
     running.shutdown();
 
     let mut restarted = Running::restart(dir.path(), admin_token).await?;
-    let (admin_pool2, _events2) = connect(
+    pairing::assert_connect_rejected(
+        restarted.ws_url(),
+        restarted.pub_key(),
+        &peer_token,
+        ErrorCode::Unauthorized,
+    )
+    .await?;
+    let (admin_pool2, _) = connect(
         restarted.ws_url(),
         restarted.pub_key(),
         Some(restarted.token()),
         "hub",
     )
     .await?;
-    let Reply::HubSettings(reloaded) = admin_pool2
-        .send_command("hub", Command::GetHubSettings)
-        .await
-        .map_err(|e| format!("重启后读取设置失败: {e}"))?
-    else {
-        return Err("GetHubSettings 返回类型不符".into());
-    };
+    let reloaded = get_settings(&admin_pool2, "hub").await?;
     assert_eq!(reloaded.delegated_models, expected_delegated);
     assert_eq!(reloaded.enabled_models, after_enabled.enabled_models);
     assert_eq!(reloaded.idle_minutes, 45);
 
-    // 7. 显式传入空集合撤销全部授权，且不改变 enabled_models。
-    let Reply::HubSettings(revoked) = admin_pool2
-        .send_command(
-            "hub",
-            Command::UpdateHubSettings {
-                name: None,
-                idle_minutes: None,
-                enabled_models: None,
-                delegated_models: Some(BTreeMap::new()),
-                relay_url: None,
-                auto_compact: None,
-            },
-        )
-        .await
-        .map_err(|e| format!("撤销派工授权失败: {e}"))?
-    else {
-        return Err("UpdateHubSettings 返回类型不符".into());
-    };
+    let revoked =
+        update_settings(&admin_pool2, "hub", None, None, None, Some(BTreeMap::new())).await?;
     assert!(revoked.delegated_models.is_empty());
     assert_eq!(revoked.enabled_models, after_enabled.enabled_models);
 

@@ -15,7 +15,7 @@ use mesh_transport::{MeshTransport, Transport};
 use tokio::sync::broadcast;
 use tokio::time::{Duration, Instant, timeout};
 
-pub mod legacy_link;
+pub mod pairing;
 
 pub const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -72,7 +72,7 @@ pub struct Running {
 }
 
 impl Running {
-    /// 全新数据目录启动，并像普通 Link 一样用首次配对码换取管理员凭证。
+    /// 全新数据目录启动，并像普通 Link 一样用首次配对码换取平等 Link 凭证。
     pub async fn boot(data_dir: &Path) -> Result<Self, String> {
         let handle = start_server(server_config(data_dir))
             .await

@@ -3,16 +3,13 @@
 //! 浏览/失败/重复提交不覆盖偏好，且不存权限/路径/草稿/密钥。
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, wait_for_event};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, wait_for_event};
 use mesh_connector::{HubConnector, HubEvent, HubPool};
 use mesh_protocol::{
-    Command, Event, HubScope, LinkLevel, ModelPref, ModelPrefs, PermissionMode, ProviderKind,
-    Reply, Session,
+    Command, Event, HubScope, ModelPref, ModelPrefs, PermissionMode, ProviderKind, Reply, Session,
 };
 use mesh_server::storage::{SqliteStore, Store};
-use mesh_transport::MeshTransport;
 use tokio::sync::broadcast;
 
 async fn rpc(pool: &HubPool, hub: &str, cmd: Command) -> Result<Reply, String> {
@@ -102,25 +99,15 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
     let mut hub1 = Running::boot(data1.path()).await?;
     let (pool_a, _) = connect(hub1.ws_url(), hub1.pub_key(), Some(hub1.token()), "a").await?;
 
-    let Reply::PairingCode { code, .. } = rpc(
+    let (_, _, pool_b, mut events_b) = pairing::pair_link(
         &pool_a,
         "a",
-        Command::CreatePairingCode {
-            level: LinkLevel::Admin,
-        },
+        hub1.ws_url(),
+        hub1.pub_key(),
+        "b",
+        "e2e-phone",
     )
-    .await?
-    else {
-        return Err("CreatePairingCode 返回异常".into());
-    };
-    let token_b = HubPool::new(Arc::new(MeshTransport::client()))
-        .pair(&code, "e2e-phone")
-        .await
-        .map_err(|err| err.to_string())?
-        .token
-        .ok_or("第二端未返回凭证")?;
-    let (pool_b, mut events_b) =
-        connect(hub1.ws_url(), hub1.pub_key(), Some(&token_b), "b").await?;
+    .await?;
 
     // 1. 初始为空，浏览厂商与会话不得写入偏好。
     let _ = rpc(

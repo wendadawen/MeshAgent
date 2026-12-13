@@ -1,7 +1,7 @@
 //! 对话内协作协议与网关端到端测试：顶层最新页协作状态、按轮只读受限事件快照、
-//! 单独继续防泄露、停止全部范围隔离与读写 Link 按真实状态鉴权。
+//! 单独继续防泄露、停止全部范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, wait_for_event};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, wait_for_event};
 use mesh_connector::{ConnectorError, HubConnector, HubEvent, HubPool};
 use mesh_protocol::{
     CollabChild, CollabTurn, CollabTurnStatus, Command, ErrorCode, Event, EventEnvelope,
@@ -10,12 +10,6 @@ use mesh_protocol::{
 use mesh_server::storage::{SqliteStore, Store};
 use tokio::sync::broadcast;
 use uuid::Uuid;
-
-async fn rpc(pool: &HubPool, hub: &str, cmd: Command) -> Result<Reply, String> {
-    pool.send_command(hub, cmd)
-        .await
-        .map_err(|e| format!("RPC 失败: {e}"))
-}
 
 async fn expect_code(pool: &HubPool, hub: &str, cmd: Command, code: ErrorCode) {
     let res = pool.send_command(hub, cmd).await;
@@ -464,7 +458,8 @@ async fn collab_detail_turn_events_detach_isolation_and_stop_all() -> Result<(),
 }
 
 #[tokio::test]
-async fn write_link_collab_auth_follows_real_state() -> Result<(), String> {
+async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denied()
+-> Result<(), String> {
     let data = TempDir::create()?;
     let (auto_p, ask_of_auto, ask_p, auto_of_ask, ask_of_ask, turn_id) = {
         let store = SqliteStore::open(data.path())
@@ -483,43 +478,49 @@ async fn write_link_collab_auth_follows_real_state() -> Result<(), String> {
     };
 
     let running = Running::boot(data.path()).await?;
-    let (admin_hub, write_hub) = ("e2e-collab-auth-admin", "e2e-collab-auth-write");
-    let (admin_pool, mut admin_events) = connect(
+    let (first_hub, peer_hub) = ("e2e-collab-first", "e2e-collab-peer");
+    let (first_pool, mut first_events) = connect(
         running.ws_url(),
         running.pub_key(),
         Some(running.token()),
-        admin_hub,
+        first_hub,
     )
     .await?;
-    let (_, _, write_pool, _write_events) = crate::common::legacy_link::connect_legacy_write_link(
-        data.path(),
+
+    // 1. 未配对连接一律拒绝协作读取、脱离、停止全部及历史授权指令。
+    pairing::assert_unpaired_unauthorized(
         running.ws_url(),
         running.pub_key(),
-        write_hub,
+        [
+            turn_events_cmd(&ask_p, &ask_of_ask, &turn_id, None, Some(50)),
+            Command::DetachSession {
+                session_id: ask_of_auto.clone(),
+            },
+            Command::InterruptSessionAll {
+                session_id: auto_p.clone(),
+            },
+            Command::GrantHistory {
+                session_id: ask_p.clone(),
+                approval_id: "req".into(),
+                source_session_id: auto_p.clone(),
+            },
+        ],
+    )
+    .await?;
+
+    // 2. 第二台真实配对端平等拥有协作读/脱离/停止全部能力，同时仍严格遵守父子会话归属。
+    let (peer_info, peer_token, peer_pool, mut peer_events) = pairing::pair_link(
+        &first_pool,
+        first_hub,
+        running.ws_url(),
+        running.pub_key(),
+        peer_hub,
         "协作测试端",
     )
     .await?;
-
-    // 1. 含 Auto 权限的父子家族均禁止读写 Link 单独继续或停止全部。
-    for cmd in [
-        Command::DetachSession {
-            session_id: ask_of_auto,
-        },
-        Command::DetachSession {
-            session_id: auto_of_ask.clone(),
-        },
-        Command::InterruptSessionAll { session_id: auto_p },
-        Command::InterruptSessionAll {
-            session_id: ask_p.clone(),
-        },
-    ] {
-        expect_code(&write_pool, write_hub, cmd, ErrorCode::Forbidden).await;
-    }
-
-    // 2. 读写 Link 可只读查看协作轮次事件，并可单独继续纯 Ask 父子。
     let (snap, _) = read_events(
-        &write_pool,
-        write_hub,
+        &peer_pool,
+        peer_hub,
         &ask_p,
         &ask_of_ask,
         &turn_id,
@@ -528,32 +529,56 @@ async fn write_link_collab_auth_follows_real_state() -> Result<(), String> {
     )
     .await?;
     assert!(!snap.is_empty());
+    expect_code(
+        &peer_pool,
+        peer_hub,
+        turn_events_cmd(&auto_p, &ask_of_ask, &turn_id, None, Some(50)),
+        ErrorCode::NotFound,
+    )
+    .await;
+    for child in [&ask_of_auto, &auto_of_ask] {
+        assert_eq!(
+            detach_ok(&peer_pool, peer_hub, child).await?.parent_id,
+            None
+        );
+    }
     assert_eq!(
-        detach_ok(&write_pool, write_hub, &ask_of_ask)
+        detach_ok(&first_pool, first_hub, &ask_of_ask)
             .await?
             .parent_id,
         None
     );
 
-    // 3. 管理员将 Auto 子会话脱离后，Ask 父不再挂有 Auto 子会话，读写 Link 可按真实状态停止全部。
-    let _ = detach_ok(&admin_pool, admin_hub, &auto_of_ask).await?;
-    send_msg(&write_pool, write_hub, &ask_p, "[slow] 审批父运行中").await?;
-    wait_delta(&mut admin_events, &ask_p).await?;
+    send_msg(&peer_pool, peer_hub, &auto_p, "[slow] 自动父运行中").await?;
+    wait_delta(&mut first_events, &auto_p).await?;
     assert_eq!(
         rpc(
-            &write_pool,
-            write_hub,
+            &peer_pool,
+            peer_hub,
             Command::InterruptSessionAll {
-                session_id: ask_p.clone()
+                session_id: auto_p.clone()
             }
         )
         .await?,
         Reply::Ok
     );
-    wait_finished(&mut admin_events, &ask_p, Some(true)).await?;
+    wait_finished(&mut first_events, &auto_p, Some(true)).await?;
 
-    let _ = write_pool.disconnect(write_hub).await;
-    let _ = admin_pool.disconnect(admin_hub).await;
+    // 3. 不能自撤；被另一端撤销后在线退出且旧凭证无法重连操作协作。
+    pairing::revoke_and_verify_kicked(
+        &first_pool,
+        first_hub,
+        &peer_info.id,
+        &peer_token,
+        &peer_pool,
+        peer_hub,
+        &mut peer_events,
+        running.ws_url(),
+        running.pub_key(),
+    )
+    .await?;
+
+    let _ = first_pool.disconnect(first_hub).await;
     drop(running);
     Ok(())
 }

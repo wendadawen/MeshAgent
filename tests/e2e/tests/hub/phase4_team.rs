@@ -1,9 +1,9 @@
-//! 第 4 阶段端到端测试：全局独立派工授权（delegated_models）、外部 MCP 权限与广播、热进程切换及重启持久化。
+//! 第 4 阶段端到端测试：全局独立派工授权（delegated_models）、平等 Link 外部 MCP 管理与未配对/撤销拒绝、热进程切换。
 
 use std::collections::BTreeMap;
 
-use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, legacy_link, wait_for_event};
-use mesh_connector::{ConnectorError, HubConnector};
+use crate::common::{EVENT_TIMEOUT, Running, TempDir, connect, pairing, rpc, wait_for_event};
+use mesh_connector::HubConnector;
 use mesh_protocol::{
     Command, ErrorCode, Event, ExternalMcpServer, HubScope, PermissionMode, ProviderKind, Reply,
 };
@@ -21,24 +21,21 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     )
     .await?;
 
-    // 1. 管理员新增/查询/删除外部 MCP，并校验保留名拦截与控制面广播。
-    let reserved = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::SaveExternalMcp {
-                server: ExternalMcpServer {
-                    name: "mesh_team".into(),
-                    command: "echo".into(),
-                    args: Vec::new(),
-                    env: Vec::new(),
-                },
+    // 1. 首端新增/查询外部 MCP，并校验保留名拦截与控制面广播。
+    pairing::assert_remote_code(
+        &admin_pool,
+        "e2e-p4-admin",
+        Command::SaveExternalMcp {
+            server: ExternalMcpServer {
+                name: "mesh_team".into(),
+                command: "echo".into(),
+                args: Vec::new(),
+                env: Vec::new(),
             },
-        )
-        .await;
-    assert!(
-        matches!(reserved, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::InvalidInput),
-        "预期拦截保留名称 mesh_team，实际: {reserved:?}"
-    );
+        },
+        ErrorCode::InvalidInput,
+    )
+    .await?;
 
     let Reply::ExternalMcps { servers } = admin_pool
         .send_command(
@@ -108,26 +105,23 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         "修改 enabled_models 不得隐式开启 delegated_models"
     );
 
-    // 3. 历史读写 Link 禁止修改外部 MCP 或全局派工授权。
-    let (_, _, write_authed, _) = legacy_link::connect_legacy_write_link(
-        data.path(),
+    // 3. 未配对连接一律被 Unauthorized 拒绝；第二台真实配对端平等管理外部 MCP 且同样受保留名/自撤保护。
+    pairing::assert_unpaired_unauthorized(
         running.ws_url(),
         running.pub_key(),
-        "e2e-p4-write-2",
-        "普通手机",
-    )
-    .await?;
-
-    let mcp_denied = write_authed
-        .send_command("e2e-p4-write-2", Command::ListExternalMcps)
-        .await;
-    assert!(
-        matches!(mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden)
-    );
-
-    let delegate_denied = write_authed
-        .send_command(
-            "e2e-p4-write-2",
+        [
+            Command::ListExternalMcps,
+            Command::SaveExternalMcp {
+                server: ExternalMcpServer {
+                    name: "unpaired-mcp".into(),
+                    command: "echo".into(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                },
+            },
+            Command::DeleteExternalMcp {
+                name: "playwright".into(),
+            },
             Command::UpdateHubSettings {
                 name: None,
                 relay_url: None,
@@ -139,51 +133,83 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 )])),
                 auto_compact: None,
             },
-        )
-        .await;
-    assert!(
-        matches!(delegate_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden),
-        "读写 Link 应被禁止修改全局派工授权: {delegate_denied:?}"
-    );
-
-    let del_mcp_denied = write_authed
-        .send_command(
-            "e2e-p4-write-2",
-            Command::DeleteExternalMcp {
-                name: "playwright".into(),
+            Command::GrantHistory {
+                session_id: "target".into(),
+                approval_id: "req".into(),
+                source_session_id: "source".into(),
             },
-        )
-        .await;
-    assert!(
-        matches!(del_mcp_denied, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::Forbidden)
-    );
+        ],
+    )
+    .await?;
 
-    // 4. 管理员删除不存在外部 MCP 返回 NotFound，删除已有项后清空。
-    let missing_del = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::DeleteExternalMcp {
-                name: "nonexistent".into(),
-            },
-        )
-        .await;
-    assert!(
-        matches!(missing_del, Err(ConnectorError::Remote(ref p)) if p.code == ErrorCode::NotFound)
-    );
+    let peer_hub = "e2e-p4-peer";
+    let (peer_info, peer_token, peer_pool, mut peer_events) = pairing::pair_link(
+        &admin_pool,
+        "e2e-p4-admin",
+        running.ws_url(),
+        running.pub_key(),
+        peer_hub,
+        "普通手机",
+    )
+    .await?;
 
-    let Reply::ExternalMcps { servers: after_del } = admin_pool
-        .send_command(
-            "e2e-p4-admin",
-            Command::DeleteExternalMcp {
-                name: "playwright".into(),
+    let Reply::ExternalMcps { servers: peer_seen } =
+        rpc(&peer_pool, peer_hub, Command::ListExternalMcps).await?
+    else {
+        return Err("第二端 ListExternalMcps 未返回 ExternalMcps".into());
+    };
+    assert_eq!(peer_seen.len(), 1);
+    assert_eq!(peer_seen[0].name, "playwright");
+    pairing::assert_remote_code(
+        &peer_pool,
+        peer_hub,
+        Command::SaveExternalMcp {
+            server: ExternalMcpServer {
+                name: "mesh_history".into(),
+                command: "echo".into(),
+                args: Vec::new(),
+                env: Vec::new(),
             },
-        )
-        .await
-        .map_err(|e| e.to_string())?
+        },
+        ErrorCode::InvalidInput,
+    )
+    .await?;
+
+    // 4. 第二端删除不存在外部 MCP 返回 NotFound，删除已有项后清空；禁止自撤，被撤销后即刻失效。
+    pairing::assert_remote_code(
+        &peer_pool,
+        peer_hub,
+        Command::DeleteExternalMcp {
+            name: "nonexistent".into(),
+        },
+        ErrorCode::NotFound,
+    )
+    .await?;
+
+    let Reply::ExternalMcps { servers: after_del } = rpc(
+        &peer_pool,
+        peer_hub,
+        Command::DeleteExternalMcp {
+            name: "playwright".into(),
+        },
+    )
+    .await?
     else {
         return Err("DeleteExternalMcp 未返回 ExternalMcps".into());
     };
     assert!(after_del.is_empty());
+    pairing::revoke_and_verify_kicked(
+        &admin_pool,
+        "e2e-p4-admin",
+        &peer_info.id,
+        &peer_token,
+        &peer_pool,
+        peer_hub,
+        &mut peer_events,
+        running.ws_url(),
+        running.pub_key(),
+    )
+    .await?;
 
     // 5. 热进程空闲态动态开启与撤销全局派工授权（空 ↔ 非空）不得死锁，且持久化。
     let Reply::Session(session) = admin_pool
@@ -331,7 +357,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     })
     .await?;
 
-    let _ = write_authed.disconnect("e2e-p4-write-2").await;
     let _ = admin_pool.disconnect("e2e-p4-admin").await;
     drop(running);
     Ok(())
