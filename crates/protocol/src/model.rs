@@ -372,25 +372,11 @@ pub struct DirEntryInfo {
     pub path: String,
 }
 
-/// 已配对 Link 权限级别（仅保留读写与管理两级）。
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum LinkLevel {
-    /// 读写：正常会话与工作区控制，不可修改 Hub 系统设置。
-    #[default]
-    Write,
-    /// 管理：可管理 Link 授权、Hub 服务与全部 Hub 设置。
-    Admin,
-}
-
 /// 已配对 Link 元数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LinkInfo {
     pub id: String,
     pub name: String,
-    pub level: LinkLevel,
     #[ts(type = "number")]
     pub paired_at: i64,
     #[ts(type = "number")]

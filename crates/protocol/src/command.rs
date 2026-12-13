@@ -10,9 +10,8 @@ use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::{
     ApprovalDecision, ApprovalRequest, DirEntryInfo, ExternalMcpServer, HubSettings,
-    ImageAttachment, LinkInfo, LinkLevel, PermissionMode, ProviderInfo, ProviderKind,
-    ProviderQuota, QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo,
-    SessionStats,
+    ImageAttachment, LinkInfo, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
+    QuestionRequest, QueuedMessage, ServerInfo, Session, SessionProcessInfo, SessionStats,
 };
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
@@ -20,9 +19,12 @@ use crate::workspace::{
     WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
 };
 
-/// 新配对统一平等，省略 `CreatePairingCode.level` 时默认 `Admin`。
-fn default_pairing_level() -> LinkLevel {
-    LinkLevel::Admin
+// 仅此指令要求空参数，避免把旧设备请求的受限配对静默当成平等配对。
+fn pairing_request<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
 }
 
 /// RPC 调用结果（前后端统一判别联合体）。
@@ -65,11 +67,9 @@ pub enum Command {
         #[ts(optional)]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
     },
-    /// 生成一次性 Link 配对码（新配对统一平等，默认 `Admin`；显式传 `Write` 将被拒绝）。
-    CreatePairingCode {
-        #[serde(default = "default_pairing_level")]
-        level: LinkLevel,
-    },
+    /// 生成一次性 Link 配对码，配对后各端平等。
+    #[serde(deserialize_with = "pairing_request")]
+    CreatePairingCode,
     /// 使用一次性配对码换取 Link 凭证。
     RedeemPairingCode { code: String, link_name: String },
     /// 列出已配对 Link。
@@ -80,8 +80,6 @@ pub enum Command {
     RenameCurrentLink { name: String },
     /// 撤销指定 Link 凭证（一键踢下线）。
     RevokeLink { link_id: String },
-    /// 调整指定 Link 的权限级别（仅用于管理员明确批准旧版读写 Link 升级为平等管理级，禁止降级）。
-    UpdateLinkLevel { link_id: String, level: LinkLevel },
     /// 列出全部已注册 Agent 厂商及其本机可用状态与模型清单（`force_refresh` 跳过短缓存强制重探）。
     ListProviders {
         #[serde(default)]
@@ -570,16 +568,18 @@ mod tests {
     }
 
     #[test]
-    fn create_pairing_code_defaults_to_admin_and_preserves_explicit_level() {
-        for (raw, level) in [
-            (json!({"type": "create_pairing_code"}), LinkLevel::Admin),
-            (
-                json!({"type": "create_pairing_code", "level": "write"}),
-                LinkLevel::Write,
-            ),
-        ] {
-            let parsed: Command = serde_json::from_value(raw).unwrap();
-            assert_eq!(parsed, Command::CreatePairingCode { level });
+    fn pairing_has_no_level_and_rejects_retired_role_commands() {
+        let plain = json!({"type": "create_pairing_code"});
+        let cmd: Command = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(cmd).unwrap(), plain);
+        for level in ["write", "admin"] {
+            for action in ["create_pairing_code", "update_link_level"] {
+                let mut msg = json!({"type": action, "level": level});
+                if action == "update_link_level" {
+                    msg["link_id"] = json!("a");
+                }
+                assert!(serde_json::from_value::<Command>(msg).is_err());
+            }
         }
     }
 }

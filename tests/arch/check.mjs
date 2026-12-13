@@ -187,7 +187,7 @@ function checkFrontendRules() {
   const uiSrc = path.join(ROOT, "clients/ui/src");
   if (!fs.existsSync(uiSrc)) return;
 
-  // 4.1 协议生成产物必须存在，且严禁已删旧编组/worktree 协议类型与命令回流
+  // 4.1 协议生成产物必须存在，且严禁已删旧等级、编组或工作树协议类型与命令回流
   const genDir = path.join(uiSrc, "protocol/generated");
   for (const required of [
     "Command.ts",
@@ -202,36 +202,37 @@ function checkFrontendRules() {
       fail("protocol-sync", `缺少自动生成的协议类型文件 clients/ui/src/protocol/generated/${required}`);
     }
   }
-  for (const retired of ["SessionRoster.ts", "RosterRow.ts"]) {
+  for (const retired of ["SessionRoster.ts", "RosterRow.ts", "LinkLevel.ts"]) {
     if (fs.existsSync(path.join(genDir, retired))) {
       fail("protocol-retired", `已删除协议类型不应回流: clients/ui/src/protocol/generated/${retired}`);
     }
   }
   const protocolChecks = [
-    ["clients/ui/src/protocol/index.ts", /\b(SessionRoster|RosterRow)\b/],
+    ["clients/ui/src/protocol/generated/LinkInfo.ts", /\blevel\s*:/],
+    ["clients/ui/src/protocol/index.ts", /\b(SessionRoster|RosterRow|LinkLevel)\b/],
     [
       "clients/ui/src/protocol/generated/Session.ts",
       /\b(SessionRoster|RosterRow|roster|roster_row_id|worktree_branch|worktree_base_branch)\b/,
     ],
     [
       "clients/ui/src/protocol/generated/Command.ts",
-      /\b(SessionRoster|RosterRow|set_session_roster)\b|"type":\s*"create_session"[^}]*\broster\b/,
+      /\b(SessionRoster|RosterRow|LinkLevel|update_link_level|set_session_roster)\b|"type":\s*"create_session"[^}]*\broster\b/,
     ],
   ];
   for (const [r, pattern] of protocolChecks) {
     const abs = path.join(ROOT, r);
     if (fs.existsSync(abs) && pattern.test(fs.readFileSync(abs, "utf8"))) {
-      fail("protocol-retired", `${r} 不允许包含已删除的旧编组/worktree 协议类型、字段或命令`);
+      fail("protocol-retired", `${r} 不允许包含已删除的旧等级、编组或工作树协议类型、字段或命令`);
     }
   }
   for (const file of walkFiles(path.join(ROOT, "crates/protocol/src"), (f) => f.endsWith(".rs"))) {
     const prod = fs.readFileSync(file, "utf8").split("#[cfg(test)]")[0] ?? "";
     if (
-      /\b(SessionRoster|RosterRow|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch)\b|\broster\s*:/.test(
+      /\b(SessionRoster|RosterRow|LinkLevel|UpdateLinkLevel|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch)\b|\broster\s*:/.test(
         prod,
       )
     ) {
-      fail("protocol-retired", `${rel(file)} 协议定义不允许回流旧编组/worktree 类型、字段或命令`);
+      fail("protocol-retired", `${rel(file)} 协议定义不允许回流旧等级、编组或工作树类型、字段或命令`);
     }
   }
 

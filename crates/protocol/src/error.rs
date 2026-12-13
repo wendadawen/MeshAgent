@@ -25,8 +25,6 @@ pub enum ErrorCode {
     PairingCodeExpired,
     /// 待使用的配对码过多。
     PairingCodeLimit,
-    /// 最后一个管理员 Link 不能被撤销。
-    LastAdmin,
     /// 会话、审批、提问或 Link 不存在。
     NotFound,
     /// 会话已归档。
