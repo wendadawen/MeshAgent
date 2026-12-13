@@ -60,6 +60,19 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
         1
     );
 
+    assert_eq!(
+        h.manager
+            .pending_child_question_ids(&parent_id, &child_id)
+            .await,
+        ["q-def"]
+    );
+    assert!(
+        h.manager
+            .pending_child_question_ids("other", &child_id)
+            .await
+            .is_empty()
+    );
+
     // 2. 父代答异步提问后若再发异步提问：必须以新协作轮次运行，保留 awaiting_parent 并落盘第 2 轮。
     h.manager
         .respond_owned_child_question(&parent_id, &child_id, "q-def", "[DEFERRED_Q]")

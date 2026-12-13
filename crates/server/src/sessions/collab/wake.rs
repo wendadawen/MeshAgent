@@ -75,13 +75,7 @@ impl SessionManager {
                 return Ok(Vec::new());
             }
         }
-        if self
-            .engine
-            .store
-            .is_auto_continue_paused(parent_id)
-            .await
-            .map_err(engine::map_store)?
-        {
+        if self.collab_auto_continue_paused(parent_id).await? {
             return Ok(Vec::new());
         }
         let pending = self.collect_valid_unhandled_turns(parent_id).await?;
@@ -172,13 +166,7 @@ impl SessionManager {
                 !state.pending.is_empty() || !state.pending_questions.is_empty(),
             )
         };
-        if self
-            .engine
-            .store
-            .is_auto_continue_paused(parent_id)
-            .await
-            .map_err(engine::map_store)?
-        {
+        if self.collab_auto_continue_paused(parent_id).await? {
             return Err(SessionError::InvalidInput(
                 "父会话已暂停自动继续，子提问直接转人工".into(),
             ));
@@ -201,6 +189,39 @@ impl SessionManager {
         }
         begin_collab_continue_turn(&self.engine, &live, &bounded_prompt).await?;
         Ok(true)
+    }
+
+    /// 恢复协作只认用户的实际暂停状态，不能从近期对话反推。
+    pub(crate) async fn collab_auto_continue_paused(
+        &self,
+        parent_id: &str,
+    ) -> Result<bool, SessionError> {
+        self.engine
+            .store
+            .is_auto_continue_paused(parent_id)
+            .await
+            .map_err(engine::map_store)
+    }
+
+    /// 只读活跃子会话的待答 ID；提问可能跨轮保留，不能只看会话状态。
+    pub(crate) async fn pending_child_question_ids(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Vec<String> {
+        let Some(live) = self.lives.lock().await.get(child_id).cloned() else {
+            return Vec::new();
+        };
+        let state = live.inner.lock().await;
+        if state.session.archived || state.session.parent_id.as_deref() != Some(parent_id) {
+            return Vec::new();
+        }
+        state
+            .pending_questions
+            .iter()
+            .filter(|q| q.awaiting_parent)
+            .map(|q| q.id.clone())
+            .collect()
     }
 
     async fn is_child_question_awaiting_parent(
