@@ -110,9 +110,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            let hubs = Arc::new(FileHubStore::new(
-                app.path().app_data_dir()?.join("hubs.json"),
-            ));
+            let hubs = Arc::new(FileHubStore::in_app_dir(&app.path().app_data_dir()?));
             let notify = Arc::new(NotificationRelay::default());
             app.manage(DesktopState {
                 pool: Arc::clone(&pool),

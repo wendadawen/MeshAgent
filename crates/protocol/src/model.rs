@@ -404,7 +404,7 @@ pub struct ServerInfo {
     pub name: String,
     pub version: String,
     pub platform: String,
-    /// Hub 实际数据目录绝对路径（由 Hub 下发，前端不再硬编码 `~/.meshagent`）。
+    /// Hub 实际数据目录绝对路径（由 Hub 下发，前端不推断目录）。
     #[serde(default)]
     pub data_dir: String,
     /// Hub 实际运行日志文件路径。

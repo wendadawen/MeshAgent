@@ -1,4 +1,4 @@
-//! Link 本地保存的 Hub 列表与凭证：应用数据目录下仅本机用户可读写的 `hubs.json`。
+//! Link 本地保存的 Hub 列表与凭证：应用数据目录下仅本机用户可读写的 `hubs-v4.json`。
 //!
 //! 桌面端与移动端共用，不依赖具体界面框架。
 
@@ -16,9 +16,10 @@ pub struct FileHubStore {
 }
 
 impl FileHubStore {
-    pub fn new(path: PathBuf) -> Self {
+    /// 新一代 Link 不导入旧 Hub 配对。文件名只在连接层定义一次。
+    pub fn in_app_dir(dir: &Path) -> Self {
         Self {
-            path,
+            path: dir.join("hubs-v4.json"),
             write_lock: Mutex::new(()),
         }
     }
@@ -78,46 +79,7 @@ impl FileHubStore {
             let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
         }
         match std::fs::read(&self.path) {
-            Ok(bytes) => {
-                // 首次读取旧偏好时一次转换并原子换文件，之后不再保留两套状态。
-                let mut records: Vec<serde_json::Value> =
-                    serde_json::from_slice(&bytes).map_err(store_err)?;
-                let mut changed = false;
-                for record in &mut records {
-                    let Some(fields) = record.as_object_mut() else {
-                        return Err(store_err("Hub 记录格式无效"));
-                    };
-                    let direct = fields.remove("lan_first");
-                    let relay = fields.remove("use_relay");
-                    if direct.is_none() && relay.is_none() {
-                        continue;
-                    }
-                    changed = true;
-                    // 旧版明确禁用中继时绝不自动启用。只在中继已配置时迁移中继优先。
-                    let mode = if relay == Some(false.into()) {
-                        "lan_only"
-                    } else if direct == Some(false.into())
-                        && fields
-                            .get("relay_url")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        "relay_only"
-                    } else {
-                        "auto"
-                    };
-                    fields.entry("network_mode").or_insert_with(|| mode.into());
-                }
-                let hubs: Vec<HubConfig> = records
-                    .into_iter()
-                    .map(serde_json::from_value)
-                    .collect::<Result<_, _>>()
-                    .map_err(store_err)?;
-                if changed {
-                    write_private(&self.path, &hubs)?;
-                }
-                Ok(hubs)
-            }
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(store_err),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(err) => Err(store_err(err)),
         }
@@ -234,7 +196,7 @@ mod tests {
     #[test]
     fn saves_replaces_and_removes_hubs_in_a_private_file() -> Result<(), ConnectorError> {
         let dir = std::env::temp_dir().join(format!("mesh-hubs-{}", std::process::id()));
-        let store = FileHubStore::new(dir.join("hubs.json"));
+        let store = FileHubStore::in_app_dir(&dir);
         assert!(store.list()?.is_empty());
         store.save(&hub("a", "t1"))?;
         store.save(&hub("b", "t2"))?;
@@ -245,7 +207,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join("hubs.json"))
+            let mode = std::fs::metadata(&store.path)
                 .map_err(store_err)?
                 .permissions()
                 .mode();
@@ -260,27 +222,30 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn migrates_old_network_modes_once_without_losing_link_credentials()
+    fn fresh_pairing_ignores_old_file_and_reopens_current_network_modes()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("mesh-mode-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join("hubs.json");
-        let rows = serde_json::json!([
-            {"hub_id":"a","name":"A","lan_urls":[],"relay_url":null,"token":"only-local","lan_first":true,"use_relay":false},
-            {"hub_id":"b","name":"B","lan_urls":[],"relay_url":"wss://relay.example.org","token":"remote","lan_first":false,"use_relay":true},
-            {"hub_id":"c","name":"C","lan_urls":[],"relay_url":null,"token":null,"lan_first":false,"use_relay":true}
-        ]);
-        std::fs::write(&path, serde_json::to_vec(&rows)?)?;
-        let store = FileHubStore::new(path.clone());
-        let saved = store.list()?;
-        assert_eq!(saved[0].network_mode, crate::NetworkMode::LanOnly);
-        assert_eq!(saved[0].token.as_deref(), Some("only-local"));
-        assert_eq!(saved[1].network_mode, crate::NetworkMode::RelayOnly);
-        assert_eq!(saved[2].network_mode, crate::NetworkMode::Auto);
-        let bytes = std::fs::read_to_string(&path)?;
-        assert!(!bytes.contains("use_relay") && !bytes.contains("lan_first"));
-        assert_eq!(store.list()?, saved);
-        assert_eq!(std::fs::read_to_string(&path)?, bytes);
+        let old = dir.join("hubs.json");
+        let bytes =
+            br#"[{"hub_id":"old","name":"old","lan_urls":[],"token":"old","use_relay":false}]"#;
+        std::fs::write(&old, bytes)?;
+        let store = FileHubStore::in_app_dir(&dir);
+        assert!(store.list()?.is_empty());
+        for (i, mode) in [
+            crate::NetworkMode::LanOnly,
+            crate::NetworkMode::RelayOnly,
+            crate::NetworkMode::Auto,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry = hub(&i.to_string(), "fresh");
+            entry.network_mode = mode;
+            store.save(&entry)?;
+            assert_eq!(FileHubStore::in_app_dir(&dir).list()?[i], entry);
+        }
+        assert_eq!(std::fs::read(old)?, bytes);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

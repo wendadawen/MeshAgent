@@ -77,7 +77,9 @@ make build          # 打包本地 macOS 应用（输出到 target/release/bundl
 
 开发与测试默认不生成调试符号。需要断点调试时运行 `CARGO_PROFILE_DEV_DEBUG=2 make dev`。各工作树使用独立的 `target/`，不要跨分支共用。升级旧工作树后如需释放空间，可在没有编译任务时运行 `cargo clean --profile dev`，只清理开发构建。
 
-运行数据默认保存在 `~/.meshagent/`（可在「设置 → Hub 服务」查看路径与实时日志）。
+**从 v3 切换到 v4 时，请先停止旧 Hub 并关闭旧版自启。** v4 从空白开始，不导入旧会话、配置和设备配对。更新两端后启动 Hub，使用新配对码重新连接；需要自启时重新开启。旧目录不会被自动清空。
+
+v4 的 Hub 数据默认保存在 `~/.meshagent/v4/`（在「设置 → Hub 服务」查看路径与日志）。自定义 `--data-dir` 或 `MESHAGENT_HOME` 请直接指向一个新目录；下次启动继续使用同一目录。
 
 ## 目录与文档
 

@@ -3,6 +3,9 @@
 //! 零内部依赖，所有 `Command`、`Reply`、`EventEnvelope` 与领域模型均以此处为唯一源，
 //! 并通过 `ts-rs` 自动导出前端 TypeScript 类型定义到 `clients/ui/src/protocol/generated/`。
 
+/// Hub 与本机启动器共用的默认相对目录。显式指定的数据目录不拼接此路径。
+pub const DEFAULT_HUB_SUBDIR: &str = ".meshagent/v4";
+
 mod agent;
 pub mod collab;
 pub mod command;

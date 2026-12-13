@@ -143,14 +143,37 @@ async fn opening_local_hub_and_querying_status_never_auto_starts_hub() -> Result
 
 #[tokio::test]
 async fn external_running_hub_is_reused_and_never_stopped_by_stop_managed() -> Result<(), String> {
-    let dir = TempDirGuard::create("external-hub")?;
-    let server_bin = find_server_binary()?;
+    let root = TempDirGuard::create("external-hub")?;
+    let mut cmd = ProcessCommand::new(find_server_binary()?);
+    cmd.env("MESHAGENT_HOME", root.path());
+    verify_external_hub(cmd, root.path()).await
+}
 
-    // 模拟由外部终端/系统服务在独立临时目录启动的 Hub。
+#[tokio::test]
+async fn default_hub_starts_fresh_beside_v3_data() -> Result<(), String> {
+    let home = TempDirGuard::create("fresh-home")?;
+    let old = home.path().join(".meshagent");
+    std::fs::create_dir(&old).map_err(|err| err.to_string())?;
+    let old_db = old.join("mesh.db");
+    std::fs::write(&old_db, b"v3-marker").map_err(|err| err.to_string())?;
+    let mut cmd = ProcessCommand::new(find_server_binary()?);
+    cmd.env_remove("MESHAGENT_HOME")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path());
+    let current = old.join("v4");
+    verify_external_hub(cmd, &current).await?;
+    assert!(current.join("mesh.db").is_file());
+    assert_eq!(
+        std::fs::read(&old_db).map_err(|err| err.to_string())?,
+        b"v3-marker"
+    );
+    assert!(!old.join("pairing.code").exists());
+    Ok(())
+}
+
+async fn verify_external_hub(mut cmd: ProcessCommand, dir: &Path) -> Result<(), String> {
     let external = ChildGuard(
-        ProcessCommand::new(&server_bin)
-            .env("MESHAGENT_HOME", dir.path())
-            .args(["--bind", "127.0.0.1:0"])
+        cmd.args(["--bind", "127.0.0.1:0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -160,9 +183,9 @@ async fn external_running_hub_is_reused_and_never_stopped_by_stop_managed() -> R
 
     // 故意传入不存在的 server_bin：若桌面端试图重复拉起新进程，start() 会立刻报错。
     let observer = LocalHub::with_options(LocalHubOptions {
-        data_dir: Some(dir.path().to_path_buf()),
+        data_dir: Some(dir.to_path_buf()),
         bind_addr: Some("127.0.0.1:0".into()),
-        server_bin: Some(dir.path().join("must-not-spawn-mesh-server")),
+        server_bin: Some(dir.join("must-not-spawn-mesh-server")),
         launch_agents_dir: None,
     });
 
@@ -173,16 +196,17 @@ async fn external_running_hub_is_reused_and_never_stopped_by_stop_managed() -> R
         }
         tokio::time::sleep(POLL_STEP).await;
     }
-    let pid_before = read_discovery_pid(dir.path())?;
+    assert!(observer.status().await.pairing_code.is_some());
+    let pid_before = read_discovery_pid(dir)?;
     assert_eq!(pid_before, u64::from(external.0.id()));
 
     // start() 应直接复用已就绪外部 Hub，不重复拉起；stop_managed() 绝不能停掉外部服务。
     observer.start().await?;
-    assert_eq!(read_discovery_pid(dir.path())?, pid_before);
+    assert_eq!(read_discovery_pid(dir)?, pid_before);
 
     observer.stop_managed();
     assert!(observer.status().await.running);
-    assert_eq!(read_discovery_pid(dir.path())?, pid_before);
+    assert_eq!(read_discovery_pid(dir)?, pid_before);
 
     drop(external);
     Ok(())

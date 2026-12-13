@@ -435,3 +435,33 @@ describe("跨端模型偏好与本机隔离", () => {
     }
   });
 });
+
+it("v4 首次不继承旧主机和权限偏好，同代重开后恢复新选择", async () => {
+  const before = usePrefs.getState();
+  const old = JSON.stringify({
+    state: { lastHubId: "v3-hub", last: { dir: "/old", permission: "ask" } },
+    version: 2,
+  });
+  const key = usePrefs.persist.getOptions().name;
+  const previous = localStorage.getItem(key);
+  try {
+    localStorage.removeItem(key);
+    usePrefs.setState(usePrefs.getInitialState(), true);
+    localStorage.setItem("meshagent.prefs", old);
+    await usePrefs.persist.rehydrate();
+    expect(usePrefs.getState().lastHubId).toBeNull();
+    expect(usePrefs.getState().last.dir).toBeNull();
+    usePrefs.getState().set({ lastHubId: "v4-hub" });
+    const fresh = localStorage.getItem(key);
+    usePrefs.setState(usePrefs.getInitialState(), true);
+    localStorage.setItem(key, fresh ?? "");
+    await usePrefs.persist.rehydrate();
+    expect(usePrefs.getState().lastHubId).toBe("v4-hub");
+    expect(localStorage.getItem("meshagent.prefs")).toBe(old);
+  } finally {
+    usePrefs.setState(before, true);
+    localStorage.removeItem("meshagent.prefs");
+    if (previous === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, previous);
+  }
+});

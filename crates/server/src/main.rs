@@ -95,7 +95,7 @@ fn required_value(flag: &str, args: &mut impl Iterator<Item = String>) -> String
     }
 }
 
-/// 获取默认本机数据目录（`$MESHAGENT_HOME` 或 `$HOME/.meshagent` / `%USERPROFILE%\.meshagent`）。
+/// 获取默认本机数据目录（`$MESHAGENT_HOME` 或用户目录下的 `.meshagent/v4`）。
 fn default_data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("MESHAGENT_HOME")
         && !home.trim().is_empty()
@@ -105,14 +105,14 @@ fn default_data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return PathBuf::from(home).join(".meshagent");
+        return PathBuf::from(home).join(mesh_protocol::DEFAULT_HUB_SUBDIR);
     }
     if let Ok(home) = std::env::var("USERPROFILE")
         && !home.trim().is_empty()
     {
-        return PathBuf::from(home).join(".meshagent");
+        return PathBuf::from(home).join(mesh_protocol::DEFAULT_HUB_SUBDIR);
     }
-    PathBuf::from(".meshagent")
+    PathBuf::from(mesh_protocol::DEFAULT_HUB_SUBDIR)
 }
 
 /// 默认 Hub 名称：本机电脑名（macOS 即「关于本机」里的名称），取不到时用「MeshAgent Hub」。

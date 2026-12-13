@@ -2,7 +2,7 @@
 //!
 //! - 不内置任何浏览器自动化引擎，完全透传给标准外部 `@playwright/mcp@latest`；
 //! - 会话未调用浏览器工具时不拉起 Chrome（零内存占用）；
-//! - Agent 首次发起 `tools/call` 时自动按需拉起/复用宿主机共享 Chrome（`~/.meshagent/browser-profile`），
+//! - Agent 首次发起 `tools/call` 时自动按需拉起/复用宿主机共享 Chrome（`~/.meshagent/v4/browser-profile`），
 //!   让 Agent 与桌面/手机「网页」标签始终操控同一持久化浏览器。
 
 use std::ffi::OsString;

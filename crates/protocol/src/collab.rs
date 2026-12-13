@@ -44,7 +44,7 @@ pub struct CollabTurn {
     pub finished_at: Option<i64>,
 }
 
-/// 主会话协作视图中的单个协作子会话快照（含已脱离或旧版已归档记录）。
+/// 主会话协作视图中的单个协作子会话快照（含已脱离或已归档记录）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CollabChild {
     pub child_id: String,

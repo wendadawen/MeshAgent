@@ -138,8 +138,7 @@ export const usePrefs = create<Prefs>()(
         })),
     }),
     {
-      name: "meshagent.prefs",
-      version: 2,
+      name: "meshagent.v4.prefs",
       merge: mergePersistedPrefs,
     },
   ),

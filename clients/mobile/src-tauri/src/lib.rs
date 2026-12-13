@@ -168,9 +168,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
-            let hubs = Arc::new(FileHubStore::new(
-                app.path().app_data_dir()?.join("hubs.json"),
-            ));
+            let hubs = Arc::new(FileHubStore::in_app_dir(&app.path().app_data_dir()?));
             let notifier = Arc::new(MobileNotifier::new());
             app.manage(MobileState {
                 pool: Arc::clone(&pool),

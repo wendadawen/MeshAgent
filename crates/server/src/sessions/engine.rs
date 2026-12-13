@@ -38,7 +38,7 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    /// 为无项目会话分配并确保独立沙箱目录 `~/.meshagent/sessions/<id>/workspace/` 存在；
+    /// 为无项目会话分配并确保独立沙箱目录 `~/.meshagent/v4/sessions/<id>/workspace/` 存在；
     /// 若为无项目父会话拉起的子会话（`cwd = None` 且 `parent_id = Some(pid)`），共用父会话沙箱目录。
     pub(super) async fn resolve_working_dir(
         &self,

@@ -82,7 +82,6 @@ pub struct HubConfig {
     pub hub_pub_key: Option<String>,
     /// 配对换来的 Link 凭证。
     pub token: Option<String>,
-    #[serde(default)]
     pub network_mode: NetworkMode,
 }
 
