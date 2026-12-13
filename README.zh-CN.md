@@ -1,18 +1,8 @@
 # MeshAgent
 
-<p align="center">
-  <strong>在一个统一、端到端加密的工作台里，通过 macOS 与 Android 随时控制多台机器上的本地编程助手。</strong>
-</p>
+**在一个统一、端到端加密的工作台里，通过 macOS 与 Android 随时控制多台机器上的本地编程助手。**
 
-<p align="center">
-  <a href="https://github.com/wendadawen/MeshAgent/releases"><img src="https://img.shields.io/github/v/release/wendadawen/MeshAgent?style=flat-square" alt="Latest Release" /></a>
-  <a href="https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/wendadawen/MeshAgent/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue?style=flat-square" alt="License" /></a>
-</p>
-
-<p align="center">
-  <a href="README.md">English</a> · 简体中文
-</p>
+[English](README.md) · 简体中文 · [下载发布版](https://github.com/wendadawen/MeshAgent/releases) · [CI 状态](https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml) · [PolyForm Noncommercial 1.0.0](LICENSE)
 
 ---
 

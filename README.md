@@ -1,18 +1,8 @@
 # MeshAgent
 
-<p align="center">
-  <strong>Control your local AI coding agents from macOS and Android in one clean, end-to-end encrypted workspace.</strong>
-</p>
+**Control your local AI coding agents from macOS and Android in one clean, end-to-end encrypted workspace.**
 
-<p align="center">
-  <a href="https://github.com/wendadawen/MeshAgent/releases"><img src="https://img.shields.io/github/v/release/wendadawen/MeshAgent?style=flat-square" alt="Latest Release" /></a>
-  <a href="https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/wendadawen/MeshAgent/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue?style=flat-square" alt="License" /></a>
-</p>
-
-<p align="center">
-  English · <a href="README.zh-CN.md">简体中文</a>
-</p>
+English · [简体中文](README.zh-CN.md) · [Releases](https://github.com/wendadawen/MeshAgent/releases) · [CI](https://github.com/wendadawen/MeshAgent/actions/workflows/ci.yml) · [PolyForm Noncommercial 1.0.0](LICENSE)
 
 ---
 
