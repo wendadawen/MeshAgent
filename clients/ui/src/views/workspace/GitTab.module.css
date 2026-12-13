@@ -87,7 +87,8 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 4px 0;
+  padding-block: 0.3em;
+  container-type: inline-size;
 }
 
 .dirtyBox {
@@ -111,89 +112,120 @@
 .commitRow {
   display: flex;
   align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 0 10px 0 6px;
+  gap: 0.45em;
+  inline-size: 100%;
+  block-size: var(--lh-input);
+  padding-inline: 0.4em 0.65em;
   text-align: left;
+  font-size: var(--fs-ui);
+  line-height: 1.3;
+  color: var(--color-text-2);
+}
+
+.commitRow:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
+}
+
+.commitRow:active {
+  background: var(--color-active);
 }
 
 .graphSvg {
-  flex: none;
   display: block;
+  flex: none;
+  color: var(--git-blue);
 }
 
-.laneLine {
-  stroke: var(--color-line-strong);
-  stroke-width: 1.5;
+.graphSvg [data-track="1"] {
+  color: var(--git-gold);
+}
+.graphSvg [data-track="2"] {
+  color: var(--git-pink);
+}
+.graphSvg [data-track="3"] {
+  color: var(--git-copper);
+}
+.graphSvg [data-track="4"] {
+  color: var(--git-teal);
+}
+.graphSvg [data-track="5"] {
+  color: var(--git-violet);
 }
 
-.mergeLine {
+.graphSvg path {
   fill: none;
-  stroke: var(--color-accent);
-  stroke-width: 1.5;
-  opacity: 0.7;
+  stroke: currentColor;
+  stroke-width: 1.25;
 }
 
 .node {
-  fill: var(--color-accent);
+  fill: currentColor;
+  stroke: var(--color-bg);
+  stroke-width: 1.4;
+  paint-order: stroke;
 }
 
-.node[data-lane="1"] {
-  fill: var(--color-ok);
+.merge {
+  fill: var(--color-bg);
+  stroke: currentColor;
+  stroke-width: 1.35;
 }
 
-.node[data-lane="2"] {
-  fill: var(--color-warn);
-}
-
-.commitBody {
-  flex: 1;
-  min-width: 0;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--color-line);
-}
-
-.commitMsg {
-  display: flex;
-  gap: 5px;
-  align-items: center;
-  min-width: 0;
-  font-size: var(--fs-sm);
-  color: var(--color-text);
-}
-
-.commitText {
+.commitText,
+.refPill > span:first-of-type,
+.commitMeta {
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .refPill {
+  display: inline-flex;
+  align-items: center;
   flex: none;
-  max-width: 110px;
-  overflow: hidden;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--color-accent-soft);
-  font-family: var(--font-mono);
+  max-inline-size: min(28%, 14em);
+  padding: 0.08em 0.45em;
+  gap: 0.25em;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-2xs);
   color: var(--color-accent);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  background: var(--color-accent-soft);
+}
+
+.refPill > svg {
+  flex: none;
+}
+
+.detailRef {
+  display: inline-block;
+  max-inline-size: 100%;
+  margin: 0 0.4em 0.4em 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-xs);
+  color: var(--color-accent);
 }
 
 .commitMeta {
-  display: flex;
-  gap: 8px;
-  margin-top: 2px;
-  font-size: var(--fs-2xs);
+  display: none;
+  flex: none;
+  margin-inline-start: auto;
+  max-inline-size: 28%;
+  font-size: var(--fs-xs);
   color: var(--color-text-3);
 }
 
-.sha {
-  font-family: var(--font-mono);
-  color: var(--color-text-2);
+@container (min-width: 40rem) {
+  .commitMeta {
+    display: block;
+  }
+}
+
+@media (pointer: coarse) {
+  .commitRow {
+    block-size: 2.4em;
+    font-size: var(--fs-md);
+  }
 }
 
 .detailTitle {

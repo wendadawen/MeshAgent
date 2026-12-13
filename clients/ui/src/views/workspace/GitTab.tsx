@@ -7,7 +7,7 @@ import { SearchableSelect } from "../../components/SearchableSelect";
 import { registerBackHandler } from "../../state/back";
 import { reportError } from "../../state/errors";
 import { relAgo } from "../../state/format";
-import type { GitCommitDetail, GitCommitInfo, GitStatusFile, Session } from "../../state/types";
+import type { GitCommitDetail, GitStatusFile, Session } from "../../state/types";
 import { copyText, insertToComposer } from "../../state/ui";
 import {
   loadGitCommit,
@@ -17,64 +17,44 @@ import {
 } from "../../state/workspace";
 import { toast } from "../../state/store";
 import { useNow } from "../hooks";
+import { layoutGitGraph, type GraphRow } from "./gitGraph";
 import styles from "./GitTab.module.css";
 
-interface GraphRow {
-  commit: GitCommitInfo;
-  lane: number;
-  parentLanes: number[];
-  maxLanes: number;
-}
+// 连线用行高归一化坐标，节点用外层画布的实际半径。触屏行增高时圆点不会变成椭圆。
+const laneX = (lane: number) => 6 + lane * 12;
 
-function computeGraphRows(commits: GitCommitInfo[]): GraphRow[] {
-  const active: (string | null)[] = [];
-  const rows: GraphRow[] = [];
-  for (const commit of commits) {
-    let lane = active.indexOf(commit.sha);
-    if (lane === -1) {
-      lane = active.indexOf(null);
-      if (lane === -1) {
-        lane = active.length;
-        active.push(commit.sha);
-      } else {
-        active[lane] = commit.sha;
-      }
-    }
-    const parentLanes: number[] = [];
-    const firstParent = commit.parents[0];
-    if (firstParent === undefined) {
-      active[lane] = null;
-    } else {
-      active[lane] = firstParent;
-      parentLanes.push(lane);
-      for (let i = 1; i < commit.parents.length; i += 1) {
-        const p = commit.parents[i];
-        if (p === undefined) continue;
-        let pLane = active.indexOf(p);
-        if (pLane === -1) {
-          pLane = active.indexOf(null);
-          if (pLane === -1) {
-            pLane = active.length;
-            active.push(p);
-          } else {
-            active[pLane] = p;
-          }
-        }
-        parentLanes.push(pLane);
-      }
-    }
-    for (let i = 0; i < active.length; i += 1) {
-      const val = active[i];
-      if (val && active.indexOf(val) !== i) active[i] = null;
-    }
-    rows.push({
-      commit,
-      lane: Math.min(lane, 5),
-      parentLanes: parentLanes.map((l) => Math.min(l, 5)),
-      maxLanes: Math.min(Math.max(active.length, lane + 1), 6),
-    });
-  }
-  return rows;
+function CommitRail({ row }: { row: GraphRow }) {
+  const width = row.columns * 12;
+  const x = laneX(row.lane);
+  const merge = row.commit.parents.length > 1;
+  return (
+    <svg className={styles.graphSvg} width={width} height="100%" aria-hidden="true">
+      <svg viewBox={`0 0 ${width} 24`} preserveAspectRatio="none">
+        {row.edges.map(({ from, to, color, part }, i) => {
+          const a = laneX(from);
+          const b = laneX(to);
+          const start = part === "out" ? 12 : 0;
+          const end = part === "in" ? 12 : 24;
+          const d =
+            a === b
+              ? `M${a} ${start}V${end}`
+              : part === "in"
+                ? `M${a} 0 Q${a} 12 ${b} 12`
+                : `M${a} 12 Q${b} 12 ${b} 24`;
+          return <path key={i} d={d} data-track={color} vectorEffect="non-scaling-stroke" />;
+        })}
+      </svg>
+      <g data-track={row.color}>
+        <circle
+          cx={x}
+          cy="50%"
+          r={merge ? 4.5 : 4}
+          className={merge ? styles.merge : styles.node}
+        />
+        {merge ? <circle cx={x} cy="50%" r={1.9} fill="currentColor" /> : null}
+      </g>
+    </svg>
+  );
 }
 
 function diffLineClass(line: string): string | undefined {
@@ -269,7 +249,7 @@ export function GitTab(props: { session: Session }) {
     return files.filter((f) => f.path.toLowerCase().includes(detailFileKeyword));
   }, [detail?.files, detailFileKeyword]);
 
-  const rows = useMemo(() => computeGraphRows(graph?.commits ?? []), [graph?.commits]);
+  const rows = useMemo(() => layoutGitGraph(graph?.commits ?? []), [graph?.commits]);
 
   if (dirtyDiff) {
     return (
@@ -337,6 +317,13 @@ export function GitTab(props: { session: Session }) {
         </div>
         <div className={styles.detailBody}>
           <div className={styles.detailMsg}>{detail.message}</div>
+          {graph?.commits
+            .find((c) => c.sha === detail.sha)
+            ?.refs.map((ref) => (
+              <span key={ref} className={styles.detailRef}>
+                {ref}
+              </span>
+            ))}
           <div className={styles.sectionLabel}>
             变更文件 ({detail.files.length})
             {detailFile ? (
@@ -509,49 +496,30 @@ export function GitTab(props: { session: Session }) {
           <div className={styles.empty}>暂无提交记录</div>
         ) : (
           <>
-            {rows.map((r) => {
-              const svgW = Math.max(20, r.maxLanes * 14 + 8);
-              const cx = r.lane * 14 + 8;
+            {rows.map((row) => {
+              const { commit } = row;
+              const age = relAgo(commit.timestamp, now);
+              const summary = [commit.short_sha, commit.author, age].join(" · ");
               return (
                 <button
-                  key={r.commit.sha}
+                  key={commit.sha}
                   type="button"
                   className={styles.commitRow}
-                  onClick={() => void openCommit(r.commit.sha)}
+                  title={[commit.message, summary, ...commit.refs].join("\n")}
+                  onClick={() => void openCommit(commit.sha)}
                 >
-                  <svg
-                    className={styles.graphSvg}
-                    width={svgW}
-                    height={38}
-                    viewBox={`0 0 ${svgW} 38`}
-                  >
-                    <line x1={cx} y1={0} x2={cx} y2={38} className={styles.laneLine} />
-                    {r.parentLanes
-                      .filter((pl) => pl !== r.lane)
-                      .map((pl) => (
-                        <path
-                          key={pl}
-                          d={`M ${cx} 19 C ${cx} 30, ${pl * 14 + 8} 28, ${pl * 14 + 8} 38`}
-                          className={styles.mergeLine}
-                        />
-                      ))}
-                    <circle cx={cx} cy={19} r={3.5} className={styles.node} data-lane={r.lane} />
-                  </svg>
-                  <div className={styles.commitBody}>
-                    <div className={styles.commitMsg}>
-                      {r.commit.refs.slice(0, 2).map((ref) => (
-                        <span key={ref} className={styles.refPill} title={ref}>
-                          {ref}
-                        </span>
-                      ))}
-                      <span className={styles.commitText}>{r.commit.message}</span>
-                    </div>
-                    <div className={styles.commitMeta}>
-                      <span className={styles.sha}>{r.commit.short_sha}</span>
-                      <span>{r.commit.author}</span>
-                      <span>{relAgo(r.commit.timestamp, now)}</span>
-                    </div>
-                  </div>
+                  <CommitRail row={row} />
+                  <span className={styles.commitText}>{commit.message}</span>
+                  {commit.refs.length > 0 && (
+                    <span className={styles.refPill} title={commit.refs.join(" · ")}>
+                      <Icon name="branch" size={12} />
+                      <span>{commit.refs[0]}</span>
+                      {commit.refs.length > 1 && <span>+{commit.refs.length - 1}</span>}
+                    </span>
+                  )}
+                  <span className={styles.commitMeta}>
+                    {commit.author} · {age}
+                  </span>
                 </button>
               );
             })}

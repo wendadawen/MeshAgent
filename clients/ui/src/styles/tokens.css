@@ -59,6 +59,13 @@
   --color-line: rgba(15, 15, 20, 0.07);
   --color-line-strong: rgba(15, 15, 20, 0.13);
   --color-accent: #0a6cf0;
+  /* 提交图的主线与并行分支，亮暗主题保持相同色序。 */
+  --git-blue: #0868cf;
+  --git-gold: #e89b05;
+  --git-pink: #d92c7a;
+  --git-copper: #a35910;
+  --git-teal: #209f96;
+  --git-violet: #8255d9;
   --color-on-accent: #fff;
   --color-accent-soft: rgba(10, 108, 240, 0.09);
   --color-accent-ring: rgba(10, 108, 240, 0.42);
@@ -107,6 +114,12 @@
   --color-line: rgba(255, 255, 255, 0.07);
   --color-line-strong: rgba(255, 255, 255, 0.13);
   --color-accent: #3b8bff;
+  --git-blue: #59a6ff;
+  --git-gold: #ffbf44;
+  --git-pink: #ff70af;
+  --git-copper: #f29360;
+  --git-teal: #4dcec3;
+  --git-violet: #b698ff;
   --color-accent-soft: rgba(59, 139, 255, 0.13);
   --color-accent-ring: rgba(59, 139, 255, 0.5);
   --color-ok: #3fb871;
