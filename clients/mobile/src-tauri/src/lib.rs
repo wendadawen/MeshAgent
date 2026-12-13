@@ -86,6 +86,26 @@ fn spawn_event_forwarder(app: AppHandle, pool: Arc<HubPool>, hubs: Arc<FileHubSt
     });
 }
 
+fn apply_notifier_connection_state(
+    connected_hubs: &mut HashSet<String>,
+    notifier: &MobileNotifier,
+    hub_id: &str,
+    state: &ConnectionState,
+) {
+    match state {
+        ConnectionState::Connected { latest_seq, .. } => {
+            if connected_hubs.insert(hub_id.to_owned()) {
+                notifier.on_connected(hub_id, *latest_seq);
+            }
+        }
+        ConnectionState::Connecting
+        | ConnectionState::Disconnected { .. }
+        | ConnectionState::Reconnecting { .. } => {
+            connected_hubs.remove(hub_id);
+        }
+    }
+}
+
 /// 独立的原生通知消费者：与 WebView 桥接解耦，仅在真正从断开/重连切到已连接时触发 `on_connected`，避免心跳刷新清空补齐窗口。
 fn spawn_notifier_listener(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<MobileNotifier>) {
     let mut rx = pool.subscribe();
@@ -105,25 +125,17 @@ fn spawn_notifier_listener(app: AppHandle, pool: Arc<HubPool>, notifier: Arc<Mob
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             match event {
-                HubEvent::StateChanged {
-                    hub_id,
-                    state: ConnectionState::Connected { latest_seq, .. },
-                } => {
-                    if connected_hubs.insert(hub_id.clone()) {
-                        notifier.on_connected(&hub_id, latest_seq);
-                    }
-                }
-                HubEvent::StateChanged {
-                    hub_id,
-                    state:
-                        ConnectionState::Disconnected { .. } | ConnectionState::Reconnecting { .. },
-                } => {
-                    connected_hubs.remove(&hub_id);
+                HubEvent::StateChanged { hub_id, state } => {
+                    apply_notifier_connection_state(
+                        &mut connected_hubs,
+                        &notifier,
+                        &hub_id,
+                        &state,
+                    );
                 }
                 HubEvent::Envelope { hub_id, envelope } => {
                     notifier.handle_envelope(&app, &hub_id, &envelope);
                 }
-                HubEvent::StateChanged { .. } => {}
             }
         }
     });
@@ -186,6 +198,13 @@ pub fn run() {
             spawn_notifier_listener(app.handle().clone(), Arc::clone(&pool), notifier);
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(state) = window.app_handle().try_state::<MobileState>()
+            {
+                state.notifier.mark_frontend_loading();
+            }
+        })
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started
                 && let Some(state) = webview.try_state::<MobileState>()
@@ -218,5 +237,104 @@ pub fn run() {
     match app {
         Ok(app) => app.run(|_, _| {}),
         Err(err) => tracing::error!("MeshAgent 移动端启动失败: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_connector::ConnectionVia;
+    use mesh_protocol::{Event, ServerInfo};
+
+    fn connected(latest_seq: u64) -> ConnectionState {
+        ConnectionState::Connected {
+            server: ServerInfo {
+                node_id: "h1".into(),
+                name: "Mac".into(),
+                version: "0.5.31".into(),
+                platform: "macos".into(),
+                data_dir: "/tmp".into(),
+                log_path: "/tmp/server.log".into(),
+            },
+            latest_seq,
+            latency_ms: Some(1),
+            via: ConnectionVia::Lan,
+        }
+    }
+
+    fn done_env(seq: u64, turn_id: &str) -> EventEnvelope {
+        EventEnvelope {
+            seq,
+            ts: seq as i64 * 1000,
+            session_id: Some("s1".into()),
+            event: Event::TurnFinished {
+                turn_id: turn_id.into(),
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 10,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                external_id: None,
+                usage: None,
+            },
+        }
+    }
+
+    #[test]
+    fn connecting_transition_rearms_catchup_and_handles_hub_reset_without_breaking_heartbeat() {
+        let notifier = MobileNotifier::new();
+        let mut connected_hubs = HashSet::new();
+
+        apply_notifier_connection_state(&mut connected_hubs, &notifier, "h1", &connected(10));
+        assert_eq!(
+            notifier.process_envelope("h1", &done_env(11, "t1")).len(),
+            1
+        );
+
+        // 心跳刷新重复推 Connected 不得重新开启补齐窗口。
+        apply_notifier_connection_state(&mut connected_hubs, &notifier, "h1", &connected(20));
+        assert_eq!(
+            notifier.process_envelope("h1", &done_env(12, "t2")).len(),
+            1
+        );
+
+        // 修改网络配置重建连接时，旧连接 Disconnected 被代际号抑制，只收到 Connecting -> Connected。
+        apply_notifier_connection_state(
+            &mut connected_hubs,
+            &notifier,
+            "h1",
+            &ConnectionState::Connecting,
+        );
+        apply_notifier_connection_state(&mut connected_hubs, &notifier, "h1", &connected(20));
+        assert!(
+            notifier
+                .process_envelope("h1", &done_env(15, "t-old"))
+                .is_empty(),
+            "重建连接后的补齐完成事件必须被补齐窗口抑制"
+        );
+        assert_eq!(
+            notifier
+                .process_envelope("h1", &done_env(21, "t-live"))
+                .len(),
+            1
+        );
+
+        // Hub 重建后序号倒退，经 Connecting -> Connected 必须复位游标，不能永久静音。
+        apply_notifier_connection_state(
+            &mut connected_hubs,
+            &notifier,
+            "h1",
+            &ConnectionState::Connecting,
+        );
+        apply_notifier_connection_state(&mut connected_hubs, &notifier, "h1", &connected(3));
+        assert_eq!(
+            notifier
+                .process_envelope("h1", &done_env(4, "t-reset"))
+                .len(),
+            1,
+            "Hub 序号倒退后应恢复实时通知"
+        );
     }
 }

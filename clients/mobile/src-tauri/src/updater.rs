@@ -175,7 +175,9 @@ pub async fn mesh_update_install(
     app: AppHandle,
     state: State<'_, UpdaterState>,
 ) -> Result<Option<String>, ErrorPayload> {
-    let _guard = state.operation.lock().await;
+    let Ok(_guard) = state.operation.try_lock() else {
+        return Ok(None);
+    };
     let current = app.package_info().version.to_string();
     let pending = state.pending.lock().ok().and_then(|mut guard| guard.take());
     let Some(release) = pending else {
@@ -243,4 +245,19 @@ pub async fn mesh_update_install(
         },
     );
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpdaterState;
+
+    #[test]
+    fn updater_operation_lock_rejects_reentrant_install() {
+        let state = UpdaterState::default();
+        let guard = state.operation.try_lock();
+        assert!(guard.is_ok());
+        assert!(state.operation.try_lock().is_err());
+        drop(guard);
+        assert!(state.operation.try_lock().is_ok());
+    }
 }

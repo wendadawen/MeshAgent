@@ -94,6 +94,7 @@ pub async fn mesh_pair_hub(
 #[tauri::command]
 pub async fn mesh_remove_hub(state: State<'_, DesktopState>, hub_id: String) -> CommandResult<()> {
     let _ = state.pool.disconnect(&hub_id).await;
+    state.notify.clear_hub(&hub_id);
     Ok(state.hubs.remove(&hub_id)?)
 }
 

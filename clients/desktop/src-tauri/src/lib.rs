@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mesh_connector::{
-    ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool,
+    ConnectionProfile, ConnectionState, FileHubStore, HubConnector, HubEvent, HubPool, HubStore,
     sync_hub_name,
 };
 use mesh_protocol::EventEnvelope;
@@ -120,7 +120,7 @@ pub fn run() {
             });
             app.manage(UpdaterState::default());
             app.manage(file_saves::FileSaves::default());
-            register_notification_action_handler(app.handle(), notify);
+            register_notification_action_handler(app.handle(), Arc::clone(&hubs), notify);
             spawn_event_forwarder(app.handle().clone(), Arc::clone(&pool), hubs);
             Ok(())
         })
@@ -135,6 +135,14 @@ pub fn run() {
             handle_macos_window_event(window, event);
             #[cfg(not(target_os = "macos"))]
             let _ = (window, event);
+        })
+        .on_page_load(|webview, payload| {
+            if webview.label() == MAIN_WINDOW
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+                && let Some(state) = webview.try_state::<DesktopState>()
+            {
+                state.notify.mark_not_ready();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::mesh_list_hubs,
@@ -185,20 +193,32 @@ pub fn run() {
 
 const MAIN_WINDOW: &str = "main";
 
-/// 注册系统通知点击监听：唤起主窗，并按就绪态转发 `notification_clicked` 或暂存单条待取目标。
-fn register_notification_action_handler(app: &AppHandle, relay: Arc<NotificationRelay>) {
+/// 注册系统通知点击监听：唤起主窗，并按已配对 Hub 与就绪态转发 `notification_clicked` 或暂存单条待取目标。
+fn register_notification_action_handler(
+    app: &AppHandle,
+    hubs: Arc<FileHubStore>,
+    relay: Arc<NotificationRelay>,
+) {
     let handle = app.clone();
     if let Err(err) = app.notification().on_action(move |action| {
         let Some(target) = parse_tap(action) else {
             return;
         };
         let ui_handle = handle.clone();
+        let ui_hubs = Arc::clone(&hubs);
         let ui_relay = Arc::clone(&relay);
         if let Err(err) = handle.run_on_main_thread(move || {
             let window_existed = reveal_main_window(&ui_handle);
             let Some(target) = target else {
                 return;
             };
+            let has_hub = ui_hubs
+                .list()
+                .map(|list| list.iter().any(|entry| entry.hub_id == target.hub_id))
+                .unwrap_or(false);
+            if !has_hub {
+                return;
+            }
             if let Some(target) = ui_relay.route(target, window_existed)
                 && let Err(err) = ui_handle.emit(
                     BRIDGE_EVENT_NAME,

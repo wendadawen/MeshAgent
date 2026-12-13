@@ -1,6 +1,7 @@
 //! 更新下载加速配置与地址重写：默认优先使用内置国内 GitHub 镜像，不通时自动回落至系统代理与直连。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -249,19 +250,28 @@ pub async fn load_config(path: &Path) -> UpdaterConfig {
 }
 
 pub async fn save_config(path: &Path, cfg: &UpdaterConfig) -> Result<(), String> {
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|err| format!("创建配置目录失败: {err}"))?;
     }
     let body = serde_json::to_string_pretty(cfg).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, body)
-        .await
-        .map_err(|err| format!("写入临时更新配置失败: {err}"))?;
-    tokio::fs::rename(&tmp, path)
-        .await
-        .map_err(|err| format!("保存更新配置失败: {err}"))
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("updater.json");
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = tokio::fs::write(&tmp, body).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("写入临时更新配置失败: {err}"));
+    }
+    if let Err(err) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("保存更新配置失败: {err}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -345,5 +355,46 @@ mod tests {
         let evil = Url::parse("https://github.com/evil/MeshAgent/releases/download/v0.3.14/a.apk")
             .unwrap();
         assert!(!is_allowed_release_asset("wendadawen/MeshAgent", &evil));
+    }
+
+    #[tokio::test]
+    async fn concurrent_save_config_writes_never_race_or_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-updater-save-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.join("updater.json");
+        let mut set = tokio::task::JoinSet::new();
+        for idx in 0..16u32 {
+            let p = path.clone();
+            set.spawn(async move {
+                let cfg = UpdaterConfig {
+                    mode: if idx % 2 == 0 {
+                        MirrorMode::Auto
+                    } else {
+                        MirrorMode::Custom
+                    },
+                    custom_url: format!("https://mirror-{idx}.example.com/"),
+                    auto_check: idx % 2 == 0,
+                };
+                save_config(&p, &cfg).await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap().unwrap();
+        }
+        let raw = tokio::fs::read(&path).await.unwrap();
+        let parsed: UpdaterConfig = serde_json::from_slice(&raw).unwrap();
+        assert!(parsed.custom_url.starts_with("https://mirror-"));
+        let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+        assert_eq!(names, vec!["updater.json"]);
     }
 }

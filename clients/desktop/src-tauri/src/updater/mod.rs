@@ -9,8 +9,8 @@ use std::time::Duration;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use mesh_updater::{
     SetUpdateConfigInput, UpdateStateDto, UpdaterConfig, UpdaterConfigDto, apply_mirror_prefix,
-    build_check_attempts, build_download_attempts, load_config, normalize_mirror_prefix,
-    save_config, system_proxy_url,
+    build_check_attempts, build_download_attempts, github_repo, is_allowed_release_asset,
+    load_config, normalize_mirror_prefix, save_config, system_proxy_url,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, Url};
@@ -100,6 +100,44 @@ fn configured_endpoints(app: &AppHandle) -> Vec<Url> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
+    if endpoint.scheme() != "https"
+        || !endpoint
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return None;
+    }
+    let mut segs = endpoint.path_segments()?;
+    let owner = segs.next().filter(|s| !s.is_empty())?;
+    let repo = segs.next().filter(|s| !s.is_empty())?;
+    if segs.next() != Some("releases") {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn is_allowed_desktop_download(endpoints: &[Url], download_url: &Url) -> bool {
+    let mut repos: Vec<String> = endpoints
+        .iter()
+        .filter_map(github_repo_from_endpoint)
+        .collect();
+    if repos.is_empty() {
+        repos.push(github_repo().to_owned());
+    }
+    repos.iter().any(|repo| {
+        if is_allowed_release_asset(repo, download_url) {
+            return true;
+        }
+        let latest_prefix = format!("https://github.com/{repo}/releases/latest/download/");
+        download_url.scheme() == "https"
+            && download_url
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+            && download_url.as_str().starts_with(&latest_prefix)
+    })
 }
 
 fn is_configured(app: &AppHandle) -> bool {
@@ -210,6 +248,16 @@ pub async fn mesh_update_check(
             }
         };
         match tokio::time::timeout(CHECK_TIMEOUT, updater.check()).await {
+            Ok(Ok(Some(update)))
+                if !is_allowed_desktop_download(&base_endpoints, &update.download_url) =>
+            {
+                tracing::warn!(
+                    prefix = ?prefix,
+                    url = %update.download_url,
+                    "更新源返回的安装包地址不属于官方发布仓库，切换下一个源"
+                );
+                last_error = Some("更新清单中的安装包地址不属于官方发布仓库".into());
+            }
             Ok(Ok(found)) => {
                 checked = Some((found, prefix.clone()));
                 break;
@@ -261,7 +309,9 @@ pub async fn mesh_update_install(
     state: State<'_, UpdaterState>,
     desktop: State<'_, DesktopState>,
 ) -> Result<Option<String>, ErrorPayload> {
-    let _guard = state.operation.lock().await;
+    let Ok(_guard) = state.operation.try_lock() else {
+        return Ok(None);
+    };
     let current = app.package_info().version.to_string();
     let pending = state.pending.lock().ok().and_then(|mut guard| guard.take());
     let Some(PendingUpdate {
@@ -274,6 +324,19 @@ pub async fn mesh_update_install(
             "没有待安装的新版本，请先检查更新",
         ));
     };
+
+    let base_endpoints = configured_endpoints(&app);
+    if !is_allowed_desktop_download(&base_endpoints, &update.download_url) {
+        let message = "更新清单中的安装包地址不属于官方发布仓库".to_owned();
+        state.publish(
+            &app,
+            UpdateStateDto::Error {
+                current,
+                message: message.clone(),
+            },
+        );
+        return Err(ErrorPayload::new(ErrorCode::Forbidden, message));
+    }
 
     let version = update.version.clone();
     let cfg = load_app_config(&app).await;
@@ -362,6 +425,9 @@ pub async fn mesh_update_install(
             version: version.clone(),
         },
     );
+    #[cfg(windows)]
+    // Windows 下 `update.install` 启动安装器后会立即退出当前进程且运行中的 exe 会被文件锁占用，需提前停掉托管 Hub。
+    desktop.local_hub.stop_managed();
     if let Err(err) = update.install(&bytes) {
         // 安装失败同样恢复待安装句柄，允许用户解决权限或磁盘问题后直接重试。
         restore_pending(&state, update, original_url, winning_prefix);
@@ -375,6 +441,7 @@ pub async fn mesh_update_install(
         );
         return Err(ErrorPayload::new(ErrorCode::Storage, message));
     }
+    #[cfg(not(windows))]
     // 重启前先回收由本桌面端托管的同机 Hub 进程，避免升级后遗留旧版常驻进程。
     desktop.local_hub.stop_managed();
     app.restart();
@@ -392,5 +459,51 @@ fn restore_pending(
             update,
             winning_prefix,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_download_url_must_match_configured_release_repo() -> Result<(), url::ParseError> {
+        let endpoints = vec![Url::parse(
+            "https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json",
+        )?];
+        let tagged = Url::parse(
+            "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
+        )?;
+        let latest = Url::parse(
+            "https://github.com/wendadawen/MeshAgent/releases/latest/download/MeshAgent.app.tar.gz",
+        )?;
+        assert!(is_allowed_desktop_download(&endpoints, &tagged));
+        assert!(is_allowed_desktop_download(&endpoints, &latest));
+
+        for rejected in [
+            "http://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
+            "http://127.0.0.1:8080/MeshAgent.app.tar.gz",
+            "https://evil.example/MeshAgent.app.tar.gz",
+            "https://github.com/evil/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
+            "https://github.com/wendadawen/MeshAgent/releases/download/../../evil/MeshAgent/a.tar.gz",
+            "https://user:pass@github.com/wendadawen/MeshAgent/releases/download/v0.5.32/a.tar.gz",
+        ] {
+            let url = Url::parse(rejected)?;
+            assert!(
+                !is_allowed_desktop_download(&endpoints, &url),
+                "应拒绝非法更新下载地址: {rejected}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn updater_operation_lock_rejects_reentrant_calls() {
+        let state = UpdaterState::default();
+        let guard = state.operation.try_lock();
+        assert!(guard.is_ok());
+        assert!(state.operation.try_lock().is_err());
+        drop(guard);
+        assert!(state.operation.try_lock().is_ok());
     }
 }

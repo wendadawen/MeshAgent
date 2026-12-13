@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tauri::AppHandle;
 use tauri_plugin_notification::{ActionPerformed, ActiveNotification, NotificationExt};
 
-use self::state::{HubNotifyState, effective_session_id};
+use self::state::HubNotifyState;
 use self::target::SentTargetRing;
 pub use self::target::{NotifyKind, NotifyTarget};
 
@@ -36,7 +36,7 @@ impl Default for NotifyPrefs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NotificationPayload {
+pub(crate) struct NotificationPayload {
     title: String,
     body: String,
     target: Option<NotifyTarget>,
@@ -232,8 +232,20 @@ impl MobileNotifier {
                     state.record_session(session, None);
                 }
             }
-            Reply::Session(session) | Reply::SessionDetail { session, .. } => {
+            Reply::Session(session) => {
                 state.record_session(session, None);
+            }
+            Reply::SessionDetail {
+                session,
+                queue,
+                collab,
+                ..
+            } => {
+                state.record_session(session, None);
+                state.record_queue(Some(&session.id), !session.archived && !queue.is_empty());
+                for child in collab {
+                    state.record_collab_child(&session.id, child);
+                }
             }
             Reply::Events { events, .. } => {
                 for envelope in events {
@@ -260,7 +272,11 @@ impl MobileNotifier {
         }
     }
 
-    fn process_envelope(&self, hub_id: &str, envelope: &EventEnvelope) -> Vec<NotificationPayload> {
+    pub(crate) fn process_envelope(
+        &self,
+        hub_id: &str,
+        envelope: &EventEnvelope,
+    ) -> Vec<NotificationPayload> {
         let prefs = self.prefs.lock().map(|g| *g).unwrap_or_default();
         let Ok(mut hubs) = self.hubs.lock() else {
             return Vec::new();
@@ -321,6 +337,23 @@ impl MobileNotifier {
     }
 }
 
+fn effective_session_id<'a>(envelope_sid: Option<&'a str>, event: &'a Event) -> Option<&'a str> {
+    envelope_sid
+        .filter(|sid| !sid.trim().is_empty())
+        .or_else(|| match event {
+            Event::ApprovalRequested { request } if !request.session_id.trim().is_empty() => {
+                Some(request.session_id.as_str())
+            }
+            Event::QuestionRequested { request } if !request.session_id.trim().is_empty() => {
+                Some(request.session_id.as_str())
+            }
+            Event::SessionUpdated { session } if !session.id.trim().is_empty() => {
+                Some(session.id.as_str())
+            }
+            _ => None,
+        })
+}
+
 fn show_notification(
     app: &AppHandle,
     notif_id: Option<i32>,
@@ -354,3 +387,133 @@ fn show_notification(
 mod click_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod detail_tests {
+    use mesh_protocol::{
+        CollabChild, Event, EventEnvelope, PermissionMode, ProviderKind, QueuedMessage, Reply,
+        Session, SessionStatus,
+    };
+
+    use super::MobileNotifier;
+
+    fn make_session(id: &str, title: &str, parent_id: Option<&str>) -> Session {
+        Session {
+            id: id.into(),
+            title: title.into(),
+            provider: ProviderKind::Codex,
+            model: "gpt-5.4".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            agent_profiles: None,
+            handoff_after_seq: None,
+            cwd: None,
+            permission: PermissionMode::Auto,
+            status: SessionStatus::Running,
+            external_id: None,
+            parent_id: parent_id.map(str::to_owned),
+            archived: false,
+            unread: false,
+            pinned_at: None,
+            context_used: None,
+            context_limit: 0,
+            process_alive: true,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn done_env(seq: u64, sid: &str, turn_id: &str) -> EventEnvelope {
+        EventEnvelope {
+            seq,
+            ts: seq as i64 * 1000,
+            session_id: Some(sid.into()),
+            event: Event::TurnFinished {
+                turn_id: turn_id.into(),
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 10,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                external_id: None,
+                usage: None,
+            },
+        }
+    }
+
+    #[test]
+    fn session_detail_populates_queue_and_active_collab_children() {
+        let n = MobileNotifier::new();
+        let parent = make_session("p1", "主会话", None);
+        n.observe_reply(
+            "h1",
+            &Reply::SessionDetail {
+                session: Box::new(parent.clone()),
+                events: Vec::new(),
+                has_more: false,
+                queue: vec![QueuedMessage {
+                    id: "q1".into(),
+                    text: "继续".into(),
+                    images: Vec::new(),
+                    queued_at: 1,
+                }],
+                pending_approvals: Vec::new(),
+                pending_questions: Vec::new(),
+                stats: None,
+                collab: vec![CollabChild {
+                    child_id: "c1".into(),
+                    title: "子调研".into(),
+                    provider: ProviderKind::Codex,
+                    model: "gpt-5.4".into(),
+                    status: SessionStatus::Running,
+                    detached: false,
+                    archived: false,
+                    turns: Vec::new(),
+                }],
+            },
+        );
+
+        assert!(
+            n.process_envelope("h1", &done_env(1, "p1", "t1"))
+                .is_empty(),
+            "SessionDetail 已有队列项与运行中协作时不得早报完成"
+        );
+        assert!(
+            n.process_envelope("h1", &done_env(2, "c1", "ct1"))
+                .is_empty(),
+            "SessionDetail 中的附着协作子会话完成不得单独弹系统通知"
+        );
+
+        // 队列清空且协作子会话结束后恢复父完成提醒。
+        n.observe_reply(
+            "h1",
+            &Reply::SessionDetail {
+                session: Box::new(parent),
+                events: Vec::new(),
+                has_more: false,
+                queue: Vec::new(),
+                pending_approvals: Vec::new(),
+                pending_questions: Vec::new(),
+                stats: None,
+                collab: vec![CollabChild {
+                    child_id: "c1".into(),
+                    title: "子调研".into(),
+                    provider: ProviderKind::Codex,
+                    model: "gpt-5.4".into(),
+                    status: SessionStatus::Idle,
+                    detached: false,
+                    archived: false,
+                    turns: Vec::new(),
+                }],
+            },
+        );
+        let fired = n.process_envelope("h1", &done_env(3, "p1", "t2"));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].title, "主会话");
+        assert_eq!(fired[0].body, "已完成");
+    }
+}

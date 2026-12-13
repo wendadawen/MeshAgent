@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
-use mesh_protocol::{Event, Session, SessionStatus};
+use mesh_protocol::{CollabChild, Event, Session, SessionStatus};
 
 use super::{NotificationPayload, NotifyKind, NotifyPrefs, NotifyTarget};
 
@@ -131,8 +131,35 @@ impl HubNotifyState {
         }
     }
 
-    pub(super) fn record_session(&mut self, session: &Session, seq: Option<u64>) {
-        let sid = session.id.trim();
+    pub(super) fn record_session(&mut self, s: &Session, seq: Option<u64>) {
+        self.record_meta(
+            &s.id,
+            &s.title,
+            s.parent_id.as_deref(),
+            s.status,
+            s.archived,
+            seq,
+        );
+    }
+
+    pub(super) fn record_collab_child(&mut self, parent_id: &str, c: &CollabChild) {
+        if parent_id.trim().is_empty() {
+            return;
+        }
+        let parent = (!c.detached).then_some(parent_id);
+        self.record_meta(&c.child_id, &c.title, parent, c.status, c.archived, None);
+    }
+
+    fn record_meta(
+        &mut self,
+        raw_sid: &str,
+        raw_title: &str,
+        raw_parent: Option<&str>,
+        status: SessionStatus,
+        archived: bool,
+        seq: Option<u64>,
+    ) {
+        let sid = raw_sid.trim();
         if sid.is_empty() {
             return;
         }
@@ -142,39 +169,35 @@ impl HubNotifyState {
         {
             return;
         }
-        let parent_id = session
-            .parent_id
-            .as_deref()
+        let parent_id = raw_parent
             .map(str::trim)
             .filter(|parent| !parent.is_empty())
             .map(str::to_owned);
-        let next_title = (!session.title.trim().is_empty()).then(|| session.title.clone());
-        let touched = self.next_touch();
+        let next_title = (!raw_title.trim().is_empty()).then(|| raw_title.to_owned());
         let meta_seq = seq.unwrap_or(self.last_seen_seq);
-
+        let touched = self.next_touch();
         if let Some(existing) = self.sessions.get_mut(sid) {
             if let Some(title) = next_title {
                 existing.title = Some(title);
             }
             existing.parent_id = parent_id;
-            existing.status = session.status;
-            existing.archived = session.archived;
-            if session.archived {
+            existing.status = status;
+            existing.archived = archived;
+            if archived {
                 existing.has_queued = false;
             }
             existing.last_seq = existing.last_seq.max(meta_seq);
             existing.touched = touched;
             return;
         }
-
         self.evict_sessions_if_full();
         self.sessions.insert(
             sid.to_owned(),
             SessionMeta {
                 title: next_title,
                 parent_id,
-                status: session.status,
-                archived: session.archived,
+                status,
+                archived,
                 has_queued: false,
                 last_seq: meta_seq,
                 touched,
@@ -182,7 +205,7 @@ impl HubNotifyState {
         );
     }
 
-    fn record_queue(&mut self, session_id: Option<&str>, has_queued: bool) {
+    pub(super) fn record_queue(&mut self, session_id: Option<&str>, has_queued: bool) {
         let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return;
         };
@@ -564,24 +587,4 @@ impl HubNotifyState {
             _ => None,
         }
     }
-}
-
-pub(super) fn effective_session_id<'a>(
-    envelope_sid: Option<&'a str>,
-    event: &'a Event,
-) -> Option<&'a str> {
-    envelope_sid
-        .filter(|sid| !sid.trim().is_empty())
-        .or_else(|| match event {
-            Event::ApprovalRequested { request } if !request.session_id.trim().is_empty() => {
-                Some(request.session_id.as_str())
-            }
-            Event::QuestionRequested { request } if !request.session_id.trim().is_empty() => {
-                Some(request.session_id.as_str())
-            }
-            Event::SessionUpdated { session } if !session.id.trim().is_empty() => {
-                Some(session.id.as_str())
-            }
-            _ => None,
-        })
 }

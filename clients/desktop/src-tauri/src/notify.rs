@@ -40,14 +40,26 @@ pub struct NotifyTarget {
 }
 
 impl NotifyTarget {
-    /// 清洗并校验导航 ID；`hub_id` 非法时返回 `None`，可选字段非法则丢弃。
+    /// 清洗并校验导航 ID；`hub_id` 非法时返回 `None`，并保证 `turnId`/`requestId` 与 `kind`、真实 `sessionId` 一致。
     pub fn sanitize(self) -> Option<Self> {
+        let hub_id = sanitize_id(&self.hub_id)?;
+        let session_id = self.session_id.as_deref().and_then(sanitize_id);
+        let turn_id = (matches!(self.kind, NotifyTargetKind::Done | NotifyTargetKind::Failed)
+            && session_id.is_some())
+        .then(|| self.turn_id.as_deref().and_then(sanitize_id))
+        .flatten();
+        let request_id = (matches!(
+            self.kind,
+            NotifyTargetKind::Approval | NotifyTargetKind::Question
+        ) && session_id.is_some())
+        .then(|| self.request_id.as_deref().and_then(sanitize_id))
+        .flatten();
         Some(Self {
-            hub_id: sanitize_id(&self.hub_id)?,
-            session_id: self.session_id.as_deref().and_then(sanitize_id),
+            hub_id,
+            session_id,
             kind: self.kind,
-            turn_id: self.turn_id.as_deref().and_then(sanitize_id),
-            request_id: self.request_id.as_deref().and_then(sanitize_id),
+            turn_id,
+            request_id,
         })
     }
 
@@ -126,6 +138,18 @@ impl NotificationRelay {
     /// 单次 `emit` 失败时暂存目标供重挂载取走，同时保持 `ready`，不阻断后续点击直接送达。
     pub fn stash_failed_emit(&self, target: NotifyTarget) {
         self.lock().1 = Some(target);
+    }
+
+    /// 移除 Hub 时清理归属该 Hub 的待消费通知目标，防止跨 Hub 或重配后残留误跳转。
+    pub fn clear_hub(&self, hub_id: &str) {
+        let mut guard = self.lock();
+        if guard
+            .1
+            .as_ref()
+            .is_some_and(|target| target.hub_id == hub_id)
+        {
+            guard.1 = None;
+        }
     }
 }
 
@@ -236,6 +260,70 @@ mod tests {
         relay.mark_not_ready();
         let after = target(NotifyTargetKind::Failed, "hub-d", None);
         assert_eq!(relay.route(after.clone(), true), None);
+        relay.clear_hub("hub-other");
         assert_eq!(relay.take_pending(), Some(after));
+
+        relay.mark_not_ready();
+        let removed = target(NotifyTargetKind::Done, "hub-gone", Some("sg"));
+        assert_eq!(relay.route(removed, true), None);
+        relay.clear_hub("hub-gone");
+        assert_eq!(relay.take_pending(), None);
+    }
+
+    #[test]
+    fn sanitize_enforces_kind_and_session_consistency() {
+        let done_with_req = NotifyTarget {
+            hub_id: "hub-1".into(),
+            session_id: Some("sess-1".into()),
+            kind: NotifyTargetKind::Done,
+            turn_id: Some("turn-1".into()),
+            request_id: Some("req-wrong".into()),
+        };
+        assert_eq!(
+            done_with_req.sanitize(),
+            Some(NotifyTarget {
+                hub_id: "hub-1".into(),
+                session_id: Some("sess-1".into()),
+                kind: NotifyTargetKind::Done,
+                turn_id: Some("turn-1".into()),
+                request_id: None,
+            })
+        );
+
+        let orphan_turn = NotifyTarget {
+            hub_id: "hub-1".into(),
+            session_id: None,
+            kind: NotifyTargetKind::Done,
+            turn_id: Some("turn-orphan".into()),
+            request_id: None,
+        };
+        assert_eq!(
+            orphan_turn.sanitize(),
+            Some(NotifyTarget {
+                hub_id: "hub-1".into(),
+                session_id: None,
+                kind: NotifyTargetKind::Done,
+                turn_id: None,
+                request_id: None,
+            })
+        );
+
+        let approval_with_turn = NotifyTarget {
+            hub_id: "hub-1".into(),
+            session_id: Some("sess-1".into()),
+            kind: NotifyTargetKind::Approval,
+            turn_id: Some("turn-wrong".into()),
+            request_id: Some("req-1".into()),
+        };
+        assert_eq!(
+            approval_with_turn.sanitize(),
+            Some(NotifyTarget {
+                hub_id: "hub-1".into(),
+                session_id: Some("sess-1".into()),
+                kind: NotifyTargetKind::Approval,
+                turn_id: None,
+                request_id: Some("req-1".into()),
+            })
+        );
     }
 }
