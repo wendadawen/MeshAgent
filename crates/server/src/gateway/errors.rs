@@ -58,6 +58,9 @@ impl From<WorkspaceError> for ErrorPayload {
     fn from(error: WorkspaceError) -> Self {
         match error {
             WorkspaceError::NotFound(path) => Self::new(ErrorCode::PathNotFound, path),
+            WorkspaceError::FileAccessDenied(detail) => {
+                Self::new(ErrorCode::FileAccessDenied, detail)
+            }
             WorkspaceError::InvalidPath(detail) => Self::new(ErrorCode::InvalidInput, detail),
             WorkspaceError::Io(detail) => Self::new(ErrorCode::Workspace, detail),
             WorkspaceError::Git(detail) => Self::new(ErrorCode::Workspace, detail),

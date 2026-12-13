@@ -16,6 +16,8 @@ pub enum WorkspaceError {
     NotFound(String),
     #[error("路径无效或无权访问: {0}")]
     InvalidPath(String),
+    #[error("禁止访问文件: {0}")]
+    FileAccessDenied(String),
     #[error("文件系统操作失败: {0}")]
     Io(String),
     #[error("Git 操作失败: {0}")]
@@ -93,7 +95,7 @@ pub trait GitOps: Send + Sync {
         search: Option<&str>,
     ) -> Result<GitGraphData, WorkspaceError>;
 
-    /// 读取工作区未提交改动的有界 diff 原文。
+    /// 路径与状态列表一致，相对于仓库根。仅未跟踪文件生成新增预览，受保护路径返回 FileAccessDenied。
     async fn git_diff(
         &self,
         dir: &Path,
