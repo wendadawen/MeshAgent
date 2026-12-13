@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-connector"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "mesh-protocol",
  "mesh-transport",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-desktop"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "mesh-connector",
@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-protocol"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-transport"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-updater"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
