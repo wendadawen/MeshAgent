@@ -266,7 +266,8 @@ impl NdjsonChannel {
         });
     }
 
-    /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID；异步后台采样绝不阻塞流式读循环与锁。
+    /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID；
+    /// 锁外等待本次采样完成，防止 `ToolStarted` 先于快照发出导致快速脱离的子进程逃逸。
     pub(crate) async fn observe_tool_start(&self) {
         let target = {
             let mut guard = self.turn.lock().await;
@@ -277,9 +278,7 @@ impl NdjsonChannel {
             })
         };
         if let Some(before) = target {
-            tokio::spawn(async move {
-                let _ = before.since().await;
-            });
+            let _ = before.since().await;
         }
     }
 
