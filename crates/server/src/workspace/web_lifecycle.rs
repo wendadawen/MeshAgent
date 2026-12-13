@@ -15,7 +15,7 @@ use crate::workspace::web_cdp::parse_cdp_target;
 use crate::workspace::web_http::{loopback_http_get, normalize_loopback_ws_url};
 
 impl WebPreviewManager {
-    /// 复用浏览器与登录态；仅在浏览器实例实际更换时恢复托管标签。
+    /// 复用浏览器与登录态；仅在浏览器实例实际更换时恢复托管标签，并返回当前会话已拥有的标签清单（为 0 时直接返回空列表，不自动打开空白页）。
     pub async fn ensure_browser(
         &self,
         owner_id: Option<&str>,
@@ -111,17 +111,7 @@ impl WebPreviewManager {
 
         let mut owners = self.tab_owners.lock().await;
         let live = self.raw_cdp_targets(port).await?;
-        let targets = owners.sync_and_filter(&live, owner_id);
-        if !targets.is_empty() {
-            return Ok(targets);
-        }
-        if let Some(owner) = owner_id
-            && let Some(claimed) = owners.claim_unowned_blank(&live, owner)
-        {
-            return Ok(vec![claimed]);
-        }
-        drop(owners);
-        Ok(vec![self.open_owned_tab(port, None, owner_id).await?])
+        Ok(owners.sync_and_filter(&live, owner_id))
     }
 
     async fn discover_preview_browser(&self) -> Option<(u16, String, bool)> {
@@ -170,6 +160,20 @@ impl WebPreviewManager {
     ) -> Result<CdpTargetInfo, WorkspaceError> {
         let _guard = self.browser.lock().await;
         self.check_instance(port).await?;
+        if url.is_none()
+            && let Some(owner) = owner_id
+        {
+            let live = self.raw_cdp_targets(port).await?;
+            if let Some(claimed) = self
+                .tab_owners
+                .lock()
+                .await
+                .claim_unowned_blank(&live, owner)
+            {
+                self.notify_targets_changed(owner, Some(claimed.id.clone()));
+                return Ok(claimed);
+            }
+        }
         self.open_owned_tab(port, url, owner_id).await
     }
 
@@ -270,4 +274,174 @@ async fn open_target(port: u16, url: Option<&str>) -> Result<CdpTargetInfo, Work
     let item = cdp_create_tab(port, url).await?;
     parse_cdp_target(&item)
         .ok_or_else(|| WorkspaceError::Io("新建标签页未返回有效的 CDP 调试地址".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use mesh_protocol::Event;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Mutex, broadcast, oneshot};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+
+    async fn read_req(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+            let Ok(byte) = socket.read_u8().await else {
+                break;
+            };
+            buf.push(byte);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn closing_last_tab_keeps_targets_empty_until_explicit_new_tab() -> Result<(), String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| e.to_string())?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let browser_url = format!("ws://127.0.0.1:{port}/devtools/browser/managed-empty");
+            let version = json!({ "webSocketDebuggerUrl": browser_url }).to_string();
+            let pages = Arc::new(Mutex::new(vec![
+                json!({
+                    "id": "t-init", "type": "page", "title": "Blank", "url": "about:blank",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-init"),
+                }),
+                json!({
+                    "id": "t-only", "type": "page", "title": "Docs", "url": "https://docs.test",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-only"),
+                }),
+            ]));
+            let new_tab_calls = Arc::new(AtomicUsize::new(0));
+            let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+            let (pages_srv, new_calls_srv) = (Arc::clone(&pages), Arc::clone(&new_tab_calls));
+            let server = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut socket, _)) = accepted else { break };
+                            let version = version.clone();
+                            let pages = Arc::clone(&pages_srv);
+                            let new_calls = Arc::clone(&new_calls_srv);
+                            tokio::spawn(async move {
+                                let mut peek = [0u8; 512];
+                                let Ok(n) = socket.peek(&mut peek).await else { return };
+                                if String::from_utf8_lossy(&peek[..n]).to_ascii_lowercase().contains("upgrade: websocket") {
+                                    if let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await {
+                                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                            if let Ok(cmd) = serde_json::from_str::<Value>(&text)
+                                                && let Some(id) = cmd.get("id").and_then(Value::as_u64)
+                                            {
+                                                let _ = ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string().into())).await;
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                let req = read_req(&mut socket).await;
+                                let first = req.lines().next().unwrap_or("");
+                                let body = if first.starts_with("GET /json/version ") {
+                                    version
+                                } else if first.starts_with("GET /json/list ") {
+                                    Value::Array(pages.lock().await.clone()).to_string()
+                                } else if let Some(rest) = first.strip_prefix("GET /json/close/") {
+                                    let tid = rest.split_whitespace().next().unwrap_or("");
+                                    pages.lock().await.retain(|item| item.get("id").and_then(Value::as_str) != Some(tid));
+                                    "Target is closing".into()
+                                } else if first.starts_with("PUT /json/new") || first.starts_with("GET /json/new") {
+                                    let n = new_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let id = format!("t-new-{n}");
+                                    let item = json!({
+                                        "id": id, "type": "page", "title": "New", "url": "about:blank",
+                                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/t-new-{n}"),
+                                    });
+                                    pages.lock().await.push(item.clone());
+                                    item.to_string()
+                                } else {
+                                    "{}".into()
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!("mesh-web-empty-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            let (tx, mut rx) = broadcast::channel(16);
+            let manager = WebPreviewManager::new(dir.clone(), tx);
+            manager.last_port.store(port, Ordering::Relaxed);
+            {
+                let mut owners = manager.tab_owners.lock().await;
+                owners.select_browser(&browser_url, true, &[]);
+                owners.register("t-only", "root-a", Some("https://docs.test"));
+            }
+
+            let before = manager
+                .activate_browser(port, true, Some("root-a"))
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].id, "t-only");
+
+            // 关闭最后一个标签页后，再次 activate_browser / ensure_browser 不得自动补开 about:blank。
+            manager
+                .cdp_close_tab(port, "t-only")
+                .await
+                .map_err(|e| e.to_string())?;
+            let changed = rx.try_recv().map_err(|e| e.to_string())?;
+            assert!(matches!(
+                changed.event,
+                Event::WebTargetsChanged {
+                    ref owner_id,
+                    active_target_id: None
+                } if owner_id == "root-a"
+            ));
+            let after_close = manager
+                .activate_browser(port, true, Some("root-a"))
+                .await
+                .map_err(|e| e.to_string())?;
+            assert!(after_close.is_empty(), "关闭最后一个标签后 targets 必须保持为空");
+            assert_eq!(new_tab_calls.load(Ordering::SeqCst), 0);
+
+            // 只有显式调用 cdp_new_tab 才新建空白页。
+            let created = manager
+                .cdp_new_tab(port, None, Some("root-a"))
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(created.id, "t-new-1");
+            assert_eq!(new_tab_calls.load(Ordering::SeqCst), 1);
+            let after_new = manager
+                .activate_browser(port, true, Some("root-a"))
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(after_new.len(), 1);
+            assert_eq!(after_new[0].id, "t-new-1");
+
+            manager.monitor.lock().await.take();
+            let _ = stop_tx.send(());
+            let _ = server.await;
+            let _ = std::fs::remove_dir_all(dir);
+            Ok(())
+        })
+        .await
+        .map_err(|_| "测试超时".to_owned())?
+    }
 }

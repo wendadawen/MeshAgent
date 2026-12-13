@@ -389,3 +389,147 @@ async fn restricted_rows_never_count_as_paired_or_get_promoted() -> Result<(), S
     assert!(store.list_links().await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn checkpoint_handoff_queries_and_batched_resume_commit() -> Result<(), StoreError> {
+    use mesh_protocol::{ContextResetKind, TurnKind};
+
+    let store = SqliteStore::open_in_memory().await?;
+    let mut s = sample_session("s1", "索引查询测试", "/tmp", 10, false);
+    store.save_session(&s).await?;
+
+    // 空会话：无断点、无可交接事件。
+    assert_eq!(store.latest_checkpoint_seq("s1", "ext-1").await?, None);
+    assert!(!store.has_handoff_events_after("s1", 0).await?);
+
+    // 写入一组非交接控制事件，仍不算存在可交接对话历史。
+    store
+        .append_event(
+            Some("s1"),
+            Event::SessionUpdated {
+                session: Box::new(s.clone()),
+            },
+        )
+        .await?;
+    assert!(!store.has_handoff_events_after("s1", 0).await?);
+
+    // 正常回合结束后：可查到交接事件与精确断点序号。
+    let u1 = store
+        .append_event(
+            Some("s1"),
+            Event::UserMessage {
+                text: "第一问".into(),
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let f1 = store
+        .append_event(
+            Some("s1"),
+            Event::TurnFinished {
+                turn_id: "t1".into(),
+                ok: true,
+                interrupted: false,
+                error: None,
+                duration_ms: 10,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+                external_id: Some("ext-1".into()),
+            },
+        )
+        .await?;
+    assert!(store.has_handoff_events_after("s1", 0).await?);
+    assert!(!store.has_handoff_events_after("s1", u1.seq).await?);
+    assert_eq!(
+        store.latest_checkpoint_seq("s1", "ext-1").await?,
+        Some(f1.seq)
+    );
+
+    // 失败轮次仅在 external_id 匹配时可作为断点；切换/清屏/Switch 重置后旧断点被阻断。
+    let f_other = store
+        .append_event(
+            Some("s1"),
+            Event::TurnFinished {
+                turn_id: "t2".into(),
+                ok: false,
+                interrupted: false,
+                error: None,
+                duration_ms: 5,
+                wait_ms: 0,
+                model: None,
+                provider: None,
+                usage: None,
+                external_id: Some("ext-other".into()),
+            },
+        )
+        .await?;
+    assert_eq!(
+        store.latest_checkpoint_seq("s1", "ext-1").await?,
+        Some(f1.seq)
+    );
+    assert_eq!(
+        store.latest_checkpoint_seq("s1", "ext-other").await?,
+        Some(f_other.seq)
+    );
+
+    store
+        .append_event(
+            Some("s1"),
+            Event::ContextUpdated {
+                used: 0,
+                limit: 0,
+                measured: Some(false),
+                reset: Some(ContextResetKind::Switch),
+            },
+        )
+        .await?;
+    assert_eq!(store.latest_checkpoint_seq("s1", "ext-1").await?, None);
+
+    store
+        .append_event(Some("s1"), Event::SessionCleared)
+        .await?;
+    assert!(!store.has_handoff_events_after("s1", 0).await?);
+
+    // 合批落盘：clear_auto_continue_paused=false 保留暂停标记；为 true 时同事务原子清除并落盘多事件。
+    assert!(store.set_auto_continue_paused("s1", true).await?);
+    s.status = SessionStatus::Running;
+    let keep = store
+        .save_session_events_and_resume(
+            &s,
+            vec![Event::TurnStarted {
+                turn_id: "t3".into(),
+                kind: TurnKind::System,
+            }],
+            false,
+        )
+        .await?;
+    assert_eq!(keep.len(), 1);
+    assert!(store.is_auto_continue_paused("s1").await?);
+
+    let cleared = store
+        .save_session_events_and_resume(
+            &s,
+            vec![
+                Event::SessionUpdated {
+                    session: Box::new(s.clone()),
+                },
+                Event::UserMessage {
+                    text: "继续".into(),
+                    images: Vec::new(),
+                },
+                Event::TurnStarted {
+                    turn_id: "t4".into(),
+                    kind: TurnKind::Chat,
+                },
+            ],
+            true,
+        )
+        .await?;
+    assert_eq!(cleared.len(), 3);
+    assert!(cleared[0].seq < cleared[1].seq && cleared[1].seq < cleared[2].seq);
+    assert!(!store.is_auto_continue_paused("s1").await?);
+    assert!(store.has_handoff_events_after("s1", 0).await?);
+    Ok(())
+}

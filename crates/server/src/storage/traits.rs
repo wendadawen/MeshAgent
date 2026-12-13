@@ -50,6 +50,19 @@ pub trait Store: Send + Sync {
         session: &Session,
         events: Vec<Event>,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 原子写入会话快照与一组会话事件；当 `clear_auto_continue_paused` 为真时，在同一事务内解除协作自动继续暂停标记。
+    async fn save_session_events_and_resume(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+        clear_auto_continue_paused: bool,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let envelopes = self.save_session_events(session, events).await?;
+        if clear_auto_continue_paused {
+            let _ = self.set_auto_continue_paused(&session.id, false).await?;
+        }
+        Ok(envelopes)
+    }
     async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError>;
     async fn list_sessions(
         &self,
@@ -148,6 +161,18 @@ pub trait Store: Send + Sync {
         &self,
         session_id: &str,
     ) -> Result<Vec<EventEnvelope>, StoreError>;
+    /// 通过索引查询会话在最近一次清屏/切换边界之后的最新匹配回合结束序号（用于切换 Agent 保存原线程断点）。
+    async fn latest_checkpoint_seq(
+        &self,
+        session_id: &str,
+        external_id: &str,
+    ) -> Result<Option<u64>, StoreError>;
+    /// 通过覆盖索引判断会话在 `max(after_seq, 最近清屏序号)` 之后是否存在可交接事件（避免切换时全表扫描）。
+    async fn has_handoff_events_after(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<bool, StoreError>;
     /// 已配对 Link 与凭证管理。
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError>;
     async fn get_link(&self, link_id: &str) -> Result<Option<LinkInfo>, StoreError>;

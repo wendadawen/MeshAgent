@@ -165,11 +165,9 @@ impl LiveState {
         } else {
             SessionStatus::Error
         };
-        if ok && !interrupted && !self.session.archived {
-            self.session.unread = true;
-        } else if !ok {
-            self.session.unread = false;
-        }
+        // 非打断、未归档的顶层会话无论成功或出错均标为未读；附着子会话与被打断回合保持已读。
+        self.session.unread =
+            !interrupted && !self.session.archived && self.session.parent_id.is_none();
         let now = now_ms();
         self.session.updated_at = now;
         self.mark_active(now);
@@ -183,6 +181,16 @@ impl LiveState {
             hold_queue,
             reset_failed_handoff_driver,
         })
+    }
+
+    /// 递增驱动代际并清理进程存活字段，返回被分离的驱动与需要对外广播的会话快照。
+    fn take_driver(&mut self) -> (Option<Arc<dyn DriverSession>>, Option<Session>) {
+        self.driver_gen = self.driver_gen.saturating_add(1);
+        let was_alive = self.session.process_alive;
+        self.session.process_alive = false;
+        self.driver_started_at = None;
+        self.applied_auto_compact = None;
+        (self.driver.take(), was_alive.then(|| self.session.clone()))
     }
 
     /// 统一刷新活跃时间戳：单调时钟与墙钟同步推进，杜绝两套时钟分叉。
@@ -246,10 +254,7 @@ impl LiveSession {
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
-            if engine
-                .shutting_down
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
+            if is_shutting_down(engine) {
                 return Err(SessionError::Provider(
                     "Hub 正在停机，已拒绝启动新进程".into(),
                 ));
@@ -277,11 +282,7 @@ impl LiveSession {
                 }
                 state.mcp_dirty = false;
                 if state.driver.is_some() {
-                    state.driver_gen = state.driver_gen.wrapping_add(1);
-                    state.session.process_alive = false;
-                    state.driver_started_at = None;
-                    state.applied_auto_compact = None;
-                    state.driver.take()
+                    state.take_driver().0
                 } else {
                     None
                 }
@@ -350,10 +351,7 @@ impl LiveSession {
             let now = now_ms();
             let (generation, session_to_emit) = {
                 let mut state = self.inner.lock().await;
-                if engine
-                    .shutting_down
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
+                if is_shutting_down(engine) {
                     drop(state);
                     stop_driver(driver).await;
                     return Err(SessionError::Provider(
@@ -431,16 +429,7 @@ impl LiveSession {
             {
                 return false;
             }
-            state.driver_gen = state.driver_gen.saturating_add(1);
-            state.driver_started_at = None;
-            state.applied_auto_compact = None;
-            let emit = if state.session.process_alive {
-                state.session.process_alive = false;
-                Some(state.session.clone())
-            } else {
-                None
-            };
-            (state.driver.take(), emit)
+            state.take_driver()
         };
         if let Some(driver) = driver {
             stop_driver(driver).await;
@@ -452,21 +441,25 @@ impl LiveSession {
         false
     }
 
-    pub(super) async fn force_stop(&self) -> Option<Session> {
-        let (driver, session_to_emit) = {
-            let mut state = self.inner.lock().await;
-            state.driver_gen = state.driver_gen.saturating_add(1);
-            let was_alive = state.session.process_alive;
-            state.session.process_alive = false;
-            state.driver_started_at = None;
-            state.applied_auto_compact = None;
-            let emit = was_alive.then(|| state.session.clone());
-            (state.driver.take(), emit)
-        };
+    async fn detach_driver(&self, wait: bool) -> Option<Session> {
+        let (driver, session_to_emit) = self.inner.lock().await.take_driver();
         if let Some(driver) = driver {
-            stop_driver(driver).await;
+            if wait {
+                stop_driver(driver).await;
+            } else {
+                tokio::spawn(stop_driver(driver));
+            }
         }
         session_to_emit
+    }
+
+    pub(super) async fn force_stop(&self) -> Option<Session> {
+        self.detach_driver(true).await
+    }
+
+    /// 立即分离旧驱动并在后台异步终止子进程，避免切换 Agent 阻塞等待旧 CLI 退出。
+    pub(super) async fn detach_driver_async(&self) -> Option<Session> {
+        self.detach_driver(false).await
     }
 
     /// 强制停止驱动，并在进程存活标记发生变化时对外广播最新会话状态。
@@ -475,6 +468,12 @@ impl LiveSession {
             let _ = engine::publish_session(engine, &session).await;
         }
     }
+}
+
+fn is_shutting_down(engine: &Engine) -> bool {
+    engine
+        .shutting_down
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 pub(super) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessage> {

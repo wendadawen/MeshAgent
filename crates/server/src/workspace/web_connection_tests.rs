@@ -170,13 +170,18 @@ async fn cdp_targets_and_unmanaged_activate_isolate_unknown_and_concurrent_sessi
         assert_eq!(b_targets.len(), 1);
         assert_eq!(b_targets[0].id, "t-b");
 
-        // 外部浏览器上无归属空白页不能被新会话抢占，应新建自有标签。
+        // 新会话接入时仅返回其名下已有标签（为 0 时保持为空，不抢占无归属空白页也不自动新建）；仅显式新建才打开自有标签。
         let c_targets = manager
             .activate_browser(port, false, Some("root-c"))
             .await
             .unwrap();
-        assert_eq!(c_targets.len(), 1);
-        assert_eq!(c_targets[0].id, "t-c");
+        assert!(c_targets.is_empty());
+        assert_eq!(manager.tab_owners.lock().await.owner_of("t-blank"), None);
+        let created_target = manager
+            .cdp_new_tab(port, None, Some("root-c"))
+            .await
+            .unwrap();
+        assert_eq!(created_target.id, "t-c");
         assert_eq!(manager.tab_owners.lock().await.owner_of("t-blank"), None);
 
         manager.monitor.lock().await.take();

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mesh_protocol::{
     ApprovalRequest, Event, EventEnvelope, ImageAttachment, ProviderKind, QuestionRequest,
@@ -19,7 +19,7 @@ use crate::sessions::handoff::{self, SwitchAgentParams};
 use crate::sessions::live::{self, LiveSession, is_busy};
 use crate::sessions::records::CreateParams;
 use crate::sessions::telemetry;
-use crate::sessions::turn::{begin_turn, enqueue};
+use crate::sessions::turn::{begin_chat_turn, enqueue};
 use crate::storage::Store;
 
 /// 默认空闲休眠分钟数（回收后下次发消息按 `external_id` 自动恢复）。
@@ -286,13 +286,18 @@ impl SessionManager {
         images: Vec<ImageAttachment>,
         steer: bool,
     ) -> Result<(bool, Option<String>), SessionError> {
+        let started_at = Instant::now();
         let text = text.trim();
         if text.is_empty() && images.is_empty() {
             return Err(SessionError::InvalidInput("消息不能为空".into()));
         }
+        let images_count = images.len();
+        let images_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
         let live = self.live_for(session_id).await?;
         live.touch().await;
+        let lock_started = Instant::now();
         let _action = live.action.lock().await;
+        let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
         let (busy, is_top_level, deferred_resolved) = {
             let mut state = live.inner.lock().await;
             if state.session.archived {
@@ -335,21 +340,45 @@ impl SessionManager {
             }
         }
         if busy {
-            if steer && crate::sessions::turn::try_steer(&self.engine, &live, text, &images).await?
-            {
-                self.clear_auto_continue_paused(session_id, is_top_level)
-                    .await?;
-                return Ok((false, None));
-            }
-            let queue_id = enqueue(&self.engine, &live, text.to_owned(), images).await?;
+            let steered = steer
+                && crate::sessions::turn::try_steer(&self.engine, &live, text, &images).await?;
+            let queue_id = if steered {
+                None
+            } else {
+                Some(enqueue(&self.engine, &live, text.to_owned(), images).await?)
+            };
             self.clear_auto_continue_paused(session_id, is_top_level)
                 .await?;
-            return Ok((true, Some(queue_id)));
+            let total_ms = started_at.elapsed().as_millis() as u64;
+            tracing::debug!(
+                session_id,
+                busy = true,
+                steered,
+                lock_wait_ms,
+                total_ms,
+                images_count,
+                images_bytes,
+                "send_message 忙碌路径完成"
+            );
+            return Ok((queue_id.is_some(), queue_id));
         }
+        let ensure_started = Instant::now();
         live.ensure_driver(&self.engine).await?;
-        self.clear_auto_continue_paused(session_id, is_top_level)
-            .await?;
-        begin_turn(&self.engine, &live, text, images).await?;
+        let driver_ensure_ms = ensure_started.elapsed().as_millis() as u64;
+        let timing = begin_chat_turn(&self.engine, &live, text, images, is_top_level).await?;
+        let total_ms = started_at.elapsed().as_millis() as u64;
+        tracing::debug!(
+            session_id,
+            lock_wait_ms,
+            driver_ensure_ms,
+            handoff_ms = timing.handoff_ms,
+            db_ms = timing.db_ms,
+            send_turn_ms = timing.send_turn_ms,
+            total_ms,
+            images_count,
+            images_bytes,
+            "send_message 回合启动完成"
+        );
         Ok((false, None))
     }
 
@@ -377,8 +406,6 @@ impl SessionManager {
         };
         // 空闲态先拉起驱动，成功后再出队发送，确保拉起失败时不丢排队消息。
         live.ensure_driver(&self.engine).await?;
-        self.clear_auto_continue_paused(session_id, is_top_level)
-            .await?;
         let (removed, sid, queue) = {
             let mut state = live.inner.lock().await;
             let Some(pos) = state.queue.iter().position(|item| item.id == queue_id) else {
@@ -395,7 +422,14 @@ impl SessionManager {
             )
         };
         engine::publish(&self.engine, Some(&sid), Event::QueueUpdated { queue }).await?;
-        begin_turn(&self.engine, &live, &removed.text, removed.images).await?;
+        begin_chat_turn(
+            &self.engine,
+            &live,
+            &removed.text,
+            removed.images,
+            is_top_level,
+        )
+        .await?;
         Ok((false, None))
     }
 

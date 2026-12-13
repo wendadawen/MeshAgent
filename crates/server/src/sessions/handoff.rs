@@ -2,9 +2,7 @@
 
 use std::path::PathBuf;
 
-use mesh_protocol::{
-    AgentProfile, ContextResetKind, Event, EventEnvelope, ProviderKind, Session, SessionStatus,
-};
+use mesh_protocol::{AgentProfile, Event, EventEnvelope, ProviderKind, Session, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
@@ -14,7 +12,11 @@ use crate::sessions::handoff_render::{
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::records::resolve_provider_model;
 
-const HANDOFF_BATCH_SIZE: u32 = 2000;
+const HANDOFF_BATCH_SIZE: u32 = 1000;
+/// 单次交接向回扫描的持久化事件条数上限，避免超长会话（数十万事件）扫全表卡顿。
+const HANDOFF_MAX_SCAN_EVENTS: usize = 4000;
+/// 单次交接向回扫描累计保留的事件正文体量上限（8 MiB），避免巨型工具输出耗尽内存。
+const HANDOFF_MAX_COLLECT_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const HANDOFF_ARCHIVE: &str = "handoff-raw.md";
 
 pub(super) fn archive_path(data_dir: &std::path::Path, session_id: &str) -> PathBuf {
@@ -28,6 +30,32 @@ pub(super) struct PendingHandoff {
     inline: String,
     pub archive_path: Option<String>,
     dialogue_preserved: bool,
+    history_truncated: bool,
+}
+
+struct LoadedHandoffEvents {
+    events: Vec<EventEnvelope>,
+    truncated: bool,
+}
+
+fn event_text_bytes(event: &Event) -> usize {
+    match event {
+        Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => text.len(),
+        Event::TextDelta { text } => text.len(),
+        Event::ToolStarted {
+            name,
+            input_summary,
+            ..
+        } => name.len() + input_summary.len(),
+        Event::ToolFinished {
+            output_summary,
+            input_summary,
+            ..
+        } => output_summary.len() + input_summary.as_deref().map_or(0, str::len),
+        Event::QuestionRequested { request } => request.prompt.len(),
+        Event::QuestionResolved { answer, .. } => answer.len(),
+        _ => 64,
+    }
 }
 
 /// 会话中途切换 Agent 的入参。
@@ -41,30 +69,41 @@ pub struct SwitchAgentParams {
     pub context_tier: Option<String>,
 }
 
-/// 通过游标向前分页加载自最近一次 `/clear` 之后的完整会话事件，避免被流式 delta 数量截断。
+/// 通过游标从尾部有界向前分页加载最近一次 `/clear` 之后的会话事件，严格限制扫描行数与体量。
 async fn load_events_since_clear(
     engine: &Engine,
     session_id: &str,
     after_seq: u64,
-) -> Result<Vec<EventEnvelope>, SessionError> {
+) -> Result<LoadedHandoffEvents, SessionError> {
     let mut batches: Vec<Vec<EventEnvelope>> = Vec::new();
     let mut before_seq: Option<u64> = None;
     let mut total = 0usize;
+    let mut scanned = 0usize;
+    let mut collected_bytes = 0usize;
+    let mut truncated = false;
 
     loop {
+        let remaining = HANDOFF_MAX_SCAN_EVENTS.saturating_sub(scanned);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let limit = (remaining as u32).min(HANDOFF_BATCH_SIZE);
         let batch = engine
             .store
-            .list_session_events_before(session_id, before_seq, HANDOFF_BATCH_SIZE)
+            .list_session_events_before(session_id, before_seq, limit)
             .await
             .map_err(engine::map_store)?;
         if batch.is_empty() {
             break;
         }
+        let raw_len = batch.len();
+        scanned = scanned.saturating_add(raw_len);
         let reached_clear = batch
             .iter()
             .any(|e| matches!(e.event, Event::SessionCleared));
         before_seq = batch.first().map(|e| e.seq);
-        let done = batch.len() < HANDOFF_BATCH_SIZE as usize
+        let reached_boundary = raw_len < limit as usize
             || reached_clear
             || before_seq.is_some_and(|seq| seq <= after_seq);
         let batch: Vec<_> = batch
@@ -88,12 +127,17 @@ async fn load_events_since_clear(
                     | Event::TurnFinished { .. } => {}
                     _ => return None,
                 }
+                collected_bytes = collected_bytes.saturating_add(event_text_bytes(&env.event));
                 Some(env)
             })
             .collect();
         total = total.saturating_add(batch.len());
         batches.push(batch);
-        if done {
+        if reached_boundary {
+            break;
+        }
+        if scanned >= HANDOFF_MAX_SCAN_EVENTS || collected_bytes >= HANDOFF_MAX_COLLECT_BYTES {
+            truncated = true;
             break;
         }
     }
@@ -102,7 +146,10 @@ async fn load_events_since_clear(
     for batch in batches.into_iter().rev() {
         all.extend(batch);
     }
-    Ok(all)
+    Ok(LoadedHandoffEvents {
+        events: all,
+        truncated,
+    })
 }
 
 pub(super) async fn build_handoff_context(
@@ -110,8 +157,8 @@ pub(super) async fn build_handoff_context(
     session_id: &str,
     after_seq: u64,
 ) -> Result<Option<PendingHandoff>, SessionError> {
-    let events = load_events_since_clear(engine, session_id, after_seq).await?;
-    let rendered = render_budgeted_transcript(&events);
+    let loaded = load_events_since_clear(engine, session_id, after_seq).await?;
+    let rendered = render_budgeted_transcript(&loaded.events);
     if rendered.inline.trim().is_empty() {
         return Ok(None);
     }
@@ -123,6 +170,7 @@ pub(super) async fn build_handoff_context(
         inline: rendered.inline,
         archive_path,
         dialogue_preserved: rendered.dialogue_preserved,
+        history_truncated: loaded.truncated,
     }))
 }
 
@@ -152,7 +200,7 @@ pub(super) async fn wrap_with_handoff(
     handoff: &PendingHandoff,
     user_text: &str,
 ) -> Result<String, SessionError> {
-    let note = match &handoff.archive_path {
+    let mut note = match &handoff.archive_path {
         Some(path) if handoff.dialogue_preserved => {
             format!("工具记录已节选，完整原文在 `{path}`。")
         }
@@ -161,6 +209,9 @@ pub(super) async fn wrap_with_handoff(
         ),
         None => String::new(),
     };
+    if handoff.history_truncated {
+        note.push_str("更早的历史事件超出交接窗口，下方仅包含最近记录。");
+    }
     let prompt = handoff_message(&note, &handoff.inline, user_text);
     if prompt.len() <= COMBINED_MAX_BYTES {
         return Ok(prompt);
@@ -255,10 +306,12 @@ pub(super) async fn switch_agent(
                 .map(|id| (id, profile.through_seq))
         });
     let after_seq = target_thread.as_ref().map_or(0, |(_, seq)| *seq);
-    let handoff = build_handoff_context(engine, &prev.id, after_seq).await?;
-    let handoff_path = handoff
-        .as_ref()
-        .and_then(|handoff| handoff.archive_path.clone());
+    // 切换主路径仅走索引检查是否存在待交接事件，真正构建交接与写归档延迟至下一轮发消息时按需执行。
+    let has_handoff = engine
+        .store
+        .has_handoff_events_after(&prev.id, after_seq)
+        .await
+        .map_err(engine::map_store)?;
     let checkpoint = checkpoint_for(engine, &prev, &profiles).await?;
     profiles.retain(|profile| profile.provider != prev.provider);
     profiles.push(checkpoint);
@@ -273,15 +326,15 @@ pub(super) async fn switch_agent(
     updated.context_tier = context_tier;
     updated.external_id = target_thread.map(|(id, _)| id);
     updated.agent_profiles = Some(profiles);
-    updated.handoff_after_seq = handoff.as_ref().map(|_| after_seq);
+    updated.handoff_after_seq = has_handoff.then_some(after_seq);
     updated.context_used = None;
     updated.context_limit = 0;
     updated.status = SessionStatus::Idle;
     updated.process_alive = false;
     updated.updated_at = now_ms();
 
-    // 旧驱动停下后仍可按原 ID 续聊，切换结果和注记在同一事务里落盘。
-    let _ = live.force_stop().await;
+    // 旧驱动立即分离并在后台异步退出，切换结果和注记在同一事务里落盘。
+    let _ = live.detach_driver_async().await;
     let _publish = engine.publish_lock.lock().await;
     let events = engine
         .store
@@ -295,7 +348,7 @@ pub(super) async fn switch_agent(
                     from_provider: prev.provider,
                     to_provider: params.provider,
                     to_model: model,
-                    handoff_path,
+                    handoff_path: None,
                     resumed: Some(resumed),
                 },
             ],
@@ -304,7 +357,7 @@ pub(super) async fn switch_agent(
         .map_err(engine::map_store)?;
     {
         let mut state = live.inner.lock().await;
-        state.pending_handoff = handoff;
+        state.pending_handoff = None;
         state.pending_questions.clear();
         state.in_flight_handoff = None;
         state.session = updated.clone();
@@ -332,31 +385,12 @@ async fn checkpoint_for(
                         && profile.external_id.as_deref() == Some(external_id)
                 })
                 .map_or(0, |profile| profile.through_seq);
-            let telemetry = engine
+            engine
                 .store
-                .list_session_telemetry_events(&session.id)
+                .latest_checkpoint_seq(&session.id, external_id)
                 .await
-                .map_err(engine::map_store)?;
-            telemetry
-                .iter()
-                .rev()
-                .take_while(|env| {
-                    !matches!(
-                        env.event,
-                        Event::SessionCleared
-                            | Event::AgentSwitched { .. }
-                            | Event::ContextUpdated {
-                                reset: Some(ContextResetKind::Switch),
-                                ..
-                            }
-                    )
-                })
-                .find(|env| {
-                    matches!(&env.event,
-                    Event::TurnFinished { ok, external_id: id, .. }
-                    if *ok || id.as_deref() == Some(external_id))
-                })
-                .map_or(inherited, |env| env.seq)
+                .map_err(engine::map_store)?
+                .unwrap_or(inherited)
         };
     }
     Ok(AgentProfile {
@@ -380,8 +414,8 @@ async fn save_archive(
     if after_seq == 0 {
         return write_raw_archive(engine, session_id, raw).await;
     }
-    let events = load_events_since_clear(engine, session_id, 0).await?;
-    let full = render_full_transcript(&events);
+    let loaded = load_events_since_clear(engine, session_id, 0).await?;
+    let full = render_full_transcript(&loaded.events);
     write_raw_archive(engine, session_id, &full).await
 }
 

@@ -16,6 +16,7 @@ mod codec;
 mod collab;
 mod collab_lifecycle;
 mod links;
+mod queries;
 
 use codec::{
     EventRow, SESSION_COLS, SessionRow, as_i64, as_u64, codec_err, like_pattern, query_err,
@@ -152,18 +153,22 @@ impl Store for SqliteStore {
         session: &Session,
         events: Vec<Event>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(query_err)?;
-        codec::write_session(&mut *tx, session).await?;
-        let mut envelopes = Vec::with_capacity(events.len());
-        for event in events {
-            envelopes.push(codec::write_event(&mut *tx, Some(&session.id), event).await?);
-        }
-        tx.commit().await.map_err(query_err)?;
-        Ok(envelopes)
+        queries::save_session_events_and_resume(&self.pool, session, events, false).await
+    }
+
+    async fn save_session_events_and_resume(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+        clear_auto_continue_paused: bool,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        queries::save_session_events_and_resume(
+            &self.pool,
+            session,
+            events,
+            clear_auto_continue_paused,
+        )
+        .await
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Option<Session>, StoreError> {
@@ -468,6 +473,22 @@ impl Store for SqliteStore {
         .await
         .map_err(query_err)?;
         rows.into_iter().map(EventRow::into_envelope).collect()
+    }
+
+    async fn latest_checkpoint_seq(
+        &self,
+        session_id: &str,
+        external_id: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        queries::latest_checkpoint_seq(&self.pool, session_id, external_id).await
+    }
+
+    async fn has_handoff_events_after(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<bool, StoreError> {
+        queries::has_handoff_events_after(&self.pool, session_id, after_seq).await
     }
 
     async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {

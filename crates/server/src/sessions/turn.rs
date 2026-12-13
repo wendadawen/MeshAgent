@@ -32,6 +32,14 @@ fn title_from_message(text: &str, images: &[ImageAttachment]) -> Option<String> 
     (!title.is_empty()).then_some(title)
 }
 
+/// 单轮启动各阶段耗时（毫秒），供 `send_message` 与回合启动诊断日志汇总。
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct TurnLaunchTiming {
+    pub handoff_ms: u64,
+    pub db_ms: u64,
+    pub send_turn_ms: u64,
+}
+
 /// 启动新一轮对话（支持文本 + 图片）；若底层驱动拉起失败则立即回滚状态为 `Error`。
 pub(super) async fn begin_turn(
     engine: &Engine,
@@ -39,8 +47,30 @@ pub(super) async fn begin_turn(
     text: &str,
     images: Vec<ImageAttachment>,
 ) -> Result<(), SessionError> {
-    begin_turn_with_kind(engine, live, TurnKind::Chat, text, images, None, true).await?;
+    begin_chat_turn(engine, live, text, images, false).await?;
     Ok(())
+}
+
+/// 启动用户触发的新一轮对话，并在同一事务内按需解除顶层会话的协作自动继续暂停标记。
+pub(super) async fn begin_chat_turn(
+    engine: &Engine,
+    live: &LiveSession,
+    text: &str,
+    images: Vec<ImageAttachment>,
+    clear_auto_continue_paused: bool,
+) -> Result<TurnLaunchTiming, SessionError> {
+    let (_, timing) = begin_turn_with_kind(
+        engine,
+        live,
+        TurnKind::Chat,
+        text,
+        images,
+        None,
+        true,
+        clear_auto_continue_paused,
+    )
+    .await?;
+    Ok(timing)
 }
 
 /// 启动一轮 Hub 系统唤醒回合（独立定时器/后台任务完工沿用原行为，不覆盖未命名会话标题）。
@@ -49,7 +79,17 @@ pub(super) async fn begin_system_turn(
     live: &LiveSession,
     text: &str,
 ) -> Result<(), SessionError> {
-    begin_turn_with_kind(engine, live, TurnKind::System, text, Vec::new(), None, true).await?;
+    begin_turn_with_kind(
+        engine,
+        live,
+        TurnKind::System,
+        text,
+        Vec::new(),
+        None,
+        true,
+        false,
+    )
+    .await?;
     Ok(())
 }
 
@@ -67,6 +107,7 @@ pub(super) async fn begin_collab_continue_turn(
         Vec::new(),
         None,
         false,
+        false,
     )
     .await?;
     Ok(())
@@ -80,11 +121,21 @@ pub(super) async fn begin_collab_turn(
     text: &str,
     dispatch: CollabDispatch,
 ) -> Result<CollabTurn, SessionError> {
-    begin_turn_with_kind(engine, live, kind, text, Vec::new(), Some(dispatch), true)
-        .await?
-        .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
+    let (saved, _) = begin_turn_with_kind(
+        engine,
+        live,
+        kind,
+        text,
+        Vec::new(),
+        Some(dispatch),
+        true,
+        false,
+    )
+    .await?;
+    saved.ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn begin_turn_with_kind(
     engine: &Engine,
     live: &LiveSession,
@@ -93,11 +144,16 @@ pub(super) async fn begin_turn_with_kind(
     images: Vec<ImageAttachment>,
     collab: Option<CollabDispatch>,
     record_user_message: bool,
-) -> Result<Option<CollabTurn>, SessionError> {
+    clear_auto_continue_paused: bool,
+) -> Result<(Option<CollabTurn>, TurnLaunchTiming), SessionError> {
+    let started_at = Instant::now();
+    let images_count = images.len();
+    let images_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
     let (pending, session) = {
         let mut state = live.inner.lock().await;
         (state.pending_handoff.take(), state.session.clone())
     };
+    let handoff_started = Instant::now();
     let handoff = match (pending, session.handoff_after_seq) {
         (None, Some(seq)) => build_handoff_context(engine, &session.id, seq).await?,
         (pending, _) => pending,
@@ -116,12 +172,21 @@ pub(super) async fn begin_turn_with_kind(
         }
         text.to_owned()
     };
+    let handoff_ms = handoff_started.elapsed().as_millis() as u64;
     let input = TurnInput {
         text: driver_text,
         images: images.clone(),
     };
     let user_payload = record_user_message.then_some((text, images));
-    let (driver, saved_collab) = match reserve_turn(engine, live, kind, user_payload, collab).await
+    let (driver, saved_collab, db_ms) = match reserve_turn(
+        engine,
+        live,
+        kind,
+        user_payload,
+        collab,
+        clear_auto_continue_paused,
+    )
+    .await
     {
         Ok(reserved) => reserved,
         Err(err) => {
@@ -135,42 +200,51 @@ pub(super) async fn begin_turn_with_kind(
     if let Some(ctx) = handoff {
         live.inner.lock().await.in_flight_handoff = Some(ctx);
     }
+    let send_started = Instant::now();
     let outcome = driver.send_turn(input).await;
+    let send_turn_ms = send_started.elapsed().as_millis() as u64;
     finish_launch(engine, live, saved_collab.as_ref(), outcome).await?;
-    Ok(saved_collab)
+    let total_ms = started_at.elapsed().as_millis() as u64;
+    tracing::debug!(
+        session_id = %session.id,
+        ?kind,
+        handoff_ms,
+        db_ms,
+        send_turn_ms,
+        total_ms,
+        images_count,
+        images_bytes,
+        "launch_turn 回合启动完成"
+    );
+    Ok((
+        saved_collab,
+        TurnLaunchTiming {
+            handoff_ms,
+            db_ms,
+            send_turn_ms,
+        },
+    ))
 }
 
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(engine: &Engine, live: &LiveSession) -> Result<(), SessionError> {
-    let (driver, _) = reserve_turn(engine, live, TurnKind::Compact, None, None).await?;
+    let (driver, _, _) = reserve_turn(engine, live, TurnKind::Compact, None, None, false).await?;
     let outcome = driver.compact().await;
     finish_launch(engine, live, None, outcome).await
 }
 
-async fn rollback_reserved_turn(
-    engine: &Engine,
-    live: &LiveSession,
-    prev_session: &Session,
-    prev_hold_queue: bool,
-    persisted_running: bool,
-) {
-    {
-        let mut state = live.inner.lock().await;
-        state.session = prev_session.clone();
-        state.dispatched = false;
-        state.turn_id = None;
-        state.turn_input_seq = None;
-        state.turn_model_label = None;
-        state.turn_provider = None;
-        state.turn_started_at = None;
-        state.wait_started_at = None;
-        state.wait_accumulated_ms = 0;
-        state.hold_queue = prev_hold_queue;
-    }
-    if persisted_running {
-        let _ = engine::persist(engine, prev_session).await;
-        let _ = engine::publish_session(engine, prev_session).await;
-    }
+async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev_hold_queue: bool) {
+    let mut state = live.inner.lock().await;
+    state.session = prev_session.clone();
+    state.dispatched = false;
+    state.turn_id = None;
+    state.turn_input_seq = None;
+    state.turn_model_label = None;
+    state.turn_provider = None;
+    state.turn_started_at = None;
+    state.wait_started_at = None;
+    state.wait_accumulated_ms = 0;
+    state.hold_queue = prev_hold_queue;
 }
 
 async fn reserve_turn(
@@ -179,7 +253,8 @@ async fn reserve_turn(
     kind: TurnKind,
     user_payload: Option<(&str, Vec<ImageAttachment>)>,
     collab: Option<CollabDispatch>,
-) -> Result<(Arc<dyn DriverSession>, Option<CollabTurn>), SessionError> {
+    clear_auto_continue_paused: bool,
+) -> Result<(Arc<dyn DriverSession>, Option<CollabTurn>, u64), SessionError> {
     let (driver, turn_id, session, prev_session, prev_hold_queue) = {
         let mut state = live.inner.lock().await;
         if state.session.archived {
@@ -230,58 +305,47 @@ async fn reserve_turn(
     };
 
     let session_id = session.id.clone();
-    if let Err(err) = engine::persist(engine, &session).await {
-        rollback_reserved_turn(engine, live, &prev_session, prev_hold_queue, false).await;
-        return Err(err);
-    }
-    if let Err(err) = engine::publish_session(engine, &session).await {
-        rollback_reserved_turn(engine, live, &prev_session, prev_hold_queue, true).await;
-        return Err(err);
-    }
+    let mut events = Vec::with_capacity(if user_payload.is_some() { 3 } else { 2 });
+    events.push(Event::SessionUpdated {
+        session: Box::new(session.clone()),
+    });
     if let Some((text, images)) = user_payload {
-        match engine::publish(
-            engine,
-            Some(&session_id),
-            Event::UserMessage {
-                text: text.to_owned(),
-                images,
-            },
-        )
-        .await
-        {
-            Ok(input) => {
-                if kind == TurnKind::Chat {
-                    live.inner.lock().await.turn_input_seq = Some(input.seq);
-                }
-            }
-            Err(err) => {
-                rollback_reserved_turn(engine, live, &prev_session, prev_hold_queue, true).await;
-                return Err(err);
-            }
-        }
+        events.push(Event::UserMessage {
+            text: text.to_owned(),
+            images,
+        });
     }
-    // 串行落盘 TurnStarted 与 Running 协作轮次后再广播，确保订阅方看到 TurnStarted 时库内记录已就绪且启动失败不留 Running。
-    let saved_collab = {
+    events.push(Event::TurnStarted {
+        turn_id: turn_id.clone(),
+        kind,
+    });
+
+    // 在单把 `publish_lock` 内以单事务原子落盘会话快照、按需解除暂停标记与启动事件，再顺序广播。
+    let db_started = Instant::now();
+    let (user_input_seq, saved_collab) = {
         let guard = engine.publish_lock.lock().await;
-        let started_env = match engine
+        let envelopes = match engine
             .store
-            .append_event(
-                Some(&session_id),
-                Event::TurnStarted {
-                    turn_id: turn_id.clone(),
-                    kind,
-                },
-            )
+            .save_session_events_and_resume(&session, events, clear_auto_continue_paused)
             .await
             .map_err(engine::map_store)
         {
-            Ok(env) => env,
+            Ok(envelopes) => envelopes,
             Err(err) => {
                 drop(guard);
-                rollback_reserved_turn(engine, live, &prev_session, prev_hold_queue, true).await;
+                rollback_reserved_turn(live, &prev_session, prev_hold_queue).await;
                 return Err(err);
             }
         };
+        let user_input_seq = (kind == TurnKind::Chat)
+            .then(|| {
+                envelopes
+                    .iter()
+                    .find(|env| matches!(env.event, Event::UserMessage { .. }))
+                    .map(|env| env.seq)
+            })
+            .flatten();
+        let started_seq = envelopes.last().map(|env| env.seq);
         if let Some(dispatch) = collab {
             let running = CollabTurn {
                 turn_id: turn_id.clone(),
@@ -289,7 +353,7 @@ async fn reserve_turn(
                 child_id: session_id.clone(),
                 round: dispatch.round,
                 status: CollabTurnStatus::Running,
-                start_seq: Some(started_env.seq),
+                start_seq: started_seq,
                 end_seq: None,
                 summary: None,
                 error: None,
@@ -304,7 +368,9 @@ async fn reserve_turn(
                 .map_err(engine::map_store)
             {
                 Ok(saved) => {
-                    let _ = engine.events.send(started_env);
+                    for env in envelopes {
+                        let _ = engine.events.send(env);
+                    }
                     if let Err(err) =
                         publish_collab_turn_locked(engine, &guard, saved.clone()).await
                     {
@@ -315,10 +381,12 @@ async fn reserve_turn(
                             "广播协作开始事件失败: {err}"
                         );
                     }
-                    Some(saved)
+                    (user_input_seq, Some(saved))
                 }
                 Err(err) => {
-                    let _ = engine.events.send(started_env);
+                    for env in envelopes {
+                        let _ = engine.events.send(env);
+                    }
                     drop(guard);
                     let Some(finished) = live.inner.lock().await.finish_turn_state(false, false)
                     else {
@@ -341,11 +409,17 @@ async fn reserve_turn(
                 }
             }
         } else {
-            let _ = engine.events.send(started_env);
-            None
+            for env in envelopes {
+                let _ = engine.events.send(env);
+            }
+            (user_input_seq, None)
         }
     };
-    Ok((driver, saved_collab))
+    let db_ms = db_started.elapsed().as_millis() as u64;
+    if let Some(seq) = user_input_seq {
+        live.inner.lock().await.turn_input_seq = Some(seq);
+    }
+    Ok((driver, saved_collab, db_ms))
 }
 
 async fn finish_launch(

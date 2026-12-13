@@ -338,7 +338,8 @@ fn search_blocking(root: &Path, data_dir: &Path, needle: &str) -> Vec<FileSearch
                     preview: None,
                 });
             }
-            if content_matches.len() >= MAX_SEARCH_MATCHES || meta.len() > MAX_SEARCH_FILE_BYTES {
+            let content_cap = MAX_SEARCH_MATCHES.saturating_sub(name_matches.len());
+            if content_matches.len() >= content_cap || meta.len() > MAX_SEARCH_FILE_BYTES {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
@@ -357,7 +358,7 @@ fn search_blocking(root: &Path, data_dir: &Path, needle: &str) -> Vec<FileSearch
                         line: Some((idx + 1) as u32),
                         preview: Some(preview),
                     });
-                    if content_matches.len() >= MAX_SEARCH_MATCHES {
+                    if content_matches.len() >= content_cap {
                         break;
                     }
                 }
@@ -457,6 +458,123 @@ mod tests {
         assert!(!home_list.current.is_empty() && !home_list.current.contains('~'));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_search_prioritizes_filenames_and_enforces_bounds_and_security()
+    -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("mesh-fs-unified-{}", uuid::Uuid::new_v4()));
+        let outside =
+            std::env::temp_dir().join(format!("mesh-fs-outside-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(root.join("sub"))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(&outside)
+            .await
+            .map_err(|e| e.to_string())?;
+        // 字母序更靠前的纯内容命中文件 + 同时命中文件名与内容的文件 + 纯文件名命中文件。
+        tokio::fs::write(
+            root.join("a_content_only.rs"),
+            "let x = \"alpha_token\";\nlet y = 1;\n",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        tokio::fs::write(
+            root.join("z_alpha_token.rs"),
+            "fn alpha_token() {\n    // alpha_token detail\n}\n",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("sub/alpha_token_only.md"), "无正文关键词\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        // 敏感文件与指向工作区外的软链（文件与目录）必须持续拦截。
+        tokio::fs::write(root.join(".env"), "SECRET=alpha_token\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("alpha_token.key"), "alpha_token")
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(outside.join("leak.rs"), "alpha_token_outside")
+            .await
+            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("leak.rs"), root.join("alpha_token_link.rs"))
+                .map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(&outside, root.join("alpha_token_dir"))
+                .map_err(|e| e.to_string())?;
+        }
+        // 大文件（超过单文件内容扫描上限）不读正文，但文件名仍可命中。
+        let oversized = vec![b'a'; (MAX_SEARCH_FILE_BYTES as usize) + 128];
+        tokio::fs::write(root.join("big_alpha_token.txt"), oversized)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let fs = LocalFileSystem::new();
+        assert!(
+            fs.search_files(&root, "   ")
+                .await
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+
+        let hits = fs
+            .search_files(&root, "ALPHA_TOKEN")
+            .await
+            .map_err(|e| e.to_string())?;
+        // 不得泄露敏感文件或软链目标。
+        assert!(hits.iter().all(|m| {
+            !m.path.contains(".env")
+                && !m.path.ends_with(".key")
+                && !m.path.contains("link")
+                && !m.path.contains("leak")
+        }));
+        // 所有文件名命中（line = None）必须严格排在所有内容命中（line = Some）之前。
+        let first_content_idx = hits
+            .iter()
+            .position(|m| m.line.is_some())
+            .ok_or("应包含内容命中")?;
+        assert!(first_content_idx >= 3, "应至少包含 3 条文件名命中");
+        assert!(hits[..first_content_idx].iter().all(|m| m.line.is_none()));
+        assert!(hits[first_content_idx..].iter().all(|m| m.line.is_some()));
+        // 同时命中文件名与内容的 z_alpha_token.rs：文件名条目在前，正文行号条目在后且互不混淆。
+        assert!(
+            hits[..first_content_idx]
+                .iter()
+                .any(|m| m.path == "z_alpha_token.rs" && m.line.is_none() && m.preview.is_none())
+        );
+        assert!(
+            hits[..first_content_idx]
+                .iter()
+                .any(|m| m.path == "big_alpha_token.txt" && m.line.is_none())
+        );
+        let z_content: Vec<u32> = hits[first_content_idx..]
+            .iter()
+            .filter(|m| m.path == "z_alpha_token.rs")
+            .filter_map(|m| m.line)
+            .collect();
+        assert_eq!(z_content, vec![1, 2]);
+
+        // 大量正文命中挤满上限时，后扫描到的文件名命中仍必须优先排在最前且总条数受控。
+        let many_lines = "cap_burst_kw line\n".repeat(MAX_SEARCH_MATCHES + 30);
+        tokio::fs::write(root.join("a_many_hits.txt"), many_lines)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(root.join("zz_cap_burst_kw.rs"), "no body match\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        let capped = fs
+            .search_files(&root, "cap_burst_kw")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(capped.len(), MAX_SEARCH_MATCHES);
+        assert_eq!(capped[0].path, "zz_cap_burst_kw.rs");
+        assert_eq!(capped[0].line, None);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let _ = tokio::fs::remove_dir_all(&outside).await;
         Ok(())
     }
 }
