@@ -202,37 +202,51 @@ function checkFrontendRules() {
       fail("protocol-sync", `缺少自动生成的协议类型文件 clients/ui/src/protocol/generated/${required}`);
     }
   }
-  for (const retired of ["SessionRoster.ts", "RosterRow.ts", "LinkLevel.ts"]) {
+  for (const retired of [
+    "SessionRoster.ts",
+    "RosterRow.ts",
+    "LinkLevel.ts",
+    "WebDownloadInfo.ts",
+    "WebDownloadStatus.ts",
+  ]) {
     if (fs.existsSync(path.join(genDir, retired))) {
       fail("protocol-retired", `已删除协议类型不应回流: clients/ui/src/protocol/generated/${retired}`);
     }
   }
   const protocolChecks = [
     ["clients/ui/src/protocol/generated/LinkInfo.ts", /\blevel\s*:/],
-    ["clients/ui/src/protocol/index.ts", /\b(SessionRoster|RosterRow|LinkLevel)\b/],
+    [
+      "clients/ui/src/protocol/index.ts",
+      /\b(SessionRoster|RosterRow|LinkLevel|WebDownloadInfo|WebDownloadStatus)\b/,
+    ],
     [
       "clients/ui/src/protocol/generated/Session.ts",
       /\b(SessionRoster|RosterRow|roster|roster_row_id|worktree_branch|worktree_base_branch)\b/,
     ],
     [
       "clients/ui/src/protocol/generated/Command.ts",
-      /\b(SessionRoster|RosterRow|LinkLevel|update_link_level|set_session_roster)\b|"type":\s*"create_session"[^}]*\broster\b/,
+      /\b(SessionRoster|RosterRow|LinkLevel|update_link_level|set_session_roster|grant_history|web_download_list|web_download_read|web_download_remove|search_content)\b|"type":\s*"create_session"[^}]*\broster\b/,
     ],
+    [
+      "clients/ui/src/protocol/generated/Event.ts",
+      /\b(history_source_id|web_download_requested)\b/,
+    ],
+    ["clients/ui/src/protocol/generated/ApprovalRequest.ts", /\bhistory\s*\??:/],
   ];
   for (const [r, pattern] of protocolChecks) {
     const abs = path.join(ROOT, r);
     if (fs.existsSync(abs) && pattern.test(fs.readFileSync(abs, "utf8"))) {
-      fail("protocol-retired", `${r} 不允许包含已删除的旧等级、编组或工作树协议类型、字段或命令`);
+      fail("protocol-retired", `${r} 不允许包含已删除的协议类型、字段或命令`);
     }
   }
   for (const file of walkFiles(path.join(ROOT, "crates/protocol/src"), (f) => f.endsWith(".rs"))) {
     const prod = fs.readFileSync(file, "utf8").split("#[cfg(test)]")[0] ?? "";
     if (
-      /\b(SessionRoster|RosterRow|LinkLevel|UpdateLinkLevel|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch)\b|\broster\s*:/.test(
+      /\b(SessionRoster|RosterRow|LinkLevel|UpdateLinkLevel|SetSessionRoster|DEFAULT_SILENT_WAKE_MINUTES|roster_row_id|worktree_branch|worktree_base_branch|GrantHistory|history_source_id|WebDownloadInfo|WebDownloadStatus|WebDownloadList|WebDownloadRead|WebDownloadRemove|WebDownloadRequested|search_content)\b|\broster\s*:/.test(
         prod,
       )
     ) {
-      fail("protocol-retired", `${rel(file)} 协议定义不允许回流旧等级、编组或工作树类型、字段或命令`);
+      fail("protocol-retired", `${rel(file)} 协议定义不允许回流已删除的类型、字段或命令`);
     }
   }
 

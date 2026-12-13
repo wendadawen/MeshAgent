@@ -31,7 +31,6 @@ pub(super) struct LiveState {
     /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，且不受手动打断 `hold_queue` 搁置。
     pub system_queue: VecDeque<String>,
     pub pending: Vec<ApprovalRequest>,
-    pub(super) history: Option<super::history::PendingHistory>,
     pub pending_questions: Vec<QuestionRequest>,
     pub turn_id: Option<String>,
     /// 仅本轮由父会话派发。子会话本身不代表本轮消息的来源。
@@ -130,7 +129,6 @@ impl LiveState {
         let turn_id = self.turn_id.take()?;
         self.turn_input_seq = None;
         self.pending.clear();
-        self.history = None;
         if ok && !interrupted {
             // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）在回合正常结束后仍保留待答。
             self.pending_questions.retain(|q| q.deferred);
@@ -218,7 +216,6 @@ impl LiveSession {
                 queue: VecDeque::new(),
                 system_queue: VecDeque::new(),
                 pending: Vec::new(),
-                history: None,
                 pending_questions: Vec::new(),
                 turn_id: None,
                 dispatched: false,
@@ -459,8 +456,6 @@ impl LiveSession {
         let (driver, session_to_emit) = {
             let mut state = self.inner.lock().await;
             state.driver_gen = state.driver_gen.saturating_add(1);
-            state.history = None;
-            state.pending.retain(|p| p.history != Some(true));
             let was_alive = state.session.process_alive;
             state.session.process_alive = false;
             state.driver_started_at = None;

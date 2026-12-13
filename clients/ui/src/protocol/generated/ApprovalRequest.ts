@@ -3,4 +3,4 @@
 /**
  * 待确认的工具审批请求。
  */
-export type ApprovalRequest = { id: string, session_id: string, tool_name: string, summary: string, detail: string | null, created_at: number, history?: boolean, };
+export type ApprovalRequest = { id: string, session_id: string, tool_name: string, summary: string, detail: string | null, created_at: number, };

@@ -16,7 +16,7 @@ use crate::model::{
 use crate::workspace::{
     BgTaskInfo, CdpTargetInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
     GitCommitDetail, GitCommitInfo, GitStatusFile, SessionProcessEntry, WebBrowserInfo,
-    WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
+    WebCdpInputEvent, WebCdpNavAction,
 };
 
 // 仅此指令要求空参数，避免把旧设备请求的受限配对静默当成平等配对。
@@ -187,12 +187,6 @@ pub enum Command {
         approval_id: String,
         decision: ApprovalDecision,
     },
-    /// 仅人可选定一个来源，授予当前请求一次只读快照；截止序号由 Hub 在授权落盘时确定。
-    GrantHistory {
-        session_id: String,
-        approval_id: String,
-        source_session_id: String,
-    },
     /// 回答 Agent 发起的提问。
     RespondQuestion {
         session_id: String,
@@ -261,13 +255,8 @@ pub enum Command {
         offset: u64,
         revision: Option<String>,
     },
-    /// 第 5 期：按文件名或文件内容搜索工作区。
-    WorkspaceSearchFiles {
-        session_id: String,
-        query: String,
-        #[serde(default)]
-        search_content: bool,
-    },
+    /// 第 5 期：统一搜索工作区（文件名优先并兼顾文本内容）。
+    WorkspaceSearchFiles { session_id: String, query: String },
     /// 查询工作区 Git 分支列表（含本地与远程）、未提交文件列表与拓扑提交图（支持按分支与关键词筛选）。
     WorkspaceGitGraph {
         session_id: String,
@@ -356,26 +345,11 @@ pub enum Command {
         tab_id: String,
         action: WebCdpNavAction,
     },
-    /// 提取已附着 CDP 页面的当前选中文本（`selection_only = true`）或整页可见正文（供复制与手机阅读）。
+    /// 提取已附着 CDP 页面的当前选中文本（`selection_only = true`）用于快捷键复制。
     WebCdpExtractText {
         tab_id: String,
         #[serde(default)]
         selection_only: bool,
-    },
-    /// 查询根会话内浏览器下载的附件及进度。
-    WebDownloadList { session_id: String },
-    /// 读取已下载完成的浏览器附件原始分片。
-    WebDownloadRead {
-        session_id: String,
-        download_id: String,
-        #[ts(type = "number")]
-        offset: u64,
-        revision: Option<String>,
-    },
-    /// 取消未完成的浏览器下载，或移除已完成的暂存附件。
-    WebDownloadRemove {
-        session_id: String,
-        download_id: String,
     },
 }
 
@@ -467,9 +441,6 @@ pub enum Reply {
     },
     WorkspaceFile(FileContent),
     FileChunk(FileChunk),
-    WebDownloads {
-        downloads: Vec<WebDownloadInfo>,
-    },
     WorkspaceSearch {
         matches: Vec<FileSearchMatch>,
     },
@@ -552,8 +523,12 @@ mod tests {
             "terminal_snapshot",
             "workspace_set_file_shared",
             "set_session_roster",
+            "grant_history",
+            "web_download_list",
+            "web_download_read",
+            "web_download_remove",
         ] {
-            let frame = json!({"type":action,"session_id":"test","terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA==","path":"/tmp/example.txt","shared":true,"roster":{"rows":[],"silent_wake_minutes":5}});
+            let frame = json!({"type":action,"session_id":"test","approval_id":"ap-1","source_session_id":"src-1","download_id":"dl-1","offset":0,"terminal_id":"example","cols":80,"rows":24,"data_base64":"dGVzdA==","path":"/tmp/example.txt","shared":true,"roster":{"rows":[],"silent_wake_minutes":5}});
             assert!(
                 serde_json::from_value::<Command>(frame).is_err(),
                 "仍能调用 {action}"

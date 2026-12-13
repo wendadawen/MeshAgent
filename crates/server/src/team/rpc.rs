@@ -60,7 +60,7 @@ pub(super) async fn serve_loopback(
 }
 
 async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
-    let mut deadline = tokio::time::Instant::now() + CONN_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + CONN_TIMEOUT;
     let (reader, mut writer) = stream.into_split();
     // 先套用字节上限再读行，彻底杜绝无换行大数据流在检查前触发 OOM。
     let mut limited = BufReader::new(reader.take((MAX_REQ_BYTES + 1) as u64));
@@ -85,11 +85,8 @@ async fn handle_conn(stream: TcpStream, coord: Arc<TeamCoordinator>) {
     }
 
     let resp = match serde_json::from_str::<BridgeRequest>(&line) {
-        Ok(req) => match coord.resolve_parent_by_token(&req.token, &req.tool) {
+        Ok(req) => match coord.resolve_parent_by_token(&req.token) {
             Some(parent_id) => {
-                if req.tool == super::HISTORY_TOOL {
-                    deadline += crate::sessions::HISTORY_APPROVAL_WINDOW;
-                }
                 match tokio::time::timeout_at(
                     deadline,
                     coord.call_tool(&parent_id, &req.tool, &req.arguments),

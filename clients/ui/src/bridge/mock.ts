@@ -562,7 +562,6 @@ export function createMockBridge(options?: { scenario?: MockScenario }): ClientB
     },
     localHubStatus: async () => hub.localHubStatus(),
     startLocalHub: async () => hub.startLocalHub(),
-    setLocalHubAutoStart: async (enabled) => hub.setLocalHubAutoStart(enabled),
     notify: async () => undefined,
     takePendingNotification: async () => null,
     syncNotifyPrefs: async () => undefined,

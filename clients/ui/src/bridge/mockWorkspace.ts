@@ -139,25 +139,23 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           data_base64: command.offset === 0 ? encodeUtf8Base64(content) : "",
         };
       }
-      case "web_download_list":
-        return { type: "web_downloads", downloads: [] };
       case "workspace_search_files": {
         const q = command.query.trim().toLowerCase();
-        const matches: FileSearchMatch[] = [];
+        const nameMatches: FileSearchMatch[] = [];
+        const contentMatches: FileSearchMatch[] = [];
         for (const [path, content] of Object.entries(SAMPLE_FILES)) {
-          if (command.search_content) {
-            const lines = content.split("\n");
-            for (let i = 0; i < lines.length; i += 1) {
-              const line = lines[i] ?? "";
-              if (line.toLowerCase().includes(q)) {
-                matches.push({ path, line: i + 1, preview: line });
-              }
+          if (path.toLowerCase().includes(q)) {
+            nameMatches.push({ path, line: null, preview: null });
+          }
+          const lines = content.split("\n");
+          for (let i = 0; i < lines.length; i += 1) {
+            const line = lines[i] ?? "";
+            if (line.toLowerCase().includes(q)) {
+              contentMatches.push({ path, line: i + 1, preview: line });
             }
-          } else if (path.toLowerCase().includes(q)) {
-            matches.push({ path, line: null, preview: null });
           }
         }
-        return { type: "workspace_search", matches };
+        return { type: "workspace_search", matches: [...nameMatches, ...contentMatches] };
       }
       case "workspace_git_graph": {
         const q = (command.search ?? "").trim().toLowerCase();

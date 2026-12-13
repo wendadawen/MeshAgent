@@ -45,27 +45,6 @@ pub struct FileChunk {
     pub data_base64: String,
 }
 
-/// Hub 浏览器下载状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum WebDownloadStatus {
-    Downloading,
-    Completed,
-    Canceled,
-}
-
-/// 浏览器通过自身登录态取得的附件。文件 ID 仅在所属根会话内有效。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct WebDownloadInfo {
-    pub id: String,
-    pub file_name: String,
-    #[ts(type = "number")]
-    pub received_bytes: u64,
-    #[ts(type = "number")]
-    pub total_bytes: u64,
-    pub status: WebDownloadStatus,
-}
-
 /// 工作区文件名或内容搜索命中项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FileSearchMatch {

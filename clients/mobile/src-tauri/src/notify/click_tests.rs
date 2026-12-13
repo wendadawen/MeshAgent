@@ -57,7 +57,6 @@ fn approval(id: &str, sid: &str, tool: &str, detail: Option<&str>) -> Event {
             summary: "秘密命令 /Users/alice/.ssh/id_rsa".to_owned(),
             detail: detail.map(str::to_owned),
             created_at: 0,
-            history: None,
         },
     }
 }
@@ -228,7 +227,6 @@ fn click_resolution_trusts_only_sent_table_and_degrades_resolved_cross_host_and_
     let resolved = Event::ApprovalResolved {
         approval_id: "ap1".into(),
         decision: ApprovalDecision::Allow,
-        history_source_id: None,
         resolved_by: DecisionActor::Human,
     };
     assert!(

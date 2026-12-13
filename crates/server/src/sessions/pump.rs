@@ -354,7 +354,6 @@ async fn on_approval(
         let mut state = live.inner.lock().await;
         let request = ApprovalRequest {
             id: approval_id,
-            history: None,
             session_id: state.session.id.clone(),
             tool_name,
             summary,

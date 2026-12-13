@@ -93,7 +93,6 @@ fn approval(id: &str, sid: &str, tool: &str) -> Event {
             summary: "cmd".to_owned(),
             detail: None,
             created_at: 0,
-            history: None,
         },
     }
 }
@@ -335,7 +334,6 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
             Event::ApprovalResolved {
                 approval_id: "ap-done".into(),
                 decision: ApprovalDecision::Allow,
-                history_source_id: None,
                 resolved_by: DecisionActor::Human,
             },
         ),
@@ -430,7 +428,6 @@ fn isolates_multiple_hubs_switching_and_db_reset() {
     let resolved = Event::ApprovalResolved {
         approval_id: "req-1".into(),
         decision: ApprovalDecision::Allow,
-        history_source_id: None,
         resolved_by: DecisionActor::Human,
     };
     assert!(send(&n, "ha", 50, Some("s1"), resolved).is_empty());

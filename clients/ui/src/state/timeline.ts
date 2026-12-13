@@ -262,7 +262,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
             ? {
                 ...p,
                 decision: ev.decision,
-                historySourceId: ev.history_source_id,
                 by: ev.resolved_by ?? "human",
                 resolvedAt: env.ts,
               }
@@ -270,7 +269,6 @@ export function applyEvent(tl: Timeline, env: EventEnvelope): Timeline {
         {
           kind: "approval",
           decision: ev.decision,
-          historySourceId: ev.history_source_id,
           by: ev.resolved_by ?? "human",
           resolvedAt: env.ts,
         },

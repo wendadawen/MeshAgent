@@ -193,11 +193,7 @@ async fn run_mcp_bridge_cli(raw: &[String]) -> Result<(), String> {
     if addr.is_empty() || token.is_empty() {
         return Err("缺少 --addr 参数或 --token-file / MESHAGENT_TEAM_TOKEN 凭据".into());
     }
-    if raw.iter().any(|arg| arg == "--history-only") {
-        mesh_server::run_history_bridge(&addr, &token).await
-    } else {
-        mesh_server::run_mcp_bridge(&addr, &token).await
-    }
+    mesh_server::run_mcp_bridge(&addr, &token).await
 }
 
 async fn run_browser_mcp_cli(raw: &[String]) -> Result<(), String> {

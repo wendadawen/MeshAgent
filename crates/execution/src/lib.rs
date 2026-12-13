@@ -1,7 +1,5 @@
-//! Agent 与 Hub 托管命令的进程边界。工作目录可以共享，历史读取范围不能从目录推断。
+//! Agent 与 Hub 托管命令的进程边界：统一提供 PATH 补全、会话目录校验与子进程树回收。
 
-#[cfg(target_os = "macos")]
-mod macos;
 mod search_path;
 mod tree;
 pub use search_path::{agent_search_path, tool_search_path};
@@ -62,14 +60,8 @@ impl SessionScope {
         cwd: &Path,
         agent: Option<(ProviderKind, Option<&str>)>,
     ) -> io::Result<Command> {
-        #[cfg(target_os = "macos")]
-        let mut cmd = macos::command(self, bin, cwd, agent)?;
-        #[cfg(not(target_os = "macos"))]
-        let mut cmd = {
-            // 非 macOS 的启动路径尚无同等级文件隔离，不能把独立进程组当作隔离验收。
-            let _ = agent;
-            Command::new(bin)
-        };
+        let _ = agent;
+        let mut cmd = Command::new(bin);
         cmd.current_dir(cwd).kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);

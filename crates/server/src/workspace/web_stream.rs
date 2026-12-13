@@ -11,7 +11,6 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::workspace::traits::WorkspaceError;
-use crate::workspace::web::PageDownloads;
 use crate::workspace::web_cdp::{
     CdpViewport, MAX_HI_RES_PNG_B64_BYTES, capture_screenshot_jpeg_params,
     capture_screenshot_png_params, cdp_input_messages, device_metrics_params,
@@ -67,7 +66,6 @@ pub(super) async fn run_cdp_loop<S>(
     session_id: String,
     tab_id: String,
     mut vp: CdpViewport,
-    page_downloads: Option<PageDownloads>,
 ) -> CdpLoopExit
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -92,8 +90,6 @@ where
     let mut ever_emitted_frame = false;
     let mut consecutive_shot_errors: u8 = 0;
     let mut last_frame_at: Option<tokio::time::Instant> = None;
-    let mut download_requested = false;
-    let mut pending_navigation: Option<(u64, String)> = None;
     let mut last_motion_at: Option<tokio::time::Instant> = None;
     let mut last_front_at: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     let mut last_refine_sent_at: Option<tokio::time::Instant> = None;
@@ -135,7 +131,7 @@ where
             }
         };
         tokio::select! {
-            _ = tokio::time::sleep_until(first_frame_deadline), if !ever_emitted_frame && !download_requested => {
+            _ = tokio::time::sleep_until(first_frame_deadline), if !ever_emitted_frame => {
                 tracing::error!(
                     tab_id = %tab_id,
                     "CDP 页面未能返回首帧"
@@ -253,7 +249,6 @@ where
                     }
                     Some(CdpControl::Navigate(act)) => {
                         let now = tokio::time::Instant::now();
-                        download_requested = false;
                         if !ever_emitted_frame {
                             first_frame_deadline = now + FIRST_FRAME_STALL_TIMEOUT;
                         }
@@ -270,7 +265,6 @@ where
                         }
                         let (method, params) = match act {
                             WebCdpNavAction::Goto { url } => {
-                                pending_navigation = Some((next_id, url.clone()));
                                 ("Page.navigate", json!({ "url": url }))
                             }
                             WebCdpNavAction::Reload => ("Page.reload", json!({})),
@@ -321,29 +315,13 @@ where
                     }
                     continue;
                 }
-                // Page.navigate 对附件响应返回 isDownload；它不会提交新的网页文档。
-                if let Some((id, _)) = pending_navigation.as_ref()
-                    && val.get("id").and_then(Value::as_u64) == Some(*id)
-                    && let Some((_, url)) = pending_navigation.take()
-                {
-                    if val.pointer("/result/isDownload").and_then(Value::as_bool) == Some(true)
-                        && !download_requested
-                    {
-                        download_requested = true;
-                        refine_deadline = None;
-                        if page_downloads.is_none() {
-                            emit_download(&ephemeral_tx, &session_id, &tab_id, url, String::new(), None);
-                        }
-                    }
-                    continue;
-                }
                 if pending_shot_id.is_some()
                     && val.get("id").and_then(Value::as_u64) == pending_shot_id
                 {
                     pending_shot_id = None;
                     pending_shot_sent_at = None;
                     if let Some(err) = val.get("error") {
-                        // 加载、下载或单页渲染切换时也可能短暂截屏失败，必须给予页面完整的恢复窗口。
+                        // 加载或单页渲染切换时也可能短暂截屏失败，必须给予页面完整的恢复窗口。
                         has_hi_res = false;
                         consecutive_shot_errors = consecutive_shot_errors.saturating_add(1);
                         tracing::warn!(
@@ -352,14 +330,12 @@ where
                             error = %err,
                             "CDP Page.captureScreenshot 失败"
                         );
-                        if !download_requested {
-                            if consecutive_shot_errors >= 3
-                                && last_frame_at.is_some_and(|at| at.elapsed() >= FIRST_FRAME_STALL_TIMEOUT)
-                            {
-                                return CdpLoopExit::FrameUnavailable;
-                            }
-                            refine_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                        if consecutive_shot_errors >= 3
+                            && last_frame_at.is_some_and(|at| at.elapsed() >= FIRST_FRAME_STALL_TIMEOUT)
+                        {
+                            return CdpLoopExit::FrameUnavailable;
                         }
+                        refine_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(300));
                     } else if let Some(data) = val.pointer("/result/data").and_then(Value::as_str) {
                         consecutive_shot_errors = 0;
                         if pending_shot_is_png && data.len() > MAX_HI_RES_PNG_B64_BYTES {
@@ -398,27 +374,11 @@ where
                     }
                     if pending_refine_after_shot {
                         pending_refine_after_shot = false;
-                        if download_requested { continue; }
                         refine_deadline = Some(tokio::time::Instant::now() + HI_RES_REFINE_DELAY);
                     }
                     continue;
                 }
                 let method = val.get("method").and_then(Value::as_str).unwrap_or("");
-                if method == "Page.downloadWillBegin" {
-                    if let Some(url) = val.pointer("/params/url").and_then(Value::as_str) {
-                        download_requested = true;
-                        refine_deadline = None;
-                        let name = val.pointer("/params/suggestedFilename").and_then(Value::as_str).unwrap_or("");
-                        let original_url = pending_navigation.as_ref().map(|(_, url)| url.as_str()).unwrap_or(url);
-                        let download_id = match page_downloads.as_ref() {
-                            Some(downloads) => downloads.begin(&val).await,
-                            None => None,
-                        };
-                        emit_download(&ephemeral_tx, &session_id, &tab_id,
-                            original_url.to_owned(), name.to_owned(), download_id);
-                    }
-                    continue;
-                }
                 if method == "Page.frameNavigated" {
                     let is_subframe = val
                         .pointer("/params/frame/parentId")
@@ -428,7 +388,6 @@ where
                         && let Some(u) = val.pointer("/params/frame/url").and_then(Value::as_str)
                     {
                         cur_url = u.to_owned();
-                        download_requested = false;
                         if !ever_emitted_frame {
                             first_frame_deadline = tokio::time::Instant::now() + FIRST_FRAME_STALL_TIMEOUT;
                         }
@@ -504,27 +463,6 @@ where
         }
     }
     CdpLoopExit::Disconnected
-}
-
-fn emit_download(
-    tx: &broadcast::Sender<EventEnvelope>,
-    session_id: &str,
-    tab_id: &str,
-    url: String,
-    file_name: String,
-    download_id: Option<String>,
-) {
-    let _ = tx.send(EventEnvelope {
-        seq: 0,
-        ts: Utc::now().timestamp_millis(),
-        session_id: Some(session_id.to_owned()),
-        event: Event::WebDownloadRequested {
-            tab_id: tab_id.to_owned(),
-            url,
-            file_name,
-            download_id,
-        },
-    });
 }
 
 #[cfg(test)]

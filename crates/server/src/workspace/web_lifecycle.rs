@@ -85,8 +85,8 @@ impl WebPreviewManager {
             }
         };
         self.last_port.store(port, Ordering::Relaxed);
-        if let Err(err) = self.ensure_monitor(&endpoint, managed).await {
-            tracing::warn!(port, "监听 Chrome 标签与下载事件失败: {err}");
+        if let Err(err) = self.ensure_monitor(&endpoint).await {
+            tracing::warn!(port, "监听 Chrome 标签事件失败: {err}");
         }
 
         let mut restored_owners = std::collections::HashMap::new();

@@ -487,7 +487,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     )
     .await?;
 
-    // 1. 未配对连接一律拒绝协作读取、脱离、停止全部及历史授权指令。
+    // 1. 未配对连接一律拒绝协作读取、脱离与停止全部指令。
     pairing::assert_unpaired_unauthorized(
         running.ws_url(),
         running.pub_key(),
@@ -498,11 +498,6 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
             },
             Command::InterruptSessionAll {
                 session_id: auto_p.clone(),
-            },
-            Command::GrantHistory {
-                session_id: ask_p.clone(),
-                approval_id: "req".into(),
-                source_session_id: auto_p.clone(),
             },
         ],
     )

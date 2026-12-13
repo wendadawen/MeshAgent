@@ -1,5 +1,4 @@
 mod collab_flow;
-mod history;
 mod lag_reconcile;
 mod question_lifecycle;
 mod receipts;
@@ -242,7 +241,6 @@ async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Resul
 
     let checker = coord.auto_approve_tool_checker();
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
-    assert!(checker(&parent, "mcp__mesh_history__mesh_history_read"));
 
     sessions
         .send_message(&parent.id, "[mcps]", Vec::new(), false)
@@ -259,8 +257,8 @@ async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Resul
     })
     .await?;
     assert!(
-        matches!(initial_mcps.event, Event::TextDelta { ref text } if text.contains("mcps=mesh_history")),
-        "无全局授权时必须仅挂 mesh_history，实际: {:?}",
+        matches!(initial_mcps.event, Event::TextDelta { ref text } if text.ends_with("mcps=")),
+        "无全局授权时不得挂载内置协作 MCP，实际: {:?}",
         initial_mcps.event
     );
 
@@ -344,7 +342,7 @@ async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Resul
         );
     }
 
-    // 派发第 1 轮成功，随后撤销全局授权：第 2 轮续派必须复核并拒绝，且 MCP 退回 mesh_history。
+    // 派发第 1 轮成功，随后撤销全局授权：第 2 轮续派必须复核并拒绝，且卸载 mesh_team。
     let (child_id, turn1) = spawn_mock_child(&coord, &parent.id, "子1", "round-1").await?;
     wait_session_ev(
         &mut rx,
@@ -393,8 +391,8 @@ async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Resul
     })
     .await?;
     assert!(
-        matches!(downgraded_mcps.event, Event::TextDelta { ref text } if text.contains("mcps=mesh_history")),
-        "撤销授权后应退回 mesh_history，实际: {:?}",
+        matches!(downgraded_mcps.event, Event::TextDelta { ref text } if text.ends_with("mcps=")),
+        "撤销授权后应卸载内置协作 MCP，实际: {:?}",
         downgraded_mcps.event
     );
 

@@ -22,7 +22,7 @@ import type {
   Reply,
   Session,
 } from "../src/protocol";
-import { decideHistory, ensureLoaded, interrupt, send, setModel } from "../src/state/actions";
+import { decide, ensureLoaded, interrupt, send, setModel } from "../src/state/actions";
 import {
   collabTurnKey,
   loadCollabTurnEvents,
@@ -437,22 +437,15 @@ describe("client 状态与桥接终审回归", () => {
         request: {
           id: "ap-h",
           session_id: "sa",
-          tool_name: "mesh_history_read",
-          summary: "读取历史",
+          tool_name: "bash",
+          summary: "ls",
           detail: null,
-          history: true,
           created_at: 1,
         },
       }),
     ]);
-    const appr = tl.entries[0]?.kind === "turn" ? tl.entries[0].parts[0] : undefined;
-    if (appr?.kind !== "approval") throw new Error("missing approval");
     useMesh.setState({ activeId: "sa", timelines: { sa: { ...tl, loaded: true } } });
-    const [pInt, pStop, pHist] = [
-      interrupt("sa"),
-      stopHub(),
-      decideHistory("hub-a", "sa", appr, null),
-    ];
+    const [pInt, pStop, pHist] = [interrupt("sa"), stopHub(), decide("sa", "ap-h", "deny")];
 
     await connectHub("hub-b");
     intD.reject({ code: "session_idle", detail: "old-a" });

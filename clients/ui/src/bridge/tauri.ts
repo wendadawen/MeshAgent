@@ -149,8 +149,6 @@ export function createTauriBridge(): ClientBridge {
         ? { saveFile: saveAndroidFile }
         : {}
       : {
-          setLocalHubAutoStart: (enabled: boolean) =>
-            invoke<LocalHubStatus>("mesh_set_local_hub_auto_start", { enabled }),
           openLocalPath: (path: string) => invoke("mesh_open_local_path", { path }),
           openWorkspaceEditor: (hubId, sessionId, editor, relativePath) =>
             invoke("mesh_open_workspace_editor", { hubId, sessionId, editor, relativePath }),

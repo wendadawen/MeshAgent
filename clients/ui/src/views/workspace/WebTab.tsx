@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
-import { capabilities, openExternalUrl } from "../../state/connection";
+import { capabilities } from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type { CdpTargetInfo, PanelTabItem, Session } from "../../state/types";
@@ -21,9 +21,8 @@ import {
   resizeCdp,
 } from "../../state/workspace";
 import { useDismiss } from "../hooks";
-import { WebDownloadsButton } from "./WebDownloadsButton";
 import { WebKeyboardBar } from "./WebKeyboardBar";
-import { WebPreviewNotice, type WebDownloadNotice } from "./WebPreviewNotice";
+import { WebPreviewNotice } from "./WebPreviewNotice";
 import { WebStage } from "./WebStage";
 import { WebTextReader } from "./WebTextReader";
 import {
@@ -74,7 +73,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
 
   const [boot, setBoot] = useState(IDLE_BOOT);
   const [frame, setFrame] = useState(EMPTY_FRAME);
-  const [downloadNotice, setDownloadNotice] = useState<WebDownloadNotice | null>(null);
   const [currentUrl, setCurrentUrl] = useState("");
   const [viewportMode, setViewportMode] = useState<WebViewportMode>("fit");
   const [showKeyboard, setShowKeyboard] = useState(false);
@@ -126,7 +124,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     metaRef.current = emptyAttachMeta();
     if (lifeRef.current.mounted) {
       setFrame((f) => (f.src ? { ...f, src: null } : f));
-      setDownloadNotice(null);
     }
     if (!isHubOnline(ownerHubId)) return;
     if (readyId) await detachCdp(readyId).catch(() => undefined);
@@ -141,7 +138,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     if (!lifeRef.current.mounted) return;
     setBoot(IDLE_BOOT);
     setFrame(EMPTY_FRAME);
-    setDownloadNotice(null);
     setCurrentUrl("");
     setReader(CLOSED_READER);
     setTextInput("");
@@ -217,7 +213,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       lifeRef.current.readerSeq += 1;
       setReader(CLOSED_READER);
       setBoot((b) => (b.error ? { ...b, error: null } : b));
-      setDownloadNotice(null);
       setCurrentUrl(isBlankBrowserUrl(nextTarget.url) ? "" : nextTarget.url);
       try {
         const vp = computeWebViewport(
@@ -354,11 +349,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         else if (canReattach) void connectTarget(curTarget);
         return;
       }
-      if (
-        event.type !== "web_screencast_frame" &&
-        event.type !== "web_download_requested" &&
-        event.type !== "web_preview_failed"
-      ) {
+      if (event.type !== "web_screencast_frame" && event.type !== "web_preview_failed") {
         return;
       }
       const matched = matchesWebTabEvent(
@@ -371,11 +362,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
       );
       if (!matched) return;
       metaRef.current.waitingFrame = null;
-      if (event.type === "web_download_requested") {
-        setBoot((b) => (b.error ? { ...b, error: null } : b));
-        setDownloadNotice(event.download_id ? null : { url: event.url, fileName: event.file_name });
-        return;
-      }
       if (event.type === "web_preview_failed") {
         lifeRef.current.attachSeq += 1;
         attachedTabRef.current = null;
@@ -420,7 +406,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
     try {
       const id = attachedTabRef.current ?? (await connectTarget(target));
       if (!id || !scope.isCurrent() || attachedTabRef.current !== id) return;
-      setDownloadNotice(null);
       await navigateCdp(id, { kind: "reload" });
       if (scope.isCurrent()) {
         scheduleScopedTimer(lifeRef.current.timers, scope, () => void refreshTargets(), 600);
@@ -527,7 +512,6 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         >
           <Icon name="refresh" size={14} />
         </IconButton>
-        <WebDownloadsButton sessionId={session.id} ownerId={rootOwnerId} />
         <IconButton
           title="提取页面正文（便于划选复制）"
           disabled={!connected || !target}
@@ -567,13 +551,7 @@ export function WebTab(props: { session: Session; tab?: PanelTabItem }) {
         />
         <WebPreviewNotice
           error={connected ? boot.error : null}
-          download={connected ? downloadNotice : null}
           onRetry={() => void (target ? connectTarget(target) : bootBrowser())}
-          onOpenDownload={openExternalUrl}
-          onDismiss={() => {
-            setDownloadNotice(null);
-            if (connected && !frame.src && target) void connectTarget(target);
-          }}
         />
         {connected && reader.open ? (
           <WebTextReader

@@ -155,7 +155,6 @@ pub fn run() {
             commands::mesh_send_command,
             commands::mesh_local_hub_status,
             commands::mesh_start_local_hub,
-            commands::mesh_set_local_hub_auto_start,
             commands::mesh_notify,
             commands::mesh_take_pending_notification,
             commands::mesh_sync_notify_prefs,

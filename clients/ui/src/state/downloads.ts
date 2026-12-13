@@ -1,7 +1,7 @@
 // 保存到当前 Link 的下载目录。Hub 文件始终按原始字节传输，预览仅用于显示。
 
 import type { SaveFileInput } from "../bridge/interface";
-import type { Command, FileChunk, WebDownloadInfo } from "../protocol";
+import type { Command, FileChunk } from "../protocol";
 import { currentHubEpoch, invoke, isHubEpoch, saveNativeFile } from "./connection";
 import { errorLine, fail, reportError, unexpected } from "./errors";
 import { dismissToast, toast, useMesh } from "./store";
@@ -65,10 +65,8 @@ export async function downloadFile(input: {
   }
 }
 
-type ChunkCommand = Extract<Command, { type: "workspace_read_file_chunk" | "web_download_read" }>;
-type DownloadSource =
-  | Omit<Extract<ChunkCommand, { type: "workspace_read_file_chunk" }>, "offset" | "revision">
-  | Omit<Extract<ChunkCommand, { type: "web_download_read" }>, "offset" | "revision">;
+type ChunkCommand = Extract<Command, { type: "workspace_read_file_chunk" }>;
+type DownloadSource = Omit<ChunkCommand, "offset" | "revision">;
 
 function waitForChunk(command: ChunkCommand, signal: AbortSignal): Promise<FileChunk> {
   return new Promise((resolve, reject) => {
@@ -168,12 +166,5 @@ export function downloadWorkspaceFile(sessionId: string, path: string, fileName:
   return downloadFromHub(
     { type: "workspace_read_file_chunk", session_id: sessionId, path },
     fileName,
-  );
-}
-
-export function downloadWebFile(sessionId: string, download: WebDownloadInfo) {
-  return downloadFromHub(
-    { type: "web_download_read", session_id: sessionId, download_id: download.id },
-    download.file_name,
   );
 }

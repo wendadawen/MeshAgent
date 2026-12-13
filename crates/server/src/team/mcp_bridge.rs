@@ -17,7 +17,7 @@ const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
 
 /// 运行 stdio MCP 桥接循环，直到父 Agent 关闭 stdin。
-pub async fn run_mcp_bridge(addr: &str, token: &str, history_only: bool) -> Result<(), String> {
+pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
     let loopback: SocketAddr = addr
         .parse()
         .map_err(|err| format!("无效的总控环回地址 {addr}: {err}"))?;
@@ -84,7 +84,7 @@ pub async fn run_mcp_bridge(addr: &str, token: &str, history_only: bool) -> Resu
                             "protocolVersion": "2024-11-05",
                             "capabilities": { "tools": {} },
                             "serverInfo": {
-                                "name": if history_only {super::HISTORY_MCP_NAME} else { TEAM_MCP_NAME },
+                                "name": TEAM_MCP_NAME,
                                 "version": env!("CARGO_PKG_VERSION")
                             }
                         }
@@ -101,7 +101,7 @@ pub async fn run_mcp_bridge(addr: &str, token: &str, history_only: bool) -> Resu
                     .send(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": { "tools": tool_definitions(history_only) }
+                        "result": { "tools": tool_definitions() }
                     }))
                     .await;
             }
@@ -184,11 +184,6 @@ async fn forward_tool_call(
     tool: String,
     arguments: Value,
 ) -> BridgeResponse {
-    let limit = if tool == super::HISTORY_TOOL {
-        RPC_CALL_TIMEOUT + crate::sessions::HISTORY_APPROVAL_WINDOW
-    } else {
-        RPC_CALL_TIMEOUT
-    };
     let task = async {
         let mut stream = TcpStream::connect(addr)
             .await
@@ -220,7 +215,7 @@ async fn forward_tool_call(
         serde_json::from_str::<BridgeResponse>(&resp_line)
             .map_err(|err| format!("解析总控响应失败: {err}"))
     };
-    match tokio::time::timeout(limit, task).await {
+    match tokio::time::timeout(RPC_CALL_TIMEOUT, task).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => BridgeResponse {
             ok: false,

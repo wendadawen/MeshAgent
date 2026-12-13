@@ -164,18 +164,8 @@ impl SessionManager {
         let _action = live.action.lock().await;
         let driver = {
             let state = live.inner.lock().await;
-            let Some(item) = state.pending.iter().find(|item| item.id == approval_id) else {
+            if !state.pending.iter().any(|item| item.id == approval_id) {
                 return Err(SessionError::NotFound(format!("审批不存在: {approval_id}")));
-            };
-            if item.history == Some(true) {
-                if decision != ApprovalDecision::Deny {
-                    return Err(SessionError::InvalidInput(
-                        "跨会话查阅必须由用户明确选择来源".into(),
-                    ));
-                }
-                drop(state);
-                return super::history::resolve_locked(&self.engine, &live, approval_id, None)
-                    .await;
             }
             state.driver.clone()
         };
@@ -203,7 +193,6 @@ impl SessionManager {
             Some(&sid),
             Event::ApprovalResolved {
                 approval_id: approval_id.to_owned(),
-                history_source_id: None,
                 decision,
                 resolved_by: DecisionActor::Human,
             },

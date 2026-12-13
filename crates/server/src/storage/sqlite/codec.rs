@@ -150,7 +150,6 @@ pub(super) fn event_type_name(event: &Event) -> &'static str {
         Event::ContextUpdated { .. } => "context_updated",
         Event::TurnFinished { .. } => "turn_finished",
         Event::WebScreencastFrame { .. } => "web_screencast_frame",
-        Event::WebDownloadRequested { .. } => "web_download_requested",
         Event::WebPreviewFailed { .. } => "web_preview_failed",
         Event::WebTargetsChanged { .. } => "web_targets_changed",
         Event::BgTasksChanged => "bg_tasks_changed",
@@ -399,7 +398,6 @@ pub(super) async fn write_event<'a>(
     if matches!(
         event,
         Event::WebScreencastFrame { .. }
-            | Event::WebDownloadRequested { .. }
             | Event::WebPreviewFailed { .. }
             | Event::WebTargetsChanged { .. }
             | Event::BgTasksChanged

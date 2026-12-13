@@ -115,16 +115,12 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
         } => {
             read_workspace_file_chunk(state, &session_id, &path, offset, revision.as_deref()).await
         }
-        Command::WorkspaceSearchFiles {
-            session_id,
-            query,
-            search_content,
-        } => {
+        Command::WorkspaceSearchFiles { session_id, query } => {
             let root = match session_root_dir(state, &session_id).await {
                 Ok(dir) => dir,
                 Err(err) => return fail(err),
             };
-            match state.fs.search_files(&root, &query, search_content).await {
+            match state.fs.search_files(&root, &query).await {
                 Ok(matches) => ok(Reply::WorkspaceSearch { matches }),
                 Err(err) => fail(err),
             }
@@ -354,54 +350,6 @@ pub(crate) async fn dispatch(state: &AppState, command: Command) -> RpcResult {
             Ok(text) => ok(Reply::WebCdpText { text }),
             Err(err) => fail(err),
         },
-        Command::WebDownloadList { session_id } => {
-            let owner = match session_owner_id(state, Some(&session_id), false).await {
-                Ok(Some(owner)) => owner,
-                Ok(None) => return fail(ErrorCode::InvalidInput),
-                Err(err) => return fail(err),
-            };
-            ok(Reply::WebDownloads {
-                downloads: state.web_preview.list_web_downloads(&owner).await,
-            })
-        }
-        Command::WebDownloadRead {
-            session_id,
-            download_id,
-            offset,
-            revision,
-        } => {
-            let owner = match session_owner_id(state, Some(&session_id), false).await {
-                Ok(Some(owner)) => owner,
-                Ok(None) => return fail(ErrorCode::InvalidInput),
-                Err(err) => return fail(err),
-            };
-            match state
-                .web_preview
-                .read_web_download(&owner, &download_id, offset, revision.as_deref())
-                .await
-            {
-                Ok(chunk) => ok(Reply::FileChunk(chunk)),
-                Err(err) => fail(err),
-            }
-        }
-        Command::WebDownloadRemove {
-            session_id,
-            download_id,
-        } => {
-            let owner = match session_owner_id(state, Some(&session_id), false).await {
-                Ok(Some(owner)) => owner,
-                Ok(None) => return fail(ErrorCode::InvalidInput),
-                Err(err) => return fail(err),
-            };
-            match state
-                .web_preview
-                .remove_web_download(&owner, &download_id)
-                .await
-            {
-                Ok(()) => ok(Reply::Ok),
-                Err(err) => fail(err),
-            }
-        }
         _ => fail(ErrorPayload::new(ErrorCode::InvalidInput, "未知工作区指令")),
     }
 }

@@ -132,8 +132,6 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
             output: replacement.output,
             durationMs: Math.max(0, replacement.startedAt - part.startedAt),
           });
-        } else if (part.kind === "approval" && part.history && replacement.kind === "approval") {
-          merged.push({ ...replacement, history: true });
         } else {
           merged.push(replacement);
         }
@@ -148,7 +146,6 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
           merged.push({
             ...part,
             decision: orphan.decision,
-            historySourceId: orphan.historySourceId,
             by: orphan.by,
             resolvedAt: orphan.resolvedAt,
             cancelled: false,
@@ -371,9 +368,7 @@ export function calcLiveTokRate(turn: TurnEntry, now: number): number | null {
   return rate > 0.2 ? rate : null;
 }
 
-/** 实时事件、重连快照和补帧共用同一判定。旧帧缺字段时不能把已标记的请求降为普通审批。 */
 function approvalPart(req: ApprovalRequest, ts: number, previous?: ApprovalPart): ApprovalPart {
-  if (previous?.history && req.history !== true) return previous;
   return {
     kind: "approval",
     id: req.id,
@@ -386,7 +381,6 @@ function approvalPart(req: ApprovalRequest, ts: number, previous?: ApprovalPart)
     tool: req.tool_name,
     command: req.summary,
     reason: req.detail,
-    history: req.history === true,
   };
 }
 

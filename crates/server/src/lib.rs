@@ -276,12 +276,7 @@ pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerEr
 
 /// 供 `mesh-server mcp-bridge` 子命令调用的统一入口，避免 `main.rs` 直调 `team` 深层内部模块。
 pub async fn run_mcp_bridge(addr: &str, token: &str) -> Result<(), String> {
-    team::mcp_bridge::run_mcp_bridge(addr, token, false).await
-}
-
-/// 单会话同样复用原有桥接通道，只公布查阅工具。
-pub async fn run_history_bridge(addr: &str, token: &str) -> Result<(), String> {
-    team::mcp_bridge::run_mcp_bridge(addr, token, true).await
+    team::mcp_bridge::run_mcp_bridge(addr, token).await
 }
 
 /// 供 `mesh-server bg-mcp` 子命令调用的统一入口：向 4 家 Agent 暴露 `mesh_bg` 后台托管与定时唤醒能力。

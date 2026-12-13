@@ -133,11 +133,6 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 )])),
                 auto_compact: None,
             },
-            Command::GrantHistory {
-                session_id: "target".into(),
-                approval_id: "req".into(),
-                source_session_id: "source".into(),
-            },
         ],
     )
     .await?;

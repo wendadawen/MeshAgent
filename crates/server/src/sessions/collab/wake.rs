@@ -83,7 +83,7 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         // 仅在确有未处理协作轮次时才探测可用派工授权，避免无子项的普通对话阻塞在模型探测上；
-        // 撤销全部可用授权后父会话 MCP 降级为 history-only，已无读取子成果工具，不得唤醒或吞掉成果。
+        // 撤销全部可用授权后父会话不再挂载 mesh_team，已无读取子成果工具，不得唤醒或吞掉成果。
         if self.delegated_models().await?.is_empty() {
             return Ok(Vec::new());
         }

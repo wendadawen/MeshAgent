@@ -58,7 +58,6 @@ export type {
   WebBrowserInfo,
   WebCdpInputEvent,
   WebCdpNavAction,
-  WebDownloadInfo,
 } from "../protocol";
 
 export interface ToolPart {
@@ -79,8 +78,6 @@ export interface ApprovalPart {
   tool: string;
   command: string;
   reason: string | null;
-  history?: boolean;
-  historySourceId?: string;
   decision: ApprovalDecision | null;
   by: DecisionActor;
   resolvedAt: number | null;
@@ -134,7 +131,6 @@ export type OrphanDecision =
   | {
       kind: "approval";
       decision: ApprovalDecision;
-      historySourceId?: string;
       by: DecisionActor;
       resolvedAt: number;
     }
@@ -279,7 +275,6 @@ export interface PanelState {
 }
 
 export type PendingItem =
-  | { kind: "history"; sessionId: string; ts: number; id: string }
   | {
       kind: "approval";
       sessionId: string;

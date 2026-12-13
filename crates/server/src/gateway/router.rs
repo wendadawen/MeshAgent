@@ -317,14 +317,6 @@ pub(crate) async fn dispatch(
         } => {
             collab::get_turn_events(state, &parent_id, &child_id, &turn_id, after_seq, limit).await
         }
-        Command::GrantHistory {
-            session_id,
-            approval_id,
-            source_session_id,
-        } => ack(state
-            .sessions
-            .grant_history(&session_id, &approval_id, &source_session_id)
-            .await),
         Command::RespondApproval {
             session_id,
             approval_id,

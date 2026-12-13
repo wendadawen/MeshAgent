@@ -71,12 +71,11 @@ pub trait FileSystem: Send + Sync {
         revision: Option<&str>,
     ) -> Result<FileChunk, WorkspaceError>;
 
-    /// 在项目根目录内按文件名或文本内容搜索（自动跳过 `.git`/`node_modules`/`target`）。
+    /// 在项目根目录内统一搜索（文件名优先并兼顾文本内容，自动跳过 `.git`/`node_modules`/`target`）。
     async fn search_files(
         &self,
         root: &Path,
         query: &str,
-        search_content: bool,
     ) -> Result<Vec<FileSearchMatch>, WorkspaceError>;
 }
 

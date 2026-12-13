@@ -36,8 +36,7 @@ pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, CdpTargetInfo, FileChunk, FileContent, FileEntry,
     FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitFileChange, GitStatusFile,
-    SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction, WebDownloadInfo,
-    WebDownloadStatus,
+    SessionProcessEntry, WebBrowserInfo, WebCdpInputEvent, WebCdpNavAction,
 };
 
 #[cfg(test)]

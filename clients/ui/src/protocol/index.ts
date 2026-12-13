@@ -64,4 +64,3 @@ export type { SessionProcessEntry } from "./generated/SessionProcessEntry";
 export type { WebBrowserInfo } from "./generated/WebBrowserInfo";
 export type { WebCdpInputEvent } from "./generated/WebCdpInputEvent";
 export type { WebCdpNavAction } from "./generated/WebCdpNavAction";
-export type { WebDownloadInfo } from "./generated/WebDownloadInfo";

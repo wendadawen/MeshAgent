@@ -34,8 +34,7 @@ type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 mod lifecycle;
 #[path = "web_monitor.rs"]
 mod monitor;
-pub(super) use monitor::PageDownloads;
-use monitor::{BrowserMonitor, WebDownloads};
+use monitor::BrowserMonitor;
 #[path = "web_recovery.rs"]
 mod recovery;
 
@@ -130,8 +129,6 @@ pub struct WebPreviewManager {
     data_dir: PathBuf,
     browser: Arc<Mutex<Option<ManagedBrowser>>>,
     monitor: Arc<Mutex<Option<BrowserMonitor>>>,
-    download_dir: PathBuf,
-    downloads: Arc<WebDownloads>,
     last_port: Arc<AtomicU16>,
     cdp_tabs: Arc<Mutex<HashMap<String, CdpSessionHandle>>>,
     tab_owners: Arc<Mutex<TabOwnership>>,
@@ -143,14 +140,9 @@ pub struct WebPreviewManager {
 impl WebPreviewManager {
     pub fn new(data_dir: PathBuf, ephemeral_tx: broadcast::Sender<EventEnvelope>) -> Self {
         let owners = TabOwnership::load(&data_dir);
-        let download_dir = data_dir
-            .join("runtime/web-downloads")
-            .join(uuid::Uuid::new_v4().to_string());
         Self {
             data_dir,
             monitor: Arc::new(Mutex::new(None)),
-            download_dir,
-            downloads: Arc::new(WebDownloads::default()),
             browser: Arc::new(Mutex::new(None)),
             last_port: Arc::new(AtomicU16::new(0)),
             cdp_tabs: Arc::new(Mutex::new(HashMap::new())),
@@ -276,7 +268,6 @@ impl WebPreviewManager {
             b.shutdown().await;
         }
         self.monitor.lock().await.take();
-        let _ = tokio::fs::remove_dir_all(&self.download_dir).await;
     }
 
     fn parse_page_target(endpoint: &Uri) -> Result<(u16, String), WorkspaceError> {
@@ -406,7 +397,6 @@ impl WebPreviewManager {
         let ws_stream = self
             .connect_target_socket(owner_id, &safe_ws, &endpoint)
             .await?;
-        let page_downloads = self.page_downloads(port, &target_id, owner_id).await;
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel(128);
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
@@ -448,7 +438,6 @@ impl WebPreviewManager {
                 sid.clone(),
                 tid.clone(),
                 viewport,
-                page_downloads,
             )
             .await;
             let report_failure = {

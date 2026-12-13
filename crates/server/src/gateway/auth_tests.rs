@@ -177,11 +177,6 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> Result<(
         Command::RevokeLink {
             link_id: b.link_id.clone(),
         },
-        Command::GrantHistory {
-            session_id: "target".into(),
-            approval_id: "request".into(),
-            source_session_id: "source".into(),
-        },
         Command::ListExternalMcps,
         Command::SaveExternalMcp {
             server: mcp.clone(),

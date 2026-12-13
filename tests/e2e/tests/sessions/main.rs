@@ -9,8 +9,6 @@ mod background_path;
 mod codex_ownership;
 mod cursor_continuity;
 mod execution_scope;
-mod history_access;
-mod native_profiles;
 mod native_steer;
 
 // libtest 的 --exact 写错名称也会以 0 退出，必须核对确有一个用例通过。

@@ -35,7 +35,6 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState("");
-  const [contentMode, setContentMode] = useState(false);
   const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [preview, setPreview] = useState<PreviewEntry | null>(null);
@@ -101,7 +100,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
     const timer = window.setTimeout(() => {
       if (!isAlive(epoch) || searchReqRef.current !== seq) return;
       setSearching(true);
-      void searchWorkspaceFiles(session.id, q, contentMode)
+      void searchWorkspaceFiles(session.id, q)
         .then((res) => {
           if (isAlive(epoch) && searchReqRef.current === seq) setMatches(res);
         })
@@ -116,7 +115,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
       window.clearTimeout(timer);
       searchReqRef.current += 1;
     };
-  }, [query, contentMode, session.id, isAlive]);
+  }, [query, session.id, isAlive]);
 
   const toggleDir = (entry: FileEntry) => {
     const next = !expanded[entry.path];
@@ -256,7 +255,7 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
           <Icon name="search" size={14} />
           <input
             value={query}
-            placeholder={contentMode ? "搜索文件内容…" : "搜索文件名…"}
+            placeholder="搜索文件或内容…"
             onChange={(e) => setQuery(e.target.value)}
           />
           {query ? (
@@ -270,14 +269,6 @@ function FilesPane(props: { session: Session; hubId: string | null }) {
             </button>
           ) : null}
         </div>
-        <button
-          type="button"
-          className={contentMode ? `${styles.modeBtn} ${styles.modeOn}` : styles.modeBtn}
-          title="切换文件名 / 文件内容搜索"
-          onClick={() => setContentMode((v) => !v)}
-        >
-          {contentMode ? "内容" : "文件名"}
-        </button>
         <EditorOpenMenu sessionId={session.id} />
         <IconButton
           title="刷新目录"

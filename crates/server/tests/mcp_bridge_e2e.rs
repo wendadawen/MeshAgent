@@ -97,49 +97,8 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
         .await
         .map_err(|e| e.to_string())?;
 
-    // 0. 无全局派工授权时，真实桥接仅公布 mesh_history_read，且调用协作工具必须返回 isError: true。
-    let hist_mcps = coord.mcp_for_session(&parent_a);
-    assert_eq!(hist_mcps.len(), 1);
-    assert_eq!(hist_mcps[0].name, "mesh_history");
-    assert!(hist_mcps[0].args.iter().any(|a| a == "--history-only"));
-    let mut hist_child = Command::new(env!("CARGO_BIN_EXE_mesh-server"))
-        .args(&hist_mcps[0].args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("启动 history-only mcp-bridge 失败: {e}"))?;
-    let mut hist_in = hist_child.stdin.take().ok_or("缺少 stdin")?;
-    let mut hist_reader = BufReader::new(hist_child.stdout.take().ok_or("缺少 stdout")?);
-    send_json_line(
-        &mut hist_in,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
-    )
-    .await?;
-    let hist_list = read_json_line(&mut hist_reader).await?;
-    let hist_tools = hist_list["result"]["tools"]
-        .as_array()
-        .ok_or("history tools/list 缺少数组")?;
-    assert_eq!(hist_tools.len(), 1);
-    assert_eq!(hist_tools[0]["name"], "mesh_history_read");
-    send_json_line(
-        &mut hist_in,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": "mesh_team_list_models", "arguments": {} }
-        }),
-    )
-    .await?;
-    let hist_denied = read_json_line(&mut hist_reader).await?;
-    assert_eq!(hist_denied["result"]["isError"], true);
-    drop(hist_in);
-    let hist_status = tokio::time::timeout(Duration::from_secs(5), hist_child.wait())
-        .await
-        .map_err(|_| "history mcp-bridge 未退出".to_string())?
-        .map_err(|e| e.to_string())?;
-    assert!(hist_status.success());
+    // 0. 无全局派工授权时，不向会话挂载内置协作 MCP。
+    assert!(coord.mcp_for_session(&parent_a).is_empty());
 
     // 1. 开启 Hub 全局独立授权（仅允许 mock:mock-fast）并刷新。
     let delegated = BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".to_owned()])]);
@@ -231,7 +190,7 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
     let parse_err = read_json_line(&mut reader).await?;
     assert_eq!(parse_err["error"]["code"], -32700);
 
-    // 3. initialize + ping + tools/list（必须为 8 个工具，且彻底不含旧 roster/worktree 工具）
+    // 3. initialize + ping + tools/list（必须为 7 个工具，不含旧 roster/worktree/history 工具）
     for (id, method) in [(1, "initialize"), (2, "ping"), (3, "tools/list")] {
         send_json_line(
             &mut stdin,
@@ -244,11 +203,11 @@ async fn real_mcp_bridge_subprocess_handles_protocol_and_isolates_parents() -> R
             let tools = resp["result"]["tools"]
                 .as_array()
                 .ok_or("tools/list 缺少 tools 数组")?;
-            assert_eq!(tools.len(), 8);
+            assert_eq!(tools.len(), 7);
             let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-            assert!(names.contains(&"mesh_history_read"));
             assert!(names.contains(&"mesh_team_list_models"));
             for removed in [
+                "mesh_history_read",
                 "mesh_team_list_roster",
                 "mesh_team_worktree_summary",
                 "mesh_team_worktree_merge",

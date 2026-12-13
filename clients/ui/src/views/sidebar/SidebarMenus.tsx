@@ -160,15 +160,7 @@ function InboxPopover(props: { items: PendingItem[]; onOpen: (sessionId: string)
               <span className={ibxStyles.ibxWhen}>{relAgo(item.ts, now)}</span>
             </div>
             {parent ? <div className={ibxStyles.ibxSub}>子会话 · {titleOf(parent)}</div> : null}
-            {item.kind === "history" ? (
-              <div className={ibxStyles.ibxActs}>
-                单次查阅会话记录
-                <span className={styles.spacer} />
-                <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
-                  查看请求
-                </Button>
-              </div>
-            ) : item.kind === "approval" ? (
+            {item.kind === "approval" ? (
               <>
                 <div className={ibxStyles.ibxCmd}>{item.command}</div>
                 {item.reason ? <div className={ibxStyles.ibxSub}>{item.reason}</div> : null}

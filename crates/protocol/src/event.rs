@@ -104,10 +104,6 @@ pub enum Event {
     ApprovalResolved {
         approval_id: String,
         decision: ApprovalDecision,
-        // 仅在用户授权历史快照时存在。该事件的全局序号即只读快照上界。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        history_source_id: Option<String>,
         #[serde(default)]
         resolved_by: DecisionActor,
     },
@@ -188,16 +184,6 @@ pub enum Event {
         width: u32,
         height: u32,
     },
-    /// 当前页面返回文件下载（瞬态事件，客户端可交给当前设备浏览器处理）。
-    WebDownloadRequested {
-        tab_id: String,
-        url: String,
-        file_name: String,
-        // 托管浏览器已接收的下载 ID。旧 Hub 或外部浏览器的提示没有 ID。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        download_id: Option<String>,
-    },
     /// 网页实况流异常退出，客户端应提供明确的连接恢复入口。
     WebPreviewFailed { tab_id: String, detail: String },
     /// 指定根会话（父会话及子会话共用）的浏览器标签页列表发生变化（`seq = 0` 瞬态帧，驱动前端自动同步并跟随 Agent 操作页）。
@@ -252,7 +238,7 @@ mod tests {
 
     #[test]
     fn retired_approval_field_and_archive_event_follow_contract() -> Result<(), serde_json::Error> {
-        // 旧 JSON 多余的 awaiting_parent 被忽略，不作为授权字段重新输出。
+        // 旧 JSON 多余的 awaiting_parent / history 字段被忽略，不再重新输出。
         let legacy_ap: Event = serde_json::from_value(serde_json::json!({
             "type": "approval_requested",
             "request": {
@@ -262,17 +248,20 @@ mod tests {
                 "summary": "ls",
                 "detail": null,
                 "awaiting_parent": true,
+                "history": true,
                 "created_at": 100
             }
         }))?;
         let reencoded = serde_json::to_value(&legacy_ap)?;
         assert!(reencoded["request"].get("awaiting_parent").is_none());
+        assert!(reencoded["request"].get("history").is_none());
 
-        // 历史 ParentSession 审批回执仍可读。
+        // 历史 ParentSession 与旧 history_source_id 审批回执仍可读，重编码不再输出已退役字段。
         let legacy_res: Event = serde_json::from_value(serde_json::json!({
             "type": "approval_resolved",
             "approval_id": "ap-1",
             "decision": "allow",
+            "history_source_id": "s-src",
             "resolved_by": "parent_session"
         }))?;
         assert!(matches!(
@@ -282,15 +271,29 @@ mod tests {
                 ..
             }
         ));
+        assert!(
+            serde_json::to_value(&legacy_res)?
+                .get("history_source_id")
+                .is_none()
+        );
 
-        // 已退役的 child_archive_failed 不能反序列化成其他事件。
-        let retired = serde_json::from_value::<Event>(serde_json::json!({
-            "type": "child_archive_failed",
-            "child_id": "c1",
-            "title": "旧子会话",
-            "detail": "err"
-        }));
-        assert!(retired.is_err());
+        // 已退役的 child_archive_failed 与 web_download_requested 不能反序列化成其他事件。
+        for retired_json in [
+            serde_json::json!({
+                "type": "child_archive_failed",
+                "child_id": "c1",
+                "title": "旧子会话",
+                "detail": "err"
+            }),
+            serde_json::json!({
+                "type": "web_download_requested",
+                "tab_id": "t1",
+                "url": "https://example.com/a.zip",
+                "file_name": "a.zip"
+            }),
+        ] {
+            assert!(serde_json::from_value::<Event>(retired_json).is_err());
+        }
         Ok(())
     }
 }

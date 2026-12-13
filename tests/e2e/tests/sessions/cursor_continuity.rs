@@ -219,8 +219,6 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
     assert!(joined_text(&failed).is_empty(), "故障帧不能当作模型答复");
     let other = turn(&pool, &mut events, &b, "来自另一个任务").await?;
     assert_eq!(joined_text(&other), "来自另一个任务");
-    #[cfg(target_os = "macos")]
-    verify_files(data.path(), &pool, &mut events, &a, &b).await?;
     let sleep = session_from(
         rpc(
             &pool,
@@ -407,58 +405,6 @@ async fn cursor_continuity() -> Result<(), Box<dyn std::error::Error>> {
         "原生续聊返回错误会话 ID 时必须拒绝，不能向它发送用户输入"
     );
     pool.disconnect("hub").await?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-async fn verify_files(
-    data: &std::path::Path,
-    pool: &HubPool,
-    events: &mut broadcast::Receiver<HubEvent>,
-    a: &str,
-    b: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use std::fs;
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("缺少测试 HOME")?);
-    assert!(
-        home.starts_with(std::env::temp_dir())
-            && home
-                .file_name()
-                .is_some_and(|f| f.to_string_lossy().starts_with("meshagent-e2e-"))
-    );
-    let other = data.join("sessions").join(a).join("handoff-raw.md");
-    let own = data.join("sessions").join(b);
-    let cwd = own.join("workspace");
-    fs::write(&other, "其他会话")?;
-    fs::write(own.join("handoff-raw.md"), "自己的历史")?;
-    let alias = cwd.join("alias");
-    std::os::unix::fs::symlink(&other, &alias)?;
-    let mut files = vec![other, alias, data.join("mesh.db")];
-    for name in [
-        ".codex/sessions/other/log.jsonl",
-        ".cursor/acp-sessions/other/store.db",
-        ".claude/projects/other/log.jsonl",
-        ".gemini/antigravity-cli/conversations/other.pb",
-    ] {
-        let path = home.join(name);
-        fs::create_dir_all(path.parent().ok_or("测试文件必须有上级目录")?)?;
-        fs::write(&path, "其他线程")?;
-        files.push(path);
-    }
-    fs::write(cwd.join("probe.json"), serde_json::to_vec(&files)?)?;
-    for permission in [PermissionMode::Auto, PermissionMode::Ask] {
-        rpc(
-            pool,
-            "hub",
-            Command::SetSessionPermission {
-                session_id: b.to_string(),
-                permission,
-            },
-        )
-        .await?;
-        let probe = turn(pool, events, b, "验证文件边界").await?;
-        assert_eq!(joined_text(&probe), "自己的历史/工具工作区");
-    }
     Ok(())
 }
 

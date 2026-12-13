@@ -270,7 +270,6 @@ impl FileSystem for LocalFileSystem {
         &self,
         root: &Path,
         query: &str,
-        search_content: bool,
     ) -> Result<Vec<FileSearchMatch>, WorkspaceError> {
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
@@ -278,26 +277,20 @@ impl FileSystem for LocalFileSystem {
         }
         let (canon_root, _) = resolve_jailed_path(root, None).await?;
         let data_dir = self.data_dir.clone().unwrap_or_default();
-        tokio::task::spawn_blocking(move || {
-            search_blocking(&canon_root, &data_dir, &needle, search_content)
-        })
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))
+        tokio::task::spawn_blocking(move || search_blocking(&canon_root, &data_dir, &needle))
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))
     }
 }
 
-fn search_blocking(
-    root: &Path,
-    data_dir: &Path,
-    needle: &str,
-    search_content: bool,
-) -> Vec<FileSearchMatch> {
-    let mut matches = Vec::new();
+fn search_blocking(root: &Path, data_dir: &Path, needle: &str) -> Vec<FileSearchMatch> {
+    let mut name_matches = Vec::new();
+    let mut content_matches = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
 
     while let Some(dir) = stack.pop() {
-        if matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES {
+        if name_matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES {
             break;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -306,7 +299,7 @@ fn search_blocking(
         let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
         children.sort();
         for path in children {
-            if matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES {
+            if name_matches.len() >= MAX_SEARCH_MATCHES || visited >= MAX_WALK_FILES {
                 break;
             }
             let name = path
@@ -338,17 +331,14 @@ fn search_blocking(
                 .map(to_slash_path)
                 .unwrap_or_else(|_| name.clone());
 
-            if !search_content {
-                if rel.to_lowercase().contains(needle) {
-                    matches.push(FileSearchMatch {
-                        path: rel,
-                        line: None,
-                        preview: None,
-                    });
-                }
-                continue;
+            if rel.to_lowercase().contains(needle) {
+                name_matches.push(FileSearchMatch {
+                    path: rel.clone(),
+                    line: None,
+                    preview: None,
+                });
             }
-            if meta.len() > MAX_SEARCH_FILE_BYTES {
+            if content_matches.len() >= MAX_SEARCH_MATCHES || meta.len() > MAX_SEARCH_FILE_BYTES {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
@@ -362,19 +352,21 @@ fn search_blocking(
                 if line.to_lowercase().contains(needle) {
                     let trimmed = line.trim();
                     let preview: String = trimmed.chars().take(MAX_PREVIEW_CHARS).collect();
-                    matches.push(FileSearchMatch {
+                    content_matches.push(FileSearchMatch {
                         path: rel.clone(),
                         line: Some((idx + 1) as u32),
                         preview: Some(preview),
                     });
-                    if matches.len() >= MAX_SEARCH_MATCHES {
+                    if content_matches.len() >= MAX_SEARCH_MATCHES {
                         break;
                     }
                 }
             }
         }
     }
-    matches
+    name_matches.extend(content_matches);
+    name_matches.truncate(MAX_SEARCH_MATCHES);
+    name_matches
 }
 
 #[cfg(test)]
@@ -434,14 +426,15 @@ mod tests {
         assert!(bin.binary);
 
         let by_name = fs
-            .search_files(&root, "main.rs", false)
+            .search_files(&root, "main.rs")
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(by_name.len(), 1);
         assert_eq!(by_name[0].path, "src/main.rs");
+        assert_eq!(by_name[0].line, None);
 
         let by_content = fs
-            .search_files(&root, "hello_mesh", true)
+            .search_files(&root, "hello_mesh")
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(by_content.len(), 1);

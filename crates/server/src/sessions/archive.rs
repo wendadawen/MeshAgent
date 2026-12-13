@@ -14,7 +14,7 @@ enum ArchiveAction {
     RejectChild,
     Skip(Session),
     AlreadyArchived(Session),
-    Proceed(Option<String>),
+    Proceed,
 }
 
 impl SessionManager {
@@ -196,27 +196,17 @@ impl SessionManager {
                 } else if state.session.archived {
                     ArchiveAction::AlreadyArchived(state.session.clone())
                 } else {
-                    let request = state
-                        .pending
-                        .iter()
-                        .find(|r| r.history == Some(true))
-                        .map(|r| r.id.clone());
-                    ArchiveAction::Proceed(request)
+                    ArchiveAction::Proceed
                 }
             } else if state.session.parent_id.is_some() {
                 ArchiveAction::RejectChild
             } else if state.session.archived {
                 ArchiveAction::AlreadyArchived(state.session.clone())
             } else {
-                let request = state
-                    .pending
-                    .iter()
-                    .find(|r| r.history == Some(true))
-                    .map(|r| r.id.clone());
-                ArchiveAction::Proceed(request)
+                ArchiveAction::Proceed
             }
         };
-        let request = match check {
+        match check {
             ArchiveAction::RejectChild => {
                 self.evict_idle_live_if_unshared(session_id, &live).await;
                 return Err(SessionError::InvalidInput(
@@ -227,10 +217,7 @@ impl SessionManager {
                 self.evict_idle_live_if_unshared(session_id, &live).await;
                 return Ok(current);
             }
-            ArchiveAction::Proceed(request) => request,
-        };
-        if let Some(request) = request {
-            super::history::resolve_locked(&self.engine, &live, &request, None).await?;
+            ArchiveAction::Proceed => {}
         }
         let _ = live.force_stop().await;
         let (next, had_queue, interrupted) = {

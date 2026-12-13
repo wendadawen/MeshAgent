@@ -6,7 +6,6 @@ use mesh_protocol::{CollabTurnStatus, Event, Session};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
-use crate::sessions::history;
 use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::storage::StoreError;
@@ -391,7 +390,6 @@ async fn interrupt_live_locked(
     };
 
     live.inner.lock().await.hold_queue = true;
-    history::cancel_for_turn_locked(engine, live, turn_id.as_deref()).await;
     if let Err(err) = driver.interrupt().await {
         let mut state = live.inner.lock().await;
         if state.turn_id == turn_id {

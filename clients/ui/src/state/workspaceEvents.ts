@@ -10,7 +10,6 @@ export function isEphemeralWorkspaceEvent(env: EventEnvelope): boolean {
   const t = env.event.type;
   return (
     t === "web_screencast_frame" ||
-    t === "web_download_requested" ||
     t === "web_preview_failed" ||
     t === "web_targets_changed" ||
     t === "bg_tasks_changed"

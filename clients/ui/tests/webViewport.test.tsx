@@ -218,28 +218,13 @@ describe("网页下载与错误恢复", () => {
         ts: Date.now(),
         session_id: session.id,
         event: {
-          type: "web_download_requested",
-          tab_id: attached,
-          url: "https://example.com/attachment",
-          file_name: "report.zip",
-        },
-      }),
-    );
-    expect(view.getByText("report.zip")).toBeTruthy();
-    fireEvent.click(view.getByText("在系统浏览器下载"));
-    expect(external).toHaveBeenCalledWith("https://example.com/attachment");
-    act(() =>
-      emitWorkspaceEvent({
-        seq: 0,
-        ts: Date.now(),
-        session_id: session.id,
-        event: {
           type: "web_preview_failed",
           tab_id: attached,
           detail: "当前网页未返回画面，请重试连接",
         },
       }),
     );
+    expect(external).not.toHaveBeenCalled();
     const previous = attached;
     fireEvent.click(view.getByText("重试连接"));
     await waitFor(() => expect(attached).not.toBe(previous));

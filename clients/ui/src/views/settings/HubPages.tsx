@@ -10,7 +10,6 @@ import {
   Segmented,
   Select,
   StatusDot,
-  Switch,
   Tag,
   TextInput,
 } from "../../components/controls";
@@ -51,7 +50,6 @@ export function HubServicePage() {
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
   const busy = useMesh((s) => s.localHubBusy);
-  const localHub = useMesh((s) => s.localHub);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
@@ -66,20 +64,17 @@ export function HubServicePage() {
   const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
   const canRestartLocal = isLocal && canLocalStart;
   const canStartHere = localStopped && canLocalStart;
-  const canAutoStart = isLocal && conn.canAutoStartLocalHub(localHub);
-  const autoStartOn = localHub.autoStartEnabled === true;
   const dotTone =
     connection.state !== "connected" ? "offline" : connection.via === "relay" ? "relay" : "online";
   const [logOpen, setLogOpen] = useState(false);
-  const [busyKey, setBusyKey] = useState<"delegation" | "autoStart" | null>(null);
-  const autoStartBusy = busyKey === "autoStart";
+  const [busyKey, setBusyKey] = useState<"delegation" | null>(null);
 
   useEffect(() => {
     setBusyKey(null);
     disarmStop();
   }, [hubId, canEdit, disarmStop]);
 
-  const runGuard = async (key: "delegation" | "autoStart", task: () => Promise<boolean>) => {
+  const runGuard = async (key: "delegation", task: () => Promise<boolean>) => {
     if (busyKey !== null) return;
     const epoch = conn.currentHubEpoch();
     setBusyKey(key);
@@ -167,20 +162,6 @@ export function HubServicePage() {
         <Row label="地址">
           <Value>{current?.lanUrls[0]?.replace(/^wss?:\/\/|\/ws$/g, "") ?? "—"}</Value>
         </Row>
-        {canAutoStart ? (
-          <Row
-            label="登录时启动 Hub"
-            sub={autoStartBusy ? "正在更新…" : autoStartOn ? "已开启" : "已关闭"}
-            hint="仅配置本机系统登录项，不会立即启动或停止 Hub；打开 Link 也不会自动启动 Hub。"
-          >
-            <Switch
-              on={autoStartOn}
-              label="登录时启动 Hub"
-              disabled={autoStartBusy}
-              onChange={(on) => void runGuard("autoStart", () => hubActions.setHubAutoStart(on))}
-            />
-          </Row>
-        ) : null}
         <Row
           label="空闲休眠"
           hint="会话闲置超过该时长，就关闭它在后台的 CLI 进程以节省资源；下次发消息时自动重启并接上原对话。"

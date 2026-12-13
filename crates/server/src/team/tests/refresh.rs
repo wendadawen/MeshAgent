@@ -130,7 +130,11 @@ async fn assert_mcps(
     let Event::TextDelta { text } = ev.event else {
         return Err("预期包含 mcps= 的 TextDelta".into());
     };
-    assert!(text.contains(needle), "期望包含 {needle}，实际: {text}");
+    if needle == "mcps=" {
+        assert!(text.ends_with("mcps="), "期望无内置 MCP，实际: {text}");
+    } else {
+        assert!(text.contains(needle), "期望包含 {needle}，实际: {text}");
+    }
     Ok(text)
 }
 
@@ -196,7 +200,7 @@ async fn settings_sync_partial_model_change_and_external_mcp_reload() -> Result<
         create_parent(&sessions, &work_dir, "普通设置主会话", PermissionMode::Auto).await?;
 
     // 1. 普通设置/模型偏好/厂商同步不卸载热进程也不盲唤醒。
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
     for (k, v) in [
         ("name", "Renamed-Hub"),
         (
@@ -320,7 +324,7 @@ async fn real_delegation_toggle_reloads_mcp_revokes_token_and_escalates_question
     let parent = create_parent(&sessions, &work_dir, "撤权主会话", PermissionMode::Auto).await?;
     let checker = coord.auto_approve_tool_checker();
 
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
     write_delegated(&store, &["mock-fast"]).await?;
     publish(&sessions, HubScope::Settings).await?;
     wait_detached(&mut rx, &parent.id).await?;
@@ -336,18 +340,14 @@ async fn real_delegation_toggle_reloads_mcp_revokes_token_and_escalates_question
     wait_escalated(&mut rx, &q_child, &q_id).await?;
     wait_detached(&mut rx, &parent.id).await?;
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
-    assert!(
-        coord
-            .resolve_parent_by_token(&team_token, "mesh_team_list_models")
-            .is_none()
-    );
+    assert!(coord.resolve_parent_by_token(&team_token).is_none());
     assert!(
         coord
             .call_tool(&parent.id, "mesh_team_list_models", &json!({}))
             .await
             .is_err()
     );
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
 
     coord.shutdown();
     let _ = std::fs::remove_dir_all(base);
@@ -391,7 +391,7 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     let checker = coord.auto_approve_tool_checker();
 
     // 1. 繁忙会话期间收到普通 Settings/Providers 事件不标脏，打断后下一轮复用原驱动（opens 仍为 1）。
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
     assert_eq!(driver.opens.load(Ordering::SeqCst), 1);
     sessions
         .send_message(&parent.id, "[slow] busy", Vec::new(), false)
@@ -416,7 +416,7 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
         )
     })
     .await?;
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
     assert_eq!(driver.opens.load(Ordering::SeqCst), 1);
 
     // 2. 并发刷新：旧授权在 probe 处挂起期间发生撤权，串行后旧结果绝不覆盖最新撤权。
@@ -437,9 +437,9 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     assert!(t_grant.await.map_err(err)?);
     assert!(!t_revoke.await.map_err(err)?);
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
-    assert_eq!(coord.mcp_for_session(&parent)[0].name, "mesh_history");
+    assert!(coord.mcp_for_session(&parent).is_empty());
     wait_detached(&mut rx, &parent.id).await?;
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
 
     // 3. 反向并发：旧不可用探测（false）挂起期间恢复可用，串行后收敛到 true。
     write_delegated(&store, &["mock-fast"]).await?;
@@ -466,15 +466,11 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     coord.sync_delegation_flag(false);
     assert!(coord.refresh_delegation().await);
     assert!(checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
-    assert!(
-        coord
-            .resolve_parent_by_token(&valid_token, "mesh_team_list_models")
-            .is_some()
-    );
+    assert!(coord.resolve_parent_by_token(&valid_token).is_some());
     assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_team").await?;
     assert_eq!(driver.opens.load(Ordering::SeqCst), opens_before_stale);
 
-    // 5. Providers 下线转人并回退 mesh_history；持续下线不重复重建；过期 sync(true) 不复活。
+    // 5. Providers 下线转人并卸载 mesh_team；持续下线不重复重建；过期 sync(true) 不复活。
     let (p_child, _) = spawn_mock_child(&coord, &parent.id, "下线子", "[ask_question]").await?;
     let p_id = wait_question(&mut rx, &p_child).await?;
     driver.available.store(false, Ordering::SeqCst);
@@ -482,13 +478,13 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     publish(&sessions, HubScope::Providers).await?;
     wait_escalated(&mut rx, &p_child, &p_id).await?;
     wait_detached(&mut rx, &parent.id).await?;
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
     let opens_down = driver.opens.load(Ordering::SeqCst);
     coord.sync_delegation_flag(true);
     publish(&sessions, HubScope::Providers).await?;
     assert!(!coord.refresh_delegation().await);
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
     assert_eq!(driver.opens.load(Ordering::SeqCst), opens_down);
 
     // 恢复可用后通过 Providers 切回 mesh_team；随后库内直接撤权并由工具 sync(false) 收敛卸载。
@@ -501,7 +497,7 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     coord.sync_delegation_flag(false);
     wait_detached(&mut rx, &parent.id).await?;
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
-    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=mesh_history").await?;
+    assert_mcps(&sessions, &mut rx, &parent.id, "mcps=").await?;
 
     coord.shutdown();
     let _ = std::fs::remove_dir_all(base);

@@ -1,4 +1,4 @@
-//! 对话内协作总控与历史查阅内置 MCP 服务。
+//! 对话内协作总控内置 MCP 服务。
 //!
 //! 位于服务端上层，与 `gateway` 互不依赖，仅向下调用 `sessions` 抽象接口。
 //! 协作派工仅认 Hub 全局独立授权（`delegated_models`），不再维护会话编组、并发槽、排队、看门狗或自动 Git 管理。
@@ -26,8 +26,6 @@ use crate::sessions::{ExtraMcpProvider, SessionManager, ToolAutoApproveChecker};
 
 /// 内置总控 MCP 保留名称（禁止外部 MCP 冲突）。
 pub const TEAM_MCP_NAME: &str = "mesh_team";
-pub(super) const HISTORY_MCP_NAME: &str = "mesh_history";
-pub(super) const HISTORY_TOOL: &str = "mesh_history_read";
 /// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
 pub const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -51,7 +49,6 @@ struct SessionTokenBook {
 struct SessionToken {
     value: String,
     file: PathBuf,
-    history_only: bool,
 }
 
 /// 对话内协作总控协调器。
@@ -148,7 +145,7 @@ impl TeamCoordinator {
     }
 
     /// 串行刷新全局派工授权并在锁内读取最新配置；
-    /// 仅在内置 MCP 入口模式（`mesh_team` ↔ `mesh_history`）真实变化时触发会话重载。
+    /// 仅在内置总控 MCP 挂载状态（有授权 ↔ 无授权）真实变化时触发会话重载。
     pub async fn refresh_delegation(&self) -> bool {
         let mut mounted_enabled = self.delegation_refresh.lock().await;
         let enabled = self
@@ -179,71 +176,58 @@ impl TeamCoordinator {
         }
     }
 
-    /// 在持有令牌簿锁期间原子更新授权标志并吊销模式不匹配的旧令牌，避免与签发竞态。
+    /// 在持有令牌簿锁期间原子更新授权标志；关闭全局授权时吊销全部已签发总控令牌。
     fn apply_delegation_flag(&self, enabled: bool) {
-        let history_only = !enabled;
         let Ok(mut book) = self.tokens.lock() else {
             self.delegation_enabled.store(enabled, Ordering::SeqCst);
             return;
         };
         self.delegation_enabled.store(enabled, Ordering::SeqCst);
-        let stale_ids: Vec<String> = book
-            .by_parent
-            .iter()
-            .filter(|(_, token)| token.history_only != history_only)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in stale_ids {
-            if let Some(token) = book.by_parent.remove(&id) {
+        if !enabled {
+            for (_, token) in book.by_parent.drain() {
                 let _ = std::fs::remove_file(token.file);
             }
         }
     }
 
-    /// 仅对顶层未归档会话挂载内置桥接：有全局派工授权时挂 `mesh_team`，否则降级 `mesh_history`。
-    /// 子会话绝不挂载，从能力边界封死嵌套孙会话。
+    /// 仅对顶层未归档会话在开启全局派工授权时挂载 `mesh_team`；未授权或子会话均不挂载。
     pub fn mcp_for_session(&self, session: &Session) -> Vec<ExternalMcpServer> {
-        if session.archived || session.parent_id.is_some() {
+        if session.archived
+            || session.parent_id.is_some()
+            || !self.delegation_enabled.load(Ordering::SeqCst)
+        {
             return Vec::new();
         }
         let Ok(exe) = std::env::current_exe() else {
             return Vec::new();
         };
-        let Some((token_path, history_only)) = self.ensure_session_token_file(&session.id) else {
+        let Some(token_path) = self.ensure_session_token_file(&session.id) else {
             return Vec::new();
         };
-        let mut args = vec![
-            "mcp-bridge".to_owned(),
-            "--addr".to_owned(),
-            self.rpc_addr.to_string(),
-            "--token-file".to_owned(),
-            token_path.to_string_lossy().into_owned(),
-        ];
-        if history_only {
-            args.push("--history-only".into());
-        }
         vec![ExternalMcpServer {
-            name: if history_only {
-                HISTORY_MCP_NAME
-            } else {
-                TEAM_MCP_NAME
-            }
-            .to_owned(),
+            name: TEAM_MCP_NAME.to_owned(),
             command: exe.to_string_lossy().into_owned(),
-            args,
+            args: vec![
+                "mcp-bridge".to_owned(),
+                "--addr".to_owned(),
+                self.rpc_addr.to_string(),
+                "--token-file".to_owned(),
+                token_path.to_string_lossy().into_owned(),
+            ],
             env: Vec::new(),
         }]
     }
 
-    /// 为指定顶层父会话按当前生效授权签发或复用独立令牌，并持久化至 `0o600` 私有文件。
-    fn ensure_session_token_file(&self, parent_id: &str) -> Option<(PathBuf, bool)> {
+    /// 为指定顶层父会话签发或复用独立令牌，并持久化至 `0o600` 私有文件。
+    fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
         let mut book = self.tokens.lock().ok()?;
-        let history_only = !self.delegation_enabled.load(Ordering::SeqCst);
+        if !self.delegation_enabled.load(Ordering::SeqCst) {
+            return None;
+        }
         if let Some(token) = book.by_parent.get(parent_id)
-            && token.history_only == history_only
             && write_private_token(&token.file, &token.value).is_ok()
         {
-            return Some((token.file.clone(), history_only));
+            return Some(token.file.clone());
         }
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let path = token_file_path(&self.data_dir, parent_id);
@@ -255,23 +239,20 @@ impl TeamCoordinator {
             SessionToken {
                 value: token,
                 file: path.clone(),
-                history_only,
             },
         );
-        Some((path, history_only))
+        Some(path)
     }
 
     /// 按恒定时间比对令牌反查其唯一绑定的 `parent_id`，防止任意伪造 `session_id` 或越权调用。
-    pub(super) fn resolve_parent_by_token(&self, candidate: &str, tool: &str) -> Option<String> {
-        if candidate.is_empty() {
+    pub(super) fn resolve_parent_by_token(&self, candidate: &str) -> Option<String> {
+        if candidate.is_empty() || !self.delegation_enabled.load(Ordering::SeqCst) {
             return None;
         }
         let book = self.tokens.lock().ok()?;
         let mut matched: Option<String> = None;
         for (parent_id, token) in &book.by_parent {
-            if ct_eq(token.value.as_bytes(), candidate.as_bytes())
-                && (!token.history_only || tool == HISTORY_TOOL)
-            {
+            if ct_eq(token.value.as_bytes(), candidate.as_bytes()) {
                 matched = Some(parent_id.clone());
             }
         }

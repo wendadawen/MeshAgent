@@ -6,7 +6,6 @@ import type {
   HubConnectionState,
   HubEntry,
   HubNetworkPatch,
-  LocalHubStatus,
   SaveFileInput,
   WorkspaceEditor,
 } from "../bridge/interface";
@@ -78,10 +77,6 @@ export const subscribeHostResume = (handler: () => void) =>
 export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.resolve(true));
 export const canOpenLocalPath = () => Boolean(bridge?.openLocalPath);
 export const canOpenWorkspaceEditor = () => Boolean(bridge?.openWorkspaceEditor);
-export const canSetLocalHubAutoStart = () =>
-  Boolean(bridge?.capabilities.canStartLocalHub && bridge.setLocalHubAutoStart);
-export const canAutoStartLocalHub = (status: LocalHubStatus) =>
-  canSetLocalHubAutoStart() && status.supported && status.autoStartSupported === true;
 export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
   bridge?.saveFile ? bridge.saveFile(input) : Promise.resolve(null);
 export const writeNativeClipboard = (text: string): Promise<boolean | null> =>
@@ -360,20 +355,6 @@ export function restartLocalHub() {
   const gen = generation;
   const stop = () => invoke({ type: "stop_hub" }).then(() => undefined);
   return localHub.restartLocalHubWith(requireBridge(), stop, connectHub, () => gen === generation);
-}
-
-/** 显式开启或关闭同机 Hub 登录自启（不启停服务，仅在当前连接周期有效时写回 useMesh.localHub）。 */
-export async function setLocalHubAutoStart(enabled: boolean): Promise<LocalHubStatus | null> {
-  const b = bridge;
-  const gen = generation;
-  const setter = b?.setLocalHubAutoStart;
-  if (!b || !b.capabilities.canStartLocalHub || !setter) {
-    throw fail("unsupported", "当前平台不支持设置登录时启动 Hub");
-  }
-  const next = await setter(enabled);
-  if (gen !== generation) return null;
-  useMesh.setState({ localHub: next });
-  return next;
 }
 
 function refreshLocalHub(gen = generation) {
