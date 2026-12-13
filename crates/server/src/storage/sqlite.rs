@@ -1,6 +1,6 @@
 //! SQLite 持久化：会话、事件序号、Link 凭证哈希与节点元数据。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 use crate::storage::secrets::{ensure_private_dir, precreate_private_file, tighten_private_file};
 use crate::storage::traits::{Store, StoreError, StoredLink};
 
+mod attachments;
 mod codec;
 mod collab;
 mod collab_lifecycle;
@@ -25,6 +26,7 @@ use codec::{
 /// 基于 SQLite 的存储实现。
 pub struct SqliteStore {
     pool: SqlitePool,
+    attachments_dir: Option<PathBuf>,
 }
 
 impl SqliteStore {
@@ -42,9 +44,10 @@ impl SqliteStore {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(5000))
             .pragma("temp_store", "MEMORY")
-            .pragma("cache_size", "-32000")
+            .pragma("cache_size", "-16000")
             .pragma("mmap_size", "268435456");
-        let store = Self::connect(options, false).await?;
+        let attachments_dir = data_dir.join("attachments");
+        let store = Self::connect(options, false, Some(attachments_dir)).await?;
         ensure_private_dir(data_dir)?;
         tighten_private_file(&db_path)?;
         tighten_private_file(&data_dir.join("mesh.db-wal"))?;
@@ -56,26 +59,35 @@ impl SqliteStore {
     pub async fn open_in_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        Self::connect(options, true).await
+        Self::connect(options, true, None).await
     }
 
-    async fn connect(options: SqliteConnectOptions, memory: bool) -> Result<Self, StoreError> {
-        let mut pool = SqlitePoolOptions::new();
-        if memory {
-            pool = pool.max_connections(1);
-        }
-        let pool = pool
+    async fn connect(
+        options: SqliteConnectOptions,
+        memory: bool,
+        attachments_dir: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
+        // 单机 SQLite WAL 同时仅允许一路写事务，4 路连接即可打满并发读并避免多实例场景耗尽 macOS 默认 256 FD 软上限。
+        let pool = SqlitePoolOptions::new()
+            .max_connections(if memory { 1 } else { 4 })
             .connect_with(options)
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        if let Err(err) = Self::prepare_pool(&pool, memory).await {
+        if let Err(err) = Self::prepare_pool(&pool, memory, attachments_dir.as_deref()).await {
             pool.close().await;
             return Err(err);
         }
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            attachments_dir,
+        })
     }
 
-    async fn prepare_pool(pool: &SqlitePool, memory: bool) -> Result<(), StoreError> {
+    async fn prepare_pool(
+        pool: &SqlitePool,
+        memory: bool,
+        attachments_dir: Option<&Path>,
+    ) -> Result<(), StoreError> {
         let mut conn = pool
             .acquire()
             .await
@@ -96,6 +108,9 @@ impl SqliteStore {
                         "无法启用 SQLite WAL 日志模式（当前为 {applied}）"
                     )));
                 }
+            }
+            if let Some(dir) = attachments_dir {
+                attachments::migrate_inline_images_once(&mut conn, dir).await?;
             }
         }
         Ok(())
@@ -156,7 +171,14 @@ impl Store for SqliteStore {
         session: &Session,
         events: Vec<Event>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        queries::save_session_events_and_resume(&self.pool, session, events, false).await
+        queries::save_session_events_and_resume(
+            &self.pool,
+            self.attachments_dir.as_deref(),
+            session,
+            events,
+            false,
+        )
+        .await
     }
 
     async fn save_session_events_and_resume(
@@ -167,6 +189,7 @@ impl Store for SqliteStore {
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         queries::save_session_events_and_resume(
             &self.pool,
+            self.attachments_dir.as_deref(),
             session,
             events,
             clear_auto_continue_paused,
@@ -324,7 +347,13 @@ impl Store for SqliteStore {
         session_id: Option<&str>,
         event: Event,
     ) -> Result<EventEnvelope, StoreError> {
-        codec::write_event(&self.pool, session_id, event).await
+        codec::write_event(
+            &self.pool,
+            self.attachments_dir.as_deref(),
+            session_id,
+            event,
+        )
+        .await
     }
 
     async fn list_events_since(
@@ -342,7 +371,8 @@ impl Store for SqliteStore {
         .fetch_all(&self.pool)
         .await
         .map_err(query_err)?;
-        rows.into_iter().map(EventRow::into_envelope).collect()
+        let dir = self.attachments_dir.as_deref();
+        rows.into_iter().map(|row| row.into_envelope(dir)).collect()
     }
 
     async fn list_session_events_before(
@@ -378,7 +408,8 @@ impl Store for SqliteStore {
             .await
             .map_err(query_err)?,
         };
-        rows.into_iter().map(EventRow::into_envelope).collect()
+        let dir = self.attachments_dir.as_deref();
+        rows.into_iter().map(|row| row.into_envelope(dir)).collect()
     }
 
     async fn list_session_events_range(
@@ -388,7 +419,15 @@ impl Store for SqliteStore {
         end_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        collab::list_events_range(&self.pool, session_id, start_seq, end_seq, limit).await
+        collab::list_events_range(
+            &self.pool,
+            self.attachments_dir.as_deref(),
+            session_id,
+            start_seq,
+            end_seq,
+            limit,
+        )
+        .await
     }
 
     async fn history_receipt(
@@ -407,7 +446,8 @@ impl Store for SqliteStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(query_err)?;
-        row.map(EventRow::into_envelope).transpose()
+        let dir = self.attachments_dir.as_deref();
+        row.map(|r| r.into_envelope(dir)).transpose()
     }
 
     async fn snapshot_dialogue(
@@ -440,7 +480,9 @@ impl Store for SqliteStore {
         .fetch_all(&self.pool)
         .await
         .map_err(query_err)?;
-        rows.into_iter().map(EventRow::into_envelope).collect()
+        rows.into_iter()
+            .map(|row| row.into_envelope(None))
+            .collect()
     }
 
     async fn latest_seq(&self) -> Result<u64, StoreError> {
@@ -455,19 +497,7 @@ impl Store for SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        // 用最近一次清屏序号收敛区间并用 `ORDER BY +seq` 引导 SQLite 走 `idx_events_session_type_seq`，避免切会话时扫整条会话所有事件。
-        let rows: Vec<EventRow> = sqlx::query_as(
-            "SELECT seq, ts, session_id, payload_json FROM events \
-             WHERE session_id = ?1 \
-               AND event_type IN ('turn_finished', 'context_updated', 'session_cleared', 'agent_switched') \
-               AND seq >= COALESCE((SELECT MAX(seq) FROM events WHERE session_id = ?1 AND event_type = 'session_cleared'), 0) \
-             ORDER BY +seq ASC",
-        )
-        .bind(session_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(query_err)?;
-        rows.into_iter().map(EventRow::into_envelope).collect()
+        queries::list_session_telemetry_events(&self.pool, session_id).await
     }
 
     async fn latest_checkpoint_seq(

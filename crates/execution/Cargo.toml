@@ -12,4 +12,4 @@ mesh-protocol = { path = "../protocol" }
 tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.28", features = ["signal"] }
+nix = { version = "0.28", features = ["resource", "signal"] }

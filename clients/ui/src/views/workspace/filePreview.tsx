@@ -1,15 +1,6 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { Button, IconButton } from "../../components/controls";
@@ -37,11 +28,9 @@ import {
   fileExt,
   fileName,
   formatBytes,
-  highlightLine,
-  MAX_HIGHLIGHT_CHARS,
-  MAX_HIGHLIGHT_LINES,
   parseDelimited,
 } from "./filePreviewHelpers";
+import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
@@ -82,8 +71,6 @@ export function FilePreviewPane(props: {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeHitIdx, setActiveHitIdx] = useState(0);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
-  const hitLineRef = useRef<HTMLDivElement | null>(null);
-  const searchHitRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const prevPathRef = useRef(file.path);
@@ -165,12 +152,6 @@ export function FilePreviewPane(props: {
     return () => URL.revokeObjectURL(url);
   }, [isPdf, inlinePdf, file.data_base64]);
 
-  useEffect(() => {
-    if (viewMode === "source" && targetLine && hitLineRef.current) {
-      hitLineRef.current.scrollIntoView?.({ block: "center" });
-    }
-  }, [viewMode, targetLine, file.path]);
-
   const displayedSource = useMemo(() => {
     if (!isJson || !prettyJson || file.binary) return file.content;
     try {
@@ -204,20 +185,6 @@ export function FilePreviewPane(props: {
   useEffect(() => {
     setActiveHitIdx(0);
   }, [searchQuery]);
-
-  useEffect(() => {
-    if (viewMode === "source" && activeSearchLine && searchHitRef.current) {
-      searchHitRef.current.scrollIntoView?.({ block: "center" });
-    }
-  }, [viewMode, activeSearchLine, safeHitIdx]);
-  const highlightedLines = useMemo(() => {
-    if (file.binary || viewMode !== "source") return [] as ReactNode[];
-    const allowHighlight =
-      Boolean(lang) &&
-      displayedSource.length <= MAX_HIGHLIGHT_CHARS &&
-      lines.length <= MAX_HIGHLIGHT_LINES;
-    return lines.map((line) => (allowHighlight ? highlightLine(line, lang) : line || " "));
-  }, [file.binary, viewMode, lang, displayedSource.length, lines]);
 
   const tableRows = useMemo(
     () =>
@@ -477,33 +444,17 @@ export function FilePreviewPane(props: {
           </table>
         </div>
       ) : (
-        <div className={styles.codeWrap}>
-          {highlightedLines.map((rendered, i) => {
-            const no = i + 1;
-            const isSearchActive = activeSearchLine === no;
-            const isSearchMatch = matchedLineSet.has(no);
-            const isTargetHit = Boolean(targetLine && no >= targetLine && no <= endLine);
-            const lineCls =
-              isSearchActive || isTargetHit
-                ? `${styles.codeLine} ${styles.codeLineHit}`
-                : isSearchMatch
-                  ? `${styles.codeLine} ${styles.codeLineMatch}`
-                  : styles.codeLine;
-            return (
-              <div
-                key={no}
-                ref={(el) => {
-                  if (no === targetLine) hitLineRef.current = el;
-                  if (isSearchActive) searchHitRef.current = el;
-                }}
-                className={lineCls}
-              >
-                <span className={styles.lineNo}>{no}</span>
-                <span className={styles.lineText}>{rendered}</span>
-              </div>
-            );
-          })}
-        </div>
+        <VirtualCodeLines
+          filePath={file.path}
+          lines={lines}
+          sourceLength={displayedSource.length}
+          lang={lang}
+          targetLine={targetLine}
+          endLine={endLine}
+          matchedLineSet={matchedLineSet}
+          activeSearchLine={activeSearchLine}
+          searchJumpKey={safeHitIdx}
+        />
       )}
     </div>
   );

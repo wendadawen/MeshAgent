@@ -5,6 +5,29 @@ mod tree;
 pub use search_path::{agent_search_path, tool_search_path};
 pub use tree::{Children, terminate};
 
+/// 提升进程可打开文件描述符软上限，避免 macOS GUI 启动默认 256 限制导致多会话或并发测试报 EMFILE。
+pub fn raise_nofile_limit() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            use nix::sys::resource::{Resource, getrlimit, setrlimit};
+            let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) else {
+                return;
+            };
+            for target in [8192, 4096, 2048, 1024] {
+                let desired = target.min(hard);
+                if soft >= desired {
+                    return;
+                }
+                if setrlimit(Resource::RLIMIT_NOFILE, desired, hard).is_ok() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
 use mesh_protocol::ProviderKind;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -96,6 +119,17 @@ mod tests {
             SessionScope::new(data, "s-1")?.session_dir(),
             data.join("sessions").join("s-1")
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_nofile_limit_lifts_low_macos_gui_soft_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use nix::sys::resource::{Resource, getrlimit};
+        raise_nofile_limit();
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
+        assert!(soft >= hard.min(1024));
         Ok(())
     }
 }

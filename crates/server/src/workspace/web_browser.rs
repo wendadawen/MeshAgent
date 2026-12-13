@@ -328,6 +328,74 @@ pub(super) fn pick_cdp_port() -> Result<u16, WorkspaceError> {
         .map_err(|err| WorkspaceError::Io(err.to_string()))
 }
 
+/// 按自然版本号降序键解析目录名中的数字段，保证 `147.0` 排在 `146.0`、`1208` 排在 `999` 之前。
+#[cfg(any(target_os = "macos", test))]
+fn version_sort_key(name: &str) -> Vec<u64> {
+    let mut nums = Vec::new();
+    let mut cur: Option<u64> = None;
+    for b in name.bytes() {
+        if b.is_ascii_digit() {
+            let d = (b - b'0') as u64;
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else if let Some(n) = cur.take() {
+            nums.push(n);
+        }
+    }
+    if let Some(n) = cur {
+        nums.push(n);
+    }
+    nums
+}
+
+/// 扫描 Puppeteer / Playwright 缓存中独立 Bundle ID 的 Chrome for Testing / Chromium，
+/// 避免在 macOS 上以 `--headless=new` 启动 `/Applications/Google Chrome.app` 抢占用户日常 Chrome 图标。
+#[cfg(any(target_os = "macos", test))]
+fn find_cached_macos_chromium(home: &Path) -> Option<PathBuf> {
+    let mut hits: Vec<(Vec<u64>, PathBuf)> = Vec::new();
+    let puppeteer = home.join(".cache/puppeteer/chrome");
+    if let Ok(entries) = std::fs::read_dir(&puppeteer) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            for sub in [
+                "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            ] {
+                let bin = dir.join(sub);
+                if bin.is_file() {
+                    hits.push((version_sort_key(&name), bin));
+                }
+            }
+        }
+    }
+    for base in [
+        home.join("Library/Caches/ms-playwright"),
+        home.join(".cache/ms-playwright"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("chromium-") {
+                    continue;
+                }
+                let dir = entry.path();
+                for sub in [
+                    "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                    "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+                    "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                ] {
+                    let bin = dir.join(sub);
+                    if bin.is_file() {
+                        hits.push((version_sort_key(&name), bin));
+                    }
+                }
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    hits.into_iter().next().map(|(_, p)| p)
+}
+
 fn find_chrome_binary() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("MESHAGENT_CHROME_BIN") {
         let p = PathBuf::from(custom.trim());
@@ -335,11 +403,28 @@ fn find_chrome_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 优先使用独立 Bundle ID 的专用内核，杜绝后台无头实例抢占用户日常 Google Chrome.app。
+        for c in [
+            "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        ] {
+            let p = PathBuf::from(c);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && let Some(cached) = find_cached_macos_chromium(Path::new(&home))
+        {
+            return Some(cached);
+        }
+    }
     let candidates: &[&str] = &[
         #[cfg(target_os = "macos")]
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        #[cfg(target_os = "macos")]
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
         #[cfg(target_os = "macos")]
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         #[cfg(target_os = "macos")]
@@ -386,6 +471,26 @@ mod tests {
     use crate::workspace::web::WebPreviewManager;
     use mesh_protocol::Event;
     use tokio::sync::broadcast;
+
+    #[test]
+    fn cached_macos_chromium_prefers_newest_isolated_binary() {
+        let home = std::env::temp_dir().join(format!("mesh-cft-{}", uuid::Uuid::new_v4()));
+        let old = home.join(
+            ".cache/puppeteer/chrome/mac_arm-146.0.7680.153/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        );
+        let newest = home.join(
+            ".cache/puppeteer/chrome/mac_arm-147.0.7727.57/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        );
+        let _ = std::fs::create_dir_all(old.parent().unwrap_or(&home));
+        let _ = std::fs::create_dir_all(newest.parent().unwrap_or(&home));
+        std::fs::write(&old, b"").expect("write old");
+        std::fs::write(&newest, b"").expect("write newest");
+        assert_eq!(
+            find_cached_macos_chromium(&home).as_deref(),
+            Some(newest.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[tokio::test]
     #[ignore = "需要本机安装 Chrome，用于真机冒烟验证"]

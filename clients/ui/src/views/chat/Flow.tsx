@@ -1,6 +1,6 @@
 // 消息流：时间分隔、用户消息、助手回答、注记与错误；没有消息时显示空会话页。
 
-import { memo } from "react";
+import { memo, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
@@ -12,6 +12,8 @@ import { fillComposer, openWorkspaceFile } from "../../state/ui";
 import { useNow } from "../hooks";
 import { UserMessage } from "./UserMessage";
 import { TurnView } from "./TurnView";
+import type { ScrollNotificationTarget } from "./useChatScroll";
+import { useChatWindow } from "./useChatWindow";
 import styles from "./Flow.module.css";
 
 const DIVIDER_GAP = 30 * 60_000;
@@ -24,8 +26,12 @@ const SUGGESTIONS = [
 
 export const Flow = memo(function Flow(props: {
   session: Session;
+  scrollRef?: RefObject<HTMLDivElement | null>;
+  flowRef?: RefObject<HTMLDivElement | null>;
   matchedKeys?: ReadonlySet<string>;
   activeMatchKey?: string | null;
+  notificationTarget?: ScrollNotificationTarget | null;
+  onUnstick?: () => void;
 }) {
   const { session } = props;
   const timeline = useTimeline(session.id);
@@ -33,10 +39,20 @@ export const Flow = memo(function Flow(props: {
   const now = useNow(60_000);
   const entries = timeline.entries;
   const isChild = Boolean(session.parent_id);
+  const { range, topSpacerRef, bottomSpacerRef } = useChatWindow({
+    sessionId: session.id,
+    entries,
+    scrollRef: props.scrollRef,
+    flowRef: props.flowRef,
+    activeMatchKey: props.activeMatchKey,
+    notificationTarget: props.notificationTarget,
+    onUnstick: props.onUnstick,
+  });
   if (entries.length === 0) {
     return timeline.loaded ? <EmptyChat session={session} models={models} /> : null;
   }
   const last = entries.length - 1;
+  const visibleEntries = entries.slice(range.start, range.end + 1);
   return (
     <>
       {timeline.loadingMore ? (
@@ -47,7 +63,9 @@ export const Flow = memo(function Flow(props: {
           </span>
         </div>
       ) : null}
-      {entries.map((entry, i) => {
+      {range.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
+      {visibleEntries.map((entry, offset) => {
+        const i = range.start + offset;
         const prev = entries[i - 1];
         const divider = !prev || entry.ts - prev.ts >= DIVIDER_GAP;
         const isMatch = Boolean(props.matchedKeys?.has(entry.key));
@@ -70,6 +88,7 @@ export const Flow = memo(function Flow(props: {
           </div>
         );
       })}
+      {range.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
     </>
   );
 });

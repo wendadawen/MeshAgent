@@ -129,6 +129,7 @@ impl ServerHandle {
 
 /// 唯一装配入口：组装存储、工作区、厂商驱动、会话引擎与网关并开始监听。
 pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerError> {
+    mesh_execution::raise_nofile_limit();
     let store = Arc::new(
         SqliteStore::open(&config.data_dir)
             .await

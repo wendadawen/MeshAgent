@@ -230,12 +230,17 @@ impl SessionRow {
 }
 
 impl EventRow {
-    pub(super) fn into_envelope(self) -> Result<EventEnvelope, StoreError> {
+    pub(super) fn into_envelope(
+        self,
+        attachments_dir: Option<&std::path::Path>,
+    ) -> Result<EventEnvelope, StoreError> {
+        let mut event: Event = serde_json::from_str(&self.payload_json).map_err(codec_err)?;
+        super::attachments::hydrate_event(attachments_dir, &mut event);
         Ok(EventEnvelope {
             seq: as_u64(self.seq, "seq")?,
             ts: self.ts,
             session_id: self.session_id,
-            event: serde_json::from_str(&self.payload_json).map_err(codec_err)?,
+            event,
         })
     }
 }
@@ -391,6 +396,7 @@ pub(super) async fn write_session<'a>(
 
 pub(super) async fn write_event<'a>(
     db: impl Executor<'a, Database = Sqlite>,
+    attachments_dir: Option<&std::path::Path>,
     session_id: Option<&'a str>,
     event: Event,
 ) -> Result<EventEnvelope, StoreError> {
@@ -405,7 +411,8 @@ pub(super) async fn write_event<'a>(
     }
     let ts = chrono::Utc::now().timestamp_millis();
     let event_type = event_type_name(&event);
-    let payload = serde_json::to_string(&event).map_err(codec_err)?;
+    let stored = super::attachments::externalize_for_storage(attachments_dir, &event)?;
+    let payload = serde_json::to_string(stored.as_ref().unwrap_or(&event)).map_err(codec_err)?;
     let result = sqlx::query(
         "INSERT INTO events (ts, session_id, event_type, payload_json) VALUES (?, ?, ?, ?)",
     )

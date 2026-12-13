@@ -9,6 +9,12 @@
   pointer-events: none;
 }
 
+.virtualSpacer {
+  flex: none;
+  height: var(--v-h, 0px);
+  pointer-events: none;
+}
+
 .moreHint {
   display: inline-flex;
   align-items: center;

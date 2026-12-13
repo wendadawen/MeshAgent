@@ -369,6 +369,7 @@ pub(super) async fn mark_turns_handled(
 
 pub(super) async fn list_events_range(
     pool: &SqlitePool,
+    attachments_dir: Option<&std::path::Path>,
     session_id: &str,
     start_seq: Option<u64>,
     end_seq: Option<u64>,
@@ -427,5 +428,7 @@ pub(super) async fn list_events_range(
         .await
         .map_err(query_err)?,
     };
-    rows.into_iter().map(EventRow::into_envelope).collect()
+    rows.into_iter()
+        .map(|row| row.into_envelope(attachments_dir))
+        .collect()
 }

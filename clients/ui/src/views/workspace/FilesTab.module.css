@@ -371,6 +371,12 @@
   color: var(--color-text);
 }
 
+.virtualSpacer {
+  flex: none;
+  height: var(--v-h, 0px);
+  pointer-events: none;
+}
+
 .empty {
   padding: 28px 14px;
   text-align: center;

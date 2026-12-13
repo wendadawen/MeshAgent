@@ -282,8 +282,12 @@ function ChatScroll(props: {
         <div className={styles.flow} ref={flow}>
           <Flow
             session={props.session}
+            scrollRef={scroll}
+            flowRef={flow}
             matchedKeys={props.matchedKeys}
             activeMatchKey={props.activeMatchKey}
+            notificationTarget={notificationTarget}
+            onUnstick={unstick}
           />
           {!props.session.parent_id ? <Collaboration session={props.session} /> : null}
         </div>

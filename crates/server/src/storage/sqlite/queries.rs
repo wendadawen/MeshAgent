@@ -3,12 +3,34 @@
 use mesh_protocol::{Event, EventEnvelope, Session};
 use sqlx::SqlitePool;
 
-use super::codec::{as_i64, as_u64, query_err, write_event, write_session};
+use super::codec::{EventRow, as_i64, as_u64, query_err, write_event, write_session};
 use crate::storage::traits::StoreError;
+
+/// 用最近一次清屏序号收敛区间并用 `ORDER BY +seq` 引导 SQLite 走 `idx_events_session_type_seq`，避免切会话时扫整条会话所有事件。
+pub(super) async fn list_session_telemetry_events(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> Result<Vec<EventEnvelope>, StoreError> {
+    let rows: Vec<EventRow> = sqlx::query_as(
+        "SELECT seq, ts, session_id, payload_json FROM events \
+         WHERE session_id = ?1 \
+           AND event_type IN ('turn_finished', 'context_updated', 'session_cleared', 'agent_switched') \
+           AND seq >= COALESCE((SELECT MAX(seq) FROM events WHERE session_id = ?1 AND event_type = 'session_cleared'), 0) \
+         ORDER BY +seq ASC",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await
+    .map_err(query_err)?;
+    rows.into_iter()
+        .map(|row| row.into_envelope(None))
+        .collect()
+}
 
 /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、可选解除自动继续暂停标记并追加多条会话事件。
 pub(super) async fn save_session_events_and_resume(
     pool: &SqlitePool,
+    attachments_dir: Option<&std::path::Path>,
     session: &Session,
     events: Vec<Event>,
     clear_auto_continue_paused: bool,
@@ -30,7 +52,7 @@ pub(super) async fn save_session_events_and_resume(
     }
     let mut envelopes = Vec::with_capacity(events.len());
     for event in events {
-        envelopes.push(write_event(&mut *tx, Some(&session.id), event).await?);
+        envelopes.push(write_event(&mut *tx, attachments_dir, Some(&session.id), event).await?);
     }
     tx.commit().await.map_err(query_err)?;
     Ok(envelopes)
