@@ -12,4 +12,6 @@ mod phase1_recovery;
 mod phase2_network;
 mod phase3_handoff;
 mod phase4_team;
+#[cfg(unix)]
+mod task_retention;
 mod workspace_files;

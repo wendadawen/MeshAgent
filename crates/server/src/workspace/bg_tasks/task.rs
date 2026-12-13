@@ -126,6 +126,17 @@ impl ManagedTask {
         guard.status == BgTaskStatus::Running
     }
 
+    pub(super) fn retention_key(&self) -> (bool, i64) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let is_running = guard.status == BgTaskStatus::Running;
+        let ts = if is_running {
+            self.started_at
+        } else {
+            guard.finished_at.unwrap_or(self.started_at)
+        };
+        (is_running, ts)
+    }
+
     /// 原子地从运行态迁移到唯一终态；若已进入终态则保持原状并返回 false。
     pub(super) fn finish(
         &self,
@@ -240,6 +251,46 @@ pub(super) fn check_capacity_locked(
     Ok(())
 }
 
+/// 按 `(时间, 位置)` 裁剪超额记录并保持剩余项原有相对顺序。
+/// - 运行中任务默认全保留；指定 `max_running` 时按开始时刻保留最新项。
+/// - 已结束任务按完成时刻（缺省回退开始时刻）保留最近 `max_finished` 项。
+pub(super) fn retain_recent<T>(
+    items: &mut Vec<T>,
+    max_running: Option<usize>,
+    max_finished: usize,
+    mut key_of: impl FnMut(&T) -> (bool, i64),
+) {
+    let mut running = Vec::new();
+    let mut finished = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let (is_run, ts) = key_of(item);
+        if is_run {
+            running.push((ts, idx));
+        } else {
+            finished.push((ts, idx));
+        }
+    }
+    let mut keep = vec![false; items.len()];
+    mark_recent(&mut keep, running, max_running);
+    mark_recent(&mut keep, finished, Some(max_finished));
+    let mut mask = keep.into_iter();
+    items.retain(|_| mask.next().unwrap_or(false));
+}
+
+fn mark_recent(keep: &mut [bool], mut entries: Vec<(i64, usize)>, limit: Option<usize>) {
+    if let Some(cap) = limit
+        && entries.len() > cap
+    {
+        entries.sort_unstable_by(|a, b| b.cmp(a));
+        entries.truncate(cap);
+    }
+    for (_, idx) in entries {
+        if let Some(slot) = keep.get_mut(idx) {
+            *slot = true;
+        }
+    }
+}
+
 pub(super) fn build_updated_snapshot(
     session_id: &str,
     bucket: &SessionTasks,
@@ -248,19 +299,23 @@ pub(super) fn build_updated_snapshot(
     exit_code: Option<i32>,
     finished_at: i64,
 ) -> SessionSnapshot {
-    let mut tasks: Vec<PersistedTask> = bucket
-        .items
-        .iter()
-        .map(|item| {
-            let mut rec = item.to_persisted();
-            if Arc::ptr_eq(item, target) {
-                rec.status = status;
-                rec.exit_code = exit_code;
-                rec.finished_at = Some(finished_at);
-            }
-            rec
-        })
-        .collect();
+    let mut tasks = Vec::with_capacity(bucket.items.len());
+    let mut updated_target = None;
+    for item in &bucket.items {
+        let mut rec = item.to_persisted();
+        if Arc::ptr_eq(item, target) {
+            rec.status = status;
+            rec.exit_code = exit_code;
+            rec.finished_at = Some(finished_at);
+            updated_target = Some(rec);
+        } else {
+            tasks.push(rec);
+        }
+    }
+    // 将刚结束的目标任务移至末尾，与内存提交顺序一致，确保同毫秒完成时稳定保留最新结果。
+    if let Some(rec) = updated_target {
+        tasks.push(rec);
+    }
     prune_persisted_tasks(&mut tasks);
     SessionSnapshot {
         version: SNAPSHOT_VERSION,
@@ -269,39 +324,36 @@ pub(super) fn build_updated_snapshot(
     }
 }
 
-pub(super) fn prune_finished_locked(tasks: &mut HashMap<String, SessionTasks>, session_id: &str) {
+/// 按完成时刻裁剪已结束历史；提供 `promoted` 时先将其移至末尾，与落盘顺序保持一致。
+pub(super) fn prune_finished_locked(
+    tasks: &mut HashMap<String, SessionTasks>,
+    session_id: &str,
+    promoted: Option<&Arc<ManagedTask>>,
+) {
     let Some(bucket) = tasks.get_mut(session_id) else {
         return;
     };
-    let mut finished_count = 0usize;
-    let mut keep = Vec::with_capacity(bucket.items.len());
-    for task in bucket.items.iter().rev() {
-        let is_run = task.is_running();
-        if is_run || finished_count < MAX_FINISHED_PER_SESSION {
-            if !is_run {
-                finished_count += 1;
-            }
-            keep.push(Arc::clone(task));
-        }
+    if let Some(target) = promoted
+        && let Some(pos) = bucket.items.iter().position(|t| Arc::ptr_eq(t, target))
+    {
+        let item = bucket.items.remove(pos);
+        bucket.items.push(item);
     }
-    keep.reverse();
-    bucket.items = keep;
+    retain_recent(&mut bucket.items, None, MAX_FINISHED_PER_SESSION, |t| {
+        t.retention_key()
+    });
 }
 
 pub(super) fn prune_persisted_tasks(tasks: &mut Vec<PersistedTask>) {
-    let mut finished_count = 0usize;
-    let mut keep = Vec::with_capacity(tasks.len());
-    for task in tasks.drain(..).rev() {
-        let is_run = task.status == BgTaskStatus::Running;
-        if is_run || finished_count < MAX_FINISHED_PER_SESSION {
-            if !is_run {
-                finished_count += 1;
-            }
-            keep.push(task);
-        }
-    }
-    keep.reverse();
-    *tasks = keep;
+    retain_recent(tasks, None, MAX_FINISHED_PER_SESSION, |rec| {
+        let is_run = rec.status == BgTaskStatus::Running;
+        let ts = if is_run {
+            rec.started_at
+        } else {
+            rec.finished_at.unwrap_or(rec.started_at)
+        };
+        (is_run, ts)
+    });
 }
 
 pub(super) enum CommandOutcome {

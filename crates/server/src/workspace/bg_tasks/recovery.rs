@@ -12,12 +12,13 @@ use chrono::Utc;
 use mesh_protocol::{BgTaskKind, BgTaskStatus};
 use tokio::sync::watch;
 
+use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, is_valid_session_id,
 };
-use crate::workspace::bg_tasks::{
-    BackgroundTaskManager, MAX_FINISHED_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask,
-    prune_finished_locked, prune_persisted_tasks,
+use crate::workspace::bg_tasks::task::{
+    MAX_FINISHED_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask, prune_finished_locked,
+    prune_persisted_tasks, retain_recent,
 };
 use crate::workspace::bg_util::format_elapsed;
 
@@ -143,7 +144,7 @@ async fn restore_session(
         }
         let gate = Arc::clone(&bucket.wake_gate);
         if inserted > 0 {
-            prune_finished_locked(&mut guard, session_id);
+            prune_finished_locked(&mut guard, session_id, None);
         }
         (gate, inserted > 0)
     };
@@ -179,7 +180,8 @@ async fn restore_session(
 
 fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask> {
     let mut seen_ids = HashSet::new();
-    let mut reconciled = Vec::with_capacity(records.len());
+    let mut stable = Vec::with_capacity(records.len());
+    let mut reconciled_now = Vec::new();
 
     for mut rec in records {
         if rec.id.trim().is_empty() || !seen_ids.insert(rec.id.clone()) {
@@ -188,6 +190,7 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
         let mut future_delay = None;
         let mut overdue_wake = None;
         let mut extra_log = None;
+        let mut transitioned = false;
 
         if rec.status == BgTaskStatus::Running {
             match rec.kind {
@@ -198,6 +201,7 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
                     rec.exit_code = None;
                     rec.finished_at = Some(now.max(rec.started_at));
                     extra_log = Some(INTERRUPTED_LOG_NOTE.to_owned());
+                    transitioned = true;
                 }
                 BgTaskKind::Timer => match rec.fire_at {
                     Some(fire_at) if fire_at > now => {
@@ -216,37 +220,44 @@ fn reconcile_records(records: Vec<PersistedTask>, now: i64) -> Vec<PreparedTask>
                             overdue_ms,
                             &rec.command,
                         ));
+                        transitioned = true;
                     }
                 },
             }
         }
 
         let (task, cancel_rx) = ManagedTask::from_persisted(rec, extra_log.as_deref());
-        reconciled.push(PreparedTask {
+        let prepared = PreparedTask {
             task,
             future_timer: future_delay.map(|d| (cancel_rx, d)),
             overdue_wake,
-        });
-    }
-
-    bound_prepared(reconciled)
-}
-
-/// 加载阶段同样约束运行中与已结束数量上限，避免畸形快照绕过单会话配额。
-fn bound_prepared(items: Vec<PreparedTask>) -> Vec<PreparedTask> {
-    let mut running_count = 0usize;
-    let mut finished_count = 0usize;
-    let mut keep = Vec::with_capacity(items.len());
-    for item in items.into_iter().rev() {
-        let is_run = item.task.is_running();
-        if is_run && running_count < MAX_RUNNING_PER_SESSION {
-            running_count += 1;
-            keep.push(item);
-        } else if !is_run && finished_count < MAX_FINISHED_PER_SESSION {
-            finished_count += 1;
-            keep.push(item);
+        };
+        if transitioned {
+            reconciled_now.push(prepared);
+        } else {
+            stable.push(prepared);
         }
     }
-    keep.reverse();
-    keep
+
+    // 本次重启核实刚进入终态的记录排在既有历史之后，与真实结束顺序一致。
+    stable.extend(reconciled_now);
+    bound_prepared(stable)
+}
+
+/// 加载阶段按完成时刻与配额约束运行中及已结束数量上限，避免畸形快照绕过单会话配额或裁剪刚逾期记录。
+fn bound_prepared(mut items: Vec<PreparedTask>) -> Vec<PreparedTask> {
+    retain_recent(
+        &mut items,
+        Some(MAX_RUNNING_PER_SESSION),
+        MAX_FINISHED_PER_SESSION,
+        |item| {
+            // 尚未投递的逾期唤醒优先于纯历史。系统时钟回拨时也不能在投递前裁掉它。
+            if item.overdue_wake.is_some() {
+                (false, i64::MAX)
+            } else {
+                item.task.retention_key()
+            }
+        },
+    );
+    items
 }

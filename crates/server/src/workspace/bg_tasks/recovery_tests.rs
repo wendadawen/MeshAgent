@@ -11,13 +11,13 @@ use super::tests::TestDir;
 use super::*;
 use crate::workspace::external_files;
 
-struct RecoveryHarness {
-    mgr: Arc<BackgroundTaskManager>,
-    wake_rx: mpsc::UnboundedReceiver<BgWakeNotice>,
+pub(super) struct RecoveryHarness {
+    pub(super) mgr: Arc<BackgroundTaskManager>,
+    pub(super) wake_rx: mpsc::UnboundedReceiver<BgWakeNotice>,
 }
 
 impl RecoveryHarness {
-    fn open(data_dir: &Path) -> Self {
+    pub(super) fn open(data_dir: &Path) -> Self {
         let (tx, _ev_rx) = broadcast::channel(32);
         let mgr = BackgroundTaskManager::new(tx, data_dir.to_path_buf());
         let (wake_tx, wake_rx) = mpsc::unbounded_channel();
@@ -37,7 +37,7 @@ impl RecoveryHarness {
         Self { mgr, wake_rx }
     }
 
-    async fn recv_wake(&mut self) -> Result<BgWakeNotice, String> {
+    pub(super) async fn recv_wake(&mut self) -> Result<BgWakeNotice, String> {
         tokio::time::timeout(Duration::from_secs(3), self.wake_rx.recv())
             .await
             .map_err(|_| "等待恢复唤醒超时".to_owned())?
@@ -45,14 +45,14 @@ impl RecoveryHarness {
     }
 }
 
-fn snapshot_file(data_dir: &Path, session_id: &str) -> PathBuf {
+pub(super) fn snapshot_file(data_dir: &Path, session_id: &str) -> PathBuf {
     data_dir
         .join("runtime")
         .join("bg-tasks")
         .join(format!("{session_id}.json"))
 }
 
-fn write_snapshot(data_dir: &Path, session_id: &str, tasks: Vec<PersistedTask>) {
+pub(super) fn write_snapshot(data_dir: &Path, session_id: &str, tasks: Vec<PersistedTask>) {
     let dir = data_dir.join("runtime").join("bg-tasks");
     std::fs::create_dir_all(&dir).expect("创建快照目录失败");
     let snap = SessionSnapshot {

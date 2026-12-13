@@ -21,10 +21,11 @@ use self::recovery::format_timer_wake_message;
 use self::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, SnapshotStore, is_valid_session_id,
 };
+#[cfg(test)]
+use self::task::MAX_FINISHED_PER_SESSION;
 use self::task::{
-    CommandOutcome, MAX_FINISHED_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask, SessionTasks,
-    TimerOutcome, build_updated_snapshot, check_capacity_locked, prune_finished_locked,
-    prune_persisted_tasks, spawn_log_pump, wait_cancelled,
+    CommandOutcome, ManagedTask, SessionTasks, TimerOutcome, build_updated_snapshot,
+    check_capacity_locked, prune_finished_locked, spawn_log_pump, wait_cancelled,
 };
 
 /// 后台任务完成或定时器触发后发往会话层的唤醒负载。
@@ -305,11 +306,10 @@ impl BackgroundTaskManager {
         session_id: &str,
         task_id: &str,
     ) -> Result<BgTaskInfo, WorkspaceError> {
-        let now = Utc::now().timestamp_millis();
         let io_lock = self.session_io_lock(session_id);
         let _io_guard = io_lock.lock().await;
 
-        let (task, prospective) = {
+        let (task, finished_at, prospective) = {
             let guard = self.tasks.lock().await;
             let bucket = guard
                 .get(session_id)
@@ -323,9 +323,10 @@ impl BackgroundTaskManager {
             if !task.is_running() {
                 return Ok(task.snapshot());
             }
+            let now = Utc::now().timestamp_millis().max(task.started_at);
             let snap =
                 build_updated_snapshot(session_id, bucket, &task, BgTaskStatus::Stopped, None, now);
-            (task, snap)
+            (task, now, snap)
         };
 
         // 取消必须先成功落盘，否则返回错误且不篡改内存状态，避免重启后复活。
@@ -340,9 +341,9 @@ impl BackgroundTaskManager {
                 .get(session_id)
                 .is_some_and(|bucket| bucket.items.iter().any(|t| Arc::ptr_eq(t, &task)));
             let transitioned = if still_present {
-                let ok = task.cancel_running(now);
+                let ok = task.cancel_running(finished_at);
                 if ok {
-                    prune_finished_locked(&mut guard, session_id);
+                    prune_finished_locked(&mut guard, session_id, Some(&task));
                 }
                 ok
             } else {
@@ -410,7 +411,6 @@ impl BackgroundTaskManager {
     ) where
         F: FnOnce(i64) -> String,
     {
-        let finished_at = Utc::now().timestamp_millis();
         let _wake = if build_wake.is_some() {
             Some(wake_gate.lock().await)
         } else {
@@ -421,6 +421,7 @@ impl BackgroundTaskManager {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        let finished_at = Utc::now().timestamp_millis().max(task.started_at);
 
         let mut persist_failed = false;
         if should_persist {
@@ -471,7 +472,7 @@ impl BackgroundTaskManager {
                 task.finish(BgTaskStatus::Stopped, None, finished_at);
                 false
             } else if task.finish_with_note(commit_status, exit_code, finished_at, commit_note) {
-                prune_finished_locked(&mut guard, session_id);
+                prune_finished_locked(&mut guard, session_id, Some(task));
                 true
             } else {
                 false
@@ -587,3 +588,7 @@ mod tests;
 #[cfg(test)]
 #[path = "bg_tasks/recovery_tests.rs"]
 mod recovery_tests;
+
+#[cfg(test)]
+#[path = "bg_tasks/retention_tests.rs"]
+mod retention_tests;
