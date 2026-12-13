@@ -1,15 +1,14 @@
 //! 本机 Hub 登录自启受控临时目录测试（不触碰真实登录项、系统服务、用户设置或真实 Hub）。
 
-use std::path::{Path, PathBuf};
-
-use mesh_desktop::local_hub::{AutoStartError, LocalHub, LocalHubOptions};
+use mesh_desktop::local_hub::{LocalHub, LocalHubOptions};
 use mesh_protocol::{ErrorCode, ErrorPayload};
 
 #[cfg(target_os = "macos")]
 mod macos_tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
 
-    use mesh_desktop::local_hub::{LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL};
+    use mesh_desktop::local_hub::{AutoStartError, LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL};
 
     use super::*;
 
