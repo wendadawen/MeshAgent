@@ -1,7 +1,7 @@
 //! 单个托管后台任务状态机、会话任务桶与有界快照辅助。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -228,11 +228,60 @@ impl ManagedTask {
     }
 }
 
+/// 按会话隔离的弱引用异步互斥锁表（所有持有者释放后自动回收，不留永久墓碑）。
 #[derive(Default)]
+pub(super) struct SessionLockMap {
+    locks: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
+}
+
+impl SessionLockMap {
+    pub(super) fn get_or_create(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(super) fn get_existing(&self, session_id: &str) -> Option<Arc<Mutex<()>>> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .and_then(Weak::upgrade)
+    }
+}
+
 pub(super) struct SessionTasks {
     pub(super) items: Vec<Arc<ManagedTask>>,
     /// 按会话隔离的唤醒闸门：避免在全局任务表锁下执行外部回调，同时保证归档等待在途唤醒完成。
     pub(super) wake_gate: Arc<Mutex<()>>,
+}
+
+impl SessionTasks {
+    pub(super) fn new(wake_gate: Arc<Mutex<()>>) -> Self {
+        Self {
+            items: Vec::new(),
+            wake_gate,
+        }
+    }
+}
+
+pub(super) async fn take_and_cancel_session(
+    tasks: &Mutex<HashMap<String, SessionTasks>>,
+    session_id: &str,
+) -> Option<Arc<Mutex<()>>> {
+    let mut guard = tasks.lock().await;
+    guard.remove(session_id).map(|bucket| {
+        let now = Utc::now().timestamp_millis();
+        for task in bucket.items {
+            task.cancel_running(now);
+        }
+        bucket.wake_gate
+    })
 }
 
 pub(super) fn check_capacity_locked(

@@ -17,8 +17,8 @@ use crate::workspace::bg_tasks::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, is_valid_session_id,
 };
 use crate::workspace::bg_tasks::task::{
-    MAX_FINISHED_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask, prune_finished_locked,
-    prune_persisted_tasks, retain_recent,
+    MAX_FINISHED_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask, SessionTasks,
+    prune_finished_locked, prune_persisted_tasks, retain_recent,
 };
 use crate::workspace::bg_util::format_elapsed;
 
@@ -79,7 +79,7 @@ async fn restore_session(
         return;
     }
 
-    let io_lock = mgr.session_io_lock(session_id);
+    let io_lock = mgr.io_locks.get_or_create(session_id);
     let _io_guard = io_lock.lock().await;
 
     let (prospective, has_new) = {
@@ -126,7 +126,9 @@ async fn restore_session(
     let mut overdue_wakes = Vec::new();
     let (wake_gate, inserted_any) = {
         let mut guard = mgr.tasks.lock().await;
-        let bucket = guard.entry(session_id.to_owned()).or_default();
+        let bucket = guard
+            .entry(session_id.to_owned())
+            .or_insert_with(|| SessionTasks::new(mgr.wake_gates.get_or_create(session_id)));
         let existing_ids: HashSet<String> = bucket.items.iter().map(|t| t.id.clone()).collect();
         let mut inserted = 0usize;
         for item in prepared {

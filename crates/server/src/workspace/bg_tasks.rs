@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -24,8 +24,9 @@ use self::store::{
 #[cfg(test)]
 use self::task::MAX_FINISHED_PER_SESSION;
 use self::task::{
-    CommandOutcome, ManagedTask, SessionTasks, TimerOutcome, build_updated_snapshot,
-    check_capacity_locked, prune_finished_locked, spawn_log_pump, wait_cancelled,
+    CommandOutcome, ManagedTask, SessionLockMap, SessionTasks, TimerOutcome,
+    build_updated_snapshot, check_capacity_locked, prune_finished_locked, spawn_log_pump,
+    take_and_cancel_session, wait_cancelled,
 };
 
 /// 后台任务完成或定时器触发后发往会话层的唤醒负载。
@@ -43,8 +44,10 @@ pub struct BackgroundTaskManager {
     data_dir: PathBuf,
     store: SnapshotStore,
     tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
+    /// 按会话隔离的唤醒闸门（弱引用自动回收，严格位于 `io_lock` 与 `tasks` 之前）。
+    wake_gates: SessionLockMap,
     /// 按会话隔离的快照落盘锁（弱引用自动回收，严格位于 `wake_gate` 之后、`tasks` 之前）。
-    io_locks: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
+    io_locks: SessionLockMap,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
     on_wake: Arc<StdMutex<Option<BgWakeCallback>>>,
     shutdown: Arc<Notify>,
@@ -57,7 +60,8 @@ impl BackgroundTaskManager {
             data_dir,
             store,
             tasks: Arc::new(Mutex::new(HashMap::new())),
-            io_locks: StdMutex::new(HashMap::new()),
+            wake_gates: SessionLockMap::default(),
+            io_locks: SessionLockMap::default(),
             ephemeral_tx,
             on_wake: Arc::new(StdMutex::new(None)),
             shutdown: Arc::new(Notify::new()),
@@ -306,7 +310,7 @@ impl BackgroundTaskManager {
         session_id: &str,
         task_id: &str,
     ) -> Result<BgTaskInfo, WorkspaceError> {
-        let io_lock = self.session_io_lock(session_id);
+        let io_lock = self.io_locks.get_or_create(session_id);
         let _io_guard = io_lock.lock().await;
 
         let (task, finished_at, prospective) = {
@@ -361,40 +365,38 @@ impl BackgroundTaskManager {
 
     /// 停止并取消指定会话下的全部活跃后台任务与定时器，并回收任务表释放日志内存。
     pub async fn stop_for_session(&self, session_id: &str) {
-        let now = Utc::now().timestamp_millis();
-        let wake_gate = {
-            let mut guard = self.tasks.lock().await;
-            guard.remove(session_id).map(|bucket| {
-                for task in bucket.items {
-                    task.cancel_running(now);
+        let io_lock = self.io_locks.get_or_create(session_id);
+        let pending_gate = {
+            let _io_guard = io_lock.lock().await;
+            let removed_gate = take_and_cancel_session(&self.tasks, session_id).await;
+            let wake_gate = removed_gate.or_else(|| self.wake_gates.get_existing(session_id));
+            match wake_gate {
+                Some(gate) if gate.try_lock().is_err() => Some(gate),
+                _ => {
+                    self.remove_session_snapshot(session_id).await;
+                    None
                 }
-                bucket.wake_gate
-            })
+            }
         };
-        // 等待本会话已提交终态的在途唤醒完成，确保返回后不再产生任何唤醒。
-        if let Some(gate) = wake_gate {
-            let _drain = gate.lock().await;
+        // 若有在途唤醒，释放 io_lock 后严格按 wake_gate -> io_lock -> tasks 锁序等待并收尾，
+        // 既避免与并发归档互相让锁活锁，又保证等待期间并发进入持久化的任务被一致清理。
+        if let Some(gate) = pending_gate {
+            let _wake = gate.lock().await;
+            let _io_guard = io_lock.lock().await;
+            let _ = take_and_cancel_session(&self.tasks, session_id).await;
+            self.remove_session_snapshot(session_id).await;
         }
-        // 在唤醒闸门之外清理持久化快照（严格遵守 wake_gate -> io_lock -> tasks 锁序）。
-        let io_lock = self.session_io_lock(session_id);
-        let _io_guard = io_lock.lock().await;
-        let current = {
-            let guard = self.tasks.lock().await;
-            guard.get(session_id).map(|b| SessionSnapshot {
-                version: SNAPSHOT_VERSION,
-                session_id: session_id.to_owned(),
-                tasks: b.items.iter().map(|t| t.to_persisted()).collect(),
-            })
-        };
+        self.emit_changed(session_id);
+    }
+
+    async fn remove_session_snapshot(&self, session_id: &str) {
         if let Err(err) = self
             .store
-            .write_or_remove(session_id.to_owned(), current)
+            .write_or_remove(session_id.to_owned(), None)
             .await
         {
             tracing::warn!(session_id, error = %err, "归档清理后台任务快照失败");
         }
-        drop(_io_guard);
-        self.emit_changed(session_id);
     }
 
     /// 在会话级唤醒闸门内完成持久化与唯一终态提交，释放全局任务表锁后再投递事件与唤醒回调。
@@ -416,7 +418,7 @@ impl BackgroundTaskManager {
         } else {
             None
         };
-        let io_lock = should_persist.then(|| self.session_io_lock(session_id));
+        let io_lock = should_persist.then(|| self.io_locks.get_or_create(session_id));
         let _io_guard = match io_lock.as_ref() {
             Some(lock) => Some(lock.lock().await),
             None => None,
@@ -494,7 +496,7 @@ impl BackgroundTaskManager {
         task: Arc<ManagedTask>,
         check_capacity: bool,
     ) -> Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError> {
-        let io_lock = self.session_io_lock(session_id);
+        let io_lock = self.io_locks.get_or_create(session_id);
         let _io_guard = io_lock.lock().await;
 
         let prospective = {
@@ -524,20 +526,11 @@ impl BackgroundTaskManager {
             check_capacity_locked(&guard, session_id)?;
         }
         let info = task.snapshot();
-        let bucket = guard.entry(session_id.to_owned()).or_default();
+        let bucket = guard
+            .entry(session_id.to_owned())
+            .or_insert_with(|| SessionTasks::new(self.wake_gates.get_or_create(session_id)));
         bucket.items.push(task);
         Ok((info, Arc::clone(&bucket.wake_gate)))
-    }
-
-    fn session_io_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.io_locks.lock().unwrap_or_else(|e| e.into_inner());
-        locks.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
-            return existing;
-        }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
-        lock
     }
 
     async fn ensure_capacity(&self, session_id: &str) -> Result<(), WorkspaceError> {

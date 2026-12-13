@@ -28,7 +28,7 @@ impl Drop for TestDir {
 }
 
 struct Harness {
-    _data_dir: TestDir,
+    data_dir: TestDir,
     mgr: Arc<BackgroundTaskManager>,
     wake_rx: mpsc::UnboundedReceiver<BgWakeNotice>,
     ev_rx: broadcast::Receiver<EventEnvelope>,
@@ -54,11 +54,19 @@ impl Harness {
             let _ = wake_tx.send(n);
         }));
         Self {
-            _data_dir: data_dir,
+            data_dir,
             mgr,
             wake_rx,
             ev_rx,
         }
+    }
+
+    fn snapshot_path(&self, session_id: &str) -> PathBuf {
+        self.data_dir
+            .path()
+            .join("runtime")
+            .join("bg-tasks")
+            .join(format!("{session_id}.json"))
     }
 
     async fn schedule_timer(
@@ -493,3 +501,6 @@ async fn archive_waits_for_inflight_wake_outside_tasks_lock() -> Result<(), Stri
     assert_eq!(recorded, vec!["wake_done", "archive_done"]);
     Ok(())
 }
+
+#[path = "bg_tasks/archive_persist_tests.rs"]
+mod archive_persist_tests;
