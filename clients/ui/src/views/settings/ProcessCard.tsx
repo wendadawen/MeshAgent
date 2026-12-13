@@ -63,7 +63,7 @@ export function ProcessCard(props: { online: boolean }) {
       />
       <Card>
         {processes.length === 0 ? (
-          <EmptyRow>当前没有常驻后台进程（全部已休眠）</EmptyRow>
+          <EmptyRow>暂无运行中进程</EmptyRow>
         ) : (
           processes.map((proc) => {
             const busy = isStatusBusy(proc.status);
@@ -95,7 +95,7 @@ export function ProcessCard(props: { online: boolean }) {
                 <Button
                   size="xs"
                   disabled={!props.online || busy || busyId === proc.session_id}
-                  title={busy ? "会话正在运行，请先打断后再休眠" : "关闭常驻子进程并保留对话"}
+                  title={busy ? "运行中无法休眠" : "休眠进程"}
                   onClick={() => void runOne(proc.session_id, sleepSession)}
                 >
                   休眠

@@ -7,7 +7,7 @@ import type { CdpTargetInfo, Command } from "../src/protocol";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
-import { syncWebTabs } from "../src/state/ui";
+import { selectTab, syncWebTabs, webTabIdForTarget } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { WebStage } from "../src/views/workspace/WebStage";
@@ -67,7 +67,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
     vi.restoreAllMocks();
   });
 
-  it("保留已有页面选择、画面接管与窄屏输入，不暴露任意地址导航或新建标签", async () => {
+  it("支持地址栏导航、多标签切换接管与窄屏输入，移除冗余下拉/正文/宽屏按钮", async () => {
     Object.defineProperty(bridge, "capabilities", {
       value: { ...bridge.capabilities, hasHardwareKeyboard: false },
       configurable: true,
@@ -87,13 +87,26 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
 
     const view = render(<WebTab session={baseSession} />);
     await waitFor(() => expect(attachedIds).toHaveLength(1));
-    expect(view.queryByPlaceholderText("输入网址后按回车…")).toBeNull();
-    expect(view.queryByTitle("后退")).toBeNull();
-    expect(view.queryByTitle("前进")).toBeNull();
+    expect(view.queryByRole("button", { name: /已打开页面/ })).toBeNull();
+    expect(view.queryByTitle(/提取页面正文/)).toBeNull();
+    expect(view.queryByTitle(/桌面宽屏/)).toBeNull();
 
-    // 选择另一个已有页面，应释放旧附着并切到新目标。
-    fireEvent.click(view.getByRole("button", { name: "已打开页面（2）" }));
-    fireEvent.click(view.getByRole("option", { name: /登录页/ }));
+    // 在地址栏输入域名后回车，自动补全 https:// 并导航当前目标。
+    const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
+    expect(addr.value).toBe("https://dash.example.com/overview");
+    fireEvent.focus(addr);
+    fireEvent.change(addr, { target: { value: "mesh.example.com/app" } });
+    fireEvent.keyDown(addr, { key: "Enter" });
+    await waitFor(() => {
+      expect(cmds).toContainEqual({
+        type: "web_cdp_navigate",
+        tab_id: attachedIds[0],
+        action: { kind: "goto", url: "https://mesh.example.com/app" },
+      });
+    });
+
+    // 通过工作区标签切换至第二页，应释放旧附着并切到新目标。
+    act(() => selectTab(baseSession.id, webTabIdForTarget(t2.id)));
     await waitFor(() => expect(attachedIds).toHaveLength(2));
     const [tab1, tab2] = attachedIds;
     expect(cmds).toContainEqual({ type: "web_cdp_detach", tab_id: tab1 });
@@ -124,11 +137,9 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       );
     });
     expect(cmds.filter((c) => c.type === "web_cdp_input" && c.tab_id === tab1)).toHaveLength(0);
-    expect(cmds.some((c) => c.type === "web_cdp_new_tab")).toBe(false);
-    expect(cmds.some((c) => c.type === "web_cdp_navigate" && c.action.kind === "goto")).toBe(false);
   });
 
-  it("切换会话时清理旧画面、旧正文与迟到回包，且不能误控制上一会话", async () => {
+  it("切换会话时清理旧画面、旧地址与迟到回包，且不能误控制上一会话", async () => {
     const sessA: Session = { ...baseSession, id: "sess-a", title: "会话 A", parent_id: null };
     const sessB: Session = { ...baseSession, id: "sess-b", title: "会话 B", parent_id: null };
     useMesh.setState({ sessions: [sessA, sessB] });
@@ -145,8 +156,6 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       if (command.type === "web_cdp_attach") bySession.set(command.session_id, command.tab_id);
       return rawInvoke(hubId, command);
     });
-    const staleReader = deferred<string>();
-    vi.spyOn(workspace, "extractCdpText").mockImplementation(() => staleReader.promise);
 
     const view = render(<WebTab session={sessA} />);
     await waitFor(() => expect(bySession.get(sessA.id)).toBeTruthy());
@@ -154,18 +163,18 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
 
     act(() => emitFrame(sessA.id, tabA, "https://a.example.com/secret"));
     await view.findByLabelText("浏览器实况");
-    fireEvent.click(view.getByTitle("提取页面正文（便于划选复制）"));
-    expect(view.getByLabelText("页面正文提取")).toBeTruthy();
+    expect((view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement).value).toBe(
+      "https://a.example.com/secret",
+    );
 
-    // 切到会话 B：旧画面、正文浮层与附着句柄立刻清理。
+    // 切到会话 B：旧画面、旧地址与附着句柄立刻清理。
     view.rerender(<WebTab session={sessB} />);
     await waitFor(() => expect(bySession.get(sessB.id)).toBeTruthy());
     const tabB = bySession.get(sessB.id)!;
     expect(view.queryByLabelText("浏览器实况")).toBeNull();
-    expect(view.queryByLabelText("页面正文提取")).toBeNull();
     expect(cmds).toContainEqual({ type: "web_cdp_detach", tab_id: tabA });
 
-    // 会话 A 迟到的帧、失败事件和正文回包均不得污染会话 B。
+    // 会话 A 迟到的帧和失败事件均不得污染会话 B。
     await act(async () => {
       emitFrame(sessA.id, tabA, "https://a.example.com/late");
       emitWorkspaceEvent({
@@ -174,12 +183,12 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
         session_id: sessA.id,
         event: { type: "web_preview_failed", tab_id: tabA, detail: "旧会话失败" },
       });
-      staleReader.resolve("旧会话机密正文");
     });
     expect(view.queryByLabelText("浏览器实况")).toBeNull();
     expect(view.queryByText("旧会话失败")).toBeNull();
-    expect(view.queryByText("旧会话机密正文")).toBeNull();
-    expect(view.getByText("b.example.com")).toBeTruthy();
+    expect((view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement).value).toBe(
+      "https://b.example.com/",
+    );
 
     // 会话 B 收到画面后的交互只发往 tabB，绝不触及 tabA。
     act(() => emitFrame(sessB.id, tabB, "https://b.example.com/"));
@@ -264,7 +273,7 @@ describe("WebTab 观察接管与会话/Hub/断线隔离", () => {
       useMesh.setState({ connection: { state: "disconnected", reason: null } });
     });
     expect(view.queryByLabelText("浏览器实况")).toBeNull();
-    expect(view.getByText("连接已断开，重连后恢复页面观察")).toBeTruthy();
+    expect(view.getByText("连接已断开，重连后恢复页面")).toBeTruthy();
 
     act(() => emitFrame(baseSession.id, tab2Id, "https://hub2.example.com/late"));
     expect(view.queryByLabelText("浏览器实况")).toBeNull();

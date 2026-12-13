@@ -1,6 +1,7 @@
 // 外部 MCP 管理页与关于页；用量页拆分在 UsagePage.tsx。
 
 import { useEffect, useState } from "react";
+import { Icon } from "../../components/Icon";
 import { Button, Select, Switch, TextInput } from "../../components/controls";
 import { deleteExternalMcp, loadExternalMcps, saveExternalMcp } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
@@ -14,12 +15,13 @@ import {
 } from "../../state/updater";
 import { useConfirmAction } from "../hooks";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
+import moreStyles from "./MorePages.module.css";
 import styles from "./Settings.module.css";
 
 export { UsagePage } from "./UsagePage";
 
 const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
-  { value: "auto", label: "自动（国内加速）" },
+  { value: "auto", label: "自动" },
   { value: "direct", label: "直连 GitHub" },
   { value: "custom", label: "自定义镜像" },
 ];
@@ -110,6 +112,7 @@ export function McpPage() {
   const [envText, setEnvText] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [overwriteArmed, setOverwriteArmed] = useState<string | null>(null);
+  const [expandedNames, setExpandedNames] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const confirmDel = useConfirmAction();
 
@@ -121,6 +124,7 @@ export function McpPage() {
     setEnvText("");
     setFormError(null);
     setOverwriteArmed(null);
+    setExpandedNames([]);
     if (hasLink && connected) {
       void loadExternalMcps();
     }
@@ -129,12 +133,16 @@ export function McpPage() {
   if (!hasLink) {
     return (
       <Card>
-        <EmptyRow>
-          {connected ? "正在确认当前 Link 身份…" : "请先连接 Hub 后查看和修改外部 MCP 配置"}
-        </EmptyRow>
+        <EmptyRow>{connected ? "正在确认当前 Link 身份…" : "请先连接 Hub 后管理外部 MCP"}</EmptyRow>
       </Card>
     );
   }
+
+  const toggleExpand = (serverName: string) => {
+    setExpandedNames((cur) =>
+      cur.includes(serverName) ? cur.filter((n) => n !== serverName) : [...cur, serverName],
+    );
+  };
 
   const editServer = (server: ExternalMcpServer) => {
     setEditingName(server.name);
@@ -201,35 +209,55 @@ export function McpPage() {
 
   return (
     <>
-      <Group title="已配置外部 MCP（stdio）" />
+      <Group title="已配置" />
       <Card>
         {servers.length === 0 ? (
-          <EmptyRow>暂无外部 MCP（所有会话通用，修改后空闲会话立即卸载重载）</EmptyRow>
+          <EmptyRow>暂无外部 MCP</EmptyRow>
         ) : (
-          servers.map((server) => (
-            <Row
-              key={server.name}
-              label={server.name}
-              sub={
-                `${server.command}${server.args.length > 0 ? ` ${formatShellArgs(server.args)}` : ""}` +
-                (server.env.length > 0 ? ` · ${server.env.length} 项环境变量` : "")
-              }
-              mono
-            >
-              <Button size="sm" onClick={() => editServer(server)}>
-                编辑
-              </Button>
-              <Button
-                size="sm"
-                variant={confirmDel.armed === server.name ? "danger" : undefined}
-                onClick={() =>
-                  confirmDel.trigger(server.name, () => void deleteExternalMcp(server.name))
-                }
-              >
-                {confirmDel.armed === server.name ? "确认删除" : "删除"}
-              </Button>
-            </Row>
-          ))
+          servers.map((server) => {
+            const expanded = expandedNames.includes(server.name);
+            const fullCmd = `${server.command}${server.args.length > 0 ? ` ${formatShellArgs(server.args)}` : ""}`;
+            return (
+              <div key={server.name} className={moreStyles.mcpItem}>
+                <div className={styles.row}>
+                  <button
+                    type="button"
+                    className={moreStyles.mcpToggle}
+                    aria-expanded={expanded}
+                    onClick={() => toggleExpand(server.name)}
+                  >
+                    <Icon name={expanded ? "chevD" : "chevR"} size={13} className={styles.rowIco} />
+                    <span className={styles.rowText}>
+                      <b>{server.name}</b>
+                      <small>stdio</small>
+                    </span>
+                  </button>
+                  <Button size="xs" onClick={() => editServer(server)}>
+                    编辑
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={confirmDel.armed === server.name ? "danger" : undefined}
+                    onClick={() =>
+                      confirmDel.trigger(server.name, () => void deleteExternalMcp(server.name))
+                    }
+                  >
+                    {confirmDel.armed === server.name ? "确认删除" : "删除"}
+                  </Button>
+                </div>
+                {expanded ? (
+                  <div className={moreStyles.mcpDetail}>
+                    <div className={moreStyles.mcpCmd}>{fullCmd}</div>
+                    {server.env.length > 0 ? (
+                      <div className={moreStyles.mcpMeta}>
+                        环境变量：{server.env.map(([k]) => k).join("、")}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })
         )}
       </Card>
 
@@ -237,8 +265,8 @@ export function McpPage() {
       <Card>
         <div className={styles.row}>
           <TextInput
-            placeholder="名称（如 playwright）"
-            className={styles.shortInput}
+            placeholder="名称"
+            className={moreStyles.shortInput}
             value={name}
             onChange={(e) => {
               setName(e.target.value);
@@ -269,7 +297,7 @@ export function McpPage() {
         </div>
         <div className={styles.row}>
           <textarea
-            className={styles.mcpEnv}
+            className={moreStyles.mcpEnv}
             rows={2}
             placeholder="环境变量（KEY=VALUE）"
             value={envText}
@@ -281,7 +309,7 @@ export function McpPage() {
         </div>
         {formError ? (
           <div className={styles.row}>
-            <span className={styles.mcpErr}>{formError}</span>
+            <span className={moreStyles.mcpErr}>{formError}</span>
           </div>
         ) : null}
         <div className={styles.row}>
@@ -345,6 +373,10 @@ export function AboutPage() {
     update.status === "checking" ||
     update.status === "downloading" ||
     update.status === "installing";
+  const mirrorHint =
+    config.builtinMirrors.length > 0
+      ? `安装包强制校验证书签名，镜像不通时自动回落直连。内置国内镜像：${config.builtinMirrors.join("、")}`
+      : "安装包强制校验证书签名，镜像不通时自动回落直连。";
 
   return (
     <>
@@ -362,7 +394,7 @@ export function AboutPage() {
               </Button>
             )
           ) : (
-            <Value tone="off">当前平台暂不支持应用内更新</Value>
+            <Value tone="off">不支持应用内更新</Value>
           )}
         </Row>
         {supported ? (
@@ -374,17 +406,12 @@ export function AboutPage() {
             />
           </Row>
         ) : null}
-        <Row label="项目主页" sub="github.com/wendadawen/MeshAgent" mono />
       </Card>
       {supported ? (
         <>
           <Group title="下载加速" />
           <Card>
-            <Row
-              label="更新源"
-              sub={`内置国内镜像：${config.builtinMirrors.join("、")}`}
-              hint="安装包强制校验证书签名，走加速镜像不会影响安全性；镜像不通时自动回落直连。"
-            >
+            <Row label="更新源" hint={mirrorHint}>
               <Select
                 value={config.mode}
                 groups={[{ options: MIRROR_MODES }]}

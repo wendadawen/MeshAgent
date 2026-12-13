@@ -4,53 +4,94 @@ import { useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
 import { isComposing } from "../../components/keys";
+import * as conn from "../../state/connection";
 import { tokens, version, VENDOR_NAME } from "../../state/format";
 import {
+  clearDelegatedModels,
   refreshProviders,
   setProviderAutoCompact,
   setProviderEnabledModels,
+  toggleDelegatedModel,
   toggleProviderModel,
 } from "../../state/hubActions";
 import { filterVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { AutoCompactSpec, ProviderKind } from "../../state/types";
+import { Delegation } from "./Delegation";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import agentStyles from "./AgentPages.module.css";
 import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
+  const hubId = useMesh((s) => s.hubId);
+  const online = useMesh((s) => s.connection.state === "connected");
+  const hasLink = useMesh((s) => s.currentLink !== null);
+  const idleMinutes = useMesh((s) => s.idleMinutes);
   const providers = useMesh((s) => s.providers);
   const enabledModels = useMesh((s) => s.enabledModels);
+  const delegatedModels = useMesh((s) => s.delegatedModels);
+  const canEdit = online && hasLink;
+  const [delegationBusy, setDelegationBusy] = useState(false);
+
+  useEffect(() => {
+    setDelegationBusy(false);
+  }, [hubId, canEdit]);
+
+  const runDelegation = async (task: () => Promise<boolean>) => {
+    if (delegationBusy) return;
+    const epoch = conn.currentHubEpoch();
+    setDelegationBusy(true);
+    try {
+      await task();
+    } finally {
+      if (conn.isHubEpoch(epoch)) setDelegationBusy(false);
+    }
+  };
+
   return (
-    <Card>
-      {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
-      {providers.map((p) => {
-        const custom = enabledModels[p.kind];
-        const enabledCount = filterVisibleModels(p.models, custom).length;
-        const modelSummary =
-          custom === undefined
-            ? `${p.models.length} 个模型`
-            : `已启用 ${enabledCount}/${p.models.length} 个模型`;
-        return (
-          <Row
-            key={p.kind}
-            onClick={() => props.onOpen(p.kind)}
-            icon={<VendorMark kind={p.kind} size="tile" />}
-            label={
-              <>
-                {VENDOR_NAME[p.kind]}
-                {p.protocol ? <Tag>{p.protocol}</Tag> : null}
-              </>
-            }
-            sub={p.available ? `${version(p.version)} · ${modelSummary}` : "未检测到 CLI"}
-            mono
-          >
-            <Value tone={p.available ? "ok" : "off"}>{p.available ? "可用" : "未安装"}</Value>
-            <Icon name="chevR" size={14} className={styles.rowIco} />
-          </Row>
-        );
-      })}
-    </Card>
+    <>
+      <Card>
+        {providers.length === 0 ? <EmptyRow>正在读取 Agent 信息…</EmptyRow> : null}
+        {providers.map((p) => {
+          const custom = enabledModels[p.kind];
+          const enabledCount = filterVisibleModels(p.models, custom).length;
+          const modelSummary =
+            custom === undefined
+              ? `${p.models.length} 个模型`
+              : `已启用 ${enabledCount}/${p.models.length} 个模型`;
+          return (
+            <Row
+              key={p.kind}
+              onClick={() => props.onOpen(p.kind)}
+              icon={<VendorMark kind={p.kind} size="tile" />}
+              label={
+                <>
+                  {VENDOR_NAME[p.kind]}
+                  {p.protocol ? <Tag>{p.protocol}</Tag> : null}
+                </>
+              }
+              sub={p.available ? `${version(p.version)} · ${modelSummary}` : "未检测到 CLI"}
+              mono
+            >
+              <Value tone={p.available ? "ok" : "off"}>{p.available ? "可用" : "未安装"}</Value>
+              <Icon name="chevR" size={14} className={styles.rowIco} />
+            </Row>
+          );
+        })}
+      </Card>
+      <Delegation
+        providers={providers}
+        vendorNames={VENDOR_NAME}
+        delegatedModels={delegatedModels}
+        ready={idleMinutes !== null}
+        canEdit={canEdit}
+        busy={delegationBusy}
+        onToggle={(provider, modelId) =>
+          void runDelegation(() => toggleDelegatedModel(provider, modelId))
+        }
+        onClear={() => void runDelegation(clearDelegatedModels)}
+      />
+    </>
   );
 }
 
@@ -139,7 +180,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
                   grow
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="搜索模型名称，勾选后在新建会话和选模型时显示…"
+                  placeholder="搜索模型…"
                 />
               </div>
             ) : null}
@@ -197,7 +238,7 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
 }
 
 function presetLabel(value: string): string {
-  if (value === "off") return "关闭（仅手动）";
+  if (value === "off") return "关闭";
   if (value.endsWith("%")) return value;
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? tokens(n).toUpperCase() : value;
@@ -262,11 +303,18 @@ function AutoCompactSection(props: {
   };
 
   const dirty = draft.trim() !== saved;
+  const codexHint =
+    props.kind === "codex" && supports_percent
+      ? "按百分比配置时，启动会依当前模型已确认的上下文窗口换算为 token 阈值；窗口未知时暂用原生默认，切模型后重新确认。也支持 off 与绝对值（如 900K）。"
+      : undefined;
 
   return (
     <>
       <Group title="上下文自动压缩" />
       <Card>
+        <Row label="触发阈值" hint={codexHint}>
+          <Value tone={saved ? undefined : "off"}>{saved ? presetLabel(saved) : "默认"}</Value>
+        </Row>
         <div className={agentStyles.compactBody}>
           <div className={agentStyles.compactChips}>
             {chips.map((preset) => {
@@ -308,13 +356,6 @@ function AutoCompactSection(props: {
               保存
             </Button>
           </div>
-          {props.kind === "codex" && supports_percent ? (
-            <p className={styles.hintNote}>
-              {saved.endsWith("%")
-                ? `当前为 ${saved}：启动时按当前模型已确认的上下文窗口换算为 token 阈值；窗口未知时暂用原生默认，切模型后重新确认。`
-                : "按百分比配置时，启动会依当前模型已确认的上下文窗口换算为 token 阈值；窗口未知时暂用原生默认，切模型后重新确认。也支持 off 与绝对值（如 900K）。"}
-            </p>
-          ) : null}
         </div>
       </Card>
     </>

@@ -1,6 +1,8 @@
 // 网页标签视口与坐标映射：桌面侧栏始终保持桌面排版避免被缩成移动端微字，触屏窄屏自动启用高分移动排版。
 
-export type WebViewportMode = "fit" | "desktop";
+import { invoke } from "../../state/connection";
+import { unexpected } from "../../state/errors";
+import type { CdpTargetInfo } from "../../state/types";
 
 export interface WebViewportSpec {
   width: number;
@@ -221,29 +223,35 @@ export function paintStageCanvas(
   return clamped;
 }
 
-export function computeWebViewport(
-  stage: HTMLElement | null,
-  mode: WebViewportMode,
-  isDesktop: boolean,
-): WebViewportSpec {
+export async function createWebTab(
+  port: number,
+  sessionId: string,
+  url: string | null = null,
+): Promise<CdpTargetInfo> {
+  const reply = await invoke({
+    type: "web_cdp_new_tab",
+    port,
+    url,
+    session_id: sessionId,
+  });
+  if (reply.type !== "web_cdp_target") throw unexpected(reply);
+  const { type: _, ...target } = reply;
+  return target;
+}
+
+export function computeWebViewport(stage: HTMLElement | null, isDesktop: boolean): WebViewportSpec {
   const rect = stage?.getBoundingClientRect();
   const fallbackW = typeof window !== "undefined" ? Math.min(window.innerWidth, 1280) : 1280;
   const fallbackH = typeof window !== "undefined" ? Math.max(480, window.innerHeight - 140) : 800;
   const rawW = rect && rect.width >= 200 ? rect.width : fallbackW;
   const rawH = rect && rect.height >= 200 ? rect.height : fallbackH;
-  const width = mode === "desktop" ? 1280 : Math.max(320, Math.min(1920, Math.round(rawW)));
+  const width = Math.max(320, Math.min(1920, Math.round(rawW)));
+  const height = Math.max(320, Math.min(1600, Math.round(rawH)));
   const maxDpr = width < 640 ? 3 : 2;
   const dpr =
     typeof window !== "undefined"
       ? Math.min(maxDpr, Math.max(1, Math.round(window.devicePixelRatio || 2)))
       : 2;
-
-  if (mode === "desktop") {
-    const height = Math.round(Math.min(1400, Math.max(800, (width * rawH) / Math.max(320, rawW))));
-    return { width, height, dpr, mobile: false };
-  }
-
-  const height = Math.max(320, Math.min(1600, Math.round(rawH)));
   // 桌面端即使侧栏宽度 < 640px 也严禁切入 mobile 仿真，否则内部 PC 后台系统会被缩放成极小字号。
   return { width, height, dpr, mobile: !isDesktop && width < 640 };
 }
@@ -288,30 +296,25 @@ export function formatWebDisplayUrl(url: string): string {
   return trimmed;
 }
 
-export function webStatusCopy(
-  connected: boolean,
-  hasTarget: boolean,
-  url: string,
-): { fullUrl: string; locationLabel: string; emptyText: string } {
+/** 补全用户输入地址的协议头：本机回环补 http://，其余域名补 https://。 */
+export function normalizeWebUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) return trimmed;
+  if (/^(?:localhost|127(?:\.\d+){3}|\[::1\])(?::\d+)?(?:\/|$)/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  return `https://${trimmed}`;
+}
+
+export function webStatusCopy(connected: boolean, hasTarget: boolean): { emptyText: string } {
   if (!connected) {
-    return {
-      fullUrl: "",
-      locationLabel: "连接已断开",
-      emptyText: "连接已断开，重连后恢复页面观察",
-    };
+    return { emptyText: "连接已断开，重连后恢复页面" };
   }
   if (!hasTarget) {
-    return {
-      fullUrl: "",
-      locationLabel: "暂无已打开页面",
-      emptyText: "当前会话暂无已打开页面",
-    };
+    return { emptyText: "输入网址后按回车打开页面" };
   }
-  return {
-    fullUrl: url,
-    locationLabel: formatWebDisplayUrl(url) || "等待页面打开",
-    emptyText: "等待画面…",
-  };
+  return { emptyText: "等待画面…" };
 }
 
 export function matchesWebTabEvent(

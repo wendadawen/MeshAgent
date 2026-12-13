@@ -40,6 +40,13 @@
   scrollbar-width: none;
 }
 
+.addTabWrap {
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin-left: 2px;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .dynTabs::-webkit-scrollbar {
     display: none;

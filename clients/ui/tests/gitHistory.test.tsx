@@ -45,6 +45,7 @@ it("列表以单行标题为主，分支经过其他提交时不断线，点击�
   const session = makeSession({ id: "git-view", title: "项目", provider: "codex" });
   render(<GitTab session={session} />);
   const topic = await screen.findByRole("button", { name: /提交 topic/ });
+  expect(screen.queryByText("干净")).toBeNull();
   expect(topic.title).toContain("测试作者");
   expect(topic.querySelectorAll("svg path").length).toBeGreaterThan(1);
   const merge = screen.getByRole("button", { name: /提交 merge/ });

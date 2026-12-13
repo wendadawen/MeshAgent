@@ -47,11 +47,14 @@ afterEach(() => {
 });
 
 describe("自动压缩百分比设置", () => {
-  it("Codex 支持百分比预设、窗口未知提示，并保留关闭与旧绝对值输入", async () => {
+  it("Codex 支持百分比预设、说明收进提示气泡，并保留关闭与旧绝对值输入", async () => {
     useMesh.setState({ autoCompact: { codex: "900000" } });
     render(<AgentDetail kind="codex" onBack={() => {}} />);
 
+    expect(screen.queryByText(/窗口未知时暂用原生默认/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
     expect(screen.getByText(/窗口未知时暂用原生默认/)).toBeTruthy();
+
     const input = screen.getByPlaceholderText("如 off / 85% / 900K") as HTMLInputElement;
     expect(input.value).toBe("900000");
 
@@ -60,7 +63,7 @@ describe("自动压缩百分比设置", () => {
       expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("codex", "85%"),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭（仅手动）" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     await waitFor(() =>
       expect(hubActions.setProviderAutoCompact).toHaveBeenCalledWith("codex", "off"),
     );

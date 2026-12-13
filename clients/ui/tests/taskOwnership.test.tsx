@@ -121,13 +121,17 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
       "false",
     );
 
-    // 展开 B 的进程树并先返回 B 的进程
+    // 展开 B 的进程树并先返回 B 的进程（默认仅展示短进程名，点击后展开完整命令与 PID）
     fireEvent.click(view.getByText("会话进程树"));
     await waitFor(() => expect(listTreeSpy).toHaveBeenCalledWith(sessB.id));
     await act(async () => {
       treeB.resolve([makeProc(202, "node server-b.js --port 4000")]);
     });
-    await view.findByText("node server-b.js --port 4000");
+    await view.findByText("node server-b.js");
+    expect(view.queryByText("node server-b.js --port 4000")).toBeNull();
+    fireEvent.click(view.getByText("node server-b.js"));
+    expect(view.getByText("node server-b.js --port 4000")).toBeTruthy();
+    expect(view.getByText("PID 202")).toBeTruthy();
 
     // 延迟返回 A 的旧任务和旧进程树，均不得覆盖 B
     await act(async () => {
@@ -137,8 +141,8 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     expect(view.getByText("会话B任务")).toBeTruthy();
     expect(view.queryByText("会话A旧任务")).toBeNull();
-    expect(view.getByText("node server-b.js --port 4000")).toBeTruthy();
-    expect(view.queryByText("python stale-a.py --stale")).toBeNull();
+    expect(view.getByText("node server-b.js")).toBeTruthy();
+    expect(view.queryByText("python stale-a.py")).toBeNull();
     expect(listTasksSpy).toHaveBeenCalledWith(sessB.id);
   });
 
@@ -273,7 +277,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const view = render(<TasksTab session={sessA} />);
     await view.findByText("旧会话任务A");
     fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("python worker-a.py --id 1");
+    await view.findByText("python worker-a.py");
 
     // 发起停止后台任务和终止进程（都在途未完成）
     fireEvent.click(view.getByText("停止"));
@@ -285,7 +289,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     view.rerender(<TasksTab session={sessB} />);
     await view.findByText("新会话任务B");
     fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("node fresh-b.js --port 3000");
+    await view.findByText("node fresh-b.js");
 
     // 会话 A 的停止/终止请求延迟完成，不得调用旧闭包把 A 的任务/进程刷进 B
     await act(async () => {
@@ -295,10 +299,10 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     await waitFor(() => {
       expect(view.getByText("新会话任务B")).toBeTruthy();
-      expect(view.getByText("node fresh-b.js --port 3000")).toBeTruthy();
+      expect(view.getByText("node fresh-b.js")).toBeTruthy();
     });
     expect(view.queryByText("旧会话任务A")).toBeNull();
-    expect(view.queryByText("python worker-a.py --id 1")).toBeNull();
+    expect(view.queryByText("python worker-a.py")).toBeNull();
   });
 
   it("断线时清理列表、日志与停止确认并丢弃迟到响应，重连后恢复正常且折叠态不扫描进程树", async () => {
@@ -321,7 +325,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const connectedState = useMesh.getState().connection;
     const view = render(<TasksTab session={sessA} />);
     await view.findByText("初始任务");
-    await armExpandedRefresh(view, "initial log", "cargo watch --exec check");
+    await armExpandedRefresh(view, "initial log", "cargo watch");
 
     act(() => {
       useMesh.setState({ connection: { state: "disconnected", reason: null } });
@@ -330,7 +334,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     // 断线后旧列表、日志、进程树展开态与二次确认已清空
     expect(view.queryByText("初始任务")).toBeNull();
     expect(view.queryByText("initial log")).toBeNull();
-    expect(view.queryByText("cargo watch --exec check")).toBeNull();
+    expect(view.queryByText("cargo watch")).toBeNull();
     expect(view.queryByText("确认停止")).toBeNull();
     expect(view.getByRole("button", { name: /会话进程树/ }).getAttribute("aria-expanded")).toBe(
       "false",
@@ -346,7 +350,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     expect(view.queryByText("断线前迟到任务")).toBeNull();
     expect(view.queryByText("STALE DISCONNECTED LOG")).toBeNull();
-    expect(view.queryByText("stale-proc --old")).toBeNull();
+    expect(view.queryByText("stale-proc")).toBeNull();
 
     // 重连后自动拉取最新任务，且进程树保持折叠不扫描
     act(() => {
@@ -379,7 +383,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     const view = render(<TasksTab session={sessA} />);
     await view.findByText("HubA任务");
-    await armExpandedRefresh(view, "hub-a log", "node hub-a.js --a");
+    await armExpandedRefresh(view, "hub-a log", "node hub-a.js");
 
     // 切换到 Hub B（session.id 完全一致）：应天然重建并默认折叠不扫描
     const treeCallsOnHubA = treeSpy.mock.calls.length;
@@ -395,7 +399,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     // 展开 Hub B 进程树后，让 Hub A 迟到响应（含失败 reject）到达，均不得污染或弹错
     fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("node hub-b.js --b");
+    await view.findByText("node hub-b.js");
     await act(async () => {
       staleTasks.reject(new Error("hub-a timeout"));
       staleLog.resolve(makeLog("t1", "STALE HUB-A LOG"));
@@ -403,9 +407,9 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     });
 
     expect(view.getByText("HubB任务")).toBeTruthy();
-    expect(view.getByText("node hub-b.js --b")).toBeTruthy();
+    expect(view.getByText("node hub-b.js")).toBeTruthy();
     expect(view.queryByText("STALE HUB-A LOG")).toBeNull();
-    expect(view.queryByText("python hub-a-stale.py --old")).toBeNull();
+    expect(view.queryByText("python hub-a-stale.py")).toBeNull();
     expect(useMesh.getState().toasts).toHaveLength(0);
   });
 
@@ -420,14 +424,14 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     const view = render(<TasksTab session={sessA} />);
     fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("node worker-a.js --a");
+    await view.findByText("node worker-a.js");
     fireEvent.click(view.getByText("终止"));
     expect(view.getByText("确认终止")).toBeTruthy();
 
     // 切到会话 B 再展开进程树：即使 PID 相同，也不能直接处于“确认终止”态
     view.rerender(<TasksTab session={sessB} />);
     fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("node worker-b.js --b");
+    await view.findByText("node worker-b.js");
     expect(view.queryByText("确认终止")).toBeNull();
     expect(view.getByText("终止")).toBeTruthy();
 
@@ -436,8 +440,33 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.getByText("确认终止")).toBeTruthy();
     fireEvent.click(view.getByText("会话进程树"));
     fireEvent.click(view.getByText("会话进程树"));
-    await view.findByText("node worker-b.js --b");
+    await view.findByText("node worker-b.js");
     expect(view.queryByText("确认终止")).toBeNull();
     expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it("进程树默认隐藏 MeshAgent 内置基础设施进程，支持低调切换显示并点击展开完整命令", async () => {
+    vi.spyOn(workspace, "listBgTasks").mockResolvedValue([]);
+    vi.spyOn(workspace, "listSessionProcessTree").mockResolvedValue([
+      makeProc(100, "codex --workspace /tmp", true),
+      makeProc(101, "/Applications/MeshAgent.app/Contents/MacOS/meshagent mcp-bridge --port 1"),
+      makeProc(102, "/Applications/MeshAgent.app/Contents/MacOS/meshagent browser-mcp"),
+      makeProc(103, "node /opt/bg-mcp/index.js"),
+      makeProc(104, "npx @playwright/mcp --cdp-endpoint http://127.0.0.1:9222"),
+      makeProc(105, "vite --port 5173"),
+    ]);
+
+    const view = render(<TasksTab session={sessA} />);
+    fireEvent.click(view.getByText("会话进程树"));
+    await view.findByText("vite");
+    expect(view.queryByText(/mcp-bridge/)).toBeNull();
+    expect(view.queryByText(/browser-mcp/)).toBeNull();
+    expect(view.queryByText(/bg-mcp/)).toBeNull();
+    expect(view.queryByText(/@playwright\/mcp/)).toBeNull();
+
+    fireEvent.click(view.getByText("显示内置进程（4）"));
+    expect(view.getByText("meshagent mcp-bridge")).toBeTruthy();
+    expect(view.getByText("meshagent browser-mcp")).toBeTruthy();
+    expect(view.getByText("隐藏内置进程（4）")).toBeTruthy();
   });
 });

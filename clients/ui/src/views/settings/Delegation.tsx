@@ -78,7 +78,7 @@ export function Delegation(props: DelegationProps) {
           <>
             <Row
               label={selectedCount === 0 ? "默认全部禁止" : `已授权 ${selectedCount} 个模型`}
-              sub="仅主动勾选的模型允许主 Agent 在协作时调度，与“模型显示”独立。"
+              hint="仅主动勾选的模型允许主 Agent 在协作时调度，与“模型显示”独立。"
             />
             {staleItems.map((item) => (
               <Row

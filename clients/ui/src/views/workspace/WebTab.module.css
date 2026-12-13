@@ -8,9 +8,9 @@
 .navBar {
   display: flex;
   flex: none;
-  gap: 4px;
+  gap: 5px;
   align-items: center;
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--color-line);
 }
 
@@ -25,90 +25,30 @@
   width: 100%;
   min-width: 0;
   height: 28px;
-  padding: 0 9px;
+  padding: 0 10px;
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
+  box-shadow: 0 0 0 1px var(--color-line);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   color: var(--color-text);
+  transition:
+    background 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
 }
 
-.pageMeta {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  align-items: center;
-  gap: 6px;
+.urlInput::placeholder {
+  font-family: var(--font-sans);
+  color: var(--color-text-4);
 }
 
-.pagePicker {
-  position: relative;
-  display: flex;
-  flex: none;
+.urlInput:focus {
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1.5px var(--color-accent-ring);
 }
 
-.pageUrl {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 0 6px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
-}
-
-.pageList {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 180px;
-  max-width: min(var(--panel-w), 85vw);
-  max-height: 50vh;
-  overflow-y: auto;
-  padding: 4px;
-}
-
-.pageOption {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  text-align: left;
-  color: var(--color-text);
-}
-
-.pageOptionActive {
-  background: var(--color-surface-sub);
-  font-weight: 600;
-}
-
-.pageOptionTitle {
-  width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-xs);
-}
-
-.pageOptionUrl {
-  width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-@media (hover: hover) {
-  .pageOption:hover {
-    background: var(--color-surface-sub);
-  }
+.urlInput:disabled {
+  opacity: 0.55;
 }
 
 .stageShell {
@@ -172,57 +112,6 @@
   box-shadow: var(--shadow-1);
 }
 
-.textReader {
-  position: absolute;
-  inset: 0;
-  z-index: 8;
-  display: flex;
-  flex-direction: column;
-  background: var(--color-surface);
-}
-
-.textReaderBar {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-line);
-  background: var(--color-surface-sub);
-}
-
-.textReaderTitle {
-  font-size: var(--fs-xs);
-  font-weight: 560;
-  color: var(--color-text-2);
-}
-
-.textReaderActions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.textReaderScroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 12px 14px;
-}
-
-.textReaderBody {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: var(--font-sans);
-  font-size: var(--fs-sm);
-  line-height: 1.65;
-  color: var(--color-text);
-  user-select: text;
-  -webkit-user-select: text;
-}
-
 .inputBar {
   display: flex;
   flex: none;
@@ -282,50 +171,4 @@
   text-align: center;
   font-size: var(--fs-sm);
   color: var(--color-text-4);
-}
-
-.downloadHint {
-  max-width: var(--read-w);
-  font-size: var(--fs-sm);
-  color: var(--color-text-2);
-  text-align: center;
-  overflow-wrap: anywhere;
-}
-
-.downloadTitle {
-  font-size: var(--fs-body);
-  color: var(--color-text);
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.downloadAnchor {
-  position: relative;
-  display: flex;
-}
-
-.downloadList {
-  max-width: min(var(--panel-w), 85vw);
-  max-height: 50vh;
-  overflow-y: auto;
-  padding: var(--radius-md);
-}
-
-.downloadRow + .downloadRow {
-  border-top: 1px solid var(--color-line);
-  margin-top: var(--radius-sm);
-  padding-top: var(--radius-sm);
-}
-
-.downloadActions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--radius-sm);
-}
-
-.downloadStatus {
-  flex: 1;
-  font-size: var(--fs-xs);
-  color: var(--color-text-3);
 }

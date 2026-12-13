@@ -24,148 +24,161 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 8px 10px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
 }
 
 .section {
   display: flex;
   flex-direction: column;
-  gap: 6px;
 }
 
-.sectionTitle {
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  color: var(--color-text-3);
-  padding: 0 2px;
-}
-
-.row {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
-}
-
-.childRow {
-  margin-left: 12px;
-}
-
-.grandChildRow {
-  margin-left: 24px;
-}
-
-.rowTop {
+.sectionHead {
   display: flex;
   align-items: center;
   gap: 6px;
+  padding: 10px 12px 4px;
+  font-size: var(--fs-2xs);
+  font-weight: 560;
+  color: var(--color-text-3);
+}
+
+.sectionCount {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.taskItem {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.taskRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+}
+
+.dotRunning {
+  background: var(--color-accent);
+}
+
+.dotTimer {
+  background: var(--color-warn);
+}
+
+.dotDone {
+  background: var(--color-ok);
+}
+
+.dotFailed {
+  background: var(--color-err);
+}
+
+.dotStopped {
+  background: var(--color-text-4);
+}
+
+.taskName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  font-weight: 520;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.taskTime {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
 }
 
 .actions {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 4px;
-  margin-left: auto;
+  gap: 2px;
 }
 
-.badge {
+.actionBtn {
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: var(--radius-full);
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-2xs);
-  font-weight: 560;
-  line-height: 1.45;
+  font-weight: 520;
+  color: var(--color-text-2);
+  transition:
+    background 0.12s var(--ease),
+    color 0.12s var(--ease);
 }
 
-.badgeRunning {
-  color: var(--color-accent);
+.actionBtn:disabled {
+  opacity: 0.4;
+}
+
+.actionBtnOn {
   background: var(--color-accent-soft);
+  color: var(--color-accent);
 }
 
-.badgeTimer {
-  color: var(--color-warn);
-  background: var(--color-warn-soft);
-}
-
-.badgeDone {
-  color: var(--color-ok);
-  background: var(--color-hover);
-}
-
-.badgeFailed {
-  color: var(--color-err);
+.actionDanger {
   background: var(--color-err-soft);
+  color: var(--color-err);
 }
 
-.badgeStopped {
+.taskSub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 14px;
+  font-size: var(--fs-2xs);
   color: var(--color-text-3);
-  background: var(--color-hover);
 }
 
-.procName {
+.owner {
+  flex: none;
+  color: var(--color-text-2);
+  font-weight: 520;
+}
+
+.statusText {
+  flex: none;
+  color: var(--color-text-3);
+}
+
+.statusErr {
+  flex: none;
+  color: var(--color-err);
+}
+
+.cmdSnippet {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--color-text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.statsRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.pid {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-weight: 560;
-  color: var(--color-text-2);
-}
-
-.stat {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-.rowTop > button {
-  flex: none;
-  margin-left: auto;
-}
-
-.cmd {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  line-height: 1.4;
-  color: var(--color-text-3);
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  white-space: pre-wrap;
-}
-
-.logPreview {
-  padding: 4px 7px;
-  border-radius: var(--radius-sm);
-  background: var(--color-code-bg);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-2);
-  overflow: hidden;
+  color: var(--color-text-4);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -173,10 +186,10 @@
 .logBox {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 2px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
+  gap: 5px;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
   background: var(--color-code-bg);
   box-shadow: 0 0 0 1px var(--color-line);
 }
@@ -242,40 +255,184 @@
 }
 
 .empty {
-  padding: 28px 14px;
+  padding: 20px 12px;
   text-align: center;
-  font-size: var(--fs-sm);
+  font-size: var(--fs-xs);
   color: var(--color-text-4);
+  border-bottom: 1px solid var(--color-line);
+}
+
+.treeSection {
+  display: flex;
+  flex-direction: column;
 }
 
 .treeToggle {
   display: flex;
   align-items: center;
-  gap: var(--radius-md);
-  min-height: var(--touch-target);
+  gap: 6px;
+  width: 100%;
+  padding: 10px 12px;
+  font-size: var(--fs-xs);
+  font-weight: 560;
+  color: var(--color-text-3);
+  text-align: left;
+}
+
+.treeEmpty {
+  padding: 8px 12px 14px 31px;
+  font-size: var(--fs-xs);
+  color: var(--color-text-4);
+}
+
+.procList {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 12px;
+}
+
+.procItem {
+  display: flex;
+  flex-direction: column;
+  padding: 0 10px 0 12px;
+}
+
+.depth1 {
+  padding-left: 24px;
+}
+
+.depth2 {
+  padding-left: 36px;
+}
+
+.procRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  border-radius: var(--radius-sm);
+}
+
+.procSummary {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 4px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+}
+
+.procChev {
+  flex: none;
+  color: var(--color-text-4);
+}
+
+.procName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.procMetric {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+}
+
+.procDetail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 4px 6px 19px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--color-code-bg);
+}
+
+.procMeta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.procCmd {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 1.45;
   color: var(--color-text-2);
-  font-size: var(--fs-ui);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: text;
+}
+
+.infraToggle {
+  align-self: flex-start;
+  margin: 4px 12px 0 31px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+@media (hover: hover) {
+  .actionBtn:hover:not(:disabled) {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .actionDanger:hover:not(:disabled) {
+    background: var(--color-err-soft);
+    color: var(--color-err);
+  }
+
+  .treeToggle:hover,
+  .infraToggle:hover {
+    color: var(--color-text-2);
+    background: var(--color-hover);
+  }
+
+  .procSummary:hover {
+    background: var(--color-hover);
+  }
 }
 
 @media (max-width: 959px) {
   .header button,
   .actions button,
-  .rowTop > button,
+  .procRow > button.actionBtn,
   .logBar button {
     min-inline-size: var(--touch-target);
     min-block-size: var(--touch-target);
     font-size: var(--fs-ui);
   }
 
-  .sectionTitle,
-  .stat,
-  .pid,
-  .logPre,
-  .cmd {
-    font-size: var(--fs-sm);
+  .treeToggle,
+  .procSummary {
+    min-block-size: var(--touch-target);
   }
 
+  .taskName,
   .procName {
-    font-size: var(--fs-body);
+    font-size: var(--fs-md);
+  }
+
+  .taskSub,
+  .procMetric,
+  .procMeta,
+  .procCmd,
+  .logPre {
+    font-size: var(--fs-sm);
   }
 }

@@ -14,6 +14,7 @@ import { startConnection } from "../src/state/connection";
 import { VENDOR_NAME } from "../src/state/format";
 import { switchHub, updateHubSettings } from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
+import { AgentsPage } from "../src/views/settings/AgentPages";
 import { Delegation } from "../src/views/settings/Delegation";
 import { HubServicePage } from "../src/views/settings/HubPages";
 
@@ -219,9 +220,16 @@ it("默认不授权且与 enabled_models 独立；改其他设置不丢授权；
   const stop = startConnection(bridge);
   try {
     await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
-    render(<HubServicePage />);
+    const hubView = render(<HubServicePage />);
+    expect(screen.queryByText(/协作允许模型/)).toBeNull();
+    hubView.unmount();
+
+    render(<AgentsPage onOpen={() => {}} />);
 
     expect(screen.getByText("协作允许模型（已选 0）")).toBeTruthy();
+    expect(screen.queryByText(/与“模型显示”独立/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
+    expect(screen.getByText(/与“模型显示”独立/)).toBeTruthy();
     const gpt = screen.getByRole("checkbox", { name: "GPT-5.4" });
     expect(gpt.getAttribute("aria-checked")).toBe("false");
 
@@ -284,11 +292,11 @@ it("展示并允许撤销失效、未安装与未探测模型，探测失败不�
   const stop = startConnection(bridge);
   try {
     await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
-    render(<HubServicePage />);
+    render(<AgentsPage onOpen={() => {}} />);
 
     expect(screen.getByText("协作允许模型（已选 4）")).toBeTruthy();
     expect(screen.getByText("已失效")).toBeTruthy();
-    expect(screen.getByText("未安装")).toBeTruthy();
+    expect(screen.getAllByText("未安装").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("未检测到")).toBeTruthy();
 
     // 勾选新模型时保留失效/未安装/未探测授权。
@@ -330,7 +338,7 @@ it("设置读取失败禁止盲写，保存网络失败保持 Hub 已确认状�
   const stop = startConnection(bridge);
   try {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
-    render(<HubServicePage />);
+    render(<AgentsPage onOpen={() => {}} />);
     expect(screen.getByText("等待同步 Hub 设置…")).toBeTruthy();
     expect(screen.queryByRole("checkbox")).toBeNull();
 
@@ -374,7 +382,7 @@ it("切换 Hub 清空旧设置并作废在途旧写回包，不串显不串写",
   const stop = startConnection(bridge);
   try {
     await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
-    render(<HubServicePage />);
+    render(<AgentsPage onOpen={() => {}} />);
     expect(screen.getByRole("checkbox", { name: "GPT-5.4" }).getAttribute("aria-checked")).toBe(
       "true",
     );

@@ -21,8 +21,9 @@ import { NewChat } from "../src/views/chat/NewChat";
 import { Composer } from "../src/views/composer/Composer";
 import { HubServicePage, LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
-import { McpPage } from "../src/views/settings/MorePages";
+import { AboutPage, McpPage } from "../src/views/settings/MorePages";
 import { SettingsView } from "../src/views/settings/SettingsView";
+import { useUpdater } from "../src/state/updater";
 
 const LOCAL_HUB: HubEntry = {
   hubId: "hub-local",
@@ -222,9 +223,12 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       expect(screen.queryByRole("combobox")).toBeNull();
       expect(screen.queryByRole("radio", { name: /读写|管理/ })).toBeNull();
       expect(screen.queryByText(/待升级|批准升级|旧版读写/)).toBeNull();
+      expect(screen.queryByText(/完全平等/)).toBeNull();
+      expect(screen.queryByText(/平等 Link/)).toBeNull();
 
       fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
       await screen.findByText("ma1-mock-equal-code");
+      expect(screen.queryByText(/权限完全平等/)).toBeNull();
       const pairCmd = env.sent.find((c) => c.type === "create_pairing_code");
       expect(pairCmd).toEqual({ type: "create_pairing_code" });
       expect(Object.keys(pairCmd ?? {})).toEqual(["type"]);
@@ -462,5 +466,56 @@ describe("个人设备平等管理、身份未知安全边界与退役路径", (
       level: "admin",
     } as unknown as Command;
     expect(mockHub.answer(retiredCmd)).toBeNull();
+  });
+
+  it("外部 MCP 默认收起完整命令并支持点击展开；关于页移除项目主页并收起镜像说明", async () => {
+    const self = makeLink({ id: "l-self", name: "MacBook Pro" });
+    const env = await setupMockBridge({
+      hub: LOCAL_HUB,
+      currentLink: self,
+      links: [self],
+    });
+    try {
+      const mcpView = render(<McpPage />);
+      await waitFor(() => expect(env.sent).toContainEqual({ type: "list_external_mcps" }));
+      act(() => {
+        useMesh.setState({
+          externalMcps: [
+            {
+              name: "browser",
+              command: "/Applications/MeshAgent.app/Contents/MacOS/meshagent",
+              args: ["browser-mcp", "--headless"],
+              env: [["DISPLAY", ":0"]],
+            },
+          ],
+        });
+      });
+      await screen.findByText("browser");
+      expect(screen.getByText("stdio")).toBeTruthy();
+      expect(screen.queryByText(/Applications\/MeshAgent\.app/)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /browser/ }));
+      expect(screen.getByText(/Applications\/MeshAgent\.app/)).toBeTruthy();
+      expect(screen.getByText(/DISPLAY/)).toBeTruthy();
+      mcpView.unmount();
+
+      useUpdater.setState({
+        supported: true,
+        config: {
+          mode: "auto",
+          customUrl: "",
+          autoCheck: true,
+          builtinMirrors: ["https://ghfast.top/", "https://gh-proxy.org/"],
+        },
+      });
+      render(<AboutPage />);
+      expect(screen.queryByText("项目主页")).toBeNull();
+      expect(screen.queryByText(/github\.com\/wendadawen\/MeshAgent/)).toBeNull();
+      expect(screen.queryByText(/内置国内镜像/)).toBeNull();
+      const hints = screen.getAllByRole("button", { name: "查看说明" });
+      fireEvent.click(hints[hints.length - 1]!);
+      expect(screen.getByText(/内置国内镜像：https:\/\/ghfast\.top\//)).toBeTruthy();
+    } finally {
+      env.stop();
+    }
   });
 });

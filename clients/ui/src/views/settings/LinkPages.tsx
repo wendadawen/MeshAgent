@@ -145,11 +145,6 @@ export function NotifyPage() {
             <Row
               label="忽略电池优化"
               hint="允许 MeshAgent 在后台保持连接，避免系统休眠或省电策略断网导致漏通知与切回前台重连。"
-              sub={
-                batteryIgnored
-                  ? "系统已允许后台持续保持 Hub 连接"
-                  : "当前受系统省电限制，退后台后可能断开连接并延误通知"
-              }
             >
               <span className={styles.inline}>
                 <Value tone={batteryIgnored ? "ok" : "off"}>

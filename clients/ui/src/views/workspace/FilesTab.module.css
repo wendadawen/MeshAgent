@@ -59,22 +59,6 @@
   color: var(--color-text-3);
 }
 
-.modeBtn {
-  flex: none;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-xs);
-  color: var(--color-text-2);
-}
-
-.modeOn {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-  font-weight: 560;
-}
-
 .list {
   flex: 1;
   min-height: 0;

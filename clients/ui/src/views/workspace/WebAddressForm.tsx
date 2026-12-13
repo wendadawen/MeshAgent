@@ -4,6 +4,7 @@ import styles from "./WebTab.module.css";
 
 export function WebAddressForm(props: {
   value: string;
+  disabled?: boolean;
   onChange: (value: string) => void;
   onEditing: (editing: boolean) => void;
   onSubmit: () => void;
@@ -14,6 +15,7 @@ export function WebAddressForm(props: {
       className={styles.urlForm}
       onSubmit={(event) => {
         event.preventDefault();
+        if (props.disabled) return;
         props.onEditing(false);
         props.onSubmit();
       }}
@@ -22,15 +24,21 @@ export function WebAddressForm(props: {
         type="url"
         inputMode="url"
         enterKeyHint="go"
+        aria-label="网址"
         className={styles.urlInput}
         value={props.value}
+        disabled={props.disabled}
         placeholder="输入网址后按回车…"
-        onFocus={() => props.onEditing(true)}
+        onFocus={(event) => {
+          props.onEditing(true);
+          event.currentTarget.select();
+        }}
         onBlur={() => props.onEditing(false)}
         onChange={(event) => props.onChange(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !isComposing(event)) {
             event.preventDefault();
+            if (props.disabled) return;
             props.onEditing(false);
             event.currentTarget.blur();
             props.onSubmit();

@@ -1,12 +1,12 @@
-// 工作区「任务」标签页：统一展示 Hub 托管后台任务/定时器与会话真实 OS 进程树，支持日志查看与安全停止。
+// 工作区「任务」标签页：精简列表展示 Hub 托管后台任务/定时器与可折叠会话进程树，默认隐藏内置基础设施进程。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useTaskOwnerIds } from "../../state/selectors";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { isComposing } from "../../components/keys";
 import { reportError } from "../../state/errors";
 import { memorySize, titleOf } from "../../state/format";
+import { useTaskOwnerIds } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { BgTaskInfo, Session, SessionProcessEntry } from "../../state/types";
 import {
@@ -18,84 +18,28 @@ import {
   stopBgTask,
 } from "../../state/workspace";
 import { useConfirmAction, useNow } from "../hooks";
+import {
+  bgTimingText,
+  cpuText,
+  isInternalInfraProcess,
+  processDepths,
+  shortProcessName,
+} from "./taskHelpers";
 import styles from "./TasksTab.module.css";
 
-function cpuText(tenths: number): string {
-  return `${(tenths / 10).toFixed(1)}%`;
-}
-
-function formatDurationMs(ms: number): string {
-  const secs = Math.max(0, Math.floor(ms / 1000));
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  if (mins < 60) return `${mins}m ${String(rem).padStart(2, "0")}s`;
-  const hrs = Math.floor(mins / 60);
-  return `${hrs}h ${String(mins % 60).padStart(2, "0")}m`;
-}
-
-function bgStatusMeta(task: BgTaskInfo): { label: string; cls: string | undefined } {
+function bgStatusMeta(task: BgTaskInfo): {
+  label: string;
+  dotCls: string | undefined;
+  err?: boolean;
+} {
   if (task.status === "running") {
     return task.kind === "timer"
-      ? { label: "定时中", cls: styles.badgeTimer }
-      : { label: "运行中", cls: styles.badgeRunning };
+      ? { label: "定时中", dotCls: styles.dotTimer }
+      : { label: "运行中", dotCls: styles.dotRunning };
   }
-  if (task.status === "completed") return { label: "已完成", cls: styles.badgeDone };
-  if (task.status === "failed") return { label: "失败", cls: styles.badgeFailed };
-  return { label: "已停止", cls: styles.badgeStopped };
-}
-
-function bgTimingText(task: BgTaskInfo, now: number): string {
-  if (task.status === "running" && task.kind === "timer" && task.fire_at !== null) {
-    const left = task.fire_at - now;
-    return left > 0 ? `剩余 ${formatDurationMs(left)}` : "即将唤醒";
-  }
-  const end = task.finished_at ?? now;
-  const elapsed = formatDurationMs(end - task.started_at);
-  return task.status === "running" ? `已运行 ${elapsed}` : `耗时 ${elapsed}`;
-}
-
-/** 从完整命令行提取易读短进程名（兼容 macOS 含空格 `.app` 路径）。 */
-function shortProcessName(command: string): string {
-  const trimmed = command.trim();
-  if (!trimmed) return "进程";
-  const appMatch = trimmed.match(/^(\/[^\n]*?\.app\/[^\s]+)/);
-  const appPath = appMatch?.[1];
-  let bin: string;
-  let rest: string;
-  if (appMatch && appPath) {
-    bin = appPath.split("/").pop() || appPath;
-    rest = trimmed.slice(appMatch[0].length).trim();
-  } else {
-    const idx = trimmed.search(/\s/);
-    const first = idx === -1 ? trimmed : trimmed.slice(0, idx);
-    bin = first.split("/").pop() || first;
-    rest = idx === -1 ? "" : trimmed.slice(idx).trim();
-  }
-  const next = rest.split(/\s+/)[0] ?? "";
-  const sub = next && !next.startsWith("-") ? next.split("/").pop() || "" : "";
-  return sub ? `${bin} ${sub}` : bin;
-}
-
-/** 按 ppid 计算每个进程在当前列表中的嵌套层级（最多缩进 3 级）。 */
-function processDepths(list: SessionProcessEntry[]): Map<number, number> {
-  const byPid = new Map(list.map((p) => [p.pid, p]));
-  const memo = new Map<number, number>();
-  const depthOf = (pid: number, seen = new Set<number>()): number => {
-    const hit = memo.get(pid);
-    if (hit !== undefined) return hit;
-    const item = byPid.get(pid);
-    if (!item || item.is_root || seen.has(pid) || !byPid.has(item.ppid)) {
-      memo.set(pid, 0);
-      return 0;
-    }
-    seen.add(pid);
-    const d = Math.min(3, depthOf(item.ppid, seen) + 1);
-    memo.set(pid, d);
-    return d;
-  };
-  for (const p of list) depthOf(p.pid);
-  return memo;
+  if (task.status === "completed") return { label: "已完成", dotCls: styles.dotDone };
+  if (task.status === "failed") return { label: "失败", dotCls: styles.dotFailed, err: true };
+  return { label: "已停止", dotCls: styles.dotStopped };
 }
 
 type Task = BgTaskInfo & { owner: string; key: string };
@@ -128,6 +72,8 @@ function TasksPane(props: { session: Session; connected: boolean }) {
   const [bgTasks, setBgTasks] = useState<Task[]>([]);
   const [list, setList] = useState<SessionProcessEntry[]>([]);
   const [treeOpen, setTreeOpen] = useState(false);
+  const [showInternal, setShowInternal] = useState(false);
+  const [expandedPids, setExpandedPids] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
   const [treeLoading, setTreeLoading] = useState(false);
   const [busyKeys, setBusyKeys] = useState<string[]>([]);
@@ -318,11 +264,17 @@ function TasksPane(props: { session: Session; connected: boolean }) {
       seqRef.current.tree += 1;
       setTreeLoading(false);
       setList([]);
+      setExpandedPids([]);
+      setShowInternal(false);
       setTreeOpen(false);
       disarmMissing("proc:", false);
       return;
     }
     setTreeOpen(true);
+  };
+
+  const togglePid = (pid: number) => {
+    setExpandedPids((cur) => (cur.includes(pid) ? cur.filter((id) => id !== pid) : [...cur, pid]));
   };
 
   const stopTask = (task: Task) =>
@@ -354,11 +306,20 @@ function TasksPane(props: { session: Session; connected: boolean }) {
     return { active: true, text: kept.join("\n"), matched: kept.length, total: lines.length };
   }, [logText, logFilter]);
 
-  const depths = useMemo(() => processDepths(list), [list]);
+  const hiddenInternalCount = useMemo(
+    () => list.filter((p) => isInternalInfraProcess(p.command)).length,
+    [list],
+  );
+  const visibleProcs = useMemo(
+    () => (showInternal ? list : list.filter((p) => !isInternalInfraProcess(p.command))),
+    [list, showInternal],
+  );
+  const depths = useMemo(() => processDepths(visibleProcs), [visibleProcs]);
+
   const summaryParts: string[] = [];
-  if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个后台任务`);
-  if (treeOpen && list.length > 0) summaryParts.push(`${list.length} 个进程`);
-  const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "任务与定时器";
+  if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个运行中`);
+  if (treeOpen && visibleProcs.length > 0) summaryParts.push(`${visibleProcs.length} 个进程`);
+  const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务";
 
   return (
     <div className={styles.root}>
@@ -379,176 +340,241 @@ function TasksPane(props: { session: Session; connected: boolean }) {
       <div className={styles.list}>
         {bgTasks.length > 0 ? (
           <div className={styles.section}>
-            <div className={styles.sectionTitle}>托管后台任务（{bgTasks.length}）</div>
-            {bgTasks.map((task) => {
-              const badge = bgStatusMeta(task);
-              const stopKey = `bg:${task.key}`;
-              const armed = confirmArmed === stopKey;
-              const isOpen = logState?.task.key === task.key;
-              const isRunning = task.status === "running";
-              const stopLabel = task.kind === "timer" ? "取消" : "停止";
-              return (
-                <div key={task.key} className={styles.row}>
-                  <div className={styles.rowTop}>
-                    <span className={[styles.badge, badge.cls].filter(Boolean).join(" ")}>
-                      {badge.label}
-                    </span>
-                    <span className={styles.procName} title={task.name}>
-                      {task.name}
-                    </span>
-                    <div className={styles.actions}>
-                      {task.kind === "command" ? (
-                        <Button size="xs" disabled={!connected} onClick={() => toggleLog(task)}>
-                          {isOpen ? "收起日志" : "日志"}
-                        </Button>
-                      ) : null}
-                      {isRunning && hasLink ? (
-                        <Button
-                          size="xs"
-                          variant={armed ? "danger" : undefined}
-                          disabled={!connected || busyKeys.includes(stopKey)}
-                          onClick={() => triggerConfirm(stopKey, () => stopTask(task))}
-                        >
-                          {busyKeys.includes(stopKey)
-                            ? "处理中…"
-                            : armed
-                              ? `确认${stopLabel}`
-                              : stopLabel}
-                        </Button>
-                      ) : null}
-                    </div>
-                  </div>
-                  <div className={styles.statsRow}>
-                    {owners.length > 1 ? (
-                      <span className={styles.stat}>
-                        {task.owner === session.id
-                          ? "本会话"
-                          : titleOf(sessions.find((s) => s.id === task.owner))}
+            <div className={styles.sectionHead}>
+              <span>后台任务</span>
+              <span className={styles.sectionCount}>{bgTasks.length}</span>
+            </div>
+            <div className={styles.rows}>
+              {bgTasks.map((task) => {
+                const status = bgStatusMeta(task);
+                const stopKey = `bg:${task.key}`;
+                const armed = confirmArmed === stopKey;
+                const isOpen = logState?.task.key === task.key;
+                const isRunning = task.status === "running";
+                const stopLabel = task.kind === "timer" ? "取消" : "停止";
+                return (
+                  <div key={task.key} className={styles.taskItem}>
+                    <div className={styles.taskRow}>
+                      <span
+                        className={[styles.dot, status.dotCls].filter(Boolean).join(" ")}
+                        aria-hidden="true"
+                      />
+                      <span className={styles.taskName} title={task.command}>
+                        {task.name}
                       </span>
-                    ) : null}
-                    <span className={styles.pid}>{task.id}</span>
-                    {task.pid !== null ? <span className={styles.stat}>PID {task.pid}</span> : null}
-                    <span className={styles.stat}>{bgTimingText(task, now)}</span>
-                    {task.exit_code !== null ? (
-                      <span className={styles.stat}>退出码 {task.exit_code}</span>
-                    ) : null}
-                  </div>
-                  <div className={styles.cmd}>{task.command}</div>
-                  {!isOpen && task.log_preview ? (
-                    <div className={styles.logPreview}>{task.log_preview}</div>
-                  ) : null}
-                  {isOpen && logState ? (
-                    <div className={styles.logBox}>
-                      <div className={styles.logBar}>
-                        <span className={styles.logMeta}>
-                          {logState.loading
-                            ? "读取日志中…"
-                            : logState.truncated
-                              ? "尾部日志（已截断）"
-                              : "输出日志"}
-                          {filteredLog.active
-                            ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行`
-                            : ""}
-                        </span>
-                        <Button
-                          size="xs"
-                          disabled={logState.loading || !connected}
-                          onClick={() => void loadLog(task)}
-                        >
-                          刷新
-                        </Button>
-                      </div>
-                      <div className={styles.logFilter}>
-                        <Icon name="search" size={12} />
-                        <input
-                          type="text"
-                          value={logFilter}
-                          placeholder="筛选日志…"
-                          aria-label="筛选后台任务日志"
-                          onChange={(e) => setLogFilter(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape" && !isComposing(e) && logFilter) {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setLogFilter("");
-                            }
-                          }}
-                        />
-                        {logFilter ? (
+                      <span className={styles.taskTime}>{bgTimingText(task, now)}</span>
+                      <div className={styles.actions}>
+                        {task.kind === "command" ? (
                           <button
                             type="button"
-                            className={styles.logFilterClear}
-                            aria-label="清空筛选"
-                            onClick={() => setLogFilter("")}
+                            className={
+                              isOpen
+                                ? `${styles.actionBtn} ${styles.actionBtnOn}`
+                                : styles.actionBtn
+                            }
+                            disabled={!connected}
+                            onClick={() => toggleLog(task)}
                           >
-                            <Icon name="x" size={11} />
+                            {isOpen ? "收起" : "日志"}
+                          </button>
+                        ) : null}
+                        {isRunning && hasLink ? (
+                          <button
+                            type="button"
+                            className={
+                              armed
+                                ? `${styles.actionBtn} ${styles.actionDanger}`
+                                : styles.actionBtn
+                            }
+                            disabled={!connected || busyKeys.includes(stopKey)}
+                            onClick={() => triggerConfirm(stopKey, () => stopTask(task))}
+                          >
+                            {busyKeys.includes(stopKey)
+                              ? "处理中…"
+                              : armed
+                                ? `确认${stopLabel}`
+                                : stopLabel}
                           </button>
                         ) : null}
                       </div>
-                      <pre className={styles.logPre}>
-                        {!logText
-                          ? "（暂无输出）"
-                          : filteredLog.active && filteredLog.matched === 0
-                            ? "（无匹配日志行）"
-                            : filteredLog.text}
-                      </pre>
                     </div>
-                  ) : null}
-                </div>
-              );
-            })}
+                    <div className={styles.taskSub}>
+                      {owners.length > 1 ? (
+                        <span className={styles.owner}>
+                          {task.owner === session.id
+                            ? "本会话"
+                            : titleOf(sessions.find((s) => s.id === task.owner))}
+                        </span>
+                      ) : null}
+                      <span className={status.err ? styles.statusErr : styles.statusText}>
+                        {status.label}
+                      </span>
+                      {task.exit_code !== null && task.exit_code !== 0 ? (
+                        <span className={styles.statusErr}>退出 {task.exit_code}</span>
+                      ) : null}
+                      <span className={styles.cmdSnippet} title={task.command}>
+                        {task.command}
+                      </span>
+                    </div>
+                    {isOpen && logState ? (
+                      <div className={styles.logBox}>
+                        <div className={styles.logBar}>
+                          <span className={styles.logMeta}>
+                            {logState.loading
+                              ? "读取日志中…"
+                              : logState.truncated
+                                ? "尾部日志"
+                                : "日志"}
+                            {filteredLog.active
+                              ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行`
+                              : ""}
+                          </span>
+                          <Button
+                            size="xs"
+                            disabled={logState.loading || !connected}
+                            onClick={() => void loadLog(task)}
+                          >
+                            刷新
+                          </Button>
+                        </div>
+                        <div className={styles.logFilter}>
+                          <Icon name="search" size={12} />
+                          <input
+                            type="text"
+                            value={logFilter}
+                            placeholder="筛选日志…"
+                            aria-label="筛选后台任务日志"
+                            onChange={(e) => setLogFilter(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape" && !isComposing(e) && logFilter) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setLogFilter("");
+                              }
+                            }}
+                          />
+                          {logFilter ? (
+                            <button
+                              type="button"
+                              className={styles.logFilterClear}
+                              aria-label="清空筛选"
+                              onClick={() => setLogFilter("")}
+                            >
+                              <Icon name="x" size={11} />
+                            </button>
+                          ) : null}
+                        </div>
+                        <pre className={styles.logPre}>
+                          {!logText
+                            ? "（暂无输出）"
+                            : filteredLog.active && filteredLog.matched === 0
+                              ? "（无匹配日志行）"
+                              : filteredLog.text}
+                        </pre>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
           </div>
+        ) : !loading ? (
+          <div className={styles.empty}>暂无后台任务</div>
         ) : null}
 
-        {!loading && !bgTasks.length ? (
-          <div className={styles.empty}>暂无后台任务或定时器</div>
-        ) : null}
-        <div className={styles.section}>
+        <div className={styles.treeSection}>
           <button
             type="button"
             aria-expanded={treeOpen}
             onClick={toggleTree}
             className={styles.treeToggle}
           >
-            <Icon name={treeOpen ? "chevD" : "chevR"} size={14} />
-            会话进程树
+            <Icon name={treeOpen ? "chevD" : "chevR"} size={13} />
+            <span>会话进程树</span>
+            {treeOpen && !treeLoading && visibleProcs.length > 0 ? (
+              <span className={styles.sectionCount}>{visibleProcs.length}</span>
+            ) : null}
           </button>
+
           {!treeOpen ? null : treeLoading && list.length === 0 ? (
-            <div className={styles.empty}>正在扫描…</div>
+            <div className={styles.treeEmpty}>正在扫描…</div>
           ) : list.length === 0 ? (
-            <div className={styles.empty}>暂无活跃进程</div>
+            <div className={styles.treeEmpty}>暂无活跃进程</div>
           ) : (
-            list.map((p) => {
-              const procKey = procKeyOf(p.pid);
-              const armed = confirmArmed === procKey;
-              const depth = depths.get(p.pid) ?? 0;
-              const depthCls =
-                depth >= 2 ? styles.grandChildRow : depth === 1 ? styles.childRow : "";
-              return (
-                <div key={p.pid} className={depthCls ? `${styles.row} ${depthCls}` : styles.row}>
-                  <div className={styles.rowTop}>
-                    <span className={styles.procName}>{shortProcessName(p.command)}</span>
-                    {!p.is_root && hasLink ? (
-                      <Button
-                        size="xs"
-                        variant={armed ? "danger" : undefined}
-                        disabled={!connected || busyKeys.includes(procKey)}
-                        onClick={() => triggerConfirm(procKey, () => killProc(p.pid))}
-                      >
-                        {busyKeys.includes(procKey) ? "终止中…" : armed ? "确认终止" : "终止"}
-                      </Button>
-                    ) : null}
-                  </div>
-                  <div className={styles.statsRow}>
-                    <span className={styles.pid}>PID {p.pid}</span>
-                    <span className={styles.stat}>CPU {cpuText(p.cpu_percent_tenths)}</span>
-                    <span className={styles.stat}>{memorySize(p.memory_bytes)}</span>
-                    <span className={styles.stat}>{p.elapsed}</span>
-                  </div>
-                  <div className={styles.cmd}>{p.command}</div>
-                </div>
-              );
-            })
+            <div className={styles.procList}>
+              {visibleProcs.length === 0 ? (
+                <div className={styles.treeEmpty}>暂无用户进程</div>
+              ) : (
+                visibleProcs.map((p) => {
+                  const procKey = procKeyOf(p.pid);
+                  const armed = confirmArmed === procKey;
+                  const expanded = expandedPids.includes(p.pid);
+                  const depth = depths.get(p.pid) ?? 0;
+                  const depthCls = depth >= 2 ? styles.depth2 : depth === 1 ? styles.depth1 : "";
+                  return (
+                    <div
+                      key={p.pid}
+                      className={depthCls ? `${styles.procItem} ${depthCls}` : styles.procItem}
+                    >
+                      <div className={styles.procRow}>
+                        <button
+                          type="button"
+                          className={styles.procSummary}
+                          aria-expanded={expanded}
+                          onClick={() => togglePid(p.pid)}
+                        >
+                          <Icon
+                            name={expanded ? "chevD" : "chevR"}
+                            size={11}
+                            className={styles.procChev}
+                          />
+                          <span className={styles.procName} title={p.command}>
+                            {shortProcessName(p.command)}
+                          </span>
+                          <span className={styles.procMetric}>
+                            {cpuText(p.cpu_percent_tenths)} · {memorySize(p.memory_bytes)}
+                          </span>
+                        </button>
+                        {!p.is_root && hasLink ? (
+                          <button
+                            type="button"
+                            className={
+                              armed
+                                ? `${styles.actionBtn} ${styles.actionDanger}`
+                                : styles.actionBtn
+                            }
+                            disabled={!connected || busyKeys.includes(procKey)}
+                            onClick={() => triggerConfirm(procKey, () => killProc(p.pid))}
+                          >
+                            {busyKeys.includes(procKey) ? "终止中…" : armed ? "确认终止" : "终止"}
+                          </button>
+                        ) : null}
+                      </div>
+                      {expanded ? (
+                        <div className={styles.procDetail}>
+                          <div className={styles.procMeta}>
+                            <span>PID {p.pid}</span>
+                            <span>{p.elapsed}</span>
+                          </div>
+                          <div className={styles.procCmd}>{p.command}</div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              )}
+              {hiddenInternalCount > 0 ? (
+                <button
+                  type="button"
+                  className={styles.infraToggle}
+                  onClick={() => setShowInternal((v) => !v)}
+                >
+                  {showInternal
+                    ? `隐藏内置进程（${hiddenInternalCount}）`
+                    : `显示内置进程（${hiddenInternalCount}）`}
+                </button>
+              ) : null}
+            </div>
           )}
         </div>
       </div>

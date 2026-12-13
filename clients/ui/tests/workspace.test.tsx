@@ -14,7 +14,8 @@ import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 import { Workspace } from "../src/views/workspace/Workspace";
-import { selectTab, togglePanel } from "../src/state/ui";
+import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
+import { togglePanel } from "../src/state/ui";
 
 describe("工作区套件、提问卡片与服务日志", () => {
   let stopBoot: (() => void) | null = null;
@@ -75,16 +76,19 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(useMesh.getState().composerInsert?.text).toBe("crates/server/src/lib.rs");
   });
 
-  it("TasksTab 展示会话进程树并可两步确认终止派生子进程", async () => {
+  it("TasksTab 展示会话进程树单行摘要，点击展开完整命令并可两步确认终止派生子进程", async () => {
     const session = useMesh.getState().sessions[0]!;
     const { findByText, queryByText } = render(<TasksTab session={session} />);
-    expect(queryByText("cargo test -p mesh-server --lib")).toBeNull();
+    expect(queryByText("cargo test")).toBeNull();
     fireEvent.click(await findByText("会话进程树"));
+    await findByText("cargo test");
+    expect(queryByText("cargo test -p mesh-server --lib")).toBeNull();
+    fireEvent.click(await findByText("cargo test"));
     await findByText("cargo test -p mesh-server --lib");
     fireEvent.click(await findByText("终止"));
     fireEvent.click(await findByText("确认终止"));
     await waitFor(() => {
-      expect(queryByText("cargo test -p mesh-server --lib")).toBeNull();
+      expect(queryByText("cargo test")).toBeNull();
     });
   });
 
@@ -122,32 +126,77 @@ describe("工作区套件、提问卡片与服务日志", () => {
     } finally {tree.mockRestore();logs.mockRestore();stop.mockRestore();}
   });
 
-  it("Workspace 单层顶栏直连宿主机浏览器：无新建网页入口、关闭后保留网页观察入口", async () => {
+  it("Workspace 单层顶栏：仅点击 + 新建网页标签、支持地址栏导航，关闭最后网页标签彻底消失并切回文件页不重生", async () => {
     const session = useMesh.getState().sessions[0]!;
     const rawInvoke = bridge!.invoke.bind(bridge);
     const invokeSpy = vi.spyOn(bridge!, "invoke").mockImplementation(rawInvoke);
     useMesh.setState({ activeId: session.id, mode: "chat" });
     togglePanel(session.id, false);
-    selectTab(session.id, "web");
-    const { findByText, queryByText, queryByTitle, getByLabelText } = render(
-      <Workspace narrow={false} />,
-    );
-    await findByText("MeshAgent Preview");
-    expect(queryByText("供 Agent 共控")).toBeNull();
-    expect(queryByText("前往")).toBeNull();
-    expect(queryByTitle("输入键盘")).toBeNull();
-    expect(queryByTitle("新建网页标签")).toBeNull();
-    expect("createCdpTab" in workspace).toBe(false);
+    const view = render(<Workspace narrow={false} />);
 
-    expect(queryByText("终端")).toBeNull();
-    expect(queryByText("任务")).toBeTruthy();
-    // 关闭最后一个真实网页标签后，不发建标签指令并保留「网页」观察入口
-    fireEvent.click(getByLabelText("关闭 MeshAgent Preview"));
+    // 初始无空白占位“网页”标签，也不自动启动浏览器。
+    expect(view.queryByText("网页")).toBeNull();
+    expect(view.queryByText("终端")).toBeNull();
+    expect(view.queryByText("任务")).toBeTruthy();
+    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_browser_ensure")).toBe(false);
+
+    // 主动点击顶栏 + 创建/打开网页标签。
+    fireEvent.click(view.getByTitle("新建网页标签"));
+    await view.findByText("MeshAgent Preview");
+    const addr = view.getByPlaceholderText("输入网址后按回车…") as HTMLInputElement;
+    expect(view.queryByTitle(/提取页面正文/)).toBeNull();
+    expect(view.queryByTitle(/桌面宽屏/)).toBeNull();
+    expect(view.queryByTitle(/下载/)).toBeNull();
+    expect(view.queryByTitle("输入键盘")).toBeNull();
+    expect(view.queryByRole("button", { name: /已打开页面/ })).toBeNull();
+
+    // 地址栏回车补全 https:// 并导航。
+    fireEvent.focus(addr);
+    fireEvent.change(addr, { target: { value: "example.com/start" } });
+    fireEvent.keyDown(addr, { key: "Enter" });
     await waitFor(() => {
-      expect(queryByText("MeshAgent Preview")).toBeNull();
+      expect(
+        invokeSpy.mock.calls.some(
+          ([, cmd]) =>
+            cmd.type === "web_cdp_navigate" &&
+            cmd.action.kind === "goto" &&
+            cmd.action.url === "https://example.com/start",
+        ),
+      ).toBe(true);
     });
-    expect(queryByText("网页")).not.toBeNull();
-    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "web_cdp_new_tab")).toBe(false);
+
+    // 关闭最后一个网页标签：彻底移除并切回文件页；后续收到 web_targets_changed(null) 也不重生。
+    const ensureBeforeClose = invokeSpy.mock.calls.filter(
+      ([, cmd]) => cmd.type === "web_browser_ensure",
+    ).length;
+    fireEvent.click(view.getByLabelText("关闭 MeshAgent Preview"));
+    await waitFor(() => {
+      expect(view.queryByText("MeshAgent Preview")).toBeNull();
+    });
+    expect(view.queryByText("网页")).toBeNull();
+    expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
+    expect(useMesh.getState().panels[session.id]?.tab).toBe("files");
+    await view.findByText("README.md");
+
+    // 模拟 Hub 广播关页后的 web_targets_changed(active_target_id: null)，不得触发 ensureWebBrowser 重生空白页。
+    act(() => {
+      emitWorkspaceEvent({
+        seq: 0,
+        ts: Date.now(),
+        session_id: session.id,
+        event: {
+          type: "web_targets_changed",
+          owner_id: session.id,
+          active_target_id: null,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(useMesh.getState().panels[session.id]?.tabs).toEqual([]);
+    });
+    expect(
+      invokeSpy.mock.calls.filter(([, cmd]) => cmd.type === "web_browser_ensure").length,
+    ).toBe(ensureBeforeClose);
   });
 
   it("Workspace 顶栏按根会话隔离网页标签：切换顶层会话互不串台且同步 Agent 新开页面", async () => {
@@ -157,19 +206,25 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
     useMesh.setState({ activeId: rootA.id, mode: "chat" });
     togglePanel(rootA.id, false);
-    selectTab(rootA.id, "web");
     const view = render(<Workspace narrow={false} />);
+    fireEvent.click(view.getByTitle("新建网页标签"));
     await view.findByText("MeshAgent Preview");
 
-    // 切到另一顶层会话 rootB：看不到 rootA 的 MeshAgent Preview，自动分配专属空白页
-    useMesh.setState({ activeId: rootB.id, mode: "chat" });
-    togglePanel(rootB.id, false);
-    selectTab(rootB.id, "web");
+    // 切到另一顶层会话 rootB：看不到 rootA 的 MeshAgent Preview，不自动创建空白页，点 + 才开专属页。
+    act(() => {
+      useMesh.setState({ activeId: rootB.id, mode: "chat" });
+      togglePanel(rootB.id, false);
+    });
+    expect(view.queryByText("MeshAgent Preview")).toBeNull();
+    expect(view.queryByText("新标签页")).toBeNull();
+    fireEvent.click(view.getByTitle("新建网页标签"));
     await view.findByText("新标签页");
     expect(view.queryByText("MeshAgent Preview")).toBeNull();
 
     // 切回 rootA：依然只看到 rootA 自己的标签页
-    useMesh.setState({ activeId: rootA.id, mode: "chat" });
+    act(() => {
+      useMesh.setState({ activeId: rootA.id, mode: "chat" });
+    });
     await view.findByText("MeshAgent Preview");
     expect(view.queryByText("新标签页")).toBeNull();
 

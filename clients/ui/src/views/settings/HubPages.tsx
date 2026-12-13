@@ -17,14 +17,13 @@ import { isComposing } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
 import * as conn from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { homePath, relAgo, VENDOR_NAME } from "../../state/format";
+import { homePath, relAgo } from "../../state/format";
 import { readServerLog } from "../../state/workspace";
 import * as hubActions from "../../state/hubActions";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useModalBack, useNow } from "../hooks";
-import { Delegation } from "./Delegation";
 import { Card, EmptyRow, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import styles from "./Settings.module.css";
@@ -52,8 +51,6 @@ export function HubServicePage() {
   const busy = useMesh((s) => s.localHubBusy);
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
-  const providers = useMesh((s) => s.providers);
-  const delegatedModels = useMesh((s) => s.delegatedModels);
   const hasLink = useMesh((s) => s.currentLink !== null);
   const { current, online, localStopped, localOutdated, meta } = useHubStatus();
   const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
@@ -67,23 +64,10 @@ export function HubServicePage() {
   const dotTone =
     connection.state !== "connected" ? "offline" : connection.via === "relay" ? "relay" : "online";
   const [logOpen, setLogOpen] = useState(false);
-  const [busyKey, setBusyKey] = useState<"delegation" | null>(null);
 
   useEffect(() => {
-    setBusyKey(null);
     disarmStop();
   }, [hubId, canEdit, disarmStop]);
-
-  const runGuard = async (key: "delegation", task: () => Promise<boolean>) => {
-    if (busyKey !== null) return;
-    const epoch = conn.currentHubEpoch();
-    setBusyKey(key);
-    try {
-      await task();
-    } finally {
-      if (conn.isHubEpoch(epoch)) setBusyKey(null);
-    }
-  };
   const copyPath = (p: string | undefined, notice: string) => (
     <Button size="xs" disabled={!p} onClick={() => p && copyText(p, notice)}>
       复制
@@ -192,18 +176,6 @@ export function HubServicePage() {
           )}
         </Row>
       </Card>
-      <Delegation
-        providers={providers}
-        vendorNames={VENDOR_NAME}
-        delegatedModels={delegatedModels}
-        ready={idleMinutes !== null}
-        canEdit={canEdit}
-        busy={busyKey === "delegation"}
-        onToggle={(provider, modelId) =>
-          void runGuard("delegation", () => hubActions.toggleDelegatedModel(provider, modelId))
-        }
-        onClear={() => void runGuard("delegation", hubActions.clearDelegatedModels)}
-      />
       <ProcessCard online={canEdit} />
       {logOpen ? (
         <ServerLogModal
@@ -374,7 +346,6 @@ export function LinksPage() {
 
   const busy = busyKey !== null;
   const act = (key: string, task: () => Promise<unknown>) => trigger(key, () => run(key, task));
-  const pairSub = "已配对的手机、平板和电脑完全平等，均可管理 Hub、其他设备与外部 MCP。";
 
   return (
     <>
@@ -386,7 +357,7 @@ export function LinksPage() {
             <div className={styles.pairBody}>
               <div className={styles.pairHead}>
                 <span className={styles.pairMeta}>
-                  剩余 {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} · 一次性配对码
+                  剩余 {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
                 </span>
                 <span className={styles.spacer} />
                 <Button size="xs" onClick={() => copyText(pair.code)}>
@@ -400,13 +371,10 @@ export function LinksPage() {
               <div className={styles.pairCode} title={pair.code}>
                 {pair.code}
               </div>
-              <div className={styles.pairHint}>
-                新配对的手机、平板和电脑权限完全平等；用新客户端扫码或粘贴配对码连接
-              </div>
             </div>
           </div>
         ) : (
-          <Row label="添加新 Link" sub={pairSub}>
+          <Row label="添加新 Link">
             <div className={styles.linkActs}>
               <Button
                 variant="primary"
@@ -429,7 +397,7 @@ export function LinksPage() {
           const isSelf = currentLink !== null && d.id === currentLink.id;
           const rk = `r:${d.id}`;
           const revoking = armed === rk;
-          const sub = `平等 Link · 最近在线 ${relAgo(d.last_seen_at, now)}`;
+          const sub = `最近在线 ${relAgo(d.last_seen_at, now)}`;
           const iconName = /mac|pc|windows/i.test(d.name) ? "monitor" : "phone";
           return (
             <Row

@@ -28,13 +28,11 @@ export function prependDraftForHub(
   useMesh.setState((s) => prependHubDraft(s, hubId, sessionId, draft, maxImages));
 }
 
-const DEFAULT_WEB_TAB: PanelTabItem = { id: "web", title: "网页" };
-
-/** 每个会话的工作区初始状态（默认一个网页入口）。 */
+/** 每个会话的工作区初始状态（默认无空白占位网页标签）。 */
 export const DEFAULT_PANEL: PanelState = {
   open: false,
   tab: "files",
-  tabs: [DEFAULT_WEB_TAB],
+  tabs: [],
 };
 
 /** 顶栏网页标签稳定 ID（直接 1 对 1 绑定 Chrome CDP target）。 */
@@ -80,13 +78,12 @@ export function closeTab(sessionId: string, tabId: string) {
   updatePanel(sessionId, (p) => {
     const index = p.tabs.findIndex((t) => t.id === tabId);
     const remaining = p.tabs.filter((t) => t.id !== tabId);
-    const fallback = remaining[Math.max(0, index - 1)]?.id ?? "tasks";
-    const tabs = remaining.length > 0 ? remaining : [DEFAULT_WEB_TAB];
-    return { ...p, tabs, tab: p.tab === tabId ? fallback : p.tab };
+    const fallback = remaining[Math.max(0, index - 1)]?.id ?? "files";
+    return { ...p, tabs: remaining, tab: p.tab === tabId ? fallback : p.tab };
   });
 }
 
-/** 将 Hub 上当前根会话的真实 Chrome 页面列表直接同步到工作区顶栏（1 对 1 映射，不套双层标签栏）。 */
+/** 将 Hub 上当前根会话的真实 Chrome 页面列表直接同步到工作区顶栏（1 对 1 映射，不补占位空白标签）。 */
 export function syncWebTabs(
   sessionId: string,
   port: number,
@@ -97,17 +94,11 @@ export function syncWebTabs(
     const targetById = new Map(targets.map((t) => [t.id, t]));
     const seenTargetIds = new Set<string>();
     const nextTabs: PanelTabItem[] = [];
-    let placeholderAt = -1;
-    let activeWasPlaceholder = false;
     let activeWasRemovedWeb = false;
 
     for (const item of p.tabs) {
       const tid = item.cdpTarget?.id;
-      if (!tid) {
-        if (placeholderAt < 0) placeholderAt = nextTabs.length;
-        if (p.tab === item.id) activeWasPlaceholder = true;
-        continue;
-      }
+      if (!tid) continue;
       const live = targetById.get(tid);
       if (live) {
         seenTargetIds.add(tid);
@@ -132,25 +123,18 @@ export function syncWebTabs(
       }));
 
     if (addedWebTabs.length > 0) {
-      if (placeholderAt >= 0) {
-        nextTabs.splice(placeholderAt, 0, ...addedWebTabs);
-      } else {
-        nextTabs.push(...addedWebTabs);
-      }
+      nextTabs.push(...addedWebTabs);
     }
 
-    const tabs = nextTabs.length > 0 ? nextTabs : [DEFAULT_WEB_TAB];
     let nextTab = p.tab;
     const activateId = activateTargetId ? webTabIdForTarget(activateTargetId) : null;
     if (activateId && nextTabs.some((t) => t.id === activateId)) {
       nextTab = activateId;
     } else if (activeWasRemovedWeb) {
-      nextTab = nextTabs[0]?.id ?? "tasks";
-    } else if (activeWasPlaceholder) {
-      nextTab = nextTabs[0]?.id ?? DEFAULT_WEB_TAB.id;
+      nextTab = nextTabs[0]?.id ?? "files";
     }
 
-    return { ...p, tabs, tab: nextTab };
+    return { ...p, tabs: nextTabs, tab: nextTab };
   });
 }
 
