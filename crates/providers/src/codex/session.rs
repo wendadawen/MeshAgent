@@ -52,12 +52,19 @@ impl CodexSession {
         {
             debug!("Codex 上下文窗口未知，自动压缩百分比暂回退原生默认");
         }
+        let system_prompt = spec
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let state = Arc::new(CodexState {
             bin,
             scope: spec.scope,
             cwd: spec.cwd,
             mcp_servers: spec.mcp_servers,
             auto_compact_tokens,
+            system_prompt,
             events,
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),

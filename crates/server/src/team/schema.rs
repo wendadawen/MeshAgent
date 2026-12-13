@@ -54,39 +54,39 @@ pub(super) fn tool_definitions() -> Value {
     json!([
         {
             "name": "mesh_team_list_models",
-            "description": "查看当前 Hub 已全局授权且可用的协作厂商与模型清单（含支持的 effort、fast、thinking 与上下文档位）",
+            "description": "List Hub-authorized delegation providers and models (with supported effort, fast, thinking, and context tiers).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": safe_annotations()
         },
         {
             "name": "mesh_team_list_children",
-            "description": "列出当前主会话的全部协作子会话记录（含每轮状态、未处理数与待回答提问）",
+            "description": "List child sessions delegated by this parent session (with turn status, unread count, and pending questions).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": safe_annotations()
         },
         {
             "name": "mesh_team_spawn_child",
-            "description": "从 Hub 全局授权模型中任选其一，派发单层子会话并启动第 1 轮任务；子会话继承主会话执行权限，可指定工作目录",
+            "description": "Spawn a visible, user-manageable MeshAgent child session using a model from mesh_team_list_models. Prefer this over hidden built-in subagents for parallel, independent, or multi-model subtasks.",
             "inputSchema": {
                 "type": "object",
                 "required": ["provider", "model", "task"],
                 "properties": {
-                    "provider": { "type": "string", "description": "已授权厂商标识（如 codex、claude、cursor、agy）" },
-                    "model": { "type": "string", "description": "已授权模型 ID（来自 mesh_team_list_models）" },
-                    "task": { "type": "string", "description": "下发给子会话的完整任务背景与目标要求" },
-                    "title": { "type": "string", "description": "简短协作标题（可选）" },
-                    "cwd": { "type": "string", "description": "子会话工作目录（可选，默认继承主会话目录）" },
-                    "effort": { "type": "string", "description": "推理强度（可选，按目标模型能力校验）" },
-                    "fast": { "type": "boolean", "description": "是否启用快速档（可选）" },
-                    "thinking": { "type": "boolean", "description": "是否开启思考模式（可选）" },
-                    "context_tier": { "type": "string", "description": "上下文窗口档位（可选）" }
+                    "provider": { "type": "string", "description": "Authorized provider id (e.g. codex, claude, cursor, agy)." },
+                    "model": { "type": "string", "description": "Authorized model id from mesh_team_list_models." },
+                    "task": { "type": "string", "description": "Complete task context and goal for the child session." },
+                    "title": { "type": "string", "description": "Short collaboration title (optional)." },
+                    "cwd": { "type": "string", "description": "Working directory override (optional, defaults to parent cwd)." },
+                    "effort": { "type": "string", "description": "Reasoning effort (optional, validated against model capabilities)." },
+                    "fast": { "type": "boolean", "description": "Enable fast mode (optional)." },
+                    "thinking": { "type": "boolean", "description": "Enable thinking mode (optional)." },
+                    "context_tier": { "type": "string", "description": "Context window tier (optional)." }
                 }
             },
             "annotations": safe_annotations()
         },
         {
             "name": "mesh_team_send_to_child",
-            "description": "向空闲中的直属子会话续派下一轮任务（每轮复核全局授权；子会话忙时明确拒绝不排队）",
+            "description": "Send a follow-up turn to an idle direct child session (rejected while busy; does not queue).",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id", "message"],
@@ -99,21 +99,21 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_read_child",
-            "description": "按轮次读取协作子会话的有界结果快照（默认最新一轮）；读取终态轮次后自动确认已处理",
+            "description": "Read a bounded result snapshot for a child turn (defaults to latest) and mark terminal turns as handled.",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id"],
                 "properties": {
                     "child_id": { "type": "string" },
-                    "turn_id": { "type": "string", "description": "指定要读取的协作轮次 ID（可选，省略读最新协作轮）" },
-                    "max_chars": { "type": "integer", "minimum": 1, "description": "最大返回字符数（可选）" }
+                    "turn_id": { "type": "string", "description": "Specific turn id (optional, defaults to latest)." },
+                    "max_chars": { "type": "integer", "minimum": 1, "description": "Maximum characters to return (optional)." }
                 }
             },
             "annotations": safe_annotations()
         },
         {
             "name": "mesh_team_stop_child",
-            "description": "打断正在运行的直属子会话当前轮次（不归档）",
+            "description": "Interrupt the running turn of a direct child session without archiving it.",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id"],
@@ -125,7 +125,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_decide_request",
-            "description": "回答直属子会话待处理的普通提问（answer），或将其上报给人处理（escalate）；工具权限审批仅由人决定",
+            "description": "Answer a child session's pending question (answer) or escalate it to the user (escalate); tool approvals go directly to the user.",
             "inputSchema": {
                 "type": "object",
                 "required": ["child_id", "request_id", "action"],
@@ -133,10 +133,27 @@ pub(super) fn tool_definitions() -> Value {
                     "child_id": { "type": "string" },
                     "request_id": { "type": "string" },
                     "action": { "type": "string", "enum": ["answer", "escalate"] },
-                    "answer": { "type": "string", "description": "当 action 为 answer 时填写的回答内容" }
+                    "answer": { "type": "string", "description": "Answer text when action is answer." }
                 }
             },
             "annotations": safe_annotations()
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_definitions;
+
+    #[test]
+    fn spawn_child_tool_description_guides_managed_subtasks() {
+        let defs = tool_definitions();
+        let spawn = defs
+            .as_array()
+            .and_then(|arr| arr.iter().find(|v| v["name"] == "mesh_team_spawn_child"))
+            .and_then(|v| v["description"].as_str())
+            .unwrap_or("");
+        assert!(spawn.contains("mesh_team_list_models"));
+        assert!(spawn.contains("built-in subagents"));
+    }
 }

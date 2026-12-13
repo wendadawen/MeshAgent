@@ -123,6 +123,7 @@ mod tests {
             external_id: external_id.map(str::to_string),
             mcp_servers: Vec::new(),
             auto_compact: None,
+            system_prompt: None,
         }
     }
 

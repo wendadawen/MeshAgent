@@ -12,7 +12,7 @@ use tracing::debug;
 
 use crate::acp::AcpAdapter;
 use crate::acp::conn::{AcpState, DesiredModel};
-use crate::acp::map::{build_prompt_blocks, parse_prompt_usage, permission_outcome};
+use crate::acp::map::{build_prompt_blocks_with_runtime, parse_prompt_usage, permission_outcome};
 use crate::acp::prompt::ActivePrompt;
 use crate::process::redact_mcp_secrets;
 use crate::traits::{
@@ -41,11 +41,18 @@ impl<A: AcpAdapter> AcpSession<A> {
                 external_id: id.clone(),
             });
         }
+        let system_prompt = spec
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let state = Arc::new(AcpState {
             adapter,
             scope: spec.scope,
             cwd: spec.cwd,
             mcp_servers: spec.mcp_servers,
+            system_prompt,
             events,
             external_id: Mutex::new(external_id),
             desired_model: Mutex::new(DesiredModel {
@@ -273,6 +280,9 @@ async fn run_turn<A: AcpAdapter>(state: Arc<AcpState<A>>, input: TurnInput) {
             (false, false, Some(error), None)
         }
     };
+    if ok && let Some(live) = state.conn.lock().await.as_ref().cloned() {
+        *live.pending_runtime_prompt.lock().await = None;
+    }
     state.turn_active.store(false, Ordering::SeqCst);
     let _ = state.events.send(DriverEvent::TurnFinished {
         ok,
@@ -309,13 +319,14 @@ async fn execute_turn<A: AcpAdapter>(
         state.events.clone(),
     ));
 
+    let runtime_prompt = live.pending_runtime_prompt.lock().await.clone();
     let res = live
         .rpc
         .call(
             "session/prompt",
             json!({
                 "sessionId": live.session_id,
-                "prompt": build_prompt_blocks(input),
+                "prompt": build_prompt_blocks_with_runtime(input, runtime_prompt.as_deref()),
             }),
             None,
         )

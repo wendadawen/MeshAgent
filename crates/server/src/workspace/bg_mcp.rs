@@ -482,7 +482,7 @@ async fn forward_call(addr: SocketAddr, token: &str, tool: &str, arguments: Valu
     }
 }
 
-const BG_MCP_INSTRUCTIONS: &str = "MeshAgent 后台任务与定时唤醒工具：执行耗时超过数秒的构建、测试、监听或长运行命令时优先使用 mesh_bg_run 交由 Hub 托管，避免阻塞前台对话；需要延迟检查时使用 mesh_bg_timer，禁止使用 shell sleep。托管任务与定时器会展示在工作区「任务」页，结束或到点后自动唤醒本会话。";
+const BG_MCP_INSTRUCTIONS: &str = "MeshAgent Hub-managed background tasks and timers. Prefer mesh_bg_run for long builds, tests, or dev servers, and mesh_bg_timer for delayed checks instead of shell sleep. Tasks appear in the Tasks panel and automatically wake this session on completion.";
 
 fn initialize_result() -> Value {
     json!({
@@ -500,54 +500,54 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "mesh_bg_run",
-            "description": "在 Hub 后台托管运行耗时命令（构建、测试、训练、监控脚本等）并立即返回 task_id，释放当前前台对话让用户继续互动；命令结束后 Hub 会自动把退出码与尾部输出发回本会话唤醒你。",
+            "description": "Run a long-lived shell command (build, test, dev server, monitor) managed by MeshAgent Hub and return task_id immediately. Visible in the Tasks panel; wakes this session with exit code and tail output on finish.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "要后台执行的 Shell 命令" },
-                    "name": { "type": "string", "description": "简短中文任务名（展示在「任务」标签页）" },
-                    "notify_on_finish": { "type": "boolean", "description": "结束时是否自动唤醒本会话（默认 true）" }
+                    "command": { "type": "string", "description": "Shell command to run in background." },
+                    "name": { "type": "string", "description": "Short task label shown in the Tasks panel." },
+                    "notify_on_finish": { "type": "boolean", "description": "Wake this session automatically when finished (default true)." }
                 },
                 "required": ["command"]
             }
         },
         {
             "name": "mesh_bg_timer",
-            "description": "创建一次性定时唤醒（1–86400 秒），用于延迟检查 CI、部署或长任务状态；禁止用 sleep 占用前台，调用后可直接结束本轮把对话权还给用户，到点后 Hub 会自动唤醒你。",
+            "description": "Schedule a one-shot wakeup timer (1-86400s) for delayed CI, deploy, or status checks instead of shell sleep. End your turn after scheduling; Hub wakes this session when due.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "等待秒数" },
-                    "prompt": { "type": "string", "description": "到点后发回给你的唤醒指令或检查项" },
-                    "name": { "type": "string", "description": "简短中文定时器名称" }
+                    "delay_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Delay in seconds." },
+                    "prompt": { "type": "string", "description": "Wakeup instruction delivered when the timer fires." },
+                    "name": { "type": "string", "description": "Short timer label shown in the Tasks panel." }
                 },
                 "required": ["delay_secs", "prompt"]
             }
         },
         {
             "name": "mesh_bg_list",
-            "description": "列出当前会话的全部 Hub 托管后台任务与定时器（运行中及最近完成）。",
+            "description": "List Hub-managed background tasks and timers for this session (running and recent).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "mesh_bg_logs",
-            "description": "读取指定托管后台任务的实时或尾部输出日志。",
+            "description": "Read live or trailing log output of a managed background task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string", "description": "后台任务 ID" },
-                    "tail_chars": { "type": "integer", "description": "返回尾部字符数（默认 8000）" }
+                    "task_id": { "type": "string", "description": "Background task id." },
+                    "tail_chars": { "type": "integer", "description": "Trailing character count (default 8000)." }
                 },
                 "required": ["task_id"]
             }
         },
         {
             "name": "mesh_bg_stop",
-            "description": "停止运行中的托管后台命令或取消尚未触发的定时器。",
+            "description": "Stop a running managed background command or cancel a pending timer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string", "description": "后台任务或定时器 ID" }
+                    "task_id": { "type": "string", "description": "Background task or timer id." }
                 },
                 "required": ["task_id"]
             }
@@ -576,7 +576,7 @@ mod tests {
         assert!(inst.contains("mesh_bg_run"));
         assert!(inst.contains("mesh_bg_timer"));
         let tools = tool_definitions().to_string();
-        assert!(tools.contains("「任务」标签页"));
-        assert!(!tools.contains("「进程」标签页"));
+        assert!(tools.contains("Tasks panel"));
+        assert!(!tools.contains("进程"));
     }
 }

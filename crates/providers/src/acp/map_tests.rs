@@ -279,3 +279,69 @@ fn extracts_output_field_and_synthesizes_orphan_tool_started_while_filtering_hoo
     assert_eq!(mapped[0]["env"][0]["name"], "HEADLESS");
     assert_eq!(mapped[0]["env"][0]["value"], "1");
 }
+
+#[test]
+fn detects_and_attaches_acp_system_prompt_modes() {
+    let agy_init = json!({
+        "agentCapabilities": {
+            "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+        }
+    });
+    assert_eq!(
+        detect_system_prompt_mode(&agy_init),
+        AcpSystemPromptMode::AntigravityAppend
+    );
+    let mut agy_params = json!({ "cwd": "/repo", "mcpServers": [] });
+    attach_session_system_prompt(
+        &mut agy_params,
+        AcpSystemPromptMode::AntigravityAppend,
+        Some("mesh rule"),
+    );
+    assert_eq!(
+        agy_params.pointer("/_meta/antigravity/systemPrompt/append"),
+        Some(&json!("mesh rule"))
+    );
+
+    let std_init = json!({
+        "agentCapabilities": { "sessionCapabilities": { "systemPrompt": {} } }
+    });
+    assert_eq!(
+        detect_system_prompt_mode(&std_init),
+        AcpSystemPromptMode::StandardAppend
+    );
+    let mut std_params = json!({ "cwd": "/repo", "mcpServers": [] });
+    attach_session_system_prompt(
+        &mut std_params,
+        AcpSystemPromptMode::StandardAppend,
+        Some("mesh rule"),
+    );
+    assert_eq!(
+        std_params.pointer("/systemPrompt/mode"),
+        Some(&json!("append"))
+    );
+    assert_eq!(
+        std_params.pointer("/systemPrompt/content/0/text"),
+        Some(&json!("mesh rule"))
+    );
+
+    let cursor_init = json!({ "agentCapabilities": { "sessionCapabilities": { "list": {} } } });
+    assert_eq!(
+        detect_system_prompt_mode(&cursor_init),
+        AcpSystemPromptMode::PromptFallback
+    );
+    let mut cur_params = json!({ "cwd": "/repo", "mcpServers": [] });
+    attach_session_system_prompt(
+        &mut cur_params,
+        AcpSystemPromptMode::PromptFallback,
+        Some("mesh rule"),
+    );
+    assert!(cur_params.get("systemPrompt").is_none());
+    assert!(cur_params.get("_meta").is_none());
+
+    let blocks = build_prompt_blocks_with_runtime(&TurnInput::text("hello"), Some("mesh rule"));
+    assert_eq!(blocks[0]["text"], "hello");
+    assert_eq!(
+        blocks[1]["text"],
+        "<meshagent_runtime>\nmesh rule\n</meshagent_runtime>"
+    );
+}

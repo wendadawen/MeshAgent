@@ -365,6 +365,8 @@ impl LiveSession {
                     mcp_servers.extend(extra);
                 }
             }
+            let system_prompt =
+                crate::sessions::prompt::build_system_prompt(&session, &mcp_servers);
             let spec = SessionLaunchSpec {
                 scope: mesh_execution::SessionScope::new(&engine.data_dir, &session.id)
                     .map_err(|err| SessionError::Provider(err.to_string()))?,
@@ -378,6 +380,7 @@ impl LiveSession {
                 external_id: session.external_id.clone(),
                 mcp_servers,
                 auto_compact: auto_compact.clone(),
+                system_prompt,
             };
             let (boxed, mut rx) = match provider.open(spec).await {
                 Ok(pair) => pair,

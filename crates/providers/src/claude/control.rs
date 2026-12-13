@@ -247,6 +247,7 @@ pub(crate) fn build_claude_args(
     permission: PermissionMode,
     mcp_config_path: Option<&str>,
     auto_compact_tokens: Option<&str>,
+    system_prompt: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -283,6 +284,10 @@ pub(crate) fn build_claude_args(
     if let Some(mcp_path) = mcp_config_path.filter(|p| !p.is_empty()) {
         args.push("--mcp-config".to_string());
         args.push(mcp_path.to_string());
+    }
+    if let Some(prompt) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--append-system-prompt".to_string());
+        args.push(prompt.to_string());
     }
     args
 }

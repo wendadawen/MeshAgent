@@ -47,6 +47,62 @@ pub(crate) fn approval_policy(mode: PermissionMode) -> &'static str {
     }
 }
 
+pub(crate) fn is_valid_codex_server_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn is_valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// 构造 Codex `thread/start` 或 `thread/resume` 请求参数（携带可选 `developerInstructions`）。
+pub(crate) fn build_thread_params(
+    resume_id: Option<&str>,
+    cwd: &str,
+    model: &str,
+    policy: &str,
+    developer_instructions: Option<&str>,
+) -> Value {
+    let mut params = match resume_id {
+        Some(existing_id) => json!({
+            "threadId": existing_id,
+            // 只核对原生线程，不回传 Hub 已保存的历史，避免长会话撑破单帧上限。
+            "excludeTurns": true,
+            "cwd": cwd,
+            "approvalPolicy": policy,
+            "sandbox": SANDBOX_MODE,
+        }),
+        None => json!({
+            "cwd": cwd,
+            "approvalPolicy": policy,
+            "sandbox": SANDBOX_MODE,
+        }),
+    };
+    if !model.trim().is_empty() && model != "default" {
+        params["model"] = Value::String(model.to_string());
+    }
+    if let Some(instructions) = developer_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params["developerInstructions"] = Value::String(instructions.to_string());
+    }
+    params
+}
+
 /// 构造 Codex `turn/start` 的 `input` 内容项列表（文本 + 图片）。
 pub(crate) fn build_turn_input(input: &TurnInput) -> Value {
     let mut items = Vec::with_capacity(1 + input.images.len());
@@ -439,5 +495,21 @@ mod tests {
             [DriverEvent::TextDelta { text }] if text == "未流式直出文本"
         ));
         assert!(map_agent_message_completed(&plain, true).is_empty());
+    }
+
+    #[test]
+    fn builds_codex_thread_params_with_developer_instructions() {
+        let start = build_thread_params(None, "/repo", "gpt-5", "never", Some("mesh rule"));
+        assert_eq!(start["cwd"], "/repo");
+        assert_eq!(start["model"], "gpt-5");
+        assert_eq!(start["developerInstructions"], "mesh rule");
+        assert!(start.get("threadId").is_none());
+
+        let resume =
+            build_thread_params(Some("thr-1"), "/repo", "default", "untrusted", Some("  "));
+        assert_eq!(resume["threadId"], "thr-1");
+        assert_eq!(resume["excludeTurns"], true);
+        assert!(resume.get("model").is_none());
+        assert!(resume.get("developerInstructions").is_none());
     }
 }

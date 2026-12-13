@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use crate::acp::AcpAdapter;
 use crate::acp::map::{
-    AcpModel, cancelled_outcome, find_exact_available_model, map_mcp_servers,
-    parse_available_models, parse_permission_request, permission_outcome,
+    AcpModel, AcpSystemPromptMode, attach_session_system_prompt, cancelled_outcome,
+    detect_system_prompt_mode, find_exact_available_model, map_mcp_servers, parse_available_models,
+    parse_permission_request, permission_outcome,
 };
 use crate::acp::prompt::ActivePrompt;
 use crate::process::{redact_mcp_secrets, utf8_path};
@@ -40,6 +41,8 @@ pub(super) struct LiveConn {
     available_models: Vec<AcpModel>,
     parameterized: bool,
     applied_model: Mutex<Option<DesiredModel>>,
+    /// 仅在服务端未开放原生 systemPrompt 且本次新建原生线程时有值，首轮成功后清空。
+    pub pending_runtime_prompt: Mutex<Option<String>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -56,6 +59,7 @@ pub(super) struct AcpState<A: AcpAdapter> {
     pub scope: mesh_execution::SessionScope,
     pub cwd: PathBuf,
     pub mcp_servers: Vec<ExternalMcpServer>,
+    pub system_prompt: Option<String>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub desired_model: Mutex<DesiredModel>,
@@ -120,22 +124,34 @@ impl<A: AcpAdapter> AcpState<A> {
         } else {
             json!({})
         };
-        let init = rpc
+        let init = match rpc
             .call(
                 "initialize",
                 json!({ "protocolVersion": 1, "clientCapabilities": capabilities }),
                 Some(INIT_TIMEOUT),
             )
-            .await;
-        if let Err(err) = init {
-            rpc.shutdown().await;
-            return Err(err);
-        }
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                rpc.shutdown().await;
+                return Err(err);
+            }
+        };
+        let prompt_mode = detect_system_prompt_mode(&init);
 
         let mcp_json = map_mcp_servers(&self.mcp_servers);
-        let opened = open_or_load_session(&rpc, saved_id, &cwd_text, &mcp_json).await;
-        let (session_id, session_res, reset_reason) = match opened {
-            Ok(triple) => triple,
+        let opened = open_or_load_session(
+            &rpc,
+            saved_id,
+            &cwd_text,
+            &mcp_json,
+            prompt_mode,
+            self.system_prompt.as_deref(),
+        )
+        .await;
+        let (session_id, session_res, reset_reason, is_new_session) = match opened {
+            Ok(quad) => quad,
             Err(err) => {
                 rpc.shutdown().await;
                 return Err(err);
@@ -154,12 +170,17 @@ impl<A: AcpAdapter> AcpState<A> {
                 self.adapter.cached_models().await
             }
         };
+        let pending_runtime_prompt = (prompt_mode == AcpSystemPromptMode::PromptFallback
+            && is_new_session)
+            .then(|| self.system_prompt.clone())
+            .flatten();
         let live = Arc::new(LiveConn {
             rpc: Arc::clone(&rpc),
             session_id: session_id.clone(),
             available_models,
             parameterized: supports_parameters && super::parameters::available(&session_res),
             applied_model: Mutex::new(None),
+            pending_runtime_prompt: Mutex::new(pending_runtime_prompt),
         });
         if let Err(err) = self.sync_model(&live).await {
             rpc.shutdown().await;
@@ -306,15 +327,15 @@ async fn open_or_load_session(
     saved_id: Option<String>,
     cwd: &str,
     mcp_json: &Value,
-) -> Result<(String, Value, Option<String>), ProviderError> {
+    prompt_mode: AcpSystemPromptMode,
+    system_prompt: Option<&str>,
+) -> Result<(String, Value, Option<String>, bool), ProviderError> {
     let mut reset_reason = None;
     if let Some(existing_id) = saved_id {
+        let mut params = json!({ "sessionId": existing_id, "cwd": cwd, "mcpServers": mcp_json });
+        attach_session_system_prompt(&mut params, prompt_mode, system_prompt);
         match rpc
-            .call(
-                "session/load",
-                json!({ "sessionId": existing_id, "cwd": cwd, "mcpServers": mcp_json }),
-                Some(SESSION_TIMEOUT),
-            )
+            .call("session/load", params, Some(SESSION_TIMEOUT))
             .await
         {
             Ok(res) => {
@@ -325,7 +346,7 @@ async fn open_or_load_session(
                         "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
                     ));
                 }
-                return Ok((existing_id, res, None));
+                return Ok((existing_id, res, None, false));
             }
             Err(err) => {
                 warn!("ACP session/load 失败，回退新建会话: {err}");
@@ -333,12 +354,10 @@ async fn open_or_load_session(
             }
         }
     }
+    let mut params = json!({ "cwd": cwd, "mcpServers": mcp_json });
+    attach_session_system_prompt(&mut params, prompt_mode, system_prompt);
     let res = rpc
-        .call(
-            "session/new",
-            json!({ "cwd": cwd, "mcpServers": mcp_json }),
-            Some(SESSION_TIMEOUT),
-        )
+        .call("session/new", params, Some(SESSION_TIMEOUT))
         .await?;
     let sid = res
         .get("sessionId")
@@ -346,7 +365,7 @@ async fn open_or_load_session(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ProviderError::Process("ACP session/new 未返回 sessionId".into()))?
         .to_string();
-    Ok((sid, res, reset_reason))
+    Ok((sid, res, reset_reason, true))
 }
 
 async fn pump_inbound<A: AcpAdapter>(

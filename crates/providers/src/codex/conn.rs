@@ -13,9 +13,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::codex::map::{
-    ApprovalStyle, SANDBOX_MODE, approval_cancel_reply, approval_policy, approval_reply,
-    map_agent_message_completed, map_notification, parse_approval_request, parse_turn_completed,
-    parse_user_question,
+    ApprovalStyle, approval_cancel_reply, approval_policy, approval_reply, build_thread_params,
+    is_valid_codex_server_key, is_valid_env_key, map_agent_message_completed, map_notification,
+    parse_approval_request, parse_turn_completed, parse_user_question,
 };
 use crate::codex::usage::CodexUsageTracker;
 use crate::process::{redact_mcp_secrets, utf8_path};
@@ -49,6 +49,7 @@ pub(super) struct CodexState {
     pub cwd: PathBuf,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub auto_compact_tokens: Option<u64>,
+    pub system_prompt: Option<String>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
@@ -118,14 +119,22 @@ impl CodexState {
         let model = self.model.lock().await.clone();
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
-        let (thread_id, reset_reason) =
-            match open_or_resume_thread(&rpc, saved_id, &cwd_text, &model, policy).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    rpc.shutdown().await;
-                    return Err(err);
-                }
-            };
+        let (thread_id, reset_reason) = match open_or_resume_thread(
+            &rpc,
+            saved_id,
+            &cwd_text,
+            &model,
+            policy,
+            self.system_prompt.as_deref(),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                rpc.shutdown().await;
+                return Err(err);
+            }
+        };
 
         let live = Arc::new(LiveCodex {
             rpc: Arc::clone(&rpc),
@@ -283,47 +292,23 @@ fn build_codex_launch(
     (args, extra_env)
 }
 
-fn is_valid_codex_server_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 64
-        && key
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn is_valid_env_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
 async fn open_or_resume_thread(
     rpc: &JsonRpcClient,
     saved_id: Option<String>,
     cwd: &str,
     model: &str,
     policy: &str,
+    developer_instructions: Option<&str>,
 ) -> Result<(String, Option<String>), ProviderError> {
     let mut reset_reason = None;
     if let Some(existing_id) = saved_id {
-        let mut params = json!({
-            "threadId": existing_id,
-            // 只核对原生线程，不回传 Hub 已保存的历史，避免长会话撑破单帧上限。
-            "excludeTurns": true,
-            "cwd": cwd,
-            "approvalPolicy": policy,
-            "sandbox": SANDBOX_MODE,
-        });
-        if !model.trim().is_empty() && model != "default" {
-            params["model"] = Value::String(model.to_string());
-        }
+        let params = build_thread_params(
+            Some(&existing_id),
+            cwd,
+            model,
+            policy,
+            developer_instructions,
+        );
         match rpc
             .call("thread/resume", params, Some(THREAD_TIMEOUT))
             .await
@@ -343,10 +328,7 @@ async fn open_or_resume_thread(
             }
         }
     }
-    let mut params = json!({ "cwd": cwd, "approvalPolicy": policy, "sandbox": SANDBOX_MODE });
-    if !model.trim().is_empty() && model != "default" {
-        params["model"] = Value::String(model.to_string());
-    }
+    let params = build_thread_params(None, cwd, model, policy, developer_instructions);
     let res = rpc
         .call("thread/start", params, Some(THREAD_TIMEOUT))
         .await?;

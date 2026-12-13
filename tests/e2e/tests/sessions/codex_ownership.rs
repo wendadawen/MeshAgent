@@ -26,11 +26,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   if (id === undefined) return;
   const ok = result => send({id,result});
   if (method === 'model/list') return ok({data:[{id:'test',model:'test',displayName:'test'}]});
-  if (method === 'thread/start') return ok({thread:{id:'main'}});
+  if (method === 'thread/start') {
+    if (!String(params.developerInstructions || '').includes('MeshAgent')) process.exit(28);
+    return ok({thread:{id:'main'}});
+  }
   if (method === 'thread/resume') {
     // 依次模拟长历史、恢复时断流、返回错误线程。
     const fs = require('node:fs');
-    if (params.threadId !== 'main') process.exit(26);
+    if (params.threadId !== 'main' || !String(params.developerInstructions || '').includes('MeshAgent')) process.exit(26);
     if (fs.existsSync('disconnected')) return ok({thread:{id:'unrelated'}});
     if (fs.existsSync('resumed')) {
       fs.renameSync('resumed', 'disconnected');

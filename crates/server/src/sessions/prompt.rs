@@ -1,0 +1,123 @@
+//! MeshAgent 工作台专属运行时提示词动态拼装。
+//!
+//! 按会话角色（主会话 / 子会话）与本次实际挂载的内置 MCP 动态生成精简英文指令，
+//! 经 `SessionLaunchSpec.system_prompt` 下发给各厂商驱动，避免引用未挂载工具或硬禁内置能力。
+
+use mesh_protocol::{ExternalMcpServer, Session};
+
+const HEADER_MAIN: &str = "You are running inside MeshAgent (synced across desktop and mobile).";
+const HEADER_CHILD: &str = "You are a MeshAgent child session delegated by a parent session. Focus on the assigned task and return a clear, concise summary.";
+const RULE_TEAM: &str = "- Subtasks: prefer mesh_team (mesh_team_list_models -> mesh_team_spawn_child) for parallel, independent, or multi-model work so the user can monitor, approve, and stop child sessions in the UI; use built-in subagents only for quick local lookups or when no delegated models are available.";
+const RULE_BG: &str = "- Background work: use mesh_bg_run for long builds, tests, or dev servers, and mesh_bg_timer for delayed checks instead of shell sleep.";
+const RULE_BROWSER: &str =
+    "- Web debugging: use the browser MCP so pages stay visible in the user's Web panel.";
+const RULE_MOBILE: &str = "- Mobile-friendly updates: keep progress concise; for decisions or approvals, lead with a recommendation and short options.";
+
+fn has_mcp(servers: &[ExternalMcpServer], name: &str) -> bool {
+    servers
+        .iter()
+        .any(|server| server.name.trim().eq_ignore_ascii_case(name))
+}
+
+/// 按当前会话角色与实际挂载的 MCP 列表生成精简英文工作台提示词。
+pub(super) fn build_system_prompt(
+    session: &Session,
+    mcp_servers: &[ExternalMcpServer],
+) -> Option<String> {
+    let is_child = session.parent_id.is_some();
+    let has_team = !is_child && has_mcp(mcp_servers, "mesh_team");
+    let has_bg = has_mcp(mcp_servers, "mesh_bg");
+    let has_browser = has_mcp(mcp_servers, "browser");
+
+    let mut lines = Vec::with_capacity(5);
+    lines.push(if is_child { HEADER_CHILD } else { HEADER_MAIN });
+    if has_team {
+        lines.push(RULE_TEAM);
+    }
+    if has_bg {
+        lines.push(RULE_BG);
+    }
+    if has_browser {
+        lines.push(RULE_BROWSER);
+    }
+    if !is_child {
+        lines.push(RULE_MOBILE);
+    }
+    Some(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_protocol::{PermissionMode, ProviderKind, SessionStatus};
+
+    fn dummy_session(parent_id: Option<&str>) -> Session {
+        Session {
+            id: "s-1".into(),
+            title: String::new(),
+            provider: ProviderKind::Claude,
+            model: "sonnet".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: Some("/tmp".into()),
+            status: SessionStatus::Idle,
+            permission: PermissionMode::Auto,
+            external_id: None,
+            handoff_after_seq: None,
+            agent_profiles: None,
+            context_used: None,
+            context_limit: 0,
+            process_alive: false,
+            unread: false,
+            pinned_at: None,
+            archived: false,
+            parent_id: parent_id.map(str::to_string),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn mcp(name: &str) -> ExternalMcpServer {
+        ExternalMcpServer {
+            name: name.into(),
+            command: "echo".into(),
+            args: Vec::new(),
+            env: Default::default(),
+        }
+    }
+
+    #[test]
+    fn main_session_includes_only_mounted_mcp_rules() {
+        let full = build_system_prompt(
+            &dummy_session(None),
+            &[mcp("mesh_team"), mcp("mesh_bg"), mcp("Browser")],
+        )
+        .unwrap_or_default();
+        assert!(full.contains("MeshAgent (synced across desktop and mobile)"));
+        assert!(full.contains("mesh_team_spawn_child"));
+        assert!(full.contains("mesh_bg_run"));
+        assert!(full.contains("browser MCP"));
+        assert!(full.contains("Mobile-friendly updates"));
+
+        let no_team =
+            build_system_prompt(&dummy_session(None), &[mcp("mesh_bg")]).unwrap_or_default();
+        assert!(!no_team.contains("mesh_team"));
+        assert!(no_team.contains("mesh_bg_run"));
+        assert!(!no_team.contains("browser MCP"));
+    }
+
+    #[test]
+    fn child_session_uses_child_header_and_never_mentions_mesh_team() {
+        let prompt = build_system_prompt(
+            &dummy_session(Some("parent-1")),
+            &[mcp("mesh_team"), mcp("mesh_bg")],
+        )
+        .unwrap_or_default();
+        assert!(prompt.contains("MeshAgent child session"));
+        assert!(!prompt.contains("mesh_team"));
+        assert!(prompt.contains("mesh_bg_run"));
+        assert!(!prompt.contains("Mobile-friendly updates"));
+    }
+}

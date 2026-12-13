@@ -29,6 +29,7 @@ fn test_state(
         env: Vec::new(),
         mcp_servers: Vec::new(),
         auto_compact_tokens: None,
+        system_prompt: None,
         events,
         external_id: Mutex::new(ext.clone()),
         model: Mutex::new("sonnet".into()),
@@ -76,7 +77,7 @@ fn activated_rx() -> oneshot::Receiver<()> {
 #[test]
 fn routes_tool_permissions_to_stdio_in_both_modes() {
     for mode in [PermissionMode::Auto, PermissionMode::Ask] {
-        let args = build_claude_args(None, "sonnet", None, mode, None, None);
+        let args = build_claude_args(None, "sonnet", None, mode, None, None, Some("mesh rule"));
         assert!(args.iter().any(|arg| arg == "--permission-prompts=host"));
         assert!(
             args.iter()
@@ -86,7 +87,21 @@ fn routes_tool_permissions_to_stdio_in_both_modes() {
             args.windows(2)
                 .any(|pair| pair == ["--permission-mode", "default"])
         );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--append-system-prompt", "mesh rule"])
+        );
     }
+    let plain = build_claude_args(
+        None,
+        "sonnet",
+        None,
+        PermissionMode::Auto,
+        None,
+        None,
+        Some("  "),
+    );
+    assert!(!plain.iter().any(|arg| arg == "--append-system-prompt"));
 }
 
 #[test]

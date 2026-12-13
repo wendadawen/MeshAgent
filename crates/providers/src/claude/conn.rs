@@ -48,6 +48,7 @@ pub(super) struct ClaudeState {
     pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub auto_compact_tokens: Option<String>,
+    pub system_prompt: Option<String>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
     pub model: Mutex<String>,
@@ -184,6 +185,7 @@ impl ClaudeState {
             permission,
             mcp_path.as_deref(),
             self.auto_compact_tokens.as_deref(),
+            self.system_prompt.as_deref(),
         );
         let cmd = self.scope.agent(
             &self.bin,

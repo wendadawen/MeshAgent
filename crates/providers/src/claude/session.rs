@@ -59,6 +59,12 @@ impl ClaudeSession {
                 auto_compact_tokens = Some(policy.to_owned());
             }
         }
+        let system_prompt = spec
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let parser_ext_id = external_id.clone();
         let state = Arc::new(ClaudeState {
             bin,
@@ -67,6 +73,7 @@ impl ClaudeSession {
             env,
             mcp_servers: spec.mcp_servers,
             auto_compact_tokens,
+            system_prompt,
             events,
             external_id: Mutex::new(external_id),
             model: Mutex::new(spec.model),

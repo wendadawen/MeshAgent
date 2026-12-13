@@ -46,6 +46,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   }
   if (method === 'session/prompt') {
     const text = p.prompt[0].text;
+    if (text === '来自另一个任务' && !(p.prompt.length === 2 && String(p.prompt[1]?.text || '').includes('<meshagent_runtime>') && p.prompt[1].text.includes('MeshAgent'))) process.exit(31);
+    if (text === '下一轮' && p.prompt.length !== 1) process.exit(32);
     const failure = '\n\nError: RetriableError: Connection stalled';
     if (text.startsWith('提前脱离:')) {
       // 工具就绪后通过中间进程通知 ACP。只有测试端收到 ToolStarted 并发 D 才让中间进程退出。

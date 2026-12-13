@@ -22,9 +22,80 @@ pub(crate) struct ParsedPermission {
     pub deny_option_id: Option<String>,
 }
 
-/// 构造 ACP `session/prompt` 内容块（支持文本与图片附件）。
-pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
-    let mut blocks = Vec::with_capacity(1 + input.images.len());
+/// ACP 服务端声明的系统提示词注入模式（根据 `initialize` 回包能力自动协商）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcpSystemPromptMode {
+    /// ACP 规范原生 `sessionCapabilities.systemPrompt`（`mode: "append"`）。
+    StandardAppend,
+    /// Antigravity 扩展 `_meta.antigravity.systemPrompt.append`。
+    AntigravityAppend,
+    /// 服务端尚未开放系统层接口（如当前 Cursor），由驱动在新线程首轮 `session/prompt` 尾部附带独立文本块。
+    PromptFallback,
+}
+
+/// 从 ACP `initialize` 响应解析服务端支持的系统提示词注入方式。
+pub(crate) fn detect_system_prompt_mode(init_result: &Value) -> AcpSystemPromptMode {
+    let caps = init_result.get("agentCapabilities");
+    let has_standard = caps
+        .and_then(|c| {
+            c.pointer("/sessionCapabilities/systemPrompt")
+                .or_else(|| c.pointer("/session_capabilities/systemPrompt"))
+        })
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    if has_standard {
+        return AcpSystemPromptMode::StandardAppend;
+    }
+    let has_antigravity = caps
+        .and_then(|c| c.pointer("/_meta/antigravity/systemPrompt/append"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if has_antigravity {
+        return AcpSystemPromptMode::AntigravityAppend;
+    }
+    AcpSystemPromptMode::PromptFallback
+}
+
+/// 按协商模式将系统提示词附加到 ACP `session/new` 或 `session/load` 参数中。
+pub(crate) fn attach_session_system_prompt(
+    params: &mut Value,
+    mode: AcpSystemPromptMode,
+    system_prompt: Option<&str>,
+) {
+    let Some(prompt) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    match mode {
+        AcpSystemPromptMode::StandardAppend => {
+            obj.insert(
+                "systemPrompt".into(),
+                json!({
+                    "mode": "append",
+                    "content": [{ "type": "text", "text": prompt }],
+                }),
+            );
+        }
+        AcpSystemPromptMode::AntigravityAppend => {
+            let meta = obj.entry("_meta".to_string()).or_insert_with(|| json!({}));
+            if let Some(meta_obj) = meta.as_object_mut() {
+                meta_obj.insert(
+                    "antigravity".into(),
+                    json!({ "systemPrompt": { "append": prompt } }),
+                );
+            }
+        }
+        AcpSystemPromptMode::PromptFallback => {}
+    }
+}
+
+/// 构造 ACP `session/prompt` 内容块，并在回退模式下于末尾附加独立 `<meshagent_runtime>` 文本块。
+pub(crate) fn build_prompt_blocks_with_runtime(
+    input: &TurnInput,
+    runtime_prompt: Option<&str>,
+) -> Value {
+    let mut blocks = Vec::with_capacity(2 + input.images.len());
     if !input.text.is_empty() {
         blocks.push(json!({ "type": "text", "text": input.text }));
     }
@@ -37,6 +108,12 @@ pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
     }
     if blocks.is_empty() {
         blocks.push(json!({ "type": "text", "text": "" }));
+    }
+    if let Some(prompt) = runtime_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        blocks.push(json!({
+            "type": "text",
+            "text": format!("<meshagent_runtime>\n{prompt}\n</meshagent_runtime>"),
+        }));
     }
     Value::Array(blocks)
 }

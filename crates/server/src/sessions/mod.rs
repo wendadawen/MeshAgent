@@ -10,6 +10,7 @@ mod live;
 pub mod manager;
 mod orchestration;
 mod processes;
+mod prompt;
 mod pump;
 mod pump_decisions;
 mod records;
