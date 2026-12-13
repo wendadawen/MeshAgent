@@ -12,7 +12,7 @@ const send = frame => console.log(JSON.stringify({jsonrpc:'2.0',...frame}));
 const note = (method, params) => send({method, params});
 const delta = (threadId,turnId,delta) => note('item/agentMessage/delta',{threadId,turnId,itemId:'msg',delta});
 const finish = (threadId,id) => note('turn/completed',{threadId,turn:{id,status:'completed'}});
-let approvals = 0;
+let approvals = 0, resumed = false;
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
   const {id,method,params,error} = JSON.parse(line);
   if (!method) {
@@ -27,8 +27,26 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   const ok = result => send({id,result});
   if (method === 'model/list') return ok({data:[{id:'test',model:'test',displayName:'test'}]});
   if (method === 'thread/start') return ok({thread:{id:'main'}});
-  if (method === 'thread/resume') return ok({thread:{id:'unrelated'}});
+  if (method === 'thread/resume') {
+    // 依次模拟长历史、恢复时断流、返回错误线程。
+    const fs = require('node:fs');
+    if (params.threadId !== 'main') process.exit(26);
+    if (fs.existsSync('disconnected')) return ok({thread:{id:'unrelated'}});
+    if (fs.existsSync('resumed')) {
+      fs.renameSync('resumed', 'disconnected');
+      process.exit(27);
+    }
+    const turns = params.excludeTurns === true ? [] : [{text:'x'.repeat(17 * 1024 * 1024)}];
+    fs.writeFileSync('resumed', 'main');
+    resumed = true;
+    return ok({thread:{id:'main',turns}});
+  }
   if (method !== 'turn/start') return ok({});
+  if (resumed && params.threadId === 'main') {
+    ok({turn:{id:'next'}});
+    delta('main','next','原线程已续聊');
+    return finish('main','next');
+  }
   delta('child','worker','可交由主代理审阅合入');
   finish('child','worker');
   delta('main','previous','上一轮迟到的正文');
@@ -143,12 +161,33 @@ async fn worker_completion_does_not_end_parent_turn() -> Result<(), Box<dyn std:
         },
     )
     .await?;
-    assert!(
-        rpc(&pool, "hub", Command::WakeSession { session_id: sid })
-            .await
-            .is_err(),
-        "必须拒绝恢复到其他线程"
-    );
+    let wake = Command::WakeSession {
+        session_id: sid.clone(),
+    };
+    let restored = session_from(rpc(&pool, "hub", wake.clone()).await?)?;
+    assert_eq!(restored.external_id.as_deref(), Some("main"));
+    send_text(&pool, "hub", &sid, "继续", false).await?;
+    let events = collect_own_turn(&mut rx, &sid, "继续", EVENT_TIMEOUT).await?;
+    ensure_finished_ok(&events, &sid)?;
+    assert_eq!(joined_text(&events), "原线程已续聊");
+    rpc(
+        &pool,
+        "hub",
+        Command::SleepSession {
+            session_id: sid.clone(),
+        },
+    )
+    .await?;
+    let err = rpc(&pool, "hub", wake.clone())
+        .await
+        .err()
+        .ok_or("断流不能回退到新线程")?;
+    assert!(err.contains("底层常驻进程意外退出"), "{err}");
+    let err = rpc(&pool, "hub", wake)
+        .await
+        .err()
+        .ok_or("必须拒绝恢复到其他线程")?;
+    assert!(err.contains("恢复的 Codex 线程与当前会话不符"), "{err}");
     pool.disconnect("hub").await?;
     Ok(())
 }

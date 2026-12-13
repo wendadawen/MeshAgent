@@ -315,6 +315,8 @@ async fn open_or_resume_thread(
     if let Some(existing_id) = saved_id {
         let mut params = json!({
             "threadId": existing_id,
+            // 只核对原生线程，不回传 Hub 已保存的历史，避免长会话撑破单帧上限。
+            "excludeTurns": true,
             "cwd": cwd,
             "approvalPolicy": policy,
             "sandbox": SANDBOX_MODE,
@@ -334,6 +336,7 @@ async fn open_or_resume_thread(
                 }
                 return Ok((existing_id, None));
             }
+            Err(err) if rpc.is_closed() => return Err(err),
             Err(err) => {
                 warn!("Codex thread/resume 失败，回退新建会话: {err}");
                 reset_reason = Some(format!("Codex 续聊失败已重建会话: {err}"));
