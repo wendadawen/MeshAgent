@@ -320,6 +320,7 @@ async fn rollback_reserved_turn(live: &LiveSession, prev_session: &Session, prev
     state.wait_started_at = None;
     state.wait_accumulated_ms = 0;
     state.hold_queue = prev_hold_queue;
+    state.compact_turn = None;
 }
 
 type ReservedTurn = (
@@ -371,6 +372,12 @@ async fn reserve_turn(
         state.cold_launching = !require_driver;
         state.turn_id = Some(turn_id.clone());
         state.turn_kind = Some(kind);
+        state.compact_turn =
+            (kind == TurnKind::Compact).then_some(crate::sessions::telemetry::CompactTurnState {
+                pre_used: prev_session.context_used,
+                measured_post: false,
+                boundary_emitted: false,
+            });
         state.turn_model_label = Some(engine::format_model_label(&state.session));
         state.turn_provider = Some(state.session.provider);
         state.turn_started_at = Some(Instant::now());

@@ -89,17 +89,34 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
     const prefix = rel ? `${rel}/` : "";
     const dirs = new Set<string>();
     const files: FileEntry[] = [];
+    const dirtyPath = "crates/server/src/lib.rs";
     for (const [path, content] of Object.entries(SAMPLE_FILES)) {
       if (!path.startsWith(prefix)) continue;
       const rest = path.slice(prefix.length);
       const slash = rest.indexOf("/");
       if (slash >= 0) dirs.add(rest.slice(0, slash));
-      else files.push({ name: rest, path, is_dir: false, size: content.length });
+      else {
+        files.push({
+          name: rest,
+          path,
+          is_dir: false,
+          size: content.length,
+          ...(path === dirtyPath ? { git_status: "M" } : {}),
+        });
+      }
     }
     return [
-      ...[...dirs]
-        .sort()
-        .map((name) => ({ name, path: `${prefix}${name}`, is_dir: true, size: 0 })),
+      ...[...dirs].sort().map((name) => {
+        const dirPath = `${prefix}${name}`;
+        const hasDirty = dirtyPath.startsWith(`${dirPath}/`);
+        return {
+          name,
+          path: dirPath,
+          is_dir: true,
+          size: 0,
+          ...(hasDirty ? { git_status: "M" } : {}),
+        };
+      }),
       ...files.sort((a, b) => a.name.localeCompare(b.name)),
     ];
   }

@@ -12,6 +12,22 @@ pub struct FileEntry {
     pub is_dir: bool,
     #[ts(type = "number")]
     pub size: u64,
+    /// Git 变更状态（文件直出或目录子树冒泡聚合）：`"M"` / `"A"` / `"U"` / `"R"` / `"D"` / `"C"`，无改动时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_status: Option<String>,
+    /// 是否命中 `.gitignore` 忽略规则（用于目录树置灰降噪）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub git_ignored: bool,
+    /// 当文件仅存在暂存区改动（无工作区未暂存修改）时为 true，供单文件预览直切 Diff 精准选择对比基准。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub git_staged: bool,
+    /// 相对 Git 仓库根目录的路径（仅当会话根目录位于仓库子目录且条目存在改动时下发，供预览页直查 Diff）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_path: Option<String>,
 }
 
 /// 工作区文件只读预览载荷（超大文本自动截断，图片与 PDF 按预览上限返回）。

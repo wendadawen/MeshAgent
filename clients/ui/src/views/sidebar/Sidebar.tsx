@@ -2,29 +2,48 @@
 
 import { useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton, StatusDot } from "../../components/controls";
+import { IconButton, Segmented, StatusDot } from "../../components/controls";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
-import { SessionList } from "./SessionList";
+import { SessionList, type SessionViewFilter } from "./SessionList";
 import { SessionRow } from "./SessionRow";
 import { HubMenu, InboxMenu } from "./SidebarMenus";
 import styles from "./Sidebar.module.css";
 
 export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
   const [query, setQuery] = useState("");
+  const [viewFilter, setViewFilter] = useState<SessionViewFilter>("project");
   const [archOpen, setArchOpen] = useState(false);
   const sessions = useMesh((s) => s.sessions);
   const aliveCount = useMemo(() => sessions.filter((x) => x.process_alive).length, [sessions]);
-  const { archived, kidsByParent } = useMemo(() => {
+  const { archived, kidsByParent, topCount, activeCount } = useMemo(() => {
     const kids = new Map<string, number>();
+    const busyParents = new Set<string>();
     for (const s of sessions) {
       if (s.parent_id && s.archived) kids.set(s.parent_id, (kids.get(s.parent_id) ?? 0) + 1);
+      if (
+        s.parent_id &&
+        !s.archived &&
+        (s.status === "running" || s.status === "waiting_approval")
+      ) {
+        busyParents.add(s.parent_id);
+      }
     }
+    const liveTop = sessions.filter((x) => !x.archived && !x.parent_id);
+    const active = liveTop.filter(
+      (x) =>
+        x.status === "running" ||
+        x.status === "waiting_approval" ||
+        x.unread ||
+        busyParents.has(x.id),
+    ).length;
     return {
       archived: sessions.filter((x) => x.archived && !x.parent_id),
       kidsByParent: kids,
+      topCount: liveTop.length,
+      activeCount: active,
     };
   }, [sessions]);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
@@ -80,8 +99,22 @@ export function Sidebar(props: { narrow: boolean; onCollapse: () => void }) {
         <InboxMenu />
       </div>
 
+      {!query.trim() && topCount > 0 ? (
+        <div className={styles.filterWrap}>
+          <Segmented
+            value={viewFilter}
+            onChange={setViewFilter}
+            options={[
+              ["project", "项目"],
+              ["active", activeCount > 0 ? `活跃 ${activeCount}` : "活跃"],
+              ["recent", "最近"],
+            ]}
+          />
+        </div>
+      ) : null}
+
       <div className={styles.list}>
-        <SessionList query={query} narrow={props.narrow} />
+        <SessionList query={query} filter={viewFilter} narrow={props.narrow} />
       </div>
 
       {archived.length > 0 && !query.trim() ? (

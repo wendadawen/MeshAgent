@@ -7,4 +7,20 @@ export type FileEntry = { name: string,
 /**
  * 相对会话根目录的正斜杠路径（如 `src/main.rs`）。
  */
-path: string, is_dir: boolean, size: number, };
+path: string, is_dir: boolean, size: number, 
+/**
+ * Git 变更状态（文件直出或目录子树冒泡聚合）：`"M"` / `"A"` / `"U"` / `"R"` / `"D"` / `"C"`，无改动时省略。
+ */
+git_status?: string, 
+/**
+ * 是否命中 `.gitignore` 忽略规则（用于目录树置灰降噪）。
+ */
+git_ignored?: boolean, 
+/**
+ * 当文件仅存在暂存区改动（无工作区未暂存修改）时为 true，供单文件预览直切 Diff 精准选择对比基准。
+ */
+git_staged?: boolean, 
+/**
+ * 相对 Git 仓库根目录的路径（仅当会话根目录位于仓库子目录且条目存在改动时下发，供预览页直查 Diff）。
+ */
+git_path?: string, };

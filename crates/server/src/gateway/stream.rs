@@ -15,7 +15,7 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::router;
 use crate::gateway::stream_sync::{
-    ChildSessionCache, catch_up_step, reject, send_frame, wait_revoked,
+    ChildSessionCache, catch_up_step, forward_latest_ephemeral, reject, send_frame, wait_revoked,
 };
 
 /// 每次断线重连默认最大一次性补齐事件条数。
@@ -362,7 +362,7 @@ async fn run_loop(
             live_frame = next_broadcast(ephemeral), if !catching_up => {
                 match live_frame {
                     Some(Ok(envelope)) => {
-                        if !send_frame(channel.as_ref(), ServerFrame::Event { envelope }).await {
+                        if !forward_latest_ephemeral(channel.as_ref(), state, conn_id, envelope, ephemeral).await {
                             break;
                         }
                     }

@@ -31,12 +31,11 @@ import {
   observeElementResize,
   scheduleScopedTimer,
   viewportKey,
+  type StageFrameSink,
   type WebAttachMeta,
   type WebScopeGuard,
 } from "./webViewport";
 import styles from "./WebTab.module.css";
-
-const EMPTY_FRAME = { src: null as string | null, width: 1280, height: 800 };
 
 function isHubOnline(hubId: string | null): boolean {
   if (!hubId) return false;
@@ -54,12 +53,14 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
   const hasHardwareKeyboard = capabilities().hasHardwareKeyboard;
 
   const [error, setError] = useState<string | null>(null);
-  const [frame, setFrame] = useState(EMPTY_FRAME);
+  const [hasFrame, setHasFrame] = useState(false);
   const [urlInput, setUrlInput] = useState("");
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const frameSinkRef = useRef<StageFrameSink | null>(null);
+  const frameSizeRef = useRef({ width: 1280, height: 800 });
   const urlEditingRef = useRef(false);
   const attachedTabRef = useRef<string | null>(null);
   const pendingNavRef = useRef<{ targetId: string; url: string } | null>(null);
@@ -97,8 +98,9 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     const ownerHubId = metaRef.current.hubId;
     attachedTabRef.current = null;
     metaRef.current = emptyAttachMeta();
+    frameSinkRef.current?.(null);
     if (lifeRef.current.mounted) {
-      setFrame((f) => (f.src ? { ...f, src: null } : f));
+      setHasFrame(false);
     }
     if (!isHubOnline(ownerHubId)) return;
     if (readyId) await detachCdp(readyId).catch(() => undefined);
@@ -112,7 +114,8 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
     void detachCurrent();
     if (!lifeRef.current.mounted) return;
     setError(null);
-    setFrame(EMPTY_FRAME);
+    setHasFrame(false);
+    frameSizeRef.current = { width: 1280, height: 800 };
     setUrlInput("");
     setTextInput("");
     setShowKeyboard(false);
@@ -186,7 +189,9 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       }
       try {
         const vp = computeWebViewport(stageRef.current, capabilities().hasHardwareKeyboard);
-        setFrame({ src: null, width: vp.width, height: vp.height });
+        frameSizeRef.current = { width: vp.width, height: vp.height };
+        frameSinkRef.current?.(null);
+        setHasFrame(false);
         await attachCdp(
           scope.sessionId,
           tabId,
@@ -304,11 +309,16 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         setError(event.detail);
         return;
       }
-      setFrame((prev) => ({
+      const nextWidth = event.width > 0 ? event.width : frameSizeRef.current.width;
+      const nextHeight = event.height > 0 ? event.height : frameSizeRef.current.height;
+      frameSizeRef.current = { width: nextWidth, height: nextHeight };
+      // 帧数据直推送入画布解码槽，避免 30fps 视频流触发 React 整树重渲染。
+      frameSinkRef.current?.({
         src: dataUrlForFrame(event.image_base64),
-        width: event.width > 0 ? event.width : prev.width,
-        height: event.height > 0 ? event.height : prev.height,
-      }));
+        width: nextWidth,
+        height: nextHeight,
+      });
+      setHasFrame(true);
       if (event.target_url && event.target_url !== "about:blank") {
         if (!urlEditingRef.current) setUrlInput(event.target_url);
         if (event.target_url !== metaRef.current.lastSyncedUrl) {
@@ -369,7 +379,6 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
       ? "等待画面…"
       : "输入网址后按回车打开页面";
   const stageScopeKey = `${hubId ?? ""}:${session.id}:${target?.id ?? ""}:${connected ? "1" : "0"}`;
-  const frameSize = { width: frame.width, height: frame.height };
 
   return (
     <div className={styles.root}>
@@ -406,8 +415,8 @@ export function WebTab(props: { session: Session; tab: PanelTabItem }) {
         <WebStage
           stageRef={stageRef}
           attachedTabRef={attachedTabRef}
-          frameSrc={frame.src}
-          frameSize={frameSize}
+          hasFrame={hasFrame}
+          frameSinkRef={frameSinkRef}
           scopeKey={stageScopeKey}
           emptyText={emptyText}
         />

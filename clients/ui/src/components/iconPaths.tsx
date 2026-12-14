@@ -205,6 +205,26 @@ export const ICONS = {
   ),
   download: <path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" />,
   maximize: <path d="M9 4H4v5M15 4h5v5M20 15v5h-5M4 15v5h5" />,
+  collapseAll: (
+    <>
+      <path d="M8 5l4 4 4-4" />
+      <path d="M8 19l4-4 4 4" />
+      <path d="M5 12h14" />
+    </>
+  ),
+  eye: (
+    <>
+      <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </>
+  ),
+  eyeOff: (
+    <>
+      <path d="M3 3l18 18" />
+      <path d="M10.6 6.2A9.8 9.8 0 0 1 12 6c6 0 9.5 6 9.5 6a16.8 16.8 0 0 1-3.3 4" />
+      <path d="M6.4 6.9C4 8.7 2.5 12 2.5 12s3.5 6 9.5 6c1.5 0 2.8-.3 4-.9" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof ICONS;

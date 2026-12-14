@@ -491,6 +491,15 @@ impl WebPreviewManager {
             .map_err(|_| WorkspaceError::Io("CDP 视口队列繁忙或已断开".into()))
     }
 
+    /// 判断指定连接当前是否持有该 CDP 实况标签，供网关单播过滤避免向其他端广播大帧。
+    pub async fn owns_tab(&self, conn_id: uuid::Uuid, tab_id: &str) -> bool {
+        self.cdp_tabs
+            .lock()
+            .await
+            .get(tab_id)
+            .is_some_and(|handle| handle.conn_id == conn_id)
+    }
+
     /// 只回收本连接仍持有的实况流，不影响页面及其他连接接管的新一代流。
     pub async fn detach_for_conn(&self, conn_id: uuid::Uuid) {
         let mut map = self.cdp_tabs.lock().await;

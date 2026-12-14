@@ -72,6 +72,64 @@ pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
     )
 }
 
+/// 从实时通道合并取出当前批次事件：
+/// 1) 过滤掉不属于本连接的 `WebScreencastFrame`，避免把单设备网页实况灌给其它在线端；
+/// 2) 同一 `tab_id` 积压多帧时只保留最新一帧，彻底消除慢网/中继下的画面积压与队头阻塞。
+async fn collect_latest_ephemeral(
+    state: &AppState,
+    conn_id: uuid::Uuid,
+    first: EventEnvelope,
+    rx: &mut Option<broadcast::Receiver<EventEnvelope>>,
+) -> Vec<EventEnvelope> {
+    let mut batch = vec![first];
+    if let Some(receiver) = rx.as_mut() {
+        for _ in 0..64 {
+            match receiver.try_recv() {
+                Ok(env) => batch.push(env),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    *rx = None;
+                    break;
+                }
+            }
+        }
+    }
+    let mut out: Vec<EventEnvelope> = Vec::with_capacity(batch.len());
+    let mut latest_frame_idx: HashMap<String, usize> = HashMap::new();
+    for env in batch {
+        if let Event::WebScreencastFrame { ref tab_id, .. } = env.event {
+            if !state.web_preview.owns_tab(conn_id, tab_id).await {
+                continue;
+            }
+            if let Some(&pos) = latest_frame_idx.get(tab_id) {
+                out[pos] = env;
+            } else {
+                latest_frame_idx.insert(tab_id.clone(), out.len());
+                out.push(env);
+            }
+        } else {
+            out.push(env);
+        }
+    }
+    out
+}
+
+pub(super) async fn forward_latest_ephemeral(
+    channel: &dyn Channel,
+    state: &AppState,
+    conn_id: uuid::Uuid,
+    first: EventEnvelope,
+    rx: &mut Option<broadcast::Receiver<EventEnvelope>>,
+) -> bool {
+    for envelope in collect_latest_ephemeral(state, conn_id, first, rx).await {
+        if !send_frame(channel, ServerFrame::Event { envelope }).await {
+            return false;
+        }
+    }
+    true
+}
+
 /// 告知对端拒绝原因并关闭连接。
 pub(super) async fn reject(channel: &dyn Channel, error: ErrorPayload) {
     let _ = send_frame(channel, ServerFrame::Rejected { error }).await;
@@ -384,6 +442,41 @@ mod tests {
                 )
                 .await
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ephemeral_forwarder_drops_unowned_frames_and_keeps_only_non_frame_control_events()
+    -> Result<(), String> {
+        let (_dir, state) = crate::gateway::tests::test_app_state().await?;
+        let conn_id = uuid::Uuid::new_v4();
+        let (tx, rx) = broadcast::channel(8);
+        let mut rx_opt = Some(rx);
+        let first = EventEnvelope {
+            seq: 0,
+            ts: 1,
+            session_id: Some("s1".into()),
+            event: Event::WebScreencastFrame {
+                tab_id: "other-tab".into(),
+                target_url: String::new(),
+                title: String::new(),
+                image_base64: "stale".into(),
+                width: 800,
+                height: 600,
+            },
+        };
+        let _ = tx.send(EventEnvelope {
+            seq: 0,
+            ts: 2,
+            session_id: Some("s1".into()),
+            event: Event::WebTargetsChanged {
+                owner_id: "s1".into(),
+                active_target_id: Some("t1".into()),
+            },
+        });
+        let out = collect_latest_ephemeral(&state, conn_id, first, &mut rx_opt).await;
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].event, Event::WebTargetsChanged { .. }));
         Ok(())
     }
 }

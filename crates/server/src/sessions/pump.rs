@@ -388,8 +388,11 @@ pub(super) async fn on_turn_finished(
         };
         (collab_parent, finished)
     };
+    let compact_boundary = finished
+        .emit_compact_boundary
+        .then(|| context_boundary(ContextResetKind::Compact));
     let saved = live
-        .persist_snapshot(engine, finished.rev, &finished.session, None)
+        .persist_snapshot(engine, finished.rev, &finished.session, compact_boundary)
         .await;
     let published = publish_turn_finished(
         engine,

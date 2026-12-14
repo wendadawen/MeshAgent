@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine, now_ms};
 use crate::sessions::pump;
+use crate::sessions::telemetry::CompactTurnState;
 
 pub(super) type SessionSnapshot = (u64, Session);
 
@@ -69,6 +70,8 @@ pub(super) struct LiveState {
     pub applied_auto_compact: Option<String>,
     /// 本轮执行中发生切模型/切档位，收尾时清零 `context_limit`，防旧模型尾包污染新模型。
     pub reset_context_on_finish: bool,
+    /// 手动压缩轮次追踪状态（仅 `TurnKind::Compact` 期间为 `Some`）。
+    pub compact_turn: Option<CompactTurnState>,
 }
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
@@ -80,6 +83,7 @@ pub(super) struct FinishedTurn {
     pub duration_ms: u64,
     pub wait_ms: u64,
     pub rev: u64,
+    pub emit_compact_boundary: bool,
 }
 
 impl LiveState {
@@ -146,6 +150,15 @@ impl LiveState {
         if std::mem::take(&mut self.reset_context_on_finish) {
             self.session.context_limit = 0;
         }
+        let emit_compact_boundary = match self.compact_turn.take() {
+            Some(compact) if ok && !interrupted => {
+                if !compact.measured_post {
+                    self.session.context_used = None;
+                }
+                !compact.boundary_emitted
+            }
+            _ => false,
+        };
         let model_label = self
             .turn_model_label
             .take()
@@ -172,6 +185,7 @@ impl LiveState {
             duration_ms,
             wait_ms,
             rev,
+            emit_compact_boundary,
         })
     }
 
@@ -278,6 +292,7 @@ impl LiveSession {
                 mcp_dirty: false,
                 applied_auto_compact: None,
                 reset_context_on_finish: false,
+                compact_turn: None,
             }),
             persist_gate: Mutex::new(0),
             action: Mutex::new(()),

@@ -8,7 +8,7 @@ import { isNativeImeEvent } from "../../components/keys";
 import { MenuItem, Popover } from "../../components/overlays";
 import { registerBackHandler } from "../../state/back";
 import { loadCanvasData } from "../../state/canvas";
-import { useMesh } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { downloadWorkspaceFile } from "../../state/downloads";
 import { formatBytes } from "../../state/format";
@@ -18,12 +18,14 @@ import {
   resolveRelativeWorkspacePath,
 } from "../../state/linkRouter";
 import type { FileContent } from "../../state/types";
-import { copyText, openLightbox, writeClipboard } from "../../state/ui";
+import { copyText, insertToComposer, openLightbox, writeClipboard } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import { EditorOpenMenu } from "./EditorOpenMenu";
+import { FileDiffView } from "./FileDiffView";
 import { FileSearchBar, findMatchingLineNumbers } from "./FileSearchBar";
 import { base64ToBytes, EXT_LANG, fileExt, fileName, parseDelimited } from "./filePreviewHelpers";
+import { formatFileMention } from "./filesTreeHelpers";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 
@@ -35,11 +37,14 @@ export function FilePreviewPane(props: {
   file: FileContent;
   highlightLine?: number;
   highlightEndLine?: number;
+  gitStatus?: string;
+  gitPath?: string;
+  gitStaged?: boolean;
   canStepBack?: boolean;
   onBack: () => void;
   onRefresh: () => void;
 }) {
-  const { file, sessionId, highlightLine: targetLine, highlightEndLine } = props;
+  const { file, sessionId, highlightLine: targetLine, highlightEndLine, gitStatus } = props;
   const ext = fileExt(file.path);
   const isHtml = (ext === "html" || ext === "htm") && !file.binary;
   const isMarkdown = (ext === "md" || ext === "markdown" || ext === "mdx") && !file.binary;
@@ -57,10 +62,12 @@ export function FilePreviewPane(props: {
     file.mime_type && file.mime_type.startsWith("image/") && file.data_base64 && file.binary,
   );
   const hasRichPreview = isHtml || isMarkdown || isSvg || isTable || isCanvas;
+  const canDiff = Boolean(gitStatus && !file.binary && !isAbsoluteFilePath(file.path));
 
-  const [viewMode, setViewMode] = useState<"preview" | "source">(
+  const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(
     hasRichPreview && !targetLine ? "preview" : "source",
   );
+  const [diffTick, setDiffTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -285,7 +292,28 @@ export function FilePreviewPane(props: {
         <span className={styles.previewPath} title={file.path}>
           {isAbsoluteFilePath(file.path) ? fileName(file.path) : file.path}
         </span>
+        {gitStatus && !isAbsoluteFilePath(file.path) ? (
+          <span className={styles.gitChip} data-git={gitStatus}>
+            {gitStatus}
+          </span>
+        ) : null}
         {file.truncated ? <span className={styles.truncChip}>已截断</span> : null}
+        {canDiff ? (
+          <Button
+            size="xs"
+            variant={viewMode === "diff" ? "primary" : "ghost"}
+            onClick={() => {
+              if (viewMode === "diff") {
+                setViewMode(hasRichPreview && !targetLine ? "preview" : "source");
+              } else {
+                closeSearch();
+                setViewMode("diff");
+              }
+            }}
+          >
+            {viewMode === "diff" ? (hasRichPreview ? "预览" : "源码") : "Diff"}
+          </Button>
+        ) : null}
         {hasRichPreview ? (
           <Button
             size="xs"
@@ -298,7 +326,7 @@ export function FilePreviewPane(props: {
             {viewMode === "preview" ? "源码" : "预览"}
           </Button>
         ) : null}
-        {isJson ? (
+        {isJson && viewMode !== "diff" ? (
           <Button size="xs" onClick={() => setPrettyJson((v) => !v)}>
             {prettyJson ? "原文" : "格式化"}
           </Button>
@@ -311,7 +339,7 @@ export function FilePreviewPane(props: {
               if (searchOpen) {
                 setSearchOpen(false);
               } else {
-                if (viewMode === "preview") setViewMode("source");
+                if (viewMode !== "source") setViewMode("source");
                 setSearchOpen(true);
               }
             }}
@@ -337,7 +365,20 @@ export function FilePreviewPane(props: {
                 onClick={() => {
                   closeMore();
                   imageCacheRef.current.clear();
+                  setDiffTick((t) => t + 1);
                   props.onRefresh();
+                }}
+              />
+              <MenuItem
+                icon="inter"
+                label="插入路径到输入框"
+                onClick={() => {
+                  closeMore();
+                  insertToComposer(
+                    sessionId,
+                    formatFileMention(file.path, targetLine, highlightEndLine),
+                  );
+                  toast("已插入路径到输入框", "check");
                 }}
               />
               <MenuItem
@@ -380,7 +421,14 @@ export function FilePreviewPane(props: {
         />
       ) : null}
 
-      {inlinePdf && file.data_base64 ? (
+      {canDiff && viewMode === "diff" ? (
+        <FileDiffView
+          sessionId={sessionId}
+          path={props.gitPath ?? file.path}
+          preferStaged={Boolean(props.gitStaged)}
+          refreshTick={diffTick}
+        />
+      ) : inlinePdf && file.data_base64 ? (
         <Suspense fallback={<div className={styles.empty}>正在加载 PDF…</div>}>
           <PdfPreview base64={file.data_base64} onDownload={handleDownload} />
         </Suspense>

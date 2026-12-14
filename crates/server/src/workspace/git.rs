@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mesh_protocol::GitCommitDetail;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::workspace::git_graph;
@@ -69,11 +69,11 @@ impl GitOps for LocalGitOps {
     }
 }
 
-struct GitOut {
-    truncated: bool,
-    ok: bool,
-    stdout: String,
-    stderr: String,
+pub(super) struct GitOut {
+    pub(super) truncated: bool,
+    pub(super) ok: bool,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
 impl GitOut {
@@ -158,7 +158,12 @@ async fn read_pipes(
     Ok((out, err, false))
 }
 
-async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
+pub(super) async fn run_git_io(
+    dir: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOut, WorkspaceError> {
     let mut cmd = Command::new("git");
     for key in STRIPPED_GIT_ENV {
         cmd.env_remove(key);
@@ -166,7 +171,11 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("GCM_INTERACTIVE", "never")
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .args([
@@ -195,7 +204,8 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
     let mut child = cmd
         .spawn()
         .map_err(|err| WorkspaceError::Git(format!("启动 git 失败: {err}")))?;
-    let result = tokio::time::timeout(GIT_TIMEOUT, async {
+    let result = tokio::time::timeout(timeout, async {
+        let mut stdin = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -204,7 +214,14 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
             .stderr
             .take()
             .ok_or_else(|| std::io::Error::other("缺少错误输出管道"))?;
-        let (out, err, truncated) = read_pipes(stdout, stderr).await?;
+        let write_fut = async {
+            if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin.take()) {
+                let _ = pipe.write_all(bytes).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let ((), read_res) = tokio::join!(write_fut, read_pipes(stdout, stderr));
+        let (out, err, truncated) = read_res?;
         // 先读管道后 wait，截断时保留 Child 的组长编号以便整组回收。
         let ok = truncated || child.wait().await?.success();
         Ok::<_, std::io::Error>((out, err, truncated, ok))
@@ -222,6 +239,10 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
         stdout: String::from_utf8_lossy(&out).into_owned(),
         stderr: String::from_utf8_lossy(&err).into_owned(),
     })
+}
+
+async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, WorkspaceError> {
+    run_git_io(dir, args, None, GIT_TIMEOUT).await
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@ import styles from "./Sidebar.module.css";
 
 const PREVIEW = 3;
 
+export type SessionViewFilter = "project" | "active" | "recent";
+
 interface Group {
   key: string;
   name: string;
@@ -73,7 +75,8 @@ function searchMainSessions(sessions: Session[], q: string): { session: Session;
   return hits;
 }
 
-export function SessionList(props: { query: string; narrow: boolean }) {
+export function SessionList(props: { query: string; filter?: SessionViewFilter; narrow: boolean }) {
+  const filter = props.filter ?? "project";
   const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
@@ -99,15 +102,20 @@ export function SessionList(props: { query: string; narrow: boolean }) {
     setPendingArchive(null);
   }, [hubId]);
 
-  const waitingCollabParents = useMemo(
-    () =>
-      new Set(
-        sessions
-          .filter((s) => s.parent_id && !s.archived && s.status === "waiting_approval")
-          .map((s) => s.parent_id as string),
-      ),
-    [sessions],
-  );
+  const { waitingCollabParents, busyCollabParents } = useMemo(() => {
+    const waiting = new Set<string>();
+    const busy = new Set<string>();
+    for (const s of sessions) {
+      if (!s.parent_id || s.archived) continue;
+      if (s.status === "waiting_approval") {
+        waiting.add(s.parent_id);
+        busy.add(s.parent_id);
+      } else if (s.status === "running") {
+        busy.add(s.parent_id);
+      }
+    }
+    return { waitingCollabParents: waiting, busyCollabParents: busy };
+  }, [sessions]);
 
   const archiveIds = (ids: string[]) => void Promise.allSettled(ids.map((id) => archive(id, true)));
 
@@ -184,6 +192,48 @@ export function SessionList(props: { query: string; narrow: boolean }) {
 
   const needsHuman = (s: Session) =>
     s.status === "waiting_approval" || waitingCollabParents.has(s.id);
+
+  if (filter === "active") {
+    const activeSessions = top
+      .filter(
+        (s) =>
+          s.status === "running" ||
+          s.status === "waiting_approval" ||
+          s.unread ||
+          busyCollabParents.has(s.id),
+      )
+      .sort((a, b) => {
+        const rank = (s: Session) =>
+          needsHuman(s) ? 0 : s.status === "running" || busyCollabParents.has(s.id) ? 1 : 2;
+        return rank(a) - rank(b) || b.updated_at - a.updated_at;
+      });
+    return (
+      <>
+        <div className={styles.sec}>活跃会话</div>
+        {activeSessions.length ? (
+          activeSessions.map((s) => row(s, s.cwd ? baseName(s.cwd) : "无项目"))
+        ) : (
+          <div className={styles.empty}>当前没有进行中或未读会话</div>
+        )}
+        {modal}
+      </>
+    );
+  }
+
+  if (filter === "recent") {
+    const recentRest = top
+      .filter((s) => s.pinned_at === null)
+      .sort((a, b) => b.updated_at - a.updated_at);
+    return (
+      <>
+        {pins.length ? <div className={styles.sec}>置顶</div> : null}
+        {pins.map((s) => row(s, s.cwd ? baseName(s.cwd) : undefined))}
+        {recentRest.length ? <div className={styles.sec}>最近活跃</div> : null}
+        {recentRest.map((s) => row(s, s.cwd ? baseName(s.cwd) : undefined))}
+        {modal}
+      </>
+    );
+  }
 
   return (
     <>

@@ -6,28 +6,29 @@ import { reportError } from "../../state/errors";
 import { copyAsyncText } from "../../state/ui";
 import { extractCdpSelection, sendCdpInput } from "../../state/workspace";
 import type { WebCdpInputEvent } from "../../protocol";
+import { bindStageGestures } from "./webStageGestures";
 import {
-  clampStageZoom,
   clearStageCanvas,
-  computePinchZoom,
+  createContinuousInputQueue,
   IDENTITY_ZOOM,
   keyModifierMask,
   mapStagePoint,
   paintStageCanvas,
   pointerButtonSpec,
   SPECIAL_CDP_KEYS,
-  startPinchGesture,
-  startSingleTouchGesture,
+  type StageFrame,
+  type StageFrameSink,
   type StageZoomState,
-  type TouchGesture,
 } from "./webViewport";
 import styles from "./WebTab.module.css";
 
 interface WebStageProps {
   stageRef: RefObject<HTMLDivElement | null>;
   attachedTabRef: RefObject<string | null>;
-  frameSrc: string | null;
-  frameSize: { width: number; height: number };
+  frameSrc?: string | null;
+  frameSize?: { width: number; height: number };
+  hasFrame?: boolean;
+  frameSinkRef?: RefObject<StageFrameSink | null>;
   scopeKey?: string;
   emptyText?: string;
 }
@@ -42,22 +43,27 @@ interface ActiveDrag {
   lastSentY: number;
 }
 
-interface PendingFrame {
-  src: string;
-  width: number;
-  height: number;
-}
+const DEFAULT_FRAME_SIZE = { width: 1280, height: 800 };
 
 export function WebStage(props: WebStageProps) {
-  const { stageRef, attachedTabRef, frameSrc, frameSize, scopeKey = "", emptyText } = props;
-  const hasFrame = Boolean(frameSrc);
+  const {
+    stageRef,
+    attachedTabRef,
+    frameSrc = null,
+    frameSize = DEFAULT_FRAME_SIZE,
+    hasFrame: hasFrameProp,
+    frameSinkRef,
+    scopeKey = "",
+    emptyText,
+  } = props;
+  const hasFrame = hasFrameProp ?? Boolean(frameSrc);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const imeComposingRef = useRef(false);
   const latestImgRef = useRef<HTMLImageElement | null>(null);
   const scopeSeqRef = useRef(0);
   const decodingRef = useRef(false);
-  const pendingFrameRef = useRef<PendingFrame | null>(null);
+  const pendingFrameRef = useRef<StageFrame | null>(null);
   const zoomRef = useRef<StageZoomState>(IDENTITY_ZOOM);
   const frameSizeRef = useRef(frameSize);
 
@@ -96,12 +102,21 @@ export function WebStage(props: WebStageProps) {
     [attachedTabRef],
   );
 
+  const inputQueueRef = useRef<ReturnType<typeof createContinuousInputQueue> | null>(null);
+  if (!inputQueueRef.current) {
+    inputQueueRef.current = createContinuousInputQueue((tabId, input) => {
+      if (attachedTabRef.current !== tabId) return Promise.resolve();
+      return sendCdpInput(tabId, input).catch(() => undefined);
+    });
+  }
+
   const resetInteractionState = useCallback(() => {
     scopeSeqRef.current += 1;
     decodingRef.current = false;
     pendingFrameRef.current = null;
     latestImgRef.current = null;
     activeDragRef.current = null;
+    inputQueueRef.current?.clear();
     lastClickRef.current = null;
     lastTapAtRef.current = 0;
     zoomRef.current = IDENTITY_ZOOM;
@@ -144,10 +159,10 @@ export function WebStage(props: WebStageProps) {
       if (scopeSeqRef.current !== myScope) return;
       decodingRef.current = false;
       if (ok) {
+        latestImgRef.current = img;
+        frameSizeRef.current = { width: next.width, height: next.height };
         const canvas = canvasRef.current;
         if (canvas) {
-          latestImgRef.current = img;
-          frameSizeRef.current = { width: next.width, height: next.height };
           canvas.style.setProperty("--frame-w", String(Math.max(1, next.width)));
           canvas.style.setProperty("--frame-h", String(Math.max(1, next.height)));
           drawFrame();
@@ -169,201 +184,68 @@ export function WebStage(props: WebStageProps) {
   }, [drawFrame]);
 
   useEffect(() => {
+    if (!frameSinkRef) return;
+    frameSinkRef.current = (frame) => {
+      if (!frame) {
+        resetInteractionState();
+        return;
+      }
+      pendingFrameRef.current = frame;
+      pumpDecode();
+    };
+    return () => {
+      frameSinkRef.current = null;
+    };
+  }, [frameSinkRef, pumpDecode, resetInteractionState]);
+
+  useEffect(() => {
+    if (frameSinkRef && !frameSrc) return;
     if (!frameSrc) {
       resetInteractionState();
       return;
     }
     pendingFrameRef.current = { src: frameSrc, width: frameSize.width, height: frameSize.height };
     pumpDecode();
-  }, [scopeKey, frameSrc, frameSize.width, frameSize.height, pumpDecode, resetInteractionState]);
+  }, [
+    frameSinkRef,
+    scopeKey,
+    frameSrc,
+    frameSize.width,
+    frameSize.height,
+    pumpDecode,
+    resetInteractionState,
+  ]);
 
-  // 面板拖拽调宽时即时重绘画布，防止静态画面拉伸或发虚。
+  // 画布首次挂载或面板拖拽调宽时即时重绘最新解码帧，避免首帧竞态与拉伸发虚。
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || typeof ResizeObserver === "undefined") return;
+    if (!canvas) return;
+    if (latestImgRef.current) {
+      canvas.style.setProperty("--frame-w", String(Math.max(1, frameSizeRef.current.width)));
+      canvas.style.setProperty("--frame-h", String(Math.max(1, frameSizeRef.current.height)));
+      drawFrame();
+    }
+    if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => drawFrame());
     ro.observe(canvas);
     return () => ro.disconnect();
   }, [scopeKey, hasFrame, drawFrame]);
 
-  // 非被动 60Hz rAF 合并滚轮 + 移动端双指缩放/平移/单指滚页与点击手势（依赖 hasFrame 而非 frameSrc，绝不丢帧）。
+  // 非被动 60Hz rAF 合并滚轮 + 移动端双指缩放/平移/单指滚页与点击手势（依赖 hasFrame 而非帧内容，绝不丢帧）。
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let rafId = 0;
-    let pendingTabId: string | null = null;
-    let pendingDx = 0;
-    let pendingDy = 0;
-    let pendingX = 0;
-    let pendingY = 0;
-    let gesture: TouchGesture | null = null;
-
-    const flushWheel = () => {
-      rafId = 0;
-      const tabId = pendingTabId;
-      const dx = Math.round(pendingDx);
-      const dy = Math.round(pendingDy);
-      pendingTabId = null;
-      pendingDx = 0;
-      pendingDy = 0;
-      if (!tabId || attachedTabRef.current !== tabId || (dx === 0 && dy === 0)) return;
-      sendInput(
-        tabId,
-        { kind: "wheel", x: pendingX, y: pendingY, delta_x: dx, delta_y: dy },
-        false,
-      );
-    };
-
-    const scheduleWheel = (tabId: string, x: number, y: number, dx: number, dy: number) => {
-      if (pendingTabId && pendingTabId !== tabId) {
-        pendingDx = 0;
-        pendingDy = 0;
-      }
-      pendingTabId = tabId;
-      pendingX = x;
-      pendingY = y;
-      pendingDx += dx;
-      pendingDy += dy;
-      if (!rafId) {
-        rafId = window.requestAnimationFrame(flushWheel);
-      }
-    };
-
-    const onWheel = (e: WheelEvent) => {
-      const id = attachedTabRef.current;
-      if (!id) return;
-      const pt = mapStagePoint(canvas, e.clientX, e.clientY, frameSizeRef.current, zoomRef.current);
-      if (!pt) return;
-      e.preventDefault();
-      const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 400 : 1;
-      scheduleWheel(id, pt.x, pt.y, e.deltaX * unit, e.deltaY * unit);
-    };
-
-    const beginPinch = (a: Touch, b: Touch) => {
-      gesture = startPinchGesture(
-        attachedTabRef.current,
-        canvas.getBoundingClientRect(),
-        a,
-        b,
-        zoomRef.current,
-      );
-    };
-
-    const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length >= 2) {
-        const a = e.touches[0];
-        const b = e.touches[1];
-        if (a && b) beginPinch(a, b);
-        return;
-      }
-      const t = e.touches[0];
-      if (!t) return;
-      gesture = startSingleTouchGesture(attachedTabRef.current, t, zoomRef.current);
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      if (e.touches.length >= 2) {
-        const a = e.touches[0];
-        const b = e.touches[1];
-        if (!a || !b) return;
-        if (e.cancelable) e.preventDefault();
-        if (!gesture || gesture.mode !== "pinch") {
-          beginPinch(a, b);
-          return;
-        }
-        const clamped = computePinchZoom(rect, gesture, a, b);
-        zoomRef.current = clamped;
-        setZoomPercent(Math.round(clamped.scale * 100));
-        drawFrame();
-        return;
-      }
-      const t = e.touches[0];
-      if (!t || !gesture) return;
-      if (gesture.mode === "pinch" || gesture.mode === "pinch-settled") {
-        if (e.cancelable) e.preventDefault();
-        return;
-      }
-      const stepX = t.clientX - gesture.lastX;
-      const stepY = t.clientY - gesture.lastY;
-      if (
-        !gesture.moved &&
-        Math.hypot(t.clientX - gesture.startX, t.clientY - gesture.startY) <= 7
-      ) {
-        return;
-      }
-      gesture.moved = true;
-      gesture.lastX = t.clientX;
-      gesture.lastY = t.clientY;
-      if (e.cancelable) e.preventDefault();
-
-      if (gesture.mode === "pan") {
-        const cur = zoomRef.current;
-        zoomRef.current = clampStageZoom(rect, cur.scale, cur.tx + stepX, cur.ty + stepY);
-        drawFrame();
-        return;
-      }
-      const pt = mapStagePoint(canvas, t.clientX, t.clientY, frameSizeRef.current, zoomRef.current);
-      if (pt && gesture.tabId && attachedTabRef.current === gesture.tabId) {
-        scheduleWheel(gesture.tabId, pt.x, pt.y, -stepX * 1.6, -stepY * 1.6);
-      }
-    };
-
-    const onTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length > 0) {
-        if (gesture?.mode === "pinch") {
-          gesture.mode = "pinch-settled";
-        }
-        return;
-      }
-      const g = gesture;
-      gesture = null;
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-        flushWheel();
-      }
-      if (!g || g.moved || g.mode === "pinch" || g.mode === "pinch-settled") return;
-      if (e.cancelable) e.preventDefault();
-      const now = Date.now();
-      if (zoomRef.current.scale > 1.02 && now - lastTapAtRef.current < 300) {
-        lastTapAtRef.current = 0;
-        zoomRef.current = IDENTITY_ZOOM;
-        setZoomPercent(100);
-        drawFrame();
-        return;
-      }
-      lastTapAtRef.current = now;
-      if (!g.tabId || attachedTabRef.current !== g.tabId) return;
-      const pt = mapStagePoint(canvas, g.startX, g.startY, frameSizeRef.current, zoomRef.current);
-      if (!pt) return;
-      sendInput(g.tabId, { kind: "click", x: pt.x, y: pt.y, button: "left" });
-    };
-
-    const onTouchCancel = () => {
-      gesture = null;
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-        flushWheel();
-      }
-    };
-
-    canvas.addEventListener("wheel", onWheel, { passive: false });
-    canvas.addEventListener("touchstart", onTouchStart, { passive: true });
-    canvas.addEventListener("touchmove", onTouchMove, { passive: false });
-    canvas.addEventListener("touchend", onTouchEnd, { passive: false });
-    canvas.addEventListener("touchcancel", onTouchCancel, { passive: true });
-    return () => {
-      gesture = null;
-      pendingTabId = null;
-      pendingDx = 0;
-      pendingDy = 0;
-      if (rafId) window.cancelAnimationFrame(rafId);
-      canvas.removeEventListener("wheel", onWheel);
-      canvas.removeEventListener("touchstart", onTouchStart);
-      canvas.removeEventListener("touchmove", onTouchMove);
-      canvas.removeEventListener("touchend", onTouchEnd);
-      canvas.removeEventListener("touchcancel", onTouchCancel);
-    };
+    return bindStageGestures({
+      canvas,
+      attachedTabRef,
+      frameSizeRef,
+      zoomRef,
+      lastTapAtRef,
+      setZoomPercent,
+      drawFrame,
+      pushWheel: (tabId, x, y, dx, dy) => inputQueueRef.current?.pushWheel(tabId, x, y, dx, dy),
+      sendInput,
+    });
   }, [scopeKey, attachedTabRef, hasFrame, drawFrame, sendInput]);
 
   const focusImeAt = (clientX: number, clientY: number) => {
@@ -436,7 +318,7 @@ export function WebStage(props: WebStageProps) {
       drag.lastSentY = pt.y;
     }
     const buttons = drag ? e.buttons || drag.mask : 0;
-    sendInput(id, { kind: "mouse_move", x: pt.x, y: pt.y, buttons }, false);
+    inputQueueRef.current?.pushMove(id, pt.x, pt.y, buttons);
   };
 
   const finishPointerDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {

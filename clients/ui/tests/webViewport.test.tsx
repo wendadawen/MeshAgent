@@ -9,6 +9,7 @@ import { useMesh } from "../src/state/store";
 import type { PanelTabItem } from "../src/state/types";
 import { WebStage } from "../src/views/workspace/WebStage";
 import { WebTab } from "../src/views/workspace/WebTab";
+import { createContinuousInputQueue } from "../src/views/workspace/webViewport";
 
 describe("网页视口恢复", () => {
   let stopConnection: (() => void) | undefined;
@@ -166,6 +167,29 @@ describe("网页视口恢复", () => {
     fireEvent.click(view.getByText("重试连接"));
     await waitFor(() => expect(attempts).toBe(2));
     await waitFor(() => expect(view.queryByText(/网页连接失败/)).toBeNull());
+  });
+
+  it("连续滚轮与指针移动在上一笔 RPC 在途期间自动合并，绝不堆叠并发请求", async () => {
+    const sent: Array<{ tabId: string; input: unknown }> = [];
+    const gates: Array<() => void> = [];
+    const queue = createContinuousInputQueue(
+      (tabId, input) =>
+        new Promise<void>((resolve) => {
+          sent.push({ tabId, input });
+          gates.push(resolve);
+        }),
+    );
+
+    queue.pushWheel("tab-1", 10, 20, 0, 100);
+    queue.pushWheel("tab-1", 10, 30, 5, 80);
+    queue.pushWheel("tab-1", 10, 40, -2, 60);
+    // 第 1 笔在途时，后续两笔累计成 1 笔待发，不会同时发出 3 个并发 RPC。
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.input).toMatchObject({ kind: "wheel", delta_x: 0, delta_y: 100 });
+
+    gates.shift()?.();
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]?.input).toMatchObject({ kind: "wheel", x: 10, y: 40, delta_x: 3, delta_y: 140 });
   });
 });
 

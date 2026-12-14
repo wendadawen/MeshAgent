@@ -121,7 +121,7 @@ const EntryView = memo(function EntryView(props: {
   const { entry } = props;
   switch (entry.kind) {
     case "user":
-      return <UserMessage entry={entry} />;
+      return <UserMessage entry={entry} searching={props.searching} />;
     case "turn":
       return (
         <TurnView

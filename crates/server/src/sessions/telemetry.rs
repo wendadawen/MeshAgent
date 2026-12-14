@@ -10,6 +10,33 @@ use crate::sessions::live::LiveSession;
 
 const MAX_CONTEXT_SAMPLES: usize = 200;
 
+/// 手动压缩轮次追踪：过滤仅反映「旧上下文 + 摘要输出」的膨胀上报，并在缺省边界时收尾补记。
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CompactTurnState {
+    pub pre_used: Option<u64>,
+    pub measured_post: bool,
+    pub boundary_emitted: bool,
+}
+
+impl CompactTurnState {
+    /// 校验压缩轮次内的上下文更新：过滤掉 ≥ 压缩前水位的摘要调用膨胀值。
+    pub(super) fn observe(
+        &mut self,
+        used: Option<u64>,
+        reset: Option<ContextResetKind>,
+    ) -> Option<u64> {
+        if reset == Some(ContextResetKind::Compact) {
+            self.boundary_emitted = true;
+        }
+        let u = used?;
+        if self.pre_used.is_some_and(|pre| pre > 0 && u >= pre) {
+            return None;
+        }
+        self.measured_post = true;
+        Some(u)
+    }
+}
+
 pub(super) fn context_boundary(reset: ContextResetKind) -> Event {
     Event::ContextUpdated {
         used: 0,
@@ -27,10 +54,15 @@ pub(super) async fn on_context(
     limit: Option<u64>,
     reset: Option<ContextResetKind>,
 ) -> Result<(), SessionError> {
-    let (rev, session) = {
+    let ((rev, session), effective_used) = {
         let mut state = live.inner.lock().await;
+        let effective_used = if let Some(compact) = state.compact_turn.as_mut() {
+            compact.observe(used, reset)
+        } else {
+            used
+        };
         // 压缩边界可晚于压缩后的水位事件。记下事实，保留最近一次真实测量。
-        let next_used = used.or(state.session.context_used);
+        let next_used = effective_used.or(state.session.context_used);
         let next_limit = limit
             .filter(|&n| n > 0)
             .unwrap_or(state.session.context_limit);
@@ -43,12 +75,12 @@ pub(super) async fn on_context(
         state.session.context_used = next_used;
         state.session.context_limit = next_limit;
         state.session.updated_at = now_ms();
-        state.snapshot()
+        (state.snapshot(), effective_used)
     };
-    let event = (used.is_some() || reset.is_some()).then_some(Event::ContextUpdated {
-        used: used.unwrap_or_default(),
+    let event = (effective_used.is_some() || reset.is_some()).then_some(Event::ContextUpdated {
+        used: effective_used.unwrap_or_default(),
         limit: session.context_limit,
-        measured: Some(used.is_some()),
+        measured: Some(effective_used.is_some()),
         reset,
     });
     live.persist_snapshot(engine, rev, &session, event).await
@@ -302,5 +334,78 @@ mod tests {
                 .iter()
                 .any(|p| p.used == 28_000 && p.reset == Some(ContextResetKind::Compact))
         );
+    }
+
+    #[tokio::test]
+    async fn compact_turn_state_filters_inflated_summary_usage_and_emits_fallback_boundary() {
+        let make_live = |pre_used: Option<u64>| {
+            LiveSession::new(mesh_protocol::Session {
+                id: "s-compact".into(),
+                title: "压缩测试".into(),
+                provider: mesh_protocol::ProviderKind::Agy,
+                model: "gemini-4-neon".into(),
+                effort: None,
+                fast: false,
+                thinking: false,
+                context_tier: None,
+                agent_models: std::collections::BTreeMap::new(),
+                cwd: Some("/tmp".into()),
+                permission: mesh_protocol::PermissionMode::Auto,
+                status: mesh_protocol::SessionStatus::Running,
+                external_id: None,
+                context_used: pre_used,
+                context_limit: 1_048_576,
+                parent_id: None,
+                created_at: 1,
+                updated_at: 1,
+                archived: false,
+                pinned_at: None,
+                unread: false,
+                process_alive: true,
+            })
+        };
+
+        // 1) 摘要调用消耗 516_730 >= 510_849 被过滤，收尾清零水位并补发压缩边界。
+        let live1 = make_live(Some(510_849));
+        let mut st1 = live1.inner.lock().await;
+        st1.turn_id = Some("t1".into());
+        st1.turn_kind = Some(mesh_protocol::TurnKind::Compact);
+        st1.compact_turn = Some(CompactTurnState {
+            pre_used: Some(510_849),
+            measured_post: false,
+            boundary_emitted: false,
+        });
+        assert_eq!(
+            st1.compact_turn
+                .as_mut()
+                .unwrap()
+                .observe(Some(516_730), None),
+            None
+        );
+        let fin1 = st1.finish_turn_state(true, false).expect("压缩收尾");
+        assert_eq!(fin1.session.context_used, None);
+        assert!(fin1.emit_compact_boundary);
+        drop(st1);
+
+        // 2) 真正下降的压缩后水位（18_500 < 510_849）与显式压缩边界原样保留。
+        let live2 = make_live(Some(510_849));
+        let mut st2 = live2.inner.lock().await;
+        st2.turn_id = Some("t2".into());
+        st2.turn_kind = Some(mesh_protocol::TurnKind::Compact);
+        st2.compact_turn = Some(CompactTurnState {
+            pre_used: Some(510_849),
+            measured_post: false,
+            boundary_emitted: false,
+        });
+        let post = st2
+            .compact_turn
+            .as_mut()
+            .unwrap()
+            .observe(Some(18_500), Some(ContextResetKind::Compact));
+        assert_eq!(post, Some(18_500));
+        st2.session.context_used = post;
+        let fin2 = st2.finish_turn_state(true, false).expect("压缩收尾");
+        assert_eq!(fin2.session.context_used, Some(18_500));
+        assert!(!fin2.emit_compact_boundary);
     }
 }

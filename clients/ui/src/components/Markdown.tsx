@@ -39,6 +39,41 @@ interface MarkdownRuntime {
 }
 
 const MarkdownCtx = createContext<MarkdownRuntime>({ streaming: false });
+const InPreCtx = createContext(false);
+const InLinkCtx = createContext(false);
+
+const BARE_FILE_EXT_RE =
+  /\.(?:tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|kts|swift|c|cc|cpp|h|hpp|css|scss|less|html?|vue|svelte|jsonc?|toml|ya?ml|mdx?|sh|bash|zsh|sql|xml|svg|csv|tsv|pdf|txt|lock|proto|gradle|ini|cfg|conf|env|dockerfile|makefile)$/i;
+const BARE_KNOWN_NAMES = new Set([
+  "Makefile",
+  "Dockerfile",
+  "Cargo.toml",
+  "Cargo.lock",
+  "package.json",
+  "tsconfig.json",
+  "README.md",
+  "LICENSE",
+]);
+const INLINE_PATH_SUFFIX_RE = /(?::L?\d+(?::\d+|-L?\d+)?|#L?\d+(?:-L?\d+)?)$/i;
+
+/** 识别行内反引号中的工作区文件路径（可选行号/范围），严格排除命令行、版本号与常见方法调用。 */
+export function looksLikeWorkspaceFileRef(raw: string): boolean {
+  const text = raw.trim();
+  if (text.length < 3 || text.length > 260) return false;
+  if (/[\s\u0000-\u001f\u007f<>|`"'?*\\]/.test(text)) return false;
+  if (/^(?:https?:|mailto:|tel:|javascript:|vbscript:|data:|blob:|[-$@#~])/.test(text)) {
+    return false;
+  }
+  if (text.includes("://") || text.includes("..")) return false;
+  const base = text.replace(INLINE_PATH_SUFFIX_RE, "");
+  if (!base || base.endsWith("/") || /^v?\d+(?:\.\d+)+$/i.test(base)) return false;
+  if (base.includes("/")) {
+    const seg = base.split("/").pop() ?? "";
+    if (!seg || seg === ".") return false;
+    return BARE_FILE_EXT_RE.test(seg) || BARE_KNOWN_NAMES.has(seg);
+  }
+  return BARE_FILE_EXT_RE.test(base) || BARE_KNOWN_NAMES.has(base);
+}
 
 function textOf(node: HastNode | undefined): string {
   if (!node) return "";
@@ -79,7 +114,9 @@ function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
           {copied ? "已复制" : "复制"}
         </button>
       </div>
-      <pre className={styles.pre}>{props.children}</pre>
+      <pre className={styles.pre}>
+        <InPreCtx.Provider value={true}>{props.children}</InPreCtx.Provider>
+      </pre>
     </div>
   );
 }
@@ -173,7 +210,7 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
         }
       }}
     >
-      {props.children}
+      <InLinkCtx.Provider value={true}>{props.children}</InLinkCtx.Provider>
     </a>
   );
 }
@@ -206,11 +243,35 @@ function SafeImage(props: { src?: string; alt?: string }) {
   return <img src={resolved} alt={props.alt ?? ""} loading="lazy" />;
 }
 
+function InlineCode(props: { className?: string; children?: ReactNode }) {
+  const inPre = useContext(InPreCtx);
+  const inLink = useContext(InLinkCtx);
+  const { onOpenLink } = useContext(MarkdownCtx);
+  if (inPre || inLink || !onOpenLink || props.className) {
+    return <code className={props.className}>{props.children}</code>;
+  }
+  const raw = typeof props.children === "string" ? props.children.trim() : "";
+  if (!raw || !looksLikeWorkspaceFileRef(raw)) {
+    return <code>{props.children}</code>;
+  }
+  return (
+    <button
+      type="button"
+      className={styles.codeLink}
+      title={`打开 ${raw}`}
+      onClick={() => onOpenLink(raw)}
+    >
+      <code>{raw}</code>
+    </button>
+  );
+}
+
 /** 保持静态稳定引用，杜绝流式输出结束时 React 整棵卸载重挂载代码块、表格与 Mermaid 图表。 */
 const MARKDOWN_COMPONENTS: Components = {
   pre: ({ node, children }) => (
     <CodeBlock node={node as HastNode | undefined}>{children}</CodeBlock>
   ),
+  code: ({ className, children }) => <InlineCode className={className}>{children}</InlineCode>,
   table: ({ children }) => (
     <div className={styles.tableWrap}>
       <table>{children}</table>

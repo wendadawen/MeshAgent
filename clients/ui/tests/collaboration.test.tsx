@@ -151,16 +151,25 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
         <ChatView narrow={narrow} collapsed={false} onExpand={() => {}} />,
       );
       const collab = screen.getByRole("region", { name: "协作会话" });
-      expect(within(collab).getByText("2/4")).toBeTruthy();
+      // 默认聚焦当前未结清批次（3项：进行中1、出错1、待回执完成1），已结清1项自动归入历史。
+      expect(within(collab).getByText("1/3")).toBeTruthy();
       expect(within(collab).getByText(/进行中 1/)).toBeTruthy();
       expect(within(collab).getByText(/出错 1/)).toBeTruthy();
+      expect(within(collab).getByText(/历史 1/)).toBeTruthy();
       expect(within(collab).queryByText(/已完成/)).toBeNull();
       expect(within(collab).queryByText(/共 8 轮/)).toBeNull();
+      expect(within(collab).queryByRole("button", { name: "停止全部" })).toBeNull();
       expect(container.querySelectorAll("[data-entry-key]")).toHaveLength(2);
       // 折叠态不触发按轮读取
       expect(calls.some((c) => c.type === "get_collab_turn_events")).toBe(false);
 
       fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
+      // 展开先展示当前批次（按运行中 -> 出错 -> 已完成排序），历史项折叠于「历史协作（1）」。
+      const activeIds = [...collab.querySelectorAll("[data-collab-child]")].map((el) =>
+        el.getAttribute("data-collab-child"),
+      );
+      expect(activeIds).toEqual(["s-collab-4", "s-collab-3", "s-collab-2"]);
+      fireEvent.click(within(collab).getByRole("button", { name: /历史协作（1）/ }));
       expect(collab.querySelectorAll("[data-collab-child]")).toHaveLength(4);
       fireEvent.click(within(collab).getByRole("button", { name: /手机视口/ }));
       fireEvent.click(within(collab).getByRole("button", { name: /第 2 轮/ }));
@@ -241,11 +250,15 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     );
     expect(invokeSpy.mock.calls.some(([, c]) => c.type === "interrupt_session_all")).toBe(false);
 
-    // 父空闲子仍忙（s-collab-4 运行中）：仍可点击停止全部
+    // 父空闲子仍忙（s-collab-4 运行中）：折叠条不放停止全部，展开后支持单项停止与停止全部。
     invokeSpy.mockClear();
     setSessionStatus(COLLAB_PARENT_ID, "idle");
     expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "停止全部" }));
+    expect(screen.queryByRole("button", { name: "停止全部" })).toBeNull();
+
+    const collab = screen.getByRole("region", { name: "协作会话" });
+    fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
+    fireEvent.click(within(collab).getByRole("button", { name: "停止全部" }));
     await waitFor(() =>
       expect(invokeSpy).toHaveBeenCalledWith(MOCK_HUB_ID, {
         type: "interrupt_session_all",
@@ -286,6 +299,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
 
     render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /协作/ }));
+    fireEvent.click(screen.getByRole("button", { name: /历史协作（1）/ }));
     fireEvent.click(screen.getByRole("button", { name: /协议核对/ }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
 

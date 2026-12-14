@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use mesh_protocol::{DirEntryInfo, FileChunk, FileContent, FileEntry, FileSearchMatch};
 
 use crate::workspace::external_files;
+use crate::workspace::files_git;
 use crate::workspace::traits::{DirListing, FileSystem, WorkspaceError};
 
 use super::file_content::{is_probably_binary, read_file_chunk, read_file_content};
@@ -213,6 +214,10 @@ impl FileSystem for LocalFileSystem {
                 } else {
                     child_meta.len()
                 },
+                git_status: None,
+                git_ignored: false,
+                git_staged: false,
+                git_path: None,
             });
         }
         entries.sort_by(|a, b| {
@@ -220,6 +225,7 @@ impl FileSystem for LocalFileSystem {
                 .cmp(&a.is_dir)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+        files_git::annotate_entries(&canon_root, &target, &self.data_dir, &mut entries).await;
         Ok(entries)
     }
 

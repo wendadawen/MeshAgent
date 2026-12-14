@@ -135,6 +135,19 @@
   font-weight: 600;
 }
 
+.filterWrap {
+  flex: none;
+  padding: 2px 10px 4px;
+}
+
+.filterWrap > div {
+  width: 100%;
+}
+
+.filterWrap button {
+  flex: 1;
+}
+
 .list {
   flex: 1;
   min-height: 0;

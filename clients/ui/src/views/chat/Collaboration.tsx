@@ -1,20 +1,22 @@
-// 主对话协作区：紧凑极简卡片，单行汇总状态、展开平铺各项与各轮只读过程，支持明确停止全部。
+// 主对话协作区：紧凑极简卡片，默认聚焦当前活跃批次并自动收纳已结清历史，支持单项与批量停止。
 
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard } from "../../components/ToolCard";
-import { Button, Tag } from "../../components/controls";
+import { Button, IconButton, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
-import { interruptAll } from "../../state/actions";
+import { interrupt, interruptAll } from "../../state/actions";
 import {
   canInterruptAll,
+  canInterruptChild,
   childState,
   collabTurnKey,
   EMPTY_COLLAB,
   EMPTY_TURN_EVENTS,
   isCollabAllSettledAndHandled,
   loadCollabTurnEvents,
+  partitionCollabChildren,
   refreshCollabIfDirty,
   summarizeCollab,
   type ChildState,
@@ -47,15 +49,35 @@ export function Collaboration({ session }: { session: Session }) {
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
   const children = useMesh((s) => s.collabs[session.id] ?? EMPTY_COLLAB);
   const [open, setOpen] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [openChild, setOpenChild] = useState<Record<string, boolean>>({});
   const [openTurn, setOpenTurn] = useState<Record<string, boolean>>({});
   const [busyStop, setBusyStop] = useState(false);
+  const [stoppingChild, setStoppingChild] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (connected && dirty && !session.parent_id) void refreshCollabIfDirty(session.id);
   }, [connected, dirty, session.id, session.parent_id]);
 
-  const stats = useMemo(() => summarizeCollab(children), [children]);
+  const { active, history } = useMemo(() => partitionCollabChildren(children), [children]);
+  const hasActiveBatch = active.length > 0;
+  const stats = useMemo(
+    () => summarizeCollab(hasActiveBatch ? active : children),
+    [hasActiveBatch, active, children],
+  );
+  const canStopAll = canInterruptAll(session, children);
+
+  const handleStopChild = useCallback((childId: string) => {
+    setStoppingChild((m) => (m[childId] ? m : { ...m, [childId]: true }));
+    void interrupt(childId).finally(() => {
+      setStoppingChild((m) => {
+        if (!m[childId]) return m;
+        const { [childId]: _removed, ...rest } = m;
+        return rest;
+      });
+    });
+  }, []);
+
   if (
     session.parent_id ||
     children.length === 0 ||
@@ -63,6 +85,14 @@ export function Collaboration({ session }: { session: Session }) {
   ) {
     return null;
   }
+
+  const primaryList = hasActiveBatch ? active : history;
+  const busyHint =
+    stats.running > 0 && stats.waiting > 0
+      ? `${stats.running} 项运行中 · ${stats.waiting} 项待处理`
+      : stats.waiting > 0
+        ? `${stats.waiting} 项待处理`
+        : `${stats.running} 项运行中`;
 
   return (
     <section className={styles.panel} aria-label="协作会话">
@@ -81,52 +111,103 @@ export function Collaboration({ session }: { session: Session }) {
             {stats.done}/{stats.total}
           </span>
           <span className={styles.counts}>
-            {stats.running > 0 ? (
-              <span className={styles.active}>· 进行中 {stats.running}</span>
-            ) : null}
             {stats.waiting > 0 ? (
               <span className={styles.warn}>· 待处理 {stats.waiting}</span>
+            ) : null}
+            {stats.running > 0 ? (
+              <span className={styles.active}>· 进行中 {stats.running}</span>
             ) : null}
             {stats.error > 0 ? <span className={styles.error}>· 出错 {stats.error}</span> : null}
             {stats.interrupted > 0 ? (
               <span className={styles.muted}>· 已中断 {stats.interrupted}</span>
             ) : null}
+            {hasActiveBatch && history.length > 0 ? (
+              <span className={styles.muted}>· 历史 {history.length}</span>
+            ) : null}
           </span>
         </button>
-        {canInterruptAll(session, children) ? (
-          <Button
-            variant="danger"
-            size="xs"
-            className={styles.stopBtn}
-            disabled={!connected || busyStop}
-            title="停止全部协作"
-            onClick={() => {
-              setBusyStop(true);
-              void interruptAll(session.id).finally(() => setBusyStop(false));
-            }}
-          >
-            <Icon name="stop" size={11} />
-            停止全部
-          </Button>
-        ) : null}
       </div>
 
       {open ? (
-        <ul className={styles.list} aria-label="协作项列表">
-          {children.map((child) => (
-            <ChildRow
-              key={child.child_id}
-              hubId={hubId}
-              parent={session}
-              child={child}
-              open={Boolean(openChild[child.child_id])}
-              openTurn={openTurn}
-              connected={connected}
-              onToggle={() => setOpenChild((m) => ({ ...m, [child.child_id]: !m[child.child_id] }))}
-              onToggleTurn={(k) => setOpenTurn((m) => ({ ...m, [k]: !m[k] }))}
-            />
-          ))}
-        </ul>
+        <div className={styles.drawer}>
+          {canStopAll ? (
+            <div className={styles.toolbar}>
+              <span className={styles.toolbarHint}>{busyHint}</span>
+              <button
+                type="button"
+                className={styles.stopAllBtn}
+                disabled={!connected || busyStop}
+                title="停止主会话及全部运行中的协作"
+                onClick={() => {
+                  setBusyStop(true);
+                  void interruptAll(session.id).finally(() => setBusyStop(false));
+                }}
+              >
+                <Icon name="stop" size={11} />
+                停止全部
+              </button>
+            </div>
+          ) : null}
+
+          <div className={styles.scrollBody}>
+            <ul className={styles.list} aria-label="协作项列表">
+              {primaryList.map((child) => (
+                <ChildRow
+                  key={child.child_id}
+                  hubId={hubId}
+                  parent={session}
+                  child={child}
+                  open={Boolean(openChild[child.child_id])}
+                  openTurn={openTurn}
+                  connected={connected}
+                  stopping={Boolean(stoppingChild[child.child_id])}
+                  onToggle={() =>
+                    setOpenChild((m) => ({ ...m, [child.child_id]: !m[child.child_id] }))
+                  }
+                  onToggleTurn={(k) => setOpenTurn((m) => ({ ...m, [k]: !m[k] }))}
+                  onStop={() => handleStopChild(child.child_id)}
+                />
+              ))}
+            </ul>
+
+            {hasActiveBatch && history.length > 0 ? (
+              <div className={styles.historyBlock}>
+                <button
+                  type="button"
+                  className={styles.historyToggle}
+                  aria-expanded={showHistory}
+                  onClick={() => setShowHistory((v) => !v)}
+                >
+                  <span className={styles.chev}>
+                    <Icon name={showHistory ? "chevD" : "chevR"} size={12} />
+                  </span>
+                  <span>历史协作（{history.length}）</span>
+                </button>
+                {showHistory ? (
+                  <ul className={styles.list} aria-label="历史协作列表">
+                    {history.map((child) => (
+                      <ChildRow
+                        key={child.child_id}
+                        hubId={hubId}
+                        parent={session}
+                        child={child}
+                        open={Boolean(openChild[child.child_id])}
+                        openTurn={openTurn}
+                        connected={connected}
+                        stopping={Boolean(stoppingChild[child.child_id])}
+                        onToggle={() =>
+                          setOpenChild((m) => ({ ...m, [child.child_id]: !m[child.child_id] }))
+                        }
+                        onToggleTurn={(k) => setOpenTurn((m) => ({ ...m, [k]: !m[k] }))}
+                        onStop={() => handleStopChild(child.child_id)}
+                      />
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
       ) : null}
     </section>
   );
@@ -139,38 +220,56 @@ function ChildRow(props: {
   open: boolean;
   openTurn: Record<string, boolean>;
   connected: boolean;
+  stopping: boolean;
   onToggle: () => void;
   onToggleTurn: (turnKey: string) => void;
+  onStop: () => void;
 }) {
   const { child, parent } = props;
   const models = useModels(child.provider);
   const [badgeText, badgeCls] = STATE_VIEW[childState(child)];
   const modelText = modelLabel(models, child.model, null, false);
+  const titleText = child.title || "未命名协作";
+  const canStop = canInterruptChild(parent, child);
 
   return (
     <li className={styles.item} data-collab-child={child.child_id}>
-      <button
-        type="button"
-        className={styles.childBtn}
-        aria-expanded={props.open}
-        onClick={props.onToggle}
-      >
-        <span className={styles.childTop}>
-          <span className={styles.chev}>
-            <Icon name={props.open ? "chevD" : "chevR"} size={12} />
+      <div className={styles.childRowHead}>
+        <button
+          type="button"
+          className={styles.childBtn}
+          aria-expanded={props.open}
+          onClick={props.onToggle}
+        >
+          <span className={styles.childTop}>
+            <span className={styles.chev}>
+              <Icon name={props.open ? "chevD" : "chevR"} size={12} />
+            </span>
+            <VendorMark kind={child.provider} size="mark" />
+            <span className={styles.name}>{titleText}</span>
+            <span className={`${styles.badge} ${styles[badgeCls]}`}>{badgeText}</span>
           </span>
-          <VendorMark kind={child.provider} size="mark" />
-          <span className={styles.name}>{child.title || "未命名协作"}</span>
-          <span className={`${styles.badge} ${styles[badgeCls]}`}>{badgeText}</span>
-        </span>
-        <span className={styles.childSub}>
-          <span className={styles.model}>{modelText}</span>
-          {child.turns.length > 0 ? (
-            <span className={styles.roundsCount}>· {child.turns.length} 轮</span>
-          ) : null}
-          {child.archived ? <Tag>已归档</Tag> : null}
-        </span>
-      </button>
+          <span className={styles.childSub}>
+            <span className={styles.model}>{modelText}</span>
+            {child.turns.length > 0 ? (
+              <span className={styles.roundsCount}>· {child.turns.length} 轮</span>
+            ) : null}
+            {child.archived ? <Tag>已归档</Tag> : null}
+          </span>
+        </button>
+        {canStop ? (
+          <IconButton
+            size="sm"
+            className={styles.childStopBtn}
+            disabled={!props.connected || props.stopping}
+            aria-label={`停止 ${titleText}`}
+            title="停止此协作项"
+            onClick={props.onStop}
+          >
+            <Icon name="stop" size={11} />
+          </IconButton>
+        ) : null}
+      </div>
 
       {props.open ? (
         child.turns.length === 0 ? (

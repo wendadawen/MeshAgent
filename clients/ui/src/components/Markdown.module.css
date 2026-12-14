@@ -85,6 +85,32 @@
   word-break: break-all;
 }
 
+.codeLink {
+  display: inline;
+  padding: 0;
+  color: var(--color-accent);
+  font: inherit;
+  text-align: left;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.codeLink > code {
+  padding: 1.5px 5px;
+  border-radius: 5px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: 0.88em;
+  word-break: break-all;
+  transition: background 0.12s var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .codeLink:hover > code {
+    text-decoration: underline;
+  }
+}
+
 .tableWrap {
   max-width: 100%;
   overflow-x: auto;

@@ -5,10 +5,17 @@ use serde_json::{Value, json};
 
 use crate::workspace::web_http::normalize_loopback_ws_url;
 
-/// CDP 高清截图 JPEG 质量（实时滚动流与超大图降级用）。
-pub(super) const CDP_JPEG_QUALITY: u8 = 95;
-/// 无损 Retina PNG 单帧 Base64 上限（约 1.35 MB 原始图；超限自动切 JPEG 95 防大相册卡顿）。
-pub(super) const MAX_HI_RES_PNG_B64_BYTES: usize = 1_800_000;
+/// 实时运动推流 JPEG 质量（平衡跟手流畅度与带宽，比 95 质量小 3~5 倍）。
+pub(super) const CDP_STREAM_JPEG_QUALITY: u8 = 72;
+/// 静止高分补帧 WebP 质量（保持 Retina 锐度同时比无损 PNG 小 5~8 倍、编解码快数倍）。
+pub(super) const CDP_REFINE_WEBP_QUALITY: u8 = 88;
+/// 超大图降级 JPEG 质量。
+pub(super) const CDP_FALLBACK_JPEG_QUALITY: u8 = 82;
+/// 高分 WebP 补帧 Base64 上限（约 675 KB 原始图；超限自动回退 JPEG 防大图拥塞）。
+pub(super) const MAX_HI_RES_WEBP_B64_BYTES: usize = 900_000;
+/// 实时运动推流物理像素上限（静止补帧仍按原生 DPR 满分辨率输出）。
+const MAX_STREAM_WIDTH: u32 = 1920;
+const MAX_STREAM_HEIGHT: u32 = 1600;
 
 /// 客户端请求的浏览器逻辑视口（CSS 尺寸、设备像素比与移动端布局开关）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +46,17 @@ impl CdpViewport {
         }
     }
 
-    /// 推流物理像素上限（覆盖 1920x1600@2x 全视网膜宽屏，避免桌面宽面板滚动时被 1920 截断降采样发糊）。
+    /// 实时推流物理像素上限（控制单帧编码与传输体积，静止后由 WebP 补帧恢复完整视网膜锐度）。
     pub fn screencast_pixels(self) -> (u32, u32) {
         let scale = u32::from(self.dpr);
-        let pw = self.width.saturating_mul(scale).clamp(320, 3840);
-        let ph = self.height.saturating_mul(scale).clamp(320, 3200);
+        let pw = self
+            .width
+            .saturating_mul(scale)
+            .clamp(320, MAX_STREAM_WIDTH);
+        let ph = self
+            .height
+            .saturating_mul(scale)
+            .clamp(320, MAX_STREAM_HEIGHT);
         (pw, ph)
     }
 }
@@ -58,28 +71,29 @@ pub(super) fn device_metrics_params(vp: CdpViewport) -> Value {
     })
 }
 
-/// 构造 `Page.startScreencast` 参数（按 2x 物理分辨率 + 高画质推流）。
+/// 构造 `Page.startScreencast` 参数（轻量高帧率 JPEG 推流，保障滚动与拖拽跟手）。
 pub(super) fn screencast_params(vp: CdpViewport) -> Value {
     let (max_w, max_h) = vp.screencast_pixels();
     json!({
         "format": "jpeg",
-        "quality": CDP_JPEG_QUALITY,
+        "quality": CDP_STREAM_JPEG_QUALITY,
         "maxWidth": max_w,
         "maxHeight": max_h,
         "everyNthFrame": 1,
     })
 }
 
-pub(super) fn capture_screenshot_png_params() -> Value {
+pub(super) fn capture_screenshot_hi_res_params() -> Value {
     json!({
-        "format": "png",
+        "format": "webp",
+        "quality": CDP_REFINE_WEBP_QUALITY,
     })
 }
 
 pub(super) fn capture_screenshot_jpeg_params() -> Value {
     json!({
         "format": "jpeg",
-        "quality": CDP_JPEG_QUALITY,
+        "quality": CDP_FALLBACK_JPEG_QUALITY,
     })
 }
 
@@ -363,20 +377,20 @@ mod tests {
         assert_eq!(vp.height, 760);
         assert_eq!(vp.dpr, 3);
         assert!(vp.mobile);
-        assert_eq!(vp.screencast_pixels(), (1170, 2280));
+        assert_eq!(vp.screencast_pixels(), (1170, 1600));
         let sc = screencast_params(vp);
-        assert_eq!(sc["quality"], CDP_JPEG_QUALITY);
+        assert_eq!(sc["quality"], CDP_STREAM_JPEG_QUALITY);
         assert_eq!(sc["maxWidth"], 1170);
-        assert_eq!(sc["maxHeight"], 2280);
+        assert_eq!(sc["maxHeight"], 1600);
     }
 
     #[test]
-    fn desktop_viewport_disables_mobile_and_preserves_full_retina_pixels() {
+    fn desktop_viewport_disables_mobile_and_bounds_motion_stream_pixels() {
         let vp = CdpViewport::from_request(1280, 900, Some(2), Some(false));
         assert!(!vp.mobile);
-        assert_eq!(vp.screencast_pixels(), (2560, 1800));
+        assert_eq!(vp.screencast_pixels(), (1920, 1600));
         let wide = CdpViewport::from_request(1920, 1600, Some(2), Some(false));
-        assert_eq!(wide.screencast_pixels(), (3840, 3200));
+        assert_eq!(wide.screencast_pixels(), (1920, 1600));
     }
 
     #[test]

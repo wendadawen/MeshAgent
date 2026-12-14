@@ -545,7 +545,7 @@ function finishTurn(
   }
   if (turn.compactFrom !== null && state === "done" && turn.parts.length === 0) {
     const text =
-      t.context === null || turn.compactFrom === 0
+      t.context === null || turn.compactFrom === 0 || t.context >= turn.compactFrom
         ? "上下文已压缩"
         : `上下文已压缩 · ${tokens(turn.compactFrom)} → ${tokens(t.context)}`;
     return {

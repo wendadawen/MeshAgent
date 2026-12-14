@@ -266,20 +266,76 @@ export function summarizeCollab(children: readonly CollabChild[]) {
   };
 }
 
-export function isCollabAllSettledAndHandled(children: readonly CollabChild[]): boolean {
-  if (children.length === 0) return false;
-  return children.every(
-    (c) =>
-      c.archived ||
-      (!isStatusBusy(c.status) &&
-        (c.turns.length > 0
-          ? c.turns.every((t) => t.status !== "running" && t.handled_at !== null)
-          : c.status !== "error")),
+const CHILD_STATE_PRIORITY: Record<ChildState, number> = {
+  waiting: 0,
+  running: 1,
+  error: 2,
+  interrupted: 3,
+  done: 4,
+};
+
+export function childLastActivityAt(child: CollabChild): number {
+  let latest = 0;
+  for (const turn of child.turns) {
+    const ts = turn.finished_at ?? turn.created_at;
+    if (ts > latest) latest = ts;
+  }
+  return latest;
+}
+
+/** 单个子协作是否已完全终态且全部轮次均已由父会话回执处理（或已归档）。 */
+export function isChildSettledAndHandled(child: CollabChild): boolean {
+  return (
+    child.archived ||
+    (!isStatusBusy(child.status) &&
+      (child.turns.length > 0
+        ? child.turns.every((t) => t.status !== "running" && t.handled_at !== null)
+        : child.status !== "error"))
   );
+}
+
+/** 将子协作拆分为「当前待关注批次」与「已结清历史」，并按关注优先级与最近活跃时间倒序排列。 */
+export function partitionCollabChildren(children: readonly CollabChild[]): {
+  active: CollabChild[];
+  history: CollabChild[];
+} {
+  const active: Array<{ child: CollabChild; index: number }> = [];
+  const history: Array<{ child: CollabChild; index: number }> = [];
+  children.forEach((child, index) => {
+    if (isChildSettledAndHandled(child)) history.push({ child, index });
+    else active.push({ child, index });
+  });
+  active.sort((a, b) => {
+    const pDiff =
+      CHILD_STATE_PRIORITY[childState(a.child)] - CHILD_STATE_PRIORITY[childState(b.child)];
+    if (pDiff !== 0) return pDiff;
+    const tDiff = childLastActivityAt(b.child) - childLastActivityAt(a.child);
+    if (tDiff !== 0) return tDiff;
+    return b.index - a.index;
+  });
+  history.sort((a, b) => {
+    const tDiff = childLastActivityAt(b.child) - childLastActivityAt(a.child);
+    if (tDiff !== 0) return tDiff;
+    return b.index - a.index;
+  });
+  return {
+    active: active.map((item) => item.child),
+    history: history.map((item) => item.child),
+  };
+}
+
+export function isCollabAllSettledAndHandled(children: readonly CollabChild[]): boolean {
+  return children.length > 0 && children.every(isChildSettledAndHandled);
 }
 
 export function canInterruptAll(session: Session, children: readonly CollabChild[]): boolean {
   return !session.archived && !session.parent_id && summarizeCollab(children).hasBusy;
+}
+
+export function canInterruptChild(parent: Session, child: CollabChild): boolean {
+  if (parent.archived || parent.parent_id !== null || child.archived) return false;
+  const state = childState(child);
+  return state === "running" || state === "waiting";
 }
 
 /** 仅在重连或脏状态时有限补取一次协作快照（limit=1），绝不覆盖草稿或时间线。 */

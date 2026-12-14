@@ -1,10 +1,87 @@
 // 网页标签视口与坐标映射：桌面侧栏始终保持桌面排版避免被缩成移动端微字，触屏窄屏自动启用高分移动排版。
 
+import type { WebCdpInputEvent } from "../../protocol";
+
 interface WebViewportSpec {
   width: number;
   height: number;
   dpr: number;
   mobile: boolean;
+}
+
+export interface StageFrame {
+  src: string;
+  width: number;
+  height: number;
+}
+
+export type StageFrameSink = (frame: StageFrame | null) => void;
+
+/** 连续滚轮与指针移动在途背压合并器：同一时刻最多 1 个同类 RPC 在途，积压位移自动累加，杜绝高延迟中继下的输入拥塞。 */
+export function createContinuousInputQueue(
+  send: (tabId: string, input: WebCdpInputEvent) => Promise<void>,
+) {
+  let wheelBusy = false;
+  let pendingWheel: { tabId: string; x: number; y: number; dx: number; dy: number } | null = null;
+  let moveBusy = false;
+  let pendingMove: { tabId: string; x: number; y: number; buttons: number } | null = null;
+
+  const flushWheel = () => {
+    if (wheelBusy || !pendingWheel) return;
+    const job = pendingWheel;
+    pendingWheel = null;
+    if (job.dx === 0 && job.dy === 0) return;
+    wheelBusy = true;
+    void send(job.tabId, {
+      kind: "wheel",
+      x: job.x,
+      y: job.y,
+      delta_x: job.dx,
+      delta_y: job.dy,
+    }).finally(() => {
+      wheelBusy = false;
+      flushWheel();
+    });
+  };
+
+  const flushMove = () => {
+    if (moveBusy || !pendingMove) return;
+    const job = pendingMove;
+    pendingMove = null;
+    moveBusy = true;
+    void send(job.tabId, {
+      kind: "mouse_move",
+      x: job.x,
+      y: job.y,
+      buttons: job.buttons,
+    }).finally(() => {
+      moveBusy = false;
+      flushMove();
+    });
+  };
+
+  return {
+    pushWheel(tabId: string, x: number, y: number, dx: number, dy: number) {
+      if (dx === 0 && dy === 0) return;
+      if (pendingWheel && pendingWheel.tabId === tabId) {
+        pendingWheel.x = x;
+        pendingWheel.y = y;
+        pendingWheel.dx += dx;
+        pendingWheel.dy += dy;
+      } else {
+        pendingWheel = { tabId, x, y, dx, dy };
+      }
+      flushWheel();
+    },
+    pushMove(tabId: string, x: number, y: number, buttons: number) {
+      pendingMove = { tabId, x, y, buttons };
+      flushMove();
+    },
+    clear() {
+      pendingWheel = null;
+      pendingMove = null;
+    },
+  };
 }
 
 export interface StageZoomState {

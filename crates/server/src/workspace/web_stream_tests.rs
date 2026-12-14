@@ -96,7 +96,7 @@ async fn hover_preserves_high_resolution_and_drag_keeps_live_stream() {
             Err(broadcast::error::TryRecvError::Empty)
         ));
         let shot = next_command(&mut browser, "Page.captureScreenshot").await;
-        assert_eq!(shot["params"]["format"], "png");
+        assert_eq!(shot["params"]["format"], "webp");
 
         // 截图尚未返回时鼠标已移动到另一处，必须保留补拍机会。
         move_pointer(&ctrl, &mut browser, 40, 0).await;

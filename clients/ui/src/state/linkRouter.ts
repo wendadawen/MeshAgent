@@ -137,14 +137,18 @@ function parseFileTarget(rawHref: string): {
 
   text = safeDecode(text).replace(/\\/g, "/");
 
-  // 支持 `foo.rs:120` 或 `foo.rs:120:4` 行号后缀（跳过 Windows 盘符 `C:/`）。
+  // 支持 `foo.rs:120`、`foo.rs:120:4`、`foo.rs:10-20` 或 `foo.rs:L10-L20` 行号后缀（跳过 Windows 盘符 `C:/`）。
   if (line === undefined) {
-    const colonMatch = /^(.*[^/]):(\d+)(?::\d+)?$/.exec(text);
+    const colonMatch = /^(.*[^/]):L?(\d+)(?::\d+|-L?(\d+))?$/i.exec(text);
     if (colonMatch?.[1] && colonMatch[2]) {
       const parsed = Number(colonMatch[2]);
       if (Number.isFinite(parsed) && parsed > 0) {
         text = colonMatch[1];
         line = parsed;
+        if (colonMatch[3]) {
+          const parsedEnd = Number(colonMatch[3]);
+          if (Number.isFinite(parsedEnd) && parsedEnd >= parsed) endLine = parsedEnd;
+        }
       }
     }
   }
@@ -176,8 +180,8 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
     return;
   }
 
-  // 其余未知协议不按文件路径误解析，但允许 `README.md:42` / `foo.rs:10-20` 这类无斜杠文件行号写法。
-  const looksLikeFileLine = /^[^:/\\]+\.[a-zA-Z0-9]{1,12}:\d+(?::\d+)?(?:-L?\d+)?$/i.test(href);
+  // 其余未知协议不按文件路径误解析，但允许 `README.md:42` / `foo.rs:10-20` / `foo.rs:L10-L20` 这类无斜杠文件行号写法。
+  const looksLikeFileLine = /^[^:/\\]+\.[a-zA-Z0-9]{1,12}:L?\d+(?::\d+|-L?\d+)?$/i.test(href);
   if (
     !looksLikeFileLine &&
     /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) &&
